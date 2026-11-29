@@ -106,8 +106,8 @@ pub const WASM_EXPORT_ON_BAR: &str = "aeris_study_on_bar";
 /// Required guest linear memory export name.
 pub const WASM_EXPORT_MEMORY: &str = "memory";
 
-/// Maximum encoded scene command buffer size read from one sandbox execution (512 KiB).
-const MAX_WASM_SCENE_BYTES: usize = 512 * 1024;
+/// Maximum encoded scene command buffer size read from one sandbox execution (2 MiB).
+const MAX_WASM_SCENE_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum runtime log entries decoded from one sandbox execution wave.
 pub const MAX_WASM_LOGS_PER_WAVE: usize = 32;
 /// Maximum UTF-8 bytes retained per runtime log entry.
@@ -1517,8 +1517,29 @@ impl CompiledWasmStudy {
                                 }
                             }
                             Err(err) => {
+                                let detail = err.to_string();
+                                if let Some(sink) = &spec.telemetry_sink
+                                    && let Ok(mut t) = sink.lock()
+                                {
+                                    *t = Some(WasmStudyTelemetry {
+                                        fuel_consumed: total_fuel,
+                                        fuel_limit: limits.max_instruction_fuel,
+                                        elapsed_micros: u64::try_from(
+                                            started_at.elapsed().as_micros(),
+                                        )
+                                        .unwrap_or(u64::MAX),
+                                        bar_count: slice_len,
+                                        scene_object_count: 0,
+                                        alert_count: 0,
+                                        logs: vec![WasmStudyLogEntry {
+                                            level: WasmStudyLogLevel::Error,
+                                            message: detail.clone(),
+                                        }],
+                                        strategy_report: None,
+                                    });
+                                }
                                 *guard = None;
-                                return Err(err.to_string());
+                                return Err(detail);
                             }
                         }
                     }
@@ -1699,21 +1720,52 @@ impl CompiledWasmStudy {
                     open_interest,
                     strategy_config: Some(spec.strategy_config),
                 };
-                let result = compiled
-                    .execute_columnar_complete(
-                        &columnar,
-                        count,
-                        &params,
-                        &str_params,
-                        &secondaries,
-                        order_flow.as_ref(),
-                        &liquidations,
-                        viewport,
-                        &wasm_meta,
-                        Some(&extras),
-                        limits,
-                    )
-                    .map_err(|err| err.to_string())?;
+                let exec_started = Instant::now();
+                let result = match compiled.execute_columnar_complete(
+                    &columnar,
+                    count,
+                    &params,
+                    &str_params,
+                    &secondaries,
+                    order_flow.as_ref(),
+                    &liquidations,
+                    viewport,
+                    &wasm_meta,
+                    Some(&extras),
+                    limits,
+                ) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let detail = err.to_string();
+                        if let Some(sink) = &spec.telemetry_sink
+                            && let Ok(mut guard) = sink.lock()
+                        {
+                            let fuel_consumed =
+                                if matches!(err, WasmSandboxError::FuelExhausted) {
+                                    limits.max_instruction_fuel
+                                } else {
+                                    0
+                                };
+                            *guard = Some(WasmStudyTelemetry {
+                                fuel_consumed,
+                                fuel_limit: limits.max_instruction_fuel,
+                                elapsed_micros: u64::try_from(
+                                    exec_started.elapsed().as_micros(),
+                                )
+                                .unwrap_or(u64::MAX),
+                                bar_count: slice_len,
+                                scene_object_count: 0,
+                                alert_count: 0,
+                                logs: vec![WasmStudyLogEntry {
+                                    level: WasmStudyLogLevel::Error,
+                                    message: detail.clone(),
+                                }],
+                                strategy_report: None,
+                            });
+                        }
+                        return Err(detail);
+                    }
+                };
 
                 let write_from = if (spec.include_liquidations
                     && liq_bucket_total != prev_liq_total)

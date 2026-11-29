@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CALCULATION_DEADLINE: Duration = Duration::from_millis(50);
+const CALCULATION_DEADLINE: Duration = Duration::from_millis(500);
 pub(super) const BUSY_DETAIL: &str =
     "study worker is still finishing a calculation that missed its deadline";
 pub(super) struct ExecutionOutput {

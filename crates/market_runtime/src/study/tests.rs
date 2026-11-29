@@ -2297,7 +2297,7 @@ fn secondary_timeframe_changes_map_to_primary_rows_by_timestamp_not_row_index() 
 #[test]
 fn slow_native_calculation_cannot_commit_late_or_start_replacement_workers_and_recovers() {
     fn delayed(context: &mut StudyExecutionContext<'_>) -> Result<(), String> {
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        std::thread::sleep(std::time::Duration::from_millis(650));
         calculate_scaled_close(context)
     }
     let mut fixture = native_chain(2);
