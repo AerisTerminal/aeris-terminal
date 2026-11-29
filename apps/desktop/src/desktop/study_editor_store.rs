@@ -351,6 +351,9 @@ fn parse_study_source_literal(raw: &str) -> Option<StudySource> {
 
 fn parse_hex_study_color(raw: &str) -> Option<StudyColor> {
     let hex = raw.trim().strip_prefix('#')?;
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -2231,13 +2234,16 @@ pub(crate) fn parse_library_imports(source: &str) -> Vec<String> {
             continue;
         };
         let content = comment.trim();
-        if content.len() >= 5 && content[..5].eq_ignore_ascii_case("@use:") {
-            let id = content[5..].trim();
-            if !id.is_empty() && !libs.iter().any(|existing| existing == id) {
-                libs.push(id.to_string());
-                if libs.len() >= MAXIMUM_LIBRARY_IMPORTS {
-                    break;
-                }
+        if let Some(id) = content
+            .get(..5)
+            .filter(|prefix| prefix.eq_ignore_ascii_case("@use:"))
+            .map(|_| content[5..].trim())
+            && !id.is_empty()
+            && !libs.iter().any(|existing| existing == id)
+        {
+            libs.push(id.to_string());
+            if libs.len() >= MAXIMUM_LIBRARY_IMPORTS {
+                break;
             }
         }
     }
@@ -5048,5 +5054,22 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             .execute_columnar_outputs(&fixture.bars, 1, StudySandboxLimits::default())
             .expect("pine v2 executes in wasmi");
         assert!(res.outputs[0].iter().flatten().count() > 80);
+    }
+
+    #[test]
+    fn unicode_comments_and_non_ascii_colors_do_not_panic_directive_parsers() {
+        let src = r#"//@version=2
+// ══════════════════════════════════════════════════════════
+// ▲ HTF SWEEP CISD · ▰▱
+// @use: user.math_lib
+// @input: bad_col | color | #══ | Bad Non-ASCII Color
+indicator!(title = "Unicode Safe", overlay = true);
+pub fn run(_ctx: &mut super::Ctx<'_>) {}
+"#;
+        let libs = parse_library_imports(src);
+        assert_eq!(libs, vec!["user.math_lib".to_string()]);
+        assert!(parse_hex_study_color("#══").is_none());
+        let parsed = parse_study_source_spec(src, "Default");
+        assert_eq!(parsed.declared_title.as_deref(), Some("Unicode Safe"));
     }
 }
