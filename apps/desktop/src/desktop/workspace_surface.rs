@@ -7027,6 +7027,57 @@ impl WorkspaceSurface {
         }
     }
 
+    pub(super) fn copy_study_editor_console(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.study_editor.as_mut() else {
+            return;
+        };
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(busy) = &editor.busy_label {
+            lines.push(busy.clone());
+        } else if let Some(status) = &editor.status_message {
+            lines.push(status.clone());
+        }
+        let active_telemetry = editor
+            .telemetry_sink
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| editor.preview_telemetry.clone());
+        if let Some(telemetry) = &active_telemetry {
+            #[allow(clippy::cast_precision_loss)]
+            let elapsed_ms = (telemetry.elapsed_micros as f64) / 1000.0;
+            lines.push(format!(
+                "Profile: {elapsed_ms:.2} ms · fuel {}/{} · {} bars · {} scene objs · {} alert(s)",
+                telemetry.fuel_consumed,
+                telemetry.fuel_limit,
+                telemetry.bar_count,
+                telemetry.scene_object_count,
+                telemetry.alert_count,
+            ));
+            for entry in &telemetry.logs {
+                let tag = match entry.level {
+                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Info => "INFO",
+                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Warn => "WARN",
+                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Error => "ERR",
+                };
+                lines.push(format!("[{tag}] {}", entry.message));
+            }
+        }
+        for diag in &editor.diagnostics {
+            let code = diag.code.as_deref().unwrap_or("STUDY");
+            lines.push(format!(
+                "{}:{} [{code}] {}",
+                diag.line, diag.column, diag.message
+            ));
+        }
+        if !lines.is_empty() {
+            let count = lines.len();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
+            editor.status_message = Some(format!("Copied {count} console line(s) to clipboard"));
+            cx.notify();
+        }
+    }
+
     pub(super) fn toggle_study_editor_line_numbers(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
             editor.line_numbers = !editor.line_numbers;

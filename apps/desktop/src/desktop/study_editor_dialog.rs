@@ -1966,6 +1966,7 @@ fn diagnostics_drawer(
         );
     }
 
+    let copy_app = app.clone();
     let clear_app = app.clone();
     let has_clearable = !editor.diagnostics.is_empty()
         || editor.status_message.is_some()
@@ -2005,6 +2006,23 @@ fn diagnostics_drawer(
                         .gap_1()
                         .when(has_clearable, |el| {
                             el.child(
+                                Button::new("study_editor_console_copy", theme)
+                                    .variant(ButtonVariant::Ghost)
+                                    .button_size(ButtonSize::Sm)
+                                    .icon(header_icon(HugeIcon::Copy))
+                                    .label("Copy")
+                                    .tooltip(
+                                        TooltipSpec::new("Copy all console logs", theme)
+                                            .show_delay(TOOLTIP_OPEN_DELAY),
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        copy_app.update(
+                                            cx,
+                                            WorkspaceSurface::copy_study_editor_console,
+                                        );
+                                    }),
+                            )
+                            .child(
                                 Button::new("study_editor_console_clear", theme)
                                     .variant(ButtonVariant::Ghost)
                                     .button_size(ButtonSize::Sm)
