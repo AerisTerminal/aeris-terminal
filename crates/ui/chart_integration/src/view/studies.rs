@@ -423,6 +423,9 @@ impl AerisChartView {
             generation,
             candles,
         )?;
+        if created {
+            self.apply_study_style(study_id, output_index);
+        }
         if changed {
             if created {
                 self.invalidate_series_layout();

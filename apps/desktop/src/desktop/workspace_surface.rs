@@ -1960,6 +1960,15 @@ impl WorkspaceSurface {
             self.apply_retained_indicators_to_chart(&chart, cx);
             self.pane_presentation(None).apply(&chart, cx)
         };
+        // WorkspaceChromeState owns indicator name, value, and price-line visibility globally;
+        // re-apply after pane price-axis restoration so stale per-pane flags never clobber them.
+        chart.update(cx, |chart, _| {
+            chart.apply_indicator_chrome_preferences(
+                self.chart_chrome.indicator_name_labels_visible,
+                self.chart_chrome.indicator_value_labels_visible,
+                self.chart_chrome.indicator_price_lines_visible,
+            );
+        });
         restore_failed |= self.retained_chart_presentation.rejected_saved.any();
         if restore_failed {
             Self::post_chart_restore_failure(cx);
@@ -3695,7 +3704,26 @@ impl WorkspaceSurface {
                 |snap| chart_study_scale(snap.output.scale),
             );
         let candle_generation = overlay.generation.map_or(1, |g| g.0.get().max(1));
-        let candle_title = overlay.study_identifier.clone();
+        let candle_title = self
+            .studies
+            .retained_outputs()
+            .find(|snap| snap.study_id == overlay.study_id)
+            .map(|snap| snap.output.title.clone())
+            .filter(|title| !title.is_empty())
+            .or_else(|| {
+                (!overlay.study_identifier.starts_with("builtin."))
+                    .then(|| aeris_platform_runtime::active_data_root().ok())
+                    .flatten()
+                    .and_then(|root| {
+                        let (lib, _) =
+                            super::study_editor_store::StudyProjectStore::new(root.path())
+                                .load_library();
+                        lib.get(&overlay.study_identifier)
+                            .map(|proj| proj.manifest.name.clone())
+                            .filter(|name| !name.is_empty())
+                    })
+            })
+            .unwrap_or_else(|| overlay.study_identifier.clone());
         chart.update(cx, |chart, chart_cx| {
             let mut changed = false;
             match chart.set_study_overlay(study_id, bg_colors, levels, fills) {

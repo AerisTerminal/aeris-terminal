@@ -78,18 +78,29 @@ impl AerisChartView {
     #[must_use]
     pub fn price_axis_menu_state(&self, pane: usize, left: bool) -> Option<PriceAxisMenuState> {
         let target = price_axis_target(left);
-        let primary = self.engine.primary_series_on_price_scale(pane, target)?;
+        let _pane_primary = self.engine.primary_series_on_price_scale(pane, target)?;
+        let symbol_primary = if pane == 0 {
+            _pane_primary
+        } else {
+            self.engine
+                .primary_series_on_price_scale(0, PriceScaleTarget::Right)
+                .or_else(|| {
+                    self.engine
+                        .primary_series_on_price_scale(0, PriceScaleTarget::Left)
+                })
+                .unwrap_or(_pane_primary)
+        };
         let mut flags = 0;
         if self.product_price_line_visible() {
             flags |= PriceAxisMenuState::PRICE_LINE;
         }
-        if primary.last_value_visible {
+        if symbol_primary.last_value_visible {
             flags |= PriceAxisMenuState::LAST_VALUE;
         }
-        if primary.title_visible {
+        if symbol_primary.title_visible {
             flags |= PriceAxisMenuState::TITLE;
         }
-        if primary.countdown_visible {
+        if symbol_primary.countdown_visible {
             flags |= PriceAxisMenuState::COUNTDOWN;
         }
         let chrome = self.engine.indicator_chrome_options();
@@ -108,7 +119,7 @@ impl AerisChartView {
         if self.engine.price_scale_inverted_for(pane, target)? {
             flags |= PriceAxisMenuState::INVERT_SCALE;
         }
-        if primary.bid_ask_visible {
+        if symbol_primary.bid_ask_visible {
             flags |= PriceAxisMenuState::BID_ASK;
         }
         if self.engine.price_scale_align_labels_for(pane, target)? {
@@ -141,25 +152,32 @@ impl AerisChartView {
         let Some(primary_id) = self.primary_series_id_on_scale(pane, target) else {
             return false;
         };
+        let symbol_id = if pane == 0 {
+            primary_id
+        } else {
+            self.primary_series_id_on_scale(0, PriceScaleTarget::Right)
+                .or_else(|| self.primary_series_id_on_scale(0, PriceScaleTarget::Left))
+                .unwrap_or(primary_id)
+        };
         let applied = match action {
             PriceAxisMenuAction::TogglePriceLine => self
                 .engine
                 .toggle_series_chrome(0, SeriesChromeFlag::PriceLine),
             PriceAxisMenuAction::ToggleLastValue => self
                 .engine
-                .toggle_series_chrome(primary_id, SeriesChromeFlag::LastValue),
+                .toggle_series_chrome(symbol_id, SeriesChromeFlag::LastValue),
             PriceAxisMenuAction::ToggleTitle => self
                 .engine
-                .toggle_series_chrome(primary_id, SeriesChromeFlag::Title),
+                .toggle_series_chrome(symbol_id, SeriesChromeFlag::Title),
             PriceAxisMenuAction::ToggleCountdown => self
                 .engine
-                .toggle_series_chrome(primary_id, SeriesChromeFlag::Countdown),
+                .toggle_series_chrome(symbol_id, SeriesChromeFlag::Countdown),
             PriceAxisMenuAction::ToggleIndicatorNameLabels => self.toggle_indicator_name_labels(),
             PriceAxisMenuAction::ToggleIndicatorValueLabels => self.toggle_indicator_value_labels(),
             PriceAxisMenuAction::ToggleIndicatorPriceLines => self.toggle_indicator_price_lines(),
             PriceAxisMenuAction::ToggleBidAsk => self
                 .engine
-                .toggle_series_chrome(primary_id, SeriesChromeFlag::BidAsk),
+                .toggle_series_chrome(symbol_id, SeriesChromeFlag::BidAsk),
             PriceAxisMenuAction::ToggleAlignLabels => {
                 self.engine.toggle_price_scale_align_labels(pane, target)
             }
