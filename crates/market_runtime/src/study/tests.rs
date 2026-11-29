@@ -3965,6 +3965,7 @@ fn populate_phase_fgj_scene_and_overlays(
             text_color: Some(green),
             background_color: None,
             align: StudyTextAlign::Left,
+            ..StudyTableCell::default()
         },
     )?;
     context.scene_mut().set_table_cell(
@@ -3976,6 +3977,7 @@ fn populate_phase_fgj_scene_and_overlays(
             text_color: None,
             background_color: None,
             align: StudyTextAlign::Right,
+            ..StudyTableCell::default()
         },
     )?;
     Ok(())
@@ -4152,4 +4154,150 @@ fn pure_non_bar_event_timeline_enforces_ordering_coalescing_retention_and_chart_
     let (chart_ts, chart_vals) = timeline.project_to_chart_seconds();
     assert_eq!(chart_ts, vec![1_000_000_000, 2_000_000_000, 3_000_000_000]);
     assert_eq!(chart_vals, vec![Some(20.0), Some(21.0), Some(22.0)]);
+}
+
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static EXEC_COUNT: AtomicUsize = AtomicUsize::new(0);
+    fn count_close(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String> {
+        EXEC_COUNT.fetch_add(1, Ordering::SeqCst);
+        let (inputs, outputs) = ctx.split();
+        let Some(StudyInputSeries::Market(market)) = inputs.input(0) else {
+            return Err("missing market".to_string());
+        };
+        let close = market.field(StudyBarField::Close);
+        let dirty = inputs.dirty_range();
+        let end = dirty.end_exclusive.unwrap_or(close.len()).min(close.len());
+        for i in dirty.start..end {
+            outputs[0].set(i, close.value(i).map(|v| v as f64))?;
+        }
+        Ok(())
+    }
+
+    EXEC_COUNT.store(0, Ordering::SeqCst);
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(2);
+    let owner = ConsumerId(NonZeroU64::MIN);
+    let source = series("ES");
+    let mut def = definition(
+        "cadence_probe",
+        vec![market(source.clone(), StreamRequirements::BARS)],
+        1,
+        StudyInvalidationPolicy::SameRange,
+    );
+    let mut mode_spec = StudySettingSpec::new(
+        STUDY_UPDATE_MODE_SETTING_ID,
+        StudySettingValue::Choice("default".to_string()),
+    );
+    mode_spec.presentation.control = StudySettingControl::Choice {
+        options: vec![
+            StudySettingChoiceOption {
+                identifier: "default".to_string(),
+                label: "Script default".to_string(),
+            },
+            StudySettingChoiceOption {
+                identifier: "every_tick".to_string(),
+                label: "Every tick".to_string(),
+            },
+            StudySettingChoiceOption {
+                identifier: "bar_close".to_string(),
+                label: "On bar close".to_string(),
+            },
+        ],
+    };
+    def.settings.push(mode_spec);
+    let settings = StudySettings::defaults(&def.settings).expect("settings");
+    let study_id = runtime
+        .register_native_for_consumer(
+            owner,
+            NativeStudyRegistration {
+                definition: def.clone(),
+                settings,
+                program: NativeStudyProgram::stateless(count_close)
+                    .with_update_cadence(StudyUpdateCadence::OnBarClose),
+            },
+        )
+        .expect("register");
+    let _ = runtime.reconcile_market_leases(&mut engine).expect("lease");
+    let gen1 = ProviderGeneration(NonZeroU64::MIN);
+    engine
+        .install_history(gen1, &source, 2, 0, vec![bar(1, 60, 100)])
+        .expect("install history 1");
+    engine
+        .install_realtime_tail(gen1, &source, 2, 0, bar(2, 120, 105), true)
+        .expect("install forming 120s");
+
+    // 1. Covering history wave ALWAYS executes and seeds the bar marker `(2, 120s)`.
+    assert!(runtime.execute_ready(&engine, study_id).expect("covering"));
+    assert_eq!(EXEC_COUNT.load(Ordering::SeqCst), 1);
+
+    // 2. Live intrabar forming-bar ticks at `t = 120s` MUST be skipped under `OnBarClose`.
+    let ts_120 = (1_700_000_000 + 120) * 1_000_000_000;
+    engine
+        .install_realtime_tail(gen1, &source, 2, 0, bar(2, 120, 108), true)
+        .expect("install tick 1");
+    let executed = runtime
+        .execute_live_market_change(&engine, &source, ts_120)
+        .expect("live tick 1");
+    assert!(executed.is_empty(), "intrabar tick must skip OnBarClose");
+    assert_eq!(EXEC_COUNT.load(Ordering::SeqCst), 1);
+
+    // 3. When bar `120s` closes at `109` and new bar `180s` opens at `112`, `OnBarClose` executes
+    //    immediately and updates BOTH row 1 (`109.0`) and row 2 (`112.0`).
+    let ts_180 = (1_700_000_000 + 180) * 1_000_000_000;
+    engine
+        .install_realtime_tail(gen1, &source, 2, 0, bar(2, 120, 109), false)
+        .expect("close 120s");
+    engine
+        .install_realtime_tail(gen1, &source, 2, 0, bar(3, 180, 112), true)
+        .expect("open 180s");
+    let executed = runtime
+        .execute_live_market_change(&engine, &source, ts_180)
+        .expect("bar close + new bar");
+    assert_eq!(executed, vec![study_id]);
+    assert_eq!(EXEC_COUNT.load(Ordering::SeqCst), 2);
+    let out = runtime
+        .output_series(StudyOutputId {
+            study_id,
+            output_index: 0,
+        })
+        .expect("output");
+    assert_eq!(out.values(), &[Some(100.0), Some(109.0), Some(112.0)]);
+
+    // 4. Overriding `__update_mode` to `"every_tick"` via settings re-enables intrabar updates!
+    let tick_settings = StudySettings::with_overrides(
+        &def.settings,
+        BTreeMap::from([(
+            STUDY_UPDATE_MODE_SETTING_ID.to_string(),
+            StudySettingValue::Choice("every_tick".to_string()),
+        )]),
+    )
+    .expect("override settings");
+    runtime
+        .reinitialize_native_for_consumer(
+            owner,
+            study_id,
+            NativeStudyRegistration {
+                definition: def,
+                settings: tick_settings,
+                program: NativeStudyProgram::stateless(count_close)
+                    .with_update_cadence(StudyUpdateCadence::OnBarClose),
+            },
+        )
+        .expect("reinit");
+    assert!(
+        runtime
+            .execute_ready(&engine, study_id)
+            .expect("covering after reinit")
+    );
+    engine
+        .install_realtime_tail(gen1, &source, 2, 0, bar(3, 180, 119), true)
+        .expect("install intrabar override");
+    let executed = runtime
+        .execute_live_market_change(&engine, &source, ts_180)
+        .expect("intrabar with every_tick override");
+    assert_eq!(executed, vec![study_id]);
 }

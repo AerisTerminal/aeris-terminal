@@ -70,12 +70,8 @@ pub fn resolve_cadence(
         ChartInterval::Hour6 => BarPeriod::time(21_600),
         ChartInterval::Hour8 => BarPeriod::time(28_800),
         ChartInterval::Hour12 => BarPeriod::time(43_200),
-        ChartInterval::Day1
-        | ChartInterval::Day2
-        | ChartInterval::Day3
-        | ChartInterval::Day5 => {
+        ChartInterval::Day1 | ChartInterval::Day2 | ChartInterval::Day3 | ChartInterval::Day5 => {
             let days = match interval {
-                ChartInterval::Day1 => 1,
                 ChartInterval::Day2 => 2,
                 ChartInterval::Day3 => 3,
                 ChartInterval::Day5 => 5,

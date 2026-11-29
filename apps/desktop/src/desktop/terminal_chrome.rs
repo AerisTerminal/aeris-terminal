@@ -769,7 +769,7 @@ pub(super) fn panel_sidebar(
     let study_editor_toggle = Button::new("study_editor_rail_toggle", theme)
         .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Default)
-        .icon(header_icon(HugeIcon::Template))
+        .icon(header_icon(HugeIcon::CodeSquare))
         .aria_label(tr!(panels::STUDY_EDITOR))
         .tooltip(
             TooltipSpec::new(tr!(panels::STUDY_EDITOR), theme)
@@ -791,7 +791,7 @@ pub(super) fn panel_sidebar(
                 })
                 .unwrap_or_default();
             editor_app.update(cx, |surface, surface_cx| {
-                surface.toggle_study_editor_panel(data_root, window, surface_cx);
+                surface.toggle_study_editor_panel(&data_root, window, surface_cx);
             });
         });
     div()
@@ -810,8 +810,8 @@ pub(super) fn panel_sidebar(
         .child(side_panel(SidePanel::OrderEntry))
         .child(side_panel(SidePanel::TimeSales))
         .child(context)
-        .child(study_editor_toggle)
         .child(div().flex_1())
+        .child(study_editor_toggle)
         .child(notifications_bell(
             terminal,
             state.unread_notifications,

@@ -73,6 +73,7 @@ actions!(
         Outdent,
         IndentInline,
         OutdentInline,
+        ToggleComment,
         MoveUp,
         MoveDown,
         MoveLeft,
@@ -185,6 +186,10 @@ pub(crate) fn init(cx: &mut App) {
         KeyBinding::new("cmd-[", Outdent, Some(CONTEXT)),
         #[cfg(not(target_os = "macos"))]
         KeyBinding::new("ctrl-[", Outdent, Some(CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-/", ToggleComment, Some(CONTEXT)),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-/", ToggleComment, Some(CONTEXT)),
         KeyBinding::new("shift-left", SelectLeft, Some(CONTEXT)),
         KeyBinding::new("shift-right", SelectRight, Some(CONTEXT)),
         KeyBinding::new("shift-up", SelectUp, Some(CONTEXT)),
@@ -349,6 +354,7 @@ pub struct InputBaseState<M: InputModeKind> {
     projected_editor_style: InputEditorStyle,
     pub(super) syntax_highlighter: Option<SyntaxHighlighter>,
     pub(super) show_line_numbers: bool,
+    pub(super) code_editor: bool,
 
     /// The mask pattern for formatting the input text
     pub(crate) mask_pattern: MaskPattern,
@@ -611,6 +617,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             projected_editor_style: InputEditorStyle::default(),
             syntax_highlighter: None,
             show_line_numbers: false,
+            code_editor: false,
             context_menu_handler: None,
             pending_context_menu: None,
             enable_context_menu: true,
@@ -655,6 +662,17 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Enables or disables the synchronized left line-number gutter for multi-line code editors.
     pub fn set_line_numbers(&mut self, enabled: bool) {
         self.show_line_numbers = enabled;
+    }
+
+    /// Enables or disables smart code-editing ergonomics (4-space indentation, auto-indent on
+    /// Enter, auto-closing brackets/quotes, smart Backspace pair deletion, and Ctrl+/ comment
+    /// toggling).
+    pub fn set_code_editor(&mut self, enabled: bool) {
+        self.code_editor = enabled;
+        if enabled && let LayoutMode::PlainText { tab, .. } = &mut self.mode {
+            tab.tab_size = 4;
+            tab.hard_tabs = false;
+        }
     }
 
     /// Returns the 1-based `(line, column)` of the active caret in the text buffer.
@@ -1202,6 +1220,28 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.code_editor && self.selected_range.is_empty() {
+            let cursor = self.cursor();
+            if cursor > 0 && cursor < self.text.len() {
+                let prev_offset = self.previous_boundary(cursor);
+                let prev_ch = self.text.char_at(prev_offset);
+                let next_ch = self.text.char_at(cursor);
+                if matches!(
+                    (prev_ch, next_ch),
+                    (Some('{'), Some('}'))
+                        | (Some('('), Some(')'))
+                        | (Some('['), Some(']'))
+                        | (Some('"'), Some('"'))
+                ) {
+                    let next_offset = self.next_boundary(cursor);
+                    self.undo_manager.pending_intent = Some(EditIntent::Atomic);
+                    let range_utf16 = self.range_to_utf16(&(prev_offset..next_offset));
+                    self.replace_text_in_range_silent(Some(range_utf16), "", window, cx);
+                    self.pause_blink_cursor(cx);
+                    return;
+                }
+            }
+        }
         let intent = if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor()), cx);
             EditIntent::Backspace
@@ -1327,7 +1367,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         let insert_newline = self.is_multi_line() && (!self.submit_on_enter || action.shift);
 
         if insert_newline {
-            self.replace_text_in_range_silent(None, "\n", window, cx);
+            if self.code_editor {
+                self.insert_code_newline(window, cx);
+            } else {
+                self.replace_text_in_range_silent(None, "\n", window, cx);
+            }
             self.pause_blink_cursor(cx);
         } else {
             // Single line input or submit-on-enter: just emit the event
@@ -1340,6 +1384,46 @@ impl<M: InputModeKind> InputBaseState<M> {
             secondary: action.secondary,
             shift: action.shift,
         });
+    }
+
+    /// Inserts a newline in code-editor mode, preserving leading indentation, indenting one
+    /// extra level after an opening `{`, `(`, or `[`, and expanding `{|}` / `(|)` / `[|]` into
+    /// a three-line indented block with the caret placed on the middle line.
+    fn insert_code_newline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.selected_range;
+        let row = self.text.offset_to_point(sel.start).row;
+        let line_start = self.text.line_start_offset(row);
+        let prefix = self.text.slice(line_start..sel.start).to_string();
+        let base_indent: String = prefix
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .collect();
+        let tab = self.mode.tab_size().to_string();
+
+        let prev_non_ws = prefix.trim_end().chars().last();
+        let next_ch = self.text.char_at(sel.end);
+        let between_pair = matches!(
+            (prev_non_ws, next_ch),
+            (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
+        );
+        let opens_block = matches!(prev_non_ws, Some('{' | '(' | '['));
+
+        self.undo_manager.pending_intent = Some(EditIntent::Atomic);
+        if between_pair {
+            let inserted = format!("\n{base_indent}{tab}\n{base_indent}");
+            let caret_offset = sel.start + 1 + base_indent.len() + tab.len();
+            self.replace_text_in_range_silent(None, &inserted, window, cx);
+            let clamped = caret_offset.min(self.text.len());
+            self.selected_range = (clamped..clamped).into();
+            self.update_preferred_column();
+            cx.notify();
+        } else if opens_block {
+            let inserted = format!("\n{base_indent}{tab}");
+            self.replace_text_in_range_silent(None, &inserted, window, cx);
+        } else {
+            let inserted = format!("\n{base_indent}");
+            self.replace_text_in_range_silent(None, &inserted, window, cx);
+        }
     }
 
     pub fn clean(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1408,6 +1492,17 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.selecting = true;
         let (offset, line_end_affinity) = self.index_for_mouse_position(event.position);
+
+        // Single click in the left line-number gutter selects the clicked line.
+        if event.button == MouseButton::Left
+            && self.show_line_numbers
+            && self.is_multi_line()
+            && event.position.x < self.input_bounds.origin.x
+        {
+            self.select_line(offset, window, cx);
+            self.selecting = false;
+            return;
+        }
 
         // Triple click to select line
         if event.button == MouseButton::Left && event.click_count >= 3 {
@@ -1950,7 +2045,7 @@ impl<M: InputModeKind> InputBaseState<M> {
         if let Some(ch) = self.text.char_at(offset)
             && ch == '\r'
         {
-            offset -= 1;
+            offset = offset.saturating_sub(1);
         }
 
         offset
@@ -2097,6 +2192,8 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         if self.is_single_line() && normalized.contains(['\n', '\r']) {
             Cow::Owned(normalized.replace(['\n', '\r'], ""))
+        } else if self.code_editor && normalized.contains('\r') {
+            Cow::Owned(normalized.replace("\r\n", "\n").replace('\r', "\n"))
         } else {
             normalized
         }
@@ -2280,7 +2377,7 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         &mut self,
         range_utf16: Option<Range<usize>>,
         new_text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let requested_intent = self.undo_manager.pending_intent.take();
@@ -2291,6 +2388,98 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
 
         if self.blink_cursor.read(cx).visible() {
             self.pause_blink_cursor(cx);
+        }
+
+        // Smart code-editor bracket/quote auto-pairing, selection wrapping, closer skip-over,
+        // and closing-brace auto-outdent for direct single-character typing.
+        if self.code_editor
+            && !self.silent_replace_text
+            && range_utf16.is_none()
+            && self.ime_marked_range.is_none()
+            && new_text.len() == 1
+            && let Some(typed) = new_text.chars().next()
+        {
+            if let Some(closing) = match typed {
+                '{' => Some('}'),
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '"' => Some('"'),
+                _ => None,
+            } {
+                if !self.selected_range.is_empty() {
+                    let sel = self.selected_range;
+                    let selected_str = self.text.slice(sel.start..sel.end).to_string();
+                    let wrapped = format!("{typed}{selected_str}{closing}");
+                    self.undo_manager.pending_intent = Some(EditIntent::Atomic);
+                    let range_utf16 = self.range_to_utf16(&(sel.start..sel.end));
+                    self.replace_text_in_range_silent(Some(range_utf16), &wrapped, window, cx);
+                    let inner_start = sel.start + typed.len_utf8();
+                    let inner_end = inner_start + selected_str.len();
+                    self.selected_range = (inner_start..inner_end).into();
+                    self.update_preferred_column();
+                    cx.notify();
+                    return;
+                }
+
+                let cursor = self.cursor();
+                let next_ch = self.text.char_at(cursor);
+                if typed == '"' && next_ch == Some('"') {
+                    let next_offset = self.next_boundary(cursor);
+                    self.selected_range = (next_offset..next_offset).into();
+                    self.update_preferred_column();
+                    cx.notify();
+                    return;
+                }
+
+                let prev_ch = if cursor > 0 {
+                    self.text.char_at(self.previous_boundary(cursor))
+                } else {
+                    None
+                };
+                let quote_ok = typed != '"'
+                    || !prev_ch.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\\');
+                let next_allows_pair = match next_ch {
+                    None => true,
+                    Some(c) => {
+                        c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';' | ':' | '.')
+                    }
+                };
+                if quote_ok && next_allows_pair {
+                    let pair = format!("{typed}{closing}");
+                    self.undo_manager.pending_intent = Some(EditIntent::Atomic);
+                    self.replace_text_in_range_silent(None, &pair, window, cx);
+                    let mid = (cursor + typed.len_utf8()).min(self.text.len());
+                    self.selected_range = (mid..mid).into();
+                    self.update_preferred_column();
+                    cx.notify();
+                    return;
+                }
+            } else if matches!(typed, '}' | ')' | ']') && self.selected_range.is_empty() {
+                let cursor = self.cursor();
+                if self.text.char_at(cursor) == Some(typed) {
+                    let next_offset = self.next_boundary(cursor);
+                    self.selected_range = (next_offset..next_offset).into();
+                    self.update_preferred_column();
+                    cx.notify();
+                    return;
+                }
+                if typed == '}' {
+                    let row = self.text.offset_to_point(cursor).row;
+                    let line_start = self.text.line_start_offset(row);
+                    let prefix = self.text.slice(line_start..cursor).to_string();
+                    let tab = self.mode.tab_size().to_string();
+                    if !prefix.is_empty()
+                        && prefix.chars().all(|c| c == ' ' || c == '\t')
+                        && prefix.ends_with(tab.as_ref())
+                    {
+                        let dedented_start = cursor - tab.len();
+                        self.undo_manager.pending_intent = Some(EditIntent::Atomic);
+                        let range_utf16 = self.range_to_utf16(&(dedented_start..cursor));
+                        self.replace_text_in_range_silent(Some(range_utf16), "}", window, cx);
+                        return;
+                    }
+                }
+            }
         }
 
         // NOTE: The normalization keeps the UTF-16 length, but may change the
@@ -2587,6 +2776,7 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
                             .on_action(window.listener_for(&entity, InputBaseState::outdent_inline))
                             .on_action(window.listener_for(&entity, InputBaseState::indent_block))
                             .on_action(window.listener_for(&entity, InputBaseState::outdent_block))
+                            .on_action(window.listener_for(&entity, InputBaseState::toggle_comment))
                     })
             })
             .on_action(window.listener_for(&entity, InputBaseState::left))
@@ -2634,7 +2824,10 @@ impl<M: InputModeKind> Render for InputBaseState<M> {
                 window.listener_for(&entity, InputBaseState::on_mouse_up),
             )
             .on_scroll(window.listener_for(&entity, InputBaseState::on_scroll_wheel))
-            .when(!self.disabled, |this| this.cursor_text())
+            .when(
+                !self.disabled && !(self.is_multi_line() && self.show_line_numbers),
+                |this| this.cursor_text(),
+            )
             .flex_1()
             .when(self.is_multi_line(), |this| this.h_full())
             .flex_grow_1()
@@ -4493,6 +4686,158 @@ mod tests {
         view.input.read_with(&cx, |state, _| {
             assert!(state.is_multi_line());
             assert!(!state.is_single_line());
+        });
+    }
+
+    #[gpui::test]
+    fn test_code_editor_auto_indent_and_brace_block_expansion(cx: &mut TestAppContext) {
+        let view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_code_editor(true);
+                state.set_value("pub fn f() {}", window, cx);
+                // Place caret between `{` and `}`
+                let brace_mid = "pub fn f() {".len();
+                state.set_selected_range(brace_mid..brace_mid, cx);
+                state.enter(
+                    &Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(state.value(), "pub fn f() {\n    \n}");
+                assert_eq!(state.selected_range(), 17..17);
+
+                // Typing a line and pressing Enter preserves the 4-space indent.
+                state.replace_text_in_range(None, "let x = 1;", window, cx);
+                state.enter(
+                    &Enter {
+                        secondary: false,
+                        shift: false,
+                    },
+                    window,
+                    cx,
+                );
+                assert_eq!(state.value(), "pub fn f() {\n    let x = 1;\n    \n}");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_code_editor_auto_pairs_skip_over_wrap_and_backspace(cx: &mut TestAppContext) {
+        let view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_code_editor(true);
+                state.replace_text_in_range(None, "(", window, cx);
+                assert_eq!(state.value(), "()");
+                assert_eq!(state.selected_range(), 1..1);
+
+                // Typing `)` skips over the existing closing paren.
+                state.replace_text_in_range(None, ")", window, cx);
+                assert_eq!(state.value(), "()");
+                assert_eq!(state.selected_range(), 2..2);
+
+                // Backspace inside empty pair deletes both chars.
+                state.set_selected_range(1..1, cx);
+                state.backspace(&Backspace, window, cx);
+                assert_eq!(state.value(), "");
+
+                // Typing `"` with a selection wraps the selection.
+                state.set_value("hello", window, cx);
+                state.set_selected_range(0..5, cx);
+                state.replace_text_in_range(None, "\"", window, cx);
+                assert_eq!(state.value(), "\"hello\"");
+                assert_eq!(state.selected_range(), 1..6);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_code_editor_toggle_comment_and_multiline_indent_undo(cx: &mut TestAppContext) {
+        let view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_code_editor(true);
+                state.set_value("    let a = 1;\n    let b = 2;", window, cx);
+                state.set_selected_range(0..state.value().len(), cx);
+
+                // Toggle comment adds `// ` at shared indent in one undo group.
+                state.toggle_comment(&ToggleComment, window, cx);
+                assert_eq!(state.value(), "    // let a = 1;\n    // let b = 2;");
+
+                // Toggling again uncomments cleanly.
+                state.toggle_comment(&ToggleComment, window, cx);
+                assert_eq!(state.value(), "    let a = 1;\n    let b = 2;");
+
+                // Multi-line Tab indents by 4 spaces and undoes in a single Undo step.
+                state.indent_inline(&IndentInline, window, cx);
+                assert_eq!(state.value(), "        let a = 1;\n        let b = 2;");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "    let a = 1;\n    let b = 2;");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn test_code_editor_scrolled_viewport_preserves_visible_lines_and_gutter_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        let view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        let input = view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_code_editor(true);
+                state.set_line_numbers(true);
+                state.set_soft_wrap(false, window, cx);
+                let body: String = (1..=80)
+                    .map(|i| format!("let line_{i} = super::ta::ema(close, {i});"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                state.set_value(body, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        // Scroll past one full viewport height and verify layout stays populated and
+        // viewport bounds stay positive (regression for scrolled ContentMask clipping).
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                let target_y = -state.input_bounds.size.height - px(40.);
+                state.set_scroll_offset(point(px(0.), target_y), cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            input.read_with(cx, |state, _| {
+                let layout = state.last_layout.as_ref().expect("laid out after scroll");
+                assert!(
+                    layout.visible_range.start > 0,
+                    "editor should have scrolled past line 0"
+                );
+                assert!(
+                    !layout.lines.is_empty(),
+                    "scrolled viewport must still lay out visible code lines"
+                );
+                assert!(
+                    state.input_bounds.origin.x > px(0.),
+                    "code viewport origin.x must sit to the right of the line-number gutter"
+                );
+            });
         });
     }
 

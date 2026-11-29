@@ -12,12 +12,62 @@ pub const DEFAULT_STUDY_LINE_WIDTH: u8 = 2;
 /// Widest selectable study stroke, matching the chart's other line-width controls.
 pub const MAXIMUM_STUDY_LINE_WIDTH: u8 = 4;
 
+/// Right-axis value formatting requested for a study's outputs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ChartStudyValueFormat {
+    #[default]
+    Default,
+    Volume,
+    UsdCompact,
+    Percent,
+    FixedDecimals(u8),
+}
+
+fn format_compact_usd(value: f64) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let abs = value.abs();
+    if abs < 0.5 {
+        return Some("$0".to_string());
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let formatted = if abs >= 1_000_000_000.0 {
+        let b = abs / 1_000_000_000.0;
+        if (b - b.round()).abs() < 0.05 {
+            format!("{sign}${:.0}b", b.round())
+        } else {
+            format!("{sign}${b:.1}b")
+        }
+    } else if abs >= 1_000_000.0 {
+        let m = abs / 1_000_000.0;
+        if (m - m.round()).abs() < 0.05 {
+            format!("{sign}${:.0}m", m.round())
+        } else {
+            format!("{sign}${m:.1}m")
+        }
+    } else if abs >= 1_000.0 {
+        let k = abs / 1_000.0;
+        if (k - k.round()).abs() < 0.05 {
+            format!("{sign}${:.0}k", k.round())
+        } else {
+            format!("{sign}${k:.1}k")
+        }
+    } else {
+        format!("{sign}${abs:.0}")
+    };
+    Some(formatted)
+}
+
 /// Host-chosen presentation of one external study, kept for outputs installed later.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct StudyStyle {
     line_width: Option<u8>,
+    /// Per-output line-width overrides (`linewidth=N`); `None` falls back to `line_width`.
+    output_line_widths: Vec<Option<u8>>,
     /// Indexed by output; `None` keeps the chart's default color for that output.
     output_colors: Vec<Option<String>>,
+    value_format: ChartStudyValueFormat,
 }
 
 impl AerisChartView {
@@ -101,6 +151,17 @@ impl AerisChartView {
             return false;
         }
         style.line_width = Some(width);
+        self.apply_study_styles(study_id)
+    }
+
+    /// Sets the right-axis value formatting (`Default`, `Volume`, `UsdCompact`, `Percent`) for
+    /// every output of `study_id`, including outputs installed later.
+    pub fn set_study_value_format(&mut self, study_id: u64, format: ChartStudyValueFormat) -> bool {
+        let style = self.study_styles.entry(study_id).or_default();
+        if style.value_format == format {
+            return false;
+        }
+        style.value_format = format;
         self.apply_study_styles(study_id)
     }
 
@@ -291,6 +352,87 @@ impl AerisChartView {
         self.engine.external_study_scene_objects(study_id)
     }
 
+    /// Sets a per-output line width override (`linewidth=N`) on an installed external study output.
+    pub fn set_study_output_line_width(
+        &mut self,
+        study_id: u64,
+        output_index: usize,
+        width: Option<u8>,
+    ) -> bool {
+        let style = self.study_styles.entry(study_id).or_default();
+        if style.output_line_widths.len() <= output_index {
+            style.output_line_widths.resize(output_index + 1, None);
+        }
+        if style.output_line_widths[output_index] == width {
+            return false;
+        }
+        style.output_line_widths[output_index] = width;
+        let changed = self.apply_study_style(study_id, output_index);
+        if changed {
+            self.invalidate_series_frame();
+        }
+        changed
+    }
+
+    /// Sets per-output presentation refinements (`line_style`, `bar_offset`, `histbase`, `precision`,
+    /// `price_line_visible`, `last_value_visible`) on an installed external study output.
+    pub fn set_study_output_presentation(
+        &mut self,
+        study_id: u64,
+        output_index: usize,
+        presentation: super::ChartStudyOutputPresentation,
+    ) -> bool {
+        let changed = self.engine.set_external_study_output_presentation(
+            study_id,
+            output_index,
+            presentation,
+        );
+        if changed {
+            self.invalidate_series_frame();
+        }
+        changed
+    }
+
+    /// Installs or updates a study-owned custom OHLC candlestick or bar series (`plotcandle` / `plotbar`).
+    ///
+    /// # Errors
+    /// Returns the engine's typed validation or bounded-capacity error without partial mutation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_study_candles(
+        &mut self,
+        study_id: u64,
+        output_index: usize,
+        title: &str,
+        pane: super::ChartStudyPaneTarget,
+        scale: super::ChartStudyScaleTarget,
+        as_bars: bool,
+        generation: u64,
+        candles: &[super::ChartStudyCandleBar],
+    ) -> Result<bool, ChartStudyOutputError> {
+        let created = self
+            .engine
+            .external_study_output_info(study_id, output_index)
+            .is_none();
+        let changed = self.engine.set_external_study_candles(
+            study_id,
+            output_index,
+            title,
+            pane,
+            scale,
+            as_bars,
+            generation,
+            candles,
+        )?;
+        if changed {
+            if created {
+                self.invalidate_series_layout();
+            } else {
+                self.invalidate_series_frame();
+            }
+        }
+        Ok(changed)
+    }
+
     /// Sets or clears study-owned background tints, horizontal levels, and fill-between-series
     /// bands through Aeris Charts.
     ///
@@ -341,7 +483,14 @@ impl AerisChartView {
         };
         let style = self.study_styles.get(&study_id);
         let line_width = style
-            .and_then(|style| style.line_width)
+            .and_then(|style| {
+                style
+                    .output_line_widths
+                    .get(output_index)
+                    .copied()
+                    .flatten()
+            })
+            .or_else(|| style.and_then(|style| style.line_width))
             .map(f64::from)
             .or(current.line_width);
         let line_color = style
@@ -353,9 +502,43 @@ impl AerisChartView {
             line_color,
             ..current.clone()
         };
-        desired != current
+        let mut changed = desired != current
             && self
                 .engine
-                .set_external_study_output_style(study_id, output_index, desired)
+                .set_external_study_output_style(study_id, output_index, desired);
+        let value_format = self
+            .study_styles
+            .get(&study_id)
+            .map(|s| s.value_format)
+            .unwrap_or_default();
+        if value_format != ChartStudyValueFormat::Default
+            && let Some(info) = self
+                .engine
+                .external_study_output_info(study_id, output_index)
+        {
+            changed |= match value_format {
+                ChartStudyValueFormat::Default => false,
+                ChartStudyValueFormat::Volume => self.engine.series_apply_price_format_json(
+                    info.series_id,
+                    r#"{"type":"volume","precision":1}"#,
+                ),
+                ChartStudyValueFormat::Percent => self.engine.series_apply_price_format_json(
+                    info.series_id,
+                    r#"{"type":"percent","precision":2}"#,
+                ),
+                ChartStudyValueFormat::UsdCompact => self
+                    .engine
+                    .set_series_price_formatter(info.series_id, Box::new(format_compact_usd)),
+                ChartStudyValueFormat::FixedDecimals(decimals) => {
+                    let dec = decimals.min(8);
+                    let min_move = 10_f64.powi(-i32::from(dec));
+                    let json =
+                        format!(r#"{{"type":"price","precision":{dec},"min_move":{min_move}}}"#);
+                    self.engine
+                        .series_apply_price_format_json(info.series_id, &json)
+                }
+            };
+        }
+        changed
     }
 }

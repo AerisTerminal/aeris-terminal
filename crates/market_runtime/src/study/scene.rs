@@ -76,6 +76,9 @@ pub enum StudyLabelStyle {
     ArrowUp,
     ArrowDown,
     Cross,
+    Diamond,
+    Square,
+    Flag,
 }
 
 /// Product-owned screen-space corner/edge placement for dashboard tables.
@@ -93,13 +96,33 @@ pub enum StudyTablePosition {
     BottomRight,
 }
 
-/// Horizontal text alignment inside a table cell.
+/// Horizontal text alignment inside a table cell or box.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum StudyTextAlign {
     #[default]
     Left,
     Center,
     Right,
+}
+
+/// Vertical text alignment inside a rectangular box zone.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum StudyTextVAlign {
+    Top,
+    #[default]
+    Middle,
+    Bottom,
+}
+
+/// Semantic font/marker size scale matching `TradingView` Pine `size.*`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum StudyTextSize {
+    Tiny,
+    Small,
+    #[default]
+    Normal,
+    Large,
+    Huge,
 }
 
 /// Semantic line or ray object.
@@ -121,9 +144,13 @@ pub struct StudyBoxObject {
     pub border_color: StudyColor,
     pub border_width: u8,
     pub border_style: StudyLineStyle,
+    pub extend: StudyLineExtend,
     pub fill_color: Option<StudyColor>,
     pub text: Option<String>,
     pub text_color: Option<StudyColor>,
+    pub text_halign: StudyTextAlign,
+    pub text_valign: StudyTextVAlign,
+    pub text_size: StudyTextSize,
 }
 
 /// Semantic multi-segment polyline or closed polygon object.
@@ -153,6 +180,7 @@ pub struct StudyLabelObject {
     pub style: StudyLabelStyle,
     pub color: StudyColor,
     pub text_color: StudyColor,
+    pub size: StudyTextSize,
 }
 
 /// One cell inside a study dashboard table.
@@ -162,6 +190,10 @@ pub struct StudyTableCell {
     pub text_color: Option<StudyColor>,
     pub background_color: Option<StudyColor>,
     pub align: StudyTextAlign,
+    pub text_size: StudyTextSize,
+    pub bold: bool,
+    pub colspan: u16,
+    pub rowspan: u16,
 }
 
 /// Semantic dashboard table anchored to a product-owned viewport position.

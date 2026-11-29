@@ -1,4 +1,5 @@
 use super::indicator_templates_view::indicator_templates_in_menu_order;
+use super::pane_chrome_state::IndicatorMenuSection;
 use super::*;
 use crate::desktop::workspace_surface::{IndicatorMenuEntry, IndicatorMenuGroup};
 use aeris_localization::{chart_menu, tr};
@@ -42,6 +43,7 @@ pub(super) fn indicator_selector(
 pub(super) struct IndicatorDialogState<'a> {
     pub(super) extent: ChromeMenuExtent,
     pub(super) input: &'a Entity<InputState>,
+    pub(super) section: IndicatorMenuSection,
     pub(super) keyboard_selection: usize,
     pub(super) keyboard_active: bool,
     pub(super) scroll: &'a ScrollHandle,
@@ -56,55 +58,104 @@ pub(super) struct IndicatorDialogTemplates<'a> {
     pub(super) saved: &'a [WorkspaceIndicatorTemplateState],
 }
 
+fn entry_source_badge(entry: &IndicatorMenuEntry) -> &'static str {
+    match entry {
+        IndicatorMenuEntry::UserScript { .. } => "My script",
+        IndicatorMenuEntry::OrderFlow(_) => "Order flow",
+        IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_) => "Built-in",
+    }
+}
+
 fn indicator_menu_row(
     app: &Entity<WorkspaceSurface>,
     index: usize,
-    entry: IndicatorMenuEntry,
+    entry: &IndicatorMenuEntry,
     state: (bool, bool),
     theme: &AerisTheme,
 ) -> AnyElement {
     let (highlighted, favorite) = state;
+    let colors = theme.colors;
     let row_app = app.clone();
     let add_app = app.clone();
     let star_app = app.clone();
-    let identifier = entry.favorite_identifier();
+    let edit_app = app.clone();
+    let row_entry = entry.clone();
+    let add_entry = entry.clone();
+    let script_id_for_edit = match entry {
+        IndicatorMenuEntry::UserScript { identifier, .. } => Some(identifier.clone()),
+        _ => None,
+    };
+    let script_id_for_star = script_id_for_edit.clone();
+    let static_identifier = entry.static_favorite_identifier();
+
+    let mut trailing = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .px_1p5()
+                .text_size(px(11.0))
+                .text_color(gpui_color(colors.text_muted))
+                .child(entry_source_badge(entry)),
+        )
+        .child(
+            favorite_star_button(("indicator_favorite_star", index), favorite, theme)
+                .debug_selector(|| "indicator_favorite_star".into())
+                .on_click(move |_, _, cx| {
+                    if let Some(script_id) = &script_id_for_star {
+                        star_app.update(cx, |_, app_cx| {
+                            WorkspaceSurface::toggle_user_script_favorite(script_id, app_cx);
+                        });
+                    } else if let Some(identifier) = static_identifier {
+                        star_app.update(cx, |_, app_cx| {
+                            app_cx.emit(IndicatorFavoriteToggledEvent(identifier));
+                        });
+                    }
+                    cx.stop_propagation();
+                }),
+        );
+
+    if let Some(script_id) = script_id_for_edit {
+        trailing = trailing.child(
+            Button::new(("edit_user_script", index), theme)
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
+                .label("Edit")
+                .on_click(move |_, window, cx| {
+                    edit_app.update(cx, |app, app_cx| {
+                        app.close_chrome_overlay(window, app_cx);
+                        app.open_study_editor_for_project(&script_id, window, app_cx);
+                    });
+                    cx.stop_propagation();
+                }),
+        );
+    }
+
+    trailing = trailing.child(
+        compact_menu_add_button(("add_indicator", index), theme).on_click(move |_, window, cx| {
+            if add_app.update(cx, |app, cx| {
+                app.add_indicator_menu_entry(add_entry.clone(), cx)
+            }) {
+                add_app.update(cx, |app, app_cx| {
+                    app.close_chrome_overlay(window, app_cx);
+                });
+            }
+        }),
+    );
+
     MenuRow::search_result(("indicator_dialog_row", index), entry.label(), theme)
         .highlighted(highlighted)
         .on_click(move |_, window, cx| {
-            if row_app.update(cx, |app, cx| app.add_indicator_menu_entry(entry, cx)) {
+            if row_app.update(cx, |app, cx| {
+                app.add_indicator_menu_entry(row_entry.clone(), cx)
+            }) {
                 row_app.update(cx, |app, app_cx| {
                     app.close_chrome_overlay(window, app_cx);
                 });
             }
         })
-        .trailing(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    favorite_star_button(("indicator_favorite_star", index), favorite, theme)
-                        .debug_selector(|| "indicator_favorite_star".into())
-                        .on_click(move |_, _, cx| {
-                            star_app.update(cx, |_, app_cx| {
-                                app_cx.emit(IndicatorFavoriteToggledEvent(identifier));
-                            });
-                            cx.stop_propagation();
-                        }),
-                )
-                .child(
-                    compact_menu_add_button(("add_indicator", index), theme).on_click(
-                        move |_, window, cx| {
-                            if add_app.update(cx, |app, cx| app.add_indicator_menu_entry(entry, cx))
-                            {
-                                add_app.update(cx, |app, app_cx| {
-                                    app.close_chrome_overlay(window, app_cx);
-                                });
-                            }
-                        },
-                    ),
-                ),
-        )
+        .trailing(trailing)
         .into_any_element()
 }
 
@@ -117,6 +168,7 @@ fn indicator_template_row(
     template: &WorkspaceIndicatorTemplateState,
     theme: &AerisTheme,
 ) -> AnyElement {
+    let colors = theme.colors;
     let apply = templates.terminal.clone();
     let star = templates.terminal.clone();
     let close_app = app.clone();
@@ -132,32 +184,144 @@ fn indicator_template_row(
         close_app.update(cx, |app, app_cx| app.close_chrome_overlay(window, app_cx));
     })
     .trailing(
-        favorite_star_button(
-            ("indicator_template_favorite_star", index),
-            template.favorite,
-            theme,
-        )
-        .on_click(move |_, _, cx| {
-            star.update(cx, |terminal, terminal_cx| {
-                terminal.toggle_indicator_template_favorite(index, terminal_cx);
-            });
-            cx.stop_propagation();
-        }),
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .px_1p5()
+                    .text_size(px(11.0))
+                    .text_color(gpui_color(colors.text_muted))
+                    .child("Template"),
+            )
+            .child(
+                favorite_star_button(
+                    ("indicator_template_favorite_star", index),
+                    template.favorite,
+                    theme,
+                )
+                .on_click(move |_, _, cx| {
+                    star.update(cx, |terminal, terminal_cx| {
+                        terminal.toggle_indicator_template_favorite(index, terminal_cx);
+                    });
+                    cx.stop_propagation();
+                }),
+            ),
     )
     .into_any_element()
 }
 
+fn sidebar_nav_item(
+    id: &'static str,
+    label: &'static str,
+    icon: HugeIcon,
+    count: Option<usize>,
+    section: IndicatorMenuSection,
+    active: bool,
+    app: &Entity<WorkspaceSurface>,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let colors = theme.colors;
+    let click_app = app.clone();
+    div()
+        .id(id)
+        .h(px(34.0))
+        .px_2p5()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .cursor_pointer()
+        .bg(if active {
+            gpui_color(colors.active_bg)
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(|el| {
+            if active {
+                el.bg(gpui_color(colors.active_bg))
+            } else {
+                el.bg(gpui_color(colors.hover_bg))
+            }
+        })
+        .text_size(px(13.0))
+        .font_weight(if active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            gpui_color(colors.text_default)
+        } else {
+            gpui_color(colors.text_secondary)
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .min_w_0()
+                .child(header_icon(icon).with_size(px(15.0)))
+                .child(div().truncate().child(label)),
+        )
+        .when_some(count.filter(|n| *n > 0), |el, n| {
+            el.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(gpui_color(colors.text_muted))
+                    .child(n.to_string()),
+            )
+        })
+        .on_click(move |_, _, cx| {
+            click_app.update(cx, |surface, surface_cx| {
+                surface.set_indicator_menu_section(section, surface_cx);
+            });
+        })
+        .into_any_element()
+}
+
+fn open_study_editor_action(
+    app: &Entity<WorkspaceSurface>,
+    terminal: &Entity<TerminalApp>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let data_root = terminal
+        .read(cx)
+        .saved
+        .writer()
+        .map(|writer| writer.data_root().to_path_buf())
+        .or_else(|| {
+            aeris_platform_runtime::active_data_root()
+                .ok()
+                .map(|root| root.path().to_path_buf())
+        })
+        .unwrap_or_default();
+    app.update(cx, |surface, surface_cx| {
+        surface.close_chrome_overlay(window, surface_cx);
+        surface.open_study_editor_dialog(&data_root, window, surface_cx);
+    });
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) fn indicator_dialog_content(
     app: &Entity<WorkspaceSurface>,
     state: IndicatorDialogState<'_>,
     theme: &AerisTheme,
     cx: &App,
 ) -> impl IntoElement + use<> {
+    const TITLE_HEADER_HEIGHT: f32 = 44.0;
+    const COLUMN_HEADER_HEIGHT: f32 = 30.0;
+    const SIDEBAR_WIDTH: f32 = 204.0;
+
     let colors = theme.colors;
     let surface = app.read(cx);
     let entries = surface.indicator_menu_entries(cx);
     let favorites = surface.chart_chrome.indicator_favorites;
     let query_key = chart_chrome::indicator_search_key(&state.input.read(cx).value());
+    let is_searching = !query_key.is_empty();
     let saved = if surface.chart.is_some() {
         state.templates.saved
     } else {
@@ -169,105 +333,397 @@ pub(super) fn indicator_dialog_content(
             chart_chrome::indicator_search_key(&template.name).contains(&query_key)
         })
         .collect::<Vec<_>>();
+
+    let fav_count = entries
+        .iter()
+        .filter(|e| e.group(favorites) == IndicatorMenuGroup::Favorites)
+        .count()
+        + templates.iter().filter(|(_, t)| t.favorite).count();
+    let scripts_count = entries
+        .iter()
+        .filter(|e| matches!(e, IndicatorMenuEntry::UserScript { .. }))
+        .count();
+    let templates_count = templates.len();
+
     let highlighted = state.keyboard_active.then_some(state.keyboard_selection);
     let mut list = chrome_menu_scroll_body();
-    if entries.is_empty() && templates.is_empty() {
-        list = list.child(chrome_menu_empty(
-            tr!(chart_menu::NO_MATCHING_INDICATORS),
-            tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
-            &colors,
-        ));
-    }
-    let mut previous_group = None;
-    for (index, &entry) in entries.iter().enumerate() {
-        let group = entry.group(favorites);
-        if previous_group != Some(group) {
-            let heading = match group {
-                IndicatorMenuGroup::Favorites => tr!(chart_menu::FAVORITES),
-                IndicatorMenuGroup::OrderFlow => tr!(chart_menu::ORDER_FLOW),
-                IndicatorMenuGroup::Indicators => tr!(chart_menu::INDICATORS),
-            };
-            list = list.child(chrome_menu_group_heading(heading, &colors));
-            previous_group = Some(group);
+
+    if is_searching {
+        if entries.is_empty() && templates.is_empty() {
+            list = list.child(chrome_menu_empty(
+                tr!(chart_menu::NO_MATCHING_INDICATORS),
+                tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
+                &colors,
+            ));
+        } else {
+            let mut previous_group = None;
+            for (index, entry) in entries.iter().enumerate() {
+                let group = entry.group(favorites);
+                if previous_group != Some(group) {
+                    let heading = match group {
+                        IndicatorMenuGroup::Favorites => tr!(chart_menu::FAVORITES),
+                        IndicatorMenuGroup::UserScripts => tr!(chart_menu::MY_SCRIPTS),
+                        IndicatorMenuGroup::OrderFlow => tr!(chart_menu::ORDER_FLOW),
+                        IndicatorMenuGroup::Indicators => tr!(chart_menu::INDICATORS),
+                    };
+                    list = list.child(chrome_menu_group_heading(heading, &colors));
+                    previous_group = Some(group);
+                }
+                list = list.child(indicator_menu_row(
+                    app,
+                    index,
+                    entry,
+                    (
+                        highlighted == Some(index),
+                        group == IndicatorMenuGroup::Favorites,
+                    ),
+                    theme,
+                ));
+            }
+            if !templates.is_empty() {
+                list = list.child(chrome_menu_group_heading(
+                    tr!(chart_menu::MY_TEMPLATES),
+                    &colors,
+                ));
+                for (index, template) in templates {
+                    list = list.child(indicator_template_row(
+                        app,
+                        state.templates,
+                        index,
+                        template,
+                        theme,
+                    ));
+                }
+            }
         }
-        list = list.child(indicator_menu_row(
-            app,
-            index,
-            entry,
-            (
-                highlighted == Some(index),
-                group == IndicatorMenuGroup::Favorites,
-            ),
-            theme,
-        ));
+    } else {
+        match state.section {
+            IndicatorMenuSection::Favorites => {
+                let fav_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.group(favorites) == IndicatorMenuGroup::Favorites)
+                    .collect();
+                let fav_templates: Vec<(usize, &WorkspaceIndicatorTemplateState)> =
+                    templates.into_iter().filter(|(_, t)| t.favorite).collect();
+                if fav_entries.is_empty() && fav_templates.is_empty() {
+                    list = list.child(chrome_menu_empty(
+                        "No favorites yet",
+                        "Click the star on any indicator, script, or template to pin it here.",
+                        &colors,
+                    ));
+                } else {
+                    for (index, entry) in fav_entries {
+                        list = list.child(indicator_menu_row(
+                            app,
+                            index,
+                            entry,
+                            (highlighted == Some(index), true),
+                            theme,
+                        ));
+                    }
+                    for (index, template) in fav_templates {
+                        list = list.child(indicator_template_row(
+                            app,
+                            state.templates,
+                            index,
+                            template,
+                            theme,
+                        ));
+                    }
+                }
+            }
+            IndicatorMenuSection::MyScripts => {
+                let script_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| matches!(e, IndicatorMenuEntry::UserScript { .. }))
+                    .collect();
+                if script_entries.is_empty() {
+                    let empty_app = app.clone();
+                    let empty_terminal = state.templates.terminal.clone();
+                    list = list
+                        .child(chrome_menu_empty(
+                            "No custom scripts yet",
+                            "Write Aeris Script indicators in Rust inside the Study Editor.",
+                            &colors,
+                        ))
+                        .child(
+                            div().flex().justify_center().pb_4().child(
+                                Button::new("indicator_empty_open_editor", theme)
+                                    .variant(ButtonVariant::Primary)
+                                    .button_size(ButtonSize::Default)
+                                    .icon(header_icon(HugeIcon::CodeSquare))
+                                    .label(tr!(aeris_localization::panels::STUDY_EDITOR))
+                                    .on_click(move |_, window, cx| {
+                                        open_study_editor_action(
+                                            &empty_app,
+                                            &empty_terminal,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                        );
+                } else {
+                    for (index, entry) in script_entries {
+                        let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
+                        list = list.child(indicator_menu_row(
+                            app,
+                            index,
+                            entry,
+                            (highlighted == Some(index), is_fav),
+                            theme,
+                        ));
+                    }
+                }
+            }
+            IndicatorMenuSection::MyTemplates => {
+                if templates.is_empty() {
+                    list = list.child(chrome_menu_empty(
+                        "No saved templates",
+                        "Save a chart's indicator stack as a template to reuse it here.",
+                        &colors,
+                    ));
+                } else {
+                    for (index, template) in templates {
+                        list = list.child(indicator_template_row(
+                            app,
+                            state.templates,
+                            index,
+                            template,
+                            theme,
+                        ));
+                    }
+                }
+            }
+            IndicatorMenuSection::Technicals => {
+                let tech_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| {
+                        matches!(
+                            e,
+                            IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_)
+                        )
+                    })
+                    .collect();
+                if tech_entries.is_empty() {
+                    list = list.child(chrome_menu_empty(
+                        tr!(chart_menu::NO_MATCHING_INDICATORS),
+                        tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
+                        &colors,
+                    ));
+                } else {
+                    for (index, entry) in tech_entries {
+                        let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
+                        list = list.child(indicator_menu_row(
+                            app,
+                            index,
+                            entry,
+                            (highlighted == Some(index), is_fav),
+                            theme,
+                        ));
+                    }
+                }
+            }
+            IndicatorMenuSection::OrderFlow => {
+                let of_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| matches!(e, IndicatorMenuEntry::OrderFlow(_)))
+                    .collect();
+                if of_entries.is_empty() {
+                    list = list.child(chrome_menu_empty(
+                        "No order-flow studies available",
+                        "Open a chart with live trade or depth data to add order-flow studies.",
+                        &colors,
+                    ));
+                } else {
+                    for (index, entry) in of_entries {
+                        let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
+                        list = list.child(indicator_menu_row(
+                            app,
+                            index,
+                            entry,
+                            (highlighted == Some(index), is_fav),
+                            theme,
+                        ));
+                    }
+                }
+            }
+        }
     }
-    // The templates follow every addable row, so arrow keys and scrolling keep indexing the
-    // entries alone.
-    if !templates.is_empty() {
-        list = list.child(chrome_menu_group_heading(
-            tr!(chart_menu::MY_TEMPLATES),
-            &colors,
-        ));
-    }
-    for (index, template) in templates {
-        list = list.child(indicator_template_row(
-            app,
-            state.templates,
-            index,
-            template,
-            theme,
-        ));
-    }
-    const STUDY_EDITOR_FOOTER_HEIGHT: f32 = 40.0;
-    let body_extent = ChromeMenuExtent {
-        width: state.extent.width,
-        list_height: (state.extent.list_height - STUDY_EDITOR_FOOTER_HEIGHT).max(0.0),
+
+    let show_sidebar = state.extent.width >= 520.0;
+    let list_width = if show_sidebar {
+        (state.extent.width - SIDEBAR_WIDTH).max(200.0)
+    } else {
+        state.extent.width
     };
+    let body_height = (state.extent.list_height - TITLE_HEADER_HEIGHT).max(0.0);
+    let scroll_extent = ChromeMenuExtent {
+        width: list_width,
+        list_height: (body_height - COLUMN_HEADER_HEIGHT).max(0.0),
+    };
+
+    let close_app = app.clone();
     let editor_app = app.clone();
     let editor_terminal = state.templates.terminal.clone();
-    chrome_menu_surface(&colors, state.extent)
-        .child(chrome_menu_search_header(state.input, theme, app))
+
+    let title_bar = div()
+        .flex_none()
+        .h(px(TITLE_HEADER_HEIGHT))
+        .px_4()
+        .flex()
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(gpui_color(colors.text_default))
+                .child("Indicators & Scripts"),
+        )
+        .child(close_button(
+            "indicator_dialog_close",
+            theme,
+            move |window, cx| {
+                close_app.update(cx, |surface, surface_cx| {
+                    surface.close_chrome_overlay(window, surface_cx);
+                });
+            },
+        ));
+
+    let sidebar = div()
+        .flex_none()
+        .w(px(SIDEBAR_WIDTH))
+        .h(px(body_height))
+        .px_2p5()
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .border_r_1()
+        .border_color(gpui_color(colors.border_subtle))
+        .child(chrome_menu_group_heading("PERSONAL", &colors))
+        .child(sidebar_nav_item(
+            "ind_nav_favorites",
+            tr!(chart_menu::FAVORITES),
+            HugeIcon::Star,
+            Some(fav_count),
+            IndicatorMenuSection::Favorites,
+            !is_searching && state.section == IndicatorMenuSection::Favorites,
+            app,
+            theme,
+        ))
+        .child(sidebar_nav_item(
+            "ind_nav_my_scripts",
+            tr!(chart_menu::MY_SCRIPTS),
+            HugeIcon::CodeSquare,
+            Some(scripts_count),
+            IndicatorMenuSection::MyScripts,
+            !is_searching && state.section == IndicatorMenuSection::MyScripts,
+            app,
+            theme,
+        ))
+        .child(sidebar_nav_item(
+            "ind_nav_my_templates",
+            tr!(chart_menu::MY_TEMPLATES),
+            HugeIcon::Template,
+            Some(templates_count),
+            IndicatorMenuSection::MyTemplates,
+            !is_searching && state.section == IndicatorMenuSection::MyTemplates,
+            app,
+            theme,
+        ))
+        .child(
+            div()
+                .pt_3()
+                .child(chrome_menu_group_heading("BUILT-IN", &colors)),
+        )
+        .child(sidebar_nav_item(
+            "ind_nav_technicals",
+            "Technicals",
+            HugeIcon::Chart,
+            None,
+            IndicatorMenuSection::Technicals,
+            !is_searching && state.section == IndicatorMenuSection::Technicals,
+            app,
+            theme,
+        ))
+        .child(sidebar_nav_item(
+            "ind_nav_order_flow",
+            tr!(chart_menu::ORDER_FLOW),
+            HugeIcon::OrderBook,
+            None,
+            IndicatorMenuSection::OrderFlow,
+            !is_searching && state.section == IndicatorMenuSection::OrderFlow,
+            app,
+            theme,
+        ))
+        .child(div().flex_1())
+        .child(
+            div().pt_2().child(
+                Button::new("open_study_editor", theme)
+                    .variant(ButtonVariant::Secondary)
+                    .button_size(ButtonSize::Default)
+                    .w_full()
+                    .icon(header_icon(HugeIcon::CodeSquare))
+                    .label(tr!(aeris_localization::panels::STUDY_EDITOR))
+                    .on_click(move |_, window, cx| {
+                        open_study_editor_action(&editor_app, &editor_terminal, window, cx);
+                    }),
+            ),
+        );
+
+    let column_header = div()
+        .flex_none()
+        .h(px(COLUMN_HEADER_HEIGHT))
+        .px_4()
+        .flex()
+        .items_center()
+        .justify_between()
+        .border_b_1()
+        .border_color(gpui_color(colors.border_subtle))
+        .text_size(px(10.0))
+        .font_weight(platform_font_weight(TypographyRole::Normal))
+        .text_color(gpui_color(colors.text_muted))
+        .child(if is_searching {
+            "SEARCH RESULTS"
+        } else {
+            "SCRIPT NAME"
+        })
+        .child("SOURCE");
+
+    let right_pane = div()
+        .flex_1()
+        .min_w_0()
+        .h(px(body_height))
+        .flex()
+        .flex_col()
+        .child(column_header)
         .child(scrollable_menu_body(
             list,
             state.scroll,
             colors.text_secondary,
-            body_extent,
-        ))
+            scroll_extent,
+        ));
+
+    chrome_menu_surface(&colors, state.extent)
+        .child(title_bar)
+        .child(chrome_menu_search_header(state.input, theme, app))
         .child(
             div()
-                .flex_none()
-                .h(px(STUDY_EDITOR_FOOTER_HEIGHT))
+                .flex_1()
+                .min_h_0()
                 .flex()
-                .items_center()
-                .px_2()
-                .border_t_1()
-                .border_color(gpui_color(colors.border_subtle))
-                .child(
-                    Button::new("open_study_editor", theme)
-                        .variant(ButtonVariant::Secondary)
-                        .button_size(ButtonSize::Sm)
-                        .w_full()
-                        .label(tr!(aeris_localization::panels::STUDY_EDITOR))
-                        .on_click(move |_, window, cx| {
-                            let data_root = editor_terminal
-                                .read(cx)
-                                .saved
-                                .writer()
-                                .map(|writer| writer.data_root().to_path_buf())
-                                .or_else(|| {
-                                    aeris_platform_runtime::active_data_root()
-                                        .ok()
-                                        .map(|root| root.path().to_path_buf())
-                                })
-                                .unwrap_or_default();
-                            editor_app.update(cx, |surface, surface_cx| {
-                                surface.close_chrome_overlay(window, surface_cx);
-                                surface.open_study_editor_dialog(data_root, window, surface_cx);
-                            });
-                        }),
-                ),
+                .flex_row()
+                .when(show_sidebar, |el| el.child(sidebar))
+                .child(right_pane),
         )
 }
+
 pub(super) const fn native_indicator(kind: chart_chrome::IndicatorKind) -> ChartIndicator {
     match kind {
         chart_chrome::IndicatorKind::Sma => ChartIndicator::Sma,

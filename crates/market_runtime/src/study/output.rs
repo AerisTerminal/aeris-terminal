@@ -18,6 +18,22 @@ use std::{
 pub const MAXIMUM_STUDY_LEVELS: usize = 32;
 /// Maximum fill-between-series regions emitted by one study.
 pub const MAXIMUM_STUDY_FILLS: usize = 16;
+/// Maximum custom OHLC candle rows emitted by one study.
+pub const MAXIMUM_STUDY_CANDLES: usize = 16_384;
+/// Durable setting identifier used by user studies to override live calculation cadence.
+pub const STUDY_UPDATE_MODE_SETTING_ID: &str = "__update_mode";
+
+/// Live recalculation cadence enforced by [`super::StudyRuntime`] after initial covering history.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StudyUpdateCadence {
+    /// Recalculate on every accepted live bar tick and subscribed non-bar update.
+    #[default]
+    EveryTick,
+    /// Recalculate immediately when a bar closes / a new bar opens, skipping intrabar ticks.
+    OnBarClose,
+    /// Recalculate immediately on new bar opens and throttle intrabar ticks to at most once per `u32` ms.
+    ThrottledMs(u32),
+}
 
 /// One static dependency declared before a study begins calculating.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -41,6 +57,7 @@ pub enum StudyInvalidationPolicy {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StudyPlotKind {
     Line,
+    LineWithBreaks,
     Histogram,
     Area,
     StepLine,
@@ -75,22 +92,58 @@ pub struct StudyFillSpec {
     pub color: StudyColor,
 }
 
-/// Transactional per-bar style overrides, semantic levels, and fills committed with one study wave.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Optional per-output presentation refinements (`line_style`, `bar_offset`, `histbase`, `precision`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct StudyOutputPresentation {
+    pub line_width: Option<u8>,
+    pub line_style: Option<StudyLineStyle>,
+    pub bar_offset: i32,
+    pub histbase: Option<f64>,
+    pub precision: Option<u8>,
+    pub price_line_visible: Option<bool>,
+    pub last_value_visible: Option<bool>,
+}
+
+/// One custom OHLC candle or bar emitted by a study (`plotcandle` / `plotbar`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudyCandleBar {
+    pub timestamp_unix_nanos: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub body_color: Option<StudyColor>,
+    pub wick_color: Option<StudyColor>,
+    pub border_color: Option<StudyColor>,
+}
+
+/// Transactional per-bar style overrides, semantic levels, fills, output presentations, and custom
+/// candles committed with one study wave.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct StudyStyleOverlay {
     pub bar_colors: BTreeMap<usize, StudyColor>,
     pub background_colors: BTreeMap<usize, StudyColor>,
     pub levels: Vec<StudyLevelSpec>,
     pub fills: Vec<StudyFillSpec>,
+    pub fill_bottom_colors: BTreeMap<usize, StudyColor>,
+    pub fill_bar_colors: BTreeMap<(usize, usize), StudyColor>,
+    pub output_presentations: BTreeMap<usize, StudyOutputPresentation>,
+    pub candles: BTreeMap<usize, StudyCandleBar>,
+    pub candles_as_bars: bool,
 }
 
 /// Timestamp-resolved style overlay ready for host/chart publication.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ResolvedStudyStyleOverlay {
     pub bar_colors: Vec<(i64, StudyColor)>,
     pub background_colors: Vec<(i64, StudyColor)>,
     pub levels: Vec<StudyLevelSpec>,
     pub fills: Vec<StudyFillSpec>,
+    pub fill_bottom_colors: Vec<Option<StudyColor>>,
+    pub fill_bar_colors: Vec<Vec<(i64, StudyColor)>>,
+    pub output_presentations: Vec<(usize, StudyOutputPresentation)>,
+    pub candles: Vec<StudyCandleBar>,
+    pub candles_as_bars: bool,
 }
 
 impl StudyStyleOverlay {
@@ -100,9 +153,16 @@ impl StudyStyleOverlay {
             .retain(|&idx, _| idx < len && (idx < dirty.start || idx >= end));
         self.background_colors
             .retain(|&idx, _| idx < len && (idx < dirty.start || idx >= end));
+        self.fill_bar_colors
+            .retain(|&(_, idx), _| idx < len && (idx < dirty.start || idx >= end));
+        self.candles
+            .retain(|&idx, _| idx < len && (idx < dirty.start || idx >= end));
         if dirty.start == 0 && end == len {
             self.levels.clear();
             self.fills.clear();
+            self.fill_bottom_colors.clear();
+            self.output_presentations.clear();
+            self.candles_as_bars = false;
         }
     }
 }
@@ -505,6 +565,7 @@ impl StudyOutputSeries {
 pub(super) enum ResolvedStudyInput {
     Market(StudyMarketSeries),
     Output(StudyOutputSeries),
+    Pending,
 }
 
 /// One read-only input exposed to native Rust study code.
@@ -765,9 +826,10 @@ impl<'a> StudyExecutionInputs<'a> {
     /// Returns one declared input in definition order.
     #[must_use]
     pub fn input(self, index: usize) -> Option<StudyInputSeries<'a>> {
-        self.inputs.get(index).map(|input| match input {
-            ResolvedStudyInput::Market(series) => StudyInputSeries::Market(series),
-            ResolvedStudyInput::Output(series) => StudyInputSeries::Output(series),
+        self.inputs.get(index).and_then(|input| match input {
+            ResolvedStudyInput::Market(series) => Some(StudyInputSeries::Market(series)),
+            ResolvedStudyInput::Output(series) => Some(StudyInputSeries::Output(series)),
+            ResolvedStudyInput::Pending => None,
         })
     }
 
@@ -816,9 +878,10 @@ impl StudyExecutionContext<'_> {
     /// Returns one declared input in definition order.
     #[must_use]
     pub fn input(&self, index: usize) -> Option<StudyInputSeries<'_>> {
-        self.inputs.get(index).map(|input| match input {
-            ResolvedStudyInput::Market(series) => StudyInputSeries::Market(series),
-            ResolvedStudyInput::Output(series) => StudyInputSeries::Output(series),
+        self.inputs.get(index).and_then(|input| match input {
+            ResolvedStudyInput::Market(series) => Some(StudyInputSeries::Market(series)),
+            ResolvedStudyInput::Output(series) => Some(StudyInputSeries::Output(series)),
+            ResolvedStudyInput::Pending => None,
         })
     }
 
@@ -913,6 +976,99 @@ impl StudyExecutionContext<'_> {
             return Err("study fill references invalid or identical output indices".to_string());
         }
         self.style_overlay.fills.push(fill);
+        Ok(())
+    }
+
+    /// Sets an optional vertical gradient bottom color for fill index `fill_index`.
+    pub fn set_fill_bottom_color(&mut self, fill_index: usize, bottom_color: Option<StudyColor>) {
+        match bottom_color {
+            Some(color) => {
+                self.style_overlay
+                    .fill_bottom_colors
+                    .insert(fill_index, color);
+            }
+            None => {
+                self.style_overlay.fill_bottom_colors.remove(&fill_index);
+            }
+        }
+    }
+
+    /// Sets or clears a dynamic per-bar fill color override at `(fill_index, bar_index)`.
+    ///
+    /// # Errors
+    /// Returns an error if `bar_index` is outside the primary output timeline.
+    pub fn set_fill_bar_color(
+        &mut self,
+        fill_index: usize,
+        bar_index: usize,
+        color: Option<StudyColor>,
+    ) -> Result<(), &'static str> {
+        if bar_index >= self.timeline.len() {
+            return Err("study fill bar color row is outside the calculation range");
+        }
+        match color {
+            Some(color) => {
+                self.style_overlay
+                    .fill_bar_colors
+                    .insert((fill_index, bar_index), color);
+            }
+            None => {
+                self.style_overlay
+                    .fill_bar_colors
+                    .remove(&(fill_index, bar_index));
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets per-output presentation refinements (`line_style`, `bar_offset`, `histbase`, `precision`).
+    ///
+    /// # Errors
+    /// Returns an error if `output_index` is out of range or `histbase` is non-finite.
+    pub fn set_output_presentation(
+        &mut self,
+        output_index: usize,
+        presentation: StudyOutputPresentation,
+    ) -> Result<(), &'static str> {
+        if output_index >= self.outputs.len() {
+            return Err("study output presentation index is out of range");
+        }
+        if presentation.histbase.is_some_and(|v| !v.is_finite()) {
+            return Err("study output histbase must be finite");
+        }
+        self.style_overlay
+            .output_presentations
+            .insert(output_index, presentation);
+        Ok(())
+    }
+
+    /// Emits or updates one custom OHLC candle/bar at `bar_index` (`plotcandle` / `plotbar`).
+    ///
+    /// # Errors
+    /// Returns an error if `bar_index` is out of range, capacity is exceeded, or OHLC values are non-finite.
+    pub fn set_candle(
+        &mut self,
+        bar_index: usize,
+        candle: StudyCandleBar,
+        as_bars: bool,
+    ) -> Result<(), &'static str> {
+        if bar_index >= self.timeline.len() {
+            return Err("study candle row is outside the calculation range");
+        }
+        if !candle.open.is_finite()
+            || !candle.high.is_finite()
+            || !candle.low.is_finite()
+            || !candle.close.is_finite()
+        {
+            return Err("study candle OHLC values must be finite");
+        }
+        if !self.style_overlay.candles.contains_key(&bar_index)
+            && self.style_overlay.candles.len() >= MAXIMUM_STUDY_CANDLES
+        {
+            return Err("study candle count exceeds maximum capacity");
+        }
+        self.style_overlay.candles_as_bars = as_bars;
+        self.style_overlay.candles.insert(bar_index, candle);
         Ok(())
     }
 

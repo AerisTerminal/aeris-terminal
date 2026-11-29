@@ -236,6 +236,7 @@ indicator_settings = 指标设置
 apply = 应用
 favorites = 收藏
 my_templates = 我的模板
+my_scripts = 我的脚本
 indicator_templates = 指标模板
 save_indicator_template = 保存指标模板…
 save_indicator_template_title = 保存指标模板

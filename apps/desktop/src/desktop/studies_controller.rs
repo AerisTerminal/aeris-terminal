@@ -47,6 +47,20 @@ pub(super) struct StudiesController {
     removal_retry: Option<Instant>,
     /// Per-study sparse `(timestamp_unix_nanos, packed_0xRRGGBBAA)` candle color overrides.
     bar_colors: std::collections::BTreeMap<StudyInstanceId, Vec<(i64, u32)>>,
+    /// Latest committed output snapshots per `(study_id, output_index)`, replayed when `install_chart`
+    /// swaps in a fresh `AerisChartView` on timeframe or symbol switch.
+    retained_outputs: std::collections::BTreeMap<
+        (StudyInstanceId, usize),
+        aeris_market_runtime::MarketStudyOutputSnapshot,
+    >,
+    /// Latest committed style overlays per active study, replayed on chart swap.
+    retained_overlays:
+        std::collections::BTreeMap<StudyInstanceId, aeris_market_runtime::MarketStudyStyleOverlay>,
+    /// Latest reconstructed semantic scene objects per active study, replayed on chart swap.
+    retained_scenes: std::collections::BTreeMap<
+        StudyInstanceId,
+        std::collections::BTreeMap<u64, aeris_market_runtime::study::StudySceneObject>,
+    >,
     next_local_id: u64,
 }
 
@@ -65,6 +79,9 @@ impl Default for StudiesController {
             registration_retry: None,
             removal_retry: None,
             bar_colors: std::collections::BTreeMap::new(),
+            retained_outputs: std::collections::BTreeMap::new(),
+            retained_overlays: std::collections::BTreeMap::new(),
+            retained_scenes: std::collections::BTreeMap::new(),
             next_local_id: 1,
         }
     }
@@ -458,6 +475,7 @@ impl StudiesController {
         study_id: StudyInstanceId,
         pending: PendingStudyReinitialization,
     ) {
+        self.clear_retained_study_artifacts(study_id);
         self.reinitializing.insert(study_id, pending);
         self.suppressing_outputs.insert(study_id);
     }
@@ -544,13 +562,107 @@ impl StudiesController {
             .collect()
     }
 
+    fn clear_retained_study_artifacts(&mut self, study_id: StudyInstanceId) {
+        self.bar_colors.remove(&study_id);
+        self.retained_outputs
+            .retain(|&(candidate, _), _| candidate != study_id);
+        self.retained_overlays.remove(&study_id);
+        self.retained_scenes.remove(&study_id);
+    }
+
     pub(super) fn invalidate_study_outputs(&mut self, study_ids: &[StudyInstanceId]) {
-        for study_id in study_ids {
-            self.bar_colors.remove(study_id);
-            if !self.reinitializing.contains_key(study_id) {
-                self.suppressing_outputs.remove(study_id);
+        for &study_id in study_ids {
+            self.clear_retained_study_artifacts(study_id);
+            if !self.reinitializing.contains_key(&study_id) {
+                self.suppressing_outputs.remove(&study_id);
             }
         }
+    }
+
+    pub(super) fn record_output(
+        &mut self,
+        snapshot: &aeris_market_runtime::MarketStudyOutputSnapshot,
+    ) {
+        self.retained_outputs.insert(
+            (snapshot.study_id, snapshot.output_id.output_index),
+            snapshot.clone(),
+        );
+    }
+
+    pub(super) fn record_overlay(
+        &mut self,
+        overlay: &aeris_market_runtime::MarketStudyStyleOverlay,
+    ) {
+        self.retained_overlays
+            .insert(overlay.study_id, overlay.clone());
+    }
+
+    pub(super) fn retained_overlay(
+        &self,
+        study_id: StudyInstanceId,
+    ) -> Option<&aeris_market_runtime::MarketStudyStyleOverlay> {
+        self.retained_overlays.get(&study_id)
+    }
+
+    pub(super) fn record_scene_deltas(
+        &mut self,
+        study_id: StudyInstanceId,
+        deltas: &[aeris_market_runtime::study::StudySceneDelta],
+    ) {
+        use aeris_market_runtime::study::StudySceneDelta;
+        let scene = self.retained_scenes.entry(study_id).or_default();
+        for delta in deltas {
+            match delta {
+                StudySceneDelta::Create { id, object } | StudySceneDelta::Update { id, object } => {
+                    scene.insert(id.0, object.clone());
+                }
+                StudySceneDelta::Delete { id } => {
+                    scene.remove(&id.0);
+                }
+            }
+        }
+        if scene.is_empty() {
+            self.retained_scenes.remove(&study_id);
+        }
+    }
+
+    pub(super) fn retained_outputs(
+        &self,
+    ) -> impl Iterator<Item = &aeris_market_runtime::MarketStudyOutputSnapshot> {
+        self.retained_outputs
+            .values()
+            .filter(|snap| !self.suppresses_output(snap.study_id))
+    }
+
+    pub(super) fn retained_overlays(
+        &self,
+    ) -> impl Iterator<Item = &aeris_market_runtime::MarketStudyStyleOverlay> {
+        self.retained_overlays
+            .values()
+            .filter(|ov| !self.suppresses_output(ov.study_id))
+    }
+
+    pub(super) fn retained_scene_deltas(
+        &self,
+    ) -> Vec<(
+        StudyInstanceId,
+        Vec<aeris_market_runtime::study::StudySceneDelta>,
+    )> {
+        use aeris_market_runtime::study::{StudySceneDelta, StudySceneObjectId};
+        self.retained_scenes
+            .iter()
+            .filter(|&(&study_id, scene)| !scene.is_empty() && !self.suppresses_output(study_id))
+            .map(|(&study_id, scene)| {
+                let deltas = scene
+                    .iter()
+                    .map(|(&id, obj)| StudySceneDelta::Create {
+                        id: StudySceneObjectId(id),
+                        object: obj.clone(),
+                    })
+                    .collect();
+                (study_id, deltas)
+            })
+            .collect()
     }
 
     pub(super) fn set_bar_colors(
@@ -623,13 +735,13 @@ impl StudiesController {
         self.deferred
             .retain(|state| !removed_local_ids.contains(&state.persisted.local_id));
         changed |= self.deferred.len() != previous_deferred_len;
-        for study_id in study_ids {
-            self.bar_colors.remove(study_id);
-            self.reinitializing.remove(study_id);
-            self.reinitialization_retries.remove(study_id);
-            self.suppressing_outputs.remove(study_id);
-            self.automatic_removals.remove(study_id);
-            self.removing.remove(study_id);
+        for &study_id in study_ids {
+            self.clear_retained_study_artifacts(study_id);
+            self.reinitializing.remove(&study_id);
+            self.reinitialization_retries.remove(&study_id);
+            self.suppressing_outputs.remove(&study_id);
+            self.automatic_removals.remove(&study_id);
+            self.removing.remove(&study_id);
         }
         changed
     }
@@ -1034,6 +1146,72 @@ mod tests {
         assert_eq!(
             studies.stale_studies(&current, now + STUDY_RETRY_DELAY, uses_chart),
             vec![study_id(1)]
+        );
+    }
+
+    #[test]
+    fn reinitialization_never_deadlocks_suppression_under_either_event_order_and_retains_scenes() {
+        use aeris_market_runtime::study::{
+            StudyColor, StudyLabelObject, StudyLabelStyle, StudyPoint, StudySceneDelta,
+            StudySceneObject, StudySceneObjectId, StudyTextSize,
+        };
+
+        let id = study_id(7);
+        let mut studies = StudiesController::default();
+        studies.activate(runtime(7, 7));
+
+        // Order A (production runtime order): StudyOutputsInvalidated arrives BEFORE command reply.
+        studies.begin_reinitialization(
+            id,
+            PendingStudyReinitialization {
+                series: series("5m"),
+                replacement_settings: None,
+            },
+        );
+        assert!(studies.suppresses_output(id));
+        studies.invalidate_study_outputs(&[id]);
+        assert!(
+            !studies.suppresses_output(id),
+            "invalidation fence must immediately lift output suppression so replacement outputs are accepted"
+        );
+
+        let label = StudySceneObject::Label(StudyLabelObject {
+            point: StudyPoint::new(1_000_000_000, 100.0),
+            text: "BOS".to_string(),
+            style: StudyLabelStyle::LabelDown,
+            color: StudyColor::rgb(34, 197, 94),
+            text_color: StudyColor::rgb(255, 255, 255),
+            size: StudyTextSize::Normal,
+        });
+        studies.record_scene_deltas(
+            id,
+            &[StudySceneDelta::Create {
+                id: StudySceneObjectId(1),
+                object: label,
+            }],
+        );
+        assert_eq!(studies.retained_scene_deltas().len(), 1);
+        assert_eq!(studies.complete_reinitialization(id), Some(false));
+        assert!(!studies.suppresses_output(id));
+        assert_eq!(studies.retained_scene_deltas().len(), 1);
+
+        // Order B (command reply arrives before invalidation): complete_reinitialization also clears suppression.
+        studies.begin_reinitialization(
+            id,
+            PendingStudyReinitialization {
+                series: series("1h"),
+                replacement_settings: None,
+            },
+        );
+        assert!(studies.suppresses_output(id));
+        assert!(
+            studies.retained_scene_deltas().is_empty(),
+            "begin_reinitialization must clear stale old-timeframe scenes"
+        );
+        assert_eq!(studies.complete_reinitialization(id), Some(false));
+        assert!(
+            !studies.suppresses_output(id),
+            "complete_reinitialization must never leave study permanently suppressed"
         );
     }
 }

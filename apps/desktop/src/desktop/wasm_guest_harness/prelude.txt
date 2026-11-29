@@ -1,0 +1,3807 @@
+/// Code-first indicator metadata macro (parsed by Aeris Study Compiler & ignored at runtime).
+#[allow(unused_macros)]
+macro_rules! indicator {
+    ($($tt:tt)*) => {};
+}
+/// Code-first strategy metadata macro (parsed by Aeris Study Compiler & ignored at runtime).
+#[allow(unused_macros)]
+macro_rules! strategy {
+    ($($tt:tt)*) => {};
+}
+/// Code-first library metadata macro (parsed by Aeris Study Compiler & ignored at runtime).
+#[allow(unused_macros)]
+macro_rules! library {
+    ($($tt:tt)*) => {};
+}
+
+#[forbid(unsafe_code)]
+mod user_study;
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+static PARAMS: [AtomicU64; 32] = [const { AtomicU64::new(f64::NAN.to_bits()) }; 32];
+static PARAM_NAMES: Mutex<[String; 32]> = Mutex::new([const { String::new() }; 32]);
+static STR_PARAMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static LINE_COUNTER: AtomicU32 = AtomicU32::new(0);
+static VIEWPORT_LEFT: AtomicU32 = AtomicU32::new(0);
+static VIEWPORT_RIGHT: AtomicU32 = AtomicU32::new(u32::MAX);
+static META_TIMEFRAME_SECS: AtomicU32 = AtomicU32::new(60);
+static META_PRICE_SCALE: AtomicU32 = AtomicU32::new(2);
+static META_QTY_SCALE: AtomicU32 = AtomicU32::new(0);
+static META_FLAGS: AtomicU32 = AtomicU32::new(0);
+static META_SYMBOL: Mutex<String> = Mutex::new(String::new());
+static SYM_MINTICK: AtomicU64 = AtomicU64::new(f64::NAN.to_bits());
+static SYM_POINT_VALUE: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
+static SYM_LOT_SIZE: AtomicU64 = AtomicU64::new(1.0_f64.to_bits());
+static SYM_STRINGS: Mutex<[String; 7]> = Mutex::new([const { String::new() }; 7]);
+static TIMESTAMPS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+static CIVIL_TIME: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SESSION_MASKS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static SECONDARY_DATA: Mutex<[Vec<f64>; 8]> = Mutex::new([const { Vec::new() }; 8]);
+static SECONDARY_LEN: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static SECONDARY_RAW_DATA: Mutex<[Vec<f64>; 8]> = Mutex::new([const { Vec::new() }; 8]);
+static SECONDARY_RAW_TS: Mutex<[Vec<i64>; 8]> = Mutex::new([const { Vec::new() }; 8]);
+static SECONDARY_RAW_ALIGN: Mutex<[Vec<i32>; 8]> = Mutex::new([const { Vec::new() }; 8]);
+static LTF_DATA: Mutex<[Vec<f64>; 2]> = Mutex::new([const { Vec::new() }; 2]);
+static LTF_SPANS: Mutex<[Vec<(u32, u32)>; 2]> = Mutex::new([const { Vec::new() }; 2]);
+static SOURCE_SERIES: Mutex<[Vec<f64>; 32]> = Mutex::new([const { Vec::new() }; 32]);
+static ORDER_FLOW_DATA: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static ORDER_FLOW_LEN: AtomicU32 = AtomicU32::new(0);
+static ORDER_FLOW_EXT_DATA: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static ORDER_FLOW_EXT_LEN: AtomicU32 = AtomicU32::new(0);
+static BOOK_BBO: [AtomicU64; 4] = [const { AtomicU64::new(f64::NAN.to_bits()) }; 4];
+static BOOK_LEVELS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static OI_DATA: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static OI_LEN: AtomicU32 = AtomicU32::new(0);
+static LIQ_NAMES: Mutex<[String; 8]> = Mutex::new([const { String::new() }; 8]);
+static LIQ_DATA: Mutex<[Vec<f64>; 8]> = Mutex::new([const { Vec::new() }; 8]);
+static LIQ_LEN: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
+static LIQ_VENUE_COUNT: AtomicU32 = AtomicU32::new(0);
+static SCENE_BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+const MAX_SCENE_BYTES: usize = 512 * 1024;
+const OP_BOX: u8 = 1;
+const OP_LINE: u8 = 2;
+const OP_POLYLINE: u8 = 3;
+const OP_LABEL: u8 = 4;
+const OP_TABLE_CELL: u8 = 5;
+const OP_BAR_COLOR: u8 = 6;
+const OP_BG_COLOR: u8 = 7;
+const OP_ALERT: u8 = 8;
+const OP_LOG: u8 = 9;
+const OP_BOX_EX: u8 = 10;
+const OP_LINE_FILL: u8 = 11;
+const OP_PLOT_COLOR: u8 = 12;
+const OP_PLOT_SHAPE: u8 = 13;
+const OP_STRATEGY_ENTRY: u8 = 14;
+const OP_STRATEGY_EXIT: u8 = 15;
+const OP_STRATEGY_CLOSE: u8 = 16;
+const OP_STRATEGY_CLOSE_ALL: u8 = 17;
+const OP_BOX_V2: u8 = 18;
+const OP_LABEL_V2: u8 = 19;
+const OP_PLOT_SHAPE_V2: u8 = 20;
+const OP_TABLE_CELL_V2: u8 = 21;
+const OP_FILL_COLOR: u8 = 22;
+const OP_PLOT_CANDLE: u8 = 23;
+const OP_KEYED_PREFIX: u8 = 24;
+const OP_DELETE_KEYED: u8 = 25;
+
+#[allow(dead_code)]
+pub const LABEL_UP: u8 = 0;
+#[allow(dead_code)]
+pub const LABEL_DOWN: u8 = 1;
+#[allow(dead_code)]
+pub const LABEL_LEFT: u8 = 2;
+#[allow(dead_code)]
+pub const LABEL_RIGHT: u8 = 3;
+#[allow(dead_code)]
+pub const LABEL_TEXT_ONLY: u8 = 4;
+#[allow(dead_code)]
+pub const LABEL_CIRCLE: u8 = 5;
+#[allow(dead_code)]
+pub const LABEL_TRIANGLE_UP: u8 = 6;
+#[allow(dead_code)]
+pub const LABEL_TRIANGLE_DOWN: u8 = 7;
+#[allow(dead_code)]
+pub const LABEL_ARROW_UP: u8 = 8;
+#[allow(dead_code)]
+pub const LABEL_ARROW_DOWN: u8 = 9;
+#[allow(dead_code)]
+pub const LABEL_CROSS: u8 = 10;
+#[allow(dead_code)]
+pub const LABEL_DIAMOND: u8 = 11;
+#[allow(dead_code)]
+pub const LABEL_SQUARE: u8 = 12;
+#[allow(dead_code)]
+pub const LABEL_FLAG: u8 = 13;
+
+#[allow(dead_code)]
+pub const SIZE_TINY: u8 = 0;
+#[allow(dead_code)]
+pub const SIZE_SMALL: u8 = 1;
+#[allow(dead_code)]
+pub const SIZE_NORMAL: u8 = 2;
+#[allow(dead_code)]
+pub const SIZE_LARGE: u8 = 3;
+#[allow(dead_code)]
+pub const SIZE_HUGE: u8 = 4;
+
+#[allow(dead_code)]
+pub const ALIGN_LEFT: u8 = 0;
+#[allow(dead_code)]
+pub const ALIGN_CENTER: u8 = 1;
+#[allow(dead_code)]
+pub const ALIGN_RIGHT: u8 = 2;
+
+#[allow(dead_code)]
+pub const VALIGN_TOP: u8 = 0;
+#[allow(dead_code)]
+pub const VALIGN_CENTER: u8 = 1;
+#[allow(dead_code)]
+pub const VALIGN_BOTTOM: u8 = 2;
+
+#[allow(dead_code)]
+pub const TABLE_TOP_LEFT: u8 = 0;
+#[allow(dead_code)]
+pub const TABLE_TOP_CENTER: u8 = 1;
+#[allow(dead_code)]
+pub const TABLE_TOP_RIGHT: u8 = 2;
+#[allow(dead_code)]
+pub const TABLE_MIDDLE_LEFT: u8 = 3;
+#[allow(dead_code)]
+pub const TABLE_MIDDLE_CENTER: u8 = 4;
+#[allow(dead_code)]
+pub const TABLE_MIDDLE_RIGHT: u8 = 5;
+#[allow(dead_code)]
+pub const TABLE_BOTTOM_LEFT: u8 = 6;
+#[allow(dead_code)]
+pub const TABLE_BOTTOM_CENTER: u8 = 7;
+#[allow(dead_code)]
+pub const TABLE_BOTTOM_RIGHT: u8 = 8;
+
+#[allow(dead_code)]
+pub const LOC_ABOVE_BAR: u8 = 0;
+#[allow(dead_code)]
+pub const LOC_BELOW_BAR: u8 = 1;
+#[allow(dead_code)]
+pub const LOC_ABSOLUTE: u8 = 2;
+
+#[allow(dead_code)]
+pub const LINE_SOLID: u8 = 0;
+#[allow(dead_code)]
+pub const LINE_DASHED: u8 = 1;
+#[allow(dead_code)]
+pub const LINE_DOTTED: u8 = 2;
+
+#[allow(dead_code)]
+pub const EXTEND_NONE: u8 = 0;
+#[allow(dead_code)]
+pub const EXTEND_RIGHT: u8 = 1;
+#[allow(dead_code)]
+pub const EXTEND_LEFT: u8 = 2;
+#[allow(dead_code)]
+pub const EXTEND_BOTH: u8 = 3;
+
+#[allow(dead_code)]
+pub const ALERT_ONCE_PER_BAR: u8 = 0;
+#[allow(dead_code)]
+pub const ALERT_ONCE_PER_BAR_CLOSE: u8 = 1;
+#[allow(dead_code)]
+pub const ALERT_EVERY_TICK: u8 = 2;
+
+#[allow(dead_code)]
+pub fn param(index: usize, default: f64) -> f64 {
+    if let Some(slot) = PARAMS.get(index) {
+        let v = f64::from_bits(slot.load(Ordering::Relaxed));
+        if v.is_finite() {
+            return v;
+        }
+    }
+    default
+}
+
+#[allow(dead_code)]
+pub fn param_int(index: usize, default: i64) -> i64 {
+    let v = param(index, default as f64);
+    if v.is_finite() { v.round() as i64 } else { default }
+}
+
+#[allow(dead_code)]
+pub fn param_bool(index: usize, default: bool) -> bool {
+    let v = param(index, if default { 1.0 } else { 0.0 });
+    v != 0.0
+}
+
+#[allow(dead_code)]
+pub fn param_color(index: usize, default_rgba: u32) -> u32 {
+    let v = param(index, f64::from(default_rgba));
+    if v.is_finite() && v >= 0.0 {
+        v.round() as u32
+    } else {
+        default_rgba
+    }
+}
+
+#[allow(dead_code)]
+pub fn param_str(index: usize, default: &str) -> String {
+    STR_PARAMS
+        .lock()
+        .ok()
+        .and_then(|v| v.get(index).filter(|s| !s.is_empty()).cloned())
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// Resolves a `@input: ... | source | close | ...` parameter into a `Vec<f64>` series.
+#[allow(dead_code)]
+pub fn param_source(
+    index: usize,
+    open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    volume: &[f64],
+) -> Vec<f64> {
+    let n = close.len();
+    match param_int(index, 3) {
+        0 => open.to_vec(),
+        1 => high.to_vec(),
+        2 => low.to_vec(),
+        4 => (0..n).map(|i| (high[i] + low[i]) * 0.5).collect(),
+        5 => (0..n).map(|i| (high[i] + low[i] + close[i]) / 3.0).collect(),
+        6 => (0..n).map(|i| (open[i] + high[i] + low[i] + close[i]) * 0.25).collect(),
+        7 => volume.to_vec(),
+        _ => close.to_vec(),
+    }
+}
+
+#[allow(dead_code)]
+pub fn visible_range() -> (usize, usize) {
+    (
+        VIEWPORT_LEFT.load(Ordering::Relaxed) as usize,
+        VIEWPORT_RIGHT.load(Ordering::Relaxed) as usize,
+    )
+}
+
+/// Returns the bar's exchange timestamp in Unix nanoseconds (`0` if out of bounds).
+#[allow(dead_code)]
+pub fn time(bar_index: usize) -> i64 {
+    TIMESTAMPS
+        .lock()
+        .ok()
+        .and_then(|ts| ts.get(bar_index).copied())
+        .unwrap_or(0)
+}
+
+/// Returns the bar's exchange timestamp in Unix milliseconds (`0` if out of bounds).
+#[allow(dead_code)]
+pub fn time_ms(bar_index: usize) -> i64 {
+    time(bar_index) / 1_000_000
+}
+
+/// Returns the bar's exchange timestamp in Unix seconds (`0` if out of bounds).
+#[allow(dead_code)]
+pub fn time_secs(bar_index: usize) -> i64 {
+    time(bar_index) / 1_000_000_000
+}
+
+/// Returns the UTC `(hour, minute, second)` of `bar_index`.
+#[allow(dead_code)]
+pub fn bar_time_hms(bar_index: usize) -> (u8, u8, u8) {
+    let sec_of_day = time_secs(bar_index).rem_euclid(86_400);
+    let h = (sec_of_day / 3600) as u8;
+    let m = ((sec_of_day % 3600) / 60) as u8;
+    let s = (sec_of_day % 60) as u8;
+    (h, m, s)
+}
+
+/// Returns the UTC civil day index since 1970-01-01 for `bar_index`.
+#[allow(dead_code)]
+pub fn bar_day_number(bar_index: usize) -> i64 {
+    time_secs(bar_index).div_euclid(86_400)
+}
+
+/// Returns the UTC `(year, month, day)` of `bar_index` (1-based month and day).
+#[allow(dead_code)]
+pub fn bar_ymd(bar_index: usize) -> (i32, u8, u8) {
+    let z = bar_day_number(bar_index) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m, d)
+}
+
+/// Returns `true` if `bar_index` starts a new UTC calendar day relative to `bar_index - 1`.
+#[allow(dead_code)]
+pub fn is_new_day(bar_index: usize) -> bool {
+    bar_index == 0 || bar_day_number(bar_index) != bar_day_number(bar_index - 1)
+}
+
+/// Returns `true` if `bar_index` starts a new Monday-aligned UTC week relative to `bar_index - 1`.
+#[allow(dead_code)]
+pub fn is_new_week(bar_index: usize) -> bool {
+    if bar_index == 0 {
+        return true;
+    }
+    let w_cur = (bar_day_number(bar_index) + 3).div_euclid(7);
+    let w_prev = (bar_day_number(bar_index - 1) + 3).div_euclid(7);
+    w_cur != w_prev
+}
+
+/// Returns `true` if `bar_index` starts a new UTC calendar month relative to `bar_index - 1`.
+#[allow(dead_code)]
+pub fn is_new_month(bar_index: usize) -> bool {
+    if bar_index == 0 {
+        return true;
+    }
+    let (y1, m1, _) = bar_ymd(bar_index);
+    let (y0, m0, _) = bar_ymd(bar_index - 1);
+    y1 != y0 || m1 != m0
+}
+
+/// Read-only instrument and execution metadata for the current chart.
+#[allow(dead_code)]
+pub mod syminfo {
+    use super::*;
+
+    fn ext_str(idx: usize) -> String {
+        SYM_STRINGS
+            .lock()
+            .ok()
+            .and_then(|s| s.get(idx).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn symbol() -> String {
+        META_SYMBOL
+            .lock()
+            .ok()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn ticker() -> String {
+        let d = ext_str(2);
+        if d.is_empty() { symbol() } else { d }
+    }
+
+    pub fn provider() -> String {
+        ext_str(0)
+    }
+
+    pub fn venue() -> String {
+        ext_str(1)
+    }
+
+    pub fn currency() -> String {
+        let c = ext_str(3);
+        if c.is_empty() { "USD".to_string() } else { c }
+    }
+
+    pub fn asset_class() -> String {
+        ext_str(4)
+    }
+
+    pub fn expiry() -> String {
+        ext_str(5)
+    }
+
+    pub fn timezone() -> String {
+        let tz = ext_str(6);
+        if tz.is_empty() { "UTC".to_string() } else { tz }
+    }
+
+    pub fn timeframe_seconds() -> u32 {
+        META_TIMEFRAME_SECS.load(Ordering::Relaxed)
+    }
+
+    pub fn is_intraday() -> bool {
+        let s = timeframe_seconds();
+        s > 0 && s < 86_400
+    }
+
+    pub fn is_daily() -> bool {
+        timeframe_seconds() >= 86_400
+    }
+
+    pub fn price_scale() -> u8 {
+        META_PRICE_SCALE.load(Ordering::Relaxed) as u8
+    }
+
+    pub fn quantity_scale() -> u8 {
+        META_QTY_SCALE.load(Ordering::Relaxed) as u8
+    }
+
+    pub fn tick_size() -> f64 {
+        let mt = f64::from_bits(SYM_MINTICK.load(Ordering::Relaxed));
+        if mt.is_finite() && mt > 0.0 {
+            mt
+        } else {
+            10_f64.powi(-i32::from(price_scale()))
+        }
+    }
+
+    pub fn mintick() -> f64 {
+        tick_size()
+    }
+
+    pub fn point_value() -> f64 {
+        let pv = f64::from_bits(SYM_POINT_VALUE.load(Ordering::Relaxed));
+        if pv.is_finite() && pv > 0.0 { pv } else { 1.0 }
+    }
+
+    pub fn lot_size() -> f64 {
+        let ls = f64::from_bits(SYM_LOT_SIZE.load(Ordering::Relaxed));
+        if ls.is_finite() && ls > 0.0 { ls } else { 1.0 }
+    }
+
+    pub fn is_realtime() -> bool {
+        (META_FLAGS.load(Ordering::Relaxed) & 1) != 0
+    }
+
+    pub fn is_confirmed_bar() -> bool {
+        (META_FLAGS.load(Ordering::Relaxed) & 2) != 0
+    }
+
+    pub fn is_new_bar() -> bool {
+        (META_FLAGS.load(Ordering::Relaxed) & 4) != 0
+    }
+}
+
+/// Pine-class per-bar execution state (`barstate.*`).
+#[allow(dead_code)]
+pub mod barstate {
+    use super::*;
+
+    pub fn is_first(i: usize) -> bool {
+        i == 0
+    }
+
+    pub fn is_last(i: usize, total: usize) -> bool {
+        total > 0 && i + 1 == total
+    }
+
+    pub fn is_realtime(i: usize, total: usize) -> bool {
+        is_last(i, total) && syminfo::is_realtime()
+    }
+
+    pub fn is_history(i: usize, total: usize) -> bool {
+        !is_realtime(i, total)
+    }
+
+    pub fn is_new(i: usize, total: usize) -> bool {
+        is_last(i, total) && syminfo::is_new_bar()
+    }
+
+    pub fn is_confirmed(i: usize, total: usize) -> bool {
+        !is_last(i, total) || syminfo::is_confirmed_bar()
+    }
+
+    pub fn is_last_confirmed_history(i: usize, total: usize) -> bool {
+        if syminfo::is_realtime() {
+            total >= 2 && i + 2 == total
+        } else {
+            is_last(i, total)
+        }
+    }
+}
+
+/// IANA DST-aware exchange calendar & session accessors (`super::time::*`).
+#[allow(dead_code)]
+pub mod time_ctx {
+    use super::*;
+
+    fn civil(bar_index: usize) -> Option<u64> {
+        CIVIL_TIME
+            .lock()
+            .ok()
+            .and_then(|v| v.get(bar_index).copied())
+    }
+
+    pub fn year(bar_index: usize) -> i32 {
+        civil(bar_index).map_or_else(|| super::bar_ymd(bar_index).0, |p| (p >> 48) as i32)
+    }
+
+    pub fn month(bar_index: usize) -> u8 {
+        civil(bar_index).map_or_else(|| super::bar_ymd(bar_index).1, |p| ((p >> 40) & 0xFF) as u8)
+    }
+
+    pub fn day(bar_index: usize) -> u8 {
+        civil(bar_index).map_or_else(|| super::bar_ymd(bar_index).2, |p| ((p >> 32) & 0xFF) as u8)
+    }
+
+    pub fn hour(bar_index: usize) -> u8 {
+        civil(bar_index).map_or_else(|| super::bar_time_hms(bar_index).0, |p| ((p >> 24) & 0xFF) as u8)
+    }
+
+    pub fn minute(bar_index: usize) -> u8 {
+        civil(bar_index).map_or_else(|| super::bar_time_hms(bar_index).1, |p| ((p >> 16) & 0xFF) as u8)
+    }
+
+    pub fn second(bar_index: usize) -> u8 {
+        civil(bar_index).map_or_else(|| super::bar_time_hms(bar_index).2, |p| ((p >> 8) & 0xFF) as u8)
+    }
+
+    pub fn weekday(bar_index: usize) -> u8 {
+        civil(bar_index).map_or(1, |p| (p & 0xFF) as u8)
+    }
+
+    pub fn in_session(bar_index: usize, slot: usize) -> bool {
+        if slot >= 8 {
+            return false;
+        }
+        SESSION_MASKS
+            .lock()
+            .ok()
+            .and_then(|m| m.get(bar_index).copied())
+            .is_some_and(|mask| (mask & (1_u8 << slot)) != 0)
+    }
+
+    pub fn is_session_start(bar_index: usize, slot: usize) -> bool {
+        in_session(bar_index, slot) && (bar_index == 0 || !in_session(bar_index - 1, slot))
+    }
+
+    pub fn is_session_end(bar_index: usize, slot: usize) -> bool {
+        !in_session(bar_index, slot) && bar_index > 0 && in_session(bar_index - 1, slot)
+    }
+}
+
+/// Visible chart viewport range helpers (`super::chart::*`, triggers viewport recalculation).
+#[allow(dead_code)]
+pub mod chart {
+    use super::*;
+
+    pub fn left_visible_bar() -> usize {
+        VIEWPORT_LEFT.load(Ordering::Relaxed) as usize
+    }
+
+    pub fn right_visible_bar() -> usize {
+        VIEWPORT_RIGHT.load(Ordering::Relaxed) as usize
+    }
+
+    pub fn is_visible(bar_index: usize) -> bool {
+        bar_index >= left_visible_bar() && bar_index <= right_visible_bar()
+    }
+}
+
+fn read_secondary_col(slot: usize, col: usize, bar_index: usize) -> f64 {
+    if slot >= 8 {
+        return f64::NAN;
+    }
+    let n = SECONDARY_LEN[slot].load(Ordering::Relaxed) as usize;
+    if bar_index >= n {
+        return f64::NAN;
+    }
+    SECONDARY_DATA
+        .lock()
+        .ok()
+        .and_then(|s| s[slot].get(col * n + bar_index).copied())
+        .unwrap_or(f64::NAN)
+}
+
+#[allow(dead_code)]
+pub fn sec_open(slot: usize, bar_index: usize) -> f64 {
+    read_secondary_col(slot, 0, bar_index)
+}
+#[allow(dead_code)]
+pub fn sec_high(slot: usize, bar_index: usize) -> f64 {
+    read_secondary_col(slot, 1, bar_index)
+}
+#[allow(dead_code)]
+pub fn sec_low(slot: usize, bar_index: usize) -> f64 {
+    read_secondary_col(slot, 2, bar_index)
+}
+#[allow(dead_code)]
+pub fn sec_close(slot: usize, bar_index: usize) -> f64 {
+    read_secondary_col(slot, 3, bar_index)
+}
+#[allow(dead_code)]
+pub fn sec_volume(slot: usize, bar_index: usize) -> f64 {
+    read_secondary_col(slot, 4, bar_index)
+}
+
+/// Returns the full primary-aligned close slice of secondary series `slot` (`0..8`).
+#[allow(dead_code)]
+pub fn sec_close_series(slot: usize) -> Vec<f64> {
+    if slot >= 8 {
+        return Vec::new();
+    }
+    let n = SECONDARY_LEN[slot].load(Ordering::Relaxed) as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    SECONDARY_DATA
+        .lock()
+        .ok()
+        .and_then(|s| s[slot].get(3 * n..4 * n).map(<[f64]>::to_vec))
+        .unwrap_or_default()
+}
+
+/// Per-bar order-flow & microstructure accessors (`super::of::*`, requires `// @require: order_flow`).
+#[allow(dead_code)]
+pub mod of {
+    use super::*;
+
+    fn read_col(col: usize, bar_index: usize) -> f64 {
+        let n = ORDER_FLOW_LEN.load(Ordering::Relaxed) as usize;
+        if bar_index >= n {
+            return f64::NAN;
+        }
+        ORDER_FLOW_DATA
+            .lock()
+            .ok()
+            .and_then(|v| v.get(col * n + bar_index).copied())
+            .unwrap_or(f64::NAN)
+    }
+
+    pub fn buy_vol(bar_index: usize) -> f64 {
+        read_col(0, bar_index)
+    }
+    pub fn sell_vol(bar_index: usize) -> f64 {
+        read_col(1, bar_index)
+    }
+    pub fn delta(bar_index: usize) -> f64 {
+        read_col(2, bar_index)
+    }
+    pub fn trade_count(bar_index: usize) -> f64 {
+        read_col(3, bar_index)
+    }
+    pub fn poc(bar_index: usize) -> f64 {
+        read_col(4, bar_index)
+    }
+
+    fn read_ext(col: usize, bar_index: usize) -> f64 {
+        let n = ORDER_FLOW_EXT_LEN.load(Ordering::Relaxed) as usize;
+        if bar_index >= n {
+            return f64::NAN;
+        }
+        ORDER_FLOW_EXT_DATA
+            .lock()
+            .ok()
+            .and_then(|v| v.get(col * n + bar_index).copied())
+            .unwrap_or(f64::NAN)
+    }
+
+    pub fn min_delta(bar_index: usize) -> f64 {
+        read_ext(0, bar_index)
+    }
+    pub fn max_delta(bar_index: usize) -> f64 {
+        read_ext(1, bar_index)
+    }
+    pub fn vah(bar_index: usize) -> f64 {
+        read_ext(2, bar_index)
+    }
+    pub fn val(bar_index: usize) -> f64 {
+        read_ext(3, bar_index)
+    }
+    pub fn buy_imbalances(bar_index: usize) -> f64 {
+        read_ext(4, bar_index)
+    }
+    pub fn sell_imbalances(bar_index: usize) -> f64 {
+        read_ext(5, bar_index)
+    }
+
+    /// Cumulative Volume Delta across bars `0..len`.
+    pub fn cvd(len: usize) -> Vec<f64> {
+        let mut out = Vec::with_capacity(len);
+        let mut acc = 0.0;
+        for i in 0..len {
+            let d = delta(i);
+            if d.is_finite() {
+                acc += d;
+            }
+            out.push(acc);
+        }
+        out
+    }
+}
+
+/// Live Top-of-Book quote accessors (`super::quote::*`, requires `// @require: quotes`).
+#[allow(dead_code)]
+pub mod quote {
+    use super::*;
+
+    pub fn bid() -> f64 {
+        f64::from_bits(BOOK_BBO[0].load(Ordering::Relaxed))
+    }
+    pub fn bid_qty() -> f64 {
+        f64::from_bits(BOOK_BBO[1].load(Ordering::Relaxed))
+    }
+    pub fn ask() -> f64 {
+        f64::from_bits(BOOK_BBO[2].load(Ordering::Relaxed))
+    }
+    pub fn ask_qty() -> f64 {
+        f64::from_bits(BOOK_BBO[3].load(Ordering::Relaxed))
+    }
+    pub fn mid() -> f64 {
+        (bid() + ask()) * 0.5
+    }
+    pub fn spread() -> f64 {
+        ask() - bid()
+    }
+    pub fn spread_bps() -> f64 {
+        let m = mid();
+        if m.is_finite() && m > 0.0 {
+            (spread() / m) * 10_000.0
+        } else {
+            f64::NAN
+        }
+    }
+    pub fn imbalance() -> f64 {
+        let bq = bid_qty();
+        let aq = ask_qty();
+        let tot = bq + aq;
+        if tot.is_finite() && tot > 0.0 {
+            (bq - aq) / tot
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Live L2 Order Book Depth accessors (`super::book::*`, requires `// @require: depth`).
+#[allow(dead_code)]
+pub mod book {
+    use super::*;
+
+    pub fn levels() -> usize {
+        BOOK_LEVELS.lock().ok().map_or(0, |v| v.len() / 4)
+    }
+
+    pub fn bid_price(level: usize) -> f64 {
+        BOOK_LEVELS
+            .lock()
+            .ok()
+            .and_then(|v| v.get(level * 4).copied())
+            .unwrap_or(f64::NAN)
+    }
+    pub fn bid_qty(level: usize) -> f64 {
+        BOOK_LEVELS
+            .lock()
+            .ok()
+            .and_then(|v| v.get(level * 4 + 1).copied())
+            .unwrap_or(0.0)
+    }
+    pub fn ask_price(level: usize) -> f64 {
+        BOOK_LEVELS
+            .lock()
+            .ok()
+            .and_then(|v| v.get(level * 4 + 2).copied())
+            .unwrap_or(f64::NAN)
+    }
+    pub fn ask_qty(level: usize) -> f64 {
+        BOOK_LEVELS
+            .lock()
+            .ok()
+            .and_then(|v| v.get(level * 4 + 3).copied())
+            .unwrap_or(0.0)
+    }
+
+    pub fn total_bid_depth(max_levels: usize) -> f64 {
+        BOOK_LEVELS.lock().ok().map_or(0.0, |v| {
+            let n = (v.len() / 4).min(max_levels);
+            (0..n).map(|i| v[i * 4 + 1]).filter(|x| x.is_finite()).sum()
+        })
+    }
+
+    pub fn total_ask_depth(max_levels: usize) -> f64 {
+        BOOK_LEVELS.lock().ok().map_or(0.0, |v| {
+            let n = (v.len() / 4).min(max_levels);
+            (0..n).map(|i| v[i * 4 + 3]).filter(|x| x.is_finite()).sum()
+        })
+    }
+
+    pub fn book_imbalance(max_levels: usize) -> f64 {
+        let b = total_bid_depth(max_levels);
+        let a = total_ask_depth(max_levels);
+        let t = b + a;
+        if t > 0.0 { (b - a) / t } else { 0.0 }
+    }
+
+    pub fn microprice() -> f64 {
+        let bp = quote::bid();
+        let bq = quote::bid_qty();
+        let ap = quote::ask();
+        let aq = quote::ask_qty();
+        let tot = bq + aq;
+        if bp.is_finite() && ap.is_finite() && tot > 0.0 {
+            (bp * aq + ap * bq) / tot
+        } else {
+            quote::mid()
+        }
+    }
+
+    pub fn bid_wall_price(max_levels: usize) -> f64 {
+        BOOK_LEVELS.lock().ok().map_or(f64::NAN, |v| {
+            let n = (v.len() / 4).min(max_levels);
+            let mut best_q = -1.0_f64;
+            let mut best_p = f64::NAN;
+            for i in 0..n {
+                let q = v[i * 4 + 1];
+                if q.is_finite() && q > best_q {
+                    best_q = q;
+                    best_p = v[i * 4];
+                }
+            }
+            best_p
+        })
+    }
+
+    pub fn ask_wall_price(max_levels: usize) -> f64 {
+        BOOK_LEVELS.lock().ok().map_or(f64::NAN, |v| {
+            let n = (v.len() / 4).min(max_levels);
+            let mut best_q = -1.0_f64;
+            let mut best_p = f64::NAN;
+            for i in 0..n {
+                let q = v[i * 4 + 3];
+                if q.is_finite() && q > best_q {
+                    best_q = q;
+                    best_p = v[i * 4 + 2];
+                }
+            }
+            best_p
+        })
+    }
+}
+
+/// Per-bar Open Interest accessors (`super::oi::*`, requires `// @require: open_interest`).
+#[allow(dead_code)]
+pub mod oi {
+    use super::*;
+
+    fn read_col(col: usize, bar_index: usize) -> f64 {
+        let n = OI_LEN.load(Ordering::Relaxed) as usize;
+        if bar_index >= n {
+            return f64::NAN;
+        }
+        OI_DATA
+            .lock()
+            .ok()
+            .and_then(|v| v.get(col * n + bar_index).copied())
+            .unwrap_or(f64::NAN)
+    }
+
+    pub fn open(bar_index: usize) -> f64 {
+        read_col(0, bar_index)
+    }
+    pub fn high(bar_index: usize) -> f64 {
+        read_col(1, bar_index)
+    }
+    pub fn low(bar_index: usize) -> f64 {
+        read_col(2, bar_index)
+    }
+    pub fn close(bar_index: usize) -> f64 {
+        read_col(3, bar_index)
+    }
+    pub fn delta(bar_index: usize) -> f64 {
+        if bar_index == 0 {
+            0.0
+        } else {
+            close(bar_index) - close(bar_index - 1)
+        }
+    }
+    pub fn pct_change(bar_index: usize) -> f64 {
+        if bar_index == 0 {
+            0.0
+        } else {
+            let prev = close(bar_index - 1);
+            if prev.is_finite() && prev != 0.0 {
+                ((close(bar_index) - prev) / prev) * 100.0
+            } else {
+                0.0
+            }
+        }
+    }
+    pub fn notional_usd(bar_index: usize, price: f64) -> f64 {
+        close(bar_index) * price
+    }
+}
+
+/// Per-bar multi-venue liquidation accessors (`super::liq::*`, requires `// @require: liquidations`).
+#[allow(dead_code)]
+pub mod liq {
+    use super::*;
+
+    fn read_col(slot: usize, col: usize, bar_index: usize) -> f64 {
+        if slot >= 8 {
+            return 0.0;
+        }
+        let n = LIQ_LEN[slot].load(Ordering::Relaxed) as usize;
+        if bar_index >= n {
+            return 0.0;
+        }
+        LIQ_DATA
+            .lock()
+            .ok()
+            .and_then(|d| d[slot].get(col * n + bar_index).copied())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    }
+
+    fn find_slot(venue: &str) -> Option<usize> {
+        let count = venue_count();
+        let names = LIQ_NAMES.lock().ok()?;
+        (0..count).find(|&s| names[s].eq_ignore_ascii_case(venue))
+    }
+
+    /// Number of constituent liquidation venues available on the active feed (`0..=8`).
+    pub fn venue_count() -> usize {
+        (LIQ_VENUE_COUNT.load(Ordering::Relaxed) as usize).min(8)
+    }
+
+    /// Identifier of constituent venue `slot` (`0..venue_count()`).
+    pub fn venue_name(slot: usize) -> String {
+        if slot >= 8 {
+            return String::new();
+        }
+        LIQ_NAMES
+            .lock()
+            .ok()
+            .map(|n| n[slot].clone())
+            .unwrap_or_default()
+    }
+
+    pub fn venue_long_usd(slot: usize, bar_index: usize) -> f64 {
+        read_col(slot, 0, bar_index)
+    }
+
+    pub fn venue_short_usd(slot: usize, bar_index: usize) -> f64 {
+        read_col(slot, 1, bar_index)
+    }
+
+    pub fn venue_long_contracts(slot: usize, bar_index: usize) -> f64 {
+        read_col(slot, 2, bar_index)
+    }
+
+    pub fn venue_short_contracts(slot: usize, bar_index: usize) -> f64 {
+        read_col(slot, 3, bar_index)
+    }
+
+    pub fn exchange_long_usd(venue: &str, bar_index: usize) -> f64 {
+        find_slot(venue).map_or(0.0, |s| venue_long_usd(s, bar_index))
+    }
+
+    pub fn exchange_short_usd(venue: &str, bar_index: usize) -> f64 {
+        find_slot(venue).map_or(0.0, |s| venue_short_usd(s, bar_index))
+    }
+
+    pub fn exchange_long_contracts(venue: &str, bar_index: usize) -> f64 {
+        find_slot(venue).map_or(0.0, |s| venue_long_contracts(s, bar_index))
+    }
+
+    pub fn exchange_short_contracts(venue: &str, bar_index: usize) -> f64 {
+        find_slot(venue).map_or(0.0, |s| venue_short_contracts(s, bar_index))
+    }
+
+    pub fn total_long_usd(bar_index: usize) -> f64 {
+        (0..venue_count()).map(|s| venue_long_usd(s, bar_index)).sum()
+    }
+
+    pub fn total_short_usd(bar_index: usize) -> f64 {
+        (0..venue_count()).map(|s| venue_short_usd(s, bar_index)).sum()
+    }
+
+    /// Net forced-order delta (`total_short_usd - total_long_usd`).
+    pub fn net_usd(bar_index: usize) -> f64 {
+        total_short_usd(bar_index) - total_long_usd(bar_index)
+    }
+}
+
+/// Backtesting strategy order intent helpers (`super::strategy::*`).
+#[allow(dead_code)]
+pub mod strategy {
+    use super::*;
+
+    pub fn entry(bar_index: usize, id: &str, is_long: bool, qty: f64) {
+        entry_limit(bar_index, id, is_long, qty, f64::NAN);
+    }
+
+    pub fn entry_limit(bar_index: usize, id: &str, is_long: bool, qty: f64, limit_price: f64) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        let bytes = id.as_bytes();
+        let len = bytes.len().min(64);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 24 + len <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_ENTRY);
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.push(if is_long { 0 } else { 1 });
+            buf.extend_from_slice(&qty.to_le_bytes());
+            buf.extend_from_slice(&limit_price.to_le_bytes());
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&bytes[..len]);
+        }
+    }
+
+    pub fn exit(
+        bar_index: usize,
+        id: &str,
+        from_entry: &str,
+        profit_price: f64,
+        loss_price: f64,
+    ) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        let id_b = id.as_bytes();
+        let id_len = id_b.len().min(64);
+        let from_b = from_entry.as_bytes();
+        let from_len = from_b.len().min(64);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 25 + id_len + from_len <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_EXIT);
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&profit_price.to_le_bytes());
+            buf.extend_from_slice(&loss_price.to_le_bytes());
+            buf.extend_from_slice(&(id_len as u16).to_le_bytes());
+            buf.extend_from_slice(&id_b[..id_len]);
+            buf.extend_from_slice(&(from_len as u16).to_le_bytes());
+            buf.extend_from_slice(&from_b[..from_len]);
+        }
+    }
+
+    pub fn close(bar_index: usize, id: &str) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        let bytes = id.as_bytes();
+        let len = bytes.len().min(64);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 7 + len <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_CLOSE);
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&bytes[..len]);
+        }
+    }
+
+    pub fn close_all(bar_index: usize) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 5 <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_CLOSE_ALL);
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+}
+
+/// Emits a deduplicated semantic alert event routed to Aeris's notification center & toaster.
+#[allow(dead_code)]
+pub fn emit_alert(bar_index: usize, condition_id: &str, message: &str, frequency: u8) {
+    let Ok(idx) = u32::try_from(bar_index) else {
+        return;
+    };
+    let cid = condition_id.as_bytes();
+    let cid_len = cid.len().min(64);
+    if cid_len == 0 {
+        return;
+    }
+    let msg = message.as_bytes();
+    let msg_len = msg.len().min(256);
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        if buf.len() + 10 + cid_len + msg_len > MAX_SCENE_BYTES {
+            return;
+        }
+        buf.push(OP_ALERT);
+        buf.extend_from_slice(&idx.to_le_bytes());
+        buf.push(frequency);
+        buf.extend_from_slice(&(cid_len as u16).to_le_bytes());
+        buf.extend_from_slice(&cid[..cid_len]);
+        buf.extend_from_slice(&(msg_len as u16).to_le_bytes());
+        buf.extend_from_slice(&msg[..msg_len]);
+    }
+}
+
+fn push_log(level: u8, message: &str) {
+    let bytes = message.as_bytes();
+    let len = bytes.len().min(256);
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        if buf.len() + 4 + len > MAX_SCENE_BYTES {
+            return;
+        }
+        buf.push(OP_LOG);
+        buf.push(level);
+        buf.extend_from_slice(&(len as u16).to_le_bytes());
+        buf.extend_from_slice(&bytes[..len]);
+    }
+}
+
+#[allow(dead_code)]
+pub fn log_info(message: &str) {
+    push_log(0, message);
+}
+
+#[allow(dead_code)]
+pub fn log_warn(message: &str) {
+    push_log(1, message);
+}
+
+#[allow(dead_code)]
+pub fn log_error(message: &str) {
+    push_log(2, message);
+}
+
+/// Built-in Technical Analysis standard library (`super::ta::*`).
+#[allow(dead_code)]
+pub mod ta {
+    pub fn sma(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n == 0 {
+            return out;
+        }
+        let mut sum = 0.0;
+        let mut bad = 0usize;
+        for i in 0..n {
+            let v = src[i];
+            if v.is_finite() {
+                sum += v;
+            } else {
+                bad += 1;
+            }
+            if i >= period {
+                let old = src[i - period];
+                if old.is_finite() {
+                    sum -= old;
+                } else {
+                    bad = bad.saturating_sub(1);
+                }
+            }
+            if i + 1 >= period && bad == 0 {
+                out[i] = sum / (period as f64);
+            }
+        }
+        out
+    }
+
+    pub fn ema(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n == 0 {
+            return out;
+        }
+        let alpha = 2.0 / ((period as f64) + 1.0);
+        let mut prev = f64::NAN;
+        let mut seed_sum = 0.0;
+        let mut seed_cnt = 0usize;
+        for i in 0..n {
+            let v = src[i];
+            if !v.is_finite() {
+                continue;
+            }
+            if !prev.is_finite() {
+                seed_sum += v;
+                seed_cnt += 1;
+                if seed_cnt == period {
+                    prev = seed_sum / (period as f64);
+                    out[i] = prev;
+                }
+            } else {
+                prev = alpha * v + (1.0 - alpha) * prev;
+                out[i] = prev;
+            }
+        }
+        out
+    }
+
+    /// Wilder's smoothing (Pine `ta.rma`).
+    pub fn rma(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n == 0 {
+            return out;
+        }
+        let alpha = 1.0 / (period as f64);
+        let mut prev = f64::NAN;
+        let mut seed_sum = 0.0;
+        let mut seed_cnt = 0usize;
+        for i in 0..n {
+            let v = src[i];
+            if !v.is_finite() {
+                continue;
+            }
+            if !prev.is_finite() {
+                seed_sum += v;
+                seed_cnt += 1;
+                if seed_cnt == period {
+                    prev = seed_sum / (period as f64);
+                    out[i] = prev;
+                }
+            } else {
+                prev = alpha * v + (1.0 - alpha) * prev;
+                out[i] = prev;
+            }
+        }
+        out
+    }
+
+    pub fn wma(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period {
+            return out;
+        }
+        let denom = ((period * (period + 1)) / 2) as f64;
+        for i in (period - 1)..n {
+            let mut sum = 0.0;
+            let mut ok = true;
+            for k in 0..period {
+                let v = src[i + 1 - period + k];
+                if !v.is_finite() {
+                    ok = false;
+                    break;
+                }
+                sum += v * ((k + 1) as f64);
+            }
+            if ok {
+                out[i] = sum / denom;
+            }
+        }
+        out
+    }
+
+    pub fn vwma(src: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len().min(volume.len());
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period {
+            return out;
+        }
+        for i in (period - 1)..n {
+            let mut pv = 0.0;
+            let mut vsum = 0.0;
+            for j in (i + 1 - period)..=i {
+                if src[j].is_finite() && volume[j].is_finite() {
+                    pv += src[j] * volume[j];
+                    vsum += volume[j];
+                }
+            }
+            if vsum > 0.0 {
+                out[i] = pv / vsum;
+            }
+        }
+        out
+    }
+
+    pub fn hma(src: &[f64], period: usize) -> Vec<f64> {
+        if period <= 1 {
+            return src.to_vec();
+        }
+        let half = (period / 2).max(1);
+        let sqrt_p = (period as f64).sqrt().round().max(1.0) as usize;
+        let w1 = wma(src, half);
+        let w2 = wma(src, period);
+        let diff: Vec<f64> = w1
+            .iter()
+            .zip(w2.iter())
+            .map(|(&a, &b)| 2.0 * a - b)
+            .collect();
+        wma(&diff, sqrt_p)
+    }
+
+    pub fn vwap(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
+        let n = high.len().min(low.len()).min(close.len()).min(volume.len());
+        let mut out = vec![f64::NAN; n];
+        let mut pv = 0.0;
+        let mut vsum = 0.0;
+        for i in 0..n {
+            let tp = (high[i] + low[i] + close[i]) / 3.0;
+            if tp.is_finite() && volume[i].is_finite() && volume[i] >= 0.0 {
+                pv += tp * volume[i];
+                vsum += volume[i];
+            }
+            if vsum > 0.0 {
+                out[i] = pv / vsum;
+            }
+        }
+        out
+    }
+
+    /// Daily-resetting session VWAP using UTC calendar day boundaries (`super::is_new_day`).
+    pub fn session_vwap(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
+        let n = high.len().min(low.len()).min(close.len()).min(volume.len());
+        let mut out = vec![f64::NAN; n];
+        let mut pv = 0.0;
+        let mut vsum = 0.0;
+        for i in 0..n {
+            if super::is_new_day(i) {
+                pv = 0.0;
+                vsum = 0.0;
+            }
+            let tp = (high[i] + low[i] + close[i]) / 3.0;
+            if tp.is_finite() && volume[i].is_finite() && volume[i] >= 0.0 {
+                pv += tp * volume[i];
+                vsum += volume[i];
+            }
+            if vsum > 0.0 {
+                out[i] = pv / vsum;
+            }
+        }
+        out
+    }
+
+    pub fn tr(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
+        let n = high.len().min(low.len()).min(close.len());
+        let mut out = vec![f64::NAN; n];
+        for i in 0..n {
+            let hl = high[i] - low[i];
+            if i == 0 || !close[i - 1].is_finite() {
+                out[i] = hl;
+            } else {
+                let hc = (high[i] - close[i - 1]).abs();
+                let lc = (low[i] - close[i - 1]).abs();
+                out[i] = hl.max(hc).max(lc);
+            }
+        }
+        out
+    }
+
+    pub fn atr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+        let true_range = tr(high, low, close);
+        rma(&true_range, period)
+    }
+
+    pub fn variance(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period {
+            return out;
+        }
+        let mean = sma(src, period);
+        for i in (period - 1)..n {
+            let m = mean[i];
+            if !m.is_finite() {
+                continue;
+            }
+            let mut acc = 0.0;
+            for j in (i + 1 - period)..=i {
+                let d = src[j] - m;
+                acc += d * d;
+            }
+            out[i] = acc / (period as f64);
+        }
+        out
+    }
+
+    pub fn stdev(src: &[f64], period: usize) -> Vec<f64> {
+        variance(src, period)
+            .into_iter()
+            .map(|v| if v.is_finite() { v.max(0.0).sqrt() } else { f64::NAN })
+            .collect()
+    }
+
+    /// Bollinger Bands: returns `(upper, middle, lower)`.
+    pub fn bb(src: &[f64], period: usize, mult: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mid = sma(src, period);
+        let sd = stdev(src, period);
+        let upper: Vec<f64> = mid.iter().zip(&sd).map(|(&m, &s)| m + mult * s).collect();
+        let lower: Vec<f64> = mid.iter().zip(&sd).map(|(&m, &s)| m - mult * s).collect();
+        (upper, mid, lower)
+    }
+
+    /// Keltner Channels: returns `(upper, middle, lower)`.
+    pub fn kc(
+        high: &[f64],
+        low: &[f64],
+        close: &[f64],
+        period: usize,
+        mult: f64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let mid = ema(close, period);
+        let a = atr(high, low, close, period);
+        let upper: Vec<f64> = mid.iter().zip(&a).map(|(&m, &v)| m + mult * v).collect();
+        let lower: Vec<f64> = mid.iter().zip(&a).map(|(&m, &v)| m - mult * v).collect();
+        (upper, mid, lower)
+    }
+
+    /// Donchian Channels: returns `(upper, middle, lower)`.
+    pub fn dc(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let upper = highest(high, period);
+        let lower = lowest(low, period);
+        let mid: Vec<f64> = upper
+            .iter()
+            .zip(&lower)
+            .map(|(&u, &l)| (u + l) * 0.5)
+            .collect();
+        (upper, mid, lower)
+    }
+
+    pub fn rsi(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n <= period {
+            return out;
+        }
+        let mut gains = vec![0.0; n];
+        let mut losses = vec![0.0; n];
+        for i in 1..n {
+            let d = src[i] - src[i - 1];
+            if d.is_finite() {
+                if d > 0.0 {
+                    gains[i] = d;
+                } else {
+                    losses[i] = -d;
+                }
+            }
+        }
+        let avg_gain = rma(&gains[1..], period);
+        let avg_loss = rma(&losses[1..], period);
+        for i in 0..avg_gain.len() {
+            let g = avg_gain[i];
+            let l = avg_loss[i];
+            if g.is_finite() && l.is_finite() {
+                out[i + 1] = if l == 0.0 {
+                    if g == 0.0 { 50.0 } else { 100.0 }
+                } else {
+                    100.0 - (100.0 / (1.0 + g / l))
+                };
+            }
+        }
+        out
+    }
+
+    /// MACD: returns `(macd_line, signal_line, histogram)`.
+    pub fn macd(
+        src: &[f64],
+        fast: usize,
+        slow: usize,
+        signal: usize,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let f = ema(src, fast);
+        let s = ema(src, slow);
+        let line: Vec<f64> = f.iter().zip(&s).map(|(&a, &b)| a - b).collect();
+        let sig = ema(&line, signal);
+        let hist: Vec<f64> = line.iter().zip(&sig).map(|(&a, &b)| a - b).collect();
+        (line, sig, hist)
+    }
+
+    /// Stochastic oscillator: returns `(%K, %D)`.
+    pub fn stoch(
+        high: &[f64],
+        low: &[f64],
+        close: &[f64],
+        k_period: usize,
+        d_period: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let n = high.len().min(low.len()).min(close.len());
+        let hh = highest(high, k_period);
+        let ll = lowest(low, k_period);
+        let mut k = vec![f64::NAN; n];
+        for i in 0..n {
+            let range = hh[i] - ll[i];
+            if range.is_finite() && range > 0.0 && close[i].is_finite() {
+                k[i] = 100.0 * (close[i] - ll[i]) / range;
+            }
+        }
+        let d = sma(&k, d_period);
+        (k, d)
+    }
+
+    /// Directional Movement Index: returns `(adx, plus_di, minus_di)`.
+    pub fn dmi(
+        high: &[f64],
+        low: &[f64],
+        close: &[f64],
+        di_len: usize,
+        adx_len: usize,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let n = high.len().min(low.len()).min(close.len());
+        let mut plus_dm = vec![0.0; n];
+        let mut minus_dm = vec![0.0; n];
+        for i in 1..n {
+            let up = high[i] - high[i - 1];
+            let down = low[i - 1] - low[i];
+            if up > down && up > 0.0 {
+                plus_dm[i] = up;
+            }
+            if down > up && down > 0.0 {
+                minus_dm[i] = down;
+            }
+        }
+        let tr_s = rma(&tr(high, low, close), di_len);
+        let p_s = rma(&plus_dm, di_len);
+        let m_s = rma(&minus_dm, di_len);
+        let mut pdi = vec![f64::NAN; n];
+        let mut mdi = vec![f64::NAN; n];
+        let mut dx = vec![f64::NAN; n];
+        for i in 0..n {
+            if tr_s[i].is_finite() && tr_s[i] > 0.0 {
+                pdi[i] = 100.0 * p_s[i] / tr_s[i];
+                mdi[i] = 100.0 * m_s[i] / tr_s[i];
+                let sum = pdi[i] + mdi[i];
+                if sum > 0.0 {
+                    dx[i] = 100.0 * (pdi[i] - mdi[i]).abs() / sum;
+                }
+            }
+        }
+        let adx = rma(&dx, adx_len);
+        (adx, pdi, mdi)
+    }
+
+    pub fn roc(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 {
+            return out;
+        }
+        for i in period..n {
+            let prev = src[i - period];
+            if prev.is_finite() && prev != 0.0 && src[i].is_finite() {
+                out[i] = 100.0 * (src[i] - prev) / prev;
+            }
+        }
+        out
+    }
+
+    pub fn mom(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 {
+            return out;
+        }
+        for i in period..n {
+            out[i] = src[i] - src[i - period];
+        }
+        out
+    }
+
+    pub fn cci(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+        let n = high.len().min(low.len()).min(close.len());
+        let tp: Vec<f64> = (0..n).map(|i| (high[i] + low[i] + close[i]) / 3.0).collect();
+        let mean = sma(&tp, period);
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period {
+            return out;
+        }
+        for i in (period - 1)..n {
+            let m = mean[i];
+            if !m.is_finite() {
+                continue;
+            }
+            let mut md = 0.0;
+            for j in (i + 1 - period)..=i {
+                md += (tp[j] - m).abs();
+            }
+            md /= period as f64;
+            if md > 0.0 {
+                out[i] = (tp[i] - m) / (0.015 * md);
+            }
+        }
+        out
+    }
+
+    pub fn highest(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n == 0 {
+            return out;
+        }
+        for i in (period - 1).min(n)..n {
+            let mut best = f64::NEG_INFINITY;
+            for j in (i + 1 - period)..=i {
+                if src[j].is_finite() && src[j] > best {
+                    best = src[j];
+                }
+            }
+            if best.is_finite() {
+                out[i] = best;
+            }
+        }
+        out
+    }
+
+    pub fn lowest(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n == 0 {
+            return out;
+        }
+        for i in (period - 1).min(n)..n {
+            let mut best = f64::INFINITY;
+            for j in (i + 1 - period)..=i {
+                if src[j].is_finite() && src[j] < best {
+                    best = src[j];
+                }
+            }
+            if best.is_finite() {
+                out[i] = best;
+            }
+        }
+        out
+    }
+
+    /// Bar offset `<= 0` to the highest value in `src[i+1-period..=i]` (matches Pine `ta.highestbars`).
+    pub fn highestbars(src: &[f64], bar_index: usize, period: usize) -> isize {
+        if period == 0 || bar_index >= src.len() {
+            return 0;
+        }
+        let start = bar_index.saturating_sub(period - 1);
+        let mut best_val = f64::NEG_INFINITY;
+        let mut best_idx = bar_index;
+        for j in start..=bar_index {
+            if src[j].is_finite() && src[j] >= best_val {
+                best_val = src[j];
+                best_idx = j;
+            }
+        }
+        (best_idx as isize) - (bar_index as isize)
+    }
+
+    /// Bar offset `<= 0` to the lowest value in `src[i+1-period..=i]` (matches Pine `ta.lowestbars`).
+    pub fn lowestbars(src: &[f64], bar_index: usize, period: usize) -> isize {
+        if period == 0 || bar_index >= src.len() {
+            return 0;
+        }
+        let start = bar_index.saturating_sub(period - 1);
+        let mut best_val = f64::INFINITY;
+        let mut best_idx = bar_index;
+        for j in start..=bar_index {
+            if src[j].is_finite() && src[j] <= best_val {
+                best_val = src[j];
+                best_idx = j;
+            }
+        }
+        (best_idx as isize) - (bar_index as isize)
+    }
+
+    /// Pivot high confirmed at `bar_index` (pivot bar is `bar_index - right`).
+    pub fn pivothigh(src: &[f64], bar_index: usize, left: usize, right: usize) -> Option<f64> {
+        if bar_index < left + right || bar_index >= src.len() {
+            return None;
+        }
+        let p = bar_index - right;
+        let pv = src[p];
+        if !pv.is_finite() {
+            return None;
+        }
+        for j in (p - left)..p {
+            if src[j] > pv {
+                return None;
+            }
+        }
+        for j in (p + 1)..=bar_index {
+            if src[j] >= pv {
+                return None;
+            }
+        }
+        Some(pv)
+    }
+
+    /// Pivot low confirmed at `bar_index` (pivot bar is `bar_index - right`).
+    pub fn pivotlow(src: &[f64], bar_index: usize, left: usize, right: usize) -> Option<f64> {
+        if bar_index < left + right || bar_index >= src.len() {
+            return None;
+        }
+        let p = bar_index - right;
+        let pv = src[p];
+        if !pv.is_finite() {
+            return None;
+        }
+        for j in (p - left)..p {
+            if src[j] < pv {
+                return None;
+            }
+        }
+        for j in (p + 1)..=bar_index {
+            if src[j] <= pv {
+                return None;
+            }
+        }
+        Some(pv)
+    }
+
+    pub fn crossover(a: &[f64], b: &[f64], i: usize) -> bool {
+        i > 0 && i < a.len() && i < b.len() && a[i] > b[i] && a[i - 1] <= b[i - 1]
+    }
+
+    pub fn crossunder(a: &[f64], b: &[f64], i: usize) -> bool {
+        i > 0 && i < a.len() && i < b.len() && a[i] < b[i] && a[i - 1] >= b[i - 1]
+    }
+
+    pub fn rising(src: &[f64], i: usize, len: usize) -> bool {
+        if len == 0 || i < len || i >= src.len() {
+            return false;
+        }
+        let cur = src[i];
+        cur.is_finite() && ((i - len)..i).all(|j| src[j].is_finite() && cur > src[j])
+    }
+
+    pub fn falling(src: &[f64], i: usize, len: usize) -> bool {
+        if len == 0 || i < len || i >= src.len() {
+            return false;
+        }
+        let cur = src[i];
+        cur.is_finite() && ((i - len)..i).all(|j| src[j].is_finite() && cur < src[j])
+    }
+
+    pub fn cum(src: &[f64]) -> Vec<f64> {
+        let mut out = Vec::with_capacity(src.len());
+        let mut acc = 0.0;
+        for &v in src {
+            if v.is_finite() {
+                acc += v;
+            }
+            out.push(acc);
+        }
+        out
+    }
+
+    pub fn change(src: &[f64], i: usize, len: usize) -> f64 {
+        if i >= len && i < src.len() {
+            src[i] - src[i - len]
+        } else {
+            f64::NAN
+        }
+    }
+
+    pub fn linreg(src: &[f64], period: usize, offset: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period < 2 || n < period {
+            return out;
+        }
+        let p = period as f64;
+        let sum_x = p * (p - 1.0) * 0.5;
+        let sum_xx = p * (p - 1.0) * (2.0 * p - 1.0) / 6.0;
+        let denom = p * sum_xx - sum_x * sum_x;
+        let eval_x = (period.saturating_sub(1 + offset)) as f64;
+        for i in (period - 1)..n {
+            let mut sum_y = 0.0;
+            let mut sum_xy = 0.0;
+            let mut ok = true;
+            for k in 0..period {
+                let y = src[i + 1 - period + k];
+                if !y.is_finite() {
+                    ok = false;
+                    break;
+                }
+                sum_y += y;
+                sum_xy += (k as f64) * y;
+            }
+            if ok && denom != 0.0 {
+                let slope = (p * sum_xy - sum_x * sum_y) / denom;
+                let intercept = (sum_y - slope * sum_x) / p;
+                out[i] = intercept + slope * eval_x;
+            }
+        }
+        out
+    }
+
+    pub fn nz(v: f64, replacement: f64) -> f64 {
+        if v.is_finite() { v } else { replacement }
+    }
+
+    pub fn na(v: f64) -> bool {
+        !v.is_finite()
+    }
+
+    pub fn fixnan(src: &[f64]) -> Vec<f64> {
+        let mut out = Vec::with_capacity(src.len());
+        let mut last = f64::NAN;
+        for &v in src {
+            if v.is_finite() {
+                last = v;
+            }
+            out.push(last);
+        }
+        out
+    }
+
+    pub fn shift(src: &[f64], bars_back: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        for i in bars_back..n {
+            out[i] = src[i - bars_back];
+        }
+        out
+    }
+
+    pub fn cross(a: &[f64], b: &[f64], i: usize) -> bool {
+        crossover(a, b, i) || crossunder(a, b, i)
+    }
+
+    pub fn barssince(cond: &[bool]) -> Vec<f64> {
+        let mut out = vec![f64::NAN; cond.len()];
+        let mut count = 0usize;
+        let mut seen = false;
+        for (i, &c) in cond.iter().enumerate() {
+            if c {
+                seen = true;
+                count = 0;
+                out[i] = 0.0;
+            } else if seen {
+                count += 1;
+                out[i] = count as f64;
+            }
+        }
+        out
+    }
+
+    pub fn valuewhen(cond: &[bool], src: &[f64], occurrence: usize) -> Vec<f64> {
+        let n = cond.len().min(src.len());
+        let mut out = vec![f64::NAN; n];
+        let mut ring = Vec::with_capacity(16);
+        for i in 0..n {
+            if cond[i] && src[i].is_finite() {
+                ring.push(src[i]);
+            }
+            if ring.len() > occurrence {
+                out[i] = ring[ring.len() - 1 - occurrence];
+            }
+        }
+        out
+    }
+
+    /// SuperTrend: returns `(supertrend, direction)` where `direction < 0.0` is bullish, `> 0.0` is bearish.
+    pub fn supertrend(
+        high: &[f64],
+        low: &[f64],
+        close: &[f64],
+        factor: f64,
+        atr_period: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let n = high.len().min(low.len()).min(close.len());
+        let a = atr(high, low, close, atr_period);
+        let mut st = vec![f64::NAN; n];
+        let mut dir = vec![1.0_f64; n];
+        let mut upper = f64::NAN;
+        let mut lower = f64::NAN;
+        for i in 0..n {
+            if !a[i].is_finite() || !close[i].is_finite() {
+                continue;
+            }
+            let hl2 = 0.5 * (high[i] + low[i]);
+            let basic_u = hl2 + factor * a[i];
+            let basic_l = hl2 - factor * a[i];
+            upper = if upper.is_finite() && (basic_u < upper || (i > 0 && close[i - 1] > upper)) {
+                basic_u
+            } else if upper.is_finite() {
+                upper
+            } else {
+                basic_u
+            };
+            lower = if lower.is_finite() && (basic_l > lower || (i > 0 && close[i - 1] < lower)) {
+                basic_l
+            } else if lower.is_finite() {
+                lower
+            } else {
+                basic_l
+            };
+            let prev_dir = if i > 0 { dir[i - 1] } else { 1.0 };
+            let next_dir = if prev_dir < 0.0 && close[i] < lower {
+                1.0
+            } else if prev_dir > 0.0 && close[i] > upper {
+                -1.0
+            } else {
+                prev_dir
+            };
+            dir[i] = next_dir;
+            st[i] = if next_dir < 0.0 { lower } else { upper };
+        }
+        (st, dir)
+    }
+
+    pub fn dema(src: &[f64], period: usize) -> Vec<f64> {
+        let e1 = ema(src, period);
+        let e2 = ema(&e1, period);
+        e1.iter().zip(&e2).map(|(&a, &b)| 2.0 * a - b).collect()
+    }
+
+    pub fn tema(src: &[f64], period: usize) -> Vec<f64> {
+        let e1 = ema(src, period);
+        let e2 = ema(&e1, period);
+        let e3 = ema(&e2, period);
+        (0..src.len())
+            .map(|i| 3.0 * (e1[i] - e2[i]) + e3[i])
+            .collect()
+    }
+
+    pub fn zlema(src: &[f64], period: usize) -> Vec<f64> {
+        let lag = (period.saturating_sub(1)) / 2;
+        let n = src.len();
+        let mut adj = vec![f64::NAN; n];
+        for i in lag..n {
+            adj[i] = src[i] + (src[i] - src[i - lag]);
+        }
+        ema(&adj, period)
+    }
+
+    pub fn kama(src: &[f64], period: usize, fast: usize, slow: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n <= period {
+            return out;
+        }
+        let fast_sc = 2.0 / ((fast.max(1) as f64) + 1.0);
+        let slow_sc = 2.0 / ((slow.max(2) as f64) + 1.0);
+        let mut prev = src[period - 1];
+        out[period - 1] = prev;
+        for i in period..n {
+            let change = (src[i] - src[i - period]).abs();
+            let mut vol = 0.0;
+            for j in (i + 1 - period)..=i {
+                vol += (src[j] - src[j - 1]).abs();
+            }
+            let er = if vol > 0.0 { change / vol } else { 0.0 };
+            let sc = (er * (fast_sc - slow_sc) + slow_sc).powi(2);
+            if prev.is_finite() && src[i].is_finite() {
+                prev += sc * (src[i] - prev);
+                out[i] = prev;
+            }
+        }
+        out
+    }
+
+    pub fn alma(src: &[f64], period: usize, offset: f64, sigma: f64) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period || sigma <= 0.0 {
+            return out;
+        }
+        let m = offset * ((period - 1) as f64);
+        let s = (period as f64) / sigma;
+        let mut weights = vec![0.0; period];
+        let mut wsum = 0.0;
+        for (k, w) in weights.iter_mut().enumerate() {
+            let d = (k as f64) - m;
+            *w = (-(d * d) / (2.0 * s * s)).exp();
+            wsum += *w;
+        }
+        if wsum <= 0.0 {
+            return out;
+        }
+        for i in (period - 1)..n {
+            let mut acc = 0.0;
+            let mut ok = true;
+            for k in 0..period {
+                let v = src[i + 1 - period + k];
+                if !v.is_finite() {
+                    ok = false;
+                    break;
+                }
+                acc += v * weights[k];
+            }
+            if ok {
+                out[i] = acc / wsum;
+            }
+        }
+        out
+    }
+
+    pub fn swma(src: &[f64]) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        for i in 3..n {
+            out[i] = (src[i - 3] + 2.0 * src[i - 2] + 2.0 * src[i - 1] + src[i]) / 6.0;
+        }
+        out
+    }
+
+    pub fn mcginley(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        let p = (period.max(1)) as f64;
+        let mut prev = f64::NAN;
+        for i in 0..n {
+            let c = src[i];
+            if !c.is_finite() {
+                continue;
+            }
+            if !prev.is_finite() || prev <= 0.0 {
+                prev = c;
+            } else {
+                let ratio = (c / prev).max(0.01);
+                prev += (c - prev) / (p * ratio.powi(4)).max(1.0);
+            }
+            out[i] = prev;
+        }
+        out
+    }
+
+    pub fn obv(close: &[f64], volume: &[f64]) -> Vec<f64> {
+        let n = close.len().min(volume.len());
+        let mut out = vec![0.0; n];
+        for i in 1..n {
+            let delta = if close[i] > close[i - 1] {
+                volume[i]
+            } else if close[i] < close[i - 1] {
+                -volume[i]
+            } else {
+                0.0
+            };
+            out[i] = out[i - 1] + if delta.is_finite() { delta } else { 0.0 };
+        }
+        out
+    }
+
+    pub fn mfi(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
+        let n = high.len().min(low.len()).min(close.len()).min(volume.len());
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n <= period {
+            return out;
+        }
+        let tp: Vec<f64> = (0..n).map(|i| (high[i] + low[i] + close[i]) / 3.0).collect();
+        let mf: Vec<f64> = (0..n).map(|i| tp[i] * volume[i]).collect();
+        for i in period..n {
+            let mut pos = 0.0;
+            let mut neg = 0.0;
+            for j in (i + 1 - period)..=i {
+                if tp[j] > tp[j - 1] {
+                    pos += mf[j];
+                } else if tp[j] < tp[j - 1] {
+                    neg += mf[j];
+                }
+            }
+            out[i] = if neg == 0.0 { 100.0 } else { 100.0 - 100.0 / (1.0 + pos / neg) };
+        }
+        out
+    }
+
+    pub fn cmf(high: &[f64], low: &[f64], close: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
+        let n = high.len().min(low.len()).min(close.len()).min(volume.len());
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period {
+            return out;
+        }
+        for i in (period - 1)..n {
+            let mut mfv = 0.0;
+            let mut vs = 0.0;
+            for j in (i + 1 - period)..=i {
+                let r = high[j] - low[j];
+                let mfm = if r > 0.0 {
+                    ((close[j] - low[j]) - (high[j] - close[j])) / r
+                } else {
+                    0.0
+                };
+                mfv += mfm * volume[j];
+                vs += volume[j];
+            }
+            if vs > 0.0 {
+                out[i] = mfv / vs;
+            }
+        }
+        out
+    }
+
+    pub fn wpr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
+        let n = high.len().min(low.len()).min(close.len());
+        let hh = highest(high, period);
+        let ll = lowest(low, period);
+        (0..n)
+            .map(|i| {
+                let r = hh[i] - ll[i];
+                if r.is_finite() && r > 0.0 {
+                    -100.0 * (hh[i] - close[i]) / r
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    }
+
+    pub fn stochrsi(
+        src: &[f64],
+        rsi_len: usize,
+        stoch_len: usize,
+        k_smooth: usize,
+        d_smooth: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let r = rsi(src, rsi_len);
+        let (k_raw, _) = stoch(&r, &r, &r, stoch_len, 1);
+        let k = sma(&k_raw, k_smooth.max(1));
+        let d = sma(&k, d_smooth.max(1));
+        (k, d)
+    }
+
+    pub fn tsi(src: &[f64], long_len: usize, short_len: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut mom_s = vec![f64::NAN; n];
+        let mut abs_s = vec![f64::NAN; n];
+        for i in 1..n {
+            let d = src[i] - src[i - 1];
+            mom_s[i] = d;
+            abs_s[i] = d.abs();
+        }
+        let ds = ema(&ema(&mom_s, long_len), short_len);
+        let da = ema(&ema(&abs_s, long_len), short_len);
+        (0..n)
+            .map(|i| if da[i] != 0.0 && da[i].is_finite() { 100.0 * ds[i] / da[i] } else { f64::NAN })
+            .collect()
+    }
+
+    pub fn cmo(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n <= period {
+            return out;
+        }
+        for i in period..n {
+            let mut up = 0.0;
+            let mut dn = 0.0;
+            for j in (i + 1 - period)..=i {
+                let d = src[j] - src[j - 1];
+                if d > 0.0 { up += d; } else { dn -= d; }
+            }
+            let tot = up + dn;
+            if tot > 0.0 {
+                out[i] = 100.0 * (up - dn) / tot;
+            }
+        }
+        out
+    }
+
+    pub fn median(src: &[f64], period: usize) -> Vec<f64> {
+        percentile(src, period, 50.0)
+    }
+
+    pub fn percentile(src: &[f64], period: usize, pct: f64) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period {
+            return out;
+        }
+        let mut win = Vec::with_capacity(period);
+        let p = (pct.clamp(0.0, 100.0) / 100.0) * ((period - 1) as f64);
+        let lo_idx = p.floor() as usize;
+        let hi_idx = p.ceil() as usize;
+        let frac = p - (lo_idx as f64);
+        for i in (period - 1)..n {
+            win.clear();
+            win.extend_from_slice(&src[i + 1 - period..=i]);
+            if win.iter().any(|x| !x.is_finite()) {
+                continue;
+            }
+            win.sort_by(|a, b| a.total_cmp(b));
+            out[i] = win[lo_idx] + (win[hi_idx] - win[lo_idx]) * frac;
+        }
+        out
+    }
+
+    pub fn percentrank(src: &[f64], period: usize) -> Vec<f64> {
+        let n = src.len();
+        let mut out = vec![f64::NAN; n];
+        if period == 0 || n < period {
+            return out;
+        }
+        for i in (period - 1)..n {
+            let cur = src[i];
+            if !cur.is_finite() {
+                continue;
+            }
+            let mut le_count = 0usize;
+            for j in (i + 1 - period)..=i {
+                if src[j] <= cur {
+                    le_count += 1;
+                }
+            }
+            out[i] = 100.0 * (le_count as f64) / (period as f64);
+        }
+        out
+    }
+
+    pub fn correlation(a: &[f64], b: &[f64], period: usize) -> Vec<f64> {
+        let n = a.len().min(b.len());
+        let mut out = vec![f64::NAN; n];
+        if period < 2 || n < period {
+            return out;
+        }
+        for i in (period - 1)..n {
+            let mut sa = 0.0;
+            let mut sb = 0.0;
+            for j in (i + 1 - period)..=i {
+                sa += a[j];
+                sb += b[j];
+            }
+            let ma = sa / (period as f64);
+            let mb = sb / (period as f64);
+            let mut num = 0.0;
+            let mut da2 = 0.0;
+            let mut db2 = 0.0;
+            for j in (i + 1 - period)..=i {
+                let da = a[j] - ma;
+                let db = b[j] - mb;
+                num += da * db;
+                da2 += da * da;
+                db2 += db * db;
+            }
+            let den = (da2 * db2).sqrt();
+            if den > 0.0 {
+                out[i] = (num / den).clamp(-1.0, 1.0);
+            }
+        }
+        out
+    }
+
+    pub fn sar(high: &[f64], low: &[f64], start: f64, inc: f64, max_af: f64) -> Vec<f64> {
+        let n = high.len().min(low.len());
+        let mut out = vec![f64::NAN; n];
+        if n < 2 {
+            return out;
+        }
+        let mut bull = true;
+        let mut af = start;
+        let mut ep = high[0];
+        let mut sar_v = low[0];
+        out[0] = sar_v;
+        for i in 1..n {
+            sar_v += af * (ep - sar_v);
+            if bull {
+                if low[i] < sar_v {
+                    bull = false;
+                    sar_v = ep;
+                    ep = low[i];
+                    af = start;
+                } else {
+                    if high[i] > ep {
+                        ep = high[i];
+                        af = (af + inc).min(max_af);
+                    }
+                    sar_v = sar_v.min(low[i - 1]);
+                    if i >= 2 {
+                        sar_v = sar_v.min(low[i - 2]);
+                    }
+                }
+            } else if high[i] > sar_v {
+                bull = true;
+                sar_v = ep;
+                ep = high[i];
+                af = start;
+            } else {
+                if low[i] < ep {
+                    ep = low[i];
+                    af = (af + inc).min(max_af);
+                }
+                sar_v = sar_v.max(high[i - 1]);
+                if i >= 2 {
+                    sar_v = sar_v.max(high[i - 2]);
+                }
+            }
+            out[i] = sar_v;
+        }
+        out
+    }
+
+    /// Session-resetting VWAP with ±N standard-deviation bands: `(vwap, upper, lower)`.
+    pub fn vwap_bands(
+        high: &[f64],
+        low: &[f64],
+        close: &[f64],
+        volume: &[f64],
+        stdev_mult: f64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let n = high.len().min(low.len()).min(close.len()).min(volume.len());
+        let mut vwap_v = vec![f64::NAN; n];
+        let mut upper = vec![f64::NAN; n];
+        let mut lower = vec![f64::NAN; n];
+        let mut pv = 0.0;
+        let mut pv2 = 0.0;
+        let mut vsum = 0.0;
+        for i in 0..n {
+            if super::is_new_day(i) {
+                pv = 0.0;
+                pv2 = 0.0;
+                vsum = 0.0;
+            }
+            let tp = (high[i] + low[i] + close[i]) / 3.0;
+            if tp.is_finite() && volume[i].is_finite() && volume[i] >= 0.0 {
+                pv += tp * volume[i];
+                pv2 += tp * tp * volume[i];
+                vsum += volume[i];
+            }
+            if vsum > 0.0 {
+                let mean = pv / vsum;
+                let var = ((pv2 / vsum) - mean * mean).max(0.0);
+                let sd = var.sqrt();
+                vwap_v[i] = mean;
+                upper[i] = mean + stdev_mult * sd;
+                lower[i] = mean - stdev_mult * sd;
+            }
+        }
+        (vwap_v, upper, lower)
+    }
+}
+
+#[allow(dead_code)]
+pub const fn rgba(hex_rgb: u32, alpha: u8) -> u32 {
+    ((hex_rgb & 0x00FF_FFFF) << 8) | (alpha as u32)
+}
+
+/// Fluent packed RGBA color value for Aeris Study SDK v2.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Color(pub u32);
+
+#[allow(dead_code)]
+impl Color {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xFF)
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self(((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | (a as u32))
+    }
+
+    pub const fn hex(hex_rgb: u32, alpha: u8) -> Self {
+        Self(rgba(hex_rgb, alpha))
+    }
+
+    pub const fn with_alpha(self, alpha: u8) -> Self {
+        Self((self.0 & 0xFFFF_FF00) | (alpha as u32))
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        self.0
+    }
+}
+
+fn fnv1a_hash(key: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn push_keyed_prefix(buf: &mut Vec<u8>, key: Option<&str>) {
+    if let Some(k) = key {
+        buf.push(OP_KEYED_PREFIX);
+        buf.extend_from_slice(&fnv1a_hash(k).to_le_bytes());
+    }
+}
+
+#[allow(dead_code)]
+pub fn delete_object(key: &str) {
+    if let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 9 <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_DELETE_KEYED);
+        buf.extend_from_slice(&fnv1a_hash(key).to_le_bytes());
+    }
+}
+
+#[allow(dead_code)]
+pub fn set_fill_color(fill_index: usize, bar_index: usize, color: Color) {
+    if let (Ok(fi), Ok(bi)) = (u8::try_from(fill_index), u32::try_from(bar_index))
+        && let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 10 <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_FILL_COLOR);
+        buf.push(fi);
+        buf.extend_from_slice(&bi.to_le_bytes());
+        buf.extend_from_slice(&color.0.to_le_bytes());
+    }
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn plot_candle(
+    bar_index: usize,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    body_color: Color,
+    wick_color: Color,
+    border_color: Color,
+) {
+    plot_ohlc_inner(bar_index, false, open, high, low, close, body_color, wick_color, border_color);
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn plot_bar(
+    bar_index: usize,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    color: Color,
+) {
+    plot_ohlc_inner(bar_index, true, open, high, low, close, color, color, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plot_ohlc_inner(
+    bar_index: usize,
+    as_bars: bool,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    body_color: Color,
+    wick_color: Color,
+    border_color: Color,
+) {
+    let Ok(idx) = u32::try_from(bar_index) else {
+        return;
+    };
+    if !open.is_finite() || !high.is_finite() || !low.is_finite() || !close.is_finite() {
+        return;
+    }
+    if let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 50 <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_PLOT_CANDLE);
+        buf.extend_from_slice(&idx.to_le_bytes());
+        buf.push(u8::from(as_bars));
+        buf.extend_from_slice(&open.to_le_bytes());
+        buf.extend_from_slice(&high.to_le_bytes());
+        buf.extend_from_slice(&low.to_le_bytes());
+        buf.extend_from_slice(&close.to_le_bytes());
+        buf.extend_from_slice(&body_color.0.to_le_bytes());
+        buf.extend_from_slice(&wick_color.0.to_le_bytes());
+        buf.extend_from_slice(&border_color.0.to_le_bytes());
+    }
+}
+
+/// Fluent `Line` builder for `pub fn run(ctx: &mut Ctx<'_>)`.
+#[derive(Clone, Debug)]
+pub struct Line {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    color: Color,
+    width: u8,
+    style: u8,
+    extend: u8,
+    key: Option<String>,
+}
+
+#[allow(dead_code)]
+impl Line {
+    pub fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
+        Self {
+            x1,
+            y1,
+            x2,
+            y2,
+            color: Color::rgb(56, 189, 248),
+            width: 1,
+            style: LINE_SOLID,
+            extend: EXTEND_NONE,
+            key: None,
+        }
+    }
+
+    pub fn id(mut self, key: &str) -> Self {
+        self.key = Some(key.to_string());
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn width(mut self, width: u8) -> Self {
+        self.width = width.max(1);
+        self
+    }
+
+    pub fn style(mut self, style: u8) -> Self {
+        self.style = style;
+        self
+    }
+
+    pub fn extend(mut self, extend: u8) -> Self {
+        self.extend = extend;
+        self
+    }
+
+    pub fn draw(self) -> u32 {
+        if !self.x1.is_finite() || !self.y1.is_finite() || !self.x2.is_finite() || !self.y2.is_finite() {
+            return u32::MAX;
+        }
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 50 <= MAX_SCENE_BYTES
+        {
+            push_keyed_prefix(&mut buf, self.key.as_deref());
+            buf.push(OP_LINE);
+            buf.extend_from_slice(&self.x1.to_le_bytes());
+            buf.extend_from_slice(&self.y1.to_le_bytes());
+            buf.extend_from_slice(&self.x2.to_le_bytes());
+            buf.extend_from_slice(&self.y2.to_le_bytes());
+            buf.extend_from_slice(&self.color.0.to_le_bytes());
+            buf.push(self.width);
+            buf.push(self.style);
+            buf.push(self.extend);
+            return LINE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        }
+        u32::MAX
+    }
+}
+
+/// Fluent `BoxZone` builder for `pub fn run(ctx: &mut Ctx<'_>)`.
+#[derive(Clone, Debug)]
+pub struct BoxZone {
+    x1: f64,
+    top: f64,
+    x2: f64,
+    bottom: f64,
+    border: Color,
+    fill: Color,
+    width: u8,
+    style: u8,
+    extend: u8,
+    text_color: Color,
+    halign: u8,
+    valign: u8,
+    text_size: u8,
+    text: String,
+    key: Option<String>,
+}
+
+#[allow(dead_code)]
+impl BoxZone {
+    pub fn new(x1: f64, top: f64, x2: f64, bottom: f64) -> Self {
+        Self {
+            x1,
+            top,
+            x2,
+            bottom,
+            border: Color::rgb(56, 189, 248),
+            fill: Color::rgba(56, 189, 248, 32),
+            width: 1,
+            style: LINE_SOLID,
+            extend: EXTEND_NONE,
+            text_color: Color::rgb(248, 250, 252),
+            halign: ALIGN_CENTER,
+            valign: VALIGN_CENTER,
+            text_size: SIZE_NORMAL,
+            text: String::new(),
+            key: None,
+        }
+    }
+
+    pub fn id(mut self, key: &str) -> Self {
+        self.key = Some(key.to_string());
+        self
+    }
+
+    pub fn border(mut self, color: Color, width: u8, style: u8) -> Self {
+        self.border = color;
+        self.width = width;
+        self.style = style;
+        self
+    }
+
+    pub fn fill(mut self, color: Color) -> Self {
+        self.fill = color;
+        self
+    }
+
+    pub fn extend(mut self, extend: u8) -> Self {
+        self.extend = extend;
+        self
+    }
+
+    pub fn text(mut self, text: &str, color: Color) -> Self {
+        self.text = text.to_string();
+        self.text_color = color;
+        self
+    }
+
+    pub fn text_align(mut self, halign: u8, valign: u8, size: u8) -> Self {
+        self.halign = halign;
+        self.valign = valign;
+        self.text_size = size;
+        self
+    }
+
+    pub fn draw(self) {
+        if !self.x1.is_finite() || !self.x2.is_finite() || !self.top.is_finite() || !self.bottom.is_finite() {
+            return;
+        }
+        let bytes = self.text.as_bytes();
+        let len = bytes.len().min(256);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 64 + len <= MAX_SCENE_BYTES
+        {
+            push_keyed_prefix(&mut buf, self.key.as_deref());
+            buf.push(OP_BOX_V2);
+            buf.extend_from_slice(&self.x1.to_le_bytes());
+            buf.extend_from_slice(&self.top.to_le_bytes());
+            buf.extend_from_slice(&self.x2.to_le_bytes());
+            buf.extend_from_slice(&self.bottom.to_le_bytes());
+            buf.extend_from_slice(&self.border.0.to_le_bytes());
+            buf.extend_from_slice(&self.fill.0.to_le_bytes());
+            buf.push(self.width);
+            buf.push(self.style);
+            buf.push(self.extend);
+            buf.extend_from_slice(&self.text_color.0.to_le_bytes());
+            buf.push(self.halign);
+            buf.push(self.valign);
+            buf.push(self.text_size);
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&bytes[..len]);
+        }
+    }
+}
+
+/// Fluent `Label` builder for `pub fn run(ctx: &mut Ctx<'_>)`.
+#[derive(Clone, Debug)]
+pub struct Label {
+    x: f64,
+    y: f64,
+    bar_idx: Option<usize>,
+    location: u8,
+    text: String,
+    bg: Color,
+    fg: Color,
+    shape: u8,
+    size: u8,
+    key: Option<String>,
+}
+
+#[allow(dead_code)]
+impl Label {
+    pub fn at(x_bar: f64, y: f64, text: &str) -> Self {
+        Self {
+            x: x_bar,
+            y,
+            bar_idx: None,
+            location: LOC_ABSOLUTE,
+            text: text.to_string(),
+            bg: Color::rgb(30, 41, 59),
+            fg: Color::rgb(248, 250, 252),
+            shape: LABEL_UP,
+            size: SIZE_NORMAL,
+            key: None,
+        }
+    }
+
+    pub fn above_bar(bar_index: usize, text: &str) -> Self {
+        Self {
+            x: bar_index as f64,
+            y: 0.0,
+            bar_idx: Some(bar_index),
+            location: LOC_ABOVE_BAR,
+            text: text.to_string(),
+            bg: Color::rgb(239, 68, 68),
+            fg: Color::rgb(255, 255, 255),
+            shape: LABEL_DOWN,
+            size: SIZE_NORMAL,
+            key: None,
+        }
+    }
+
+    pub fn below_bar(bar_index: usize, text: &str) -> Self {
+        Self {
+            x: bar_index as f64,
+            y: 0.0,
+            bar_idx: Some(bar_index),
+            location: LOC_BELOW_BAR,
+            text: text.to_string(),
+            bg: Color::rgb(34, 197, 94),
+            fg: Color::rgb(255, 255, 255),
+            shape: LABEL_UP,
+            size: SIZE_NORMAL,
+            key: None,
+        }
+    }
+
+    pub fn id(mut self, key: &str) -> Self {
+        self.key = Some(key.to_string());
+        self
+    }
+
+    pub fn shape(mut self, shape: u8) -> Self {
+        self.shape = shape;
+        self
+    }
+
+    pub fn size(mut self, size: u8) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn color(mut self, bg: Color, fg: Color) -> Self {
+        self.bg = bg;
+        self.fg = fg;
+        self
+    }
+
+    pub fn draw(self) {
+        let bytes = self.text.as_bytes();
+        let len = bytes.len().min(256);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 40 + len <= MAX_SCENE_BYTES
+        {
+            push_keyed_prefix(&mut buf, self.key.as_deref());
+            if let Some(bar_idx) = self.bar_idx
+                && let Ok(idx) = u32::try_from(bar_idx)
+            {
+                buf.push(OP_PLOT_SHAPE_V2);
+                buf.extend_from_slice(&idx.to_le_bytes());
+                buf.push(self.location);
+                buf.extend_from_slice(&self.y.to_le_bytes());
+                buf.push(self.shape);
+                buf.push(self.size);
+                buf.extend_from_slice(&self.bg.0.to_le_bytes());
+                buf.extend_from_slice(&self.fg.0.to_le_bytes());
+                buf.extend_from_slice(&(len as u16).to_le_bytes());
+                buf.extend_from_slice(&bytes[..len]);
+            } else if self.x.is_finite() && self.y.is_finite() {
+                buf.push(OP_LABEL_V2);
+                buf.extend_from_slice(&self.x.to_le_bytes());
+                buf.extend_from_slice(&self.y.to_le_bytes());
+                buf.extend_from_slice(&self.bg.0.to_le_bytes());
+                buf.extend_from_slice(&self.fg.0.to_le_bytes());
+                buf.push(self.shape);
+                buf.push(self.size);
+                buf.extend_from_slice(&(len as u16).to_le_bytes());
+                buf.extend_from_slice(&bytes[..len]);
+            }
+        }
+    }
+}
+
+/// Fluent `Table` builder for crisp HUD dashboards.
+#[derive(Clone, Copy, Debug)]
+pub struct Table {
+    pos: u8,
+    cols: u16,
+    rows: u16,
+}
+
+#[allow(dead_code)]
+impl Table {
+    pub const fn new(position: u8, cols: u16, rows: u16) -> Self {
+        Self {
+            pos: position,
+            cols,
+            rows,
+        }
+    }
+
+    pub fn header(&mut self, col: u16, text: &str) {
+        self.cell_styled(
+            col,
+            0,
+            text,
+            Color::rgb(148, 163, 184),
+            Color::rgba(15, 23, 42, 230),
+            ALIGN_LEFT,
+            SIZE_SMALL,
+            true,
+            1,
+            1,
+        );
+    }
+
+    pub fn cell(&mut self, col: u16, row: u16, text: &str, align: u8) {
+        self.cell_styled(
+            col,
+            row,
+            text,
+            Color::rgb(241, 245, 249),
+            Color::rgba(30, 41, 59, 210),
+            align,
+            SIZE_SMALL,
+            false,
+            1,
+            1,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cell_styled(
+        &mut self,
+        col: u16,
+        row: u16,
+        text: &str,
+        fg: Color,
+        bg: Color,
+        align: u8,
+        size: u8,
+        bold: bool,
+        colspan: u16,
+        rowspan: u16,
+    ) {
+        let bytes = text.as_bytes();
+        let len = bytes.len().min(256);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 28 + len <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_TABLE_CELL_V2);
+            buf.push(self.pos);
+            buf.extend_from_slice(&self.cols.to_le_bytes());
+            buf.extend_from_slice(&self.rows.to_le_bytes());
+            buf.extend_from_slice(&col.to_le_bytes());
+            buf.extend_from_slice(&row.to_le_bytes());
+            buf.extend_from_slice(&fg.0.to_le_bytes());
+            buf.extend_from_slice(&bg.0.to_le_bytes());
+            buf.push(align);
+            buf.push(size);
+            buf.push(u8::from(bold));
+            buf.extend_from_slice(&colspan.max(1).to_le_bytes());
+            buf.extend_from_slice(&rowspan.max(1).to_le_bytes());
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&bytes[..len]);
+        }
+    }
+}
+
+/// Unexpanded native higher-timeframe or cross-symbol bars passed to `ctx.security(slot, |htf| ...)`.
+pub struct HtfSeries {
+    open: Vec<f64>,
+    high: Vec<f64>,
+    low: Vec<f64>,
+    close: Vec<f64>,
+    volume: Vec<f64>,
+    timestamps: Vec<i64>,
+}
+
+#[allow(dead_code)]
+impl HtfSeries {
+    pub fn len(&self) -> usize {
+        self.close.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.close.is_empty()
+    }
+    pub fn open(&self) -> &[f64] {
+        &self.open
+    }
+    pub fn high(&self) -> &[f64] {
+        &self.high
+    }
+    pub fn low(&self) -> &[f64] {
+        &self.low
+    }
+    pub fn close(&self) -> &[f64] {
+        &self.close
+    }
+    pub fn volume(&self) -> &[f64] {
+        &self.volume
+    }
+    pub fn timestamps(&self) -> &[i64] {
+        &self.timestamps
+    }
+}
+
+/// Lower-timeframe intrabar bars inside a single primary bar (`ctx.intrabar(slot, bar_idx)`).
+pub struct IntrabarSlice {
+    open: Vec<f64>,
+    high: Vec<f64>,
+    low: Vec<f64>,
+    close: Vec<f64>,
+    volume: Vec<f64>,
+}
+
+#[allow(dead_code)]
+impl IntrabarSlice {
+    pub fn len(&self) -> usize {
+        self.close.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.close.is_empty()
+    }
+    pub fn open(&self) -> &[f64] {
+        &self.open
+    }
+    pub fn high(&self) -> &[f64] {
+        &self.high
+    }
+    pub fn low(&self) -> &[f64] {
+        &self.low
+    }
+    pub fn close(&self) -> &[f64] {
+        &self.close
+    }
+    pub fn volume(&self) -> &[f64] {
+        &self.volume
+    }
+}
+
+fn find_param_index(name: &str) -> Option<usize> {
+    PARAM_NAMES
+        .lock()
+        .ok()
+        .and_then(|names| names.iter().position(|n| n == name))
+}
+
+/// Ergonomic Pine-class execution context for `pub fn run(ctx: &mut Ctx<'_>)`.
+pub struct Ctx<'a> {
+    open: &'a [f64],
+    high: &'a [f64],
+    low: &'a [f64],
+    close: &'a [f64],
+    volume: &'a [f64],
+    outputs: &'a mut [&'a mut [f64]],
+}
+
+#[allow(dead_code)]
+impl<'a> Ctx<'a> {
+    pub(crate) fn new(
+        open: &'a [f64],
+        high: &'a [f64],
+        low: &'a [f64],
+        close: &'a [f64],
+        volume: &'a [f64],
+        outputs: &'a mut [&'a mut [f64]],
+    ) -> Self {
+        Self {
+            open,
+            high,
+            low,
+            close,
+            volume,
+            outputs,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.close.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.close.is_empty()
+    }
+    pub fn last_bar(&self) -> usize {
+        self.close.len().saturating_sub(1)
+    }
+    pub fn open(&self) -> &'a [f64] {
+        self.open
+    }
+    pub fn high(&self) -> &'a [f64] {
+        self.high
+    }
+    pub fn low(&self) -> &'a [f64] {
+        self.low
+    }
+    pub fn close(&self) -> &'a [f64] {
+        self.close
+    }
+    pub fn volume(&self) -> &'a [f64] {
+        self.volume
+    }
+    pub fn hl2(&self) -> Vec<f64> {
+        (0..self.len())
+            .map(|i| 0.5 * (self.high[i] + self.low[i]))
+            .collect()
+    }
+    pub fn hlc3(&self) -> Vec<f64> {
+        (0..self.len())
+            .map(|i| (self.high[i] + self.low[i] + self.close[i]) / 3.0)
+            .collect()
+    }
+    pub fn ohlc4(&self) -> Vec<f64> {
+        (0..self.len())
+            .map(|i| 0.25 * (self.open[i] + self.high[i] + self.low[i] + self.close[i]))
+            .collect()
+    }
+    pub fn hlcc4(&self) -> Vec<f64> {
+        (0..self.len())
+            .map(|i| 0.25 * (self.high[i] + self.low[i] + 2.0 * self.close[i]))
+            .collect()
+    }
+
+    pub fn int(&self, id: &str, default: i64) -> i64 {
+        find_param_index(id).map_or(default, |idx| param_int(idx, default))
+    }
+    pub fn float(&self, id: &str, default: f64) -> f64 {
+        find_param_index(id).map_or(default, |idx| param(idx, default))
+    }
+    pub fn bool(&self, id: &str, default: bool) -> bool {
+        find_param_index(id).map_or(default, |idx| param_bool(idx, default))
+    }
+    pub fn color(&self, id: &str, default: Color) -> Color {
+        find_param_index(id).map_or(default, |idx| Color(param_color(idx, default.0)))
+    }
+    pub fn str(&self, id: &str, default: &str) -> String {
+        find_param_index(id).map_or_else(|| default.to_string(), |idx| param_str(idx, default))
+    }
+
+    pub fn source(&self, id: &str) -> Vec<f64> {
+        let Some(idx) = find_param_index(id) else {
+            return self.close.to_vec();
+        };
+        if param_int(idx, 3) == 8
+            && let Ok(src) = SOURCE_SERIES.lock()
+            && !src[idx].is_empty()
+        {
+            return src[idx].clone();
+        }
+        param_source(
+            idx,
+            self.open,
+            self.high,
+            self.low,
+            self.close,
+            self.volume,
+        )
+    }
+
+    /// Evaluates `f` on native unexpanded secondary bars (`slot` `0..8`) and projects back to primary bars.
+    pub fn security<F>(&self, slot: usize, f: F) -> Vec<f64>
+    where
+        F: FnOnce(&HtfSeries) -> Vec<f64>,
+    {
+        let n = self.len();
+        if slot >= 8 {
+            return vec![f64::NAN; n];
+        }
+        let htf = {
+            let Ok(data_guard) = SECONDARY_RAW_DATA.lock() else {
+                return vec![f64::NAN; n];
+            };
+            let raw = &data_guard[slot];
+            let sec_len = raw.len() / 5;
+            if sec_len == 0 {
+                return vec![f64::NAN; n];
+            }
+            let ts = SECONDARY_RAW_TS
+                .lock()
+                .ok()
+                .map(|t| t[slot].clone())
+                .unwrap_or_default();
+            HtfSeries {
+                open: raw[0..sec_len].to_vec(),
+                high: raw[sec_len..2 * sec_len].to_vec(),
+                low: raw[2 * sec_len..3 * sec_len].to_vec(),
+                close: raw[3 * sec_len..4 * sec_len].to_vec(),
+                volume: raw[4 * sec_len..5 * sec_len].to_vec(),
+                timestamps: ts,
+            }
+        };
+        let computed = f(&htf);
+        let align = SECONDARY_RAW_ALIGN
+            .lock()
+            .ok()
+            .map(|a| a[slot].clone())
+            .unwrap_or_default();
+        (0..n)
+            .map(|i| {
+                let mapped = align.get(i).copied().unwrap_or(-1);
+                if mapped >= 0 {
+                    computed.get(mapped as usize).copied().unwrap_or(f64::NAN)
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect()
+    }
+
+    /// Returns lower-timeframe intrabar bars inside primary `bar_index` (`slot` `0..2`).
+    pub fn intrabar(&self, slot: usize, bar_index: usize) -> IntrabarSlice {
+        if slot >= 2 {
+            return IntrabarSlice {
+                open: Vec::new(),
+                high: Vec::new(),
+                low: Vec::new(),
+                close: Vec::new(),
+                volume: Vec::new(),
+            };
+        }
+        let (start, count) = LTF_SPANS
+            .lock()
+            .ok()
+            .and_then(|s| s[slot].get(bar_index).copied())
+            .unwrap_or((0, 0));
+        if count == 0 {
+            return IntrabarSlice {
+                open: Vec::new(),
+                high: Vec::new(),
+                low: Vec::new(),
+                close: Vec::new(),
+                volume: Vec::new(),
+            };
+        }
+        let Ok(data_guard) = LTF_DATA.lock() else {
+            return IntrabarSlice {
+                open: Vec::new(),
+                high: Vec::new(),
+                low: Vec::new(),
+                close: Vec::new(),
+                volume: Vec::new(),
+            };
+        };
+        let raw = &data_guard[slot];
+        let ltf_len = raw.len() / 5;
+        let s = (start as usize).min(ltf_len);
+        let e = (s + count as usize).min(ltf_len);
+        IntrabarSlice {
+            open: raw[s..e].to_vec(),
+            high: raw[ltf_len + s..ltf_len + e].to_vec(),
+            low: raw[2 * ltf_len + s..2 * ltf_len + e].to_vec(),
+            close: raw[3 * ltf_len + s..3 * ltf_len + e].to_vec(),
+            volume: raw[4 * ltf_len + s..4 * ltf_len + e].to_vec(),
+        }
+    }
+
+    pub fn plot(&mut self, output_index: usize, bar_index: usize, value: f64) {
+        if let Some(out) = self.outputs.get_mut(output_index)
+            && let Some(slot) = out.get_mut(bar_index)
+        {
+            *slot = value;
+        }
+    }
+
+    pub fn plot_series(&mut self, output_index: usize, values: &[f64]) {
+        if let Some(out) = self.outputs.get_mut(output_index) {
+            let count = out.len().min(values.len());
+            out[..count].copy_from_slice(&values[..count]);
+        }
+    }
+
+    pub fn plot_color(&self, output_index: usize, bar_index: usize, color: Color) {
+        set_plot_color(output_index, bar_index, color.0);
+    }
+
+    pub fn fill_color(&self, fill_index: usize, bar_index: usize, color: Color) {
+        set_fill_color(fill_index, bar_index, color);
+    }
+
+    pub fn bar_color(&self, bar_index: usize, color: Color) {
+        set_bar_color(bar_index, color.0);
+    }
+
+    pub fn bg_color(&self, bar_index: usize, color: Color) {
+        set_bg_color(bar_index, color.0);
+    }
+
+    pub fn alert(&self, condition_id: &str, message: &str, frequency: u8) {
+        emit_alert(self.last_bar(), condition_id, message, frequency);
+    }
+
+    pub fn alert_at(&self, bar_index: usize, condition_id: &str, message: &str, frequency: u8) {
+        emit_alert(bar_index, condition_id, message, frequency);
+    }
+
+    pub fn cvd(&self) -> Vec<f64> {
+        of::cvd(self.len())
+    }
+
+    pub fn of_delta(&self, bar_index: usize) -> f64 {
+        of::delta(bar_index)
+    }
+
+    pub fn log(&self, message: &str) {
+        log_info(message);
+    }
+}
+
+fn clear_scene_buf() {
+    LINE_COUNTER.store(0, Ordering::Relaxed);
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        buf.clear();
+    }
+}
+
+#[allow(dead_code)]
+pub fn draw_box(
+    x1_bar: f64,
+    top: f64,
+    x2_bar: f64,
+    bottom: f64,
+    border_rgba: u32,
+    fill_rgba: u32,
+    border_width: u8,
+) {
+    if !x1_bar.is_finite() || !x2_bar.is_finite() || !top.is_finite() || !bottom.is_finite() {
+        return;
+    }
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        if buf.len() + 42 > MAX_SCENE_BYTES {
+            return;
+        }
+        buf.push(OP_BOX);
+        buf.extend_from_slice(&x1_bar.to_le_bytes());
+        buf.extend_from_slice(&top.to_le_bytes());
+        buf.extend_from_slice(&x2_bar.to_le_bytes());
+        buf.extend_from_slice(&bottom.to_le_bytes());
+        buf.extend_from_slice(&border_rgba.to_le_bytes());
+        buf.extend_from_slice(&fill_rgba.to_le_bytes());
+        buf.push(border_width);
+    }
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn draw_box_text(
+    x1_bar: f64,
+    top: f64,
+    x2_bar: f64,
+    bottom: f64,
+    border_rgba: u32,
+    fill_rgba: u32,
+    border_width: u8,
+    border_style: u8,
+    text_rgba: u32,
+    text: &str,
+) {
+    if !x1_bar.is_finite() || !x2_bar.is_finite() || !top.is_finite() || !bottom.is_finite() {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(256);
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        if buf.len() + 49 + len > MAX_SCENE_BYTES {
+            return;
+        }
+        buf.push(OP_BOX_EX);
+        buf.extend_from_slice(&x1_bar.to_le_bytes());
+        buf.extend_from_slice(&top.to_le_bytes());
+        buf.extend_from_slice(&x2_bar.to_le_bytes());
+        buf.extend_from_slice(&bottom.to_le_bytes());
+        buf.extend_from_slice(&border_rgba.to_le_bytes());
+        buf.extend_from_slice(&fill_rgba.to_le_bytes());
+        buf.push(border_width);
+        buf.push(border_style);
+        buf.extend_from_slice(&text_rgba.to_le_bytes());
+        buf.extend_from_slice(&(len as u16).to_le_bytes());
+        buf.extend_from_slice(&bytes[..len]);
+    }
+}
+
+/// Draws a line/ray and returns its wave-local handle for use with `draw_line_fill`.
+#[allow(dead_code)]
+pub fn draw_line(
+    x1_bar: f64,
+    y1: f64,
+    x2_bar: f64,
+    y2: f64,
+    color_rgba: u32,
+    width: u8,
+    style: u8,
+    extend: u8,
+) -> u32 {
+    if !x1_bar.is_finite() || !y1.is_finite() || !x2_bar.is_finite() || !y2.is_finite() {
+        return u32::MAX;
+    }
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        if buf.len() + 40 > MAX_SCENE_BYTES {
+            return u32::MAX;
+        }
+        buf.push(OP_LINE);
+        buf.extend_from_slice(&x1_bar.to_le_bytes());
+        buf.extend_from_slice(&y1.to_le_bytes());
+        buf.extend_from_slice(&x2_bar.to_le_bytes());
+        buf.extend_from_slice(&y2.to_le_bytes());
+        buf.extend_from_slice(&color_rgba.to_le_bytes());
+        buf.push(width);
+        buf.push(style);
+        buf.push(extend);
+        return LINE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    }
+    u32::MAX
+}
+
+/// Shades the region between two lines returned by `draw_line` in the same wave.
+#[allow(dead_code)]
+pub fn draw_line_fill(first_line_handle: u32, second_line_handle: u32, color_rgba: u32) {
+    if first_line_handle == u32::MAX || second_line_handle == u32::MAX || first_line_handle == second_line_handle {
+        return;
+    }
+    if let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 13 <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_LINE_FILL);
+        buf.extend_from_slice(&first_line_handle.to_le_bytes());
+        buf.extend_from_slice(&second_line_handle.to_le_bytes());
+        buf.extend_from_slice(&color_rgba.to_le_bytes());
+    }
+}
+
+/// Overrides the color of one bar on output series `output_index` (`StudyPointStyle::PerPoint`).
+#[allow(dead_code)]
+pub fn set_plot_color(output_index: usize, bar_index: usize, color_rgba: u32) {
+    if let (Ok(out_u8), Ok(bar_u32)) = (u8::try_from(output_index), u32::try_from(bar_index))
+        && let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 10 <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_PLOT_COLOR);
+        buf.push(out_u8);
+        buf.extend_from_slice(&bar_u32.to_le_bytes());
+        buf.extend_from_slice(&color_rgba.to_le_bytes());
+    }
+}
+
+/// Plots a semantic marker/shape at `bar_index` (`LOC_ABOVE_BAR`, `LOC_BELOW_BAR`, or `LOC_ABSOLUTE`).
+#[allow(dead_code)]
+pub fn plot_shape(
+    bar_index: usize,
+    location: u8,
+    price: f64,
+    shape: u8,
+    color_rgba: u32,
+    text_rgba: u32,
+    text: &str,
+) {
+    let Ok(idx) = u32::try_from(bar_index) else {
+        return;
+    };
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(256);
+    if let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 25 + len <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_PLOT_SHAPE);
+        buf.extend_from_slice(&idx.to_le_bytes());
+        buf.push(location);
+        buf.extend_from_slice(&price.to_le_bytes());
+        buf.push(shape);
+        buf.extend_from_slice(&color_rgba.to_le_bytes());
+        buf.extend_from_slice(&text_rgba.to_le_bytes());
+        buf.extend_from_slice(&(len as u16).to_le_bytes());
+        buf.extend_from_slice(&bytes[..len]);
+    }
+}
+
+pub fn draw_polyline(xs_bars: &[f64], ys_prices: &[f64], color_rgba: u32, width: u8, closed: bool) {
+    let count = xs_bars.len().min(ys_prices.len()).min(512);
+    if count < 2 {
+        return;
+    }
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        let needed = 9 + count * 16;
+        if buf.len() + needed > MAX_SCENE_BYTES {
+            return;
+        }
+        buf.push(OP_POLYLINE);
+        buf.extend_from_slice(&(count as u16).to_le_bytes());
+        buf.extend_from_slice(&color_rgba.to_le_bytes());
+        buf.push(width);
+        buf.push(u8::from(closed));
+        for i in 0..count {
+            buf.extend_from_slice(&xs_bars[i].to_le_bytes());
+            buf.extend_from_slice(&ys_prices[i].to_le_bytes());
+        }
+    }
+}
+
+pub fn draw_label(
+    x_bar: f64,
+    y: f64,
+    text: &str,
+    bg_rgba: u32,
+    text_rgba: u32,
+    style: u8,
+) {
+    if !x_bar.is_finite() || !y.is_finite() {
+        return;
+    }
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(256);
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        if buf.len() + 28 + len > MAX_SCENE_BYTES {
+            return;
+        }
+        buf.push(OP_LABEL);
+        buf.extend_from_slice(&x_bar.to_le_bytes());
+        buf.extend_from_slice(&y.to_le_bytes());
+        buf.extend_from_slice(&bg_rgba.to_le_bytes());
+        buf.extend_from_slice(&text_rgba.to_le_bytes());
+        buf.push(style);
+        buf.extend_from_slice(&(len as u16).to_le_bytes());
+        buf.extend_from_slice(&bytes[..len]);
+    }
+}
+
+pub fn draw_table_cell(
+    position: u8,
+    cols: u16,
+    rows: u16,
+    col: u16,
+    row: u16,
+    text: &str,
+    text_rgba: u32,
+    bg_rgba: u32,
+    align: u8,
+) {
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(256);
+    if let Ok(mut buf) = SCENE_BUF.lock() {
+        if buf.len() + 21 + len > MAX_SCENE_BYTES {
+            return;
+        }
+        buf.push(OP_TABLE_CELL);
+        buf.push(position);
+        buf.extend_from_slice(&cols.to_le_bytes());
+        buf.extend_from_slice(&rows.to_le_bytes());
+        buf.extend_from_slice(&col.to_le_bytes());
+        buf.extend_from_slice(&row.to_le_bytes());
+        buf.extend_from_slice(&text_rgba.to_le_bytes());
+        buf.extend_from_slice(&bg_rgba.to_le_bytes());
+        buf.push(align);
+        buf.extend_from_slice(&(len as u16).to_le_bytes());
+        buf.extend_from_slice(&bytes[..len]);
+    }
+}
+
+pub fn set_bar_color(bar_index: usize, color_rgba: u32) {
+    if let Ok(idx) = u32::try_from(bar_index)
+        && let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 9 <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_BAR_COLOR);
+        buf.extend_from_slice(&idx.to_le_bytes());
+        buf.extend_from_slice(&color_rgba.to_le_bytes());
+    }
+}
+
+pub fn set_bg_color(bar_index: usize, color_rgba: u32) {
+    if let Ok(idx) = u32::try_from(bar_index)
+        && let Ok(mut buf) = SCENE_BUF.lock()
+        && buf.len() + 9 <= MAX_SCENE_BYTES
+    {
+        buf.push(OP_BG_COLOR);
+        buf.extend_from_slice(&idx.to_le_bytes());
+        buf.extend_from_slice(&color_rgba.to_le_bytes());
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_param(index: u32, value: f64) {
+    if let Some(slot) = PARAMS.get(index as usize) {
+        slot.store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_str_param(index: u32, ptr: u32, len: u32) {
+    let idx = index as usize;
+    if idx >= 32 {
+        return;
+    }
+    if let Ok(mut table) = STR_PARAMS.lock() {
+        if table.len() <= idx {
+            table.resize_with(idx + 1, String::new);
+        }
+        table[idx].clear();
+        if ptr != 0 && len > 0 {
+            let clamped = (len as usize).min(256);
+            let bytes = unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, clamped) };
+            table[idx].push_str(&String::from_utf8_lossy(bytes));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_viewport(left: u32, right: u32) {
+    VIEWPORT_LEFT.store(left, Ordering::Relaxed);
+    VIEWPORT_RIGHT.store(right, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_timestamps(ptr: u32, count: u32) {
+    if ptr == 0 || count == 0 {
+        if let Ok(mut ts) = TIMESTAMPS.lock() {
+            ts.clear();
+        }
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const i64, count as usize) };
+    if let Ok(mut ts) = TIMESTAMPS.lock() {
+        ts.clear();
+        ts.extend_from_slice(slice);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_meta(
+    timeframe_secs: u32,
+    price_scale: u32,
+    qty_scale: u32,
+    flags: u32,
+    symbol_ptr: u32,
+    symbol_len: u32,
+) {
+    META_TIMEFRAME_SECS.store(timeframe_secs, Ordering::Relaxed);
+    META_PRICE_SCALE.store(price_scale, Ordering::Relaxed);
+    META_QTY_SCALE.store(qty_scale, Ordering::Relaxed);
+    META_FLAGS.store(flags, Ordering::Relaxed);
+    if let Ok(mut sym) = META_SYMBOL.lock() {
+        sym.clear();
+        if symbol_ptr != 0 && symbol_len > 0 {
+            let len = (symbol_len as usize).min(64);
+            let bytes = unsafe { std::slice::from_raw_parts(symbol_ptr as usize as *const u8, len) };
+            sym.push_str(&String::from_utf8_lossy(bytes));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_secondary(slot: u32, ptr: u32, bar_count: u32) {
+    let s = slot as usize;
+    let n = bar_count as usize;
+    if s >= 8 || ptr == 0 || n == 0 {
+        if s < 8 {
+            SECONDARY_LEN[s].store(0, Ordering::Relaxed);
+        }
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, n * 5) };
+    if let Ok(mut sec) = SECONDARY_DATA.lock() {
+        sec[s].clear();
+        sec[s].extend_from_slice(slice);
+        SECONDARY_LEN[s].store(bar_count, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_param_name(index: u32, ptr: u32, len: u32) {
+    let idx = index as usize;
+    if idx >= 32 || ptr == 0 || len == 0 {
+        return;
+    }
+    let clamped = (len as usize).min(64);
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, clamped) };
+    if let Ok(mut names) = PARAM_NAMES.lock() {
+        names[idx].clear();
+        names[idx].push_str(&String::from_utf8_lossy(bytes));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_syminfo_ext(
+    mintick: f64,
+    point_value: f64,
+    lot_size: f64,
+    str_ptr: u32,
+    str_len: u32,
+) {
+    SYM_MINTICK.store(mintick.to_bits(), Ordering::Relaxed);
+    SYM_POINT_VALUE.store(point_value.to_bits(), Ordering::Relaxed);
+    SYM_LOT_SIZE.store(lot_size.to_bits(), Ordering::Relaxed);
+    if str_ptr != 0 && str_len > 0 {
+        let len = (str_len as usize).min(1024);
+        let bytes = unsafe { std::slice::from_raw_parts(str_ptr as usize as *const u8, len) };
+        let text = String::from_utf8_lossy(bytes);
+        if let Ok(mut arr) = SYM_STRINGS.lock() {
+            for (i, part) in text.split('\t').take(7).enumerate() {
+                arr[i].clear();
+                arr[i].push_str(part);
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_time_context(civil_ptr: u32, mask_ptr: u32, bar_count: u32) {
+    let n = bar_count as usize;
+    if civil_ptr != 0 && n > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(civil_ptr as usize as *const u64, n) };
+        if let Ok(mut c) = CIVIL_TIME.lock() {
+            c.clear();
+            c.extend_from_slice(slice);
+        }
+    }
+    if mask_ptr != 0 && n > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(mask_ptr as usize as *const u8, n) };
+        if let Ok(mut m) = SESSION_MASKS.lock() {
+            m.clear();
+            m.extend_from_slice(slice);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_secondary_raw(
+    slot: u32,
+    bars_ptr: u32,
+    sec_len: u32,
+    ts_ptr: u32,
+    align_ptr: u32,
+    prim_len: u32,
+) {
+    let s = slot as usize;
+    let sn = sec_len as usize;
+    let pn = prim_len as usize;
+    if s >= 8 || bars_ptr == 0 || sn == 0 {
+        return;
+    }
+    let bars_slice = unsafe { std::slice::from_raw_parts(bars_ptr as usize as *const f64, sn * 5) };
+    if let Ok(mut d) = SECONDARY_RAW_DATA.lock() {
+        d[s].clear();
+        d[s].extend_from_slice(bars_slice);
+    }
+    if ts_ptr != 0 {
+        let ts_slice = unsafe { std::slice::from_raw_parts(ts_ptr as usize as *const i64, sn) };
+        if let Ok(mut t) = SECONDARY_RAW_TS.lock() {
+            t[s].clear();
+            t[s].extend_from_slice(ts_slice);
+        }
+    }
+    if align_ptr != 0 && pn > 0 {
+        let a_slice = unsafe { std::slice::from_raw_parts(align_ptr as usize as *const i32, pn) };
+        if let Ok(mut a) = SECONDARY_RAW_ALIGN.lock() {
+            a[s].clear();
+            a[s].extend_from_slice(a_slice);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_ltf_series(
+    slot: u32,
+    bars_ptr: u32,
+    ltf_len: u32,
+    spans_ptr: u32,
+    prim_len: u32,
+) {
+    let s = slot as usize;
+    let ln = ltf_len as usize;
+    let pn = prim_len as usize;
+    if s >= 2 || bars_ptr == 0 || ln == 0 {
+        return;
+    }
+    let bars_slice = unsafe { std::slice::from_raw_parts(bars_ptr as usize as *const f64, ln * 5) };
+    if let Ok(mut d) = LTF_DATA.lock() {
+        d[s].clear();
+        d[s].extend_from_slice(bars_slice);
+    }
+    if spans_ptr != 0 && pn > 0 {
+        let sp_slice = unsafe { std::slice::from_raw_parts(spans_ptr as usize as *const u32, pn * 2) };
+        if let Ok(mut sp) = LTF_SPANS.lock() {
+            sp[s].clear();
+            for pair in sp_slice.chunks_exact(2) {
+                sp[s].push((pair[0], pair[1]));
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_source_series(param_index: u32, ptr: u32, bar_count: u32) {
+    let idx = param_index as usize;
+    let n = bar_count as usize;
+    if idx >= 32 || ptr == 0 || n == 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, n) };
+    if let Ok(mut src) = SOURCE_SERIES.lock() {
+        src[idx].clear();
+        src[idx].extend_from_slice(slice);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_order_flow_ext(ptr: u32, bar_count: u32) {
+    let n = bar_count as usize;
+    if ptr == 0 || n == 0 {
+        ORDER_FLOW_EXT_LEN.store(0, Ordering::Relaxed);
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, n * 6) };
+    if let Ok(mut of) = ORDER_FLOW_EXT_DATA.lock() {
+        of.clear();
+        of.extend_from_slice(slice);
+        ORDER_FLOW_EXT_LEN.store(bar_count, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_book_snapshot(
+    bid_px: f64,
+    bid_qty: f64,
+    ask_px: f64,
+    ask_qty: f64,
+    levels_ptr: u32,
+    level_count: u32,
+) {
+    BOOK_BBO[0].store(bid_px.to_bits(), Ordering::Relaxed);
+    BOOK_BBO[1].store(bid_qty.to_bits(), Ordering::Relaxed);
+    BOOK_BBO[2].store(ask_px.to_bits(), Ordering::Relaxed);
+    BOOK_BBO[3].store(ask_qty.to_bits(), Ordering::Relaxed);
+    let cnt = (level_count as usize).min(32);
+    if let Ok(mut lvls) = BOOK_LEVELS.lock() {
+        lvls.clear();
+        if levels_ptr != 0 && cnt > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(levels_ptr as usize as *const f64, cnt * 4) };
+            lvls.extend_from_slice(slice);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_open_interest(ptr: u32, bar_count: u32) {
+    let n = bar_count as usize;
+    if ptr == 0 || n == 0 {
+        OI_LEN.store(0, Ordering::Relaxed);
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, n * 4) };
+    if let Ok(mut oi) = OI_DATA.lock() {
+        oi.clear();
+        oi.extend_from_slice(slice);
+        OI_LEN.store(bar_count, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_order_flow(ptr: u32, bar_count: u32) {
+    let n = bar_count as usize;
+    if ptr == 0 || n == 0 {
+        ORDER_FLOW_LEN.store(0, Ordering::Relaxed);
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, n * 5) };
+    if let Ok(mut of) = ORDER_FLOW_DATA.lock() {
+        of.clear();
+        of.extend_from_slice(slice);
+        ORDER_FLOW_LEN.store(bar_count, Ordering::Relaxed);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_liquidations(
+    slot: u32,
+    name_ptr: u32,
+    name_len: u32,
+    data_ptr: u32,
+    bar_count: u32,
+) {
+    let s = slot as usize;
+    let n = bar_count as usize;
+    if s == 0 && (data_ptr == 0 || n == 0) {
+        LIQ_VENUE_COUNT.store(0, Ordering::Relaxed);
+        for len_slot in &LIQ_LEN {
+            len_slot.store(0, Ordering::Relaxed);
+        }
+        return;
+    }
+    if s >= 8 || data_ptr == 0 || n == 0 {
+        return;
+    }
+    if s == 0 {
+        for len_slot in &LIQ_LEN {
+            len_slot.store(0, Ordering::Relaxed);
+        }
+    }
+    if let Ok(mut names) = LIQ_NAMES.lock() {
+        names[s].clear();
+        if name_ptr != 0 && name_len > 0 {
+            let clamped = (name_len as usize).min(32);
+            let bytes = unsafe { std::slice::from_raw_parts(name_ptr as usize as *const u8, clamped) };
+            names[s].push_str(&String::from_utf8_lossy(bytes));
+        }
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data_ptr as usize as *const f64, n * 4) };
+    if let Ok(mut liq) = LIQ_DATA.lock() {
+        liq[s].clear();
+        liq[s].extend_from_slice(slice);
+        LIQ_LEN[s].store(bar_count, Ordering::Relaxed);
+        let prev_cnt = LIQ_VENUE_COUNT.load(Ordering::Relaxed);
+        if slot + 1 > prev_cnt {
+            LIQ_VENUE_COUNT.store(slot + 1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_scene_ptr() -> u32 {
+    SCENE_BUF.lock().map_or(0, |buf| buf.as_ptr() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_scene_len() -> u32 {
+    SCENE_BUF.lock().map_or(0, |buf| buf.len() as u32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_abi_version() -> u32 {
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_alloc(byte_len: u32) -> u32 {
+    let words = (byte_len as usize).div_ceil(std::mem::size_of::<f64>()).max(1);
+    let mut buf = Vec::<f64>::with_capacity(words);
+    let ptr = buf.as_mut_ptr();
+    std::mem::forget(buf);
+    ptr as u32
+}

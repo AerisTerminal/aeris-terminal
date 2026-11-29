@@ -4748,7 +4748,7 @@ fn subscribe_indicator_input(
                         .then(|| {
                             app.indicator_menu_entries(cx)
                                 .get(app.chrome.selection())
-                                .copied()
+                                .cloned()
                         })
                         .flatten()
                 });

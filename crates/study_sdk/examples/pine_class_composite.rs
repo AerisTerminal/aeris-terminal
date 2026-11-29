@@ -193,6 +193,7 @@ fn update_dashboard_scene(
             text_color: Some(StudyColor::rgb(0xe2, 0xe8, 0xf0)),
             background_color: None,
             align: StudyTextAlign::Left,
+            ..StudyTableCell::default()
         },
     )?;
     ctx.scene_mut().set_table_cell(
@@ -204,6 +205,7 @@ fn update_dashboard_scene(
             text_color: Some(if net_delta >= 0 { bull } else { bear }),
             background_color: None,
             align: StudyTextAlign::Right,
+            ..StudyTableCell::default()
         },
     )
 }

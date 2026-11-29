@@ -9,6 +9,10 @@ pub struct InputEditorStyle {
     pub muted_foreground: Hsla,
     pub selection: Hsla,
     pub caret: Hsla,
+    pub gutter_background: Hsla,
+    pub gutter_border: Hsla,
+    pub gutter_foreground: Hsla,
+    pub active_line_background: Hsla,
 }
 
 impl InputEditorStyle {
@@ -35,12 +39,18 @@ impl InputEditorStyle {
             // A selection must not hide the glyphs it selects.
             selection.a = 0.4;
         }
+        let mut fallback_active_line = foreground;
+        fallback_active_line.a = 0.04;
 
         Self {
             foreground,
             muted_foreground: or(self.muted_foreground, colors.muted_foreground),
             selection,
             caret: or(self.caret, foreground),
+            gutter_background: or(self.gutter_background, colors.secondary),
+            gutter_border: or(self.gutter_border, colors.border),
+            gutter_foreground: or(self.gutter_foreground, colors.muted_foreground),
+            active_line_background: or(self.active_line_background, fallback_active_line),
         }
     }
 }

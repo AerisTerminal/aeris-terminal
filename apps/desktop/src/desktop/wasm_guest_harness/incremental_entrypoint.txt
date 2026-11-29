@@ -1,0 +1,72 @@
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_on_bar(
+    bar_index: u32,
+    flags: u32,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+    timestamp_ns: i64,
+    out_ptr: u32,
+    output_count: u32,
+) -> i32 {
+    if bar_index == 0 {
+        clear_scene_buf();
+    }
+    let idx = bar_index as usize;
+    if let Ok(mut ts) = TIMESTAMPS.lock() {
+        if ts.len() <= idx {
+            ts.resize(idx + 1, 0);
+        }
+        ts[idx] = timestamp_ns;
+    }
+    let count = (output_count as usize).clamp(1, 32);
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as usize as *mut f64, count) };
+    let is_new_bar = (flags & 1) != 0;
+    let is_confirmed = (flags & 2) != 0;
+    user_study::on_bar(idx, is_new_bar, is_confirmed, open, high, low, close, volume, out);
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_calculate(bars_ptr: u32, bar_count: u32, out_ptr: u32) -> i32 {
+    aeris_study_calculate_multi(bars_ptr, bar_count, out_ptr, 1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_calculate_multi(
+    bars_ptr: u32,
+    bar_count: u32,
+    out_ptr: u32,
+    output_count: u32,
+) -> i32 {
+    clear_scene_buf();
+    let n = bar_count as usize;
+    let count = (output_count as usize).clamp(1, 32);
+    if n == 0 {
+        return 0;
+    }
+    let base = bars_ptr as usize as *const f64;
+    let out_base = out_ptr as usize as *mut f64;
+    let (open, high, low, close, volume, flat_out) = unsafe {
+        (
+            std::slice::from_raw_parts(base, n),
+            std::slice::from_raw_parts(base.add(n), n),
+            std::slice::from_raw_parts(base.add(n * 2), n),
+            std::slice::from_raw_parts(base.add(n * 3), n),
+            std::slice::from_raw_parts(base.add(n * 4), n),
+            std::slice::from_raw_parts_mut(out_base, n * count),
+        )
+    };
+    let mut row_out = vec![f64::NAN; count];
+    for i in 0..n {
+        row_out.fill(f64::NAN);
+        user_study::on_bar(i, true, true, open[i], high[i], low[i], close[i], volume[i], &mut row_out);
+        for c in 0..count {
+            flat_out[c * n + i] = row_out[c];
+        }
+    }
+    0
+}

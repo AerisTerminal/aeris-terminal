@@ -1,0 +1,23 @@
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_calculate(bars_ptr: u32, bar_count: u32, out_ptr: u32) -> i32 {
+    clear_scene_buf();
+    let n = bar_count as usize;
+    if n == 0 {
+        return 0;
+    }
+    let base = bars_ptr as usize as *const f64;
+    let out_base = out_ptr as usize as *mut f64;
+    let (open, high, low, close, volume, out) = unsafe {
+        (
+            std::slice::from_raw_parts(base, n),
+            std::slice::from_raw_parts(base.add(n), n),
+            std::slice::from_raw_parts(base.add(n * 2), n),
+            std::slice::from_raw_parts(base.add(n * 3), n),
+            std::slice::from_raw_parts(base.add(n * 4), n),
+            std::slice::from_raw_parts_mut(out_base, n),
+        )
+    };
+    user_study::calculate(open, high, low, close, volume, out);
+    0
+}

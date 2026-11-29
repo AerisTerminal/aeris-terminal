@@ -105,22 +105,28 @@ pub fn evaluate_wasm_scan(
                 threshold,
             } => {
                 let curr = latest_value(&result.outputs, output_index);
-                (curr.is_some_and(|v| v > threshold), curr.unwrap_or(f64::NAN))
+                (
+                    curr.is_some_and(|v| v > threshold),
+                    curr.unwrap_or(f64::NAN),
+                )
             }
             WasmScanPredicate::LessThan {
                 output_index,
                 threshold,
             } => {
                 let curr = latest_value(&result.outputs, output_index);
-                (curr.is_some_and(|v| v < threshold), curr.unwrap_or(f64::NAN))
+                (
+                    curr.is_some_and(|v| v < threshold),
+                    curr.unwrap_or(f64::NAN),
+                )
             }
             WasmScanPredicate::CrossesAbove {
                 output_index,
                 threshold,
             } => {
                 let (prev, curr) = last_two_values(&result.outputs, output_index);
-                let ok = prev.is_some_and(|p| p <= threshold)
-                    && curr.is_some_and(|c| c > threshold);
+                let ok =
+                    prev.is_some_and(|p| p <= threshold) && curr.is_some_and(|c| c > threshold);
                 (ok, curr.unwrap_or(f64::NAN))
             }
             WasmScanPredicate::CrossesBelow {
@@ -128,8 +134,8 @@ pub fn evaluate_wasm_scan(
                 threshold,
             } => {
                 let (prev, curr) = last_two_values(&result.outputs, output_index);
-                let ok = prev.is_some_and(|p| p >= threshold)
-                    && curr.is_some_and(|c| c < threshold);
+                let ok =
+                    prev.is_some_and(|p| p >= threshold) && curr.is_some_and(|c| c < threshold);
                 (ok, curr.unwrap_or(f64::NAN))
             }
             WasmScanPredicate::NonZero { output_index } => {
@@ -233,12 +239,12 @@ mod tests {
                 bars: &flat.bars,
             },
         ];
-        let up_last = crate::fixed_point_to_f64(*up.bars.close.last().unwrap(), up.bars.price_scale)
-            .unwrap();
+        let up_last =
+            crate::fixed_point_to_f64(*up.bars.close.last().unwrap(), up.bars.price_scale).unwrap();
         let flat_last =
             crate::fixed_point_to_f64(*flat.bars.close.last().unwrap(), flat.bars.price_scale)
                 .unwrap();
-        let threshold = (up_last + flat_last) * 0.5;
+        let threshold = f64::midpoint(up_last, flat_last);
         let expected_winner = if up_last > flat_last {
             "UP_SYM"
         } else {

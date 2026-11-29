@@ -54,7 +54,7 @@ const CHROME_TAB_FLARE_RADIUS: f32 = 14.5;
 const CHROME_TAB_INACTIVE_RADIUS: f32 = 8.0;
 const CHROME_TAB_GROUP: &str = "aeris_chrome_tab";
 /// Cubic Bezier handle length for a true quarter-circle arc: `4/3 * (sqrt(2) - 1)`.
-const QUARTER_CIRCLE_KAPPA: f32 = 0.552_284_75;
+const QUARTER_CIRCLE_KAPPA: f32 = 0.552_284_8;
 
 fn tab_radius() -> Pixels {
     px(f32::from(RadiusToken::Full.logical_pixels()))
@@ -493,7 +493,7 @@ fn attached_chrome_tab_backdrop(
     let horizontal_bleed = px(CHROME_TAB_FLARE_RADIUS) + border_width;
     canvas(
         |_, _, _| {},
-        move |bounds, _, window, _| {
+        move |bounds, (), window, _| {
             paint_attached_chrome_tab(
                 window,
                 bounds,
@@ -730,12 +730,14 @@ mod tests {
 
     #[test]
     fn attached_chrome_tab_radius_hierarchy_sweeps_wider_at_the_base() {
-        assert!(super::CHROME_TAB_FLARE_RADIUS > super::CHROME_TAB_TOP_RADIUS);
-        assert!(super::CHROME_TAB_TOP_RADIUS > super::CHROME_TAB_INACTIVE_RADIUS);
-        assert!(
-            super::CHROME_TAB_FLARE_RADIUS + super::CHROME_TAB_TOP_RADIUS
-                < super::CHROME_TAB_ACTIVE_HEIGHT
-        );
+        const {
+            assert!(super::CHROME_TAB_FLARE_RADIUS > super::CHROME_TAB_TOP_RADIUS);
+            assert!(super::CHROME_TAB_TOP_RADIUS > super::CHROME_TAB_INACTIVE_RADIUS);
+            assert!(
+                super::CHROME_TAB_FLARE_RADIUS + super::CHROME_TAB_TOP_RADIUS
+                    < super::CHROME_TAB_ACTIVE_HEIGHT
+            );
+        }
     }
 
     #[gpui::test]

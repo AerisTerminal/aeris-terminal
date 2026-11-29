@@ -29,22 +29,28 @@ pub use aeris_charts_engine::{
     DepthLevel as ChartDepthLevel, LiquidationStyle, OpenInterestStyle,
 };
 pub use aeris_charts_engine::{
-    ExternalStudyError as ChartStudyOutputError, ExternalStudyFill as ChartStudyFill,
+    ExternalStudyCandleBar as ChartStudyCandleBar, ExternalStudyError as ChartStudyOutputError,
+    ExternalStudyFill as ChartStudyFill,
     ExternalStudyInputRequirements as ChartStudyInputRequirements,
     ExternalStudyInputStream as ChartStudyInputStream,
-    ExternalStudyLabelPlacement as ChartStudyLabelPlacement, ExternalStudyLevel as ChartStudyLevel,
+    ExternalStudyLabelPlacement as ChartStudyLabelPlacement,
+    ExternalStudyLabelShape as ChartStudyLabelShape, ExternalStudyLevel as ChartStudyLevel,
     ExternalStudyLineStyle as ChartStudyLineStyle,
     ExternalStudyOutputDescriptor as ChartStudyOutputDescriptor,
+    ExternalStudyOutputPresentation as ChartStudyOutputPresentation,
     ExternalStudyPaneTarget as ChartStudyPaneTarget, ExternalStudyPlotKind as ChartStudyPlotKind,
     ExternalStudyPointStyle as ChartStudyPointStyle,
     ExternalStudyScaleTarget as ChartStudyScaleTarget, ExternalStudySceneBox as ChartStudySceneBox,
     ExternalStudySceneDelta as ChartStudySceneDelta,
     ExternalStudySceneLabel as ChartStudySceneLabel, ExternalStudySceneLine as ChartStudySceneLine,
+    ExternalStudySceneLineFill as ChartStudySceneLineFill,
     ExternalStudySceneObject as ChartStudySceneObject,
     ExternalStudyScenePolyline as ChartStudyScenePolyline,
     ExternalStudySceneTable as ChartStudySceneTable,
     ExternalStudySceneTableCell as ChartStudySceneTableCell,
     ExternalStudyTablePosition as ChartStudyTablePosition,
+    ExternalStudyTextAlign as ChartStudyTextAlign, ExternalStudyTextSize as ChartStudyTextSize,
+    ExternalStudyTextVAlign as ChartStudyTextVAlign,
     ExternalStudyThresholdRegion as ChartStudyThresholdRegion,
 };
 use aeris_charts_render::color::Color;
@@ -2953,4 +2959,4 @@ pub use session_profiles::{
     TpoCells, TpoSettings, TradingSessionCalendar,
 };
 mod studies;
-pub use studies::{DEFAULT_STUDY_LINE_WIDTH, MAXIMUM_STUDY_LINE_WIDTH};
+pub use studies::{ChartStudyValueFormat, DEFAULT_STUDY_LINE_WIDTH, MAXIMUM_STUDY_LINE_WIDTH};

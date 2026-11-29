@@ -63,49 +63,64 @@ impl OrderFlowMenuStudy {
 /// One addable row of the indicator menu. Rendering, arrow keys, Enter and scrolling all index
 /// the same list: the starred rows first, then the matching order-flow studies, then the
 /// matching native indicators.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::desktop) enum IndicatorMenuEntry {
     OrderFlow(OrderFlowMenuStudy),
     Indicator(&'static chart_chrome::IndicatorSpec),
     Builtin(BuiltinIndicator),
+    UserScript {
+        identifier: String,
+        name: String,
+        favorite: bool,
+    },
 }
 
 /// The indicator menu's groups in display order; each non-empty one has a heading.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::desktop) enum IndicatorMenuGroup {
     Favorites,
+    UserScripts,
     OrderFlow,
     Indicators,
 }
 
 impl IndicatorMenuEntry {
-    pub(in crate::desktop) fn label(self) -> &'static str {
+    pub(in crate::desktop) fn label(&self) -> &str {
         match self {
             Self::OrderFlow(study) => study.label(),
             Self::Indicator(spec) => spec.label,
             Self::Builtin(indicator) => indicator.label(),
+            Self::UserScript { name, .. } => name.as_str(),
         }
     }
 
-    /// The identifier the chart chrome stars the row under.
-    pub(in crate::desktop) const fn favorite_identifier(self) -> &'static str {
+    /// The static identifier the chart chrome stars built-in rows under (`None` for user scripts).
+    pub(in crate::desktop) const fn static_favorite_identifier(&self) -> Option<&'static str> {
         match self {
-            Self::OrderFlow(study) => study.favorite_identifier(),
-            Self::Indicator(spec) => spec.kind.identifier(),
-            Self::Builtin(indicator) => indicator.identifier(),
+            Self::OrderFlow(study) => Some(study.favorite_identifier()),
+            Self::Indicator(spec) => Some(spec.kind.identifier()),
+            Self::Builtin(indicator) => Some(indicator.identifier()),
+            Self::UserScript { .. } => None,
         }
     }
 
     pub(in crate::desktop) fn group(
-        self,
+        &self,
         favorites: chart_chrome::IndicatorFavorites,
     ) -> IndicatorMenuGroup {
-        if favorites.contains(self.favorite_identifier()) {
-            IndicatorMenuGroup::Favorites
-        } else if matches!(self, Self::OrderFlow(_)) {
-            IndicatorMenuGroup::OrderFlow
-        } else {
-            IndicatorMenuGroup::Indicators
+        match self {
+            Self::UserScript { favorite: true, .. } => IndicatorMenuGroup::Favorites,
+            Self::UserScript {
+                favorite: false, ..
+            } => IndicatorMenuGroup::UserScripts,
+            _ if self
+                .static_favorite_identifier()
+                .is_some_and(|id| favorites.contains(id)) =>
+            {
+                IndicatorMenuGroup::Favorites
+            }
+            Self::OrderFlow(_) => IndicatorMenuGroup::OrderFlow,
+            _ => IndicatorMenuGroup::Indicators,
         }
     }
 }

@@ -237,6 +237,7 @@ indicator_settings = Paramètres de l'indicateur
 apply = Appliquer
 favorites = Favoris
 my_templates = Mes modèles
+my_scripts = Mes scripts
 indicator_templates = Modèles d'indicateurs
 save_indicator_template = Enregistrer le modèle d'indicateurs…
 save_indicator_template_title = Enregistrer le modèle d'indicateurs

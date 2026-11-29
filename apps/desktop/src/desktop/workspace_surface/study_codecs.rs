@@ -67,7 +67,7 @@ pub(super) fn runtime_study_registration_with_registry(
     Ok(registration)
 }
 
-pub(super) fn runtime_study_setting_value(
+pub(in crate::desktop) fn runtime_study_setting_value(
     value: &workspace_study_setting_state::Value,
 ) -> Result<StudySettingValue, String> {
     use aeris_market_runtime::study::{
@@ -320,6 +320,7 @@ pub(super) fn study_setting_input_text(value: &StudySettingValue) -> Option<Stri
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn study_setting_value_from_dialog(
     dialog: &StudySettingsDialogState,
     spec: &StudySettingSpec,

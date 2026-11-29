@@ -767,6 +767,74 @@ impl Coordinator<'_> {
         Ok(())
     }
 
+    fn insert_trade_handoff(
+        &mut self,
+        series: &BarSeriesKey,
+        generation: ProviderGeneration,
+        instrument_id: &str,
+        calendar_bar_stamp: super::calendar::CalendarBarStamp,
+        connected: bool,
+    ) {
+        if let Some(mut handoff) = TradeModel::with_calendar(
+            series,
+            generation,
+            std::sync::Arc::clone(&self.clock),
+            self.calendar.for_instrument(instrument_id),
+            calendar_bar_stamp,
+        ) {
+            handoff.connected = connected;
+            self.series.insert_trade(series.clone(), handoff);
+        }
+    }
+
+    fn ensure_provider_candle_handoff(
+        &mut self,
+        series: &BarSeriesKey,
+        descriptor: super::ProviderDescriptor,
+        connected: bool,
+    ) -> Result<(), String> {
+        if self.series.candle_contains_key(series) || self.series.trade_contains_key(series) {
+            return Ok(());
+        }
+        let generation = self.provider_generation_for_series(series)?;
+        let instrument = self.installed_instrument(series)?.clone();
+        match descriptor
+            .capabilities
+            .candle_wire_interval
+            .ok_or_else(|| "provider candle interval is unavailable".to_string())
+            .and_then(|resolve| resolve(series.period))
+        {
+            Ok(interval) => {
+                let mut handoff = SeriesLifecycle::with_clock(
+                    series.clone(),
+                    generation,
+                    &instrument.provider_symbol,
+                    &interval,
+                    std::sync::Arc::clone(&self.clock),
+                );
+                handoff.connected = connected;
+                self.series.insert_candle(series.clone(), handoff);
+            }
+            Err(_)
+                if descriptor
+                    .capabilities
+                    .engine
+                    .streams
+                    .contains(MarketStream::Trades) =>
+            {
+                self.insert_trade_handoff(
+                    series,
+                    generation,
+                    &instrument.instrument_id,
+                    descriptor.capabilities.calendar_bar_stamp,
+                    connected,
+                );
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_realtime(&mut self, series: &BarSeriesKey) -> Result<(), String> {
         let streams = self
             .engine
@@ -803,16 +871,13 @@ impl Coordinator<'_> {
                                 .to_string()
                         })?
                         .clone();
-                    if let Some(mut handoff) = TradeModel::with_calendar(
+                    self.insert_trade_handoff(
                         series,
                         generation,
-                        std::sync::Arc::clone(&self.clock),
-                        self.calendar.for_instrument(&instrument.instrument_id),
+                        &instrument.instrument_id,
                         descriptor.capabilities.calendar_bar_stamp,
-                    ) {
-                        handoff.connected = connected;
-                        self.series.insert_trade(series.clone(), handoff);
-                    }
+                        connected,
+                    );
                 }
                 match descriptor.capabilities.trade_demand_policy {
                     super::TradeDemandPolicy::Immediate => {
@@ -831,51 +896,7 @@ impl Coordinator<'_> {
                     // Disconnected event. Retire that fence when demand resumes.
                     self.session_mut(&series.provider_id).stop_pending = None;
                 }
-                if !self.series.candle_contains_key(series)
-                    && !self.series.trade_contains_key(series)
-                {
-                    let generation = self.provider_generation_for_series(series)?;
-                    let instrument = self.installed_instrument(series)?.clone();
-                    match descriptor
-                        .capabilities
-                        .candle_wire_interval
-                        .ok_or_else(|| "provider candle interval is unavailable".to_string())
-                        .and_then(|resolve| resolve(series.period))
-                    {
-                        Ok(interval) => {
-                            let mut handoff = SeriesLifecycle::with_clock(
-                                series.clone(),
-                                generation,
-                                &instrument.provider_symbol,
-                                &interval,
-                                std::sync::Arc::clone(&self.clock),
-                            );
-                            handoff.connected = connected;
-                            self.series.insert_candle(series.clone(), handoff);
-                        }
-                        Err(err) => {
-                            if descriptor
-                                .capabilities
-                                .engine
-                                .streams
-                                .contains(MarketStream::Trades)
-                            {
-                                if let Some(mut handoff) = TradeModel::with_calendar(
-                                    series,
-                                    generation,
-                                    std::sync::Arc::clone(&self.clock),
-                                    self.calendar.for_instrument(&instrument.instrument_id),
-                                    descriptor.capabilities.calendar_bar_stamp,
-                                ) {
-                                    handoff.connected = connected;
-                                    self.series.insert_trade(series.clone(), handoff);
-                                }
-                            } else {
-                                return Err(err);
-                            }
-                        }
-                    }
-                }
+                self.ensure_provider_candle_handoff(series, descriptor, connected)?;
                 if descriptor.capabilities.candle_demand_policy
                     == super::CandleDemandPolicy::ReconcileAfterSelection
                 {

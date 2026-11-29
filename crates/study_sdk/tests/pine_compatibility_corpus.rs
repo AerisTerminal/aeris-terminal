@@ -59,6 +59,7 @@ fn calculate_ksr6(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String> {
                 text_color: Some(bull),
                 background_color: None,
                 align: StudyTextAlign::Left,
+                ..StudyTableCell::default()
             },
         )?;
     }
@@ -212,6 +213,7 @@ fn zigzag_mutable_scene_lifecycle_is_expressible_through_public_sdk_only() {
                     style: StudyLabelStyle::LabelDown,
                     color: StudyColor::rgb(0x22, 0xc5, 0x5e),
                     text_color: StudyColor::rgb(0xff, 0xff, 0xff),
+                    size: StudyTextSize::Normal,
                 })?;
                 Ok(())
             },
@@ -266,9 +268,13 @@ fn fvg_and_session_opening_range_with_alerts_are_expressible_through_public_sdk_
                     border_color: StudyColor::rgb(0x60, 0xa5, 0xfa),
                     border_width: 1,
                     border_style: StudyLineStyle::Solid,
+                    extend: StudyLineExtend::None,
                     fill_color: Some(StudyColor::rgba(96, 165, 250, 36)),
                     text: Some("FVG".to_string()),
                     text_color: Some(StudyColor::rgb(0xbf, 0xdb, 0xfe)),
+                    text_halign: StudyTextAlign::Center,
+                    text_valign: StudyTextVAlign::Middle,
+                    text_size: StudyTextSize::Normal,
                 })?;
                 ctx.add_level(StudyLevelSpec {
                     value: StudyDecimal {
@@ -343,6 +349,7 @@ fn multi_symbol_mtf_heatmap_dashboard_is_expressible_through_public_sdk_only() {
                         text_color: Some(StudyColor::rgb(0xf8, 0xfa, 0xfc)),
                         background_color: Some(StudyColor::rgb(0x1e, 0x29, 0x3b)),
                         align: StudyTextAlign::Left,
+                        ..StudyTableCell::default()
                     },
                 )?;
             }
@@ -416,6 +423,7 @@ fn label_and_polyline_scene_deltas_remain_compact_under_churn() {
             style: StudyLabelStyle::Circle,
             color: StudyColor::rgb(0x22, 0xc5, 0x5e),
             text_color: StudyColor::rgb(0xff, 0xff, 0xff),
+            size: StudyTextSize::Normal,
         })
         .expect("label creates");
 
@@ -513,9 +521,13 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                 border_color: StudyColor::rgb(0x38, 0xbd, 0xf8),
                 border_width: 1,
                 border_style: StudyLineStyle::Solid,
+                extend: StudyLineExtend::None,
                 fill_color: Some(StudyColor::rgba(0x38, 0xbd, 0xf8, 0x20)),
                 text: None,
                 text_color: None,
+                text_halign: StudyTextAlign::Center,
+                text_valign: StudyTextVAlign::Middle,
+                text_size: StudyTextSize::Normal,
             })
             .expect("initial 400 boxes fit under bound");
         live_ids.push(id);
@@ -538,9 +550,13 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                     border_color: StudyColor::rgb(0x22, 0xc5, 0x5e),
                     border_width: 1,
                     border_style: StudyLineStyle::Solid,
+                    extend: StudyLineExtend::None,
                     fill_color: None,
                     text: None,
                     text_color: None,
+                    text_halign: StudyTextAlign::Center,
+                    text_valign: StudyTextVAlign::Middle,
+                    text_size: StudyTextSize::Normal,
                 })
                 .expect("steady-state create stays bounded");
             live_ids.push(id);
@@ -554,6 +570,7 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                     style: StudyLabelStyle::TextOnly,
                     color: StudyColor::rgb(0xf5, 0x9e, 0x0b),
                     text_color: StudyColor::rgb(0xff, 0xff, 0xff),
+                    size: StudyTextSize::Normal,
                 }),
             )
             .expect("steady-state update stays bounded");
@@ -577,6 +594,7 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                 style: StudyLabelStyle::TextOnly,
                 color: StudyColor::rgb(0, 0, 0),
                 text_color: StudyColor::rgb(255, 255, 255),
+                size: StudyTextSize::Normal,
             })
             .expect("fits up to exact cap");
     }
@@ -588,6 +606,7 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                 style: StudyLabelStyle::TextOnly,
                 color: StudyColor::rgb(0, 0, 0),
                 text_color: StudyColor::rgb(255, 255, 255),
+                size: StudyTextSize::Normal,
             })
             .is_err()
     );

@@ -9,8 +9,9 @@ use super::{
     AssertUnwindSafe, DynamicStudyCalculate, NativeStudyCalculate, NativeStudyCalculation,
     NativeStudyState, ResolvedStudyInput, StudyAlertEvent, StudyChartContext, StudyDepthView,
     StudyDirtyRange, StudyExecutionContext, StudyExecutionMeta, StudyLiveMarketData,
-    StudyOutputBuffer, StudyOutputTimeline, StudyQuoteView, StudySceneState, StudySettings,
-    StudyStyleOverlay, StudyTradeWindow, bounded_execution_detail, catch_unwind,
+    StudyOpenInterestSample, StudyOutputBuffer, StudyOutputTimeline, StudyQuoteView,
+    StudySceneState, StudySettings, StudyStyleOverlay, StudyTradeWindow, StudyVenueLiquidations,
+    bounded_execution_detail, catch_unwind,
 };
 use crate::RetainedMarketTrade;
 use std::{
@@ -41,10 +42,12 @@ struct LiveInput {
     quote: Option<(TopOfBookQuote, u8, u8)>,
     trades: Option<(VecDeque<RetainedMarketTrade>, u64, u64, u8, u8)>,
     depth: Option<(OrderBook, u8, u8)>,
+    open_interest: Vec<StudyOpenInterestSample>,
+    liquidations: Vec<StudyVenueLiquidations>,
 }
 
 impl LiveInput {
-    fn snapshot(value: StudyLiveMarketData<'_>) -> Self {
+    fn snapshot(value: &StudyLiveMarketData<'_>) -> Self {
         Self {
             quote: value
                 .quote
@@ -61,10 +64,13 @@ impl LiveInput {
             depth: value
                 .depth
                 .map(|d| (d.book.clone(), d.price_scale, d.quantity_scale)),
+            open_interest: value.open_interest.to_vec(),
+            liquidations: value.liquidations.to_vec(),
         }
     }
     fn view(&self) -> StudyLiveMarketData<'_> {
         StudyLiveMarketData {
+            instrument_meta: None,
             quote: self
                 .quote
                 .as_ref()
@@ -77,6 +83,8 @@ impl LiveInput {
                 .depth
                 .as_ref()
                 .map(|(d, p, s)| StudyDepthView::new(d, *p, *s)),
+            open_interest: &self.open_interest,
+            liquidations: &self.liquidations,
         }
     }
 }
@@ -213,7 +221,7 @@ impl Executor {
             live: calculation
                 .live_inputs
                 .iter()
-                .map(|value| value.map(LiveInput::snapshot))
+                .map(|value| value.map(|v| LiveInput::snapshot(&v)))
                 .collect(),
             timeline: calculation.timeline.clone(),
             dirty: calculation.dirty,

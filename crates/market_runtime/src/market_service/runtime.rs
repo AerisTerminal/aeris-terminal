@@ -20,6 +20,7 @@ use aeris_trading::market::{MarketFeedError, QuoteInterest, QuoteInterestSink};
 struct RuntimeChannels {
     releases: Arc<Mutex<Vec<MarketDataLeaseId>>>,
     latest: Arc<Mutex<super::quotes::QuoteBook>>,
+    open_interest_cache: Arc<Mutex<super::OpenInterestCache>>,
     trading_feed: Arc<super::trading_feed::TradingFeedOutbox>,
     outbox: Arc<super::outbox::ConsumerOutbox>,
     recording: Arc<super::recording::MarketRecording>,
@@ -719,6 +720,7 @@ impl MarketService {
         .map_err(String::from)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn start_from_builder(builder: MarketServiceBuilder) -> Result<Self, MarketServiceError> {
         let MarketServiceBuilder {
             providers,
@@ -747,6 +749,15 @@ impl MarketService {
                     .map(|source| (provider.descriptor.id, Arc::clone(source)))
             })
             .collect();
+        let liquidation_breakdowns = providers
+            .iter()
+            .filter_map(|provider| {
+                provider
+                    .liquidation_breakdown
+                    .as_ref()
+                    .map(|snapshot| (provider.descriptor.id, Arc::clone(snapshot)))
+            })
+            .collect();
         let descriptors = providers
             .iter()
             .map(|provider| provider.descriptor)
@@ -756,6 +767,7 @@ impl MarketService {
         let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
         let quote_releases = Arc::new(Mutex::new(Vec::new()));
         let quotes = Arc::new(Mutex::new(super::quotes::QuoteBook::default()));
+        let open_interest_cache = Arc::new(Mutex::new(super::OpenInterestCache::default()));
         let trading_feed = Arc::new(super::trading_feed::TradingFeedOutbox::default());
         let outbox = Arc::new(super::outbox::ConsumerOutbox::default());
         let recording = Arc::new(super::recording::MarketRecording::new(Arc::new(
@@ -782,6 +794,8 @@ impl MarketService {
                 OwnedCoordinatorChannels {
                     commands: command_rx,
                     providers: provider_registry,
+                    liquidation_breakdowns,
+                    open_interest_cache: Arc::clone(&open_interest_cache),
                     quote_releases: Arc::clone(&quote_releases),
                     quotes: Arc::clone(&quotes),
                     trading_feed: Arc::clone(&trading_feed),
@@ -811,6 +825,7 @@ impl MarketService {
             RuntimeChannels {
                 releases: quote_releases,
                 latest: quotes,
+                open_interest_cache,
                 trading_feed,
                 outbox,
                 recording,
@@ -858,6 +873,7 @@ impl MarketService {
         let RuntimeChannels {
             releases: quote_releases,
             latest: quotes,
+            open_interest_cache,
             trading_feed,
             outbox,
             recording,
@@ -878,7 +894,7 @@ impl MarketService {
                 shutdown_wake,
                 provider_presentations,
                 open_interest_sources,
-                open_interest_cache: Mutex::new(super::OpenInterestCache::default()),
+                open_interest_cache,
                 liquidation_sources,
                 liquidation_cache: Mutex::new(super::LiquidationCache::default()),
                 provider_auth,
@@ -1845,6 +1861,9 @@ mod tests {
             RuntimeChannels {
                 releases: Arc::new(Mutex::new(Vec::new())),
                 latest: Arc::new(Mutex::new(super::super::quotes::QuoteBook::default())),
+                open_interest_cache: Arc::new(Mutex::new(
+                    super::super::OpenInterestCache::default(),
+                )),
                 trading_feed: Arc::new(super::super::trading_feed::TradingFeedOutbox::default()),
                 outbox: Arc::new(super::super::outbox::ConsumerOutbox::default()),
                 recording: Arc::new(super::super::recording::MarketRecording::new(Arc::new(
@@ -1892,6 +1911,9 @@ mod tests {
             RuntimeChannels {
                 releases: Arc::clone(&releases),
                 latest: Arc::new(Mutex::new(super::super::quotes::QuoteBook::default())),
+                open_interest_cache: Arc::new(Mutex::new(
+                    super::super::OpenInterestCache::default(),
+                )),
                 trading_feed: Arc::new(super::super::trading_feed::TradingFeedOutbox::default()),
                 outbox: Arc::new(super::super::outbox::ConsumerOutbox::default()),
                 recording: Arc::new(super::super::recording::MarketRecording::new(Arc::new(

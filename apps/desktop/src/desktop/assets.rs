@@ -77,10 +77,11 @@ pub enum UiIcon {
     CancelCircle,
     JumpToEnd,
     Notification,
+    CodeSquare,
 }
 
 impl UiIcon {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 64] = [
         Self::Add,
         Self::ArrowLeft,
         Self::ArrowRightDouble,
@@ -144,6 +145,7 @@ impl UiIcon {
         Self::CancelCircle,
         Self::JumpToEnd,
         Self::Notification,
+        Self::CodeSquare,
     ];
 
     #[must_use]
@@ -212,6 +214,7 @@ impl UiIcon {
             Self::CancelCircle => "cancel-circle.svg",
             Self::JumpToEnd => "jump-to-end.svg",
             Self::Notification => "notification.svg",
+            Self::CodeSquare => "code-square.svg",
         };
         format!("{UI_ASSET_PREFIX}{name}").into()
     }
@@ -695,6 +698,7 @@ fn ui_asset(path: &str) -> Option<&'static [u8]> {
         "cancel-circle.svg" => include_bytes!("../../assets/icons/ui/cancel-circle.svg"),
         "jump-to-end.svg" => include_bytes!("../../assets/icons/ui/jump-to-end.svg"),
         "notification.svg" => include_bytes!("../../assets/icons/ui/notification.svg"),
+        "code-square.svg" => include_bytes!("../../assets/icons/ui/code-square.svg"),
         _ => return None,
     })
 }

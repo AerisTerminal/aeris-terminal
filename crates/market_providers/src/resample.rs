@@ -52,14 +52,20 @@ pub(crate) fn select_base_period(
         }
         BarPeriod::Week { weeks } => {
             if native_seconds.contains(&86_400) {
-                Some((BarPeriod::time(86_400).ok()?, (weeks as usize).saturating_mul(7).max(1)))
+                Some((
+                    BarPeriod::time(86_400).ok()?,
+                    (weeks as usize).saturating_mul(7).max(1),
+                ))
             } else {
                 None
             }
         }
         BarPeriod::Month { months } => {
             if native_seconds.contains(&86_400) {
-                Some((BarPeriod::time(86_400).ok()?, (months as usize).saturating_mul(31).max(1)))
+                Some((
+                    BarPeriod::time(86_400).ok()?,
+                    (months as usize).saturating_mul(31).max(1),
+                ))
             } else {
                 None
             }
@@ -120,13 +126,13 @@ fn bucket_start_unix_nanos(ts: i64, period: BarPeriod) -> Option<i64> {
         }
         BarPeriod::Month { months } => {
             let day = ts.div_euclid(NANOS_PER_DAY);
-            let (year, month, _) = civil_from_days(day);
+            let (year, month, _) = civil_from_days(day)?;
             let m0 = i32::from(month) - 1;
             let step = i32::try_from(months).ok()?.max(1);
             let total_months = year * 12 + m0;
             let bucket_total = total_months.div_euclid(step) * step;
             let b_year = bucket_total.div_euclid(12);
-            let b_month = (bucket_total.rem_euclid(12) + 1) as u8;
+            let b_month = u8::try_from(bucket_total.rem_euclid(12) + 1).ok()?;
             let b_day = days_from_civil(b_year, b_month, 1);
             Some(b_day.saturating_mul(NANOS_PER_DAY))
         }
@@ -135,29 +141,29 @@ fn bucket_start_unix_nanos(ts: i64, period: BarPeriod) -> Option<i64> {
 }
 
 /// Howard Hinnant's civil-from-days algorithm (UTC).
-const fn civil_from_days(days_since_epoch: i64) -> (i32, u8, u8) {
+fn civil_from_days(days_since_epoch: i64) -> Option<(i32, u8, u8)> {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
+    let doe = (z - era * 146_097).cast_unsigned();
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
+    let y = yoe.cast_signed() + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
-    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
-    (year, m, d)
+    let d = u8::try_from(doy - (153 * mp + 2) / 5 + 1).ok()?;
+    let m = u8::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).ok()?;
+    let year = i32::try_from(y + i64::from(m <= 2)).ok()?;
+    Some((year, m, d))
 }
 
 /// Howard Hinnant's days-from-civil algorithm (UTC).
 const fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     let y = (year as i64) - if month <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
+    let yoe = (y - era * 400).cast_unsigned();
     let m = month as u64;
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
+    era * 146_097 + doe.cast_signed() - 719_468
 }
 
 /// Aggregates a finer-cadence [`HistorySnapshot`] into `target_period`, preserving exact OHLCV
@@ -170,7 +176,8 @@ pub(crate) fn resample_snapshot(
     let mut forming_bucket: Option<i64> = None;
 
     let mut fold_bar = |bar: MarketBar, is_forming: bool| {
-        let Some(bucket) = bucket_start_unix_nanos(bar.exchange_timestamp_unix_nanos, target_period)
+        let Some(bucket) =
+            bucket_start_unix_nanos(bar.exchange_timestamp_unix_nanos, target_period)
         else {
             return;
         };
@@ -228,16 +235,16 @@ pub(crate) fn resample_snapshot(
 mod tests {
     use super::*;
 
-    fn bar(ts_sec: i64, o: i64, h: i64, l: i64, c: i64, v: i64) -> MarketBar {
+    fn bar(ts_sec: i64, open: i64, high: i64, low: i64, close: i64, volume: i64) -> MarketBar {
         MarketBar {
             source_sequence: 1,
             exchange_timestamp_seconds: ts_sec,
             exchange_timestamp_unix_nanos: ts_sec * NANOS_PER_SECOND,
-            open: o,
-            high: h,
-            low: l,
-            close: c,
-            volume: v,
+            open,
+            high,
+            low,
+            close,
+            volume,
         }
     }
 
@@ -267,7 +274,10 @@ mod tests {
         assert_eq!(out.bars[0].low, 95);
         assert_eq!(out.bars[0].close, 112);
         assert_eq!(out.bars[0].volume, 30);
-        assert_eq!(out.bars[1].exchange_timestamp_unix_nanos, 600 * NANOS_PER_SECOND);
+        assert_eq!(
+            out.bars[1].exchange_timestamp_unix_nanos,
+            600 * NANOS_PER_SECOND
+        );
         assert_eq!(out.bars[1].close, 122);
         assert_eq!(out.bars[1].volume, 40);
         let forming = out.forming.expect("forming preserved");

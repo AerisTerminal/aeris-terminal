@@ -297,6 +297,7 @@ pub(super) fn chrome_overlay_content(
             IndicatorDialogState {
                 extent,
                 input: &app_state.indicator_input,
+                section: app_state.chrome.indicator_section(),
                 keyboard_selection: app_state.chrome.selection(),
                 keyboard_active: app_state.chrome.list_keyboard_active(),
                 scroll: &app_state.scrolls.indicator,

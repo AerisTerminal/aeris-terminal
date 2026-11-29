@@ -1,4 +1,6 @@
 use super::native_ui::input::{SyntaxHighlighter, TextArea, TextareaState};
+use super::native_ui::menu::{MenuAlign, MenuAnchor, MenuPanel, MenuPlacement, MenuRow, MenuSide};
+use super::native_ui::theme::platform_border_width;
 use super::study_editor_highlight::{
     STUDY_API_QUICK_REF, STUDY_SNIPPETS, line_column_to_byte_range, matching_completions,
     rust_syntax_highlighter,
@@ -10,6 +12,7 @@ use super::study_editor_store::{
     probe_study_dev_pack, probe_study_dev_pack_fresh, run_offline_preview_check,
 };
 use super::*;
+use aeris_design_system::ThemeColor;
 use aeris_localization::{panels, tr};
 use aeris_study_sdk::project::{
     StudyDiagnostic, StudyDiagnosticSeverity, StudyProjectLibrary, StudyProjectTemplate,
@@ -19,7 +22,7 @@ use aeris_study_sdk::toolchain::{PreviewFixturePreset, StudyDevPackStatus};
 use aeris_study_sdk::wasm_runtime::{
     CompiledWasmStudy, WasmStudyLogLevel, WasmStudyTelemetry, WasmStudyTelemetrySink,
 };
-use std::path::PathBuf;
+use std::cell::RefCell;
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -55,6 +58,19 @@ impl Render for StudyEditorHeightDrag {
     }
 }
 
+type HighlighterThemeKey = (ThemeColor, ThemeColor, ThemeColor, ThemeColor);
+
+fn highlighter_theme_key(theme: &AerisTheme) -> HighlighterThemeKey {
+    let colors = theme.colors;
+    (
+        colors.surface,
+        colors.primary,
+        colors.purple,
+        colors.text_default,
+    )
+}
+
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct StudyEditorDialogState {
     pub(super) store: StudyProjectStore,
     pub(super) library: StudyProjectLibrary,
@@ -62,7 +78,7 @@ pub(super) struct StudyEditorDialogState {
     pub(super) new_id_input: Entity<InputState>,
     pub(super) search_input: Entity<InputState>,
     pub(super) source_input: Entity<TextareaState>,
-    pub(super) highlighter: SyntaxHighlighter,
+    pub(super) highlighter_cache: RefCell<(HighlighterThemeKey, SyntaxHighlighter)>,
     pub(super) diagnostics: Vec<StudyDiagnostic>,
     pub(super) status_message: Option<String>,
     pub(super) busy_label: Option<String>,
@@ -70,6 +86,8 @@ pub(super) struct StudyEditorDialogState {
     pub(super) dock: StudyEditorDock,
     pub(super) width: f32,
     pub(super) height: f32,
+    pub(super) maximized: bool,
+    pub(super) minimap: bool,
     pub(super) popover: StudyEditorPopover,
     pub(super) find_open: bool,
     pub(super) snippets_open: bool,
@@ -94,12 +112,22 @@ const TEMPLATES: [(StudyProjectTemplate, &str); 5] = [
 
 impl StudyEditorDialogState {
     pub(super) fn open(
-        data_root: PathBuf,
+        data_root: &std::path::Path,
         theme: &AerisTheme,
         window: &mut Window,
         cx: &mut Context<WorkspaceSurface>,
     ) -> Self {
-        let store = StudyProjectStore::new(&data_root);
+        Self::open_for_project(data_root, None, theme, window, cx)
+    }
+
+    pub(super) fn open_for_project(
+        data_root: &std::path::Path,
+        initial_project_id: Option<&str>,
+        theme: &AerisTheme,
+        window: &mut Window,
+        cx: &mut Context<WorkspaceSurface>,
+    ) -> Self {
+        let store = StudyProjectStore::new(data_root);
         let (mut library, warnings) = store.load_library();
 
         // Always open with a live, ready-to-edit Rust indicator project so the code
@@ -111,13 +139,18 @@ impl StudyEditorDialogState {
                 StudyProjectTemplate::StatelessOverlay,
             )
         {
-            let _ = store.save_project(project);
+            drop(store.save_project(project));
         }
 
-        let selected_id = library
-            .iter()
-            .next()
-            .map(|project| project.manifest.identifier.clone());
+        let selected_id = initial_project_id
+            .filter(|id| library.get(id).is_some())
+            .map(str::to_string)
+            .or_else(|| {
+                library
+                    .iter()
+                    .next()
+                    .map(|project| project.manifest.identifier.clone())
+            });
         let initial_source = selected_id
             .as_deref()
             .and_then(|id| library.get(id))
@@ -132,16 +165,18 @@ impl StudyEditorDialogState {
             TextareaState::new(window, input_cx).placeholder("// Rust study source")
         });
         source_input.update(cx, |input, input_cx| {
+            input.set_code_editor(true);
             input.set_soft_wrap(false, window, input_cx);
             if !initial_source.is_empty() {
                 input.set_value(initial_source, window, input_cx);
             }
         });
-        let highlighter = rust_syntax_highlighter(theme);
-        let status_message = if !warnings.is_empty() {
-            Some(warnings.join(" · "))
-        } else {
+        let highlighter_cache =
+            RefCell::new((highlighter_theme_key(theme), rust_syntax_highlighter(theme)));
+        let status_message = if warnings.is_empty() {
             Some("Ready".to_string())
+        } else {
+            Some(warnings.join(" · "))
         };
 
         // Probe rustc + wasm32-unknown-unknown asynchronously off the GPUI thread so
@@ -160,13 +195,15 @@ impl StudyEditorDialogState {
                     status
                 })
                 .await;
-            let _ = surface.update(cx, |surface, surface_cx| {
-                if let Some(dialog) = surface.study_editor.as_mut() {
-                    dialog.dev_pack_status = Some(status);
-                    dialog.probe_task = None;
-                    surface_cx.notify();
-                }
-            });
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        dialog.dev_pack_status = Some(status);
+                        dialog.probe_task = None;
+                        surface_cx.notify();
+                    }
+                })
+                .ok();
         });
 
         Self {
@@ -176,7 +213,7 @@ impl StudyEditorDialogState {
             new_id_input,
             search_input,
             source_input,
-            highlighter,
+            highlighter_cache,
             diagnostics: Vec::new(),
             status_message,
             busy_label: None,
@@ -184,6 +221,8 @@ impl StudyEditorDialogState {
             dock: StudyEditorDock::Right,
             width: 560.0,
             height: 340.0,
+            maximized: false,
+            minimap: true,
             popover: StudyEditorPopover::None,
             find_open: false,
             snippets_open: false,
@@ -324,6 +363,18 @@ impl StudyEditorDialogState {
             self.status_message = Some(format!("Update failed: {error:?}"));
             return;
         }
+        let fallback_name = self
+            .library
+            .get(&identifier)
+            .map_or_else(|| identifier.clone(), |p| p.manifest.name.clone());
+        if self
+            .store
+            .save_source_with_manifest_sync(&identifier, &fallback_name, &source)
+            .is_ok()
+        {
+            let (reloaded, _) = self.store.load_library();
+            self.library = reloaded;
+        }
         self.active_job_id = self.active_job_id.wrapping_add(1);
         let job_id = self.active_job_id;
         self.busy_label = Some(format!("Compiling `{identifier}` to WASM..."));
@@ -337,20 +388,22 @@ impl StudyEditorDialogState {
                     compile_study_source_to_wasm_with_store(&source, Some(&store_clone))
                 })
                 .await;
-            let _ = surface.update(cx, |surface, surface_cx| {
-                if let Some(dialog) = surface.study_editor.as_mut() {
-                    if dialog.active_job_id != job_id {
-                        return;
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        if dialog.active_job_id != job_id {
+                            return;
+                        }
+                        dialog.busy_label = None;
+                        dialog.active_task = None;
+                        dialog.finish_build_and_save(&identifier, build_result);
+                        if !dialog.diagnostics.is_empty() {
+                            dialog.console_open = true;
+                        }
+                        surface_cx.notify();
                     }
-                    dialog.busy_label = None;
-                    dialog.active_task = None;
-                    dialog.finish_build_and_save(&identifier, build_result);
-                    if !dialog.diagnostics.is_empty() {
-                        dialog.console_open = true;
-                    }
-                    surface_cx.notify();
-                }
-            });
+                })
+                .ok();
         }));
     }
 
@@ -371,17 +424,30 @@ impl StudyEditorDialogState {
                     self.status_message = Some(error);
                     return;
                 }
-                let _ = self.library.record_build_success(
-                    identifier,
-                    artifact.source_sha256,
-                    artifact.artifact_sha256.clone(),
-                );
-                let kib = artifact.wasm_bytes.len().div_ceil(1024);
-                self.status_message = match self
+                let _ = self
                     .library
-                    .get(identifier)
-                    .map(|project| self.store.save_project(project))
-                {
+                    .record_build_success(
+                        identifier,
+                        artifact.source_sha256.clone(),
+                        artifact.artifact_sha256.clone(),
+                    )
+                    .ok();
+                let kib = artifact.wasm_bytes.len().div_ceil(1024);
+                let save_result = self.library.get(identifier).map(|project| {
+                    self.store.save_source_with_manifest_sync(
+                        identifier,
+                        &project.manifest.name,
+                        &project.source,
+                    )?;
+                    self.store.save_last_good_wasm(
+                        identifier,
+                        &artifact.source_sha256,
+                        &artifact.toolchain_identity,
+                        &artifact.wasm_bytes,
+                    )?;
+                    Ok::<(), String>(())
+                });
+                self.status_message = match save_result {
                     Some(Ok(())) => Some(format!(
                         "Built WASM ({kib} KiB · {})",
                         &artifact.artifact_sha256[..12]
@@ -391,10 +457,13 @@ impl StudyEditorDialogState {
                 };
             }
             Err(diagnostics) => {
-                self.diagnostics = diagnostics.clone();
-                let _ = self.library.record_build_failure(identifier, diagnostics);
+                self.diagnostics.clone_from(&diagnostics);
+                let _ = self
+                    .library
+                    .record_build_failure(identifier, diagnostics)
+                    .ok();
                 if let Some(project) = self.library.get(identifier) {
-                    let _ = self.store.save_project(project);
+                    let _ = self.store.save_project(project).ok();
                 }
                 self.status_message = Some(format!(
                     "Build failed ({} diagnostic(s)); last-good artifact preserved",
@@ -415,32 +484,35 @@ impl StudyEditorDialogState {
         self.status_message = None;
 
         self.active_task = Some(cx.spawn(async move |surface, cx| {
-            let (diagnostics, summary, telemetry) = cx
-                .background_executor()
-                .spawn(async move {
-                    run_offline_preview_check(&source, PreviewFixturePreset::Uptrend)
-                })
-                .await;
-            let _ = surface.update(cx, |surface, surface_cx| {
-                if let Some(dialog) = surface.study_editor.as_mut() {
-                    if dialog.active_job_id != job_id {
-                        return;
+            let (diagnostics, summary, telemetry) =
+                cx.background_executor()
+                    .spawn(async move {
+                        run_offline_preview_check(&source, PreviewFixturePreset::Uptrend)
+                    })
+                    .await;
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        if dialog.active_job_id != job_id {
+                            return;
+                        }
+                        let has_console_output = telemetry
+                            .as_ref()
+                            .is_some_and(|t| !t.logs.is_empty() || t.strategy_report.is_some());
+                        dialog.busy_label = None;
+                        dialog.active_task = None;
+                        dialog.console_open = !diagnostics.is_empty() || has_console_output;
+                        dialog.diagnostics = diagnostics;
+                        dialog.preview_telemetry = telemetry;
+                        dialog.status_message = Some(summary);
+                        surface_cx.notify();
                     }
-                    let has_console_output = telemetry
-                        .as_ref()
-                        .is_some_and(|t| !t.logs.is_empty() || t.strategy_report.is_some());
-                    dialog.busy_label = None;
-                    dialog.active_task = None;
-                    dialog.console_open = !diagnostics.is_empty() || has_console_output;
-                    dialog.diagnostics = diagnostics;
-                    dialog.preview_telemetry = telemetry;
-                    dialog.status_message = Some(summary);
-                    surface_cx.notify();
-                }
-            });
+                })
+                .ok();
         }));
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn start_build_for_chart(&mut self, cx: &mut Context<WorkspaceSurface>) {
         let Some(identifier) = self.selected_id.clone() else {
             return;
@@ -454,6 +526,14 @@ impl StudyEditorDialogState {
             || (identifier.clone(), 1),
             |p| (p.manifest.name.clone(), p.manifest.implementation_revision),
         );
+        if self
+            .store
+            .save_source_with_manifest_sync(&identifier, &display_name, &source)
+            .is_ok()
+        {
+            let (reloaded, _) = self.store.load_library();
+            self.library = reloaded;
+        }
         let spec = parse_study_source_spec(&source, &display_name);
         self.active_job_id = self.active_job_id.wrapping_add(1);
         let job_id = self.active_job_id;
@@ -489,59 +569,67 @@ impl StudyEditorDialogState {
                 })
                 .await;
 
-            let _ = surface.update(cx, |surface, surface_cx| {
-                let Some(dialog) = surface.study_editor.as_mut() else {
-                    return;
-                };
-                if dialog.active_job_id != job_id {
-                    return;
-                }
-                dialog.busy_label = None;
-                dialog.active_task = None;
-                match outcome {
-                    Ok((maybe_artifact, compiled)) => {
-                        if let Some(artifact) = maybe_artifact {
-                            dialog.diagnostics.clear();
-                            let _ = dialog.store.save_last_good_wasm(
-                                &identifier,
-                                &artifact.source_sha256,
-                                &artifact.toolchain_identity,
-                                &artifact.wasm_bytes,
-                            );
-                            let _ = dialog.library.record_build_success(
-                                &identifier,
-                                artifact.source_sha256,
-                                artifact.artifact_sha256,
-                            );
-                            if let Some(project) = dialog.library.get(&identifier) {
-                                let _ = dialog.store.save_project(project);
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    let Some(dialog) = surface.study_editor.as_mut() else {
+                        return;
+                    };
+                    if dialog.active_job_id != job_id {
+                        return;
+                    }
+                    dialog.busy_label = None;
+                    dialog.active_task = None;
+                    match outcome {
+                        Ok((maybe_artifact, compiled)) => {
+                            if let Some(artifact) = maybe_artifact {
+                                dialog.diagnostics.clear();
+                                let _ = dialog
+                                    .store
+                                    .save_last_good_wasm(
+                                        &identifier,
+                                        &artifact.source_sha256,
+                                        &artifact.toolchain_identity,
+                                        &artifact.wasm_bytes,
+                                    )
+                                    .ok();
+                                let _ = dialog
+                                    .library
+                                    .record_build_success(
+                                        &identifier,
+                                        artifact.source_sha256,
+                                        artifact.artifact_sha256,
+                                    )
+                                    .ok();
+                                if let Some(project) = dialog.library.get(&identifier) {
+                                    let _ = dialog.store.save_project(project).ok();
+                                }
                             }
+                            dialog.preview_telemetry = None;
+                            if let Ok(mut guard) = dialog.telemetry_sink.lock() {
+                                *guard = None;
+                            }
+                            let telemetry_sink = dialog.telemetry_sink.clone();
+                            surface.attach_compiled_wasm_study_to_chart(
+                                &identifier,
+                                revision,
+                                &spec,
+                                compiled,
+                                Some(telemetry_sink),
+                                surface_cx,
+                            );
                         }
-                        dialog.preview_telemetry = None;
-                        if let Ok(mut guard) = dialog.telemetry_sink.lock() {
-                            *guard = None;
+                        Err(diagnostics) => {
+                            let count = diagnostics.len();
+                            dialog.diagnostics = diagnostics;
+                            dialog.console_open = true;
+                            dialog.status_message = Some(format!(
+                                "Build failed ({count} diagnostic(s)) and no last-good WASM exists"
+                            ));
+                            surface_cx.notify();
                         }
-                        let telemetry_sink = dialog.telemetry_sink.clone();
-                        surface.attach_compiled_wasm_study_to_chart(
-                            identifier,
-                            revision,
-                            spec,
-                            compiled,
-                            Some(telemetry_sink),
-                            surface_cx,
-                        );
                     }
-                    Err(diagnostics) => {
-                        let count = diagnostics.len();
-                        dialog.diagnostics = diagnostics;
-                        dialog.console_open = true;
-                        dialog.status_message = Some(format!(
-                            "Build failed ({count} diagnostic(s)) and no last-good WASM exists"
-                        ));
-                        surface_cx.notify();
-                    }
-                }
-            });
+                })
+                .ok();
         }));
     }
 
@@ -561,7 +649,7 @@ impl StudyEditorDialogState {
                     .map(|project| project.source.clone())
                     .unwrap_or_default();
                 if let Some(project) = self.library.get(&identifier) {
-                    let _ = self.store.save_project(project);
+                    let _ = self.store.save_project(project).ok();
                 }
                 self.diagnostics.clear();
                 self.status_message = Some("Reverted to last known good source".to_string());
@@ -584,13 +672,13 @@ impl StudyEditorDialogState {
             return;
         };
         let _ = self.library.delete(&identifier);
-        let _ = self.store.delete_project(&identifier);
+        let _ = self.store.delete_project(&identifier).ok();
         let next_id = self
             .library
             .iter()
             .next()
             .map(|project| project.manifest.identifier.clone());
-        self.selected_id = next_id.clone();
+        self.selected_id.clone_from(&next_id);
         self.diagnostics.clear();
         self.status_message = Some(format!("Removed `{identifier}`"));
         let next_source = next_id
@@ -727,26 +815,28 @@ impl StudyEditorDialogState {
                 .background_executor()
                 .spawn(async move { install_rust_dev_pack() })
                 .await;
-            let _ = surface.update(cx, |surface, surface_cx| {
-                if let Some(dialog) = surface.study_editor.as_mut() {
-                    dialog.busy_label = None;
-                    dialog.probe_task = None;
-                    match result {
-                        Ok(status) => {
-                            dialog.dev_pack_status = Some(status);
-                            dialog.status_message = Some(
-                                "Rust + WASM Dev Pack installed and ready — no restart needed"
-                                    .to_string(),
-                            );
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        dialog.busy_label = None;
+                        dialog.probe_task = None;
+                        match result {
+                            Ok(status) => {
+                                dialog.dev_pack_status = Some(status);
+                                dialog.status_message = Some(
+                                    "Rust + WASM Dev Pack installed and ready — no restart needed"
+                                        .to_string(),
+                                );
+                            }
+                            Err(error) => {
+                                dialog.status_message = Some(error);
+                                dialog.console_open = true;
+                            }
                         }
-                        Err(error) => {
-                            dialog.status_message = Some(error);
-                            dialog.console_open = true;
-                        }
+                        surface_cx.notify();
                     }
-                    surface_cx.notify();
-                }
-            });
+                })
+                .ok();
         }));
     }
 
@@ -757,25 +847,27 @@ impl StudyEditorDialogState {
                 .background_executor()
                 .spawn(async move { install_wasm_sandbox_target() })
                 .await;
-            let _ = surface.update(cx, |surface, surface_cx| {
-                if let Some(dialog) = surface.study_editor.as_mut() {
-                    dialog.busy_label = None;
-                    dialog.probe_task = None;
-                    match result {
-                        Ok(status) => {
-                            dialog.dev_pack_status = Some(status);
-                            dialog.status_message = Some(
-                                "Installed `wasm32-unknown-unknown` sandbox target".to_string(),
-                            );
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        dialog.busy_label = None;
+                        dialog.probe_task = None;
+                        match result {
+                            Ok(status) => {
+                                dialog.dev_pack_status = Some(status);
+                                dialog.status_message = Some(
+                                    "Installed `wasm32-unknown-unknown` sandbox target".to_string(),
+                                );
+                            }
+                            Err(error) => {
+                                dialog.status_message = Some(error);
+                                dialog.console_open = true;
+                            }
                         }
-                        Err(error) => {
-                            dialog.status_message = Some(error);
-                            dialog.console_open = true;
-                        }
+                        surface_cx.notify();
                     }
-                    surface_cx.notify();
-                }
-            });
+                })
+                .ok();
         }));
     }
 
@@ -798,17 +890,19 @@ impl StudyEditorDialogState {
                     (status, removed)
                 })
                 .await;
-            let _ = surface.update(cx, |surface, surface_cx| {
-                if let Some(dialog) = surface.study_editor.as_mut() {
-                    dialog.busy_label = None;
-                    dialog.probe_task = None;
-                    dialog.dev_pack_status = Some(status);
-                    dialog.status_message = Some(format!(
-                        "Dev Pack re-checked; pruned {removed} stale cache receipt(s)"
-                    ));
-                    surface_cx.notify();
-                }
-            });
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        dialog.busy_label = None;
+                        dialog.probe_task = None;
+                        dialog.dev_pack_status = Some(status);
+                        dialog.status_message = Some(format!(
+                            "Dev Pack re-checked; pruned {removed} stale cache receipt(s)"
+                        ));
+                        surface_cx.notify();
+                    }
+                })
+                .ok();
         }));
     }
 
@@ -831,9 +925,9 @@ impl StudyEditorDialogState {
                     StudyProjectTemplate::StatelessOverlay,
                 ) {
                     Ok(_) => {
-                        let _ = self.library.update_source(&id, source.clone());
+                        let _ = self.library.update_source(&id, source.clone()).ok();
                         if let Some(project) = self.library.get(&id) {
-                            let _ = self.store.save_project(project);
+                            let _ = self.store.save_project(project).ok();
                         }
                         self.selected_id = Some(id.clone());
                         self.diagnostics.clear();
@@ -852,52 +946,35 @@ impl StudyEditorDialogState {
             }
         }
     }
+
+    /// Returns a Rust syntax highlighter bound to `theme`, rebuilding it automatically
+    /// whenever the user switches color themes or light/dark mode.
+    pub(super) fn highlighter_for(&self, theme: &AerisTheme) -> SyntaxHighlighter {
+        let key = highlighter_theme_key(theme);
+        let mut cache = self.highlighter_cache.borrow_mut();
+        if cache.0 != key {
+            cache.0 = key;
+            cache.1 = rust_syntax_highlighter(theme);
+        }
+        cache.1.clone()
+    }
 }
 
-fn popover_menu_row(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    icon: Option<HugeIcon>,
-    destructive: bool,
-    disabled: bool,
-    theme: &AerisTheme,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let colors = theme.colors;
-    let fg = if disabled {
-        gpui_color(colors.text_muted)
-    } else if destructive {
-        gpui_color(colors.text_danger)
-    } else {
-        gpui_color(colors.text_default)
-    };
-    let hover_bg = gpui_color(colors.hover_bg_secondary);
+const STUDY_EDITOR_RESIZE_HANDLE_SIZE: f32 = 6.0;
+
+fn menu_section_heading(title: &'static str, theme: &AerisTheme) -> AnyElement {
     div()
-        .id(id)
-        .w_full()
-        .h(px(30.0))
-        .px_2p5()
-        .rounded(px(6.0))
-        .flex()
-        .items_center()
-        .gap_2()
+        .px_2()
+        .pt_1()
+        .pb_0p5()
         .text_xs()
-        .text_color(fg)
-        .when(!disabled, |row| {
-            row.cursor_pointer()
-                .hover(move |style| style.bg(hover_bg))
-                .on_click(move |_, window, cx| {
-                    on_click(window, cx);
-                    cx.stop_propagation();
-                })
-        })
-        .when_some(icon, |row, ic| {
-            row.child(header_icon(ic).with_size(px(14.0)))
-        })
-        .child(label.into())
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(gpui_color(theme.colors.text_muted))
+        .child(title)
         .into_any_element()
 }
 
+#[allow(clippy::too_many_lines)]
 fn editor_top_bar(
     app: &Entity<WorkspaceSurface>,
     editor: &StudyEditorDialogState,
@@ -908,14 +985,26 @@ fn editor_top_bar(
     let expand_app = app.clone();
     let close_app = app.clone();
     let console_app = app.clone();
-    let dot_color = if editor.busy_label.is_some() {
-        gpui_color(colors.ring_primary)
+    let (dot_color, toolchain_tip) = if let Some(busy) = &editor.busy_label {
+        (gpui_color(colors.primary), busy.clone())
     } else {
         match &editor.dev_pack_status {
-            Some(StudyDevPackStatus::Ready { .. }) => gpui_color(colors.positive),
-            Some(StudyDevPackStatus::MissingSandboxTarget { .. }) => gpui_color(colors.warning),
-            Some(StudyDevPackStatus::Unavailable) => gpui_color(colors.text_danger),
-            None => gpui_color(colors.text_muted),
+            Some(StudyDevPackStatus::Ready { rustc_version, .. }) => (
+                gpui_color(colors.positive),
+                format!("Rust WASM toolchain ready ({rustc_version}) — click to toggle Console"),
+            ),
+            Some(StudyDevPackStatus::MissingSandboxTarget { .. }) => (
+                gpui_color(colors.warning),
+                "Missing wasm32-unknown-unknown target — click to inspect Console".to_string(),
+            ),
+            Some(StudyDevPackStatus::Unavailable) => (
+                gpui_color(colors.danger),
+                "Rust Dev Pack not installed — click to inspect Console".to_string(),
+            ),
+            None => (
+                gpui_color(colors.text_muted),
+                "Checking Rust toolchain...".to_string(),
+            ),
         }
     };
     let dock_icon = match editor.dock {
@@ -927,7 +1016,7 @@ fn editor_top_bar(
         StudyEditorDock::Bottom => "Dock editor to right",
     };
     let expanded = match editor.dock {
-        StudyEditorDock::Right => editor.width >= 760.0,
+        StudyEditorDock::Right => editor.maximized,
         StudyEditorDock::Bottom => editor.height >= 480.0,
     };
     let expand_icon = if expanded {
@@ -938,33 +1027,36 @@ fn editor_top_bar(
 
     div()
         .h(px(34.0))
-        .px_3()
+        .px_4()
+        .pt_1p5()
         .flex_none()
         .flex()
         .items_center()
         .justify_between()
-        .border_b_1()
-        .border_color(gpui_color(colors.border_subtle))
+        .bg(gpui_color(colors.surface))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap_2()
                 .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_default))
-                .child(header_icon(HugeIcon::Template).with_size(px(14.0)))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui_color(colors.text_secondary))
+                .child(header_icon(HugeIcon::CodeSquare).with_size(px(14.0)))
                 .child(tr!(panels::STUDY_EDITOR))
                 .child(
-                    div()
-                        .id("study_editor_dev_dot")
-                        .size(px(7.0))
-                        .rounded_full()
-                        .bg(dot_color)
-                        .cursor_pointer()
+                    Button::new("study_editor_dev_dot", theme)
+                        .variant(ButtonVariant::Ghost)
+                        .button_size(ButtonSize::Sm)
+                        .round()
+                        .aria_label(toolchain_tip.clone())
+                        .tooltip(
+                            TooltipSpec::new(toolchain_tip, theme).show_delay(TOOLTIP_OPEN_DELAY),
+                        )
                         .on_click(move |_, _, cx| {
                             console_app.update(cx, WorkspaceSurface::toggle_study_editor_console);
-                        }),
+                        })
+                        .leading(div().size(px(7.0)).rounded_full().bg(dot_color)),
                 ),
         )
         .child(
@@ -997,88 +1089,136 @@ fn editor_top_bar(
                             expand_app.update(cx, WorkspaceSurface::toggle_study_editor_expanded);
                         }),
                 )
-                .child(
-                    Button::new("study_editor_close_btn", theme)
-                        .variant(ButtonVariant::Ghost)
-                        .button_size(ButtonSize::Sm)
-                        .icon(header_icon(HugeIcon::Close))
-                        .aria_label("Close")
-                        .tooltip(TooltipSpec::new("Close", theme).show_delay(TOOLTIP_OPEN_DELAY))
-                        .on_click(move |_, _, cx| {
-                            close_app.update(cx, WorkspaceSurface::close_study_editor_dialog);
-                        }),
-                ),
+                .child(chrome_tooltip(
+                    "study_editor_close_btn",
+                    "Close",
+                    close_button("study_editor_close_btn", theme, move |_, cx| {
+                        close_app.update(cx, WorkspaceSurface::close_study_editor_dialog);
+                    }),
+                    theme,
+                )),
         )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_lines)]
 fn editor_action_bar(
     app: &Entity<WorkspaceSurface>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
+    cx: &App,
 ) -> AnyElement {
     let colors = theme.colors;
     let has_selection = editor.selected_id.is_some();
     let is_busy = editor.busy_label.is_some();
-    let script_title = editor
+    let selected_project = editor
         .selected_id
-        .clone()
-        .unwrap_or_else(|| "Select script".to_string());
+        .as_deref()
+        .and_then(|id| editor.library.get(id));
+    let script_title = selected_project
+        .map(|p| p.manifest.name.clone())
+        .or_else(|| editor.selected_id.clone())
+        .unwrap_or_else(|| "Untitled script".to_string());
+    let is_dirty = selected_project.is_some_and(|p| {
+        let current = editor.source_input.read(cx).value();
+        let sha = super::study_editor_store::source_sha256_hex(&current);
+        p.manifest.last_good_source_sha256.as_deref() != Some(sha.as_str()) || current != p.source
+    });
     let scripts_open = editor.popover == StudyEditorPopover::Scripts;
     let more_open = editor.popover == StudyEditorPopover::More;
 
     let toggle_scripts = app.clone();
+    let dismiss_scripts = app.clone();
     let add_chart = app.clone();
-    let preview = app.clone();
     let save = app.clone();
     let toggle_more = app.clone();
-    let hover_bg = gpui_color(colors.hover_bg);
+    let dismiss_more = app.clone();
 
-    let script_pill = div()
+    let script_trigger = div()
         .id("study_editor_script_menu_btn")
-        .h(px(30.0))
-        .max_w(px(230.0))
+        .h(px(34.0))
         .px_2p5()
-        .rounded(px(6.0))
+        .max_w(px(280.0))
+        .rounded_md()
         .flex()
         .items_center()
-        .gap_1p5()
+        .gap_2()
         .cursor_pointer()
+        .bg(if scripts_open {
+            gpui_color(colors.active_bg)
+        } else {
+            gpui::transparent_black()
+        })
+        .hover(|el| el.bg(gpui_color(colors.hover_bg)))
         .text_sm()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(gpui_color(colors.text_default))
-        .when(scripts_open, |el| el.bg(gpui_color(colors.active_bg)))
-        .hover(move |style| style.bg(hover_bg))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(script_title),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(gpui_color(colors.text_secondary))
+                .child(header_icon(HugeIcon::ChevronDown).with_size(px(14.0))),
+        )
         .on_click(move |_, _, cx| {
             toggle_scripts.update(cx, |surface, surface_cx| {
                 surface.toggle_study_editor_popover(StudyEditorPopover::Scripts, surface_cx);
             });
             cx.stop_propagation();
-        })
-        .child(div().truncate().child(script_title))
-        .child(
-            header_icon(if scripts_open {
-                HugeIcon::ChevronUp
-            } else {
-                HugeIcon::ChevronDown
-            })
-            .with_size(px(13.0)),
-        );
+        });
+
+    let scripts_anchor = MenuAnchor::new("study_editor_scripts_anchor", script_trigger)
+        .menu(scripts_open.then(|| scripts_menu_panel(app, editor, theme)))
+        .on_dismiss(move |_, cx| {
+            dismiss_scripts.update(cx, |surface, surface_cx| {
+                surface.toggle_study_editor_popover(StudyEditorPopover::None, surface_cx);
+            });
+        });
+
+    let more_trigger = Button::new("study_editor_more_btn", theme)
+        .variant(ButtonVariant::Secondary)
+        .button_size(ButtonSize::Default)
+        .icon(header_icon(HugeIcon::More))
+        .aria_label("Editor options")
+        .tooltip(TooltipSpec::new("Editor options", theme).show_delay(TOOLTIP_OPEN_DELAY))
+        .open(more_open)
+        .on_click(move |_, _, cx| {
+            toggle_more.update(cx, |surface, surface_cx| {
+                surface.toggle_study_editor_popover(StudyEditorPopover::More, surface_cx);
+            });
+            cx.stop_propagation();
+        });
+
+    let more_anchor = MenuAnchor::new("study_editor_more_anchor", more_trigger)
+        .menu(more_open.then(|| more_menu_panel(app, editor, theme)))
+        .on_dismiss(move |_, cx| {
+            dismiss_more.update(cx, |surface, surface_cx| {
+                surface.toggle_study_editor_popover(StudyEditorPopover::None, surface_cx);
+            });
+        });
 
     div()
-        .h(px(44.0))
-        .px_3()
+        .h(px(46.0))
+        .px_4()
+        .pb_1p5()
         .flex_none()
         .flex()
         .items_center()
-        .gap_2()
-        .border_b_1()
-        .border_color(gpui_color(colors.border_subtle))
-        .child(script_pill)
+        .gap_2p5()
+        .bg(gpui_color(colors.surface))
+        .border_b(platform_border_width(theme))
+        .border_color(gpui_color(colors.border))
+        .child(scripts_anchor)
         .child(
             Button::new("study_editor_add_chart", theme)
                 .variant(ButtonVariant::Secondary)
-                .button_size(ButtonSize::Sm)
+                .button_size(ButtonSize::Default)
                 .icon(header_icon(HugeIcon::Play))
                 .label("Add to chart")
                 .disabled(!has_selection || is_busy)
@@ -1087,48 +1227,31 @@ fn editor_action_bar(
                 }),
         )
         .child(
-            Button::new("study_editor_preview", theme)
-                .variant(ButtonVariant::Ghost)
-                .button_size(ButtonSize::Sm)
-                .label("Preview")
-                .disabled(!has_selection || is_busy)
-                .on_click(move |_, _, cx| {
-                    preview.update(cx, WorkspaceSurface::run_study_editor_preview_test);
-                }),
-        )
-        .child(div().flex_1())
-        .child(
             Button::new("study_editor_save", theme)
-                .variant(ButtonVariant::Primary)
-                .button_size(ButtonSize::Sm)
+                .variant(if is_dirty {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .button_size(ButtonSize::Default)
+                .icon(header_icon(HugeIcon::CheckIcon))
                 .label("Save")
                 .disabled(!has_selection || is_busy)
                 .on_click(move |_, _, cx| {
                     save.update(cx, WorkspaceSurface::validate_and_save_study_editor_project);
                 }),
         )
-        .child(
-            Button::new("study_editor_more_btn", theme)
-                .variant(ButtonVariant::Ghost)
-                .button_size(ButtonSize::Sm)
-                .icon(header_icon(HugeIcon::More))
-                .aria_label("Editor options")
-                .selected(more_open)
-                .on_click(move |_, _, cx| {
-                    toggle_more.update(cx, |surface, surface_cx| {
-                        surface.toggle_study_editor_popover(StudyEditorPopover::More, surface_cx);
-                    });
-                    cx.stop_propagation();
-                }),
-        )
+        .child(div().flex_1())
+        .child(more_anchor)
         .into_any_element()
 }
 
-fn scripts_popover(
+#[allow(clippy::too_many_lines)]
+fn scripts_menu_panel(
     app: &Entity<WorkspaceSurface>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
-) -> AnyElement {
+) -> MenuPanel {
     let colors = theme.colors;
     let has_selection = editor.selected_id.is_some();
     let is_busy = editor.busy_label.is_some();
@@ -1157,149 +1280,15 @@ fn scripts_popover(
         );
     }
 
-    let mut scripts_list = div()
-        .id("study_editor_scripts_list")
-        .max_h(px(200.0))
-        .overflow_y_scroll()
-        .flex()
-        .flex_col()
-        .gap_0p5();
-    let hover_bg = gpui_color(colors.hover_bg_secondary);
-    for (idx, project) in editor.library.iter().enumerate() {
-        let id = project.manifest.identifier.clone();
-        let selected = editor.selected_id.as_deref() == Some(id.as_str());
-        let select_app = app.clone();
-        let click_id = id.clone();
-        scripts_list = scripts_list.child(
-            div()
-                .id(("study_editor_script_item", idx))
-                .w_full()
-                .h(px(30.0))
-                .px_2p5()
-                .rounded(px(6.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .text_xs()
-                .when(selected, |row| {
-                    row.bg(gpui_color(colors.primary_subtle))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui_color(colors.text_default))
-                })
-                .when(!selected, |row| {
-                    row.text_color(gpui_color(colors.text_secondary))
-                        .hover(move |style| style.bg(hover_bg))
-                })
-                .on_click(move |_, window, cx| {
-                    select_app.update(cx, |surface, surface_cx| {
-                        surface.select_study_editor_project(click_id.clone(), window, surface_cx);
-                    });
-                    cx.stop_propagation();
-                })
-                .child(div().truncate().child(id))
-                .when(selected, |row| {
-                    row.child(header_icon(HugeIcon::CheckIcon).with_size(px(13.0)))
-                }),
-        );
-    }
-
-    let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
-    popover_surface(div().id("study_editor_scripts_popover"), theme, radius)
-        .absolute()
-        .top(px(76.0))
-        .left(px(12.0))
-        .w(px(292.0))
-        .max_h(px(460.0))
-        .overflow_y_scroll()
+    let create_header = div()
         .p_2()
         .flex()
         .flex_col()
-        .gap_1()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(popover_menu_row(
-            "se_menu_save",
-            "Save & compile",
-            Some(HugeIcon::CheckIcon),
-            false,
-            !has_selection || is_busy,
-            theme,
-            move |_, cx| {
-                save_app.update(cx, WorkspaceSurface::validate_and_save_study_editor_project);
-            },
-        ))
-        .child(popover_menu_row(
-            "se_menu_dup",
-            "Make a copy...",
-            Some(HugeIcon::Copy),
-            false,
-            !has_selection,
-            theme,
-            move |window, cx| {
-                dup_app.update(cx, |surface, surface_cx| {
-                    surface.duplicate_study_editor_project(window, surface_cx);
-                });
-            },
-        ))
-        .child(popover_menu_row(
-            "se_menu_revert",
-            tr!(panels::STUDY_EDITOR_REVERT),
-            Some(HugeIcon::Refresh),
-            false,
-            !has_selection,
-            theme,
-            move |window, cx| {
-                rev_app.update(cx, |surface, surface_cx| {
-                    surface.revert_study_editor_project(window, surface_cx);
-                });
-            },
-        ))
-        .child(popover_menu_row(
-            "se_menu_copy_bundle",
-            "Copy bundle to clipboard",
-            Some(HugeIcon::Copy),
-            false,
-            !has_selection,
-            theme,
-            move |_, cx| {
-                copy_app.update(cx, WorkspaceSurface::export_study_editor_bundle);
-            },
-        ))
-        .child(popover_menu_row(
-            "se_menu_import",
-            "Import bundle from clipboard",
-            Some(HugeIcon::Download),
-            false,
-            false,
-            theme,
-            move |window, cx| {
-                import_app.update(cx, |surface, surface_cx| {
-                    surface.import_study_editor_bundle(window, surface_cx);
-                });
-            },
-        ))
-        .child(popover_menu_row(
-            "se_menu_delete",
-            tr!(panels::REMOVE),
-            Some(HugeIcon::Trash),
-            true,
-            !has_selection,
-            theme,
-            move |window, cx| {
-                del_app.update(cx, |surface, surface_cx| {
-                    surface.delete_study_editor_project(window, surface_cx);
-                });
-            },
-        ))
+        .gap_1p5()
+        .border_b(platform_border_width(theme))
+        .border_color(gpui_color(colors.border_secondary))
         .child(
             div()
-                .my_1()
-                .border_t_1()
-                .border_color(gpui_color(colors.border_subtle)),
-        )
-        .child(
-            div()
-                .px_1()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(gpui_color(colors.text_muted))
@@ -1308,43 +1297,123 @@ fn scripts_popover(
         .child(
             div()
                 .h(px(28.0))
-                .px_1()
                 .child(Input::new(&editor.new_id_input).platform(theme)),
         )
-        .child(div().px_1().pt_0p5().child(templates))
+        .child(templates);
+
+    let mut menu = MenuPanel::new(
+        "study_editor_scripts_popover",
+        MenuPlacement::Anchored {
+            side: MenuSide::Below,
+            align: MenuAlign::Start,
+        },
+        theme,
+    )
+    .width(px(300.0))
+    .max_height(px(420.0))
+    .header(create_header)
+    .child(menu_section_heading("RECENTLY USED", theme));
+
+    for (idx, project) in editor.library.iter().enumerate() {
+        let id = project.manifest.identifier.clone();
+        let display_name = project.manifest.name.clone();
+        let selected = editor.selected_id.as_deref() == Some(id.as_str());
+        let select_app = app.clone();
+        let click_id = id.clone();
+        menu = menu.child(
+            MenuRow::compact(("study_editor_script_item", idx), display_name, theme)
+                .checked(selected)
+                .highlighted(selected)
+                .on_click(move |_, window, cx| {
+                    select_app.update(cx, |surface, surface_cx| {
+                        surface.select_study_editor_project(click_id.clone(), window, surface_cx);
+                    });
+                }),
+        );
+    }
+
+    menu.separator()
         .child(
-            div()
-                .my_1()
-                .border_t_1()
-                .border_color(gpui_color(colors.border_subtle)),
+            MenuRow::compact("se_menu_save", "Save & compile", theme)
+                .leading_icon(header_icon(HugeIcon::CheckIcon))
+                .disabled(!has_selection || is_busy)
+                .on_click(move |_, _, cx| {
+                    save_app.update(cx, WorkspaceSurface::validate_and_save_study_editor_project);
+                }),
         )
         .child(
-            div()
-                .px_1()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_muted))
-                .child("SCRIPTS"),
+            MenuRow::compact("se_menu_dup", "Make a copy...", theme)
+                .leading_icon(header_icon(HugeIcon::Copy))
+                .disabled(!has_selection)
+                .on_click(move |_, window, cx| {
+                    dup_app.update(cx, |surface, surface_cx| {
+                        surface.duplicate_study_editor_project(window, surface_cx);
+                    });
+                }),
         )
-        .child(scripts_list)
-        .into_any_element()
+        .child(
+            MenuRow::compact("se_menu_revert", tr!(panels::STUDY_EDITOR_REVERT), theme)
+                .leading_icon(header_icon(HugeIcon::Refresh))
+                .disabled(!has_selection)
+                .on_click(move |_, window, cx| {
+                    rev_app.update(cx, |surface, surface_cx| {
+                        surface.revert_study_editor_project(window, surface_cx);
+                    });
+                }),
+        )
+        .child(
+            MenuRow::compact("se_menu_copy_bundle", "Copy bundle to clipboard", theme)
+                .leading_icon(header_icon(HugeIcon::Copy))
+                .disabled(!has_selection)
+                .on_click(move |_, _, cx| {
+                    copy_app.update(cx, WorkspaceSurface::export_study_editor_bundle);
+                }),
+        )
+        .child(
+            MenuRow::compact("se_menu_import", "Import bundle from clipboard", theme)
+                .leading_icon(header_icon(HugeIcon::Download))
+                .on_click(move |_, window, cx| {
+                    import_app.update(cx, |surface, surface_cx| {
+                        surface.import_study_editor_bundle(window, surface_cx);
+                    });
+                }),
+        )
+        .separator()
+        .child(
+            MenuRow::compact("se_menu_delete", tr!(panels::REMOVE), theme)
+                .leading_icon(header_icon(HugeIcon::Trash))
+                .destructive(true)
+                .disabled(!has_selection)
+                .on_click(move |_, window, cx| {
+                    del_app.update(cx, |surface, surface_cx| {
+                        surface.delete_study_editor_project(window, surface_cx);
+                    });
+                }),
+        )
 }
 
-fn more_popover(
+#[allow(clippy::too_many_lines)]
+fn more_menu_panel(
     app: &Entity<WorkspaceSurface>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
-) -> AnyElement {
+) -> MenuPanel {
     let colors = theme.colors;
+    let has_selection = editor.selected_id.is_some();
     let is_busy = editor.busy_label.is_some();
+    let preview_app = app.clone();
     let find_app = app.clone();
     let snip_app = app.clone();
+    let fmt_app = app.clone();
+    let snapshot_app = app.clone();
+    let rest_app = app.clone();
     let cons_app = app.clone();
     let ln_app = app.clone();
     let wrap_app = app.clone();
+    let mini_app = app.clone();
     let recheck_app = app.clone();
 
-    let mut font_sizes = div().flex().items_center().gap_1().px_2().py_1();
+    let mut font_sizes = div().flex().items_center().gap_1();
     for (px_label, size) in [(12usize, 12.0_f32), (13, 13.0), (14, 14.0)] {
         let active = (editor.font_size - size).abs() < 0.5;
         let f_app = app.clone();
@@ -1365,236 +1434,184 @@ fn more_popover(
         );
     }
 
-    let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
-    let mut menu = popover_surface(div().id("study_editor_more_popover"), theme, radius)
-        .absolute()
-        .top(px(76.0))
-        .right(px(12.0))
-        .w(px(252.0))
-        .max_h(px(420.0))
-        .overflow_y_scroll()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            div()
-                .px_2()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_muted))
-                .child("TOOLS"),
-        )
-        .child(popover_menu_row(
+    let mut menu = MenuPanel::new(
+        "study_editor_more_popover",
+        MenuPlacement::Anchored {
+            side: MenuSide::Below,
+            align: MenuAlign::End,
+        },
+        theme,
+    )
+    .width(px(264.0))
+    .max_height(px(440.0))
+    .child(menu_section_heading("TOOLS", theme))
+    .child(
+        MenuRow::compact("se_more_preview", "Preview / Test script", theme)
+            .leading_icon(header_icon(HugeIcon::Play))
+            .disabled(!has_selection || is_busy)
+            .on_click(move |_, _, cx| {
+                preview_app.update(cx, |surface, surface_cx| {
+                    surface.toggle_study_editor_popover(StudyEditorPopover::None, surface_cx);
+                    surface.run_study_editor_preview_test(surface_cx);
+                });
+            }),
+    )
+    .child(
+        MenuRow::compact("se_more_format", "Format code", theme)
+            .leading_icon(header_icon(HugeIcon::CodeSquare))
+            .disabled(!has_selection || is_busy)
+            .on_click(move |_, window, cx| {
+                fmt_app.update(cx, |surface, surface_cx| {
+                    surface.toggle_study_editor_popover(StudyEditorPopover::None, surface_cx);
+                    surface.format_study_editor_source(window, surface_cx);
+                });
+            }),
+    )
+    .child(
+        MenuRow::compact(
             "se_more_find",
             if editor.find_open {
                 "Hide Find bar"
             } else {
                 "Find in code"
             },
-            Some(HugeIcon::Search),
-            false,
-            false,
             theme,
-            move |_, cx| {
-                find_app.update(cx, WorkspaceSurface::toggle_study_editor_find);
-            },
-        ))
-        .child(popover_menu_row(
+        )
+        .leading_icon(header_icon(HugeIcon::Search))
+        .on_click(move |_, _, cx| {
+            find_app.update(cx, WorkspaceSurface::toggle_study_editor_find);
+        }),
+    )
+    .child(
+        MenuRow::compact(
             "se_more_snippets",
             if editor.snippets_open {
-                "Hide Snippets bar"
+                "Hide API & Snippets"
             } else {
-                "Show Snippets & API"
+                "Show API & Snippets"
             },
-            Some(HugeIcon::Add),
-            false,
-            false,
             theme,
-            move |_, cx| {
-                snip_app.update(cx, WorkspaceSurface::toggle_study_editor_snippets);
-            },
-        ))
-        .child(popover_menu_row(
-            "se_more_format",
-            "Format code",
-            Some(HugeIcon::Template),
-            false,
-            false,
-            theme,
-            {
-                let fmt_app = app.clone();
-                move |window, cx| {
-                    fmt_app.update(cx, |surface, surface_cx| {
-                        surface.format_study_editor_source(window, surface_cx);
-                    });
-                }
-            },
-        ))
-        .child(popover_menu_row(
-            "se_more_snap_save",
-            "Save version snapshot",
-            Some(HugeIcon::CheckIcon),
-            false,
-            false,
-            theme,
-            {
-                let snap_app = app.clone();
-                move |_, cx| {
-                    snap_app.update(cx, WorkspaceSurface::save_study_editor_snapshot);
-                }
-            },
-        ))
-        .child(popover_menu_row(
-            "se_more_snap_restore",
-            "Restore latest snapshot",
-            Some(HugeIcon::Refresh),
-            false,
-            false,
-            theme,
-            {
-                let rest_app = app.clone();
-                move |window, cx| {
-                    rest_app.update(cx, |surface, surface_cx| {
-                        surface.restore_study_editor_snapshot(window, surface_cx);
-                    });
-                }
-            },
-        ))
-        .child(popover_menu_row(
+        )
+        .leading_icon(header_icon(HugeIcon::Add))
+        .on_click(move |_, _, cx| {
+            snip_app.update(cx, WorkspaceSurface::toggle_study_editor_snippets);
+        }),
+    )
+    .child(
+        MenuRow::compact("se_more_snap_save", "Save version snapshot", theme)
+            .leading_icon(header_icon(HugeIcon::CheckIcon))
+            .on_click(move |_, _, cx| {
+                snapshot_app.update(cx, |surface, surface_cx| {
+                    surface.toggle_study_editor_popover(StudyEditorPopover::None, surface_cx);
+                    surface.save_study_editor_snapshot(surface_cx);
+                });
+            }),
+    )
+    .child(
+        MenuRow::compact("se_more_snap_restore", "Restore latest snapshot", theme)
+            .leading_icon(header_icon(HugeIcon::Refresh))
+            .on_click(move |_, window, cx| {
+                rest_app.update(cx, |surface, surface_cx| {
+                    surface.toggle_study_editor_popover(StudyEditorPopover::None, surface_cx);
+                    surface.restore_study_editor_snapshot(window, surface_cx);
+                });
+            }),
+    )
+    .child(
+        MenuRow::compact(
             "se_more_console",
             if editor.console_open {
                 "Hide Diagnostics console"
             } else {
                 "Show Diagnostics console"
             },
-            Some(HugeIcon::Info),
-            false,
-            false,
             theme,
-            move |_, cx| {
-                cons_app.update(cx, WorkspaceSurface::toggle_study_editor_console);
-            },
-        ))
-        .child(
-            div()
-                .my_1()
-                .border_t_1()
-                .border_color(gpui_color(colors.border_subtle)),
         )
-        .child(
-            div()
-                .px_2()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_muted))
-                .child("EDITOR SETTINGS"),
-        )
-        .child(popover_menu_row(
-            "se_more_ln",
-            if editor.line_numbers {
-                "✓ Line numbers"
-            } else {
-                "   Line numbers"
-            },
-            None,
-            false,
-            false,
-            theme,
-            move |_, cx| {
+        .leading_icon(header_icon(HugeIcon::Info))
+        .on_click(move |_, _, cx| {
+            cons_app.update(cx, WorkspaceSurface::toggle_study_editor_console);
+        }),
+    )
+    .separator()
+    .child(menu_section_heading("EDITOR SETTINGS", theme))
+    .child(
+        MenuRow::compact("se_more_ln", "Line numbers", theme)
+            .checked(editor.line_numbers)
+            .on_click(move |_, _, cx| {
                 ln_app.update(cx, WorkspaceSurface::toggle_study_editor_line_numbers);
-            },
-        ))
-        .child(popover_menu_row(
-            "se_more_wrap",
-            if editor.word_wrap {
-                "✓ Word wrap"
-            } else {
-                "   Word wrap"
-            },
-            None,
-            false,
-            false,
-            theme,
-            move |window, cx| {
+            }),
+    )
+    .child(
+        MenuRow::compact("se_more_wrap", "Word wrap", theme)
+            .checked(editor.word_wrap)
+            .on_click(move |_, window, cx| {
                 wrap_app.update(cx, |surface, surface_cx| {
                     surface.toggle_study_editor_word_wrap(window, surface_cx);
                 });
-            },
-        ))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_2()
-                .text_xs()
-                .text_color(gpui_color(colors.text_secondary))
-                .child("Font size")
-                .child(font_sizes),
-        )
-        .child(
-            div()
-                .my_1()
-                .border_t_1()
-                .border_color(gpui_color(colors.border_subtle)),
-        )
-        .child(
-            div()
-                .px_2()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_muted))
-                .child("DEV PACK"),
-        );
+            }),
+    )
+    .child(
+        MenuRow::compact("se_more_minimap", "Minimap", theme)
+            .checked(editor.minimap)
+            .on_click(move |_, _, cx| {
+                mini_app.update(cx, WorkspaceSurface::toggle_study_editor_minimap);
+            }),
+    )
+    .child(
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .text_color(gpui_color(colors.text_secondary))
+            .child("Font size")
+            .child(font_sizes),
+    )
+    .separator()
+    .child(menu_section_heading("DEV PACK", theme));
 
     if matches!(
         editor.dev_pack_status,
         Some(StudyDevPackStatus::Unavailable)
     ) {
         let install_app = app.clone();
-        menu = menu.child(popover_menu_row(
-            "se_more_install_rust",
-            "Install Rust Dev Pack (~20s)",
-            Some(HugeIcon::Download),
-            false,
-            is_busy,
-            theme,
-            move |_, cx| {
+        menu = menu.child(
+            MenuRow::compact(
+                "se_more_install_rust",
+                "Install Rust Dev Pack (~20s)",
+                theme,
+            )
+            .leading_icon(header_icon(HugeIcon::Download))
+            .disabled(is_busy)
+            .on_click(move |_, _, cx| {
                 install_app.update(cx, WorkspaceSurface::install_study_editor_rust_dev_pack);
-            },
-        ));
+            }),
+        );
     } else if matches!(
         editor.dev_pack_status,
         Some(StudyDevPackStatus::MissingSandboxTarget { .. })
     ) {
         let install_app = app.clone();
-        menu = menu.child(popover_menu_row(
-            "se_more_install_target",
-            "Install wasm32 target",
-            Some(HugeIcon::Download),
-            false,
-            is_busy,
-            theme,
-            move |_, cx| {
-                install_app.update(cx, WorkspaceSurface::install_study_editor_dev_pack_target);
-            },
-        ));
+        menu = menu.child(
+            MenuRow::compact("se_more_install_target", "Install wasm32 target", theme)
+                .leading_icon(header_icon(HugeIcon::Download))
+                .disabled(is_busy)
+                .on_click(move |_, _, cx| {
+                    install_app.update(cx, WorkspaceSurface::install_study_editor_dev_pack_target);
+                }),
+        );
     }
 
-    menu.child(popover_menu_row(
-        "se_more_recheck",
-        "Re-check Rust toolchain",
-        Some(HugeIcon::Refresh),
-        false,
-        is_busy,
-        theme,
-        move |_, cx| {
-            recheck_app.update(cx, WorkspaceSurface::clean_study_editor_cache);
-        },
-    ))
-    .into_any_element()
+    menu.child(
+        MenuRow::compact("se_more_recheck", "Re-check Rust toolchain", theme)
+            .leading_icon(header_icon(HugeIcon::Refresh))
+            .disabled(is_busy)
+            .on_click(move |_, _, cx| {
+                recheck_app.update(cx, WorkspaceSurface::clean_study_editor_cache);
+            }),
+    )
 }
 
 fn dev_pack_setup_banner(
@@ -1627,9 +1644,9 @@ fn dev_pack_setup_banner(
             .items_center()
             .justify_between()
             .gap_3()
-            .bg(gpui_color(colors.warning).opacity(0.12))
-            .border_b_1()
-            .border_color(gpui_color(colors.warning).opacity(0.32))
+            .bg(gpui_color(colors.warning_subtle))
+            .border_b(platform_border_width(theme))
+            .border_color(gpui_color(colors.border))
             .child(
                 div()
                     .flex_1()
@@ -1668,19 +1685,19 @@ fn find_strip(
     let find_app = app.clone();
     let close_app = app.clone();
     div()
-        .h(px(36.0))
-        .px_3()
+        .h(px(40.0))
+        .px_4()
         .flex_none()
         .flex()
         .items_center()
         .gap_2()
         .bg(gpui_color(colors.surface))
-        .border_b_1()
-        .border_color(gpui_color(colors.border_subtle))
+        .border_b(platform_border_width(theme))
+        .border_color(gpui_color(colors.border))
         .child(
             div()
                 .flex_1()
-                .h(px(26.0))
+                .h(px(28.0))
                 .child(Input::new(&editor.search_input).platform(theme).flex_1()),
         )
         .child(
@@ -1694,21 +1711,20 @@ fn find_strip(
                     });
                 }),
         )
-        .child(
-            Button::new("study_editor_find_close", theme)
-                .variant(ButtonVariant::Ghost)
-                .button_size(ButtonSize::Sm)
-                .icon(header_icon(HugeIcon::Close))
-                .on_click(move |_, _, cx| {
-                    close_app.update(cx, WorkspaceSurface::toggle_study_editor_find);
-                }),
-        )
+        .child(close_button(
+            "study_editor_find_close",
+            theme,
+            move |_, cx| {
+                close_app.update(cx, WorkspaceSurface::close_study_editor_find);
+            },
+        ))
         .into_any_element()
 }
 
 fn snippets_strip(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> AnyElement {
     let colors = theme.colors;
-    let mut row = div().flex().flex_wrap().items_center().gap_1();
+    let close_app = app.clone();
+    let mut row = div().flex().flex_wrap().items_center().gap_1p5();
     for (idx, snippet) in STUDY_SNIPPETS.iter().enumerate() {
         let insert_app = app.clone();
         let body = snippet.body;
@@ -1725,7 +1741,7 @@ fn snippets_strip(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> AnyElem
                 }),
         );
     }
-    let mut api_row = div().flex().flex_wrap().items_center().gap_1();
+    let mut api_row = div().flex().flex_wrap().items_center().gap_1p5();
     for (idx, item) in matching_completions("", 10).into_iter().enumerate() {
         let insert_app = app.clone();
         let insert_text = item.insert;
@@ -1737,33 +1753,68 @@ fn snippets_strip(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> AnyElem
                 .label(item.trigger)
                 .on_click(move |_, window, cx| {
                     insert_app.update(cx, |surface, surface_cx| {
-                        surface.insert_study_editor_snippet(insert_text, doc_text, window, surface_cx);
+                        surface.insert_study_editor_snippet(
+                            insert_text,
+                            doc_text,
+                            window,
+                            surface_cx,
+                        );
                     });
                 }),
         );
     }
     div()
-        .px_3()
-        .py_1p5()
         .flex_none()
         .flex()
         .flex_col()
-        .gap_1()
         .bg(gpui_color(colors.surface_secondary))
-        .border_b_1()
-        .border_color(gpui_color(colors.border_subtle))
-        .child(row)
-        .child(api_row)
+        .border_b(platform_border_width(theme))
+        .border_color(gpui_color(colors.border))
         .child(
             div()
-                .text_xs()
-                .truncate()
-                .text_color(gpui_color(colors.text_muted))
-                .child(STUDY_API_QUICK_REF),
+                .h(px(30.0))
+                .px_4()
+                .flex()
+                .items_center()
+                .justify_between()
+                .border_b(platform_border_width(theme))
+                .border_color(gpui_color(colors.border))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui_color(colors.text_secondary))
+                        .child("API & Snippets"),
+                )
+                .child(close_button(
+                    "study_editor_snippets_close",
+                    theme,
+                    move |_, cx| {
+                        close_app.update(cx, WorkspaceSurface::close_study_editor_snippets);
+                    },
+                )),
+        )
+        .child(
+            div()
+                .px_4()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(row)
+                .child(api_row)
+                .child(
+                    div()
+                        .text_xs()
+                        .truncate()
+                        .text_color(gpui_color(colors.text_muted))
+                        .child(STUDY_API_QUICK_REF),
+                ),
         )
         .into_any_element()
 }
 
+#[allow(clippy::too_many_lines)]
 fn diagnostics_drawer(
     app: &Entity<WorkspaceSurface>,
     editor: &StudyEditorDialogState,
@@ -1773,17 +1824,18 @@ fn diagnostics_drawer(
     let close_app = app.clone();
     let mut list = div()
         .id("study_editor_diag_list")
-        .max_h(px(120.0))
+        .max_h(px(136.0))
         .overflow_y_scroll()
-        .px_3()
+        .px_2()
         .py_1p5()
         .flex()
         .flex_col()
-        .gap_1();
+        .gap_0p5();
 
     if let Some(busy) = &editor.busy_label {
         list = list.child(
             div()
+                .px_1()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(gpui_color(colors.ring_primary))
@@ -1792,6 +1844,7 @@ fn diagnostics_drawer(
     } else if let Some(status) = &editor.status_message {
         list = list.child(
             div()
+                .px_1()
                 .text_xs()
                 .text_color(gpui_color(colors.text_secondary))
                 .child(status.clone()),
@@ -1806,7 +1859,9 @@ fn diagnostics_drawer(
         .or_else(|| editor.preview_telemetry.clone());
 
     if let Some(telemetry) = &active_telemetry {
+        #[allow(clippy::cast_precision_loss)]
         let elapsed_ms = (telemetry.elapsed_micros as f64) / 1000.0;
+        #[allow(clippy::cast_precision_loss)]
         let fuel_pct = if telemetry.fuel_limit > 0 {
             ((telemetry.fuel_consumed as f64) / (telemetry.fuel_limit as f64)) * 100.0
         } else {
@@ -1822,6 +1877,7 @@ fn diagnostics_drawer(
         );
         list = list.child(
             div()
+                .px_1()
                 .text_xs()
                 .text_color(gpui_color(colors.text_muted))
                 .child(summary_line),
@@ -1839,6 +1895,7 @@ fn diagnostics_drawer(
             };
             list = list.child(
                 div()
+                    .px_1()
                     .text_xs()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(pnl_color)
@@ -1863,21 +1920,16 @@ fn diagnostics_drawer(
                 } else {
                     gpui_color(colors.danger)
                 };
-                list = list.child(
-                    div()
-                        .text_xs()
-                        .text_color(t_color)
-                        .child(format!(
-                            "  #{}-{} {side} {} → {} | {:.2} → {:.2} | Net {:+.2}",
-                            trade.entry_bar,
-                            trade.exit_bar,
-                            trade.entry_id,
-                            trade.exit_id,
-                            trade.entry_price,
-                            trade.exit_price,
-                            trade.net_pnl,
-                        )),
-                );
+                list = list.child(div().px_1().text_xs().text_color(t_color).child(format!(
+                    "  #{}-{} {side} {} → {} | {:.2} → {:.2} | Net {:+.2}",
+                    trade.entry_bar,
+                    trade.exit_bar,
+                    trade.entry_id,
+                    trade.exit_id,
+                    trade.entry_price,
+                    trade.exit_price,
+                    trade.net_pnl,
+                )));
             }
         }
         for entry in &telemetry.logs {
@@ -1888,6 +1940,7 @@ fn diagnostics_drawer(
             };
             list = list.child(
                 div()
+                    .px_1()
                     .text_xs()
                     .text_color(color)
                     .child(format!("[{tag}] {}", entry.message)),
@@ -1898,45 +1951,42 @@ fn diagnostics_drawer(
     for (idx, diag) in editor.diagnostics.iter().take(12).enumerate() {
         let code = diag.code.as_deref().unwrap_or("STUDY");
         let label = format!("{}:{} [{code}] {}", diag.line, diag.column, diag.message);
-        let text_color = match diag.severity {
-            StudyDiagnosticSeverity::Error => gpui_color(colors.text_danger),
-            StudyDiagnosticSeverity::Warning => gpui_color(colors.text_warning),
-            StudyDiagnosticSeverity::Note => gpui_color(colors.text_secondary),
-        };
         let jump_app = app.clone();
         let line = diag.line;
         let column = diag.column;
+        let is_error = diag.severity == StudyDiagnosticSeverity::Error;
         list = list.child(
-            div()
-                .id(("study_editor_diag", idx))
-                .text_xs()
-                .text_color(text_color)
-                .cursor_pointer()
+            MenuRow::compact(("study_editor_diag", idx), label, theme)
+                .destructive(is_error)
                 .on_click(move |_, window, cx| {
                     jump_app.update(cx, |surface, surface_cx| {
                         surface.jump_to_study_editor_diagnostic(line, column, window, surface_cx);
                     });
-                })
-                .child(label),
+                }),
         );
     }
+
+    let clear_app = app.clone();
+    let has_clearable = !editor.diagnostics.is_empty()
+        || editor.status_message.is_some()
+        || active_telemetry.is_some();
 
     div()
         .flex_none()
         .flex()
         .flex_col()
         .bg(gpui_color(colors.surface_secondary))
-        .border_t_1()
-        .border_color(gpui_color(colors.border_subtle))
+        .border_t(platform_border_width(theme))
+        .border_color(gpui_color(colors.border))
         .child(
             div()
-                .h(px(26.0))
-                .px_3()
+                .h(px(32.0))
+                .px_4()
                 .flex()
                 .items_center()
                 .justify_between()
-                .border_b_1()
-                .border_color(gpui_color(colors.border_subtle))
+                .border_b(platform_border_width(theme))
+                .border_color(gpui_color(colors.border))
                 .child(
                     div()
                         .text_xs()
@@ -1949,13 +1999,31 @@ fn diagnostics_drawer(
                         }),
                 )
                 .child(
-                    Button::new("study_editor_console_close", theme)
-                        .variant(ButtonVariant::Ghost)
-                        .button_size(ButtonSize::Sm)
-                        .icon(header_icon(HugeIcon::Close))
-                        .on_click(move |_, _, cx| {
-                            close_app.update(cx, WorkspaceSurface::toggle_study_editor_console);
-                        }),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when(has_clearable, |el| {
+                            el.child(
+                                Button::new("study_editor_console_clear", theme)
+                                    .variant(ButtonVariant::Ghost)
+                                    .button_size(ButtonSize::Sm)
+                                    .label("Clear")
+                                    .on_click(move |_, _, cx| {
+                                        clear_app.update(
+                                            cx,
+                                            WorkspaceSurface::clear_study_editor_console,
+                                        );
+                                    }),
+                            )
+                        })
+                        .child(close_button(
+                            "study_editor_console_close",
+                            theme,
+                            move |_, cx| {
+                                close_app.update(cx, WorkspaceSurface::close_study_editor_console);
+                            },
+                        )),
                 ),
         )
         .child(list)
@@ -1969,56 +2037,43 @@ fn editor_status_bar(
     cx: &App,
 ) -> AnyElement {
     let colors = theme.colors;
+    let source_text = editor.source_input.read(cx).value();
+    let script_version = super::study_editor_store::parse_script_version(&source_text);
     let (line, col) = editor.source_input.read(cx).cursor_line_col();
     let toggle_console = app.clone();
-    let (status_text, status_color) = if let Some(busy) = &editor.busy_label {
-        (busy.clone(), gpui_color(colors.ring_primary))
-    } else if !editor.diagnostics.is_empty() {
-        (
-            format!("{} issue(s)", editor.diagnostics.len()),
-            gpui_color(colors.text_danger),
-        )
-    } else if let Some(msg) = &editor.status_message {
-        (msg.clone(), gpui_color(colors.text_secondary))
+    let diag_count = editor.diagnostics.len();
+    let console_label = if let Some(busy) = &editor.busy_label {
+        busy.clone()
+    } else if diag_count > 0 {
+        format!("Console ({diag_count})")
     } else {
-        ("Ready".to_string(), gpui_color(colors.text_muted))
-    };
-
-    let toolchain = match &editor.dev_pack_status {
-        Some(StudyDevPackStatus::Ready { rustc_version, .. }) => rustc_version
-            .split_whitespace()
-            .take(2)
-            .collect::<Vec<_>>()
-            .join(" "),
-        Some(StudyDevPackStatus::MissingSandboxTarget { .. }) => "Missing wasm32".to_string(),
-        Some(StudyDevPackStatus::Unavailable) => "No rustc".to_string(),
-        None => "Checking...".to_string(),
+        "Console".to_string()
     };
 
     div()
-        .h(px(24.0))
+        .h(px(28.0))
         .px_3()
         .flex_none()
         .flex()
         .items_center()
         .justify_between()
         .gap_3()
-        .bg(gpui_color(colors.surface_secondary))
-        .border_t_1()
-        .border_color(gpui_color(colors.border_subtle))
+        .bg(gpui_color(colors.surface))
+        .border_t(platform_border_width(theme))
+        .border_color(gpui_color(colors.border))
         .child(
-            div()
-                .id("study_editor_status_btn")
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .cursor_pointer()
-                .text_xs()
-                .text_color(status_color)
+            Button::new("study_editor_status_btn", theme)
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
+                .label(console_label)
+                .selected(editor.console_open)
+                .tooltip(
+                    TooltipSpec::new("Toggle Diagnostics console", theme)
+                        .show_delay(TOOLTIP_OPEN_DELAY),
+                )
                 .on_click(move |_, _, cx| {
                     toggle_console.update(cx, WorkspaceSurface::toggle_study_editor_console);
-                })
-                .child(status_text),
+                }),
         )
         .child(
             div()
@@ -2028,12 +2083,109 @@ fn editor_status_bar(
                 .gap_3()
                 .text_xs()
                 .text_color(gpui_color(colors.text_muted))
-                .child(format!("Ln {line}, Col {col}"))
-                .child(format!("Rust WASM · {toolchain}")),
+                .child(numeric_text(div()).child(format!("Line {line}, Col {col}")))
+                .child(format!("Aeris Script v{script_version}")),
         )
         .into_any_element()
 }
 
+fn editor_resize_handle(dock: StudyEditorDock, theme: &AerisTheme) -> AnyElement {
+    let accent = gpui_color(theme.colors.primary);
+    match dock {
+        StudyEditorDock::Right => div()
+            .id("study_editor_width_handle")
+            .group("study_editor_resize_x")
+            .absolute()
+            .occlude()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(px(STUDY_EDITOR_RESIZE_HANDLE_SIZE))
+            .cursor_col_resize()
+            .on_drag(StudyEditorWidthDrag, |drag, _, _, cx| {
+                cx.new(|_| drag.clone())
+            })
+            .child(
+                div()
+                    .w(px(2.0))
+                    .h_full()
+                    .group_hover("study_editor_resize_x", move |style| style.bg(accent)),
+            )
+            .into_any_element(),
+        StudyEditorDock::Bottom => div()
+            .id("study_editor_height_handle")
+            .group("study_editor_resize_y")
+            .absolute()
+            .occlude()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(STUDY_EDITOR_RESIZE_HANDLE_SIZE))
+            .cursor_row_resize()
+            .on_drag(StudyEditorHeightDrag, |drag, _, _, cx| {
+                cx.new(|_| drag.clone())
+            })
+            .child(
+                div()
+                    .h(px(2.0))
+                    .w_full()
+                    .group_hover("study_editor_resize_y", move |style| style.bg(accent)),
+            )
+            .into_any_element(),
+    }
+}
+
+fn code_minimap(source: &str, theme: &AerisTheme) -> AnyElement {
+    let colors = theme.colors;
+    let lines: Vec<&str> = source.lines().collect();
+    let total = lines.len().max(1);
+    let max_bars = 120usize;
+    let step = total.div_ceil(max_bars);
+    let mut column = div()
+        .w(px(52.0))
+        .h_full()
+        .flex_none()
+        .px_1p5()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap(px(1.0))
+        .overflow_hidden()
+        .bg(gpui_color(colors.surface))
+        .border_l(platform_border_width(theme))
+        .border_color(gpui_color(colors.border_secondary));
+
+    for chunk in lines.chunks(step).take(max_bars) {
+        let sample = chunk.first().copied().unwrap_or("");
+        let trimmed = sample.trim();
+        if trimmed.is_empty() {
+            column = column.child(div().h(px(2.0)).w_full());
+            continue;
+        }
+        let width_px =
+            (f32::from(u8::try_from(trimmed.len().min(60)).unwrap_or(60)) / 60.0) * 38.0 + 4.0;
+        let is_accent = trimmed.starts_with("//")
+            || trimmed.starts_with("indicator!")
+            || trimmed.starts_with("strategy!")
+            || trimmed.starts_with("library!")
+            || trimmed.starts_with("pub fn");
+        let bar_color = if is_accent {
+            gpui_color(colors.primary).opacity(0.45)
+        } else {
+            gpui_color(colors.text_muted).opacity(0.32)
+        };
+        column = column.child(
+            div()
+                .h(px(2.0))
+                .w(px(width_px))
+                .rounded(px(1.0))
+                .bg(bar_color),
+        );
+    }
+    column.into_any_element()
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) fn study_editor_docked_panel(
     app: &Entity<WorkspaceSurface>,
     editor: &StudyEditorDialogState,
@@ -2042,33 +2194,46 @@ pub(super) fn study_editor_docked_panel(
 ) -> AnyElement {
     let colors = theme.colors;
     let has_selection = editor.selected_id.is_some();
-    let show_console = editor.console_open || !editor.diagnostics.is_empty();
-    let dismiss_popover = app.clone();
+    let show_console = editor.console_open;
 
     let code_canvas = if has_selection {
         TextArea::code_editor(&editor.source_input, theme)
-            .syntax_highlighter(editor.highlighter.clone())
+            .syntax_highlighter(editor.highlighter_for(theme))
             .line_numbers(editor.line_numbers)
             .font_size(px(editor.font_size))
             .into_any_element()
     } else {
+        let create_app = app.clone();
         div()
             .flex_1()
             .w_full()
             .min_h_0()
             .flex()
+            .flex_col()
             .items_center()
             .justify_center()
+            .gap_3()
+            .bg(gpui_color(colors.surface))
             .text_sm()
             .text_color(gpui_color(colors.text_secondary))
             .child(tr!(panels::STUDY_EDITOR_NO_PROJECTS))
+            .child(
+                Button::new("study_editor_empty_create", theme)
+                    .variant(ButtonVariant::Primary)
+                    .button_size(ButtonSize::Sm)
+                    .icon(header_icon(HugeIcon::Add))
+                    .label("New study")
+                    .on_click(move |_, window, cx| {
+                        create_app.update(cx, |surface, surface_cx| {
+                            surface.create_study_editor_project(
+                                StudyProjectTemplate::StatelessOverlay,
+                                window,
+                                surface_cx,
+                            );
+                        });
+                    }),
+            )
             .into_any_element()
-    };
-
-    let popover_el = match editor.popover {
-        StudyEditorPopover::None => None,
-        StudyEditorPopover::Scripts => Some(scripts_popover(app, editor, theme)),
-        StudyEditorPopover::More => Some(more_popover(app, editor, theme)),
     };
 
     let mut panel = div()
@@ -2077,66 +2242,25 @@ pub(super) fn study_editor_docked_panel(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(colors.surface))
-        .when(editor.popover != StudyEditorPopover::None, |el| {
-            el.on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                dismiss_popover.update(cx, |surface, surface_cx| {
-                    surface.toggle_study_editor_popover(StudyEditorPopover::None, surface_cx);
-                });
-            })
-        });
+        .bg(gpui_color(colors.surface));
 
     panel = match editor.dock {
         StudyEditorDock::Right => {
-            let hover_resize = gpui_color(colors.ring_primary).opacity(0.45);
-            panel
-                .w(px(editor.width))
-                .h_full()
-                .border_l_1()
-                .border_color(gpui_color(colors.border))
-                .child(
-                    div()
-                        .id("study_editor_width_handle")
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .w(px(4.0))
-                        .cursor(gpui::CursorStyle::ResizeLeftRight)
-                        .hover(move |style| style.bg(hover_resize))
-                        .on_drag(StudyEditorWidthDrag, |drag, _, _, cx| {
-                            cx.new(|_| drag.clone())
-                        }),
-                )
+            if editor.maximized {
+                panel.w_full().h_full()
+            } else {
+                panel.w(px(editor.width)).h_full()
+            }
         }
-        StudyEditorDock::Bottom => {
-            let hover_resize = gpui_color(colors.ring_primary).opacity(0.45);
-            panel
-                .w_full()
-                .h(px(editor.height))
-                .border_t_1()
-                .border_color(gpui_color(colors.border))
-                .child(
-                    div()
-                        .id("study_editor_height_handle")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(4.0))
-                        .cursor(gpui::CursorStyle::ResizeUpDown)
-                        .hover(move |style| style.bg(hover_resize))
-                        .on_drag(StudyEditorHeightDrag, |drag, _, _, cx| {
-                            cx.new(|_| drag.clone())
-                        }),
-                )
-        }
+        StudyEditorDock::Bottom => panel.w_full().h(px(editor.height)),
     };
 
     let setup_banner = dev_pack_setup_banner(app, editor, theme);
+    let minimap_source =
+        (has_selection && editor.minimap).then(|| editor.source_input.read(cx).value().to_string());
     panel
         .child(editor_top_bar(app, editor, theme))
-        .child(editor_action_bar(app, editor, theme))
+        .child(editor_action_bar(app, editor, theme, cx))
         .children(setup_banner)
         .when(editor.find_open, |el| {
             el.child(find_strip(app, editor, theme))
@@ -2151,14 +2275,26 @@ pub(super) fn study_editor_docked_panel(
                 .min_w_0()
                 .w_full()
                 .flex()
-                .flex_col()
+                .flex_row()
                 .overflow_hidden()
-                .child(code_canvas),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .overflow_hidden()
+                        .child(code_canvas),
+                )
+                .when_some(minimap_source, |row, src| {
+                    row.child(code_minimap(&src, theme))
+                }),
         )
         .when(show_console, |el| {
             el.child(diagnostics_drawer(app, editor, theme))
         })
         .child(editor_status_bar(app, editor, theme, cx))
-        .children(popover_el)
+        .child(editor_resize_handle(editor.dock, theme))
         .into_any_element()
 }

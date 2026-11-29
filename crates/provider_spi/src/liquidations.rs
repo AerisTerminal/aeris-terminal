@@ -8,6 +8,8 @@ use crate::HistoryInstrument;
 
 /// Upper bound on liquidation points requested or retained per bar series.
 pub const MAXIMUM_LIQUIDATION_POINTS: usize = 500;
+/// Maximum constituent venues returned in one multi-venue liquidation breakdown.
+pub const MAXIMUM_LIQUIDATION_VENUES: usize = 8;
 
 /// One bar-aligned liquidation volume sample returned by a provider adapter.
 ///
@@ -22,6 +24,18 @@ pub struct LiquidationSample {
     pub long_contracts: f64,
     pub short_contracts: f64,
 }
+
+/// Bar-aligned liquidation volumes attributed to one constituent venue (`venue_id`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VenueLiquidationSeries {
+    pub venue_id: &'static str,
+    pub samples: Vec<LiquidationSample>,
+}
+
+/// Non-blocking in-memory snapshot reader returning per-venue bar-aligned liquidation buckets
+/// for `(provider_symbol, period, maximum_points)` without performing network I/O.
+pub type LiquidationBreakdownSnapshot =
+    dyn Fn(&str, BarPeriod, usize) -> Vec<VenueLiquidationSeries> + Send + Sync + 'static;
 
 /// Request parameters for fetching bar-aligned liquidation volumes for an instrument.
 #[derive(Clone, Debug, PartialEq, Eq)]

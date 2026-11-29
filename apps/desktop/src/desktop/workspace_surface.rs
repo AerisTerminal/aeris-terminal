@@ -27,7 +27,8 @@ pub(super) use indicator_menu::{
 };
 pub(super) use study_codecs::{
     default_runtime_study, persisted_output_colors, persisted_study_output_colors,
-    study_decimal_text, study_display_name, study_setting_condition_matches,
+    runtime_study_setting_value, study_decimal_text, study_display_name,
+    study_setting_condition_matches,
 };
 use study_codecs::{
     default_study_line_width, persisted_runtime_studies, persisted_study_line_width,
@@ -2006,6 +2007,7 @@ impl WorkspaceSurface {
         self.sync_open_interest(cx);
         self.sync_liquidations(cx);
         self.synchronize_runtime_studies(cx);
+        self.replay_retained_studies_to_chart(cx);
         self.resume_carried_bar_replay(carried_replay, cx);
     }
 
@@ -2610,7 +2612,9 @@ impl WorkspaceSurface {
                 result,
             } => match result {
                 Ok(study_id) => self.apply_study_registered(request_sequence, study_id, cx),
-                Err(message) => self.apply_study_registration_failed(request_sequence, message, cx),
+                Err(message) => {
+                    self.apply_study_registration_failed(request_sequence, &message, cx);
+                }
             },
             LocalCommandOutcome::StudyReinitialization { study_id, result } => {
                 if result.is_ok() {
@@ -2849,6 +2853,7 @@ impl WorkspaceSurface {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_runtime_study(
         &mut self,
         event: aeris_market_runtime::MarketConsumerEvent,
@@ -2871,6 +2876,7 @@ impl WorkspaceSurface {
                 {
                     return;
                 }
+                self.studies.record_overlay(&overlay);
                 let colors = overlay
                     .bar_colors
                     .iter()
@@ -2879,61 +2885,7 @@ impl WorkspaceSurface {
                 if self.studies.set_bar_colors(overlay.study_id, colors) {
                     self.sync_study_bar_colors_to_chart(cx);
                 }
-                if let Some(chart) = &self.chart {
-                    let bg_colors = overlay
-                        .background_colors
-                        .iter()
-                        .map(|&(ts, color)| (ts, color.to_rgba_u32()))
-                        .collect::<Vec<_>>();
-                    let levels = overlay
-                        .levels
-                        .iter()
-                        .filter_map(|level| {
-                            let value = level.value.mantissa.to_f64()?
-                                / 10_f64.powi(i32::from(level.value.scale));
-                            let style = match level.style {
-                                aeris_market_runtime::study::StudyLineStyle::Solid => {
-                                    aeris_chart_integration::ChartStudyLineStyle::Solid
-                                }
-                                aeris_market_runtime::study::StudyLineStyle::Dashed => {
-                                    aeris_chart_integration::ChartStudyLineStyle::Dashed
-                                }
-                                aeris_market_runtime::study::StudyLineStyle::Dotted => {
-                                    aeris_chart_integration::ChartStudyLineStyle::Dotted
-                                }
-                            };
-                            Some(aeris_chart_integration::ChartStudyLevel {
-                                value,
-                                color_rgba: level.color.to_rgba_u32(),
-                                style,
-                                title: level.title.clone(),
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    let fills = overlay
-                        .fills
-                        .iter()
-                        .map(|fill| aeris_chart_integration::ChartStudyFill {
-                            first_output_index: fill.first_output_index,
-                            second_output_index: fill.second_output_index,
-                            color_rgba: fill.color.to_rgba_u32(),
-                        })
-                        .collect::<Vec<_>>();
-                    chart.update(cx, |chart, chart_cx| {
-                        match chart.set_study_overlay(
-                            overlay.study_id.get(),
-                            bg_colors,
-                            levels,
-                            fills,
-                        ) {
-                            Ok(true) => chart_cx.notify(),
-                            Ok(false) => {}
-                            Err(error) => {
-                                diagnostic!("Aeris study overlay rejected: {error}");
-                            }
-                        }
-                    });
-                }
+                self.apply_study_style_overlay(&overlay, cx);
             }
             aeris_market_runtime::MarketRuntimeEvent::StudySceneDelta(delta) => {
                 if !self
@@ -2943,6 +2895,8 @@ impl WorkspaceSurface {
                 {
                     return;
                 }
+                self.studies
+                    .record_scene_deltas(delta.study_id, &delta.deltas);
                 let converted = chart_state_codecs::chart_study_scene_deltas(&delta.deltas);
                 if !converted.is_empty()
                     && let Some(chart) = &self.chart
@@ -3130,11 +3084,19 @@ impl WorkspaceSurface {
         match runtime_study_registration(persisted, series, self.studies.active()) {
             Ok(registration) => Ok(registration),
             Err(error) => {
+                let telemetry_sink = self.study_editor.as_ref().and_then(|ed| {
+                    (ed.selected_id.as_deref() == Some(persisted.identifier.as_str()))
+                        .then(|| ed.telemetry_sink.clone())
+                });
                 if !persisted.identifier.starts_with("builtin.")
                     && let Ok(root) = aeris_platform_runtime::active_data_root()
                     && let Ok(registration) =
                         super::study_editor_store::StudyProjectStore::new(root.path())
-                            .restore_wasm_study_registration(persisted, series)
+                            .restore_wasm_study_registration_with_telemetry(
+                                persisted,
+                                series,
+                                telemetry_sink,
+                            )
                 {
                     return Ok(registration);
                 }
@@ -3376,7 +3338,7 @@ impl WorkspaceSurface {
     fn apply_study_registration_failed(
         &mut self,
         request_sequence: u64,
-        message: String,
+        message: &str,
         cx: &mut Context<Self>,
     ) {
         let Some(state) = self.studies.take_pending(request_sequence) else {
@@ -3440,7 +3402,7 @@ impl WorkspaceSurface {
     }
 
     fn apply_study_output_message(
-        &self,
+        &mut self,
         snapshot: &aeris_market_runtime::MarketStudyOutputSnapshot,
         cx: &mut Context<Self>,
     ) {
@@ -3448,6 +3410,9 @@ impl WorkspaceSurface {
             .chart_pane_controller
             .accept_study_publication(snapshot.generation.map(|generation| generation.0.get()))
         {
+            if !self.studies.suppresses_output(snapshot.study_id) {
+                self.studies.record_output(snapshot);
+            }
             self.apply_study_output(snapshot, cx);
         }
     }
@@ -3490,6 +3455,7 @@ impl WorkspaceSurface {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_study_output(
         &self,
         snapshot: &aeris_market_runtime::MarketStudyOutputSnapshot,
@@ -3500,6 +3466,21 @@ impl WorkspaceSurface {
         }
         let Some(chart) = &self.chart else {
             return;
+        };
+        let is_new_study_on_chart = chart
+            .read(cx)
+            .study_visible(snapshot.study_id.get())
+            .is_none();
+        let value_format = if is_new_study_on_chart
+            && !snapshot.study_identifier.starts_with("builtin.")
+            && let Ok(root) = aeris_platform_runtime::active_data_root()
+        {
+            Some(
+                super::study_editor_store::StudyProjectStore::new(root.path())
+                    .load_study_value_format(&snapshot.study_identifier),
+            )
+        } else {
+            None
         };
         let visible = chart
             .read(cx)
@@ -3528,8 +3509,19 @@ impl WorkspaceSurface {
             if let Some(key) = pane_key {
                 chart.set_study_pane_key(snapshot.study_id.get(), key);
             }
+            if let Some(fmt) = value_format {
+                chart.set_study_value_format(snapshot.study_id.get(), fmt);
+            }
             chart.set_study_line_width(snapshot.study_id.get(), line_width);
             chart.set_study_output_colors(snapshot.study_id.get(), &output_colors);
+            let output_presentation =
+                self.studies
+                    .retained_overlay(snapshot.study_id)
+                    .and_then(|ov| {
+                        ov.output_presentations.iter().find_map(|&(idx, pres)| {
+                            (idx == snapshot.output_id.output_index).then_some(pres)
+                        })
+                    });
             match chart.install_study_output(
                 snapshot.study_id.get(),
                 snapshot.output_id.output_index,
@@ -3554,15 +3546,29 @@ impl WorkspaceSurface {
                     if let Some(visible) = visible {
                         chart.set_study_visible(snapshot.study_id.get(), visible);
                     }
-                    let wants_markers = matches!(
-                        snapshot.output.plot,
-                        StudyPlotKind::Circles | StudyPlotKind::Cross
-                    );
-                    chart.set_study_output_point_markers(
-                        snapshot.study_id.get(),
-                        snapshot.output_id.output_index,
-                        wants_markers,
-                    );
+                    if let Some(pres) = output_presentation {
+                        if pres.line_width.is_some() {
+                            chart.set_study_output_line_width(
+                                snapshot.study_id.get(),
+                                snapshot.output_id.output_index,
+                                pres.line_width,
+                            );
+                        }
+                        chart.set_study_output_presentation(
+                            snapshot.study_id.get(),
+                            snapshot.output_id.output_index,
+                            aeris_chart_integration::ChartStudyOutputPresentation {
+                                line_style: pres
+                                    .line_style
+                                    .map(chart_state_codecs::chart_study_line_style),
+                                bar_offset: pres.bar_offset,
+                                histbase: pres.histbase,
+                                precision: pres.precision,
+                                price_line_visible: pres.price_line_visible,
+                                last_value_visible: pres.last_value_visible,
+                            },
+                        );
+                    }
                     if snapshot.output.point_style == StudyPointStyle::PerPoint {
                         let sparse = snapshot.series.point_colors();
                         let packed = if sparse.is_empty() {
@@ -3590,6 +3596,190 @@ impl WorkspaceSurface {
                 }
             }
         });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn apply_study_style_overlay(
+        &self,
+        overlay: &aeris_market_runtime::MarketStudyStyleOverlay,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chart) = &self.chart else {
+            return;
+        };
+        let bg_colors = overlay
+            .background_colors
+            .iter()
+            .map(|&(ts, color)| (ts, color.to_rgba_u32()))
+            .collect::<Vec<_>>();
+        let levels = overlay
+            .levels
+            .iter()
+            .filter_map(|level| {
+                let value =
+                    level.value.mantissa.to_f64()? / 10_f64.powi(i32::from(level.value.scale));
+                Some(aeris_chart_integration::ChartStudyLevel {
+                    value,
+                    color_rgba: level.color.to_rgba_u32(),
+                    style: chart_state_codecs::chart_study_line_style(level.style),
+                    title: level.title.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let fills = overlay
+            .fills
+            .iter()
+            .enumerate()
+            .map(|(idx, fill)| {
+                let bottom_color_rgba = overlay
+                    .fill_bottom_colors
+                    .get(idx)
+                    .copied()
+                    .flatten()
+                    .map(aeris_market_runtime::study::StudyColor::to_rgba_u32);
+                let per_bar_colors = overlay
+                    .fill_bar_colors
+                    .get(idx)
+                    .map(|bars| {
+                        bars.iter()
+                            .map(|&(ts, c)| (ts, c.to_rgba_u32()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                aeris_chart_integration::ChartStudyFill {
+                    first_output_index: fill.first_output_index,
+                    second_output_index: fill.second_output_index,
+                    color_rgba: fill.color.to_rgba_u32(),
+                    bottom_color_rgba,
+                    per_bar_colors,
+                }
+            })
+            .collect::<Vec<_>>();
+        let presentations = overlay.output_presentations.clone();
+        let candles = overlay
+            .candles
+            .iter()
+            .map(|c| aeris_chart_integration::ChartStudyCandleBar {
+                timestamp_unix_nanos: c.timestamp_unix_nanos,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                body_color_rgba: c
+                    .body_color
+                    .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+                wick_color_rgba: c
+                    .wick_color
+                    .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+                border_color_rgba: c
+                    .border_color
+                    .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+            })
+            .collect::<Vec<_>>();
+        let candles_as_bars = overlay.candles_as_bars;
+        let study_id = overlay.study_id.get();
+        let candle_pane = self
+            .studies
+            .retained_outputs()
+            .find(|snap| snap.study_id == overlay.study_id)
+            .map_or(
+                aeris_chart_integration::ChartStudyPaneTarget::Price,
+                |snap| chart_study_pane(snap.output.pane),
+            );
+        let candle_scale = self
+            .studies
+            .retained_outputs()
+            .find(|snap| snap.study_id == overlay.study_id)
+            .map_or(
+                aeris_chart_integration::ChartStudyScaleTarget::Primary,
+                |snap| chart_study_scale(snap.output.scale),
+            );
+        let candle_generation = overlay.generation.map_or(1, |g| g.0.get().max(1));
+        let candle_title = overlay.study_identifier.clone();
+        chart.update(cx, |chart, chart_cx| {
+            let mut changed = false;
+            match chart.set_study_overlay(study_id, bg_colors, levels, fills) {
+                Ok(applied) => changed |= applied,
+                Err(error) => diagnostic!("Aeris study overlay rejected: {error}"),
+            }
+            for (output_idx, pres) in presentations {
+                if pres.line_width.is_some() {
+                    changed |=
+                        chart.set_study_output_line_width(study_id, output_idx, pres.line_width);
+                }
+                changed |= chart.set_study_output_presentation(
+                    study_id,
+                    output_idx,
+                    aeris_chart_integration::ChartStudyOutputPresentation {
+                        line_style: pres
+                            .line_style
+                            .map(chart_state_codecs::chart_study_line_style),
+                        bar_offset: pres.bar_offset,
+                        histbase: pres.histbase,
+                        precision: pres.precision,
+                        price_line_visible: pres.price_line_visible,
+                        last_value_visible: pres.last_value_visible,
+                    },
+                );
+            }
+            if !candles.is_empty() {
+                // Dedicated slot 15 hosts custom study OHLC candles without colliding with scalar outputs 0..14.
+                match chart.set_study_candles(
+                    study_id,
+                    15,
+                    &candle_title,
+                    candle_pane,
+                    candle_scale,
+                    candles_as_bars,
+                    candle_generation,
+                    &candles,
+                ) {
+                    Ok(applied) => changed |= applied,
+                    Err(error) => diagnostic!("Aeris study candles rejected: {error}"),
+                }
+            }
+            if changed {
+                chart_cx.notify();
+            }
+        });
+    }
+
+    fn replay_retained_studies_to_chart(&self, cx: &mut Context<Self>) {
+        if self.chart.is_none() {
+            return;
+        }
+        let outputs: Vec<_> = self.studies.retained_outputs().cloned().collect();
+        for snapshot in &outputs {
+            self.apply_study_output(snapshot, cx);
+        }
+        let overlays: Vec<_> = self.studies.retained_overlays().cloned().collect();
+        for overlay in &overlays {
+            self.apply_study_style_overlay(overlay, cx);
+        }
+        let merged_bars = self.studies.merged_bar_colors();
+        if !merged_bars.is_empty() {
+            self.sync_study_bar_colors_to_chart(cx);
+        }
+        let scenes = self.studies.retained_scene_deltas();
+        if !scenes.is_empty()
+            && let Some(chart) = &self.chart
+        {
+            chart.update(cx, |chart, chart_cx| {
+                let mut changed = false;
+                for (study_id, deltas) in &scenes {
+                    let converted = chart_state_codecs::chart_study_scene_deltas(deltas);
+                    if !converted.is_empty()
+                        && let Ok(applied) =
+                            chart.apply_study_scene_deltas(study_id.get(), &converted)
+                    {
+                        changed |= applied;
+                    }
+                }
+                if changed {
+                    chart_cx.notify();
+                }
+            });
+        }
     }
 
     fn apply_study_removed(
@@ -4657,12 +4847,31 @@ impl WorkspaceSurface {
                 .any(|value| chart_chrome::indicator_search_key(value).contains(&query_key))
             })
             .map(IndicatorMenuEntry::Builtin);
+        let user_scripts = aeris_platform_runtime::active_data_root()
+            .ok()
+            .into_iter()
+            .flat_map(|root| {
+                super::study_editor_store::StudyProjectStore::new(root.path()).list_menu_scripts()
+            })
+            .filter(|manifest| {
+                chart_chrome::indicator_search_key(&manifest.name).contains(&query_key)
+                    || chart_chrome::indicator_search_key(&manifest.identifier).contains(&query_key)
+                    || manifest.short_title.as_deref().is_some_and(|st| {
+                        chart_chrome::indicator_search_key(st).contains(&query_key)
+                    })
+            })
+            .map(|manifest| IndicatorMenuEntry::UserScript {
+                identifier: manifest.identifier,
+                name: manifest.name,
+                favorite: manifest.favorite,
+            });
         let favorites = self.chart_chrome.indicator_favorites;
-        let (mut entries, rest): (Vec<_>, Vec<_>) = order_flow
+        let mut entries: Vec<IndicatorMenuEntry> = user_scripts
+            .chain(order_flow)
             .chain(indicators)
             .chain(builtins)
-            .partition(|entry| entry.group(favorites) == IndicatorMenuGroup::Favorites);
-        entries.extend(rest);
+            .collect();
+        entries.sort_by_key(|entry| entry.group(favorites));
         entries
     }
 
@@ -4679,7 +4888,99 @@ impl WorkspaceSurface {
             IndicatorMenuEntry::Builtin(indicator) => {
                 self.add_indicator(ChartIndicator::Builtin(indicator), cx)
             }
+            IndicatorMenuEntry::UserScript { identifier, .. } => {
+                self.add_user_script_from_menu(&identifier, cx)
+            }
         }
+    }
+
+    pub(super) fn toggle_user_script_favorite(identifier: &str, cx: &mut Context<Self>) {
+        if let Ok(root) = aeris_platform_runtime::active_data_root() {
+            let store = super::study_editor_store::StudyProjectStore::new(root.path());
+            drop(store.toggle_favorite(identifier));
+            cx.notify();
+        }
+    }
+
+    fn add_user_script_from_menu(&mut self, identifier: &str, cx: &mut Context<Self>) -> bool {
+        let Ok(root) = aeris_platform_runtime::active_data_root() else {
+            return false;
+        };
+        let store = super::study_editor_store::StudyProjectStore::new(root.path());
+        let (library, _) = store.load_library();
+        let Some(project) = library.get(identifier) else {
+            return false;
+        };
+        let source = project.source.clone();
+        let revision = project.manifest.implementation_revision;
+        let spec =
+            super::study_editor_store::parse_study_source_spec(&source, &project.manifest.name);
+        let source_sha = super::study_editor_store::source_sha256_hex(&source);
+        let telemetry_sink = self.study_editor.as_ref().and_then(|ed| {
+            (ed.selected_id.as_deref() == Some(identifier)).then(|| ed.telemetry_sink.clone())
+        });
+
+        if project.manifest.last_good_source_sha256.as_deref() == Some(source_sha.as_str())
+            && let Ok(Some(wasm_bytes)) = store.load_last_good_wasm(identifier)
+            && let Ok(compiled) = aeris_study_sdk::wasm_runtime::CompiledWasmStudy::from_bytes(
+                &wasm_bytes,
+                aeris_study_sdk::sandbox::StudySandboxLimits::default(),
+            )
+        {
+            self.attach_compiled_wasm_study_to_chart(
+                identifier,
+                revision,
+                &spec,
+                compiled,
+                telemetry_sink,
+                cx,
+            );
+            return true;
+        }
+
+        let id_owned = identifier.to_string();
+        let store_bg = store;
+        cx.spawn(async move |surface, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    super::study_editor_store::compile_study_source_to_wasm_with_store(
+                        &source,
+                        Some(&store_bg),
+                    )
+                })
+                .await;
+            drop(surface.update(cx, |app, app_cx| {
+                if let Ok(artifact) = result {
+                    if let Ok(root) = aeris_platform_runtime::active_data_root() {
+                        let st = super::study_editor_store::StudyProjectStore::new(root.path());
+                        drop(st.save_last_good_wasm(
+                            &id_owned,
+                            &artifact.source_sha256,
+                            &artifact.toolchain_identity,
+                            &artifact.wasm_bytes,
+                        ));
+                    }
+                    app.attach_compiled_wasm_study_to_chart(
+                        &id_owned,
+                        revision,
+                        &spec,
+                        artifact.compiled,
+                        telemetry_sink,
+                        app_cx,
+                    );
+                } else {
+                    Self::post_indicator_failure(
+                        "user_script",
+                        "Script build required",
+                        "Script needs a valid build before applying; open in Study Editor to inspect diagnostics.",
+                        app_cx,
+                    );
+                }
+            }));
+        })
+        .detach();
+        true
     }
 
     /// Adds a tape-derived order-flow indicator through the order-flow settings owner.
@@ -4747,12 +5048,24 @@ impl WorkspaceSurface {
 
     /// Starts, updates, or cancels the pane's bounded background Open Interest refresh loop so
     /// the sub-pane stays synced across symbol switches, timeframe changes, and live updates.
+    #[allow(clippy::too_many_lines)]
     pub(super) fn sync_open_interest(&mut self, cx: &mut Context<Self>) {
         const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+        let active_study_needs_oi = aeris_platform_runtime::active_data_root().is_ok_and(|root| {
+            let store = super::study_editor_store::StudyProjectStore::new(root.path());
+            let (library, _) = store.load_library();
+            self.studies.active().iter().any(|active| {
+                library.get(&active.persisted.identifier).is_some_and(|p| {
+                    super::study_editor_store::parse_study_source_spec(&p.source, &p.manifest.name)
+                        .requires_open_interest
+                })
+            })
+        });
         let enabled = self
             .chart
             .as_ref()
-            .is_some_and(|chart| chart.read(cx).order_flow_settings().open_interest.is_some());
+            .is_some_and(|chart| chart.read(cx).order_flow_settings().open_interest.is_some())
+            || active_study_needs_oi;
         let Some(product) = self.product.clone().filter(|_| enabled) else {
             self.open_interest_refresh.cancel();
             return;
@@ -6523,7 +6836,7 @@ impl WorkspaceSurface {
 
     pub(super) fn open_study_editor_dialog(
         &mut self,
-        data_root: std::path::PathBuf,
+        data_root: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6534,9 +6847,33 @@ impl WorkspaceSurface {
         cx.notify();
     }
 
+    pub(super) fn open_study_editor_for_project(
+        &mut self,
+        identifier: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Ok(root) = aeris_platform_runtime::active_data_root() else {
+            return;
+        };
+        let theme = self.theme;
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.select_project(identifier.to_string(), window, cx);
+        } else {
+            self.study_editor = Some(StudyEditorDialogState::open_for_project(
+                root.path(),
+                Some(identifier),
+                &theme,
+                window,
+                cx,
+            ));
+        }
+        cx.notify();
+    }
+
     pub(super) fn toggle_study_editor_panel(
         &mut self,
-        data_root: std::path::PathBuf,
+        data_root: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -6570,7 +6907,7 @@ impl WorkspaceSurface {
         if let Some(editor) = self.study_editor.as_mut() {
             match editor.dock {
                 StudyEditorDock::Right => {
-                    editor.width = if editor.width >= 760.0 { 560.0 } else { 820.0 };
+                    editor.maximized = !editor.maximized;
                 }
                 StudyEditorDock::Bottom => {
                     editor.height = if editor.height >= 480.0 { 340.0 } else { 540.0 };
@@ -6580,9 +6917,17 @@ impl WorkspaceSurface {
         }
     }
 
+    pub(super) fn toggle_study_editor_minimap(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.minimap = !editor.minimap;
+            cx.notify();
+        }
+    }
+
     pub(super) fn set_study_editor_width(&mut self, width: f32, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            let clamped = width.clamp(380.0, 1100.0);
+            editor.maximized = false;
+            let clamped = width.clamp(380.0, 1400.0);
             if (editor.width - clamped).abs() >= 1.0 {
                 editor.width = clamped;
                 cx.notify();
@@ -6615,10 +6960,27 @@ impl WorkspaceSurface {
         }
     }
 
+    pub(super) fn set_indicator_menu_section(
+        &mut self,
+        section: super::pane_chrome_state::IndicatorMenuSection,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.set_indicator_section(section) {
+            cx.notify();
+        }
+    }
+
     pub(super) fn toggle_study_editor_find(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
             editor.find_open = !editor.find_open;
             editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_study_editor_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.find_open = false;
             cx.notify();
         }
     }
@@ -6631,10 +6993,36 @@ impl WorkspaceSurface {
         }
     }
 
+    pub(super) fn close_study_editor_snippets(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.snippets_open = false;
+            cx.notify();
+        }
+    }
+
     pub(super) fn toggle_study_editor_console(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
             editor.console_open = !editor.console_open;
             editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_study_editor_console(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.console_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_study_editor_console(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.diagnostics.clear();
+            editor.preview_telemetry = None;
+            editor.status_message = None;
+            if let Ok(mut guard) = editor.telemetry_sink.lock() {
+                *guard = None;
+            }
             cx.notify();
         }
     }
@@ -6806,11 +7194,12 @@ impl WorkspaceSurface {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn attach_compiled_wasm_study_to_chart(
         &mut self,
-        identifier: String,
+        identifier: &str,
         revision: u32,
-        spec: super::study_editor_store::ParsedStudySpec,
+        spec: &super::study_editor_store::ParsedStudySpec,
         compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
         telemetry_sink: Option<aeris_study_sdk::wasm_runtime::WasmStudyTelemetrySink>,
         cx: &mut Context<Self>,
@@ -6820,9 +7209,9 @@ impl WorkspaceSurface {
             Ok(series) => {
                 let registration =
                     super::study_editor_store::build_wasm_study_registration_with_telemetry(
-                        &identifier,
+                        identifier,
                         &series,
-                        &spec,
+                        spec,
                         std::collections::BTreeMap::new(),
                         compiled,
                         telemetry_sink,
@@ -6874,12 +7263,18 @@ impl WorkspaceSurface {
                     && *existing_outputs == output_identifiers
                     && *existing_settings == new_setting_identifiers
                 {
+                    if let Some(chart) = &self.chart {
+                        let fmt = spec.value_format;
+                        chart.update(cx, |chart, _| {
+                            chart.set_study_value_format(study_id.get(), fmt);
+                        });
+                    }
                     self.apply_study_style(study_id, spec.line_width, &output_colors, cx);
                     match self
                         .market_worker
                         .try_reinitialize_study(study_id, registration)
                     {
-                        Ok(_) => format!("Reloaded sandboxed WASM study `{identifier}` on chart"),
+                        Ok(()) => format!("Reloaded sandboxed WASM study `{identifier}` on chart"),
                         Err(TrySendError::Full(_)) => {
                             "Study request queue is busy; try again".to_string()
                         }
@@ -6889,7 +7284,7 @@ impl WorkspaceSurface {
                     }
                 } else {
                     if let Some((old_study_id, _, _)) = existing {
-                        let _ = self.market_worker.try_remove_study(old_study_id);
+                        let _ = self.market_worker.try_remove_study(old_study_id).ok();
                     }
                     match self.studies.allocate_local_id() {
                         None => "Study identity limit reached".to_string(),
@@ -6898,12 +7293,21 @@ impl WorkspaceSurface {
                                 line_width: spec.line_width,
                                 output_colors,
                                 local_id,
-                                identifier: identifier.clone(),
+                                identifier: identifier.to_owned(),
                                 implementation_revision: revision,
                                 settings: persisted_settings,
                                 dependencies: vec![WorkspaceStudyDependencyState {
                                     kind: WorkspaceStudyDependencyKind::CurrentChartSeries as i32,
-                                    streams: vec![WorkspaceStudyMarketStream::Bars as i32],
+                                    streams: if spec.requires_order_flow
+                                        || spec.requires_liquidations
+                                    {
+                                        vec![
+                                            WorkspaceStudyMarketStream::Bars as i32,
+                                            WorkspaceStudyMarketStream::Trades as i32,
+                                        ]
+                                    } else {
+                                        vec![WorkspaceStudyMarketStream::Bars as i32]
+                                    },
                                     ..WorkspaceStudyDependencyState::default()
                                 }],
                                 visible: true,

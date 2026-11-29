@@ -41,15 +41,17 @@ pub(crate) use market_views::StudyNonBarChange;
 pub use market_views::{
     MAXIMUM_STUDY_EVENT_TIMELINE_POINTS, StudyBarField, StudyBarFieldSeries, StudyDepthView,
     StudyEventCoalescePolicy, StudyEventKind, StudyEventPoint, StudyEventTimeline, StudyInstanceId,
-    StudyLiveMarketData, StudyMarketInput, StudyMarketSeries, StudyOutputId, StudyQuoteView,
-    StudyTradeSample, StudyTradeWindow,
+    StudyInstrumentMeta, StudyLiquidationSample, StudyLiveMarketData, StudyMarketInput,
+    StudyMarketSeries, StudyOpenInterestSample, StudyOutputId, StudyQuoteView, StudyTradeSample,
+    StudyTradeWindow, StudyVenueLiquidations,
 };
 pub use output::{
-    MAXIMUM_STUDY_FILLS, MAXIMUM_STUDY_LEVELS, StudyDefinition, StudyDependency,
-    StudyExecutionContext, StudyExecutionInputs, StudyFillSpec, StudyInputSeries,
-    StudyInvalidationPolicy, StudyLevelSpec, StudyLineStyle, StudyOutputBuffer, StudyOutputSeries,
-    StudyOutputSpec, StudyPaneTarget, StudyPlotKind, StudyPointStyle, StudyRuntimeConfig,
-    StudyScaleTarget, StudyStyleOverlay, StudyThresholdRegion,
+    MAXIMUM_STUDY_CANDLES, MAXIMUM_STUDY_FILLS, MAXIMUM_STUDY_LEVELS, STUDY_UPDATE_MODE_SETTING_ID,
+    StudyCandleBar, StudyDefinition, StudyDependency, StudyExecutionContext, StudyExecutionInputs,
+    StudyFillSpec, StudyInputSeries, StudyInvalidationPolicy, StudyLevelSpec, StudyLineStyle,
+    StudyOutputBuffer, StudyOutputPresentation, StudyOutputSeries, StudyOutputSpec,
+    StudyPaneTarget, StudyPlotKind, StudyPointStyle, StudyRuntimeConfig, StudyScaleTarget,
+    StudyStyleOverlay, StudyThresholdRegion, StudyUpdateCadence,
 };
 use output::{ResolvedStudyInput, StudyOutputTimeline};
 pub use scene::{
@@ -57,7 +59,8 @@ pub use scene::{
     MAXIMUM_STUDY_SCENE_TEXT_BYTES, MAXIMUM_STUDY_TABLE_CELLS, StudyBoxObject, StudyLabelObject,
     StudyLabelStyle, StudyLineExtend, StudyLineFillObject, StudyLineObject, StudyPoint,
     StudyPolylineObject, StudySceneDelta, StudySceneObject, StudySceneObjectId, StudySceneState,
-    StudyTableCell, StudyTableObject, StudyTablePosition, StudyTextAlign,
+    StudyTableCell, StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize,
+    StudyTextVAlign,
 };
 pub use settings::{
     StudyColor, StudyDecimal, StudySession, StudySettingChoiceOption, StudySettingCondition,
@@ -100,6 +103,27 @@ struct StudyNode {
     state_bytes: usize,
     intrabar_state: Option<NativeStudyState>,
     intrabar_state_bytes: usize,
+    last_live_bar_marker: Option<(usize, i64)>,
+    last_live_exec_at: Option<std::time::Instant>,
+}
+
+fn effective_update_cadence(node: &StudyNode) -> StudyUpdateCadence {
+    if let Some(val) = node.settings.get(STUDY_UPDATE_MODE_SETTING_ID) {
+        let raw = match val {
+            StudySettingValue::Choice(s) | StudySettingValue::Text(s) => Some(s.as_str()),
+            _ => None,
+        };
+        match raw {
+            Some("every_tick") => return StudyUpdateCadence::EveryTick,
+            Some("bar_close") => return StudyUpdateCadence::OnBarClose,
+            Some("250ms") => return StudyUpdateCadence::ThrottledMs(250),
+            Some("1s") => return StudyUpdateCadence::ThrottledMs(1_000),
+            _ => {}
+        }
+    }
+    node.program
+        .as_ref()
+        .map_or(StudyUpdateCadence::EveryTick, |p| p.update_cadence)
 }
 
 pub(crate) struct StudySubtreeCheckpoint {
@@ -221,12 +245,23 @@ fn validate_study_outputs(outputs: &[StudyOutputSpec]) -> Result<(), StudyRuntim
                 .upper
                 .scaled_mantissa(scale)
                 .ok_or(StudyRuntimeError::InvalidOutputPresentation)?;
-            if lower >= upper || !matches!(output.plot, StudyPlotKind::Line | StudyPlotKind::Area) {
+            if lower >= upper
+                || !matches!(
+                    output.plot,
+                    StudyPlotKind::Line
+                        | StudyPlotKind::LineWithBreaks
+                        | StudyPlotKind::StepLine
+                        | StudyPlotKind::Area
+                )
+            {
                 return Err(StudyRuntimeError::InvalidOutputPresentation);
             }
         }
         if output.point_style == StudyPointStyle::MomentumHistogram
-            && output.plot != StudyPlotKind::Histogram
+            && !matches!(
+                output.plot,
+                StudyPlotKind::Histogram | StudyPlotKind::Columns
+            )
         {
             return Err(StudyRuntimeError::InvalidOutputPresentation);
         }
@@ -267,6 +302,19 @@ impl StudyRuntime {
         self.style_overlays.get(&study_id)
     }
 
+    pub(crate) fn market_leases_requiring_trades(&self) -> impl Iterator<Item = &BarSeriesKey> {
+        self.market_leases.iter().filter_map(|(series, lease)| {
+            lease
+                .streams
+                .contains(MarketStream::Trades)
+                .then_some(series)
+        })
+    }
+
+    pub(crate) fn active_market_series(&self) -> impl Iterator<Item = &BarSeriesKey> {
+        self.market_leases.keys()
+    }
+
     /// Resolves a study's committed style overlay indices against its committed output timeline.
     #[must_use]
     pub fn resolved_style_overlay(
@@ -278,6 +326,8 @@ impl StudyRuntime {
             && overlay.background_colors.is_empty()
             && overlay.levels.is_empty()
             && overlay.fills.is_empty()
+            && overlay.output_presentations.is_empty()
+            && overlay.candles.is_empty()
         {
             return None;
         }
@@ -307,11 +357,40 @@ impl StudyRuntime {
                 })
                 .collect()
         });
+        let fill_bottom_colors = (0..overlay.fills.len())
+            .map(|fill_idx| overlay.fill_bottom_colors.get(&fill_idx).copied())
+            .collect();
+        let fill_bar_colors = (0..overlay.fills.len())
+            .map(|fill_idx| {
+                series.map_or_else(Vec::new, |series| {
+                    overlay
+                        .fill_bar_colors
+                        .range((fill_idx, 0)..=(fill_idx, usize::MAX))
+                        .filter_map(|(&(_, bar_idx), &color)| {
+                            series
+                                .timestamp_unix_nanos(bar_idx)
+                                .map(|timestamp| (timestamp, color))
+                        })
+                        .collect()
+                })
+            })
+            .collect();
+        let output_presentations = overlay
+            .output_presentations
+            .iter()
+            .map(|(&idx, &pres)| (idx, pres))
+            .collect();
+        let candles = overlay.candles.values().copied().collect();
         Some(output::ResolvedStudyStyleOverlay {
             bar_colors,
             background_colors,
             levels: overlay.levels.clone(),
             fills: overlay.fills.clone(),
+            fill_bottom_colors,
+            fill_bar_colors,
+            output_presentations,
+            candles,
+            candles_as_bars: overlay.candles_as_bars,
         })
     }
 
@@ -492,6 +571,8 @@ impl StudyRuntime {
                 state_bytes: root_state_bytes,
                 intrabar_state: root_intrabar_state,
                 intrabar_state_bytes: root_intrabar_state_bytes,
+                last_live_bar_marker: None,
+                last_live_exec_at: None,
             },
         );
         for (affected_id, (state, state_bytes, intrabar_state, intrabar_state_bytes)) in
@@ -502,6 +583,8 @@ impl StudyRuntime {
                 node.state_bytes = state_bytes;
                 node.intrabar_state = intrabar_state;
                 node.intrabar_state_bytes = intrabar_state_bytes;
+                node.last_live_bar_marker = None;
+                node.last_live_exec_at = None;
             }
         }
         self.state_bytes = replacement_state_bytes;
@@ -590,6 +673,8 @@ impl StudyRuntime {
                 state_bytes,
                 intrabar_state,
                 intrabar_state_bytes,
+                last_live_bar_marker: None,
+                last_live_exec_at: None,
             },
         );
         self.state_bytes = next_state_bytes;
@@ -963,6 +1048,7 @@ impl StudyRuntime {
         self.execute_ready_range_with_live(engine, study_id, requested_dirty, &mut no_live_market)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_ready_range_with_live<'a, F>(
         &mut self,
         engine: &MarketEngine,
@@ -989,10 +1075,14 @@ impl StudyRuntime {
                 node.state_bytes.saturating_add(node.intrabar_state_bytes),
             )
         };
-        let Some(inputs) = self.resolve_inputs(engine, &definition) else {
+        let Some(inputs) =
+            self.resolve_inputs(engine, &definition, program.optional_secondary_inputs)
+        else {
             return Ok(false);
         };
-        let Some(live_inputs) = Self::resolve_live_inputs(&definition, live_market) else {
+        let Some(live_inputs) =
+            Self::resolve_live_inputs(&definition, program.optional_secondary_inputs, live_market)
+        else {
             return Ok(false);
         };
         let timeline =
@@ -1061,6 +1151,10 @@ impl StudyRuntime {
             live.state_bytes = candidate_state_bytes;
             live.intrabar_state = candidate_intrabar_state;
             live.intrabar_state_bytes = candidate_intrabar_bytes;
+            live.last_live_bar_marker = timeline
+                .timestamp(timeline.len().saturating_sub(1))
+                .map(|ts| (timeline.len(), ts));
+            live.last_live_exec_at = Some(std::time::Instant::now());
         }
         self.state_bytes = next_state_bytes;
         self.commit_wave_artifacts(
@@ -1506,7 +1600,7 @@ impl StudyRuntime {
             .unwrap_or_default();
         let mut pending = BTreeMap::<StudyInstanceId, StudyDirtyRange>::new();
         for study_id in direct {
-            let Some(range) = self.market_change_range(
+            let Some(mut range) = self.market_change_range(
                 engine,
                 study_id,
                 series,
@@ -1516,6 +1610,35 @@ impl StudyRuntime {
             else {
                 continue;
             };
+            if let Some(node) = self.studies.get(&study_id) {
+                match effective_update_cadence(node) {
+                    StudyUpdateCadence::EveryTick => {}
+                    StudyUpdateCadence::OnBarClose => {
+                        let current_marker = self.primary_bar_marker(engine, &node.definition);
+                        if current_marker.is_some() && current_marker == node.last_live_bar_marker {
+                            continue;
+                        }
+                        if let Some((len, _)) = current_marker {
+                            let prev_bar = len.saturating_sub(2);
+                            let close_range = StudyDirtyRange::to_tail(prev_bar)
+                                .invalidated_by(node.definition.invalidation)?;
+                            range = range.merge(close_range);
+                        }
+                    }
+                    StudyUpdateCadence::ThrottledMs(ms) => {
+                        let current_marker = self.primary_bar_marker(engine, &node.definition);
+                        let is_same_bar =
+                            current_marker.is_some() && current_marker == node.last_live_bar_marker;
+                        if is_same_bar
+                            && node.last_live_exec_at.is_some_and(|t| {
+                                t.elapsed() < std::time::Duration::from_millis(u64::from(ms))
+                            })
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
             pending
                 .entry(study_id)
                 .and_modify(|current| *current = current.merge(range))
@@ -1555,6 +1678,19 @@ impl StudyRuntime {
                 .cloned()
                 .unwrap_or_default();
             for study_id in direct {
+                if let Some(node) = self.studies.get(&study_id) {
+                    match effective_update_cadence(node) {
+                        StudyUpdateCadence::EveryTick => {}
+                        StudyUpdateCadence::OnBarClose => continue,
+                        StudyUpdateCadence::ThrottledMs(ms) => {
+                            if node.last_live_exec_at.is_some_and(|t| {
+                                t.elapsed() < std::time::Duration::from_millis(u64::from(ms))
+                            }) {
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let Some(range) = self.market_change_range(
                     engine,
                     study_id,
@@ -1941,6 +2077,27 @@ impl StudyRuntime {
         Ok(())
     }
 
+    fn primary_bar_marker(
+        &self,
+        engine: &MarketEngine,
+        definition: &StudyDefinition,
+    ) -> Option<(usize, i64)> {
+        match definition.dependencies.first()? {
+            StudyDependency::Market(input) => {
+                let segments = engine.series_segments(&input.series)?;
+                let len = segments.len();
+                let tail = segments.get(len.checked_sub(1)?)?;
+                Some((len, tail.exchange_timestamp_unix_nanos))
+            }
+            StudyDependency::Output(output) => {
+                let series = self.outputs.get(output)?;
+                let len = series.len();
+                let tail_ts = series.timestamp_unix_nanos(len.checked_sub(1)?)?;
+                Some((len, tail_ts))
+            }
+        }
+    }
+
     fn primary_timeline_len(
         &self,
         engine: &MarketEngine,
@@ -2069,13 +2226,19 @@ impl StudyRuntime {
         &self,
         engine: &MarketEngine,
         definition: &StudyDefinition,
+        optional_secondary_inputs: bool,
     ) -> Option<Vec<ResolvedStudyInput>> {
         let mut inputs = Vec::with_capacity(definition.dependencies.len());
-        for dependency in &definition.dependencies {
+        for (index, dependency) in definition.dependencies.iter().enumerate() {
             match dependency {
                 StudyDependency::Market(input) => {
-                    let view = engine.series_view(&input.series)?;
-                    inputs.push(ResolvedStudyInput::Market(StudyMarketSeries::new(view)));
+                    if let Some(view) = engine.series_view(&input.series) {
+                        inputs.push(ResolvedStudyInput::Market(StudyMarketSeries::new(view)));
+                    } else if optional_secondary_inputs && index > 0 {
+                        inputs.push(ResolvedStudyInput::Pending);
+                    } else {
+                        return None;
+                    }
                 }
                 StudyDependency::Output(output) => {
                     let series = self.outputs.get(output).cloned()?;
@@ -2088,13 +2251,14 @@ impl StudyRuntime {
 
     fn resolve_live_inputs<'a, F>(
         definition: &StudyDefinition,
+        optional_secondary_inputs: bool,
         live_market: &mut F,
     ) -> Option<Vec<Option<StudyLiveMarketData<'a>>>>
     where
         F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
     {
         let mut live_inputs = Vec::with_capacity(definition.dependencies.len());
-        for dependency in &definition.dependencies {
+        for (index, dependency) in definition.dependencies.iter().enumerate() {
             let StudyDependency::Market(input) = dependency else {
                 live_inputs.push(None);
                 continue;
@@ -2103,9 +2267,15 @@ impl StudyRuntime {
                 || input.streams.contains(MarketStream::Quotes)
                 || input.streams.contains(MarketStream::Depth);
             if needs_live {
-                live_inputs.push(Some(live_market(input)?));
+                if let Some(data) = live_market(input) {
+                    live_inputs.push(Some(data));
+                } else if optional_secondary_inputs && index > 0 {
+                    live_inputs.push(None);
+                } else {
+                    return None;
+                }
             } else {
-                live_inputs.push(None);
+                live_inputs.push(live_market(input));
             }
         }
         Some(live_inputs)
@@ -2441,6 +2611,7 @@ fn primary_timeline(input: &ResolvedStudyInput) -> StudyOutputTimeline {
     match input {
         ResolvedStudyInput::Market(series) => StudyOutputTimeline::market(series.view.clone()),
         ResolvedStudyInput::Output(series) => series.timeline.clone(),
+        ResolvedStudyInput::Pending => unreachable!("primary dependency zero is never pending"),
     }
 }
 

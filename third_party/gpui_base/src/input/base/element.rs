@@ -31,6 +31,42 @@ pub(super) const RIGHT_MARGIN: Pixels = px(10.);
 /// so rendered code lines, selection highlights, and caret never paint over the scrollbars.
 const SCROLLBAR_CLEARANCE: Pixels = px(14.);
 
+/// Computes the horizontal width reserved for the line-number gutter (including its 1px border
+/// and inner breathing room before code text begins).
+pub(super) fn gutter_width_for_lines(buffer_line_count: usize, font_size: Pixels) -> Pixels {
+    let digits = buffer_line_count.max(1).ilog10() as usize + 1;
+    let digit_cols = digits.max(3) as f32;
+    px((digit_cols * f32::from(font_size) * 0.62 + 31.0)
+        .ceil()
+        .max(52.0))
+}
+
+/// Computes the stationary text clip mask inside the un-scrolled text viewport, reserving
+/// space for the overlay scrollbars without ever shifting with `scroll_offset`.
+pub(super) fn text_viewport_clip_bounds(
+    viewport_bounds: Bounds<Pixels>,
+    multi_line: bool,
+    soft_wrap: bool,
+) -> Bounds<Pixels> {
+    let right_clearance = if multi_line {
+        SCROLLBAR_CLEARANCE
+    } else {
+        px(0.)
+    };
+    let bottom_clearance = if multi_line && !soft_wrap {
+        SCROLLBAR_CLEARANCE
+    } else {
+        px(0.)
+    };
+    Bounds::new(
+        viewport_bounds.origin,
+        size(
+            (viewport_bounds.size.width - right_clearance).max(px(0.)),
+            (viewport_bounds.size.height - bottom_clearance).max(px(0.)),
+        ),
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct EditorScrollbarLayout {
     bounds: Bounds<Pixels>,
@@ -398,10 +434,23 @@ impl<M: InputModeKind> TextElement<M> {
                     TextAlign::Center => CURSOR_WIDTH,
                 };
 
+                let right_clearance = if state.is_multi_line() {
+                    SCROLLBAR_CLEARANCE
+                } else {
+                    px(0.)
+                };
+                let bottom_clearance = if state.is_multi_line() && !state.soft_wrap {
+                    SCROLLBAR_CLEARANCE
+                } else {
+                    px(0.)
+                };
+                let visible_width = (bounds.size.width - right_clearance).max(px(1.));
+                let visible_height = (bounds.size.height - bottom_clearance).max(px(1.));
+
                 scroll_offset.x =
-                    if scroll_offset.x + cursor_pos.x > (bounds.size.width - safety_margin) {
+                    if scroll_offset.x + cursor_pos.x > (visible_width - safety_margin) {
                         // cursor is out of right
-                        bounds.size.width - safety_margin - cursor_pos.x
+                        visible_width - safety_margin - cursor_pos.x
                     } else if scroll_offset.x + cursor_pos.x < px(0.) {
                         // cursor is out of left
                         scroll_offset.x - cursor_pos.x
@@ -414,17 +463,16 @@ impl<M: InputModeKind> TextElement<M> {
                 if !auto_scrolling {
                     // If we change the scroll_offset.y, GPUI will render and trigger the next run loop.
                     // So, here we just adjust offset by `line_height` for move smooth.
-                    scroll_offset.y = if scroll_offset.y + cursor_pos.y
-                        > bounds.size.height - top_bottom_margin
-                    {
-                        // cursor is out of bottom
-                        scroll_offset.y - line_height
-                    } else if scroll_offset.y + cursor_pos.y < top_bottom_margin {
-                        // cursor is out of top
-                        (scroll_offset.y + line_height).min(px(0.))
-                    } else {
-                        scroll_offset.y
-                    };
+                    scroll_offset.y =
+                        if scroll_offset.y + cursor_pos.y > visible_height - top_bottom_margin {
+                            // cursor is out of bottom
+                            scroll_offset.y - line_height
+                        } else if scroll_offset.y + cursor_pos.y < top_bottom_margin {
+                            // cursor is out of top
+                            (scroll_offset.y + line_height).min(px(0.))
+                        } else {
+                            scroll_offset.y
+                        };
                 }
 
                 // For selection to move scroll
@@ -837,12 +885,12 @@ impl<M: InputModeKind> TextElement<M> {
         }
 
         let mut lines = Vec::with_capacity(last_layout.visible_buffer_lines.len());
-        // Runs cover only the visible lines' bytes, so their offsets restart at the first
-        // visible line rather than at the start of the text.
-        let mut run_offset = 0;
 
         for &buffer_line in &last_layout.visible_buffer_lines {
             let line_text: String = display_text.slice_line(buffer_line).into();
+            // `runs` covers the entire `display_text`, so each visible line must slice from its
+            // own byte start in `display_text` rather than restarting at 0.
+            let run_offset = display_text.line_start_offset(buffer_line);
             let line_item = state
                 .display_map
                 .line(buffer_line)
@@ -853,9 +901,18 @@ impl<M: InputModeKind> TextElement<M> {
             let mut wrapped_lines: SmallVec<[ShapedLine; 1]> = SmallVec::with_capacity(1);
 
             for range in &line_item.wrapped_lines {
-                let line_runs = runs_for_range(runs, run_offset, range);
+                let mut line_runs = runs_for_range(runs, run_offset, range);
 
                 let sub_line: SharedString = line_text[range.clone()].to_string().into();
+                if line_runs.is_empty()
+                    && !sub_line.is_empty()
+                    && let Some(template) = runs.first()
+                {
+                    line_runs.push(TextRun {
+                        len: sub_line.len(),
+                        ..template.clone()
+                    });
+                }
                 let line_runs =
                     align_runs_to_char_boundaries(&sub_line, &line_runs).unwrap_or(line_runs);
                 let shaped_line = window
@@ -882,9 +939,6 @@ impl<M: InputModeKind> TextElement<M> {
                 .wrap_indent(wrap_indent)
                 .with_whitespaces(whitespace_indicators.clone());
             lines.push(line_layout);
-
-            // +1 for the `\n`
-            run_offset += line_text.len() + 1;
         }
 
         lines
@@ -899,7 +953,11 @@ pub(super) struct PrepaintState {
     cursor_bounds: Option<Bounds<Pixels>>,
     cursor_scroll_offset: Point<Pixels>,
     selection_path: Option<Path<Pixels>>,
+    /// Scrolled content-space bounds (`viewport_bounds.origin + scroll_offset`).
     bounds: Bounds<Pixels>,
+    /// Stationary viewport bounds of the code/text area (excluding any left gutter).
+    viewport_bounds: Bounds<Pixels>,
+    code_hitbox: Option<gpui::Hitbox>,
     gutter_width: Pixels,
     cursor_line: usize,
 }
@@ -1007,7 +1065,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
         };
 
         let gutter_width = if multi_line && state.show_line_numbers {
-            px(46.)
+            gutter_width_for_lines(state.display_map.buffer_line_count(), text_size)
         } else {
             px(0.)
         };
@@ -1018,6 +1076,12 @@ impl<M: InputModeKind> Element for TextElement<M> {
         let mut bounds = bounds;
         bounds.origin.x += gutter_width;
         bounds.size.width = (bounds.size.width - gutter_width).max(px(1.));
+        let viewport_bounds = bounds;
+        let code_hitbox = if !disabled && gutter_width > px(0.) {
+            Some(window.insert_hitbox(viewport_bounds, gpui::HitboxBehavior::Normal))
+        } else {
+            None
+        };
         let wrap_width = if multi_line && state.soft_wrap {
             Some((bounds.size.width - RIGHT_MARGIN - SCROLLBAR_CLEARANCE).max(px(1.)))
         } else {
@@ -1245,6 +1309,8 @@ impl<M: InputModeKind> Element for TextElement<M> {
 
         PrepaintState {
             bounds,
+            viewport_bounds,
+            code_hitbox,
             last_layout,
             scroll_size,
             cursor_bounds,
@@ -1278,25 +1344,14 @@ impl<M: InputModeKind> Element for TextElement<M> {
         };
         let focused = focus_handle.is_focused(window);
         let bounds = prepaint.bounds;
+        let viewport_bounds = prepaint.viewport_bounds;
         let text_align = prepaint.last_layout.text_align;
 
-        let right_clearance = if multi_line {
-            SCROLLBAR_CLEARANCE
-        } else {
-            px(0.)
-        };
-        let bottom_clearance = if multi_line && !soft_wrap {
-            SCROLLBAR_CLEARANCE
-        } else {
-            px(0.)
-        };
-        let text_clip_bounds = Bounds::new(
-            bounds.origin,
-            size(
-                (bounds.size.width - right_clearance).max(px(0.)),
-                (bounds.size.height - bottom_clearance).max(px(0.)),
-            ),
-        );
+        let text_clip_bounds = text_viewport_clip_bounds(viewport_bounds, multi_line, soft_wrap);
+
+        if let Some(hitbox) = prepaint.code_hitbox.as_ref() {
+            window.set_cursor_style(gpui::CursorStyle::IBeam, hitbox);
+        }
 
         window.handle_input(
             &focus_handle,
@@ -1319,70 +1374,88 @@ impl<M: InputModeKind> Element for TextElement<M> {
         };
 
         if prepaint.gutter_width > px(0.) {
-            let gutter_sep_x = input_bounds.origin.x + prepaint.gutter_width - px(8.);
+            let gutter_sep_x = input_bounds.origin.x + prepaint.gutter_width - px(9.);
+            let gutter_bg_width = (gutter_sep_x - input_bounds.origin.x).max(px(0.));
+            // Full-height gutter side panel + crisp vertical divider from top to bottom.
+            window.paint_quad(fill(
+                Bounds::new(
+                    input_bounds.origin,
+                    size(gutter_bg_width, input_bounds.size.height),
+                ),
+                editor_style.gutter_background,
+            ));
             window.paint_quad(fill(
                 Bounds::new(
                     point(gutter_sep_x, input_bounds.origin.y),
                     size(px(1.), input_bounds.size.height),
                 ),
-                editor_style.muted_foreground.opacity(0.14),
+                editor_style.gutter_border,
             ));
+
             let text_style = window.text_style();
             let font_size = text_style.font_size.to_pixels(window.rem_size());
             let gutter_font_size = font_size * 0.9;
-            let num_right_x = gutter_sep_x - px(8.);
-            let mut gutter_y = prepaint.last_layout.visible_top;
-            for (line, &buf_line) in prepaint
-                .last_layout
-                .lines
-                .iter()
-                .zip(prepaint.last_layout.visible_buffer_lines.iter())
-            {
-                let row_h = line.size(line_height).height;
-                let is_active = buf_line == prepaint.cursor_line;
-                if is_active && focused {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(gutter_sep_x + px(1.), origin.y + gutter_y),
-                            size(
-                                (input_bounds.right() - right_clearance - gutter_sep_x - px(1.))
-                                    .max(px(0.)),
-                                row_h,
-                            ),
-                        ),
-                        editor_style.foreground.opacity(0.035),
-                    ));
-                }
-                let label: SharedString = (buf_line + 1).to_string().into();
-                let color = if is_active {
-                    editor_style.foreground.opacity(0.85)
-                } else {
-                    editor_style.muted_foreground.opacity(0.55)
-                };
-                let shaped = window.text_system().shape_line(
-                    label.clone(),
-                    gutter_font_size,
-                    &[TextRun {
-                        len: label.len(),
-                        font: text_style.font(),
-                        color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    None,
-                );
-                let num_x = (num_right_x - shaped.width).max(input_bounds.origin.x + px(2.));
-                let _ = shaped.paint(
-                    point(num_x, origin.y + gutter_y),
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-                gutter_y += row_h;
-            }
+            let num_right_x = gutter_sep_x - px(10.);
+            let active_row_x = gutter_sep_x + px(1.);
+            let active_row_w = (text_clip_bounds.right() - active_row_x).max(px(0.));
+
+            window.with_content_mask(
+                Some(ContentMask {
+                    bounds: input_bounds,
+                }),
+                |window| {
+                    let mut gutter_y = prepaint.last_layout.visible_top;
+                    for (line, &buf_line) in prepaint
+                        .last_layout
+                        .lines
+                        .iter()
+                        .zip(prepaint.last_layout.visible_buffer_lines.iter())
+                    {
+                        let row_h = line.size(line_height).height;
+                        let row_top = origin.y + gutter_y;
+                        let is_active = buf_line == prepaint.cursor_line;
+                        if is_active {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(active_row_x, row_top),
+                                    size(active_row_w, row_h),
+                                ),
+                                editor_style.active_line_background,
+                            ));
+                        }
+                        let label: SharedString = (buf_line + 1).to_string().into();
+                        let color = if is_active {
+                            editor_style.foreground
+                        } else {
+                            editor_style.gutter_foreground
+                        };
+                        let shaped = window.text_system().shape_line(
+                            label.clone(),
+                            gutter_font_size,
+                            &[TextRun {
+                                len: label.len(),
+                                font: text_style.font(),
+                                color,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }],
+                            None,
+                        );
+                        let num_x =
+                            (num_right_x - shaped.width).max(input_bounds.origin.x + px(4.));
+                        let _ = shaped.paint(
+                            point(num_x, row_top),
+                            line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        gutter_y += row_h;
+                    }
+                },
+            );
         }
 
         let selection_path = if window.is_window_active() {
@@ -1395,36 +1468,41 @@ impl<M: InputModeKind> Element for TextElement<M> {
         } else {
             None
         };
-        window.with_content_mask(Some(ContentMask { bounds: text_clip_bounds }), |window| {
-            if let Some(path) = selection_path {
-                window.paint_path(path, editor_style.selection);
-            }
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: text_clip_bounds,
+            }),
+            |window| {
+                if let Some(path) = selection_path {
+                    window.paint_path(path, editor_style.selection);
+                }
 
-            let mut offset_y = prepaint.last_layout.visible_top;
-            for line in prepaint.last_layout.lines.iter() {
-                let p = point(origin.x + scroll_offset, origin.y + offset_y);
-                line.paint(
-                    p,
-                    line_height,
-                    text_align,
-                    Some(prepaint.last_layout.content_width),
-                    window,
-                    cx,
-                );
-                offset_y += line.size(line_height).height;
-            }
+                let mut offset_y = prepaint.last_layout.visible_top;
+                for line in prepaint.last_layout.lines.iter() {
+                    let p = point(origin.x + scroll_offset, origin.y + offset_y);
+                    line.paint(
+                        p,
+                        line_height,
+                        text_align,
+                        Some(prepaint.last_layout.content_width),
+                        window,
+                        cx,
+                    );
+                    offset_y += line.size(line_height).height;
+                }
 
-            if let Some(cursor_bounds) = caret_bounds {
-                let caret = device_pixel_caret(cursor_bounds, window.scale_factor());
-                window.paint_quad(fill(caret, editor_style.caret));
-            }
-        });
+                if let Some(cursor_bounds) = caret_bounds {
+                    let caret = device_pixel_caret(cursor_bounds, window.scale_factor());
+                    window.paint_quad(fill(caret, editor_style.caret));
+                }
+            },
+        );
 
         self.state.update(cx, |state, cx| {
             state.last_layout = Some(prepaint.last_layout.clone());
             state.last_bounds = Some(bounds);
             state.last_cursor = Some(state.cursor());
-            state.set_input_bounds(input_bounds, cx);
+            state.set_input_bounds(viewport_bounds, cx);
             state.last_selected_range = Some(selected_range);
             state.scroll_size = prepaint.scroll_size;
             state.update_scroll_offset(Some(prepaint.cursor_scroll_offset), cx);
@@ -1976,5 +2054,41 @@ mod tests {
             cursor_surrounding_padding(false, None, visible_lines, line_height),
             raw.min(half),
         );
+    }
+
+    #[test]
+    fn test_text_viewport_clip_bounds_stays_stationary_and_reserves_scrollbar_clearance() {
+        let viewport = Bounds::new(point(px(56.), px(120.)), size(px(400.), px(240.)));
+        let no_wrap_clip = text_viewport_clip_bounds(viewport, true, false);
+        assert_eq!(no_wrap_clip.origin, viewport.origin);
+        assert_eq!(
+            no_wrap_clip.size,
+            size(
+                px(400.) - SCROLLBAR_CLEARANCE,
+                px(240.) - SCROLLBAR_CLEARANCE
+            )
+        );
+
+        let wrapped_clip = text_viewport_clip_bounds(viewport, true, true);
+        assert_eq!(wrapped_clip.origin, viewport.origin);
+        assert_eq!(
+            wrapped_clip.size,
+            size(px(400.) - SCROLLBAR_CLEARANCE, px(240.))
+        );
+
+        let single_line_clip = text_viewport_clip_bounds(viewport, false, false);
+        assert_eq!(single_line_clip, viewport);
+    }
+
+    #[test]
+    fn test_gutter_width_scales_with_line_count_digits() {
+        let w_empty = gutter_width_for_lines(0, px(13.));
+        let w_small = gutter_width_for_lines(42, px(13.));
+        let w_thousands = gutter_width_for_lines(1_250, px(13.));
+        let w_ten_thousands = gutter_width_for_lines(12_500, px(13.));
+        assert_eq!(w_empty, w_small);
+        assert!(w_small >= px(52.));
+        assert!(w_thousands > w_small);
+        assert!(w_ten_thousands > w_thousands);
     }
 }

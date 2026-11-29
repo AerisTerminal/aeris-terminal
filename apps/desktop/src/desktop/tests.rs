@@ -7436,7 +7436,11 @@ fn indicator_menu_keyboard_rows_skip_group_headings_across_both_groups() {
     assert_eq!(indicator_menu_scroll_item(&natives_only, none, 1), Some(2));
 
     let mut starred = none;
-    starred.toggle(IndicatorMenuEntry::Indicator(ema).favorite_identifier());
+    starred.toggle(
+        IndicatorMenuEntry::Indicator(ema)
+            .static_favorite_identifier()
+            .expect("static indicator"),
+    );
     let with_favorite = [
         IndicatorMenuEntry::Indicator(ema),
         IndicatorMenuEntry::OrderFlow(OrderFlowMenuStudy::Delta),

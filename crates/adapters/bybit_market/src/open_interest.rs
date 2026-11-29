@@ -57,10 +57,10 @@ pub fn fetch_linear_open_interest(
     maximum_points: usize,
     stop: &Arc<AtomicBool>,
 ) -> Result<Vec<OpenInterestSample>, String> {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     if stop.load(Ordering::Acquire) {
         return Err("Bybit open interest request was cancelled".to_string());
     }
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
     let config = BybitHttpConfig::default();
     let interval = bybit_oi_interval(period);

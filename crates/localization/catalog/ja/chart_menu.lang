@@ -236,6 +236,7 @@ indicator_settings = インジケーター設定
 apply = 適用
 favorites = お気に入り
 my_templates = マイテンプレート
+my_scripts = マイスクリプト
 indicator_templates = インジケーターテンプレート
 save_indicator_template = インジケーターテンプレートを保存…
 save_indicator_template_title = インジケーターテンプレートを保存

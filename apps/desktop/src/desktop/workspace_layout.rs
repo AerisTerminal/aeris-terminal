@@ -443,6 +443,7 @@ pub(super) struct WorkspaceMarketArea<'a> {
     pub(super) theme: &'a AerisTheme,
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn workspace_market_area(
     area: WorkspaceMarketArea<'_>,
     cx: &mut Context<TerminalApp>,
@@ -527,17 +528,28 @@ pub(super) fn workspace_market_area(
         .as_ref()
         .filter(|editor| editor.dock == StudyEditorDock::Bottom)
         .map(|editor| study_editor_docked_panel(active_surface, editor, theme, cx));
+    let study_editor_maximized = surface
+        .study_editor
+        .as_ref()
+        .is_some_and(|editor| editor.dock == StudyEditorDock::Right && editor.maximized);
     let study_editor_right = surface
         .study_editor
         .as_ref()
         .filter(|editor| editor.dock == StudyEditorDock::Right)
         .map(|editor| {
-            div()
+            let mut container = div()
                 .relative()
                 .h_full()
-                .flex_none()
                 .flex()
                 .flex_col()
+                .border_l(super::native_ui::theme::platform_border_width(theme))
+                .border_color(gpui_color(theme.colors.border));
+            container = if editor.maximized {
+                container.flex_1().min_w_0()
+            } else {
+                container.flex_none()
+            };
+            container
                 .child(study_editor_docked_panel(active_surface, editor, theme, cx))
                 .children(panel_corners(theme, PanelEdges::INNER))
         });
@@ -548,11 +560,6 @@ pub(super) fn workspace_market_area(
     ];
     let center = workspace_center_column(grid, below, center_edges, active_surface, theme);
     let editor_width_drag_app = active_surface.clone();
-    let side_panel_reserved = if side_panels.any() {
-        surface.chrome.side_panel_width() + PANEL_GAP
-    } else {
-        0.0
-    };
     div()
         .relative()
         .flex()
@@ -562,17 +569,16 @@ pub(super) fn workspace_market_area(
         .track_focus(&chrome_focus)
         .on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
             let right = f32::from(event.bounds.right());
-            let side_reserved =
-                super::terminal_chrome::PANEL_SIDEBAR_WIDTH + PANEL_GAP * 2.0 + side_panel_reserved;
-            let width = right - f32::from(event.event.position.x) - side_reserved;
+            let width = right - f32::from(event.event.position.x);
             editor_width_drag_app.update(cx, |surface, surface_cx| {
                 surface.set_study_editor_width(width, surface_cx);
             });
         })
-        .child(center)
-        .children(study_editor_right)
-        .children(side_panel)
+        .when(!study_editor_maximized, |el| {
+            el.child(center).children(side_panel)
+        })
         .child(panel_sidebar)
+        .children(study_editor_right)
         .when_some(expanded_drawing_toolbar, |market, sidebar| {
             market.child(drawing_toolbar(
                 terminal,

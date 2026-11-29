@@ -9,28 +9,31 @@
 //! This module owns source persistence and static sandbox-policy diagnostics only;
 //! it never calculates studies, opens provider sessions, or loads native libraries.
 
-use aeris_contracts::{WorkspaceChartStudyState, workspace_study_setting_state};
+use aeris_contracts::WorkspaceChartStudyState;
 use aeris_study_sdk::builders::{StudyDefinitionBuilder, StudyOutputBuilder, StudySettingBuilder};
 use aeris_study_sdk::project::{
-    MAXIMUM_STUDY_DIAGNOSTICS, MAXIMUM_STUDY_SOURCE_BYTES, MAXIMUM_USER_STUDY_PROJECTS,
-    StudyDiagnostic, StudyDiagnosticSeverity, StudyProject, StudyProjectCapability,
-    StudyProjectLibrary, StudyProjectManifest, StudyProjectTemplate, validate_study_source,
+    CURRENT_AERIS_SCRIPT_VERSION, MAXIMUM_STUDY_DIAGNOSTICS, MAXIMUM_STUDY_SOURCE_BYTES,
+    MAXIMUM_USER_STUDY_PROJECTS, StudyDiagnostic, StudyDiagnosticSeverity, StudyProject,
+    StudyProjectCapability, StudyProjectLibrary, StudyProjectManifest, StudyProjectTemplate,
+    StudyScriptKind, validate_study_source,
 };
 use aeris_study_sdk::sandbox::{STUDY_SANDBOX_ABI_VERSION, StudySandboxLimits};
+use aeris_study_sdk::strategy::StrategyConfig;
 use aeris_study_sdk::toolchain::{
     PreviewFixturePreset, STUDY_SANDBOX_TARGET_TRIPLE, STUDY_TOOLCHAIN_POLICY_VERSION,
     StudyArtifactCacheKey, StudyDevPackStatus, StudyPreviewFixture,
 };
 use aeris_study_sdk::wasm_runtime::{
-    CompiledWasmStudy, MAX_WASM_SECONDARY_SERIES, WasmSecondaryRequestSpec, WasmStudyTelemetry,
-    WasmStudyTelemetrySink,
+    CompiledWasmStudy, MAX_WASM_SECONDARY_SERIES, WasmSecondaryRequestSpec, WasmStudyRuntimeSpec,
+    WasmStudyTelemetry, WasmStudyTelemetrySink,
 };
 use aeris_study_sdk::{
-    BarSeriesKey, NativeStudyRegistration, StreamRequirements, StudyColor, StudyDecimal,
-    StudyFillSpec, StudyInvalidationPolicy, StudyLevelSpec, StudyLineStyle, StudyMtfConfirmation,
-    StudyMtfGapPolicy, StudyPaneTarget, StudyPlotKind, StudyPointStyle, StudySession,
+    BarSeriesKey, MarketStream, NativeStudyRegistration, STUDY_UPDATE_MODE_SETTING_ID,
+    StreamRequirements, StudyColor, StudyDecimal, StudyFillSpec, StudyInvalidationPolicy,
+    StudyLevelSpec, StudyLineStyle, StudyMtfConfirmation, StudyMtfGapPolicy,
+    StudyOutputPresentation, StudyPaneTarget, StudyPlotKind, StudyPointStyle, StudySession,
     StudySettingChoiceOption, StudySettingSpec, StudySettingValue, StudySettings, StudySource,
-    StudyTimeframe,
+    StudyTimeframe, StudyUpdateCadence,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,11 +110,43 @@ struct StoredManifest {
     manifest_version: u32,
     identifier: String,
     name: String,
+    #[serde(default)]
+    short_title: Option<String>,
+    #[serde(default = "default_legacy_script_version")]
+    script_version: u32,
+    #[serde(default = "default_manifest_kind")]
+    kind: String,
+    #[serde(default)]
+    favorite: bool,
     sdk_compatibility_epoch: u32,
     implementation_revision: u32,
     capabilities: Vec<String>,
     last_good_source_sha256: Option<String>,
     last_good_artifact_sha256: Option<String>,
+}
+
+fn default_legacy_script_version() -> u32 {
+    1
+}
+
+fn default_manifest_kind() -> String {
+    "indicator".to_string()
+}
+
+fn script_kind_to_str(kind: StudyScriptKind) -> &'static str {
+    match kind {
+        StudyScriptKind::Indicator => "indicator",
+        StudyScriptKind::Strategy => "strategy",
+        StudyScriptKind::Library => "library",
+    }
+}
+
+fn script_kind_from_str(value: &str) -> StudyScriptKind {
+    match value {
+        "strategy" => StudyScriptKind::Strategy,
+        "library" => StudyScriptKind::Library,
+        _ => StudyScriptKind::Indicator,
+    }
 }
 
 fn capability_to_str(cap: StudyProjectCapability) -> &'static str {
@@ -143,6 +178,10 @@ impl From<&StudyProjectManifest> for StoredManifest {
             manifest_version: manifest.manifest_version,
             identifier: manifest.identifier.clone(),
             name: manifest.name.clone(),
+            short_title: manifest.short_title.clone(),
+            script_version: manifest.script_version,
+            kind: script_kind_to_str(manifest.kind).to_string(),
+            favorite: manifest.favorite,
             sdk_compatibility_epoch: manifest.sdk_compatibility_epoch,
             implementation_revision: manifest.implementation_revision,
             capabilities: manifest
@@ -170,6 +209,10 @@ impl TryFrom<StoredManifest> for StudyProjectManifest {
             manifest_version: stored.manifest_version,
             identifier: stored.identifier,
             name: stored.name,
+            short_title: stored.short_title,
+            script_version: stored.script_version,
+            kind: script_kind_from_str(&stored.kind),
+            favorite: stored.favorite,
             sdk_compatibility_epoch: stored.sdk_compatibility_epoch,
             implementation_revision: stored.implementation_revision,
             capabilities,
@@ -184,13 +227,15 @@ impl TryFrom<StoredManifest> for StudyProjectManifest {
 }
 
 /// One parsed `@output:` declaration from a user study's header comments.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ParsedStudyOutputSpec {
     pub(crate) identifier: String,
     pub(crate) title: String,
     pub(crate) plot: StudyPlotKind,
     /// Optional CSS `#RRGGBB` or `#RRGGBBAA` color override.
     pub(crate) color: Option<String>,
+    pub(crate) line_width: Option<u32>,
+    pub(crate) presentation: StudyOutputPresentation,
 }
 
 /// One parsed secondary market request (`@request_tf:` or `@request_symbol:`).
@@ -204,18 +249,57 @@ pub(crate) struct ParsedSecondaryRequest {
     pub(crate) gaps: StudyMtfGapPolicy,
 }
 
-/// Complete declarative presentation metadata parsed from a user study's header comments.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Complete declarative presentation metadata parsed from a user study's header comments
+/// and Pine-style `indicator!(...)` / `strategy!(...)` / `library!(...)` header macros.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ParsedStudySpec {
+    pub(crate) script_version: u32,
+    pub(crate) kind: StudyScriptKind,
+    pub(crate) declared_title: Option<String>,
+    pub(crate) short_title: Option<String>,
     pub(crate) pane: StudyPaneTarget,
     pub(crate) line_width: u32,
+    pub(crate) value_format: aeris_chart_integration::ChartStudyValueFormat,
+    pub(crate) default_timeframe: Option<StudyTimeframe>,
+    pub(crate) update_cadence: StudyUpdateCadence,
+    pub(crate) strategy_config: StrategyConfig,
     pub(crate) inputs: Vec<StudySettingSpec>,
     pub(crate) outputs: Vec<ParsedStudyOutputSpec>,
-    pub(crate) fills: Vec<StudyFillSpec>,
+    pub(crate) fills: Vec<(StudyFillSpec, Option<StudyColor>)>,
     pub(crate) levels: Vec<StudyLevelSpec>,
     pub(crate) secondary_requests: Vec<ParsedSecondaryRequest>,
+    pub(crate) ltf_requests: Vec<ParsedSecondaryRequest>,
+    pub(crate) sessions: Vec<StudySession>,
+    pub(crate) timezone_override: Option<String>,
     pub(crate) requires_order_flow: bool,
+    pub(crate) requires_quotes_depth: bool,
+    pub(crate) requires_open_interest: bool,
+    pub(crate) requires_liquidations: bool,
+    pub(crate) uses_viewport: bool,
     pub(crate) uses_per_point_colors: bool,
+}
+
+/// Parses `//@version=N` from the top of `source` (defaults to `1` if omitted).
+#[must_use]
+pub(crate) fn parse_script_version(source: &str) -> u32 {
+    for raw_line in source.lines().take(16) {
+        let trimmed = raw_line.trim();
+        let Some(comment) = trimmed.strip_prefix("//") else {
+            continue;
+        };
+        let rest = comment.trim();
+        if let Some(after_at) = rest.strip_prefix('@')
+            && let Some(ver_raw) = after_at
+                .trim_start()
+                .strip_prefix("version")
+                .and_then(|s| s.trim_start().strip_prefix('='))
+            && let Ok(ver) = ver_raw.trim().parse::<u32>()
+        {
+            return ver;
+        }
+    }
+    1
 }
 
 fn parse_decimal_literal(raw: &str) -> Option<StudyDecimal> {
@@ -285,25 +369,304 @@ fn parse_hex_study_color(raw: &str) -> Option<StudyColor> {
     }
 }
 
-/// Parses declarative presentation directives from the header comments of a user study:
-/// - `// @pane: separate | price` (or `// @overlay: false | true`)
-/// - `// @plot: line | histogram | columns | stepline | circles | cross`
-/// - `// @width: 1..4`
-/// - `// @output: <id> | <title> | <plot> | <#RRGGBB or #RRGGBBAA>` (up to 16 outputs)
-/// - `// @fill: <first_idx>, <second_idx> | <#RRGGBBAA>` (up to 16 fills)
+fn split_top_level_args(body: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut paren_depth = 0usize;
+    for (idx, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '(' | '[' | '{' if !in_quotes => paren_depth += 1,
+            ')' | ']' | '}' if !in_quotes => paren_depth = paren_depth.saturating_sub(1),
+            ',' if !in_quotes && paren_depth == 0 => {
+                let slice = body[start..idx].trim();
+                if !slice.is_empty() {
+                    parts.push(slice);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = body[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn unquote_string_literal(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        Some(trimmed[1..trimmed.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+struct ParsedHeaderMacro {
+    kind: StudyScriptKind,
+    declared_title: Option<String>,
+    short_title: Option<String>,
+    pane: Option<StudyPaneTarget>,
+    value_format: Option<aeris_chart_integration::ChartStudyValueFormat>,
+    default_timeframe: Option<StudyTimeframe>,
+    update_cadence: Option<StudyUpdateCadence>,
+    strategy_config: StrategyConfig,
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
+    let mut non_comment = String::new();
+    for line in source.lines().take(120) {
+        let code = line.split("//").next().unwrap_or("");
+        non_comment.push_str(code);
+        non_comment.push('\n');
+    }
+
+    let mut found: Option<(usize, StudyScriptKind, usize)> = None;
+    for (needle, kind) in [
+        ("indicator!(", StudyScriptKind::Indicator),
+        ("strategy!(", StudyScriptKind::Strategy),
+        ("library!(", StudyScriptKind::Library),
+    ] {
+        if let Some(pos) = non_comment.find(needle)
+            && found.is_none_or(|(best_pos, _, _)| pos < best_pos)
+        {
+            found = Some((pos, kind, needle.len()));
+        }
+    }
+    let (start_pos, kind, needle_len) = found?;
+    let after_open = &non_comment[start_pos + needle_len..];
+    let mut depth = 1usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut end_rel = None;
+    for (idx, ch) in after_open.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => {
+                depth -= 1;
+                if depth == 0 {
+                    end_rel = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let body = &after_open[..end_rel?];
+
+    let mut out = ParsedHeaderMacro {
+        kind,
+        declared_title: None,
+        short_title: None,
+        pane: None,
+        value_format: None,
+        default_timeframe: None,
+        update_cadence: None,
+        strategy_config: StrategyConfig::default(),
+    };
+    let mut overlay_flag: Option<bool> = None;
+    let mut dedicated_group: u8 = 0;
+
+    for (idx, arg) in split_top_level_args(body).into_iter().enumerate() {
+        if let Some((k, v)) = arg.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val_raw = v.trim();
+            let unquoted = unquote_string_literal(val_raw);
+            let val_str = unquoted.as_deref().unwrap_or(val_raw);
+            match key.as_str() {
+                "title" | "name" => {
+                    if !val_str.is_empty() {
+                        out.declared_title = Some(val_str.to_string());
+                    }
+                }
+                "shorttitle" | "short_title" => {
+                    if !val_str.is_empty() {
+                        out.short_title = Some(val_str.to_string());
+                    }
+                }
+                "overlay" => {
+                    if let Ok(b) = val_str.parse::<bool>() {
+                        overlay_flag = Some(b);
+                    }
+                }
+                "pane_group" => {
+                    if let Ok(g) = val_str.parse::<u8>() {
+                        dedicated_group = g;
+                    }
+                }
+                "format" => {
+                    out.value_format = Some(match val_str.to_ascii_lowercase().as_str() {
+                        "usd" | "usd_compact" | "currency" | "dollar" | "notional" => {
+                            aeris_chart_integration::ChartStudyValueFormat::UsdCompact
+                        }
+                        "volume" | "vol" => aeris_chart_integration::ChartStudyValueFormat::Volume,
+                        "percent" | "pct" => {
+                            aeris_chart_integration::ChartStudyValueFormat::Percent
+                        }
+                        _ => aeris_chart_integration::ChartStudyValueFormat::Default,
+                    });
+                }
+                "precision" => {
+                    if let Ok(p) = val_str.parse::<u8>()
+                        && out.value_format.is_none()
+                    {
+                        out.value_format = Some(
+                            aeris_chart_integration::ChartStudyValueFormat::FixedDecimals(
+                                p.min(10),
+                            ),
+                        );
+                    }
+                }
+                "timeframe" => {
+                    if !val_str.is_empty()
+                        && !val_str.eq_ignore_ascii_case("current")
+                        && let Some(tf) = StudyTimeframe::parse_label(val_str)
+                    {
+                        out.default_timeframe = Some(tf);
+                    }
+                }
+                "calc_on_every_tick" => {
+                    if let Ok(b) = val_str.parse::<bool>() {
+                        out.update_cadence = Some(if b {
+                            StudyUpdateCadence::EveryTick
+                        } else {
+                            StudyUpdateCadence::OnBarClose
+                        });
+                    }
+                }
+                "calc_mode" => {
+                    out.update_cadence = Some(match val_str.to_ascii_lowercase().as_str() {
+                        "bar_close" | "on_bar_close" | "close" => StudyUpdateCadence::OnBarClose,
+                        "250ms" => StudyUpdateCadence::ThrottledMs(250),
+                        "1s" | "1000ms" => StudyUpdateCadence::ThrottledMs(1000),
+                        _ => StudyUpdateCadence::EveryTick,
+                    });
+                }
+                "initial_capital" => {
+                    if let Ok(cap) = val_str.parse::<f64>()
+                        && cap.is_finite()
+                        && cap > 0.0
+                    {
+                        out.strategy_config.initial_capital = cap;
+                    }
+                }
+                "commission_bps" => {
+                    if let Ok(bps) = val_str.parse::<f64>()
+                        && bps.is_finite()
+                        && bps >= 0.0
+                    {
+                        out.strategy_config.commission_bps = bps;
+                    }
+                }
+                "slippage_ticks" => {
+                    if let Ok(ticks) = val_str.parse::<f64>()
+                        && ticks.is_finite()
+                        && ticks >= 0.0
+                    {
+                        out.strategy_config.slippage_ticks = ticks;
+                    }
+                }
+                "default_qty" => {
+                    if let Ok(qty) = val_str.parse::<f64>()
+                        && qty.is_finite()
+                        && qty > 0.0
+                    {
+                        out.strategy_config.default_qty = qty;
+                    }
+                }
+                "pyramiding" => {
+                    if let Ok(pyr) = val_str.parse::<u16>() {
+                        out.strategy_config.pyramiding = pyr;
+                    }
+                }
+                "process_orders_on_close" => {
+                    if let Ok(b) = val_str.parse::<bool>() {
+                        out.strategy_config.process_orders_on_close = b;
+                    }
+                }
+                _ => {}
+            }
+        } else if idx == 0
+            && let Some(title) = unquote_string_literal(arg)
+            && !title.is_empty()
+        {
+            out.declared_title = Some(title);
+        }
+    }
+
+    if let Some(overlay) = overlay_flag {
+        out.pane = Some(if overlay {
+            StudyPaneTarget::Price
+        } else {
+            StudyPaneTarget::Dedicated {
+                group: dedicated_group,
+            }
+        });
+    }
+    Some(out)
+}
+
+/// Parses declarative presentation directives from the header comments and `indicator!`/`strategy!`/`library!`
+/// header macro of a user study.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> ParsedStudySpec {
-    let mut pane = StudyPaneTarget::Price;
+    let script_version = parse_script_version(source);
+    let header_macro = parse_header_macro_call(source);
+    let mut kind = header_macro
+        .as_ref()
+        .map_or(StudyScriptKind::Indicator, |m| m.kind);
+    let mut declared_title = header_macro.as_ref().and_then(|m| m.declared_title.clone());
+    let short_title = header_macro.as_ref().and_then(|m| m.short_title.clone());
+    let mut pane = header_macro
+        .as_ref()
+        .and_then(|m| m.pane)
+        .unwrap_or(StudyPaneTarget::Price);
     let mut default_plot = StudyPlotKind::Line;
     let mut line_width: u32 = 0;
+    let mut value_format = header_macro
+        .as_ref()
+        .and_then(|m| m.value_format)
+        .unwrap_or(aeris_chart_integration::ChartStudyValueFormat::Default);
+    let default_timeframe = header_macro.as_ref().and_then(|m| m.default_timeframe);
+    let mut update_cadence = header_macro
+        .as_ref()
+        .and_then(|m| m.update_cadence)
+        .unwrap_or(StudyUpdateCadence::EveryTick);
+    let strategy_config = header_macro
+        .as_ref()
+        .map(|m| m.strategy_config)
+        .unwrap_or_default();
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     let mut fills = Vec::new();
     let mut levels = Vec::new();
     let mut secondary_requests = Vec::new();
+    let mut ltf_requests = Vec::new();
+    let mut sessions = Vec::new();
+    let mut timezone_override: Option<String> = None;
     let mut requires_order_flow = false;
+    let mut requires_quotes_depth = false;
+    let mut requires_open_interest = false;
+    let mut requires_liquidations = false;
 
-    for raw_line in source.lines().take(80) {
+    for raw_line in source.lines().take(96) {
         let trimmed = raw_line.trim();
         let Some(comment) = trimmed.strip_prefix("//") else {
             continue;
@@ -324,19 +687,33 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
             } else if value.trim() == "true" {
                 pane = StudyPaneTarget::Price;
             }
+        } else if let Some(value) = lower.strip_prefix("@kind:") {
+            kind = script_kind_from_str(value.trim());
+        } else if lower.starts_with("@title:") {
+            let val = content[7..].trim();
+            if !val.is_empty() && declared_title.is_none() {
+                declared_title = Some(val.to_string());
+            }
         } else if let Some(value) = lower.strip_prefix("@plot:") {
             default_plot = parse_plot_kind(value);
         } else if let Some(value) = lower.strip_prefix("@width:") {
             if let Ok(w) = value.trim().parse::<u32>() {
                 line_width = w.clamp(1, 4);
             }
+        } else if let Some(value) = lower.strip_prefix("@calc:") {
+            update_cadence = match value.trim() {
+                "bar_close" | "on_bar_close" | "close" => StudyUpdateCadence::OnBarClose,
+                "250ms" => StudyUpdateCadence::ThrottledMs(250),
+                "1s" | "1000ms" => StudyUpdateCadence::ThrottledMs(1000),
+                _ => StudyUpdateCadence::EveryTick,
+            };
         } else if lower.starts_with("@input:") && inputs.len() < 32 {
             // Format: // @input: <id> | <int|float|bool|color|choice|source|string|timeframe|session> | <default> | <label> [| key=val ...]
             let body = content[7..].trim();
             let parts: Vec<&str> = body.split('|').map(str::trim).collect();
             if parts.len() >= 3 && !parts[0].is_empty() {
                 let id = parts[0];
-                let kind = parts[1].to_ascii_lowercase();
+                let input_kind = parts[1].to_ascii_lowercase();
                 let default_raw = parts[2];
                 let mut label = id;
                 let mut min_raw: Option<&str> = None;
@@ -345,6 +722,7 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                 let mut options_raw: Option<&str> = None;
                 let mut group_raw: Option<&str> = None;
                 let mut tooltip_raw: Option<&str> = None;
+                let mut allow_study_output = false;
 
                 for (idx, part) in parts.iter().enumerate().skip(3) {
                     if let Some((k, v)) = part.split_once('=') {
@@ -357,14 +735,19 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                             "options" | "choices" => options_raw = Some(val),
                             "group" => group_raw = Some(val),
                             "tooltip" | "desc" | "description" => tooltip_raw = Some(val),
+                            "allow_study_output" | "study_output" => {
+                                allow_study_output = val.eq_ignore_ascii_case("true");
+                            }
                             _ => {}
                         }
+                    } else if part.eq_ignore_ascii_case("allow_study_output") {
+                        allow_study_output = true;
                     } else if idx == 3 && !part.is_empty() {
                         label = part;
                     }
                 }
 
-                let mut builder = match kind.as_str() {
+                let mut builder = match input_kind.as_str() {
                     "int" | "integer" => default_raw.parse::<i64>().ok().map(|val| {
                         StudySettingBuilder::integer(id, val).integer_bounds(
                             min_raw.and_then(|s| s.parse::<i64>().ok()),
@@ -383,12 +766,17 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                         .parse::<bool>()
                         .ok()
                         .map(|b| StudySettingBuilder::boolean(id, b)),
-                    "color" => {
-                        parse_hex_study_color(default_raw).map(|c| StudySettingBuilder::color(id, c))
-                    }
+                    "color" => parse_hex_study_color(default_raw)
+                        .map(|c| StudySettingBuilder::color(id, c)),
                     "choice" | "select" | "options" => {
-                        let opts: Vec<StudySettingChoiceOption> = options_raw
-                            .map(|raw| {
+                        let opts: Vec<StudySettingChoiceOption> = options_raw.map_or_else(
+                            || {
+                                vec![StudySettingChoiceOption {
+                                    identifier: default_raw.to_string(),
+                                    label: default_raw.to_string(),
+                                }]
+                            },
+                            |raw| {
                                 raw.split(',')
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
@@ -397,13 +785,8 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                                         label: s.to_string(),
                                     })
                                     .collect()
-                            })
-                            .unwrap_or_else(|| {
-                                vec![StudySettingChoiceOption {
-                                    identifier: default_raw.to_string(),
-                                    label: default_raw.to_string(),
-                                }]
-                            });
+                            },
+                        );
                         if opts.is_empty() {
                             None
                         } else {
@@ -411,7 +794,7 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                         }
                     }
                     "source" | "src" => parse_study_source_literal(default_raw)
-                        .map(|src| StudySettingBuilder::source(id, src, false)),
+                        .map(|src| StudySettingBuilder::source(id, src, allow_study_output)),
                     "string" | "text" | "str" => Some(StudySettingBuilder::text(id, default_raw)),
                     "timeframe" | "tf" => StudyTimeframe::parse_label(default_raw)
                         .map(|tf| StudySettingBuilder::timeframe(id, tf, true)),
@@ -442,15 +825,71 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                 let plot = parts
                     .get(2)
                     .map_or(default_plot, |raw| parse_plot_kind(raw));
-                let color = parts
+                let mut color = parts
                     .get(3)
                     .filter(|raw| parse_hex_study_color(raw).is_some())
                     .map(|raw| (*raw).to_string());
+                let mut out_width = None;
+                let mut presentation = StudyOutputPresentation::default();
+                for part in parts.iter().skip(3) {
+                    if let Some((k, v)) = part.split_once('=') {
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim();
+                        match key.as_str() {
+                            "color" => {
+                                if parse_hex_study_color(val).is_some() {
+                                    color = Some(val.to_string());
+                                }
+                            }
+                            "linewidth" | "width" => {
+                                if let Ok(w) = val.parse::<u32>() {
+                                    let clamped = w.clamp(1, 6);
+                                    out_width = Some(clamped);
+                                    presentation.line_width =
+                                        Some(u8::try_from(clamped).unwrap_or(2));
+                                }
+                            }
+                            "linestyle" | "style" => {
+                                presentation.line_style = Some(parse_line_style(val));
+                            }
+                            "offset" => {
+                                if let Ok(off) = val.parse::<i32>() {
+                                    presentation.bar_offset = off.clamp(-500, 500);
+                                }
+                            }
+                            "histbase" => {
+                                if let Ok(hb) = val.parse::<f64>()
+                                    && hb.is_finite()
+                                {
+                                    presentation.histbase = Some(hb);
+                                }
+                            }
+                            "precision" => {
+                                if let Ok(p) = val.parse::<u8>() {
+                                    presentation.precision = Some(p.min(10));
+                                }
+                            }
+                            "priceline" => {
+                                if let Ok(b) = val.parse::<bool>() {
+                                    presentation.price_line_visible = Some(b);
+                                }
+                            }
+                            "lastvalue" => {
+                                if let Ok(b) = val.parse::<bool>() {
+                                    presentation.last_value_visible = Some(b);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 outputs.push(ParsedStudyOutputSpec {
                     identifier: (*id).to_string(),
                     title: title.to_string(),
                     plot,
                     color,
+                    line_width: out_width,
+                    presentation,
                 });
             }
         } else if lower.starts_with("@fill:") && fills.len() < 16 {
@@ -465,11 +904,26 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                         parse_hex_study_color(parts[1]),
                     )
                 {
-                    fills.push(StudyFillSpec {
-                        first_output_index: first,
-                        second_output_index: second,
-                        color,
-                    });
+                    let mut bottom_color = None;
+                    for extra in parts.iter().skip(2) {
+                        if let Some(raw_bottom) = extra
+                            .split_once('=')
+                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("bottom"))
+                            .map(|(_, v)| v.trim())
+                        {
+                            bottom_color = parse_hex_study_color(raw_bottom);
+                        } else if bottom_color.is_none() {
+                            bottom_color = parse_hex_study_color(extra);
+                        }
+                    }
+                    fills.push((
+                        StudyFillSpec {
+                            first_output_index: first,
+                            second_output_index: second,
+                            color,
+                        },
+                        bottom_color,
+                    ));
                 }
             }
         } else if lower.starts_with("@level:") && levels.len() < 16 {
@@ -510,26 +964,26 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                 && !parts[0].is_empty()
                 && let Some(tf) = StudyTimeframe::parse_label(parts[1])
             {
-                let confirmation = parts
-                    .get(2)
-                    .map(|s| s.to_ascii_lowercase())
-                    .map_or(StudyMtfConfirmation::ConfirmedOnly, |s| {
+                let confirmation = parts.get(2).map(|s| s.to_ascii_lowercase()).map_or(
+                    StudyMtfConfirmation::ConfirmedOnly,
+                    |s| {
                         if s == "forming" || s == "latest" {
                             StudyMtfConfirmation::LatestIncludingForming
                         } else {
                             StudyMtfConfirmation::ConfirmedOnly
                         }
-                    });
-                let gaps = parts
-                    .get(3)
-                    .map(|s| s.to_ascii_lowercase())
-                    .map_or(StudyMtfGapPolicy::CarryForward, |s| {
+                    },
+                );
+                let gaps = parts.get(3).map(|s| s.to_ascii_lowercase()).map_or(
+                    StudyMtfGapPolicy::CarryForward,
+                    |s| {
                         if s == "gaps" || s == "gaps_on" {
                             StudyMtfGapPolicy::Gaps
                         } else {
                             StudyMtfGapPolicy::CarryForward
                         }
-                    });
+                    },
+                );
                 secondary_requests.push(ParsedSecondaryRequest {
                     alias: parts[0].to_string(),
                     symbol: None,
@@ -557,10 +1011,49 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                     gaps: StudyMtfGapPolicy::CarryForward,
                 });
             }
+        } else if lower.starts_with("@request_ltf:") && ltf_requests.len() < 4 {
+            let body = content[13..].trim();
+            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+            if parts.len() >= 2
+                && !parts[0].is_empty()
+                && let Some(tf) = StudyTimeframe::parse_label(parts[1])
+            {
+                ltf_requests.push(ParsedSecondaryRequest {
+                    alias: parts[0].to_string(),
+                    symbol: None,
+                    timeframe: tf,
+                    confirmation: StudyMtfConfirmation::ConfirmedOnly,
+                    gaps: StudyMtfGapPolicy::CarryForward,
+                });
+            }
+        } else if lower.starts_with("@session:") && sessions.len() < 8 {
+            let body = content[9..].trim();
+            if let Some(sess) = StudySession::parse_label(body) {
+                sessions.push(sess);
+            }
+        } else if lower.starts_with("@timezone:") {
+            let tz = content[10..].trim();
+            if !tz.is_empty() {
+                timezone_override = Some(tz.to_string());
+            }
+        } else if let Some(val) = lower.strip_prefix("@format:") {
+            value_format = match val.trim() {
+                "usd" | "usd_compact" | "currency" | "dollar" | "notional" => {
+                    aeris_chart_integration::ChartStudyValueFormat::UsdCompact
+                }
+                "volume" | "vol" => aeris_chart_integration::ChartStudyValueFormat::Volume,
+                "percent" | "pct" => aeris_chart_integration::ChartStudyValueFormat::Percent,
+                _ => aeris_chart_integration::ChartStudyValueFormat::Default,
+            };
         } else if let Some(val) = lower.strip_prefix("@require:") {
-            let cap = val.trim();
-            if cap == "order_flow" || cap == "orderflow" || cap == "trades" {
-                requires_order_flow = true;
+            for token in val.split(',').map(str::trim) {
+                match token {
+                    "order_flow" | "orderflow" | "trades" => requires_order_flow = true,
+                    "quotes" | "depth" | "book" => requires_quotes_depth = true,
+                    "open_interest" | "openinterest" | "oi" => requires_open_interest = true,
+                    "liquidations" | "liquidation" | "liq" => requires_liquidations = true,
+                    _ => {}
+                }
             }
         }
     }
@@ -568,52 +1061,101 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
     if outputs.is_empty() {
         outputs.push(ParsedStudyOutputSpec {
             identifier: "value".to_string(),
-            title: default_title.to_string(),
+            title: declared_title
+                .clone()
+                .unwrap_or_else(|| default_title.to_string()),
             plot: default_plot,
             color: None,
+            line_width: None,
+            presentation: StudyOutputPresentation::default(),
         });
     }
     let output_count = outputs.len();
-    fills.retain(|f| {
+    fills.retain(|(f, _)| {
         f.first_output_index < output_count
             && f.second_output_index < output_count
             && f.first_output_index != f.second_output_index
     });
 
+    if !inputs
+        .iter()
+        .any(|s| s.identifier == STUDY_UPDATE_MODE_SETTING_ID)
+    {
+        inputs.push(
+            StudySettingBuilder::choice(
+                STUDY_UPDATE_MODE_SETTING_ID,
+                "default",
+                vec![
+                    StudySettingChoiceOption {
+                        identifier: "default".to_string(),
+                        label: "Script default".to_string(),
+                    },
+                    StudySettingChoiceOption {
+                        identifier: "every_tick".to_string(),
+                        label: "Every tick".to_string(),
+                    },
+                    StudySettingChoiceOption {
+                        identifier: "bar_close".to_string(),
+                        label: "On bar close".to_string(),
+                    },
+                    StudySettingChoiceOption {
+                        identifier: "250ms".to_string(),
+                        label: "Throttled (250ms)".to_string(),
+                    },
+                    StudySettingChoiceOption {
+                        identifier: "1s".to_string(),
+                        label: "Throttled (1s)".to_string(),
+                    },
+                ],
+            )
+            .label("Update mode")
+            .group("Calculation")
+            .description("Overrides how often this study recalculates on live market ticks")
+            .build(),
+        );
+    }
+
     let uses_per_point_colors = source.lines().any(|line| {
         let code = line.split("//").next().unwrap_or("");
-        code.contains("set_plot_color")
+        code.contains("set_plot_color") || code.contains("plot_color(")
+    });
+    let uses_viewport = source.lines().any(|line| {
+        let code = line.split("//").next().unwrap_or("");
+        code.contains("visible_range")
     });
 
     ParsedStudySpec {
+        script_version,
+        kind,
+        declared_title,
+        short_title,
         pane,
         line_width,
+        value_format,
+        default_timeframe,
+        update_cadence,
+        strategy_config,
         inputs,
         outputs,
         fills,
         levels,
         secondary_requests,
+        ltf_requests,
+        sessions,
+        timezone_override,
         requires_order_flow,
+        requires_quotes_depth,
+        requires_open_interest,
+        requires_liquidations,
+        uses_viewport,
         uses_per_point_colors,
     }
-}
-
-/// Builds a `NativeStudyRegistration` for a compiled sandboxed WASM study using its parsed spec
-/// and optional typed setting overrides.
-#[must_use]
-pub(crate) fn build_wasm_study_registration(
-    identifier: &str,
-    series: &BarSeriesKey,
-    spec: &ParsedStudySpec,
-    overrides: BTreeMap<String, StudySettingValue>,
-    compiled: CompiledWasmStudy,
-) -> NativeStudyRegistration {
-    build_wasm_study_registration_with_telemetry(identifier, series, spec, overrides, compiled, None)
 }
 
 /// Builds a `NativeStudyRegistration` for a compiled sandboxed WASM study with an optional
 /// bounded telemetry sink so the Study Editor Console displays live fuel, timing, and `log_*` output.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_wasm_study_registration_with_telemetry(
     identifier: &str,
     series: &BarSeriesKey,
@@ -622,20 +1164,36 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
     compiled: CompiledWasmStudy,
     telemetry_sink: Option<WasmStudyTelemetrySink>,
 ) -> NativeStudyRegistration {
-    let primary_streams = if spec.requires_order_flow {
-        StreamRequirements::BARS.with(aeris_study_sdk::MarketStream::Trades)
-    } else {
-        StreamRequirements::BARS
-    };
+    let mut primary_streams = StreamRequirements::BARS;
+    if spec.requires_order_flow || spec.requires_liquidations {
+        primary_streams = primary_streams.with(MarketStream::Trades);
+    }
+    if spec.requires_quotes_depth {
+        primary_streams = primary_streams
+            .with(MarketStream::Quotes)
+            .with(MarketStream::Depth);
+    }
     let mut builder = StudyDefinitionBuilder::new(identifier)
         .market(series.clone(), primary_streams)
         .invalidation(StudyInvalidationPolicy::FromFirstChanged);
+
     let mut secondary_specs = Vec::new();
-    for req in spec
-        .secondary_requests
-        .iter()
-        .take(MAX_WASM_SECONDARY_SERIES)
-    {
+    let effective_secondaries: Vec<ParsedSecondaryRequest> = if spec.secondary_requests.is_empty() {
+        spec.default_timeframe
+            .map(|tf| {
+                vec![ParsedSecondaryRequest {
+                    alias: "_script_tf".to_string(),
+                    symbol: None,
+                    timeframe: tf,
+                    confirmation: StudyMtfConfirmation::ConfirmedOnly,
+                    gaps: StudyMtfGapPolicy::CarryForward,
+                }]
+            })
+            .unwrap_or_default()
+    } else {
+        spec.secondary_requests.clone()
+    };
+    for req in effective_secondaries.iter().take(MAX_WASM_SECONDARY_SERIES) {
         let mut sec_series = series.clone();
         sec_series.period = req.timeframe.resolve(series.period);
         if let Some(sym) = &req.symbol {
@@ -652,35 +1210,82 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
             gaps: req.gaps,
         });
     }
+
+    let mut ltf_count = 0usize;
+    for req in spec.ltf_requests.iter().take(4) {
+        let mut ltf_series = series.clone();
+        ltf_series.period = req.timeframe.resolve(series.period);
+        builder = builder.market(ltf_series, StreamRequirements::BARS);
+        ltf_count += 1;
+    }
+
+    let source_dep_indices = Vec::new();
     for input in &spec.inputs {
         builder = builder.setting(input.clone());
     }
-    for out in &spec.outputs {
+
+    let study_legend_title = spec
+        .short_title
+        .as_deref()
+        .or(spec.declared_title.as_deref())
+        .filter(|t| !t.trim().is_empty());
+    let mut output_presentations = Vec::new();
+    for (idx, out) in spec.outputs.iter().enumerate() {
+        let output_group_title = study_legend_title.unwrap_or(&out.title);
         let mut out_builder =
-            StudyOutputBuilder::new(&out.identifier, &out.title, out.plot).pane(spec.pane);
+            StudyOutputBuilder::new(&out.identifier, output_group_title, out.plot).pane(spec.pane);
+        if study_legend_title.is_some() || spec.outputs.len() > 1 {
+            out_builder = out_builder.legend_label(&out.title);
+        }
         if spec.uses_per_point_colors {
             out_builder = out_builder.point_style(StudyPointStyle::PerPoint);
         }
         builder = builder.output(out_builder.build());
+        if out.presentation != StudyOutputPresentation::default() {
+            output_presentations.push((idx, out.presentation));
+        }
     }
+
     let definition = builder.build();
     let settings = StudySettings::with_overrides(&definition.settings, overrides)
         .or_else(|_| StudySettings::defaults(&definition.settings))
         .unwrap_or_default();
+    let update_cadence = match settings.get(STUDY_UPDATE_MODE_SETTING_ID) {
+        Some(StudySettingValue::Choice(mode)) => match mode.as_str() {
+            "every_tick" => StudyUpdateCadence::EveryTick,
+            "bar_close" => StudyUpdateCadence::OnBarClose,
+            "250ms" => StudyUpdateCadence::ThrottledMs(250),
+            "1s" => StudyUpdateCadence::ThrottledMs(1000),
+            _ => spec.update_cadence,
+        },
+        _ => spec.update_cadence,
+    };
     let param_identifiers: Vec<String> = spec.inputs.iter().map(|s| s.identifier.clone()).collect();
     NativeStudyRegistration {
         settings,
         definition,
-        program: compiled.into_native_program_full(
-            spec.outputs.len(),
+        program: compiled.into_native_program_with_runtime_spec(WasmStudyRuntimeSpec {
+            output_count: spec.outputs.len(),
             param_identifiers,
             secondary_specs,
-            spec.requires_order_flow,
-            spec.fills.clone(),
-            spec.levels.clone(),
-            StudySandboxLimits::default(),
+            ltf_count,
+            source_dep_indices,
+            sessions: spec.sessions.clone(),
+            timezone_override: spec.timezone_override.clone(),
+            include_order_flow: spec.requires_order_flow,
+            include_quotes_depth: spec.requires_quotes_depth,
+            include_open_interest: spec.requires_open_interest,
+            include_liquidations: spec.requires_liquidations,
+            uses_viewport: spec.uses_viewport,
+            update_cadence,
+            optional_secondary_inputs: true,
+            fills: spec.fills.clone(),
+            levels: spec.levels.clone(),
+            output_presentations,
+            strategy_config: spec.strategy_config,
+            limits: StudySandboxLimits::default(),
             telemetry_sink,
-        ),
+        }),
     }
 }
 
@@ -691,7 +1296,7 @@ pub(crate) fn bytes_sha256_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
+        let _ = write!(&mut out, "{byte:02x}").ok();
     }
     out
 }
@@ -708,18 +1313,6 @@ pub(crate) fn source_sha256_hex(source: &str) -> String {
 /// wall-clock system time, compile-time file inclusion) before invoking any toolchain.
 #[must_use]
 pub(crate) fn validate_study_source_static(source: &str) -> Vec<StudyDiagnostic> {
-    let mut diagnostics = Vec::new();
-    if let Err(error) = validate_study_source(source) {
-        diagnostics.push(StudyDiagnostic {
-            severity: StudyDiagnosticSeverity::Error,
-            line: 1,
-            column: 1,
-            code: Some("AERIS_SOURCE_BOUNDS".to_string()),
-            message: format!("source failed bounds validation: {error:?}"),
-        });
-        return diagnostics;
-    }
-
     const FORBIDDEN_PATTERNS: [(&str, &str, &str); 8] = [
         (
             "unsafe",
@@ -762,6 +1355,30 @@ pub(crate) fn validate_study_source_static(source: &str) -> Vec<StudyDiagnostic>
             "`include_str!` is denied in sandboxed studies",
         ),
     ];
+
+    let mut diagnostics = Vec::new();
+    let script_version = parse_script_version(source);
+    if script_version == 0 || script_version > CURRENT_AERIS_SCRIPT_VERSION {
+        diagnostics.push(StudyDiagnostic {
+            severity: StudyDiagnosticSeverity::Error,
+            line: 1,
+            column: 1,
+            code: Some("AERIS_UNSUPPORTED_SCRIPT_VERSION".to_string()),
+            message: format!(
+                "unsupported script version `//@version={script_version}`; supported versions are 1..={CURRENT_AERIS_SCRIPT_VERSION}"
+            ),
+        });
+    }
+    if let Err(error) = validate_study_source(source) {
+        diagnostics.push(StudyDiagnostic {
+            severity: StudyDiagnosticSeverity::Error,
+            line: 1,
+            column: 1,
+            code: Some("AERIS_SOURCE_BOUNDS".to_string()),
+            message: format!("source failed bounds validation: {error:?}"),
+        });
+        return diagnostics;
+    }
 
     for (line_idx, raw_line) in source.lines().enumerate() {
         let code = raw_line.split("//").next().unwrap_or("");
@@ -829,20 +1446,20 @@ impl StudyProjectStore {
                         .create_from_template(&id, &name, StudyProjectTemplate::StatelessOverlay)
                         .is_ok()
                     {
-                        let _ = library.update_source(&id, project.source);
+                        let _ = library.update_source(&id, project.source).ok();
                         if let (Some(src_sha), Some(art_sha)) = (
                             project.manifest.last_good_source_sha256,
                             project.manifest.last_good_artifact_sha256,
                         ) {
                             if let Some(last_good) = project.last_good_source {
                                 let current = library.get(&id).map(|p| p.source.clone());
-                                let _ = library.update_source(&id, last_good);
-                                let _ = library.record_build_success(&id, src_sha, art_sha);
+                                let _ = library.update_source(&id, last_good).ok();
+                                let _ = library.record_build_success(&id, src_sha, art_sha).ok();
                                 if let Some(current) = current {
-                                    let _ = library.update_source(&id, current);
+                                    let _ = library.update_source(&id, current).ok();
                                 }
                             } else {
-                                let _ = library.record_build_success(&id, src_sha, art_sha);
+                                let _ = library.record_build_success(&id, src_sha, art_sha).ok();
                             }
                         }
                     }
@@ -912,7 +1529,8 @@ impl StudyProjectStore {
                 let _ = atomic_write(
                     &cache_dir.join(format!("{}.json", key.cache_slug())),
                     json.as_bytes(),
-                );
+                )
+                .ok();
             }
         }
         Ok(())
@@ -930,12 +1548,104 @@ impl StudyProjectStore {
             .map_err(|error| format!("read last_good.wasm failed: {error}"))
     }
 
+    /// Saves edited `source` for `identifier` and syncs code-declared `title`, `shorttitle`,
+    /// `kind`, and `script_version` into `manifest.json` immediately so the Indicators menu
+    /// reflects the script right away.
+    pub(crate) fn save_source_with_manifest_sync(
+        &self,
+        identifier: &str,
+        fallback_name: &str,
+        source: &str,
+    ) -> Result<StudyProject, String> {
+        let dir = self.project_dir(identifier)?;
+        let mut project = if dir.join(MANIFEST_FILE_NAME).exists() {
+            load_one_project(&dir)?
+        } else {
+            let manifest = StudyProjectManifest {
+                manifest_version: aeris_study_sdk::project::STUDY_PROJECT_MANIFEST_VERSION,
+                identifier: identifier.to_string(),
+                name: fallback_name.to_string(),
+                short_title: None,
+                script_version: CURRENT_AERIS_SCRIPT_VERSION,
+                kind: StudyScriptKind::Indicator,
+                favorite: false,
+                sdk_compatibility_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
+                implementation_revision: 1,
+                capabilities: BTreeSet::from([StudyProjectCapability::MarketBars]),
+                last_good_source_sha256: None,
+                last_good_artifact_sha256: None,
+            };
+            StudyProject {
+                manifest,
+                source: source.to_string(),
+                last_good_source: None,
+                diagnostics: Vec::new(),
+            }
+        };
+        let parsed = parse_study_source_spec(source, &project.manifest.name);
+        if let Some(title) = parsed.declared_title
+            && !title.is_empty()
+        {
+            project.manifest.name = title;
+        }
+        project.manifest.short_title = parsed.short_title;
+        project.manifest.script_version = parsed.script_version;
+        project.manifest.kind = parsed.kind;
+        project.source = source.to_string();
+        self.save_project(&project)?;
+        Ok(project)
+    }
+
+    /// Toggles the `favorite` flag in `manifest.json` for `identifier` and returns the new state.
+    pub(crate) fn toggle_favorite(&self, identifier: &str) -> Result<bool, String> {
+        let dir = self.project_dir(identifier)?;
+        let mut project = load_one_project(&dir)?;
+        project.manifest.favorite = !project.manifest.favorite;
+        let next = project.manifest.favorite;
+        self.save_project(&project)?;
+        Ok(next)
+    }
+
+    /// Lists all valid non-library user script manifests on disk, sorted by display name.
+    #[must_use]
+    pub(crate) fn list_menu_scripts(&self) -> Vec<StudyProjectManifest> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Vec::new();
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        let mut out = Vec::new();
+        for dir in dirs {
+            if out.len() >= MAXIMUM_USER_STUDY_PROJECTS {
+                break;
+            }
+            if let Ok(project) = load_one_project(&dir)
+                && project.manifest.kind != StudyScriptKind::Library
+            {
+                out.push(project.manifest);
+            }
+        }
+        out.sort_by(|a, b| {
+            b.favorite.cmp(&a.favorite).then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+        });
+        out
+    }
+
     /// Restores a persisted user-authored WASM study into a `NativeStudyRegistration`
-    /// using its last-known-good `.wasm` artifact on disk so chart instances survive restarts.
-    pub(crate) fn restore_wasm_study_registration(
+    /// with an optional telemetry sink for live Study Editor Console diagnostics.
+    pub(crate) fn restore_wasm_study_registration_with_telemetry(
         &self,
         state: &WorkspaceChartStudyState,
         current_series: &BarSeriesKey,
+        telemetry_sink: Option<WasmStudyTelemetrySink>,
     ) -> Result<NativeStudyRegistration, String> {
         if state.identifier.starts_with("builtin.") {
             return Err("reserved built-in identifier cannot restore from user wasm store".into());
@@ -957,41 +1667,44 @@ impl StudyProjectStore {
             .map_or_else(|| state.identifier.clone(), |p| p.manifest.name.clone());
         let source_text = loaded_project
             .as_ref()
-            .map(|p| p.last_good_source.as_deref().unwrap_or(&p.source))
-            .unwrap_or("");
+            .map_or("", |p| p.last_good_source.as_deref().unwrap_or(&p.source));
         let spec = parse_study_source_spec(source_text, &display_name);
         let mut overrides = BTreeMap::new();
         for setting in &state.settings {
-            if let Some(val) = setting.value.as_ref() {
-                let parsed = match val {
-                    workspace_study_setting_state::Value::Integer(v) => {
-                        Some(StudySettingValue::Integer(*v))
-                    }
-                    workspace_study_setting_state::Value::Boolean(b) => {
-                        Some(StudySettingValue::Boolean(*b))
-                    }
-                    workspace_study_setting_state::Value::Decimal(d) => {
-                        u8::try_from(d.scale).ok().map(|scale| {
-                            StudySettingValue::Decimal(StudyDecimal {
-                                mantissa: d.mantissa,
-                                scale,
-                            })
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(v) = parsed {
-                    overrides.insert(setting.identifier.clone(), v);
-                }
+            if let Some(val) = setting.value.as_ref()
+                && let Ok(parsed) = super::workspace_surface::runtime_study_setting_value(val)
+            {
+                overrides.insert(setting.identifier.clone(), parsed);
             }
         }
-        Ok(build_wasm_study_registration(
+        Ok(build_wasm_study_registration_with_telemetry(
             &state.identifier,
             current_series,
             &spec,
             overrides,
             compiled,
+            telemetry_sink,
         ))
+    }
+
+    /// Reads the saved `@format:` value-format directive for a user study project.
+    #[must_use]
+    pub(crate) fn load_study_value_format(
+        &self,
+        identifier: &str,
+    ) -> aeris_chart_integration::ChartStudyValueFormat {
+        let loaded_project = self
+            .project_dir(identifier)
+            .ok()
+            .and_then(|dir| load_one_project(&dir).ok());
+        let Some(project) = loaded_project else {
+            return aeris_chart_integration::ChartStudyValueFormat::Default;
+        };
+        let source_text = project
+            .last_good_source
+            .as_deref()
+            .unwrap_or(&project.source);
+        parse_study_source_spec(source_text, &project.manifest.name).value_format
     }
 
     /// Saves a bounded local version-history snapshot of `source` under `<project>/history/`.
@@ -1003,8 +1716,7 @@ impl StudyProjectStore {
     ) -> Result<String, String> {
         validate_study_source(source).map_err(|err| format!("invalid snapshot source: {err:?}"))?;
         let hist_dir = self.project_dir(identifier)?.join(HISTORY_DIR_NAME);
-        fs::create_dir_all(&hist_dir)
-            .map_err(|err| format!("create history dir failed: {err}"))?;
+        fs::create_dir_all(&hist_dir).map_err(|err| format!("create history dir failed: {err}"))?;
         let seq = BUILD_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1022,7 +1734,7 @@ impl StudyProjectStore {
             files.sort();
             while files.len() > MAXIMUM_HISTORY_SNAPSHOTS {
                 if let Some(oldest) = files.first().cloned() {
-                    let _ = fs::remove_file(oldest);
+                    let _ = fs::remove_file(oldest).ok();
                     files.remove(0);
                 }
             }
@@ -1055,7 +1767,9 @@ impl StudyProjectStore {
         identifier: &str,
         snapshot_name: &str,
     ) -> Result<String, String> {
-        if snapshot_name.contains('/') || snapshot_name.contains('\\') || snapshot_name.contains("..")
+        if snapshot_name.contains('/')
+            || snapshot_name.contains('\\')
+            || snapshot_name.contains("..")
         {
             return Err("invalid snapshot filename".to_string());
         }
@@ -1114,12 +1828,10 @@ impl StudyProjectStore {
                     }
                     .is_compatible_with_host(host_toolchain_identity)
                 });
-            if !compatible {
-                if fs::remove_file(&path).is_ok() {
-                    removed += 1;
-                }
-            } else {
+            if compatible {
                 kept.push(path);
+            } else if fs::remove_file(&path).is_ok() {
+                removed += 1;
             }
         }
         kept.sort();
@@ -1185,7 +1897,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes).map_err(|error| format!("write {} failed: {error}", tmp.display()))?;
     if path.exists() {
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(path).ok();
     }
     fs::rename(&tmp, path).map_err(|error| format!("commit {} failed: {error}", path.display()))
 }
@@ -1287,6 +1999,7 @@ pub(crate) fn install_wasm_sandbox_target() -> Result<StudyDevPackStatus, String
 /// Installs the minimal local Rust + `wasm32-unknown-unknown` Development Pack via the official
 /// `rustup` bootstrapper (`--profile minimal`, skipping docs/clippy/rustfmt for fastest setup and
 /// requiring no Visual Studio C++ Build Tools on Windows because WASM links via bundled `rust-lld`).
+#[allow(clippy::too_many_lines)]
 pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
     let rustup = resolve_toolchain_binary("rustup");
     if hidden_command(&rustup)
@@ -1313,7 +2026,10 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
                 stderr.trim()
             ));
         }
-        let _ = hidden_command(&rustup).args(["default", "stable"]).output();
+        let _ = hidden_command(&rustup)
+            .args(["default", "stable"])
+            .output()
+            .ok();
         let status = probe_study_dev_pack_fresh();
         return match status {
             StudyDevPackStatus::Ready { .. } => Ok(status),
@@ -1340,7 +2056,7 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
             .output()
             .map_err(|err| format!("failed to download rustup-init.exe: {err}"))?;
         if !dl.status.success() || !init_exe.is_file() {
-            let _ = fs::remove_file(&init_exe);
+            let _ = fs::remove_file(&init_exe).ok();
             let stderr = String::from_utf8_lossy(&dl.stderr);
             return Err(format!(
                 "failed to download official rustup installer: {}",
@@ -1358,7 +2074,7 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
                 STUDY_SANDBOX_TARGET_TRIPLE,
             ])
             .output();
-        let _ = fs::remove_file(&init_exe);
+        let _ = fs::remove_file(&init_exe).ok();
         let install = install.map_err(|err| format!("failed to launch rustup-init.exe: {err}"))?;
         if !install.status.success() {
             let stderr = String::from_utf8_lossy(&install.stderr);
@@ -1405,1625 +2121,20 @@ pub(crate) struct CompiledStudyArtifact {
     pub(crate) compiled: CompiledWasmStudy,
 }
 
-const WASM_HOST_API_PRELUDE: &str = r#"#[forbid(unsafe_code)]
-mod user_study;
+const WASM_HOST_API_PRELUDE: &str = include_str!("wasm_guest_harness/prelude.txt");
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+const WASM_RUN_ENTRYPOINT: &str = include_str!("wasm_guest_harness/run_entrypoint.txt");
+const WASM_MULTI_ENTRYPOINT: &str = include_str!("wasm_guest_harness/multi_entrypoint.txt");
+const WASM_INCREMENTAL_ENTRYPOINT: &str =
+    include_str!("wasm_guest_harness/incremental_entrypoint.txt");
+const WASM_SINGLE_ENTRYPOINT: &str = include_str!("wasm_guest_harness/single_entrypoint.txt");
 
-static PARAMS: [AtomicU64; 32] = [const { AtomicU64::new(f64::NAN.to_bits()) }; 32];
-static STR_PARAMS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static LINE_COUNTER: AtomicU32 = AtomicU32::new(0);
-static VIEWPORT_LEFT: AtomicU32 = AtomicU32::new(0);
-static VIEWPORT_RIGHT: AtomicU32 = AtomicU32::new(u32::MAX);
-static META_TIMEFRAME_SECS: AtomicU32 = AtomicU32::new(60);
-static META_PRICE_SCALE: AtomicU32 = AtomicU32::new(2);
-static META_QTY_SCALE: AtomicU32 = AtomicU32::new(0);
-static META_FLAGS: AtomicU32 = AtomicU32::new(0);
-static META_SYMBOL: Mutex<String> = Mutex::new(String::new());
-static TIMESTAMPS: Mutex<Vec<i64>> = Mutex::new(Vec::new());
-static SECONDARY_DATA: Mutex<[Vec<f64>; 4]> = Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
-static SECONDARY_LEN: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-static ORDER_FLOW_DATA: Mutex<Vec<f64>> = Mutex::new(Vec::new());
-static ORDER_FLOW_LEN: AtomicU32 = AtomicU32::new(0);
-static SCENE_BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
-
-const MAX_SCENE_BYTES: usize = 512 * 1024;
-const OP_BOX: u8 = 1;
-const OP_LINE: u8 = 2;
-const OP_POLYLINE: u8 = 3;
-const OP_LABEL: u8 = 4;
-const OP_TABLE_CELL: u8 = 5;
-const OP_BAR_COLOR: u8 = 6;
-const OP_BG_COLOR: u8 = 7;
-const OP_ALERT: u8 = 8;
-const OP_LOG: u8 = 9;
-const OP_BOX_EX: u8 = 10;
-const OP_LINE_FILL: u8 = 11;
-const OP_PLOT_COLOR: u8 = 12;
-const OP_PLOT_SHAPE: u8 = 13;
-const OP_STRATEGY_ENTRY: u8 = 14;
-const OP_STRATEGY_EXIT: u8 = 15;
-const OP_STRATEGY_CLOSE: u8 = 16;
-const OP_STRATEGY_CLOSE_ALL: u8 = 17;
-
-#[allow(dead_code)]
-pub const LABEL_UP: u8 = 0;
-#[allow(dead_code)]
-pub const LABEL_DOWN: u8 = 1;
-#[allow(dead_code)]
-pub const LABEL_LEFT: u8 = 2;
-#[allow(dead_code)]
-pub const LABEL_RIGHT: u8 = 3;
-#[allow(dead_code)]
-pub const LABEL_TEXT_ONLY: u8 = 4;
-#[allow(dead_code)]
-pub const LABEL_CIRCLE: u8 = 5;
-#[allow(dead_code)]
-pub const LABEL_TRIANGLE_UP: u8 = 6;
-#[allow(dead_code)]
-pub const LABEL_TRIANGLE_DOWN: u8 = 7;
-#[allow(dead_code)]
-pub const LABEL_ARROW_UP: u8 = 8;
-#[allow(dead_code)]
-pub const LABEL_ARROW_DOWN: u8 = 9;
-#[allow(dead_code)]
-pub const LABEL_CROSS: u8 = 10;
-
-#[allow(dead_code)]
-pub const LOC_ABOVE_BAR: u8 = 0;
-#[allow(dead_code)]
-pub const LOC_BELOW_BAR: u8 = 1;
-#[allow(dead_code)]
-pub const LOC_ABSOLUTE: u8 = 2;
-
-#[allow(dead_code)]
-pub const LINE_SOLID: u8 = 0;
-#[allow(dead_code)]
-pub const LINE_DASHED: u8 = 1;
-#[allow(dead_code)]
-pub const LINE_DOTTED: u8 = 2;
-
-#[allow(dead_code)]
-pub const EXTEND_NONE: u8 = 0;
-#[allow(dead_code)]
-pub const EXTEND_RIGHT: u8 = 1;
-#[allow(dead_code)]
-pub const EXTEND_LEFT: u8 = 2;
-#[allow(dead_code)]
-pub const EXTEND_BOTH: u8 = 3;
-
-#[allow(dead_code)]
-pub const ALERT_ONCE_PER_BAR: u8 = 0;
-#[allow(dead_code)]
-pub const ALERT_ONCE_PER_BAR_CLOSE: u8 = 1;
-#[allow(dead_code)]
-pub const ALERT_EVERY_TICK: u8 = 2;
-
-#[allow(dead_code)]
-pub fn param(index: usize, default: f64) -> f64 {
-    if let Some(slot) = PARAMS.get(index) {
-        let v = f64::from_bits(slot.load(Ordering::Relaxed));
-        if v.is_finite() {
-            return v;
-        }
-    }
-    default
+fn source_uses_run_entrypoint(source: &str) -> bool {
+    source.lines().any(|line| {
+        let code = line.split("//").next().unwrap_or("");
+        code.contains("fn run(")
+    })
 }
-
-#[allow(dead_code)]
-pub fn param_int(index: usize, default: i64) -> i64 {
-    let v = param(index, default as f64);
-    if v.is_finite() { v.round() as i64 } else { default }
-}
-
-#[allow(dead_code)]
-pub fn param_bool(index: usize, default: bool) -> bool {
-    let v = param(index, if default { 1.0 } else { 0.0 });
-    v != 0.0
-}
-
-#[allow(dead_code)]
-pub fn param_color(index: usize, default_rgba: u32) -> u32 {
-    let v = param(index, f64::from(default_rgba));
-    if v.is_finite() && v >= 0.0 {
-        v.round() as u32
-    } else {
-        default_rgba
-    }
-}
-
-#[allow(dead_code)]
-pub fn param_str(index: usize, default: &str) -> String {
-    STR_PARAMS
-        .lock()
-        .ok()
-        .and_then(|v| v.get(index).filter(|s| !s.is_empty()).cloned())
-        .unwrap_or_else(|| default.to_string())
-}
-
-/// Resolves a `@input: ... | source | close | ...` parameter into a `Vec<f64>` series.
-#[allow(dead_code)]
-pub fn param_source(
-    index: usize,
-    open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    close: &[f64],
-    volume: &[f64],
-) -> Vec<f64> {
-    let n = close.len();
-    match param_int(index, 3) {
-        0 => open.to_vec(),
-        1 => high.to_vec(),
-        2 => low.to_vec(),
-        4 => (0..n).map(|i| (high[i] + low[i]) * 0.5).collect(),
-        5 => (0..n).map(|i| (high[i] + low[i] + close[i]) / 3.0).collect(),
-        6 => (0..n).map(|i| (open[i] + high[i] + low[i] + close[i]) * 0.25).collect(),
-        7 => volume.to_vec(),
-        _ => close.to_vec(),
-    }
-}
-
-#[allow(dead_code)]
-pub fn visible_range() -> (usize, usize) {
-    (
-        VIEWPORT_LEFT.load(Ordering::Relaxed) as usize,
-        VIEWPORT_RIGHT.load(Ordering::Relaxed) as usize,
-    )
-}
-
-/// Returns the bar's exchange timestamp in Unix nanoseconds (`0` if out of bounds).
-#[allow(dead_code)]
-pub fn time(bar_index: usize) -> i64 {
-    TIMESTAMPS
-        .lock()
-        .ok()
-        .and_then(|ts| ts.get(bar_index).copied())
-        .unwrap_or(0)
-}
-
-/// Returns the bar's exchange timestamp in Unix milliseconds (`0` if out of bounds).
-#[allow(dead_code)]
-pub fn time_ms(bar_index: usize) -> i64 {
-    time(bar_index) / 1_000_000
-}
-
-/// Returns the bar's exchange timestamp in Unix seconds (`0` if out of bounds).
-#[allow(dead_code)]
-pub fn time_secs(bar_index: usize) -> i64 {
-    time(bar_index) / 1_000_000_000
-}
-
-/// Returns the UTC `(hour, minute, second)` of `bar_index`.
-#[allow(dead_code)]
-pub fn bar_time_hms(bar_index: usize) -> (u8, u8, u8) {
-    let sec_of_day = time_secs(bar_index).rem_euclid(86_400);
-    let h = (sec_of_day / 3600) as u8;
-    let m = ((sec_of_day % 3600) / 60) as u8;
-    let s = (sec_of_day % 60) as u8;
-    (h, m, s)
-}
-
-/// Returns the UTC civil day index since 1970-01-01 for `bar_index`.
-#[allow(dead_code)]
-pub fn bar_day_number(bar_index: usize) -> i64 {
-    time_secs(bar_index).div_euclid(86_400)
-}
-
-/// Returns the UTC `(year, month, day)` of `bar_index` (1-based month and day).
-#[allow(dead_code)]
-pub fn bar_ymd(bar_index: usize) -> (i32, u8, u8) {
-    let z = bar_day_number(bar_index) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u8;
-    let year = (y + i64::from(m <= 2)) as i32;
-    (year, m, d)
-}
-
-/// Returns `true` if `bar_index` starts a new UTC calendar day relative to `bar_index - 1`.
-#[allow(dead_code)]
-pub fn is_new_day(bar_index: usize) -> bool {
-    bar_index == 0 || bar_day_number(bar_index) != bar_day_number(bar_index - 1)
-}
-
-/// Returns `true` if `bar_index` starts a new Monday-aligned UTC week relative to `bar_index - 1`.
-#[allow(dead_code)]
-pub fn is_new_week(bar_index: usize) -> bool {
-    if bar_index == 0 {
-        return true;
-    }
-    let w_cur = (bar_day_number(bar_index) + 3).div_euclid(7);
-    let w_prev = (bar_day_number(bar_index - 1) + 3).div_euclid(7);
-    w_cur != w_prev
-}
-
-/// Returns `true` if `bar_index` starts a new UTC calendar month relative to `bar_index - 1`.
-#[allow(dead_code)]
-pub fn is_new_month(bar_index: usize) -> bool {
-    if bar_index == 0 {
-        return true;
-    }
-    let (y1, m1, _) = bar_ymd(bar_index);
-    let (y0, m0, _) = bar_ymd(bar_index - 1);
-    y1 != y0 || m1 != m0
-}
-
-/// Read-only instrument and execution metadata for the current chart.
-#[allow(dead_code)]
-pub mod syminfo {
-    use super::*;
-
-    pub fn symbol() -> String {
-        META_SYMBOL
-            .lock()
-            .ok()
-            .map(|s| s.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn timeframe_seconds() -> u32 {
-        META_TIMEFRAME_SECS.load(Ordering::Relaxed)
-    }
-
-    pub fn price_scale() -> u8 {
-        META_PRICE_SCALE.load(Ordering::Relaxed) as u8
-    }
-
-    pub fn quantity_scale() -> u8 {
-        META_QTY_SCALE.load(Ordering::Relaxed) as u8
-    }
-
-    pub fn tick_size() -> f64 {
-        10_f64.powi(-i32::from(price_scale()))
-    }
-
-    pub fn is_realtime() -> bool {
-        (META_FLAGS.load(Ordering::Relaxed) & 1) != 0
-    }
-
-    pub fn is_confirmed_bar() -> bool {
-        (META_FLAGS.load(Ordering::Relaxed) & 2) != 0
-    }
-
-    pub fn is_new_bar() -> bool {
-        (META_FLAGS.load(Ordering::Relaxed) & 4) != 0
-    }
-}
-
-fn read_secondary_col(slot: usize, col: usize, bar_index: usize) -> f64 {
-    if slot >= 4 {
-        return f64::NAN;
-    }
-    let n = SECONDARY_LEN[slot].load(Ordering::Relaxed) as usize;
-    if bar_index >= n {
-        return f64::NAN;
-    }
-    SECONDARY_DATA
-        .lock()
-        .ok()
-        .and_then(|s| s[slot].get(col * n + bar_index).copied())
-        .unwrap_or(f64::NAN)
-}
-
-#[allow(dead_code)]
-pub fn sec_open(slot: usize, bar_index: usize) -> f64 {
-    read_secondary_col(slot, 0, bar_index)
-}
-#[allow(dead_code)]
-pub fn sec_high(slot: usize, bar_index: usize) -> f64 {
-    read_secondary_col(slot, 1, bar_index)
-}
-#[allow(dead_code)]
-pub fn sec_low(slot: usize, bar_index: usize) -> f64 {
-    read_secondary_col(slot, 2, bar_index)
-}
-#[allow(dead_code)]
-pub fn sec_close(slot: usize, bar_index: usize) -> f64 {
-    read_secondary_col(slot, 3, bar_index)
-}
-#[allow(dead_code)]
-pub fn sec_volume(slot: usize, bar_index: usize) -> f64 {
-    read_secondary_col(slot, 4, bar_index)
-}
-
-/// Returns the full primary-aligned close slice of secondary series `slot` (`0..4`).
-#[allow(dead_code)]
-pub fn sec_close_series(slot: usize) -> Vec<f64> {
-    if slot >= 4 {
-        return Vec::new();
-    }
-    let n = SECONDARY_LEN[slot].load(Ordering::Relaxed) as usize;
-    if n == 0 {
-        return Vec::new();
-    }
-    SECONDARY_DATA
-        .lock()
-        .ok()
-        .and_then(|s| s[slot].get(3 * n..4 * n).map(<[f64]>::to_vec))
-        .unwrap_or_default()
-}
-
-/// Per-bar order-flow & microstructure accessors (`super::of::*`, requires `// @require: order_flow`).
-#[allow(dead_code)]
-pub mod of {
-    use super::*;
-
-    fn read_col(col: usize, bar_index: usize) -> f64 {
-        let n = ORDER_FLOW_LEN.load(Ordering::Relaxed) as usize;
-        if bar_index >= n {
-            return f64::NAN;
-        }
-        ORDER_FLOW_DATA
-            .lock()
-            .ok()
-            .and_then(|v| v.get(col * n + bar_index).copied())
-            .unwrap_or(f64::NAN)
-    }
-
-    pub fn buy_vol(bar_index: usize) -> f64 {
-        read_col(0, bar_index)
-    }
-    pub fn sell_vol(bar_index: usize) -> f64 {
-        read_col(1, bar_index)
-    }
-    pub fn delta(bar_index: usize) -> f64 {
-        read_col(2, bar_index)
-    }
-    pub fn trade_count(bar_index: usize) -> f64 {
-        read_col(3, bar_index)
-    }
-    pub fn poc(bar_index: usize) -> f64 {
-        read_col(4, bar_index)
-    }
-
-    /// Cumulative Volume Delta across bars `0..len`.
-    pub fn cvd(len: usize) -> Vec<f64> {
-        let mut out = Vec::with_capacity(len);
-        let mut acc = 0.0;
-        for i in 0..len {
-            let d = delta(i);
-            if d.is_finite() {
-                acc += d;
-            }
-            out.push(acc);
-        }
-        out
-    }
-}
-
-/// Backtesting strategy order intent helpers (`super::strategy::*`).
-#[allow(dead_code)]
-pub mod strategy {
-    use super::*;
-
-    pub fn entry(bar_index: usize, id: &str, is_long: bool, qty: f64) {
-        entry_limit(bar_index, id, is_long, qty, f64::NAN);
-    }
-
-    pub fn entry_limit(bar_index: usize, id: &str, is_long: bool, qty: f64, limit_price: f64) {
-        let Ok(idx) = u32::try_from(bar_index) else {
-            return;
-        };
-        let bytes = id.as_bytes();
-        let len = bytes.len().min(64);
-        if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 24 + len <= MAX_SCENE_BYTES
-        {
-            buf.push(OP_STRATEGY_ENTRY);
-            buf.extend_from_slice(&idx.to_le_bytes());
-            buf.push(if is_long { 0 } else { 1 });
-            buf.extend_from_slice(&qty.to_le_bytes());
-            buf.extend_from_slice(&limit_price.to_le_bytes());
-            buf.extend_from_slice(&(len as u16).to_le_bytes());
-            buf.extend_from_slice(&bytes[..len]);
-        }
-    }
-
-    pub fn exit(
-        bar_index: usize,
-        id: &str,
-        from_entry: &str,
-        profit_price: f64,
-        loss_price: f64,
-    ) {
-        let Ok(idx) = u32::try_from(bar_index) else {
-            return;
-        };
-        let id_b = id.as_bytes();
-        let id_len = id_b.len().min(64);
-        let from_b = from_entry.as_bytes();
-        let from_len = from_b.len().min(64);
-        if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 25 + id_len + from_len <= MAX_SCENE_BYTES
-        {
-            buf.push(OP_STRATEGY_EXIT);
-            buf.extend_from_slice(&idx.to_le_bytes());
-            buf.extend_from_slice(&profit_price.to_le_bytes());
-            buf.extend_from_slice(&loss_price.to_le_bytes());
-            buf.extend_from_slice(&(id_len as u16).to_le_bytes());
-            buf.extend_from_slice(&id_b[..id_len]);
-            buf.extend_from_slice(&(from_len as u16).to_le_bytes());
-            buf.extend_from_slice(&from_b[..from_len]);
-        }
-    }
-
-    pub fn close(bar_index: usize, id: &str) {
-        let Ok(idx) = u32::try_from(bar_index) else {
-            return;
-        };
-        let bytes = id.as_bytes();
-        let len = bytes.len().min(64);
-        if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 7 + len <= MAX_SCENE_BYTES
-        {
-            buf.push(OP_STRATEGY_CLOSE);
-            buf.extend_from_slice(&idx.to_le_bytes());
-            buf.extend_from_slice(&(len as u16).to_le_bytes());
-            buf.extend_from_slice(&bytes[..len]);
-        }
-    }
-
-    pub fn close_all(bar_index: usize) {
-        let Ok(idx) = u32::try_from(bar_index) else {
-            return;
-        };
-        if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 5 <= MAX_SCENE_BYTES
-        {
-            buf.push(OP_STRATEGY_CLOSE_ALL);
-            buf.extend_from_slice(&idx.to_le_bytes());
-        }
-    }
-}
-
-/// Emits a deduplicated semantic alert event routed to Aeris's notification center & toaster.
-#[allow(dead_code)]
-pub fn emit_alert(bar_index: usize, condition_id: &str, message: &str, frequency: u8) {
-    let Ok(idx) = u32::try_from(bar_index) else {
-        return;
-    };
-    let cid = condition_id.as_bytes();
-    let cid_len = cid.len().min(64);
-    if cid_len == 0 {
-        return;
-    }
-    let msg = message.as_bytes();
-    let msg_len = msg.len().min(256);
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        if buf.len() + 10 + cid_len + msg_len > MAX_SCENE_BYTES {
-            return;
-        }
-        buf.push(OP_ALERT);
-        buf.extend_from_slice(&idx.to_le_bytes());
-        buf.push(frequency);
-        buf.extend_from_slice(&(cid_len as u16).to_le_bytes());
-        buf.extend_from_slice(&cid[..cid_len]);
-        buf.extend_from_slice(&(msg_len as u16).to_le_bytes());
-        buf.extend_from_slice(&msg[..msg_len]);
-    }
-}
-
-fn push_log(level: u8, message: &str) {
-    let bytes = message.as_bytes();
-    let len = bytes.len().min(256);
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        if buf.len() + 4 + len > MAX_SCENE_BYTES {
-            return;
-        }
-        buf.push(OP_LOG);
-        buf.push(level);
-        buf.extend_from_slice(&(len as u16).to_le_bytes());
-        buf.extend_from_slice(&bytes[..len]);
-    }
-}
-
-#[allow(dead_code)]
-pub fn log_info(message: &str) {
-    push_log(0, message);
-}
-
-#[allow(dead_code)]
-pub fn log_warn(message: &str) {
-    push_log(1, message);
-}
-
-#[allow(dead_code)]
-pub fn log_error(message: &str) {
-    push_log(2, message);
-}
-
-/// Built-in Technical Analysis standard library (`super::ta::*`).
-#[allow(dead_code)]
-pub mod ta {
-    pub fn sma(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n == 0 {
-            return out;
-        }
-        let mut sum = 0.0;
-        let mut bad = 0usize;
-        for i in 0..n {
-            let v = src[i];
-            if v.is_finite() {
-                sum += v;
-            } else {
-                bad += 1;
-            }
-            if i >= period {
-                let old = src[i - period];
-                if old.is_finite() {
-                    sum -= old;
-                } else {
-                    bad = bad.saturating_sub(1);
-                }
-            }
-            if i + 1 >= period && bad == 0 {
-                out[i] = sum / (period as f64);
-            }
-        }
-        out
-    }
-
-    pub fn ema(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n == 0 {
-            return out;
-        }
-        let alpha = 2.0 / ((period as f64) + 1.0);
-        let mut prev = f64::NAN;
-        let mut seed_sum = 0.0;
-        let mut seed_cnt = 0usize;
-        for i in 0..n {
-            let v = src[i];
-            if !v.is_finite() {
-                continue;
-            }
-            if !prev.is_finite() {
-                seed_sum += v;
-                seed_cnt += 1;
-                if seed_cnt == period {
-                    prev = seed_sum / (period as f64);
-                    out[i] = prev;
-                }
-            } else {
-                prev = alpha * v + (1.0 - alpha) * prev;
-                out[i] = prev;
-            }
-        }
-        out
-    }
-
-    /// Wilder's smoothing (Pine `ta.rma`).
-    pub fn rma(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n == 0 {
-            return out;
-        }
-        let alpha = 1.0 / (period as f64);
-        let mut prev = f64::NAN;
-        let mut seed_sum = 0.0;
-        let mut seed_cnt = 0usize;
-        for i in 0..n {
-            let v = src[i];
-            if !v.is_finite() {
-                continue;
-            }
-            if !prev.is_finite() {
-                seed_sum += v;
-                seed_cnt += 1;
-                if seed_cnt == period {
-                    prev = seed_sum / (period as f64);
-                    out[i] = prev;
-                }
-            } else {
-                prev = alpha * v + (1.0 - alpha) * prev;
-                out[i] = prev;
-            }
-        }
-        out
-    }
-
-    pub fn wma(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n < period {
-            return out;
-        }
-        let denom = ((period * (period + 1)) / 2) as f64;
-        for i in (period - 1)..n {
-            let mut sum = 0.0;
-            let mut ok = true;
-            for k in 0..period {
-                let v = src[i + 1 - period + k];
-                if !v.is_finite() {
-                    ok = false;
-                    break;
-                }
-                sum += v * ((k + 1) as f64);
-            }
-            if ok {
-                out[i] = sum / denom;
-            }
-        }
-        out
-    }
-
-    pub fn vwma(src: &[f64], volume: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len().min(volume.len());
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n < period {
-            return out;
-        }
-        for i in (period - 1)..n {
-            let mut pv = 0.0;
-            let mut vsum = 0.0;
-            for j in (i + 1 - period)..=i {
-                if src[j].is_finite() && volume[j].is_finite() {
-                    pv += src[j] * volume[j];
-                    vsum += volume[j];
-                }
-            }
-            if vsum > 0.0 {
-                out[i] = pv / vsum;
-            }
-        }
-        out
-    }
-
-    pub fn hma(src: &[f64], period: usize) -> Vec<f64> {
-        if period <= 1 {
-            return src.to_vec();
-        }
-        let half = (period / 2).max(1);
-        let sqrt_p = (period as f64).sqrt().round().max(1.0) as usize;
-        let w1 = wma(src, half);
-        let w2 = wma(src, period);
-        let diff: Vec<f64> = w1
-            .iter()
-            .zip(w2.iter())
-            .map(|(&a, &b)| 2.0 * a - b)
-            .collect();
-        wma(&diff, sqrt_p)
-    }
-
-    pub fn vwap(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-        let n = high.len().min(low.len()).min(close.len()).min(volume.len());
-        let mut out = vec![f64::NAN; n];
-        let mut pv = 0.0;
-        let mut vsum = 0.0;
-        for i in 0..n {
-            let tp = (high[i] + low[i] + close[i]) / 3.0;
-            if tp.is_finite() && volume[i].is_finite() && volume[i] >= 0.0 {
-                pv += tp * volume[i];
-                vsum += volume[i];
-            }
-            if vsum > 0.0 {
-                out[i] = pv / vsum;
-            }
-        }
-        out
-    }
-
-    /// Daily-resetting session VWAP using UTC calendar day boundaries (`super::is_new_day`).
-    pub fn session_vwap(high: &[f64], low: &[f64], close: &[f64], volume: &[f64]) -> Vec<f64> {
-        let n = high.len().min(low.len()).min(close.len()).min(volume.len());
-        let mut out = vec![f64::NAN; n];
-        let mut pv = 0.0;
-        let mut vsum = 0.0;
-        for i in 0..n {
-            if super::is_new_day(i) {
-                pv = 0.0;
-                vsum = 0.0;
-            }
-            let tp = (high[i] + low[i] + close[i]) / 3.0;
-            if tp.is_finite() && volume[i].is_finite() && volume[i] >= 0.0 {
-                pv += tp * volume[i];
-                vsum += volume[i];
-            }
-            if vsum > 0.0 {
-                out[i] = pv / vsum;
-            }
-        }
-        out
-    }
-
-    pub fn tr(high: &[f64], low: &[f64], close: &[f64]) -> Vec<f64> {
-        let n = high.len().min(low.len()).min(close.len());
-        let mut out = vec![f64::NAN; n];
-        for i in 0..n {
-            let hl = high[i] - low[i];
-            if i == 0 || !close[i - 1].is_finite() {
-                out[i] = hl;
-            } else {
-                let hc = (high[i] - close[i - 1]).abs();
-                let lc = (low[i] - close[i - 1]).abs();
-                out[i] = hl.max(hc).max(lc);
-            }
-        }
-        out
-    }
-
-    pub fn atr(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-        let true_range = tr(high, low, close);
-        rma(&true_range, period)
-    }
-
-    pub fn variance(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n < period {
-            return out;
-        }
-        let mean = sma(src, period);
-        for i in (period - 1)..n {
-            let m = mean[i];
-            if !m.is_finite() {
-                continue;
-            }
-            let mut acc = 0.0;
-            for j in (i + 1 - period)..=i {
-                let d = src[j] - m;
-                acc += d * d;
-            }
-            out[i] = acc / (period as f64);
-        }
-        out
-    }
-
-    pub fn stdev(src: &[f64], period: usize) -> Vec<f64> {
-        variance(src, period)
-            .into_iter()
-            .map(|v| if v.is_finite() { v.max(0.0).sqrt() } else { f64::NAN })
-            .collect()
-    }
-
-    /// Bollinger Bands: returns `(upper, middle, lower)`.
-    pub fn bb(src: &[f64], period: usize, mult: f64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let mid = sma(src, period);
-        let sd = stdev(src, period);
-        let upper: Vec<f64> = mid.iter().zip(&sd).map(|(&m, &s)| m + mult * s).collect();
-        let lower: Vec<f64> = mid.iter().zip(&sd).map(|(&m, &s)| m - mult * s).collect();
-        (upper, mid, lower)
-    }
-
-    /// Keltner Channels: returns `(upper, middle, lower)`.
-    pub fn kc(
-        high: &[f64],
-        low: &[f64],
-        close: &[f64],
-        period: usize,
-        mult: f64,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let mid = ema(close, period);
-        let a = atr(high, low, close, period);
-        let upper: Vec<f64> = mid.iter().zip(&a).map(|(&m, &v)| m + mult * v).collect();
-        let lower: Vec<f64> = mid.iter().zip(&a).map(|(&m, &v)| m - mult * v).collect();
-        (upper, mid, lower)
-    }
-
-    /// Donchian Channels: returns `(upper, middle, lower)`.
-    pub fn dc(high: &[f64], low: &[f64], period: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let upper = highest(high, period);
-        let lower = lowest(low, period);
-        let mid: Vec<f64> = upper
-            .iter()
-            .zip(&lower)
-            .map(|(&u, &l)| (u + l) * 0.5)
-            .collect();
-        (upper, mid, lower)
-    }
-
-    pub fn rsi(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n <= period {
-            return out;
-        }
-        let mut gains = vec![0.0; n];
-        let mut losses = vec![0.0; n];
-        for i in 1..n {
-            let d = src[i] - src[i - 1];
-            if d.is_finite() {
-                if d > 0.0 {
-                    gains[i] = d;
-                } else {
-                    losses[i] = -d;
-                }
-            }
-        }
-        let avg_gain = rma(&gains[1..], period);
-        let avg_loss = rma(&losses[1..], period);
-        for i in 0..avg_gain.len() {
-            let g = avg_gain[i];
-            let l = avg_loss[i];
-            if g.is_finite() && l.is_finite() {
-                out[i + 1] = if l == 0.0 {
-                    if g == 0.0 { 50.0 } else { 100.0 }
-                } else {
-                    100.0 - (100.0 / (1.0 + g / l))
-                };
-            }
-        }
-        out
-    }
-
-    /// MACD: returns `(macd_line, signal_line, histogram)`.
-    pub fn macd(
-        src: &[f64],
-        fast: usize,
-        slow: usize,
-        signal: usize,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let f = ema(src, fast);
-        let s = ema(src, slow);
-        let line: Vec<f64> = f.iter().zip(&s).map(|(&a, &b)| a - b).collect();
-        let sig = ema(&line, signal);
-        let hist: Vec<f64> = line.iter().zip(&sig).map(|(&a, &b)| a - b).collect();
-        (line, sig, hist)
-    }
-
-    /// Stochastic oscillator: returns `(%K, %D)`.
-    pub fn stoch(
-        high: &[f64],
-        low: &[f64],
-        close: &[f64],
-        k_period: usize,
-        d_period: usize,
-    ) -> (Vec<f64>, Vec<f64>) {
-        let n = high.len().min(low.len()).min(close.len());
-        let hh = highest(high, k_period);
-        let ll = lowest(low, k_period);
-        let mut k = vec![f64::NAN; n];
-        for i in 0..n {
-            let range = hh[i] - ll[i];
-            if range.is_finite() && range > 0.0 && close[i].is_finite() {
-                k[i] = 100.0 * (close[i] - ll[i]) / range;
-            }
-        }
-        let d = sma(&k, d_period);
-        (k, d)
-    }
-
-    /// Directional Movement Index: returns `(adx, plus_di, minus_di)`.
-    pub fn dmi(
-        high: &[f64],
-        low: &[f64],
-        close: &[f64],
-        di_len: usize,
-        adx_len: usize,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let n = high.len().min(low.len()).min(close.len());
-        let mut plus_dm = vec![0.0; n];
-        let mut minus_dm = vec![0.0; n];
-        for i in 1..n {
-            let up = high[i] - high[i - 1];
-            let down = low[i - 1] - low[i];
-            if up > down && up > 0.0 {
-                plus_dm[i] = up;
-            }
-            if down > up && down > 0.0 {
-                minus_dm[i] = down;
-            }
-        }
-        let tr_s = rma(&tr(high, low, close), di_len);
-        let p_s = rma(&plus_dm, di_len);
-        let m_s = rma(&minus_dm, di_len);
-        let mut pdi = vec![f64::NAN; n];
-        let mut mdi = vec![f64::NAN; n];
-        let mut dx = vec![f64::NAN; n];
-        for i in 0..n {
-            if tr_s[i].is_finite() && tr_s[i] > 0.0 {
-                pdi[i] = 100.0 * p_s[i] / tr_s[i];
-                mdi[i] = 100.0 * m_s[i] / tr_s[i];
-                let sum = pdi[i] + mdi[i];
-                if sum > 0.0 {
-                    dx[i] = 100.0 * (pdi[i] - mdi[i]).abs() / sum;
-                }
-            }
-        }
-        let adx = rma(&dx, adx_len);
-        (adx, pdi, mdi)
-    }
-
-    pub fn roc(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 {
-            return out;
-        }
-        for i in period..n {
-            let prev = src[i - period];
-            if prev.is_finite() && prev != 0.0 && src[i].is_finite() {
-                out[i] = 100.0 * (src[i] - prev) / prev;
-            }
-        }
-        out
-    }
-
-    pub fn mom(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 {
-            return out;
-        }
-        for i in period..n {
-            out[i] = src[i] - src[i - period];
-        }
-        out
-    }
-
-    pub fn cci(high: &[f64], low: &[f64], close: &[f64], period: usize) -> Vec<f64> {
-        let n = high.len().min(low.len()).min(close.len());
-        let tp: Vec<f64> = (0..n).map(|i| (high[i] + low[i] + close[i]) / 3.0).collect();
-        let mean = sma(&tp, period);
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n < period {
-            return out;
-        }
-        for i in (period - 1)..n {
-            let m = mean[i];
-            if !m.is_finite() {
-                continue;
-            }
-            let mut md = 0.0;
-            for j in (i + 1 - period)..=i {
-                md += (tp[j] - m).abs();
-            }
-            md /= period as f64;
-            if md > 0.0 {
-                out[i] = (tp[i] - m) / (0.015 * md);
-            }
-        }
-        out
-    }
-
-    pub fn highest(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n == 0 {
-            return out;
-        }
-        for i in (period - 1).min(n)..n {
-            let mut best = f64::NEG_INFINITY;
-            for j in (i + 1 - period)..=i {
-                if src[j].is_finite() && src[j] > best {
-                    best = src[j];
-                }
-            }
-            if best.is_finite() {
-                out[i] = best;
-            }
-        }
-        out
-    }
-
-    pub fn lowest(src: &[f64], period: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period == 0 || n == 0 {
-            return out;
-        }
-        for i in (period - 1).min(n)..n {
-            let mut best = f64::INFINITY;
-            for j in (i + 1 - period)..=i {
-                if src[j].is_finite() && src[j] < best {
-                    best = src[j];
-                }
-            }
-            if best.is_finite() {
-                out[i] = best;
-            }
-        }
-        out
-    }
-
-    /// Bar offset `<= 0` to the highest value in `src[i+1-period..=i]` (matches Pine `ta.highestbars`).
-    pub fn highestbars(src: &[f64], bar_index: usize, period: usize) -> isize {
-        if period == 0 || bar_index >= src.len() {
-            return 0;
-        }
-        let start = bar_index.saturating_sub(period - 1);
-        let mut best_val = f64::NEG_INFINITY;
-        let mut best_idx = bar_index;
-        for j in start..=bar_index {
-            if src[j].is_finite() && src[j] >= best_val {
-                best_val = src[j];
-                best_idx = j;
-            }
-        }
-        (best_idx as isize) - (bar_index as isize)
-    }
-
-    /// Bar offset `<= 0` to the lowest value in `src[i+1-period..=i]` (matches Pine `ta.lowestbars`).
-    pub fn lowestbars(src: &[f64], bar_index: usize, period: usize) -> isize {
-        if period == 0 || bar_index >= src.len() {
-            return 0;
-        }
-        let start = bar_index.saturating_sub(period - 1);
-        let mut best_val = f64::INFINITY;
-        let mut best_idx = bar_index;
-        for j in start..=bar_index {
-            if src[j].is_finite() && src[j] <= best_val {
-                best_val = src[j];
-                best_idx = j;
-            }
-        }
-        (best_idx as isize) - (bar_index as isize)
-    }
-
-    /// Pivot high confirmed at `bar_index` (pivot bar is `bar_index - right`).
-    pub fn pivothigh(src: &[f64], bar_index: usize, left: usize, right: usize) -> Option<f64> {
-        if bar_index < left + right || bar_index >= src.len() {
-            return None;
-        }
-        let p = bar_index - right;
-        let pv = src[p];
-        if !pv.is_finite() {
-            return None;
-        }
-        for j in (p - left)..p {
-            if src[j] > pv {
-                return None;
-            }
-        }
-        for j in (p + 1)..=bar_index {
-            if src[j] >= pv {
-                return None;
-            }
-        }
-        Some(pv)
-    }
-
-    /// Pivot low confirmed at `bar_index` (pivot bar is `bar_index - right`).
-    pub fn pivotlow(src: &[f64], bar_index: usize, left: usize, right: usize) -> Option<f64> {
-        if bar_index < left + right || bar_index >= src.len() {
-            return None;
-        }
-        let p = bar_index - right;
-        let pv = src[p];
-        if !pv.is_finite() {
-            return None;
-        }
-        for j in (p - left)..p {
-            if src[j] < pv {
-                return None;
-            }
-        }
-        for j in (p + 1)..=bar_index {
-            if src[j] <= pv {
-                return None;
-            }
-        }
-        Some(pv)
-    }
-
-    pub fn crossover(a: &[f64], b: &[f64], i: usize) -> bool {
-        i > 0 && i < a.len() && i < b.len() && a[i] > b[i] && a[i - 1] <= b[i - 1]
-    }
-
-    pub fn crossunder(a: &[f64], b: &[f64], i: usize) -> bool {
-        i > 0 && i < a.len() && i < b.len() && a[i] < b[i] && a[i - 1] >= b[i - 1]
-    }
-
-    pub fn rising(src: &[f64], i: usize, len: usize) -> bool {
-        if len == 0 || i < len || i >= src.len() {
-            return false;
-        }
-        let cur = src[i];
-        cur.is_finite() && ((i - len)..i).all(|j| src[j].is_finite() && cur > src[j])
-    }
-
-    pub fn falling(src: &[f64], i: usize, len: usize) -> bool {
-        if len == 0 || i < len || i >= src.len() {
-            return false;
-        }
-        let cur = src[i];
-        cur.is_finite() && ((i - len)..i).all(|j| src[j].is_finite() && cur < src[j])
-    }
-
-    pub fn cum(src: &[f64]) -> Vec<f64> {
-        let mut out = Vec::with_capacity(src.len());
-        let mut acc = 0.0;
-        for &v in src {
-            if v.is_finite() {
-                acc += v;
-            }
-            out.push(acc);
-        }
-        out
-    }
-
-    pub fn change(src: &[f64], i: usize, len: usize) -> f64 {
-        if i >= len && i < src.len() {
-            src[i] - src[i - len]
-        } else {
-            f64::NAN
-        }
-    }
-
-    pub fn linreg(src: &[f64], period: usize, offset: usize) -> Vec<f64> {
-        let n = src.len();
-        let mut out = vec![f64::NAN; n];
-        if period < 2 || n < period {
-            return out;
-        }
-        let p = period as f64;
-        let sum_x = p * (p - 1.0) * 0.5;
-        let sum_xx = p * (p - 1.0) * (2.0 * p - 1.0) / 6.0;
-        let denom = p * sum_xx - sum_x * sum_x;
-        let eval_x = (period.saturating_sub(1 + offset)) as f64;
-        for i in (period - 1)..n {
-            let mut sum_y = 0.0;
-            let mut sum_xy = 0.0;
-            let mut ok = true;
-            for k in 0..period {
-                let y = src[i + 1 - period + k];
-                if !y.is_finite() {
-                    ok = false;
-                    break;
-                }
-                sum_y += y;
-                sum_xy += (k as f64) * y;
-            }
-            if ok && denom != 0.0 {
-                let slope = (p * sum_xy - sum_x * sum_y) / denom;
-                let intercept = (sum_y - slope * sum_x) / p;
-                out[i] = intercept + slope * eval_x;
-            }
-        }
-        out
-    }
-}
-
-#[allow(dead_code)]
-pub const fn rgba(hex_rgb: u32, alpha: u8) -> u32 {
-    ((hex_rgb & 0x00FF_FFFF) << 8) | (alpha as u32)
-}
-
-fn clear_scene_buf() {
-    LINE_COUNTER.store(0, Ordering::Relaxed);
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        buf.clear();
-    }
-}
-
-#[allow(dead_code)]
-pub fn draw_box(
-    x1_bar: f64,
-    top: f64,
-    x2_bar: f64,
-    bottom: f64,
-    border_rgba: u32,
-    fill_rgba: u32,
-    border_width: u8,
-) {
-    if !x1_bar.is_finite() || !x2_bar.is_finite() || !top.is_finite() || !bottom.is_finite() {
-        return;
-    }
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        if buf.len() + 42 > MAX_SCENE_BYTES {
-            return;
-        }
-        buf.push(OP_BOX);
-        buf.extend_from_slice(&x1_bar.to_le_bytes());
-        buf.extend_from_slice(&top.to_le_bytes());
-        buf.extend_from_slice(&x2_bar.to_le_bytes());
-        buf.extend_from_slice(&bottom.to_le_bytes());
-        buf.extend_from_slice(&border_rgba.to_le_bytes());
-        buf.extend_from_slice(&fill_rgba.to_le_bytes());
-        buf.push(border_width);
-    }
-}
-
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
-pub fn draw_box_text(
-    x1_bar: f64,
-    top: f64,
-    x2_bar: f64,
-    bottom: f64,
-    border_rgba: u32,
-    fill_rgba: u32,
-    border_width: u8,
-    border_style: u8,
-    text_rgba: u32,
-    text: &str,
-) {
-    if !x1_bar.is_finite() || !x2_bar.is_finite() || !top.is_finite() || !bottom.is_finite() {
-        return;
-    }
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(256);
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        if buf.len() + 49 + len > MAX_SCENE_BYTES {
-            return;
-        }
-        buf.push(OP_BOX_EX);
-        buf.extend_from_slice(&x1_bar.to_le_bytes());
-        buf.extend_from_slice(&top.to_le_bytes());
-        buf.extend_from_slice(&x2_bar.to_le_bytes());
-        buf.extend_from_slice(&bottom.to_le_bytes());
-        buf.extend_from_slice(&border_rgba.to_le_bytes());
-        buf.extend_from_slice(&fill_rgba.to_le_bytes());
-        buf.push(border_width);
-        buf.push(border_style);
-        buf.extend_from_slice(&text_rgba.to_le_bytes());
-        buf.extend_from_slice(&(len as u16).to_le_bytes());
-        buf.extend_from_slice(&bytes[..len]);
-    }
-}
-
-/// Draws a line/ray and returns its wave-local handle for use with `draw_line_fill`.
-#[allow(dead_code)]
-pub fn draw_line(
-    x1_bar: f64,
-    y1: f64,
-    x2_bar: f64,
-    y2: f64,
-    color_rgba: u32,
-    width: u8,
-    style: u8,
-    extend: u8,
-) -> u32 {
-    if !x1_bar.is_finite() || !y1.is_finite() || !x2_bar.is_finite() || !y2.is_finite() {
-        return u32::MAX;
-    }
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        if buf.len() + 40 > MAX_SCENE_BYTES {
-            return u32::MAX;
-        }
-        buf.push(OP_LINE);
-        buf.extend_from_slice(&x1_bar.to_le_bytes());
-        buf.extend_from_slice(&y1.to_le_bytes());
-        buf.extend_from_slice(&x2_bar.to_le_bytes());
-        buf.extend_from_slice(&y2.to_le_bytes());
-        buf.extend_from_slice(&color_rgba.to_le_bytes());
-        buf.push(width);
-        buf.push(style);
-        buf.push(extend);
-        return LINE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    }
-    u32::MAX
-}
-
-/// Shades the region between two lines returned by `draw_line` in the same wave.
-#[allow(dead_code)]
-pub fn draw_line_fill(first_line_handle: u32, second_line_handle: u32, color_rgba: u32) {
-    if first_line_handle == u32::MAX || second_line_handle == u32::MAX || first_line_handle == second_line_handle {
-        return;
-    }
-    if let Ok(mut buf) = SCENE_BUF.lock()
-        && buf.len() + 13 <= MAX_SCENE_BYTES
-    {
-        buf.push(OP_LINE_FILL);
-        buf.extend_from_slice(&first_line_handle.to_le_bytes());
-        buf.extend_from_slice(&second_line_handle.to_le_bytes());
-        buf.extend_from_slice(&color_rgba.to_le_bytes());
-    }
-}
-
-/// Overrides the color of one bar on output series `output_index` (`StudyPointStyle::PerPoint`).
-#[allow(dead_code)]
-pub fn set_plot_color(output_index: usize, bar_index: usize, color_rgba: u32) {
-    if let (Ok(out_u8), Ok(bar_u32)) = (u8::try_from(output_index), u32::try_from(bar_index))
-        && let Ok(mut buf) = SCENE_BUF.lock()
-        && buf.len() + 10 <= MAX_SCENE_BYTES
-    {
-        buf.push(OP_PLOT_COLOR);
-        buf.push(out_u8);
-        buf.extend_from_slice(&bar_u32.to_le_bytes());
-        buf.extend_from_slice(&color_rgba.to_le_bytes());
-    }
-}
-
-/// Plots a semantic marker/shape at `bar_index` (`LOC_ABOVE_BAR`, `LOC_BELOW_BAR`, or `LOC_ABSOLUTE`).
-#[allow(dead_code)]
-pub fn plot_shape(
-    bar_index: usize,
-    location: u8,
-    price: f64,
-    shape: u8,
-    color_rgba: u32,
-    text_rgba: u32,
-    text: &str,
-) {
-    let Ok(idx) = u32::try_from(bar_index) else {
-        return;
-    };
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(256);
-    if let Ok(mut buf) = SCENE_BUF.lock()
-        && buf.len() + 25 + len <= MAX_SCENE_BYTES
-    {
-        buf.push(OP_PLOT_SHAPE);
-        buf.extend_from_slice(&idx.to_le_bytes());
-        buf.push(location);
-        buf.extend_from_slice(&price.to_le_bytes());
-        buf.push(shape);
-        buf.extend_from_slice(&color_rgba.to_le_bytes());
-        buf.extend_from_slice(&text_rgba.to_le_bytes());
-        buf.extend_from_slice(&(len as u16).to_le_bytes());
-        buf.extend_from_slice(&bytes[..len]);
-    }
-}
-
-pub fn draw_polyline(xs_bars: &[f64], ys_prices: &[f64], color_rgba: u32, width: u8, closed: bool) {
-    let count = xs_bars.len().min(ys_prices.len()).min(512);
-    if count < 2 {
-        return;
-    }
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        let needed = 9 + count * 16;
-        if buf.len() + needed > MAX_SCENE_BYTES {
-            return;
-        }
-        buf.push(OP_POLYLINE);
-        buf.extend_from_slice(&(count as u16).to_le_bytes());
-        buf.extend_from_slice(&color_rgba.to_le_bytes());
-        buf.push(width);
-        buf.push(u8::from(closed));
-        for i in 0..count {
-            buf.extend_from_slice(&xs_bars[i].to_le_bytes());
-            buf.extend_from_slice(&ys_prices[i].to_le_bytes());
-        }
-    }
-}
-
-pub fn draw_label(
-    x_bar: f64,
-    y: f64,
-    text: &str,
-    bg_rgba: u32,
-    text_rgba: u32,
-    style: u8,
-) {
-    if !x_bar.is_finite() || !y.is_finite() {
-        return;
-    }
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(256);
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        if buf.len() + 28 + len > MAX_SCENE_BYTES {
-            return;
-        }
-        buf.push(OP_LABEL);
-        buf.extend_from_slice(&x_bar.to_le_bytes());
-        buf.extend_from_slice(&y.to_le_bytes());
-        buf.extend_from_slice(&bg_rgba.to_le_bytes());
-        buf.extend_from_slice(&text_rgba.to_le_bytes());
-        buf.push(style);
-        buf.extend_from_slice(&(len as u16).to_le_bytes());
-        buf.extend_from_slice(&bytes[..len]);
-    }
-}
-
-pub fn draw_table_cell(
-    position: u8,
-    cols: u16,
-    rows: u16,
-    col: u16,
-    row: u16,
-    text: &str,
-    text_rgba: u32,
-    bg_rgba: u32,
-    align: u8,
-) {
-    let bytes = text.as_bytes();
-    let len = bytes.len().min(256);
-    if let Ok(mut buf) = SCENE_BUF.lock() {
-        if buf.len() + 21 + len > MAX_SCENE_BYTES {
-            return;
-        }
-        buf.push(OP_TABLE_CELL);
-        buf.push(position);
-        buf.extend_from_slice(&cols.to_le_bytes());
-        buf.extend_from_slice(&rows.to_le_bytes());
-        buf.extend_from_slice(&col.to_le_bytes());
-        buf.extend_from_slice(&row.to_le_bytes());
-        buf.extend_from_slice(&text_rgba.to_le_bytes());
-        buf.extend_from_slice(&bg_rgba.to_le_bytes());
-        buf.push(align);
-        buf.extend_from_slice(&(len as u16).to_le_bytes());
-        buf.extend_from_slice(&bytes[..len]);
-    }
-}
-
-pub fn set_bar_color(bar_index: usize, color_rgba: u32) {
-    if let Ok(idx) = u32::try_from(bar_index)
-        && let Ok(mut buf) = SCENE_BUF.lock()
-        && buf.len() + 9 <= MAX_SCENE_BYTES
-    {
-        buf.push(OP_BAR_COLOR);
-        buf.extend_from_slice(&idx.to_le_bytes());
-        buf.extend_from_slice(&color_rgba.to_le_bytes());
-    }
-}
-
-pub fn set_bg_color(bar_index: usize, color_rgba: u32) {
-    if let Ok(idx) = u32::try_from(bar_index)
-        && let Ok(mut buf) = SCENE_BUF.lock()
-        && buf.len() + 9 <= MAX_SCENE_BYTES
-    {
-        buf.push(OP_BG_COLOR);
-        buf.extend_from_slice(&idx.to_le_bytes());
-        buf.extend_from_slice(&color_rgba.to_le_bytes());
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_set_param(index: u32, value: f64) {
-    if let Some(slot) = PARAMS.get(index as usize) {
-        slot.store(value.to_bits(), Ordering::Relaxed);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_set_str_param(index: u32, ptr: u32, len: u32) {
-    let idx = index as usize;
-    if idx >= 32 {
-        return;
-    }
-    if let Ok(mut table) = STR_PARAMS.lock() {
-        if table.len() <= idx {
-            table.resize_with(idx + 1, String::new);
-        }
-        table[idx].clear();
-        if ptr != 0 && len > 0 {
-            let clamped = (len as usize).min(256);
-            let bytes = unsafe { std::slice::from_raw_parts(ptr as usize as *const u8, clamped) };
-            table[idx].push_str(&String::from_utf8_lossy(bytes));
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_set_viewport(left: u32, right: u32) {
-    VIEWPORT_LEFT.store(left, Ordering::Relaxed);
-    VIEWPORT_RIGHT.store(right, Ordering::Relaxed);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_set_timestamps(ptr: u32, count: u32) {
-    if ptr == 0 || count == 0 {
-        if let Ok(mut ts) = TIMESTAMPS.lock() {
-            ts.clear();
-        }
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const i64, count as usize) };
-    if let Ok(mut ts) = TIMESTAMPS.lock() {
-        ts.clear();
-        ts.extend_from_slice(slice);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_set_meta(
-    timeframe_secs: u32,
-    price_scale: u32,
-    qty_scale: u32,
-    flags: u32,
-    symbol_ptr: u32,
-    symbol_len: u32,
-) {
-    META_TIMEFRAME_SECS.store(timeframe_secs, Ordering::Relaxed);
-    META_PRICE_SCALE.store(price_scale, Ordering::Relaxed);
-    META_QTY_SCALE.store(qty_scale, Ordering::Relaxed);
-    META_FLAGS.store(flags, Ordering::Relaxed);
-    if let Ok(mut sym) = META_SYMBOL.lock() {
-        sym.clear();
-        if symbol_ptr != 0 && symbol_len > 0 {
-            let len = (symbol_len as usize).min(64);
-            let bytes = unsafe { std::slice::from_raw_parts(symbol_ptr as usize as *const u8, len) };
-            sym.push_str(&String::from_utf8_lossy(bytes));
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_set_secondary(slot: u32, ptr: u32, bar_count: u32) {
-    let s = slot as usize;
-    let n = bar_count as usize;
-    if s >= 4 || ptr == 0 || n == 0 {
-        if s < 4 {
-            SECONDARY_LEN[s].store(0, Ordering::Relaxed);
-        }
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, n * 5) };
-    if let Ok(mut sec) = SECONDARY_DATA.lock() {
-        sec[s].clear();
-        sec[s].extend_from_slice(slice);
-        SECONDARY_LEN[s].store(bar_count, Ordering::Relaxed);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_set_order_flow(ptr: u32, bar_count: u32) {
-    let n = bar_count as usize;
-    if ptr == 0 || n == 0 {
-        ORDER_FLOW_LEN.store(0, Ordering::Relaxed);
-        return;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, n * 5) };
-    if let Ok(mut of) = ORDER_FLOW_DATA.lock() {
-        of.clear();
-        of.extend_from_slice(slice);
-        ORDER_FLOW_LEN.store(bar_count, Ordering::Relaxed);
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_scene_ptr() -> u32 {
-    SCENE_BUF.lock().map_or(0, |buf| buf.as_ptr() as u32)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_scene_len() -> u32 {
-    SCENE_BUF.lock().map_or(0, |buf| buf.len() as u32)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_abi_version() -> u32 {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_alloc(byte_len: u32) -> u32 {
-    let words = (byte_len as usize).div_ceil(std::mem::size_of::<f64>()).max(1);
-    let mut buf = Vec::<f64>::with_capacity(words);
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr as u32
-}
-"#;
-
-const WASM_MULTI_ENTRYPOINT: &str = r#"
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_calculate(bars_ptr: u32, bar_count: u32, out_ptr: u32) -> i32 {
-    aeris_study_calculate_multi(bars_ptr, bar_count, out_ptr, 1)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_calculate_multi(
-    bars_ptr: u32,
-    bar_count: u32,
-    out_ptr: u32,
-    output_count: u32,
-) -> i32 {
-    clear_scene_buf();
-    let n = bar_count as usize;
-    let count = (output_count as usize).clamp(1, 32);
-    if n == 0 {
-        return 0;
-    }
-    let base = bars_ptr as usize as *const f64;
-    let out_base = out_ptr as usize as *mut f64;
-    let (open, high, low, close, volume, flat_out) = unsafe {
-        (
-            std::slice::from_raw_parts(base, n),
-            std::slice::from_raw_parts(base.add(n), n),
-            std::slice::from_raw_parts(base.add(n * 2), n),
-            std::slice::from_raw_parts(base.add(n * 3), n),
-            std::slice::from_raw_parts(base.add(n * 4), n),
-            std::slice::from_raw_parts_mut(out_base, n * count),
-        )
-    };
-    let mut slices: Vec<&mut [f64]> = flat_out.chunks_exact_mut(n).collect();
-    user_study::calculate_multi(open, high, low, close, volume, &mut slices);
-    0
-}
-"#;
 
 fn source_uses_multi_output_entrypoint(source: &str) -> bool {
     source.lines().any(|line| {
@@ -3038,105 +2149,6 @@ fn source_uses_incremental_entrypoint(source: &str) -> bool {
         code.contains("fn on_bar")
     })
 }
-
-const WASM_INCREMENTAL_ENTRYPOINT: &str = r#"
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_on_bar(
-    bar_index: u32,
-    flags: u32,
-    open: f64,
-    high: f64,
-    low: f64,
-    close: f64,
-    volume: f64,
-    timestamp_ns: i64,
-    out_ptr: u32,
-    output_count: u32,
-) -> i32 {
-    if bar_index == 0 {
-        clear_scene_buf();
-    }
-    let idx = bar_index as usize;
-    if let Ok(mut ts) = TIMESTAMPS.lock() {
-        if ts.len() <= idx {
-            ts.resize(idx + 1, 0);
-        }
-        ts[idx] = timestamp_ns;
-    }
-    let count = (output_count as usize).clamp(1, 32);
-    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as usize as *mut f64, count) };
-    let is_new_bar = (flags & 1) != 0;
-    let is_confirmed = (flags & 2) != 0;
-    user_study::on_bar(idx, is_new_bar, is_confirmed, open, high, low, close, volume, out);
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_calculate(bars_ptr: u32, bar_count: u32, out_ptr: u32) -> i32 {
-    aeris_study_calculate_multi(bars_ptr, bar_count, out_ptr, 1)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_calculate_multi(
-    bars_ptr: u32,
-    bar_count: u32,
-    out_ptr: u32,
-    output_count: u32,
-) -> i32 {
-    clear_scene_buf();
-    let n = bar_count as usize;
-    let count = (output_count as usize).clamp(1, 32);
-    if n == 0 {
-        return 0;
-    }
-    let base = bars_ptr as usize as *const f64;
-    let out_base = out_ptr as usize as *mut f64;
-    let (open, high, low, close, volume, flat_out) = unsafe {
-        (
-            std::slice::from_raw_parts(base, n),
-            std::slice::from_raw_parts(base.add(n), n),
-            std::slice::from_raw_parts(base.add(n * 2), n),
-            std::slice::from_raw_parts(base.add(n * 3), n),
-            std::slice::from_raw_parts(base.add(n * 4), n),
-            std::slice::from_raw_parts_mut(out_base, n * count),
-        )
-    };
-    let mut row_out = vec![f64::NAN; count];
-    for i in 0..n {
-        row_out.fill(f64::NAN);
-        user_study::on_bar(i, true, true, open[i], high[i], low[i], close[i], volume[i], &mut row_out);
-        for c in 0..count {
-            flat_out[c * n + i] = row_out[c];
-        }
-    }
-    0
-}
-"#;
-
-const WASM_SINGLE_ENTRYPOINT: &str = r#"
-#[unsafe(no_mangle)]
-pub extern "C" fn aeris_study_calculate(bars_ptr: u32, bar_count: u32, out_ptr: u32) -> i32 {
-    clear_scene_buf();
-    let n = bar_count as usize;
-    if n == 0 {
-        return 0;
-    }
-    let base = bars_ptr as usize as *const f64;
-    let out_base = out_ptr as usize as *mut f64;
-    let (open, high, low, close, volume, out) = unsafe {
-        (
-            std::slice::from_raw_parts(base, n),
-            std::slice::from_raw_parts(base.add(n), n),
-            std::slice::from_raw_parts(base.add(n * 2), n),
-            std::slice::from_raw_parts(base.add(n * 3), n),
-            std::slice::from_raw_parts(base.add(n * 4), n),
-            std::slice::from_raw_parts_mut(out_base, n),
-        )
-    };
-    user_study::calculate(open, high, low, close, volume, out);
-    0
-}
-"#;
 
 #[derive(Deserialize)]
 struct RustcJsonDiagnostic {
@@ -3249,20 +2261,27 @@ fn sanitize_library_module_name(identifier: &str) -> String {
 }
 
 /// Formats Rust study source using `rustfmt` when available, falling back to deterministic
-/// indentation normalization when `rustfmt` is not installed.
+/// indentation & blank-line normalization when `rustfmt` is not installed.
 #[must_use]
 pub(crate) fn format_study_source(source: &str) -> String {
     use std::io::Write;
     use std::process::Stdio;
     if let Ok(mut child) = hidden_command(resolve_toolchain_binary("rustfmt"))
-        .args(["--edition", "2024", "--emit", "stdout"])
+        .args([
+            "--edition",
+            "2024",
+            "--config",
+            "max_width=100,tab_spaces=4",
+            "--emit",
+            "stdout",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(source.as_bytes());
+            drop(stdin.write_all(source.as_bytes()));
         }
         if let Ok(out) = child.wait_with_output()
             && out.status.success()
@@ -3274,14 +2293,23 @@ pub(crate) fn format_study_source(source: &str) -> String {
     }
     let mut depth: usize = 0;
     let mut out = String::with_capacity(source.len());
+    let mut prev_blank = false;
     for raw in source.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            out.push('\n');
+            if !prev_blank && !out.is_empty() {
+                out.push('\n');
+            }
+            prev_blank = true;
             continue;
         }
-        if trimmed.starts_with('}') || trimmed.starts_with("})") {
-            depth = depth.saturating_sub(1);
+        prev_blank = false;
+        let leading_closes = trimmed
+            .bytes()
+            .take_while(|b| matches!(b, b'}' | b')' | b']'))
+            .count();
+        if leading_closes > 0 {
+            depth = depth.saturating_sub(leading_closes);
         }
         for _ in 0..depth {
             out.push_str("    ");
@@ -3289,12 +2317,26 @@ pub(crate) fn format_study_source(source: &str) -> String {
         out.push_str(trimmed);
         out.push('\n');
         let code = trimmed.split("//").next().unwrap_or("");
-        let opens = code.bytes().filter(|&b| b == b'{').count();
-        let closes = code.bytes().filter(|&b| b == b'}').count();
-        let leading_close = usize::from(trimmed.starts_with('}') || trimmed.starts_with("})"));
-        depth = depth
-            .saturating_add(opens)
-            .saturating_sub(closes.saturating_sub(leading_close));
+        let mut opens = 0usize;
+        let mut closes = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        for b in code.bytes() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' if in_str => escaped = true,
+                b'"' => in_str = !in_str,
+                b'{' if !in_str => opens += 1,
+                b'}' if !in_str => closes += 1,
+                _ => {}
+            }
+        }
+        let trailing_closes =
+            closes.saturating_sub(trimmed.bytes().take_while(|b| *b == b'}').count());
+        depth = depth.saturating_add(opens).saturating_sub(trailing_closes);
     }
     out
 }
@@ -3314,6 +2356,7 @@ pub(crate) fn compile_study_source_to_wasm(
 
 /// Compiles user-authored Rust study source into a zero-authority WebAssembly module, resolving
 /// any `// @use: <lib_id>` library imports from `store`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn compile_study_source_to_wasm_with_store(
     source: &str,
     store: Option<&StudyProjectStore>,
@@ -3355,7 +2398,7 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
     let build_dir =
         std::env::temp_dir().join(format!("aeris_study_wasm_{}_{nonce}", std::process::id()));
     let cleanup = |dir: &Path| {
-        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(dir).ok();
     };
     if let Err(err) = fs::create_dir_all(&build_dir) {
         return Err(vec![StudyDiagnostic {
@@ -3380,7 +2423,9 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
                 line: 1,
                 column: 1,
                 code: Some("AERIS_LIB_UNAVAILABLE".to_string()),
-                message: format!("library import `@use: {lib_id}` requires an active project store"),
+                message: format!(
+                    "library import `@use: {lib_id}` requires an active project store"
+                ),
             }]);
         };
         let lib_src = match project_store.load_project_source(&lib_id) {
@@ -3413,12 +2458,16 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
                 message: format!("failed to stage library `{lib_id}`: {err}"),
             }]);
         }
-        lib_decls.push_str(&format!(
-            "#[forbid(unsafe_code)]\n#[allow(dead_code)]\npub mod {mod_name};\n"
-        ));
+        let _ = std::fmt::Write::write_fmt(
+            &mut lib_decls,
+            format_args!("#[forbid(unsafe_code)]\n#[allow(dead_code)]\npub mod {mod_name};\n"),
+        )
+        .ok();
     }
 
-    let harness_src = if source_uses_incremental_entrypoint(source) {
+    let harness_src = if source_uses_run_entrypoint(source) {
+        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_RUN_ENTRYPOINT}")
+    } else if source_uses_incremental_entrypoint(source) {
         format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_INCREMENTAL_ENTRYPOINT}")
     } else if source_uses_multi_output_entrypoint(source) {
         format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_MULTI_ENTRYPOINT}")
@@ -3519,6 +2568,7 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
 /// the compiled study inside `wasmi` against a deterministic offline market preview fixture
 /// without opening any provider session.
 #[must_use]
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub(crate) fn run_offline_preview_check(
     source: &str,
     preset: PreviewFixturePreset,
@@ -3531,6 +2581,40 @@ pub(crate) fn run_offline_preview_check(
             let preview_of = spec.requires_order_flow.then(|| {
                 aeris_study_sdk::wasm_runtime::aggregate_order_flow_columns(&fixture.bars, None)
             });
+            let preview_liq: Vec<aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns> =
+                if spec.requires_liquidations {
+                    let n = fixture.bars.len();
+                    (0..3usize)
+                        .map(|v_idx| {
+                            let scale = (v_idx + 1) as f64;
+                            aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns {
+                                venue_id: format!("venue_{v_idx}"),
+                                long_usd: (0..n)
+                                    .map(|i| {
+                                        if (i + v_idx) % 2 == 0 {
+                                            120_000.0 * scale * (1.0 + ((i % 7) as f64) * 0.5)
+                                        } else {
+                                            0.0
+                                        }
+                                    })
+                                    .collect(),
+                                short_usd: (0..n)
+                                    .map(|i| {
+                                        if (i + v_idx) % 3 != 0 {
+                                            160_000.0 * scale * (1.0 + ((i % 5) as f64) * 0.6)
+                                        } else {
+                                            0.0
+                                        }
+                                    })
+                                    .collect(),
+                                long_contracts: vec![2.0 * scale; n],
+                                short_contracts: vec![2.5 * scale; n],
+                            }
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
             let preview_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
                 timeframe_seconds: 60,
                 price_scale: fixture.bars.price_scale,
@@ -3540,17 +2624,20 @@ pub(crate) fn run_offline_preview_check(
                 is_new_bar: false,
                 symbol: "PREVIEW".to_string(),
             };
-            match artifact.compiled.execute_columnar_extended(
-                &fixture.bars,
-                spec.outputs.len(),
-                &[],
-                &[],
-                &[],
-                preview_of.as_ref(),
-                None,
-                &preview_meta,
-                limits,
-            ) {
+            match artifact
+                .compiled
+                .execute_columnar_extended_with_liquidations(
+                    &fixture.bars,
+                    spec.outputs.len(),
+                    &[],
+                    &[],
+                    &[],
+                    preview_of.as_ref(),
+                    &preview_liq,
+                    None,
+                    &preview_meta,
+                    limits,
+                ) {
                 Ok(result) => {
                     let primary = result.outputs.first().map_or(&[][..], Vec::as_slice);
                     let finite_count = primary.iter().filter(|v| v.is_some()).count();
@@ -3559,6 +2646,7 @@ pub(crate) fn run_offline_preview_check(
                         .rev()
                         .find_map(|v| *v)
                         .map_or_else(|| "NaN".to_string(), |v| format!("{v:.2}"));
+                    #[allow(clippy::cast_precision_loss)]
                     let elapsed_ms = (result.elapsed_micros as f64) / 1000.0;
                     let summary = format!(
                         "WASM Preview [{preset:?}]: {} series, {finite_count}/{} pts, last={last_label}, {elapsed_ms:.2}ms, fuel={}",
@@ -3765,7 +2853,8 @@ impl StudyBuildCoordinator {
                         *guard = Some(outcome);
                     }
                 }
-            });
+            })
+            .ok();
         job_id
     }
 
@@ -3797,7 +2886,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
         let store = StudyProjectStore::new(&root);
 
         let mut library = StudyProjectLibrary::new();
@@ -3847,7 +2936,7 @@ mod tests {
             .expect("deletes cleanly");
         let (after_delete, _) = store.load_library();
         assert!(after_delete.is_empty());
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -3861,7 +2950,10 @@ mod tests {
         assert_eq!(diagnostics[1].code.as_deref(), Some("AERIS_NO_UNSAFE"));
 
         let (_, clean_src) = StudyProjectTemplate::StatelessOverlay.scaffold("user.clean", "Clean");
-        assert!(validate_study_source_static(&clean_src).is_empty());
+        assert_eq!(
+            validate_study_source_static(&clean_src),
+            [] as [aeris_study_sdk::project::StudyDiagnostic; 0]
+        );
     }
 
     #[test]
@@ -3903,7 +2995,10 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         assert_eq!(outcome.job_id, job_id);
-        assert!(outcome.diagnostics.is_empty());
+        assert_eq!(
+            outcome.diagnostics,
+            [] as [aeris_study_sdk::project::StudyDiagnostic; 0]
+        );
         assert!(!outcome.cancelled);
         coordinator.cancel_active();
     }
@@ -3917,7 +3012,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
         let store = StudyProjectStore::new(&root);
         let cache_dir = root.join(PROJECTS_DIR_NAME).join(ARTIFACT_CACHE_DIR_NAME);
         fs::create_dir_all(&cache_dir).expect("cache dir");
@@ -3960,7 +3055,7 @@ mod tests {
         );
         assert!(telemetry.is_some());
 
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -3977,7 +3072,7 @@ mod tests {
             let artifact = compile_study_source_to_wasm(&src).unwrap_or_else(|diags| {
                 panic!("template {template:?} failed to compile: {diags:?}")
             });
-            assert!(!artifact.wasm_bytes.is_empty());
+            assert_ne!(artifact.wasm_bytes, [] as [u8; 0]);
             assert_eq!(artifact.artifact_sha256.len(), 64);
             let result = artifact
                 .compiled
@@ -3990,7 +3085,7 @@ mod tests {
         // Syntax/type error produces structured rustc JSON diagnostic with exact line number.
         let broken = "pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], _c: &[f64], _v: &[f64], out: &mut [f64]) {\n    out[0] = \"not_a_float\";\n}\n";
         let diags = compile_study_source_to_wasm(broken).expect_err("type error must fail");
-        assert!(!diags.is_empty());
+        assert_ne!(diags, [] as [aeris_study_sdk::project::StudyDiagnostic; 0]);
         assert_eq!(diags[0].line, 2);
         assert_eq!(diags[0].code.as_deref(), Some("E0308"));
 
@@ -4107,7 +3202,7 @@ pub fn calculate(
 }
 "#;
         let spec = parse_study_source_spec(source, "Phase2");
-        assert_eq!(spec.inputs.len(), 6);
+        assert_eq!(spec.inputs.len(), 7);
         assert!(spec.uses_per_point_colors);
         assert_eq!(spec.outputs[0].plot, StudyPlotKind::Area);
         assert_eq!(spec.inputs[0].presentation.group.as_deref(), Some("Core"));
@@ -4126,7 +3221,7 @@ pub fn calculate(
 
     #[test]
     fn phase_3_mtf_multi_symbol_and_order_flow_compile_and_execute_in_wasm() {
-        let source = r#"
+        let source = r"
 // @pane: separate
 // @request_tf: htf | 15m | confirmed | carry
 // @request_symbol: bench | SPY | 1D
@@ -4153,7 +3248,7 @@ pub fn calculate_multi(
     let cvd = super::of::cvd(n);
     outs[1].copy_from_slice(&cvd);
 }
-"#;
+";
         let spec = parse_study_source_spec(source, "Phase3");
         assert_eq!(spec.secondary_requests.len(), 2);
         assert_eq!(spec.secondary_requests[0].alias, "htf");
@@ -4176,6 +3271,7 @@ pub fn calculate_multi(
             delta: vec![20.0; n],
             trade_count: vec![5.0; n],
             poc: vec![101.0; n],
+            ..Default::default()
         };
         let result = artifact
             .compiled
@@ -4200,7 +3296,7 @@ pub fn calculate_multi(
 
     #[test]
     fn phase_4_incremental_on_bar_beats_full_recompute_by_10x_and_survives_5000_ticks() {
-        let source = r#"
+        let source = r"
 // @pane: price
 // @output: ema | Fast Incremental EMA | line | #38bdf8
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4232,7 +3328,7 @@ pub fn on_bar(
     EMA_STATE.store(next.to_bits(), Ordering::Relaxed);
     out[0] = next;
 }
-"#;
+";
         let artifact = compile_study_source_to_wasm(source).expect("incremental study compiles");
         assert!(artifact.compiled.supports_incremental());
 
@@ -4253,7 +3349,18 @@ pub fn on_bar(
             .expect("incremental instance initializes");
 
         let (vals, tick_fuel) = inst
-            .step_bar(1_000, true, true, 150.0, 152.0, 149.0, 151.0, 100.0, 999_000_000_000, 1)
+            .step_bar(
+                1_000,
+                true,
+                true,
+                150.0,
+                152.0,
+                149.0,
+                151.0,
+                100.0,
+                999_000_000_000,
+                1,
+            )
             .expect("single incremental tick succeeds");
         assert!(vals[0].is_some());
         assert!(
@@ -4264,10 +3371,21 @@ pub fn on_bar(
         );
 
         // 5,000-tick soak test inside the same persistent store (bounded memory & fuel reset)
-        for tick in 0..5_000usize {
-            let price = 150.0 + (tick as f64) * 0.01;
+        for tick in 0..5_000_u32 {
+            let price = 150.0 + f64::from(tick) * 0.01;
             let (out, _) = inst
-                .step_bar(1_000 + tick, true, true, price, price + 1.0, price - 1.0, price, 50.0, 1_000_000_000_000 + (tick as i64) * 60_000_000_000, 1)
+                .step_bar(
+                    1_000 + tick as usize,
+                    true,
+                    true,
+                    price,
+                    price + 1.0,
+                    price - 1.0,
+                    price,
+                    50.0,
+                    1_000_000_000_000 + i64::from(tick) * 60_000_000_000,
+                    1,
+                )
                 .expect("soak tick must succeed without memory growth or fuel leak");
             assert!(out[0].is_some());
         }
@@ -4312,8 +3430,14 @@ pub fn calculate_multi(
             .strategy_report
             .expect("strategy_report must be populated");
         assert_eq!(report.total_trades, 2);
-        assert!(report.net_profit > 0.0, "uptrend longs should profit: {report:?}");
-        assert!(telemetry.scene_object_count >= 4, "expected entry/exit chart markers");
+        assert!(
+            report.net_profit > 0.0,
+            "uptrend longs should profit: {report:?}"
+        );
+        assert!(
+            telemetry.scene_object_count >= 4,
+            "expected entry/exit chart markers"
+        );
     }
 
     #[test]
@@ -4325,7 +3449,7 @@ pub fn calculate_multi(
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
         let store = StudyProjectStore::new(&root);
 
         // 1. Create a reusable library project `user.math_lib`
@@ -4348,7 +3472,7 @@ pub fn calculate_multi(
             .expect("saves library");
 
         // 2. Compile a consumer study importing `// @use: user.math_lib`
-        let consumer = r#"
+        let consumer = r"
 // @use: user.math_lib
 // @pane: price
 pub fn calculate(_o: &[f64], high: &[f64], low: &[f64], _c: &[f64], _v: &[f64], out: &mut [f64]) {
@@ -4356,7 +3480,7 @@ pub fn calculate(_o: &[f64], high: &[f64], low: &[f64], _c: &[f64], _v: &[f64], 
         out[i] = super::math_lib::midpoint(high[i], low[i]);
     }
 }
-"#;
+";
         let artifact = compile_study_source_to_wasm_with_store(consumer, Some(&store))
             .expect("consumer study with @use library compiles");
         let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 10, 60);
@@ -4385,7 +3509,7 @@ pub fn calculate(_o: &[f64], high: &[f64], low: &[f64], _c: &[f64], _v: &[f64], 
         let formatted = format_study_source(ugly);
         assert!(formatted.contains("    let x = 1;"));
 
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
     }
 
     #[test]
@@ -4398,7 +3522,7 @@ pub fn calculate(_o: &[f64], high: &[f64], low: &[f64], _c: &[f64], _v: &[f64], 
                 StudyProjectTemplate::StatelessOverlay,
             )
             .expect("creates project");
-        let src = r#"
+        let src = r"
 // @author: Aeris Quant
 // @description: Momentum scanner using built-in RSI
 // @tags: momentum, rsi, scanner
@@ -4406,7 +3530,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
     let rsi = super::ta::rsi(close, 14);
     out.copy_from_slice(&rsi);
 }
-"#;
+";
         library
             .update_source("user.momentum_scan", src.to_string())
             .expect("updates source");
@@ -4459,7 +3583,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
         let store = StudyProjectStore::new(&root);
 
         let mut library = StudyProjectLibrary::new();
@@ -4517,7 +3641,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
             definition_version: 1,
         };
         let restored = restarted_store
-            .restore_wasm_study_registration(&persisted, &series)
+            .restore_wasm_study_registration_with_telemetry(&persisted, &series, None)
             .expect("restores wasm study registration after restart");
         assert_eq!(restored.definition.identifier, "user.restart_ema");
         assert!(restored.program.dynamic_calculate.is_some());
@@ -4537,12 +3661,12 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
             "1,000-bar wasm execution too slow: {exec_elapsed:?}"
         );
 
-        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root).ok();
     }
 
     #[test]
     fn separate_pane_and_plot_directives_parse_and_compile_advanced_oscillator() {
-        let src = r#"
+        let src = r"
 // @pane: separate
 // @plot: histogram
 pub fn calculate(
@@ -4597,7 +3721,7 @@ pub fn calculate(
         out[i] = intercept + slope * (lf - 1.0);
     }
 }
-"#;
+";
         let spec = parse_study_source_spec(src, "Squeeze");
         assert_eq!(spec.pane, StudyPaneTarget::Dedicated { group: 0 });
         assert_eq!(spec.outputs.len(), 1);
@@ -4615,10 +3739,11 @@ pub fn calculate(
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn multi_output_median_atr_bands_and_fills_compile_and_execute() {
         let hash = "#";
         let src = format!(
-            r#"
+            r"
 // @pane: price
 // @width: 2
 // @input: length | int | 3 | Median Length
@@ -4705,12 +3830,12 @@ pub fn calculate_multi(
         }}
     }}
 }}
-"#
+"
         );
         let spec = parse_study_source_spec(&src, "Median");
         assert_eq!(spec.pane, StudyPaneTarget::Price);
         assert_eq!(spec.line_width, 2);
-        assert_eq!(spec.inputs.len(), 3);
+        assert_eq!(spec.inputs.len(), 4);
         assert_eq!(spec.inputs[0].identifier, "length");
         assert_eq!(spec.inputs[1].identifier, "atr_length");
         assert_eq!(spec.inputs[2].identifier, "atr_mult");
@@ -4820,5 +3945,1108 @@ pub fn calculate(
             "scene study must emit binary scene commands"
         );
         assert!(res.scene_bytes.len() > 24 * 40);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_multi_exchange_stacked_liquidations_compiles_and_stacks_cleanly() {
+        let src = r#"
+// @pane: separate
+// @format: usd
+// @require: liquidations
+// @input: min_usd | float | 0.0 | Minimum Bar Filter ($) | min=0.0 | step=1000.0 | group=Filters
+// @input: unit_mode | choice | USD | Display Unit | options=USD,Contracts | group=Display
+// @input: polarity | choice | Shorts Above | Polarity | options=Shorts Above,Longs Above | group=Display
+// @output: v1_pos | Venue 1 (+) | histogram | #2563FF
+// @output: v2_pos | Venue 2 (+) | histogram | #D946EF
+// @output: v3_pos | Venue 3 (+) | histogram | #14C8D8
+// @output: v1_neg | Venue 1 (-) | histogram | #1D4ED8
+// @output: v2_neg | Venue 2 (-) | histogram | #7E22CE
+// @output: v3_neg | Venue 3 (-) | histogram | #0E7C86
+// @output: zero | Zero | line | #94A3B838
+
+pub fn calculate_multi(
+    _open: &[f64],
+    _high: &[f64],
+    _low: &[f64],
+    close: &[f64],
+    _volume: &[f64],
+    out: &mut [&mut [f64]],
+) {
+    let n = close.len();
+    if out.len() < 7 || n == 0 {
+        return;
+    }
+    let min_filter = super::param(0, 0.0).max(0.0);
+    let use_contracts = super::param_str(1, "USD").eq_ignore_ascii_case("Contracts");
+    let longs_above = super::param_str(2, "Shorts Above").eq_ignore_ascii_case("Longs Above");
+    let v_count = super::liq::venue_count();
+
+    for i in 0..n {
+        out[6][i] = 0.0;
+        let read_pair = |slot: usize| -> (f64, f64) {
+            if slot >= v_count {
+                return (0.0, 0.0);
+            }
+            let (l, s) = if use_contracts {
+                (
+                    super::liq::venue_long_contracts(slot, i),
+                    super::liq::venue_short_contracts(slot, i),
+                )
+            } else {
+                (
+                    super::liq::venue_long_usd(slot, i),
+                    super::liq::venue_short_usd(slot, i),
+                )
+            };
+            if longs_above { (l, s) } else { (s, l) }
+        };
+
+        let (mut p0, mut n0) = read_pair(0);
+        let (p1, n1) = read_pair(1);
+        let (p2, n2) = read_pair(2);
+        for extra in 3..v_count {
+            let (ep, en) = read_pair(extra);
+            p0 += ep;
+            n0 += en;
+        }
+
+        let total_pos = p0 + p1 + p2;
+        let total_neg = n0 + n1 + n2;
+
+        if total_pos >= min_filter && total_pos > 0.0 {
+            out[0][i] = if p0 > 0.0 { p2 + p1 + p0 } else { f64::NAN };
+            out[1][i] = if p1 > 0.0 { p2 + p1 } else { f64::NAN };
+            out[2][i] = if p2 > 0.0 { p2 } else { f64::NAN };
+        } else {
+            out[0][i] = f64::NAN;
+            out[1][i] = f64::NAN;
+            out[2][i] = f64::NAN;
+        }
+
+        if total_neg >= min_filter && total_neg > 0.0 {
+            out[3][i] = if n0 > 0.0 { -(n2 + n1 + n0) } else { f64::NAN };
+            out[4][i] = if n1 > 0.0 { -(n2 + n1) } else { f64::NAN };
+            out[5][i] = if n2 > 0.0 { -n2 } else { f64::NAN };
+        } else {
+            out[3][i] = f64::NAN;
+            out[4][i] = f64::NAN;
+            out[5][i] = f64::NAN;
+        }
+    }
+}
+"#;
+        let spec = parse_study_source_spec(src, "Stacked Liquidations");
+        assert_eq!(spec.pane, StudyPaneTarget::Dedicated { group: 0 });
+        assert_eq!(
+            spec.value_format,
+            aeris_chart_integration::ChartStudyValueFormat::UsdCompact
+        );
+        assert!(spec.requires_liquidations);
+        assert_eq!(spec.outputs.len(), 7);
+
+        let artifact = compile_study_source_to_wasm(src).expect("liquidations study compiles");
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::RangeBound, 4, 60);
+        let liq = vec![
+            aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns {
+                venue_id: "v_top".to_string(),
+                long_usd: vec![1_000_000.0, 2_000_000.0, 0.0, 0.0],
+                short_usd: vec![3_000_000.0, 0.0, 5_000_000.0, 0.0],
+                long_contracts: vec![10.0; 4],
+                short_contracts: vec![20.0; 4],
+            },
+            aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns {
+                venue_id: "v_mid".to_string(),
+                long_usd: vec![500_000.0, 0.0, 400_000.0, 0.0],
+                short_usd: vec![1_500_000.0, 800_000.0, 0.0, 0.0],
+                long_contracts: vec![5.0; 4],
+                short_contracts: vec![8.0; 4],
+            },
+            aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns {
+                venue_id: "v_base".to_string(),
+                long_usd: vec![250_000.0, 100_000.0, 0.0, 0.0],
+                short_usd: vec![500_000.0, 200_000.0, 1_000_000.0, 0.0],
+                long_contracts: vec![2.5; 4],
+                short_contracts: vec![5.0; 4],
+            },
+        ];
+        let meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            timeframe_seconds: 60,
+            price_scale: 2,
+            quantity_scale: 4,
+            is_realtime: false,
+            is_confirmed_bar: true,
+            is_new_bar: false,
+            symbol: "BTC".to_string(),
+        };
+        let res = artifact
+            .compiled
+            .execute_columnar_extended_with_liquidations(
+                &fixture.bars,
+                7,
+                &[],
+                &[],
+                &[],
+                None,
+                &liq,
+                None,
+                &meta,
+                StudySandboxLimits::default(),
+            )
+            .expect("stacked liquidations executes in wasmi");
+
+        // Bar 0: all 3 venues active above & below 0 -> cumulative stack [5.0M, 2.0M, 0.5M] and [-1.75M, -0.75M, -0.25M]
+        assert_eq!(res.outputs[0][0], Some(5_000_000.0));
+        assert_eq!(res.outputs[1][0], Some(2_000_000.0));
+        assert_eq!(res.outputs[2][0], Some(500_000.0));
+        assert_eq!(res.outputs[3][0], Some(-1_750_000.0));
+        assert_eq!(res.outputs[4][0], Some(-750_000.0));
+        assert_eq!(res.outputs[5][0], Some(-250_000.0));
+        assert_eq!(res.outputs[6][0], Some(0.0));
+
+        // Bar 1: v_top short == 0 -> out[0][1] must be None (no phantom cap), while out[1][1] = 1.0M, out[2][1] = 0.2M
+        assert_eq!(res.outputs[0][1], None);
+        assert_eq!(res.outputs[1][1], Some(1_000_000.0));
+        assert_eq!(res.outputs[2][1], Some(200_000.0));
+
+        // Bar 2: v_mid short == 0 while v_top = 5M & v_base = 1M -> out[0][2] = 6M, out[1][2] = None, out[2][2] = 1M
+        assert_eq!(res.outputs[0][2], Some(6_000_000.0));
+        assert_eq!(res.outputs[1][2], None);
+        assert_eq!(res.outputs[2][2], Some(1_000_000.0));
+
+        // Bar 3: zero liquidations -> all 6 histogram outputs None, zero baseline stays 0.0
+        for layer in 0..6 {
+            assert_eq!(res.outputs[layer][3], None);
+        }
+        assert_eq!(res.outputs[6][3], Some(0.0));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wasm_chart_pattern_scanner_compiles_and_emits_main_chart_scene() {
+        let src = r#"
+// @pane: price
+// @input: pivot_len | int | 5 | Swing Pivot Length | min=2 | max=20 | group=Detection
+// @input: max_patterns | int | 6 | Max Recent Patterns | min=1 | max=16 | group=Detection
+// @input: pole_atr | float | 1.8 | Min Flagpole (ATR x) | min=0.8 | max=6.0 | step=0.2 | group=Detection
+// @input: show_flags | bool | true | Flags & Pennants | group=Patterns
+// @input: show_wedges | bool | true | Wedges & Triangles | group=Patterns
+// @input: show_reversals | bool | true | H&S & Double Top/Bot | group=Patterns
+// @input: show_channels | bool | true | Parallel Channels | group=Patterns
+// @input: show_targets | bool | true | Measured Targets | group=Display
+// @input: show_zigzag | bool | false | Show Swing ZigZag | group=Display
+// @input: show_table | bool | true | Show Scanner Table | group=Display
+// @output: bull_upper | Bullish Upper | line | #10B981CC
+// @output: bull_lower | Bullish Lower | line | #10B981CC
+// @output: bear_upper | Bearish Upper | line | #F43F5ECC
+// @output: bear_lower | Bearish Lower | line | #F43F5ECC
+// @output: neut_upper | Neutral Upper | line | #3B82F6CC
+// @output: neut_lower | Neutral Lower | line | #3B82F6CC
+// @output: zigzag | Swing ZigZag | line | #94A3B855
+// @fill: 0, 1 | #10B98122
+// @fill: 2, 3 | #F43F5E22
+// @fill: 4, 5 | #3B82F61E
+
+#[derive(Clone, Copy)]
+struct Swing {
+    idx: usize,
+    price: f64,
+    is_high: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DetectedPattern {
+    name: &'static str,
+    bias: i8, // 1 = Bullish, -1 = Bearish, 0 = Neutral
+    priority: u8,
+    start_idx: usize,
+    end_idx: usize,
+    u_x1: usize,
+    u_y1: f64,
+    u_x2: usize,
+    u_y2: f64,
+    l_x1: usize,
+    l_y1: f64,
+    l_x2: usize,
+    l_y2: f64,
+    pole_x: Option<usize>,
+    pole_y: f64,
+    height: f64,
+}
+
+fn line_at(x1: usize, y1: f64, x2: usize, y2: f64, x: f64) -> f64 {
+    if x2 == x1 {
+        return y2;
+    }
+    let slope = (y2 - y1) / ((x2 as f64) - (x1 as f64));
+    y1 + slope * (x - (x1 as f64))
+}
+
+pub fn calculate_multi(
+    _open: &[f64],
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    _volume: &[f64],
+    out: &mut [&mut [f64]],
+) {
+    let n = close.len();
+    if out.len() < 7 || n < 20 {
+        return;
+    }
+    for s in out.iter_mut() {
+        s.fill(f64::NAN);
+    }
+
+    let pivot_len = (super::param_int(0, 5) as usize).clamp(2, 20);
+    let max_patterns = (super::param_int(1, 6) as usize).clamp(1, 16);
+    let pole_atr = super::param(2, 1.8).clamp(0.8, 6.0);
+    let show_flags = super::param_bool(3, true);
+    let show_wedges = super::param_bool(4, true);
+    let show_reversals = super::param_bool(5, true);
+    let show_channels = super::param_bool(6, true);
+    let show_targets = super::param_bool(7, true);
+    let show_zigzag = super::param_bool(8, false);
+    let show_table = super::param_bool(9, true);
+
+    let atr_raw = super::ta::atr(high, low, close, 14);
+    let atr_at = |idx: usize| -> f64 {
+        let v = atr_raw[idx];
+        if v.is_finite() && v > 0.0 {
+            v
+        } else {
+            (close[idx].abs() * 0.008).max(1e-6)
+        }
+    };
+
+    // 1. Build strictly alternating ZigZag swings
+    let mut swings: Vec<Swing> = Vec::with_capacity(128);
+    for i in (pivot_len * 2)..n {
+        let ph = super::ta::pivothigh(high, i, pivot_len, pivot_len);
+        let pl = super::ta::pivotlow(low, i, pivot_len, pivot_len);
+        let p_idx = i - pivot_len;
+
+        if let Some(hp) = ph {
+            if let Some(last) = swings.last_mut() {
+                if last.is_high {
+                    if hp >= last.price {
+                        *last = Swing { idx: p_idx, price: hp, is_high: true };
+                    }
+                } else if hp - last.price >= 0.25 * atr_at(p_idx) {
+                    swings.push(Swing { idx: p_idx, price: hp, is_high: true });
+                }
+            } else {
+                swings.push(Swing { idx: p_idx, price: hp, is_high: true });
+            }
+        }
+        if let Some(lp) = pl {
+            if let Some(last) = swings.last_mut() {
+                if !last.is_high {
+                    if lp <= last.price {
+                        *last = Swing { idx: p_idx, price: lp, is_high: false };
+                    }
+                } else if last.price - lp >= 0.25 * atr_at(p_idx) {
+                    swings.push(Swing { idx: p_idx, price: lp, is_high: false });
+                }
+            } else {
+                swings.push(Swing { idx: p_idx, price: lp, is_high: false });
+            }
+        }
+    }
+
+    if show_zigzag && swings.len() >= 2 {
+        for w in swings.windows(2) {
+            let a = w[0];
+            let b = w[1];
+            let span = b.idx.saturating_sub(a.idx).max(1);
+            for k in a.idx..=b.idx {
+                let t = ((k - a.idx) as f64) / (span as f64);
+                out[6][k] = a.price + (b.price - a.price) * t;
+            }
+        }
+    }
+
+    // 2. Scan structural patterns across alternating swings
+    let mut candidates: Vec<DetectedPattern> = Vec::new();
+    let sc = swings.len();
+
+    // 2A. 5-swing Head & Shoulders / Inverse Head & Shoulders
+    if show_reversals && sc >= 5 {
+        for m in 4..sc {
+            let s0 = swings[m - 4];
+            let s1 = swings[m - 3];
+            let s2 = swings[m - 2];
+            let s3 = swings[m - 1];
+            let s4 = swings[m];
+            let span = s4.idx.saturating_sub(s0.idx);
+            if !(8..=120).contains(&span) {
+                continue;
+            }
+            let atr = atr_at(s2.idx);
+            if s0.is_high && !s1.is_high && s2.is_high && !s3.is_high && s4.is_high {
+                // Bearish Head & Shoulders: s0=LS, s2=HEAD, s4=RS, Neckline=(s1, s3)
+                let head_prom = s2.price - s0.price.max(s4.price);
+                let sh_diff = (s0.price - s4.price).abs();
+                if head_prom >= 0.35 * atr && sh_diff <= 1.25 * atr {
+                    let neck_mid = 0.5 * (s1.price + s3.price);
+                    let h = (s2.price - neck_mid).max(atr);
+                    candidates.push(DetectedPattern {
+                        name: "HEAD & SHOULDERS",
+                        bias: -1,
+                        priority: 5,
+                        start_idx: s0.idx,
+                        end_idx: s4.idx,
+                        u_x1: s0.idx,
+                        u_y1: s0.price,
+                        u_x2: s4.idx,
+                        u_y2: s4.price,
+                        l_x1: s1.idx,
+                        l_y1: s1.price,
+                        l_x2: s3.idx,
+                        l_y2: s3.price,
+                        pole_x: Some(s2.idx),
+                        pole_y: s2.price,
+                        height: h,
+                    });
+                }
+            } else if !s0.is_high && s1.is_high && !s2.is_high && s3.is_high && !s4.is_high {
+                // Inverse Head & Shoulders: s0=LS, s2=HEAD, s4=RS, Neckline=(s1, s3)
+                let head_prom = s0.price.min(s4.price) - s2.price;
+                let sh_diff = (s0.price - s4.price).abs();
+                if head_prom >= 0.35 * atr && sh_diff <= 1.25 * atr {
+                    let neck_mid = 0.5 * (s1.price + s3.price);
+                    let h = (neck_mid - s2.price).max(atr);
+                    candidates.push(DetectedPattern {
+                        name: "INV H&S",
+                        bias: 1,
+                        priority: 5,
+                        start_idx: s0.idx,
+                        end_idx: s4.idx,
+                        u_x1: s1.idx,
+                        u_y1: s1.price,
+                        u_x2: s3.idx,
+                        u_y2: s3.price,
+                        l_x1: s0.idx,
+                        l_y1: s0.price,
+                        l_x2: s4.idx,
+                        l_y2: s4.price,
+                        pole_x: Some(s2.idx),
+                        pole_y: s2.price,
+                        height: h,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2B. 3-swing Double Top & Double Bottom
+    if show_reversals && sc >= 3 {
+        for m in 2..sc {
+            let s0 = swings[m - 2];
+            let s1 = swings[m - 1];
+            let s2 = swings[m];
+            let span = s2.idx.saturating_sub(s0.idx);
+            if !(6..=80).contains(&span) {
+                continue;
+            }
+            let atr = atr_at(s2.idx);
+            if s0.is_high && !s1.is_high && s2.is_high {
+                let top_diff = (s2.price - s0.price).abs();
+                let depth = s0.price.min(s2.price) - s1.price;
+                if top_diff <= 0.42 * atr && depth >= 1.15 * atr {
+                    candidates.push(DetectedPattern {
+                        name: "DOUBLE TOP",
+                        bias: -1,
+                        priority: 3,
+                        start_idx: s0.idx,
+                        end_idx: s2.idx,
+                        u_x1: s0.idx,
+                        u_y1: s0.price,
+                        u_x2: s2.idx,
+                        u_y2: s2.price,
+                        l_x1: s0.idx,
+                        l_y1: s1.price,
+                        l_x2: s2.idx,
+                        l_y2: s1.price,
+                        pole_x: None,
+                        pole_y: 0.0,
+                        height: depth,
+                    });
+                }
+            } else if !s0.is_high && s1.is_high && !s2.is_high {
+                let bot_diff = (s2.price - s0.price).abs();
+                let bounce = s1.price - s0.price.max(s2.price);
+                if bot_diff <= 0.42 * atr && bounce >= 1.15 * atr {
+                    candidates.push(DetectedPattern {
+                        name: "DOUBLE BOTTOM",
+                        bias: 1,
+                        priority: 3,
+                        start_idx: s0.idx,
+                        end_idx: s2.idx,
+                        u_x1: s0.idx,
+                        u_y1: s1.price,
+                        u_x2: s2.idx,
+                        u_y2: s1.price,
+                        l_x1: s0.idx,
+                        l_y1: s0.price,
+                        l_x2: s2.idx,
+                        l_y2: s2.price,
+                        pole_x: None,
+                        pole_y: 0.0,
+                        height: bounce,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2C. 4-swing Flags, Pennants, Wedges, Triangles & Channels
+    if sc >= 4 {
+        for m in 3..sc {
+            let a = swings[m - 3];
+            let b = swings[m - 2];
+            let c = swings[m - 1];
+            let d = swings[m];
+            let span = d.idx.saturating_sub(a.idx);
+            if !(5..=95).contains(&span) {
+                continue;
+            }
+            let atr = atr_at(d.idx);
+            let (h1, h2, l1, l2) = if a.is_high {
+                (a, c, b, d)
+            } else {
+                (b, d, a, c)
+            };
+            if h2.idx <= h1.idx || l2.idx <= l1.idx {
+                continue;
+            }
+            let u_diff = h2.price - h1.price;
+            let l_diff = l2.price - l1.price;
+            let width_start = (h1.price - l1.price).abs();
+            let width_end = (h2.price - l2.price).abs();
+            if width_start < 0.5 * atr {
+                continue;
+            }
+
+            // Check Bull Flag / Bull Pennant (when `a` is High after an impulsive rally)
+            let mut matched_flag = false;
+            if show_flags && a.is_high && span <= 45 {
+                let lookback = a.idx.saturating_sub(18);
+                let mut p_idx = lookback;
+                let mut p_low = low[lookback];
+                for k in lookback..a.idx {
+                    if low[k] < p_low {
+                        p_low = low[k];
+                        p_idx = k;
+                    }
+                }
+                let pole_h = a.price - p_low;
+                let min_flag_low = l1.price.min(l2.price);
+                let retrace = a.price - min_flag_low;
+                if a.idx > p_idx + 1
+                    && pole_h >= pole_atr * atr
+                    && retrace <= 0.62 * pole_h
+                    && h2.price <= h1.price + 0.15 * atr
+                {
+                    if l_diff <= 0.12 * atr && l2.price <= l1.price + 0.12 * atr {
+                        candidates.push(DetectedPattern {
+                            name: "BULL FLAG",
+                            bias: 1,
+                            priority: 6,
+                            start_idx: a.idx,
+                            end_idx: d.idx,
+                            u_x1: h1.idx,
+                            u_y1: h1.price,
+                            u_x2: h2.idx,
+                            u_y2: h2.price,
+                            l_x1: l1.idx,
+                            l_y1: l1.price,
+                            l_x2: l2.idx,
+                            l_y2: l2.price,
+                            pole_x: Some(p_idx),
+                            pole_y: p_low,
+                            height: pole_h,
+                        });
+                        matched_flag = true;
+                    } else if l_diff > 0.12 * atr && width_end < width_start * 0.85 {
+                        candidates.push(DetectedPattern {
+                            name: "BULL PENNANT",
+                            bias: 1,
+                            priority: 6,
+                            start_idx: a.idx,
+                            end_idx: d.idx,
+                            u_x1: h1.idx,
+                            u_y1: h1.price,
+                            u_x2: h2.idx,
+                            u_y2: h2.price,
+                            l_x1: l1.idx,
+                            l_y1: l1.price,
+                            l_x2: l2.idx,
+                            l_y2: l2.price,
+                            pole_x: Some(p_idx),
+                            pole_y: p_low,
+                            height: pole_h,
+                        });
+                        matched_flag = true;
+                    }
+                }
+            }
+
+            // Check Bear Flag / Bear Pennant (when `a` is Low after an impulsive drop)
+            if show_flags && !matched_flag && !a.is_high && span <= 45 {
+                let lookback = a.idx.saturating_sub(18);
+                let mut p_idx = lookback;
+                let mut p_high = high[lookback];
+                for k in lookback..a.idx {
+                    if high[k] > p_high {
+                        p_high = high[k];
+                        p_idx = k;
+                    }
+                }
+                let pole_h = p_high - a.price;
+                let max_flag_high = h1.price.max(h2.price);
+                let retrace = max_flag_high - a.price;
+                if a.idx > p_idx + 1
+                    && pole_h >= pole_atr * atr
+                    && retrace <= 0.62 * pole_h
+                    && l2.price >= l1.price - 0.15 * atr
+                {
+                    if u_diff >= -0.12 * atr && h2.price >= h1.price - 0.12 * atr {
+                        candidates.push(DetectedPattern {
+                            name: "BEAR FLAG",
+                            bias: -1,
+                            priority: 6,
+                            start_idx: a.idx,
+                            end_idx: d.idx,
+                            u_x1: h1.idx,
+                            u_y1: h1.price,
+                            u_x2: h2.idx,
+                            u_y2: h2.price,
+                            l_x1: l1.idx,
+                            l_y1: l1.price,
+                            l_x2: l2.idx,
+                            l_y2: l2.price,
+                            pole_x: Some(p_idx),
+                            pole_y: p_high,
+                            height: pole_h,
+                        });
+                        matched_flag = true;
+                    } else if u_diff < -0.12 * atr && width_end < width_start * 0.85 {
+                        candidates.push(DetectedPattern {
+                            name: "BEAR PENNANT",
+                            bias: -1,
+                            priority: 6,
+                            start_idx: a.idx,
+                            end_idx: d.idx,
+                            u_x1: h1.idx,
+                            u_y1: h1.price,
+                            u_x2: h2.idx,
+                            u_y2: h2.price,
+                            l_x1: l1.idx,
+                            l_y1: l1.price,
+                            l_x2: l2.idx,
+                            l_y2: l2.price,
+                            pole_x: Some(p_idx),
+                            pole_y: p_high,
+                            height: pole_h,
+                        });
+                        matched_flag = true;
+                    }
+                }
+            }
+
+            if matched_flag {
+                continue;
+            }
+
+            let flat_tol = 0.35 * atr;
+            let converging = width_end < width_start * 0.88;
+            let u_slope = u_diff / ((h2.idx - h1.idx) as f64);
+            let l_slope = l_diff / ((l2.idx - l1.idx) as f64);
+            let parallel = ((u_slope - l_slope) * (span as f64)).abs() <= 0.65 * atr;
+
+            if show_wedges && converging {
+                if u_diff.abs() <= flat_tol && l_diff > flat_tol {
+                    candidates.push(DetectedPattern {
+                        name: "ASC TRIANGLE",
+                        bias: 1,
+                        priority: 4,
+                        start_idx: a.idx,
+                        end_idx: d.idx,
+                        u_x1: h1.idx,
+                        u_y1: h1.price,
+                        u_x2: h2.idx,
+                        u_y2: h2.price,
+                        l_x1: l1.idx,
+                        l_y1: l1.price,
+                        l_x2: l2.idx,
+                        l_y2: l2.price,
+                        pole_x: None,
+                        pole_y: 0.0,
+                        height: width_start,
+                    });
+                } else if u_diff < -flat_tol && l_diff.abs() <= flat_tol {
+                    candidates.push(DetectedPattern {
+                        name: "DESC TRIANGLE",
+                        bias: -1,
+                        priority: 4,
+                        start_idx: a.idx,
+                        end_idx: d.idx,
+                        u_x1: h1.idx,
+                        u_y1: h1.price,
+                        u_x2: h2.idx,
+                        u_y2: h2.price,
+                        l_x1: l1.idx,
+                        l_y1: l1.price,
+                        l_x2: l2.idx,
+                        l_y2: l2.price,
+                        pole_x: None,
+                        pole_y: 0.0,
+                        height: width_start,
+                    });
+                } else if u_diff < -flat_tol && l_diff < -0.15 * atr {
+                    candidates.push(DetectedPattern {
+                        name: "FALLING WEDGE",
+                        bias: 1,
+                        priority: 4,
+                        start_idx: a.idx,
+                        end_idx: d.idx,
+                        u_x1: h1.idx,
+                        u_y1: h1.price,
+                        u_x2: h2.idx,
+                        u_y2: h2.price,
+                        l_x1: l1.idx,
+                        l_y1: l1.price,
+                        l_x2: l2.idx,
+                        l_y2: l2.price,
+                        pole_x: None,
+                        pole_y: 0.0,
+                        height: width_start,
+                    });
+                } else if u_diff > 0.15 * atr && l_diff > flat_tol {
+                    candidates.push(DetectedPattern {
+                        name: "RISING WEDGE",
+                        bias: -1,
+                        priority: 4,
+                        start_idx: a.idx,
+                        end_idx: d.idx,
+                        u_x1: h1.idx,
+                        u_y1: h1.price,
+                        u_x2: h2.idx,
+                        u_y2: h2.price,
+                        l_x1: l1.idx,
+                        l_y1: l1.price,
+                        l_x2: l2.idx,
+                        l_y2: l2.price,
+                        pole_x: None,
+                        pole_y: 0.0,
+                        height: width_start,
+                    });
+                } else if u_diff < -flat_tol && l_diff > flat_tol {
+                    candidates.push(DetectedPattern {
+                        name: "SYM TRIANGLE",
+                        bias: 0,
+                        priority: 3,
+                        start_idx: a.idx,
+                        end_idx: d.idx,
+                        u_x1: h1.idx,
+                        u_y1: h1.price,
+                        u_x2: h2.idx,
+                        u_y2: h2.price,
+                        l_x1: l1.idx,
+                        l_y1: l1.price,
+                        l_x2: l2.idx,
+                        l_y2: l2.price,
+                        pole_x: None,
+                        pole_y: 0.0,
+                        height: width_start,
+                    });
+                }
+            } else if show_channels && parallel {
+                let (cname, cbias) = if u_diff > flat_tol {
+                    ("CHANNEL UP", 1)
+                } else if u_diff < -flat_tol {
+                    ("CHANNEL DOWN", -1)
+                } else {
+                    ("RANGE BOX", 0)
+                };
+                candidates.push(DetectedPattern {
+                    name: cname,
+                    bias: cbias,
+                    priority: 2,
+                    start_idx: a.idx,
+                    end_idx: d.idx,
+                    u_x1: h1.idx,
+                    u_y1: h1.price,
+                    u_x2: h2.idx,
+                    u_y2: h2.price,
+                    l_x1: l1.idx,
+                    l_y1: l1.price,
+                    l_x2: l2.idx,
+                    l_y2: l2.price,
+                    pole_x: None,
+                    pole_y: 0.0,
+                    height: width_start,
+                });
+            }
+        }
+    }
+
+    // 3. Select up to `max_patterns` non-overlapping newest patterns (preferring higher priority on overlap)
+    candidates.sort_by(|a, b| b.end_idx.cmp(&a.end_idx).then_with(|| b.priority.cmp(&a.priority)));
+    let mut selected: Vec<DetectedPattern> = Vec::new();
+    for cand in candidates {
+        let overlaps = selected.iter().any(|existing| {
+            cand.start_idx <= existing.end_idx && existing.start_idx <= cand.end_idx
+        });
+        if !overlaps {
+            selected.push(cand);
+            if selected.len() >= max_patterns {
+                break;
+            }
+        }
+    }
+    selected.sort_by_key(|p| p.start_idx);
+
+    let bull_stroke = super::rgba(0x10B981, 240);
+    let bull_badge = super::rgba(0x065F46, 235);
+    let bull_target_fill = super::rgba(0x10B981, 30);
+    let bear_stroke = super::rgba(0xF43F5E, 240);
+    let bear_badge = super::rgba(0x881337, 235);
+    let bear_target_fill = super::rgba(0xF43F5E, 30);
+    let neut_stroke = super::rgba(0x3B82F6, 235);
+    let neut_badge = super::rgba(0x1E3A8A, 235);
+    let pole_col = super::rgba(0xF59E0B, 245);
+    let white_txt = super::rgba(0xF8FAFC, 255);
+
+    let mut summary_rows: Vec<(&'static str, &'static str, &'static str, f64)> = Vec::new();
+
+    for pat in &selected {
+        let proj_end = (pat.end_idx + 12).min(n - 1);
+
+        // Check post-pattern breakout / breakdown
+        let mut broke_dir: i8 = 0;
+        let mut broke_idx: usize = pat.end_idx;
+        let mut broke_price: f64 = close[pat.end_idx];
+        for k in (pat.end_idx + 1)..=proj_end {
+            let up_lvl = line_at(pat.u_x1, pat.u_y1, pat.u_x2, pat.u_y2, k as f64);
+            let lo_lvl = line_at(pat.l_x1, pat.l_y1, pat.l_x2, pat.l_y2, k as f64);
+            if pat.bias >= 0 && close[k] > up_lvl {
+                broke_dir = 1;
+                broke_idx = k;
+                broke_price = close[k];
+                break;
+            }
+            if pat.bias <= 0 && close[k] < lo_lvl {
+                broke_dir = -1;
+                broke_idx = k;
+                broke_price = close[k];
+                break;
+            }
+        }
+
+        let effective_bias = if broke_dir != 0 { broke_dir } else { pat.bias };
+        let (stroke, badge_bg, fill_pair) = if effective_bias > 0 {
+            (bull_stroke, bull_badge, 0usize)
+        } else if effective_bias < 0 {
+            (bear_stroke, bear_badge, 2usize)
+        } else {
+            (neut_stroke, neut_badge, 4usize)
+        };
+
+        let draw_to = if broke_dir != 0 { broke_idx } else { proj_end };
+
+        // Populate diagonal BandFill between upper & lower pattern trendlines
+        for k in pat.start_idx..=draw_to {
+            let u = line_at(pat.u_x1, pat.u_y1, pat.u_x2, pat.u_y2, k as f64);
+            let l = line_at(pat.l_x1, pat.l_y1, pat.l_x2, pat.l_y2, k as f64);
+            if u >= l {
+                out[fill_pair][k] = u;
+                out[fill_pair + 1][k] = l;
+            }
+        }
+
+        // Draw crisp structural boundary trendlines
+        let x1 = pat.start_idx as f64;
+        let x2 = (draw_to as f64) + if draw_to == n - 1 { 6.0 } else { 0.0 };
+        super::draw_line(
+            x1,
+            line_at(pat.u_x1, pat.u_y1, pat.u_x2, pat.u_y2, x1),
+            x2,
+            line_at(pat.u_x1, pat.u_y1, pat.u_x2, pat.u_y2, x2),
+            stroke,
+            2,
+            super::LINE_SOLID,
+            super::EXTEND_NONE,
+        );
+        super::draw_line(
+            x1,
+            line_at(pat.l_x1, pat.l_y1, pat.l_x2, pat.l_y2, x1),
+            x2,
+            line_at(pat.l_x1, pat.l_y1, pat.l_x2, pat.l_y2, x2),
+            stroke,
+            2,
+            super::LINE_SOLID,
+            super::EXTEND_NONE,
+        );
+
+        // Draw Flagpole (for Flags & Pennants) or Head marker (for H&S / Inv H&S)
+        if let Some(px) = pat.pole_x {
+            if px < pat.start_idx {
+                let anchor_y = if pat.bias > 0 {
+                    line_at(pat.u_x1, pat.u_y1, pat.u_x2, pat.u_y2, pat.start_idx as f64)
+                } else {
+                    line_at(pat.l_x1, pat.l_y1, pat.l_x2, pat.l_y2, pat.start_idx as f64)
+                };
+                super::draw_line(
+                    px as f64,
+                    pat.pole_y,
+                    pat.start_idx as f64,
+                    anchor_y,
+                    pole_col,
+                    2,
+                    super::LINE_DASHED,
+                    super::EXTEND_NONE,
+                );
+            } else {
+                // H&S / Inv H&S Head callout
+                let head_style = if pat.bias < 0 { super::LABEL_DOWN } else { super::LABEL_UP };
+                super::draw_label(px as f64, pat.pole_y, "HEAD", badge_bg, white_txt, head_style);
+            }
+        }
+
+        // Pattern title pill badge
+        let mid_x = ((pat.start_idx + pat.end_idx) as f64) * 0.5;
+        if effective_bias >= 0 {
+            let top_y = line_at(pat.u_x1, pat.u_y1, pat.u_x2, pat.u_y2, mid_x);
+            super::draw_label(mid_x, top_y, pat.name, badge_bg, white_txt, super::LABEL_DOWN);
+        } else {
+            let bot_y = line_at(pat.l_x1, pat.l_y1, pat.l_x2, pat.l_y2, mid_x);
+            super::draw_label(mid_x, bot_y, pat.name, badge_bg, white_txt, super::LABEL_UP);
+        }
+
+        // Measured-move target & breakout confirmation
+        let ref_x = broke_idx as f64;
+        let base_lvl = if effective_bias >= 0 {
+            line_at(pat.u_x1, pat.u_y1, pat.u_x2, pat.u_y2, ref_x)
+        } else {
+            line_at(pat.l_x1, pat.l_y1, pat.l_x2, pat.l_y2, ref_x)
+        };
+        let target_price = if effective_bias >= 0 {
+            base_lvl + pat.height
+        } else {
+            base_lvl - pat.height
+        };
+
+        if broke_dir != 0 {
+            let (b_txt, b_style) = if broke_dir > 0 {
+                ("BREAKOUT ▲", super::LABEL_UP)
+            } else {
+                ("BREAKDOWN ▼", super::LABEL_DOWN)
+            };
+            super::draw_label(
+                broke_idx as f64,
+                broke_price,
+                b_txt,
+                badge_bg,
+                white_txt,
+                b_style,
+            );
+            if show_targets {
+                let tx2 = ((broke_idx + 10).min(n + 6)) as f64;
+                let t_fill = if broke_dir > 0 { bull_target_fill } else { bear_target_fill };
+                super::draw_box(broke_idx as f64, target_price, tx2, base_lvl, stroke, t_fill, 1);
+                super::draw_line(
+                    broke_idx as f64,
+                    target_price,
+                    tx2,
+                    target_price,
+                    stroke,
+                    1,
+                    super::LINE_DASHED,
+                    super::EXTEND_NONE,
+                );
+            }
+            if broke_idx + 1 == n {
+                super::emit_alert(
+                    broke_idx,
+                    "pattern_breakout",
+                    &format!("{} confirmed ({:.2})", pat.name, broke_price),
+                    super::ALERT_ONCE_PER_BAR_CLOSE,
+                );
+            }
+        } else if show_targets && pat.end_idx + 15 >= n {
+            // Project live measured-move target ray on active forming pattern
+            let tx1 = pat.end_idx as f64;
+            let tx2 = (n + 6) as f64;
+            super::draw_line(
+                tx1,
+                target_price,
+                tx2,
+                target_price,
+                stroke,
+                1,
+                super::LINE_DOTTED,
+                super::EXTEND_NONE,
+            );
+        }
+
+        let bias_lbl = if effective_bias > 0 {
+            "BULL"
+        } else if effective_bias < 0 {
+            "BEAR"
+        } else {
+            "WAIT"
+        };
+        let status_lbl = if broke_dir > 0 {
+            "BROKE ▲"
+        } else if broke_dir < 0 {
+            "BROKE ▼"
+        } else {
+            "FORMING"
+        };
+        summary_rows.push((pat.name, bias_lbl, status_lbl, target_price));
+    }
+
+    // 4. Optional sleek Top-Right Scanner HUD
+    if show_table {
+        let hdr_bg = super::rgba(0x0F172A, 230);
+        let row_bg = super::rgba(0x1E293B, 210);
+        let muted_txt = super::rgba(0x94A3B8, 255);
+        let max_rows = summary_rows.len().min(5);
+        let total_rows = (max_rows + 1).max(2) as u16;
+        super::draw_table_cell(2, 4, total_rows, 0, 0, "PATTERN", muted_txt, hdr_bg, 0);
+        super::draw_table_cell(2, 4, total_rows, 1, 0, "BIAS", muted_txt, hdr_bg, 1);
+        super::draw_table_cell(2, 4, total_rows, 2, 0, "STATE", muted_txt, hdr_bg, 1);
+        super::draw_table_cell(2, 4, total_rows, 3, 0, "TARGET", muted_txt, hdr_bg, 2);
+
+        if summary_rows.is_empty() {
+            super::draw_table_cell(2, 4, total_rows, 0, 1, "Scanning...", muted_txt, row_bg, 0);
+            super::draw_table_cell(2, 4, total_rows, 1, 1, "—", muted_txt, row_bg, 1);
+            super::draw_table_cell(2, 4, total_rows, 2, 1, "—", muted_txt, row_bg, 1);
+            super::draw_table_cell(2, 4, total_rows, 3, 1, "—", muted_txt, row_bg, 2);
+        } else {
+            let prec = usize::from(super::syminfo::price_scale().min(6));
+            for (idx, &(pname, pbias, pstate, ptgt)) in summary_rows.iter().rev().take(5).enumerate() {
+                let r = (idx + 1) as u16;
+                let b_col = if pbias == "BULL" {
+                    super::rgba(0x34D399, 255)
+                } else if pbias == "BEAR" {
+                    super::rgba(0xFB7185, 255)
+                } else {
+                    super::rgba(0x60A5FA, 255)
+                };
+                super::draw_table_cell(2, 4, total_rows, 0, r, pname, white_txt, row_bg, 0);
+                super::draw_table_cell(2, 4, total_rows, 1, r, pbias, b_col, row_bg, 1);
+                super::draw_table_cell(2, 4, total_rows, 2, r, pstate, white_txt, row_bg, 1);
+                super::draw_table_cell(
+                    2,
+                    4,
+                    total_rows,
+                    3,
+                    r,
+                    &format!("{ptgt:.prec$}"),
+                    b_col,
+                    row_bg,
+                    2,
+                );
+            }
+        }
+    }
+}
+"#;
+        let spec = parse_study_source_spec(src, "Chart Pattern Scanner");
+        assert_eq!(spec.pane, StudyPaneTarget::Price);
+        assert_eq!(spec.outputs.len(), 7);
+        assert_eq!(spec.fills.len(), 3);
+
+        let artifact = compile_study_source_to_wasm(src).expect("pattern scanner compiles to wasm");
+        for preset in [
+            PreviewFixturePreset::Uptrend,
+            PreviewFixturePreset::VolatilitySpike,
+            PreviewFixturePreset::RangeBound,
+        ] {
+            let fixture = StudyPreviewFixture::generate(preset, 240, 60);
+            let res = artifact
+                .compiled
+                .execute_columnar_outputs(&fixture.bars, 7, StudySandboxLimits::default())
+                .expect("pattern scanner executes cleanly in wasmi");
+            assert!(
+                res.scene_object_count > 0,
+                "pattern scanner must emit scene objects on {preset:?}"
+            );
+            assert!(
+                res.scene_object_count < 400,
+                "scene object count {} must stay well inside 1200 ceiling",
+                res.scene_object_count
+            );
+        }
+    }
+
+    #[test]
+    fn pine_v2_run_entrypoint_compiles_and_syncs_manifest() {
+        let src = r#"//@version=2
+// @output: st | Supertrend | line | #22C55E
+indicator!(title = "Pine Supertrend", shorttitle = "PST", overlay = true, calc_mode = "bar_close");
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let (st, dir) = super::ta::supertrend(ctx.high, ctx.low, ctx.close, 3.0, 10);
+    ctx.plot_series(0, &st);
+    let last = ctx.last_bar();
+    if last > 10 && dir[last] > 0.0 {
+        super::BoxZone::new((last - 2) as f64, ctx.high[last], last as f64, ctx.low[last])
+            .fill(super::Color::rgba(34, 197, 94, 40))
+            .draw();
+    }
+    let mut tbl = super::Table::new(super::TABLE_TOP_RIGHT, 1, 1);
+    tbl.cell(0, 0, "PST", super::ALIGN_CENTER);
+}
+"#;
+        let spec = parse_study_source_spec(src, "Fallback");
+        assert_eq!(spec.script_version, 2);
+        assert_eq!(spec.declared_title.as_deref(), Some("Pine Supertrend"));
+        assert_eq!(spec.short_title.as_deref(), Some("PST"));
+        assert_eq!(spec.pane, StudyPaneTarget::Price);
+        assert_eq!(spec.update_cadence, StudyUpdateCadence::OnBarClose);
+        assert!(
+            spec.inputs
+                .iter()
+                .any(|i| i.identifier == STUDY_UPDATE_MODE_SETTING_ID)
+        );
+
+        let bad_diags =
+            validate_study_source_static("//@version=99\npub fn run(_ctx: &mut super::Ctx<'_>) {}");
+        assert!(
+            bad_diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("AERIS_UNSUPPORTED_SCRIPT_VERSION"))
+        );
+
+        let dir = std::env::temp_dir().join(format!("aeris_pine_v2_store_{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let store = StudyProjectStore::new(&dir);
+        let saved = store
+            .save_source_with_manifest_sync("pine_st", "Initial", src)
+            .expect("save_source_with_manifest_sync succeeds");
+        assert_eq!(saved.manifest.name, "Pine Supertrend");
+        assert_eq!(saved.manifest.short_title.as_deref(), Some("PST"));
+        assert_eq!(saved.manifest.script_version, 2);
+        assert!(!saved.manifest.favorite);
+
+        let fav = store.toggle_favorite("pine_st").expect("toggle_favorite");
+        assert!(fav);
+        let menu = store.list_menu_scripts();
+        assert_eq!(menu.len(), 1);
+        assert_eq!(menu[0].identifier, "pine_st");
+        assert!(menu[0].favorite);
+        drop(fs::remove_dir_all(&dir));
+
+        let artifact = compile_study_source_to_wasm(src).expect("pine v2 run() compiles to wasm");
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 120, 60);
+        let res = artifact
+            .compiled
+            .execute_columnar_outputs(&fixture.bars, 1, StudySandboxLimits::default())
+            .expect("pine v2 executes in wasmi");
+        assert!(res.outputs[0].iter().flatten().count() > 80);
     }
 }

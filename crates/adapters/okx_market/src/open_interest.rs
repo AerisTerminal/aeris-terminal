@@ -56,10 +56,10 @@ pub fn fetch_swap_open_interest(
     maximum_points: usize,
     stop: &Arc<AtomicBool>,
 ) -> Result<Vec<OpenInterestSample>, String> {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     if stop.load(Ordering::Acquire) {
         return Err("OKX open interest request was cancelled".to_string());
     }
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
     let config = OkxHttpConfig::default();
     let oi_period = okx_oi_period(period);
@@ -257,7 +257,7 @@ mod tests {
         }"#;
         let samples = decode_open_interest_history(hist).expect("decode history");
         assert_eq!(samples.len(), 2);
-        assert!((samples[0].contracts - 31_842.3486).abs() < 1e-4);
+        assert!((samples[0].contracts - 31_842.348_6).abs() < 1e-4);
         assert!(samples[0].notional_usd.is_some());
 
         let live = br#"{
@@ -266,7 +266,7 @@ mod tests {
             "msg": ""
         }"#;
         let current = decode_current_open_interest(live).expect("decode live");
-        assert!((current.contracts - 31_748.0051).abs() < 1e-4);
+        assert!((current.contracts - 31_748.005_1).abs() < 1e-4);
         assert_eq!(current.timestamp_unix_nanos, 1_795_606_778_339_000_000);
     }
 }

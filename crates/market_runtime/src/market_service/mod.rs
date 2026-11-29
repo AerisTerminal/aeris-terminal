@@ -241,7 +241,7 @@ struct MarketRuntime {
     shutdown_wake: SyncSender<Command>,
     provider_presentations: Vec<ProviderPresentationDescriptor>,
     open_interest_sources: BTreeMap<&'static str, Arc<aeris_provider_spi::OpenInterestSource>>,
-    open_interest_cache: Mutex<OpenInterestCache>,
+    open_interest_cache: Arc<Mutex<OpenInterestCache>>,
     liquidation_sources: BTreeMap<&'static str, Arc<aeris_provider_spi::LiquidationSource>>,
     liquidation_cache: Mutex<LiquidationCache>,
     provider_auth: provider_auth::ProviderAuthRegistry,
@@ -275,6 +275,13 @@ struct OpenInterestCache {
 }
 
 impl OpenInterestCache {
+    fn get_any(
+        &self,
+        key: &OpenInterestCacheKey,
+    ) -> Option<&[aeris_provider_spi::OpenInterestSample]> {
+        self.entries.get(key).map(|(_, samples)| samples.as_slice())
+    }
+
     fn get(
         &self,
         key: &OpenInterestCacheKey,
@@ -705,7 +712,8 @@ impl ProviderDemand {
                 u8::try_from(instrument.price_scale).is_ok()
                     && u8::try_from(instrument.quantity_scale).is_ok()
                     && (allow_trade_fallback
-                        || candle_wire_interval.is_none_or(|resolve| resolve(series.period).is_ok()))
+                        || candle_wire_interval
+                            .is_none_or(|resolve| resolve(series.period).is_ok()))
                     && (streams.contains(MarketStream::Bars)
                         || streams.contains(MarketStream::Trades)
                         || streams.contains(MarketStream::Quotes)
@@ -1366,6 +1374,7 @@ pub struct ProviderRuntimeSpec {
     pub(super) history: Option<Box<dyn HistorySource>>,
     pub(super) open_interest: Option<Arc<aeris_provider_spi::OpenInterestSource>>,
     pub(super) liquidations: Option<Arc<aeris_provider_spi::LiquidationSource>>,
+    pub(super) liquidation_breakdown: Option<Arc<aeris_provider_spi::LiquidationBreakdownSnapshot>>,
     pub realtime_enabled: bool,
     pub(super) starter: ProviderRuntimeStarter,
 }
@@ -1384,6 +1393,7 @@ impl ProviderRuntimeSpec {
             history,
             open_interest: None,
             liquidations: None,
+            liquidation_breakdown: None,
             realtime_enabled,
             starter,
         }
@@ -1406,6 +1416,16 @@ impl ProviderRuntimeSpec {
         self
     }
 
+    /// Registers an optional non-blocking venue liquidation breakdown snapshot reader for studies.
+    #[must_use]
+    pub fn with_liquidation_breakdown(
+        mut self,
+        snapshot: Arc<aeris_provider_spi::LiquidationBreakdownSnapshot>,
+    ) -> Self {
+        self.liquidation_breakdown = Some(snapshot);
+        self
+    }
+
     /// The replay starter supplies its own history source from the recordings.
     pub(super) fn recording_replay() -> Self {
         Self {
@@ -1413,6 +1433,7 @@ impl ProviderRuntimeSpec {
             history: None,
             open_interest: None,
             liquidations: None,
+            liquidation_breakdown: None,
             realtime_enabled: true,
             starter: Box::new(recording::start_replay_runtime),
         }

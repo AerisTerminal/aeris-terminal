@@ -361,8 +361,9 @@ pub struct MarketStudySceneDelta {
     pub deltas: Vec<study::StudySceneDelta>,
 }
 
-/// Latest committed per-bar style overlay, levels, and fills for one runtime-owned study.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Latest committed per-bar style overlay, levels, fills, output presentations, and custom
+/// candles for one runtime-owned study.
+#[derive(Clone, Debug, PartialEq)]
 pub struct MarketStudyStyleOverlay {
     pub consumer_id: aeris_market_engine::ConsumerId,
     pub generation: Option<aeris_market_engine::GenerationId>,
@@ -374,6 +375,11 @@ pub struct MarketStudyStyleOverlay {
     pub background_colors: Vec<(i64, study::StudyColor)>,
     pub levels: Vec<study::StudyLevelSpec>,
     pub fills: Vec<study::StudyFillSpec>,
+    pub fill_bottom_colors: Vec<Option<study::StudyColor>>,
+    pub fill_bar_colors: Vec<Vec<(i64, study::StudyColor)>>,
+    pub output_presentations: Vec<(usize, study::StudyOutputPresentation)>,
+    pub candles: Vec<study::StudyCandleBar>,
+    pub candles_as_bars: bool,
 }
 
 /// One committed, deduplicated study alert emitted for product-owned notification delivery.

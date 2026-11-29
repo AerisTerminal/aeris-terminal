@@ -12,6 +12,16 @@ use num_traits::ToPrimitive;
 
 const DEFAULT_SIDE_PANEL_SPLIT_BASIS_POINTS: u32 = 5_000;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum IndicatorMenuSection {
+    Favorites,
+    MyScripts,
+    MyTemplates,
+    #[default]
+    Technicals,
+    OrderFlow,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ChromeOverlay {
     Instrument,
@@ -184,6 +194,8 @@ pub(super) struct PaneChromeState {
     trigger_bounds: TriggerBounds,
     /// The Accounts panel section shown when it opens; kept across openings.
     accounts_tab: AccountsTab,
+    /// The Indicators modal sidebar section shown when it opens; kept across openings.
+    indicator_section: IndicatorMenuSection,
     /// Where the Accounts panel was dragged; every fresh open starts centered.
     accounts_placement: FloatingPanelPlacement,
     quick_timeframe_error: Option<QuickTimeframeError>,
@@ -222,6 +234,19 @@ impl PaneChromeState {
 
     pub(super) const fn overlay_generation(&self) -> u64 {
         self.overlay_generation
+    }
+
+    pub(super) const fn indicator_section(&self) -> IndicatorMenuSection {
+        self.indicator_section
+    }
+
+    pub(super) fn set_indicator_section(&mut self, section: IndicatorMenuSection) -> bool {
+        if self.indicator_section == section {
+            return false;
+        }
+        self.indicator_section = section;
+        self.selection = 0;
+        true
     }
 
     pub(super) fn overlay_trigger_position(&self) -> Option<gpui::Point<Pixels>> {

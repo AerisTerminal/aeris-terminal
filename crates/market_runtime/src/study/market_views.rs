@@ -308,12 +308,61 @@ pub(crate) struct StudyNonBarChange<'a> {
     pub observed_unix_nanos: i64,
 }
 
+/// One bar-aligned liquidation volume sample exposed to native and sandboxed studies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudyLiquidationSample {
+    pub timestamp_unix_nanos: i64,
+    pub long_usd: f64,
+    pub short_usd: f64,
+    pub long_contracts: f64,
+    pub short_contracts: f64,
+}
+
+/// Bar-aligned liquidation samples attributed to one constituent venue (`venue_id`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudyVenueLiquidations {
+    pub venue_id: &'static str,
+    pub samples: Vec<StudyLiquidationSample>,
+}
+
+/// One bar-aligned Open Interest OHLC sample exposed to native and sandboxed studies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudyOpenInterestSample {
+    pub timestamp_unix_nanos: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+}
+
+/// Authoritative instrument contract metadata (`syminfo.*`) exposed to studies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudyInstrumentMeta<'a> {
+    pub provider_id: &'a str,
+    pub instrument_id: &'a str,
+    pub provider_symbol: &'a str,
+    pub display_symbol: &'a str,
+    pub venue_id: &'a str,
+    pub price_scale: u8,
+    pub quantity_scale: u8,
+    pub tick_size: Option<f64>,
+    pub lot_size: Option<f64>,
+    pub point_value: Option<f64>,
+    pub currency: Option<&'a str>,
+    pub contract_expiry: Option<&'a str>,
+    pub asset_class: &'static str,
+    pub exchange_timezone: &'a str,
+}
+
 /// Borrowed non-bar market state aligned with one declared market dependency.
 #[derive(Clone, Copy, Default)]
 pub struct StudyLiveMarketData<'a> {
     pub(super) quote: Option<StudyQuoteView<'a>>,
     pub(super) trades: Option<StudyTradeWindow<'a>>,
     pub(super) depth: Option<StudyDepthView<'a>>,
+    pub(super) liquidations: &'a [StudyVenueLiquidations],
+    pub(super) open_interest: &'a [StudyOpenInterestSample],
+    pub(super) instrument_meta: Option<StudyInstrumentMeta<'a>>,
 }
 
 impl<'a> StudyLiveMarketData<'a> {
@@ -326,7 +375,34 @@ impl<'a> StudyLiveMarketData<'a> {
             quote,
             trades,
             depth,
+            liquidations: &[],
+            open_interest: &[],
+            instrument_meta: None,
         }
+    }
+
+    pub(crate) const fn with_liquidations(
+        mut self,
+        liquidations: &'a [StudyVenueLiquidations],
+    ) -> Self {
+        self.liquidations = liquidations;
+        self
+    }
+
+    pub(crate) const fn with_open_interest(
+        mut self,
+        open_interest: &'a [StudyOpenInterestSample],
+    ) -> Self {
+        self.open_interest = open_interest;
+        self
+    }
+
+    pub(crate) const fn with_instrument_meta(
+        mut self,
+        meta: Option<StudyInstrumentMeta<'a>>,
+    ) -> Self {
+        self.instrument_meta = meta;
+        self
     }
 
     /// Returns the current canonical top-of-book quote, when requested and available.
@@ -345,6 +421,24 @@ impl<'a> StudyLiveMarketData<'a> {
     #[must_use]
     pub const fn depth(self) -> Option<StudyDepthView<'a>> {
         self.depth
+    }
+
+    /// Returns per-venue bar-aligned liquidation buckets when requested and available.
+    #[must_use]
+    pub const fn liquidations(self) -> &'a [StudyVenueLiquidations] {
+        self.liquidations
+    }
+
+    /// Returns cached bar-aligned Open Interest OHLC samples when available.
+    #[must_use]
+    pub const fn open_interest(self) -> &'a [StudyOpenInterestSample] {
+        self.open_interest
+    }
+
+    /// Returns authoritative resolved instrument contract metadata (`syminfo.*`) when available.
+    #[must_use]
+    pub const fn instrument_meta(self) -> Option<StudyInstrumentMeta<'a>> {
+        self.instrument_meta
     }
 }
 

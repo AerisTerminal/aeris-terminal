@@ -236,6 +236,7 @@ indicator_settings = Настройки индикатора
 apply = Применить
 favorites = Избранное
 my_templates = Мои шаблоны
+my_scripts = Мои скрипты
 indicator_templates = Шаблоны индикаторов
 save_indicator_template = Сохранить шаблон индикаторов…
 save_indicator_template_title = Сохранить шаблон индикаторов

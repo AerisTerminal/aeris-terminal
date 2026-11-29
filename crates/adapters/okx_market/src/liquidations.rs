@@ -232,7 +232,12 @@ pub fn fetch_swap_liquidations(
 ) -> Result<Vec<LiquidationSample>, String> {
     let mut combined = ledger.events_for(inst_id);
     match fetch_swap_liquidations_rest(inst_id, ct_val, stop) {
-        Ok(rest_events) => combined.extend(rest_events),
+        Ok(rest_events) => {
+            for ev in &rest_events {
+                ledger.record(inst_id, *ev);
+            }
+            combined.extend(rest_events);
+        }
         Err(error) if combined.is_empty() => return Err(error.to_string()),
         Err(_) => {}
     }

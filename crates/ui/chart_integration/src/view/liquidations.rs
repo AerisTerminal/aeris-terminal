@@ -189,8 +189,7 @@ mod tests {
 
     const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
-    #[test]
-    fn liquidations_delegates_to_engine_multi_mode_study_unit_and_legend() {
+    fn chart_with_liquidations() -> (AerisChartView, i64) {
         let mut chart = AerisChartView::new();
         assert!(
             chart
@@ -200,8 +199,18 @@ mod tests {
                 })
                 .expect("enable liquidations")
         );
+        let last_sec: i64 = format!(
+            "{:.0}",
+            chart.product_bars.last_time().expect("demo chart has bars")
+        )
+        .parse()
+        .expect("unix seconds");
+        (chart, last_sec)
+    }
 
-        let last_sec = chart.product_bars.last_time().expect("demo chart has bars") as i64;
+    #[test]
+    fn liquidations_delegates_to_engine_multi_mode_study_unit_and_legend() {
+        let (mut chart, last_sec) = chart_with_liquidations();
         let initial_panes = chart.engine.panes.len();
         assert!(chart.apply_liquidations(&[
             ChartLiquidationSample {
@@ -308,7 +317,12 @@ mod tests {
                     })
                     .expect("enable liquidations")
             );
-            let last_sec = chart.product_bars.last_time().expect("demo chart has bars") as i64;
+            let last_sec: i64 = format!(
+                "{:.0}",
+                chart.product_bars.last_time().expect("demo chart has bars")
+            )
+            .parse()
+            .expect("unix seconds");
             assert!(chart.apply_liquidations(&[ChartLiquidationSample {
                 timestamp_unix_nanos: last_sec * NANOS_PER_SECOND,
                 long_usd: 250_000.0,

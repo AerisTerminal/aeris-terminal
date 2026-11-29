@@ -140,6 +140,7 @@ impl RenderOnce for Input {
                 muted_foreground: muted_text_color,
                 selection: color.opacity(0.22),
                 caret: color,
+                ..Default::default()
             });
         });
 
@@ -229,23 +230,29 @@ impl TextArea {
 
 impl RenderOnce for TextArea {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = self.theme.colors;
         let appearance = input_appearance(&self.theme);
         let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
-        let color = gpui_color(self.theme.colors.text_default);
-        let selection = if self.code_editor {
-            gpui_color(self.theme.colors.ring_primary).opacity(0.24)
-        } else {
-            color.opacity(0.22)
-        };
+        let color = gpui_color(colors.text_default);
+        let selection = gpui_color(colors.primary_subtle);
         self.state.update(cx, |state, _| {
             state.set_editor_style(InputEditorStyle {
                 foreground: color,
-                muted_foreground: gpui_color(self.theme.colors.text_secondary),
+                muted_foreground: gpui_color(colors.text_muted),
                 selection,
-                caret: color,
+                caret: if self.code_editor {
+                    gpui_color(colors.primary)
+                } else {
+                    color
+                },
+                gutter_background: gpui_color(colors.surface),
+                gutter_border: gpui_color(colors.border),
+                gutter_foreground: gpui_color(colors.text_secondary),
+                active_line_background: gpui_color(colors.button_fill_subtle),
             });
             state.set_syntax_highlighter(self.syntax_highlighter);
             state.set_line_numbers(self.line_numbers);
+            state.set_code_editor(self.code_editor);
         });
 
         if self.code_editor {

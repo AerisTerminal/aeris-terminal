@@ -42,6 +42,9 @@ use aeris_observability::diagnostic;
 pub(super) struct OwnedCoordinatorChannels {
     pub(super) commands: Receiver<Command>,
     pub(super) providers: ProviderRuntimeRegistry,
+    pub(super) liquidation_breakdowns:
+        BTreeMap<&'static str, Arc<aeris_provider_spi::LiquidationBreakdownSnapshot>>,
+    pub(super) open_interest_cache: Arc<Mutex<super::OpenInterestCache>>,
     pub(super) quote_releases: Arc<Mutex<Vec<MarketDataLeaseId>>>,
     pub(super) quotes: Arc<Mutex<super::quotes::QuoteBook>>,
     pub(super) trading_feed: Arc<super::trading_feed::TradingFeedOutbox>,
@@ -50,6 +53,9 @@ pub(super) struct OwnedCoordinatorChannels {
 }
 
 struct FeedChannels {
+    liquidation_breakdowns:
+        BTreeMap<&'static str, Arc<aeris_provider_spi::LiquidationBreakdownSnapshot>>,
+    open_interest_cache: Arc<Mutex<super::OpenInterestCache>>,
     releases: Arc<Mutex<Vec<MarketDataLeaseId>>>,
     quotes: Arc<Mutex<super::quotes::QuoteBook>>,
     trading_feed: Arc<super::trading_feed::TradingFeedOutbox>,
@@ -95,6 +101,8 @@ pub(super) fn spawn_coordinator(
             let OwnedCoordinatorChannels {
                 commands,
                 mut providers,
+                liquidation_breakdowns,
+                open_interest_cache,
                 quote_releases,
                 quotes,
                 trading_feed,
@@ -110,6 +118,8 @@ pub(super) fn spawn_coordinator(
                     &shutdown,
                     clock,
                     FeedChannels {
+                        liquidation_breakdowns,
+                        open_interest_cache,
                         releases: quote_releases,
                         quotes,
                         trading_feed,
@@ -142,6 +152,8 @@ fn run_coordinator(
     feeds: FeedChannels,
 ) {
     let mut coordinator = Coordinator::with_clock(engine, providers, clock);
+    coordinator.liquidation_breakdowns = feeds.liquidation_breakdowns;
+    coordinator.open_interest_cache = feeds.open_interest_cache;
     coordinator.quote_releases = Some(feeds.releases);
     coordinator.quotes = feeds.quotes;
     coordinator.trading_feed = feeds.trading_feed;
@@ -348,6 +360,8 @@ impl<'a> Coordinator<'a> {
             command_fences: super::CommandFences::default(),
             pending_selections: BTreeMap::new(),
             selection_epochs: BTreeMap::new(),
+            liquidation_breakdowns: BTreeMap::new(),
+            open_interest_cache: Arc::new(Mutex::new(super::OpenInterestCache::default())),
             recording: super::recording::RecordingTap::detached(),
         }
     }
@@ -536,6 +550,9 @@ pub(super) struct Coordinator<'a> {
     pub(super) pending_selections:
         BTreeMap<ConsumerId, (ClientId, super::SelectionRequest, String)>,
     pub(super) selection_epochs: BTreeMap<ConsumerId, std::collections::BTreeSet<u64>>,
+    pub(super) liquidation_breakdowns:
+        BTreeMap<&'static str, Arc<aeris_provider_spi::LiquidationBreakdownSnapshot>>,
+    pub(super) open_interest_cache: Arc<Mutex<super::OpenInterestCache>>,
     /// Forwards accepted events of the user's recorded instruments.
     pub(super) recording: super::recording::RecordingTap,
 }
@@ -1937,6 +1954,8 @@ mod tests {
             command_fences: super::super::CommandFences::default(),
             pending_selections: BTreeMap::new(),
             selection_epochs: BTreeMap::new(),
+            liquidation_breakdowns: BTreeMap::new(),
+            open_interest_cache: Arc::new(Mutex::new(super::super::OpenInterestCache::default())),
             recording: super::super::recording::RecordingTap::detached(),
         }
     }

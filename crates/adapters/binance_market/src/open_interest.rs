@@ -57,10 +57,10 @@ pub fn fetch_usdm_open_interest(
     maximum_points: usize,
     stop: &Arc<AtomicBool>,
 ) -> Result<Vec<OpenInterestSample>, String> {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     if stop.load(Ordering::Acquire) {
         return Err("Binance open interest request was cancelled".to_string());
     }
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
     let config = BinanceHttpConfig::default();
     let oi_period = binance_oi_period(period);
@@ -282,7 +282,8 @@ mod tests {
                 &mut by_bucket,
                 bucket,
                 OpenInterestSample {
-                    timestamp_unix_nanos: bucket + (idx as i64) * 900 * 1_000_000_000,
+                    timestamp_unix_nanos: bucket
+                        + i64::try_from(idx).unwrap_or(0) * 900 * 1_000_000_000,
                     contracts,
                     high_contracts: Some(contracts),
                     low_contracts: Some(contracts),

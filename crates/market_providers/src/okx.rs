@@ -129,6 +129,7 @@ pub(crate) fn provider_spec(
     let ct_vals_rt = Arc::clone(&ct_vals);
     let ct_vals_liq = Arc::clone(&ct_vals);
     let liq_for_rt = Arc::clone(&liquidation_ledger);
+    let liq_for_breakdown = Arc::clone(&liquidation_ledger);
     crypto_provider_spec(
         OKX_DESCRIPTOR,
         CryptoHistorySource::Okx(OkxHttpClient::default()),
@@ -169,6 +170,33 @@ pub(crate) fn provider_spec(
             request,
             stop,
         )
+    }))
+    .with_liquidation_breakdown(Arc::new(move |provider_symbol, period, max_points| {
+        let Ok(sym_ref) = aeris_okx_market_adapter::parse_provider_symbol(provider_symbol) else {
+            return Vec::new();
+        };
+        if sym_ref.kind != OkxMarketKind::Swap {
+            return Vec::new();
+        }
+        let samples: Vec<aeris_provider_spi::LiquidationSample> = liq_for_breakdown
+            .snapshot_buckets(&sym_ref.inst_id, period, max_points)
+            .into_iter()
+            .map(|b| aeris_provider_spi::LiquidationSample {
+                timestamp_unix_nanos: b.timestamp_unix_nanos,
+                long_usd: b.long_usd,
+                short_usd: b.short_usd,
+                long_contracts: b.long_contracts,
+                short_contracts: b.short_contracts,
+            })
+            .collect();
+        if samples.is_empty() {
+            Vec::new()
+        } else {
+            vec![aeris_provider_spi::VenueLiquidationSeries {
+                venue_id: "okx",
+                samples,
+            }]
+        }
     }))
 }
 
@@ -539,6 +567,35 @@ fn run_realtime(
                     });
                 if has_swap_demand {
                     pub_args.insert(("liquidation-orders".to_string(), "SWAP".to_string()));
+                    for inst in demand
+                        .candles
+                        .iter()
+                        .map(|c| &c.instrument)
+                        .chain(&demand.trades)
+                        .chain(&demand.quotes)
+                        .chain(&demand.books)
+                    {
+                        if let Ok(sym) = parse_provider_symbol(&inst.provider_symbol)
+                            && sym.kind == OkxMarketKind::Swap
+                        {
+                            let ct_scale = ct_vals
+                                .read()
+                                .ok()
+                                .and_then(|m| m.get(&sym.inst_id).copied())
+                                .map_or(1.0, aeris_okx_market_adapter::liquidations::ct_val_scale);
+                            if let Ok(rest_events) =
+                                aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
+                                    &sym.inst_id,
+                                    ct_scale,
+                                    stop,
+                                )
+                            {
+                                for ev in rest_events {
+                                    liquidation_ledger.record(&sym.inst_id, ev);
+                                }
+                            }
+                        }
+                    }
                 }
                 let mut biz_args = BTreeSet::new();
                 for c in &demand.candles {

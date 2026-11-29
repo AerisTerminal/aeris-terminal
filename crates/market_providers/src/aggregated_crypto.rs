@@ -39,8 +39,7 @@ use aeris_coinbase_market_adapter::{
 };
 use aeris_crypto_common::{
     BookLevelUpdate, CanonicalCryptoKey, CryptoError, CryptoMarketKind, CryptoResult,
-    LiquidationBucket, LiquidationLedger, LocalOrderBook, TradeDedupRing,
-    bucket_liquidation_events, merge_books,
+    LiquidationBucket, LiquidationLedger, LocalOrderBook, TradeDedupRing, merge_books,
 };
 use aeris_hyperliquid_market_adapter::{
     HYPERLIQUID_WS_URL, HyperliquidHttpClient, HyperliquidHttpConfig, HyperliquidMarketKind,
@@ -353,7 +352,9 @@ pub(crate) fn provider_spec(
     let cat_for_rt = Arc::clone(&shared_catalog);
     let cat_for_oi = Arc::clone(&shared_catalog);
     let cat_for_liq = Arc::clone(&shared_catalog);
+    let cat_for_liq_breakdown = Arc::clone(&shared_catalog);
     let liq_for_rt = Arc::clone(&shared_liquidations);
+    let liq_for_breakdown = Arc::clone(&shared_liquidations);
     let seeds_for_rt = Arc::clone(&shared_seeds);
     crypto_provider_spec(
         AGGREGATED_DESCRIPTOR,
@@ -391,6 +392,15 @@ pub(crate) fn provider_spec(
     }))
     .with_liquidations(Arc::new(move |request, stop| {
         fetch_aggregated_liquidations(&cat_for_liq, &shared_liquidations, request, stop)
+    }))
+    .with_liquidation_breakdown(Arc::new(move |provider_symbol, period, max_points| {
+        snapshot_aggregated_liquidation_breakdown(
+            &cat_for_liq_breakdown,
+            &liq_for_breakdown,
+            provider_symbol,
+            period,
+            max_points,
+        )
     }))
 }
 
@@ -488,19 +498,20 @@ fn fetch_aggregated_liquidations(
         merge_buckets(ledgers.bybit.snapshot_buckets(sym, period, maximum_points));
     }
     if let Some((inst_id, ct_val)) = okx_sym_ct.as_ref() {
-        let mut okx_events = ledgers.okx.events_for(inst_id);
         if let Ok(rest_events) =
             aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
                 inst_id, *ct_val, stop,
             )
         {
-            okx_events.extend(rest_events);
+            for ev in &rest_events {
+                ledgers.okx.record(inst_id, *ev);
+            }
         }
-        merge_buckets(bucket_liquidation_events(
-            &okx_events,
-            period,
-            maximum_points,
-        ));
+        merge_buckets(
+            ledgers
+                .okx
+                .snapshot_buckets(inst_id, period, maximum_points),
+        );
     }
 
     if stop.load(Ordering::Acquire) {
@@ -522,6 +533,66 @@ fn fetch_aggregated_liquidations(
         out.drain(..keep_from);
     }
     Ok(out)
+}
+
+/// Returns non-blocking per-venue bar-aligned liquidation series (`binance`, `bybit`, `okx`)
+/// from in-memory [`SharedLiquidationLedgers`] for sandboxed and native studies.
+fn snapshot_aggregated_liquidation_breakdown(
+    catalog: &SharedAggregatedCatalog,
+    ledgers: &SharedLiquidationLedgers,
+    symbol: &str,
+    period: BarPeriod,
+    maximum_points: usize,
+) -> Vec<aeris_provider_spi::VenueLiquidationSeries> {
+    if symbol.starts_with("spot:") {
+        return Vec::new();
+    }
+    let Some((binance_sym, bybit_sym, okx_sym_ct)) =
+        resolve_aggregated_perp_venues(catalog, symbol)
+    else {
+        return Vec::new();
+    };
+    let map_buckets =
+        |buckets: Vec<LiquidationBucket>| -> Vec<aeris_provider_spi::LiquidationSample> {
+            buckets
+                .into_iter()
+                .map(|b| aeris_provider_spi::LiquidationSample {
+                    timestamp_unix_nanos: b.timestamp_unix_nanos,
+                    long_usd: b.long_usd,
+                    short_usd: b.short_usd,
+                    long_contracts: b.long_contracts,
+                    short_contracts: b.short_contracts,
+                })
+                .collect()
+        };
+    let mut venues = Vec::with_capacity(3);
+    if let Some(sym) = binance_sym.as_deref() {
+        venues.push(aeris_provider_spi::VenueLiquidationSeries {
+            venue_id: "binance",
+            samples: map_buckets(
+                ledgers
+                    .binance
+                    .snapshot_buckets(sym, period, maximum_points),
+            ),
+        });
+    }
+    if let Some(sym) = bybit_sym.as_deref() {
+        venues.push(aeris_provider_spi::VenueLiquidationSeries {
+            venue_id: "bybit",
+            samples: map_buckets(ledgers.bybit.snapshot_buckets(sym, period, maximum_points)),
+        });
+    }
+    if let Some((inst_id, _)) = okx_sym_ct.as_ref() {
+        venues.push(aeris_provider_spi::VenueLiquidationSeries {
+            venue_id: "okx",
+            samples: map_buckets(
+                ledgers
+                    .okx
+                    .snapshot_buckets(inst_id, period, maximum_points),
+            ),
+        });
+    }
+    venues
 }
 
 /// Fetches historical and live open interest from all constituent perpetual exchanges in parallel
@@ -1761,6 +1832,20 @@ fn run_realtime(
                 // Reconcile each constituent venue socket (best-effort: one venue down never blocks others).
                 sockets.close_all();
                 connect_constituent_venues(&states, stop, &mut sockets);
+                for state in states.values() {
+                    if let Some((OkxMarketKind::Swap, inst_id, ct)) = &state.meta.okx {
+                        let ct_scale = aeris_okx_market_adapter::liquidations::ct_val_scale(*ct);
+                        if let Ok(rest_events) =
+                            aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
+                                inst_id, ct_scale, stop,
+                            )
+                        {
+                            for ev in rest_events {
+                                shared_liquidations.okx.record(inst_id, ev);
+                            }
+                        }
+                    }
+                }
                 backfill_aggregated_trades(
                     &demand,
                     &states,

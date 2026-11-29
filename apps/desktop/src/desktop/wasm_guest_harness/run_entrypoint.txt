@@ -1,0 +1,35 @@
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_calculate(bars_ptr: u32, bar_count: u32, out_ptr: u32) -> i32 {
+    aeris_study_calculate_multi(bars_ptr, bar_count, out_ptr, 1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_calculate_multi(
+    bars_ptr: u32,
+    bar_count: u32,
+    out_ptr: u32,
+    output_count: u32,
+) -> i32 {
+    clear_scene_buf();
+    let n = bar_count as usize;
+    let count = (output_count as usize).clamp(1, 32);
+    if n == 0 {
+        return 0;
+    }
+    let base = bars_ptr as usize as *const f64;
+    let out_base = out_ptr as usize as *mut f64;
+    let (open, high, low, close, volume, flat_out) = unsafe {
+        (
+            std::slice::from_raw_parts(base, n),
+            std::slice::from_raw_parts(base.add(n), n),
+            std::slice::from_raw_parts(base.add(n * 2), n),
+            std::slice::from_raw_parts(base.add(n * 3), n),
+            std::slice::from_raw_parts(base.add(n * 4), n),
+            std::slice::from_raw_parts_mut(out_base, n * count),
+        )
+    };
+    let mut slices: Vec<&mut [f64]> = flat_out.chunks_exact_mut(n).collect();
+    let mut ctx = Ctx::new(open, high, low, close, volume, &mut slices);
+    user_study::run(&mut ctx);
+    0
+}

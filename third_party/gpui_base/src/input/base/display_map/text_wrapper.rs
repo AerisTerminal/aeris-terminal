@@ -373,6 +373,7 @@ impl TextWrapper {
         }
 
         self.text = changed_text.clone();
+        self._initialized = true;
     }
 
     /// Update the text wrapper and recalculate the wrapped lines.

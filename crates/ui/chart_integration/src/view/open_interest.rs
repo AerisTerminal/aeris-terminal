@@ -136,8 +136,7 @@ mod tests {
 
     const NANOS_PER_SECOND: i64 = 1_000_000_000;
 
-    #[test]
-    fn open_interest_delegates_to_engine_multi_mode_study_and_legend() {
+    fn chart_with_open_interest() -> (AerisChartView, i64) {
         let mut chart = AerisChartView::new();
         assert!(
             chart
@@ -147,8 +146,18 @@ mod tests {
                 })
                 .expect("enable open interest")
         );
+        let last_sec: i64 = format!(
+            "{:.0}",
+            chart.product_bars.last_time().expect("demo chart has bars")
+        )
+        .parse()
+        .expect("unix seconds");
+        (chart, last_sec)
+    }
 
-        let last_sec = chart.product_bars.last_time().expect("demo chart has bars") as i64;
+    #[test]
+    fn open_interest_delegates_to_engine_multi_mode_study_and_legend() {
+        let (mut chart, last_sec) = chart_with_open_interest();
         let initial_panes = chart.engine.panes.len();
         assert!(chart.apply_open_interest(&[
             OpenInterestBar {
@@ -252,16 +261,7 @@ mod tests {
 
     #[test]
     fn keyboard_delete_of_selected_open_interest_removes_study_without_runtime_error() {
-        let mut chart = AerisChartView::new();
-        assert!(
-            chart
-                .set_order_flow_settings(OrderFlowSettings {
-                    open_interest: Some(OpenInterestSettings::default()),
-                    ..OrderFlowSettings::default()
-                })
-                .expect("enable open interest")
-        );
-        let last_sec = chart.product_bars.last_time().expect("demo chart has bars") as i64;
+        let (mut chart, last_sec) = chart_with_open_interest();
         assert!(chart.apply_open_interest(&[OpenInterestBar {
             timestamp_unix_nanos: last_sec * NANOS_PER_SECOND,
             open: None,

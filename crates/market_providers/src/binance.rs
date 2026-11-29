@@ -125,6 +125,7 @@ pub(crate) fn provider_spec(
     liquidation_ledger: Arc<LiquidationLedger>,
 ) -> ProviderRuntimeSpec {
     let liq_for_rt = Arc::clone(&liquidation_ledger);
+    let liq_for_breakdown = Arc::clone(&liquidation_ledger);
     crypto_provider_spec(
         BINANCE_DESCRIPTOR,
         CryptoHistorySource::Binance(BinanceHttpClient::default()),
@@ -149,6 +150,34 @@ pub(crate) fn provider_spec(
             request,
             stop,
         )
+    }))
+    .with_liquidation_breakdown(Arc::new(move |provider_symbol, period, max_points| {
+        let Ok(sym_ref) = aeris_binance_market_adapter::parse_provider_symbol(provider_symbol)
+        else {
+            return Vec::new();
+        };
+        if sym_ref.kind != BinanceMarketKind::UsdmPerp {
+            return Vec::new();
+        }
+        let samples: Vec<aeris_provider_spi::LiquidationSample> = liq_for_breakdown
+            .snapshot_buckets(&sym_ref.wire_symbol, period, max_points)
+            .into_iter()
+            .map(|b| aeris_provider_spi::LiquidationSample {
+                timestamp_unix_nanos: b.timestamp_unix_nanos,
+                long_usd: b.long_usd,
+                short_usd: b.short_usd,
+                long_contracts: b.long_contracts,
+                short_contracts: b.short_contracts,
+            })
+            .collect();
+        if samples.is_empty() {
+            Vec::new()
+        } else {
+            vec![aeris_provider_spi::VenueLiquidationSeries {
+                venue_id: "binance",
+                samples,
+            }]
+        }
     }))
 }
 

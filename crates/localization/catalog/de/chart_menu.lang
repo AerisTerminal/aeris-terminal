@@ -236,6 +236,7 @@ indicator_settings = Indikatoreinstellungen
 apply = Anwenden
 favorites = Favoriten
 my_templates = Meine Vorlagen
+my_scripts = Meine Skripte
 indicator_templates = Indikatorvorlagen
 save_indicator_template = Indikatorvorlage speichern…
 save_indicator_template_title = Indikatorvorlage speichern

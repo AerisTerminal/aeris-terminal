@@ -18,6 +18,38 @@ pub const MAXIMUM_STUDY_DIAGNOSTICS: usize = 128;
 pub const MAXIMUM_PROJECT_NAME_BYTES: usize = 96;
 /// Current schema version for user study project manifests.
 pub const STUDY_PROJECT_MANIFEST_VERSION: u32 = 1;
+/// Current Aeris Script language version (`//@version=2`).
+pub const CURRENT_AERIS_SCRIPT_VERSION: u32 = 2;
+
+/// Kind of user-authored script declared via `indicator!`, `strategy!`, or `library!`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum StudyScriptKind {
+    #[default]
+    Indicator,
+    Strategy,
+    Library,
+}
+
+impl StudyScriptKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Indicator => "indicator",
+            Self::Strategy => "strategy",
+            Self::Library => "library",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "indicator" | "study" => Some(Self::Indicator),
+            "strategy" => Some(Self::Strategy),
+            "library" | "lib" => Some(Self::Library),
+            _ => None,
+        }
+    }
+}
 
 /// Explicit sandbox capabilities a user-authored study project may request.
 ///
@@ -47,6 +79,14 @@ pub struct StudyProjectManifest {
     pub identifier: String,
     /// Human-readable display name shown in the Study Editor and indicator menu.
     pub name: String,
+    /// Optional compact badge label (`shorttitle`) shown in chart legends.
+    pub short_title: Option<String>,
+    /// Declared script language version (`1..=CURRENT_AERIS_SCRIPT_VERSION`).
+    pub script_version: u32,
+    /// Declared script kind (`Indicator`, `Strategy`, or `Library`).
+    pub kind: StudyScriptKind,
+    /// Whether the user starred this script in the Indicators menu (`Favorites`).
+    pub favorite: bool,
     /// Exact Study SDK compatibility epoch this project targets.
     pub sdk_compatibility_epoch: u32,
     /// Monotonic durable implementation revision (`>= 1`).
@@ -63,6 +103,7 @@ pub struct StudyProjectManifest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StudyProjectValidationError {
     UnsupportedManifestVersion(u32),
+    UnsupportedScriptVersion(u32),
     InvalidIdentifier,
     ReservedIdentifier,
     InvalidName,
@@ -82,6 +123,10 @@ impl StudyProjectManifest {
             manifest_version: STUDY_PROJECT_MANIFEST_VERSION,
             identifier: identifier.into(),
             name: name.into(),
+            short_title: None,
+            script_version: CURRENT_AERIS_SCRIPT_VERSION,
+            kind: StudyScriptKind::Indicator,
+            favorite: false,
             sdk_compatibility_epoch: STUDY_SDK_COMPATIBILITY_EPOCH,
             implementation_revision: 1,
             capabilities: BTreeSet::from([StudyProjectCapability::MarketBars]),
@@ -98,6 +143,11 @@ impl StudyProjectManifest {
         if self.manifest_version != STUDY_PROJECT_MANIFEST_VERSION {
             return Err(StudyProjectValidationError::UnsupportedManifestVersion(
                 self.manifest_version,
+            ));
+        }
+        if self.script_version == 0 || self.script_version > CURRENT_AERIS_SCRIPT_VERSION {
+            return Err(StudyProjectValidationError::UnsupportedScriptVersion(
+                self.script_version,
             ));
         }
         let id = self.identifier.trim();
@@ -191,144 +241,144 @@ pub enum StudyProjectTemplate {
 
 fn stateless_overlay_source(identifier: &str, name: &str) -> String {
     format!(
-        r"// Study: {name} ({identifier})
-// Stateless overlay computing the HL2 bar midpoint.
-// Return `f64::NAN` for bars that should render as a hard gap.
+        r#"//@version=2
+// Study: {name} ({identifier})
+// @input: len | int | 20 | Length | min=2 | max=200 | group=Calculation
+// @output: value | {name} | line | linewidth=2
+indicator!("{name}", shorttitle = "HL2", overlay = true, calc_mode = "every_tick");
 
-pub fn calculate(
-    _open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    _close: &[f64],
-    _volume: &[f64],
-    out: &mut [f64],
-) {{
-    for i in 0..out.len() {{
-        out[i] = (high[i] + low[i]) * 0.5;
+pub fn run(ctx: &mut super::Ctx<'_>) {{
+    let len = (ctx.int("len", 20) as usize).clamp(2, 200);
+    let hl2 = ctx.hl2();
+    let smooth = super::ta::ema(&hl2, len);
+    let bull = super::Color::rgb(34, 197, 94);
+    let bear = super::Color::rgb(239, 68, 68);
+    for i in 0..ctx.len() {{
+        let val = if smooth[i].is_finite() {{ smooth[i] }} else {{ hl2[i] }};
+        ctx.plot(0, i, val);
+        let prev = if i > 0 {{ val.min(hl2[i - 1]) }} else {{ val }};
+        ctx.plot_color(0, i, if val >= prev {{ bull }} else {{ bear }});
     }}
 }}
-"
+"#
     )
 }
 
 fn stateful_recursive_source(identifier: &str, name: &str) -> String {
     format!(
-        r"// Study: {name} ({identifier})
-// Recursive 20-period Exponential Moving Average (EMA).
+        r#"//@version=2
+// Study: {name} ({identifier})
+// @input: period | int | 14 | ATR Length | min=2 | max=100 | group=SuperTrend
+// @input: factor | float | 3.0 | Multiplier | min=0.5 | max=10.0 | step=0.5 | group=SuperTrend
+// @output: value | {name} | line | linewidth=2
+indicator!("{name}", shorttitle = "ST", overlay = true, calc_mode = "every_tick");
 
-pub fn calculate(
-    _open: &[f64],
-    _high: &[f64],
-    _low: &[f64],
-    close: &[f64],
-    _volume: &[f64],
-    out: &mut [f64],
-) {{
-    let period = 20.0;
-    let alpha = 2.0 / (period + 1.0);
-    let mut ema = f64::NAN;
-    for i in 0..out.len() {{
-        let c = close[i];
-        if !c.is_finite() {{
-            ema = f64::NAN;
-        }} else if !ema.is_finite() {{
-            ema = c;
-        }} else {{
-            ema = alpha * c + (1.0 - alpha) * ema;
-        }}
-        out[i] = ema;
+pub fn run(ctx: &mut super::Ctx<'_>) {{
+    let period = (ctx.int("period", 14) as usize).clamp(2, 100);
+    let factor = ctx.float("factor", 3.0).max(0.5);
+    let (st, dir) = super::ta::supertrend(ctx.high(), ctx.low(), ctx.close(), factor, period);
+    let bull = super::Color::rgb(16, 185, 129);
+    let bear = super::Color::rgb(244, 63, 94);
+    for i in 0..ctx.len() {{
+        let v = if st[i].is_finite() {{ st[i] }} else {{ ctx.close()[i] }};
+        ctx.plot(0, i, v);
+        ctx.plot_color(0, i, if dir[i] < 0.0 {{ bull }} else {{ bear }});
     }}
 }}
-"
+"#
     )
 }
 
 fn multi_timeframe_source(identifier: &str, name: &str) -> String {
     format!(
-        r"// Study: {name} ({identifier})
-// Non-repainting 5-bar higher-timeframe stepped close.
+        r#"//@version=2
+// Study: {name} ({identifier})
+// @request_tf: htf | 15m | confirmed | carry
+// @input: len | int | 20 | HTF EMA Length | min=2 | max=200 | group=MTF
+// @output: value | HTF Trend | stepline | linewidth=2
+indicator!("{name}", shorttitle = "MTF", overlay = true, calc_mode = "every_tick");
 
-pub fn calculate(
-    _open: &[f64],
-    _high: &[f64],
-    _low: &[f64],
-    close: &[f64],
-    _volume: &[f64],
-    out: &mut [f64],
-) {{
-    let bucket = 5usize;
-    let mut confirmed_close = f64::NAN;
-    for i in 0..out.len() {{
-        if i >= bucket && i % bucket == 0 {{
-            confirmed_close = close[i - 1];
-        }}
-        out[i] = confirmed_close;
+pub fn run(ctx: &mut super::Ctx<'_>) {{
+    let len = (ctx.int("len", 20) as usize).clamp(2, 200);
+    let htf_ema = ctx.security(0, |htf| super::ta::ema(htf.close(), len));
+    let fallback = super::ta::ema(ctx.close(), len);
+    for i in 0..ctx.len() {{
+        let v = htf_ema.get(i).copied().unwrap_or(f64::NAN);
+        ctx.plot(0, i, if v.is_finite() {{ v }} else {{ fallback[i] }});
     }}
 }}
-"
+"#
     )
 }
 
 fn donchian_midline_source(identifier: &str, name: &str) -> String {
     format!(
-        r"// Study: {name} ({identifier})
-// Rolling 20-bar Donchian channel midline.
+        r#"//@version=2
+// Study: {name} ({identifier})
+// @input: lookback | int | 20 | Channel Length | min=5 | max=200 | group=Structure
+// @output: value | Midline | line | linewidth=2
+indicator!("{name}", shorttitle = "HUD", overlay = true, calc_mode = "every_tick");
 
-pub fn calculate(
-    _open: &[f64],
-    high: &[f64],
-    low: &[f64],
-    _close: &[f64],
-    _volume: &[f64],
-    out: &mut [f64],
-) {{
-    let lookback = 20usize;
-    for i in 0..out.len() {{
-        if i + 1 < lookback {{
-            out[i] = f64::NAN;
-            continue;
-        }}
-        let start = i + 1 - lookback;
-        let mut hh = f64::NEG_INFINITY;
-        let mut ll = f64::INFINITY;
-        for j in start..=i {{
-            if high[j] > hh {{ hh = high[j]; }}
-            if low[j] < ll {{ ll = low[j]; }}
-        }}
-        out[i] = (hh + ll) * 0.5;
+pub fn run(ctx: &mut super::Ctx<'_>) {{
+    let lookback = (ctx.int("lookback", 20) as usize).clamp(2, 200);
+    let (upper, mid, lower) = super::ta::dc(ctx.high(), ctx.low(), lookback);
+    for i in 0..ctx.len() {{
+        ctx.plot(0, i, mid[i]);
+    }}
+    let last = ctx.last_bar();
+    if upper[last].is_finite() && lower[last].is_finite() {{
+        let x1 = last.saturating_sub(lookback) as f64;
+        let x2 = last as f64;
+        super::BoxZone::new(x1, upper[last], x2, lower[last])
+            .id("active_range")
+            .border(super::Color::rgba(56, 189, 248, 200), 1, super::LINE_DASHED)
+            .fill(super::Color::rgba(56, 189, 248, 28))
+            .text("RANGE", super::Color::rgb(226, 232, 240))
+            .draw();
+        let mut hud = super::Table::new(super::TABLE_TOP_RIGHT, 2, 3);
+        hud.header(0, "METRIC");
+        hud.header(1, "VALUE");
+        hud.cell(0, 1, "Symbol", super::ALIGN_LEFT);
+        hud.cell(1, 1, &super::syminfo::ticker(), super::ALIGN_RIGHT);
+        hud.cell(0, 2, "Midline", super::ALIGN_LEFT);
+        hud.cell(1, 2, &format!("{{:.2}}", mid[last]), super::ALIGN_RIGHT);
     }}
 }}
-"
+"#
     )
 }
 
 fn breakout_alert_source(identifier: &str, name: &str) -> String {
     format!(
-        r"// Study: {name} ({identifier})
-// Breakout level: plots close when breaking above the prior 10-bar high.
+        r#"//@version=2
+// Study: {name} ({identifier})
+// @input: lookback | int | 10 | Breakout Lookback | min=2 | max=100 | group=Signals
+// @output: value | Breakout Level | stepline | linewidth=2
+indicator!("{name}", shorttitle = "BRK", overlay = true, calc_mode = "bar_close");
 
-pub fn calculate(
-    _open: &[f64],
-    high: &[f64],
-    _low: &[f64],
-    close: &[f64],
-    _volume: &[f64],
-    out: &mut [f64],
-) {{
-    let lookback = 10usize;
-    for i in 0..out.len() {{
-        if i < lookback {{
-            out[i] = f64::NAN;
+pub fn run(ctx: &mut super::Ctx<'_>) {{
+    let lookback = (ctx.int("lookback", 10) as usize).clamp(2, 100);
+    let hh = super::ta::highest(ctx.high(), lookback);
+    let close = ctx.close();
+    for i in 0..ctx.len() {{
+        if i == 0 || !hh[i - 1].is_finite() {{
+            ctx.plot(0, i, f64::NAN);
             continue;
         }}
-        let mut prev_high = f64::NEG_INFINITY;
-        for j in (i - lookback)..i {{
-            if high[j] > prev_high {{ prev_high = high[j]; }}
+        let level = hh[i - 1];
+        ctx.plot(0, i, level);
+        if close[i] > level && close[i - 1] <= level {{
+            super::Label::below_bar(i, "BRK")
+                .shape(super::LABEL_TRIANGLE_UP)
+                .color(super::Color::rgb(34, 197, 94), super::Color::rgb(255, 255, 255))
+                .draw();
+            if i == ctx.last_bar() {{
+                ctx.alert("breakout_up", &format!("Breakout above {{level:.2}}"), super::ALERT_ONCE_PER_BAR_CLOSE);
+            }}
         }}
-        out[i] = if close[i] > prev_high {{ close[i] }} else {{ prev_high }};
     }}
 }}
-"
+"#
     )
 }
 

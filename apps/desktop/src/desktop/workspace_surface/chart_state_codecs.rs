@@ -608,36 +608,102 @@ impl RejectedSavedPresentation {
 
 pub(super) const fn chart_study_plot(plot: StudyPlotKind) -> ChartStudyPlotKind {
     match plot {
-        StudyPlotKind::Line | StudyPlotKind::Circles | StudyPlotKind::Cross => {
-            ChartStudyPlotKind::Line
-        }
+        StudyPlotKind::Line => ChartStudyPlotKind::Line,
+        StudyPlotKind::LineWithBreaks => ChartStudyPlotKind::LineWithBreaks,
         StudyPlotKind::StepLine => ChartStudyPlotKind::StepLine,
-        StudyPlotKind::Histogram | StudyPlotKind::Columns => ChartStudyPlotKind::Histogram,
+        StudyPlotKind::Histogram => ChartStudyPlotKind::Histogram,
+        StudyPlotKind::Columns => ChartStudyPlotKind::Columns,
         StudyPlotKind::Area => ChartStudyPlotKind::Area,
+        StudyPlotKind::Circles => ChartStudyPlotKind::Circles,
+        StudyPlotKind::Cross => ChartStudyPlotKind::Cross,
     }
 }
 
+pub(super) const fn chart_study_line_style(
+    style: aeris_market_runtime::study::StudyLineStyle,
+) -> aeris_chart_integration::ChartStudyLineStyle {
+    match style {
+        aeris_market_runtime::study::StudyLineStyle::Solid => {
+            aeris_chart_integration::ChartStudyLineStyle::Solid
+        }
+        aeris_market_runtime::study::StudyLineStyle::Dashed => {
+            aeris_chart_integration::ChartStudyLineStyle::Dashed
+        }
+        aeris_market_runtime::study::StudyLineStyle::Dotted => {
+            aeris_chart_integration::ChartStudyLineStyle::Dotted
+        }
+    }
+}
+
+const fn chart_study_text_align(
+    align: aeris_market_runtime::study::StudyTextAlign,
+) -> aeris_chart_integration::ChartStudyTextAlign {
+    match align {
+        aeris_market_runtime::study::StudyTextAlign::Left => {
+            aeris_chart_integration::ChartStudyTextAlign::Left
+        }
+        aeris_market_runtime::study::StudyTextAlign::Center => {
+            aeris_chart_integration::ChartStudyTextAlign::Center
+        }
+        aeris_market_runtime::study::StudyTextAlign::Right => {
+            aeris_chart_integration::ChartStudyTextAlign::Right
+        }
+    }
+}
+
+const fn chart_study_text_valign(
+    valign: aeris_market_runtime::study::StudyTextVAlign,
+) -> aeris_chart_integration::ChartStudyTextVAlign {
+    match valign {
+        aeris_market_runtime::study::StudyTextVAlign::Top => {
+            aeris_chart_integration::ChartStudyTextVAlign::Top
+        }
+        aeris_market_runtime::study::StudyTextVAlign::Middle => {
+            aeris_chart_integration::ChartStudyTextVAlign::Middle
+        }
+        aeris_market_runtime::study::StudyTextVAlign::Bottom => {
+            aeris_chart_integration::ChartStudyTextVAlign::Bottom
+        }
+    }
+}
+
+const fn chart_study_text_size(
+    size: aeris_market_runtime::study::StudyTextSize,
+) -> aeris_chart_integration::ChartStudyTextSize {
+    match size {
+        aeris_market_runtime::study::StudyTextSize::Tiny => {
+            aeris_chart_integration::ChartStudyTextSize::Tiny
+        }
+        aeris_market_runtime::study::StudyTextSize::Small => {
+            aeris_chart_integration::ChartStudyTextSize::Small
+        }
+        aeris_market_runtime::study::StudyTextSize::Normal => {
+            aeris_chart_integration::ChartStudyTextSize::Normal
+        }
+        aeris_market_runtime::study::StudyTextSize::Large
+        | aeris_market_runtime::study::StudyTextSize::Huge => {
+            aeris_chart_integration::ChartStudyTextSize::Large
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 pub(super) fn chart_study_scene_deltas(
     deltas: &[aeris_market_runtime::study::StudySceneDelta],
 ) -> Vec<aeris_chart_integration::ChartStudySceneDelta> {
     use aeris_chart_integration::{
-        ChartStudyLabelPlacement, ChartStudyLineStyle, ChartStudySceneBox, ChartStudySceneDelta,
-        ChartStudySceneLabel, ChartStudySceneLine, ChartStudySceneObject, ChartStudyScenePolyline,
-        ChartStudySceneTable, ChartStudySceneTableCell, ChartStudyTablePosition,
+        ChartStudyLabelPlacement, ChartStudyLabelShape, ChartStudySceneBox, ChartStudySceneDelta,
+        ChartStudySceneLabel, ChartStudySceneLine, ChartStudySceneLineFill, ChartStudySceneObject,
+        ChartStudyScenePolyline, ChartStudySceneTable, ChartStudySceneTableCell,
+        ChartStudyTablePosition,
     };
     use aeris_market_runtime::study::{
-        StudyLabelStyle, StudyLineExtend, StudyLineStyle, StudySceneDelta, StudySceneObject,
-        StudyTablePosition,
+        StudyLabelStyle, StudyLineExtend, StudySceneDelta, StudySceneObject, StudyTablePosition,
     };
 
     let convert_object = |object: &StudySceneObject| -> Option<ChartStudySceneObject> {
         match object {
             StudySceneObject::Line(line) => {
-                let style = match line.style {
-                    StudyLineStyle::Solid => ChartStudyLineStyle::Solid,
-                    StudyLineStyle::Dashed => ChartStudyLineStyle::Dashed,
-                    StudyLineStyle::Dotted => ChartStudyLineStyle::Dotted,
-                };
                 Some(ChartStudySceneObject::Line(ChartStudySceneLine {
                     x1_unix_nanos: line.start.timestamp_unix_nanos,
                     y1: line.start.price,
@@ -645,7 +711,7 @@ pub(super) fn chart_study_scene_deltas(
                     y2: line.end.price,
                     color_rgba: line.color.to_rgba_u32(),
                     width: line.width,
-                    style,
+                    style: chart_study_line_style(line.style),
                     extend_left: matches!(
                         line.extend,
                         StudyLineExtend::Left | StudyLineExtend::Both
@@ -654,6 +720,13 @@ pub(super) fn chart_study_scene_deltas(
                         line.extend,
                         StudyLineExtend::Right | StudyLineExtend::Both
                     ),
+                }))
+            }
+            StudySceneObject::LineFill(fill) => {
+                Some(ChartStudySceneObject::LineFill(ChartStudySceneLineFill {
+                    first_object_id: fill.first_line.0,
+                    second_object_id: fill.second_line.0,
+                    color_rgba: fill.color.to_rgba_u32(),
                 }))
             }
             StudySceneObject::Box(rect) => Some(ChartStudySceneObject::Box(ChartStudySceneBox {
@@ -666,6 +739,16 @@ pub(super) fn chart_study_scene_deltas(
                     .fill_color
                     .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
                 border_width: rect.border_width,
+                border_style: chart_study_line_style(rect.border_style),
+                extend_left: matches!(rect.extend, StudyLineExtend::Left | StudyLineExtend::Both),
+                extend_right: matches!(rect.extend, StudyLineExtend::Right | StudyLineExtend::Both),
+                text: rect.text.clone(),
+                text_color_rgba: rect
+                    .text_color
+                    .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+                text_halign: chart_study_text_align(rect.text_halign),
+                text_valign: chart_study_text_valign(rect.text_valign),
+                text_size: chart_study_text_size(rect.text_size),
             })),
             StudySceneObject::Polyline(poly) => {
                 Some(ChartStudySceneObject::Polyline(ChartStudyScenePolyline {
@@ -680,23 +763,77 @@ pub(super) fn chart_study_scene_deltas(
                         .fill_color
                         .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
                     width: poly.width,
+                    style: chart_study_line_style(poly.style),
                 }))
             }
             StudySceneObject::Label(label) => {
-                let placement = match label.style {
-                    StudyLabelStyle::LabelDown => ChartStudyLabelPlacement::Above,
-                    StudyLabelStyle::LabelUp => ChartStudyLabelPlacement::Below,
-                    StudyLabelStyle::LabelLeft => ChartStudyLabelPlacement::Right,
-                    StudyLabelStyle::LabelRight => ChartStudyLabelPlacement::Left,
-                    _ => ChartStudyLabelPlacement::Center,
+                let (placement, shape) = match label.style {
+                    StudyLabelStyle::LabelDown => (
+                        ChartStudyLabelPlacement::Above,
+                        ChartStudyLabelShape::CalloutDown,
+                    ),
+                    StudyLabelStyle::LabelUp => (
+                        ChartStudyLabelPlacement::Below,
+                        ChartStudyLabelShape::CalloutUp,
+                    ),
+                    StudyLabelStyle::LabelLeft => (
+                        ChartStudyLabelPlacement::Right,
+                        ChartStudyLabelShape::CalloutLeft,
+                    ),
+                    StudyLabelStyle::LabelRight => (
+                        ChartStudyLabelPlacement::Left,
+                        ChartStudyLabelShape::CalloutRight,
+                    ),
+                    StudyLabelStyle::TextOnly => (
+                        ChartStudyLabelPlacement::Center,
+                        ChartStudyLabelShape::TextOnly,
+                    ),
+                    StudyLabelStyle::Circle => (
+                        ChartStudyLabelPlacement::Center,
+                        ChartStudyLabelShape::Circle,
+                    ),
+                    StudyLabelStyle::TriangleUp => (
+                        ChartStudyLabelPlacement::Below,
+                        ChartStudyLabelShape::TriangleUp,
+                    ),
+                    StudyLabelStyle::TriangleDown => (
+                        ChartStudyLabelPlacement::Above,
+                        ChartStudyLabelShape::TriangleDown,
+                    ),
+                    StudyLabelStyle::ArrowUp => (
+                        ChartStudyLabelPlacement::Below,
+                        ChartStudyLabelShape::ArrowUp,
+                    ),
+                    StudyLabelStyle::ArrowDown => (
+                        ChartStudyLabelPlacement::Above,
+                        ChartStudyLabelShape::ArrowDown,
+                    ),
+                    StudyLabelStyle::Cross => (
+                        ChartStudyLabelPlacement::Center,
+                        ChartStudyLabelShape::Cross,
+                    ),
+                    StudyLabelStyle::Diamond => (
+                        ChartStudyLabelPlacement::Center,
+                        ChartStudyLabelShape::Diamond,
+                    ),
+                    StudyLabelStyle::Square => (
+                        ChartStudyLabelPlacement::Center,
+                        ChartStudyLabelShape::Square,
+                    ),
+                    StudyLabelStyle::Flag => {
+                        (ChartStudyLabelPlacement::Above, ChartStudyLabelShape::Flag)
+                    }
                 };
+                let bg = (label.color.a > 0).then(|| label.color.to_rgba_u32());
                 Some(ChartStudySceneObject::Label(ChartStudySceneLabel {
                     x_unix_nanos: label.point.timestamp_unix_nanos,
                     y: label.point.price,
                     text: label.text.clone(),
                     text_color_rgba: label.text_color.to_rgba_u32(),
-                    background_color_rgba: Some(label.color.to_rgba_u32()),
+                    background_color_rgba: bg,
                     placement,
+                    shape,
+                    size: chart_study_text_size(label.size),
                 }))
             }
             StudySceneObject::Table(table) => {
@@ -724,6 +861,11 @@ pub(super) fn chart_study_scene_deltas(
                         background_color_rgba: cell
                             .background_color
                             .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+                        align: Some(chart_study_text_align(cell.align)),
+                        text_size: chart_study_text_size(cell.text_size),
+                        bold: cell.bold,
+                        colspan: cell.colspan.max(1),
+                        rowspan: cell.rowspan.max(1),
                     })
                     .collect();
                 Some(ChartStudySceneObject::Table(ChartStudySceneTable {
@@ -734,10 +876,10 @@ pub(super) fn chart_study_scene_deltas(
                         .border_color
                         .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
                     background_color_rgba: None,
+                    border_width: table.border_width.max(1),
                     cells,
                 }))
             }
-            StudySceneObject::LineFill(_) => None,
         }
     };
 

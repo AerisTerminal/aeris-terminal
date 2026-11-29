@@ -1,6 +1,6 @@
 use super::{
     StudyDefinition, StudyExecutionContext, StudyInstanceId, StudyInvalidationPolicy,
-    StudyRuntimeError, StudySettings,
+    StudyRuntimeError, StudySettings, StudyUpdateCadence,
 };
 use aeris_market_data::BarSeriesKey;
 use aeris_market_engine::{MarketDataLeaseId, StreamRequirements};
@@ -150,6 +150,11 @@ pub struct NativeStudyProgram {
     pub intrabar_state_factory: Option<NativeStudyStateFactory>,
     /// When `true`, the study opts into read-only [`super::StudyChartContext`] updates.
     pub observes_chart_context: bool,
+    /// Default live recalculation cadence (`EveryTick`, `OnBarClose`, `ThrottledMs`), overridable via settings.
+    pub update_cadence: StudyUpdateCadence,
+    /// When `true`, secondary market inputs (`index > 0`) that are not yet available degrade to `None`
+    /// rather than blocking primary study execution.
+    pub optional_secondary_inputs: bool,
 }
 
 impl NativeStudyProgram {
@@ -162,6 +167,8 @@ impl NativeStudyProgram {
             state_factory: None,
             intrabar_state_factory: None,
             observes_chart_context: false,
+            update_cadence: StudyUpdateCadence::EveryTick,
+            optional_secondary_inputs: false,
         }
     }
 
@@ -175,6 +182,8 @@ impl NativeStudyProgram {
             state_factory: None,
             intrabar_state_factory: None,
             observes_chart_context: false,
+            update_cadence: StudyUpdateCadence::EveryTick,
+            optional_secondary_inputs: false,
         }
     }
 
@@ -191,6 +200,8 @@ impl NativeStudyProgram {
             state_factory: Some(state_factory),
             intrabar_state_factory: None,
             observes_chart_context: false,
+            update_cadence: StudyUpdateCadence::EveryTick,
+            optional_secondary_inputs: false,
         }
     }
 
@@ -205,6 +216,20 @@ impl NativeStudyProgram {
     #[must_use]
     pub const fn with_chart_context(mut self) -> Self {
         self.observes_chart_context = true;
+        self
+    }
+
+    /// Sets the default live recalculation cadence for this study program.
+    #[must_use]
+    pub const fn with_update_cadence(mut self, cadence: StudyUpdateCadence) -> Self {
+        self.update_cadence = cadence;
+        self
+    }
+
+    /// Allows secondary market dependencies (`index > 0`) to resolve as `None` while loading or unsupported.
+    #[must_use]
+    pub const fn with_optional_secondary_inputs(mut self) -> Self {
+        self.optional_secondary_inputs = true;
         self
     }
 }

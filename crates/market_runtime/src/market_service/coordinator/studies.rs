@@ -29,21 +29,149 @@ fn study_market_series_live_ready(
     }
 }
 
+#[cfg(test)]
 pub(super) fn study_live_market_data<'a>(
     engine: &MarketEngine,
     order_books: &'a BTreeMap<(String, String), ProviderOrderBook>,
     series_live: &SeriesLifecycles,
     input: &StudyMarketInput,
 ) -> Option<StudyLiveMarketData<'a>> {
+    study_live_market_data_full(engine, order_books, None, None, None, series_live, input)
+}
+
+fn build_instrument_meta(
+    inst: &aeris_contracts::InstallProviderInstrument,
+) -> crate::study::StudyInstrumentMeta<'_> {
+    use num_traits::ToPrimitive;
+
+    let price_scale = u8::try_from(inst.price_scale).unwrap_or(2);
+    let quantity_scale = u8::try_from(inst.quantity_scale).unwrap_or(0);
+    let tick_size = inst
+        .price_increment
+        .and_then(|inc| inc.to_f64())
+        .map(|inc| inc / 10_f64.powi(i32::from(price_scale)))
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let contract = inst.contract_metadata.as_deref();
+    let lot_size = contract
+        .and_then(|c| c.order_quantity_increment)
+        .and_then(|inc| inc.to_f64())
+        .map(|inc| inc / 10_f64.powi(i32::from(quantity_scale)))
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let point_value = contract
+        .and_then(|c| Some((c.point_value?.to_f64()?, c.point_value_scale?)))
+        .map(|(pv, scale)| pv / 10_f64.powi(i32::try_from(scale).unwrap_or(0)))
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let asset_class = match contract.and_then(|c| c.instrument_class) {
+        Some(1) => "equity",
+        Some(2) => "option",
+        Some(3) => "future",
+        Some(4) => "forex",
+        Some(5) => "crypto_spot",
+        Some(6) => "crypto_perp",
+        _ => "other",
+    };
+    let exchange_timezone = contract
+        .and_then(|c| c.session_hours.first())
+        .map(|s| s.timezone.as_str())
+        .filter(|tz| !tz.is_empty())
+        .unwrap_or("UTC");
+    crate::study::StudyInstrumentMeta {
+        provider_id: inst.provider.as_str(),
+        instrument_id: inst.instrument_id.as_str(),
+        provider_symbol: inst.provider_symbol.as_str(),
+        display_symbol: inst.display_symbol.as_str(),
+        venue_id: inst.venue_id.as_str(),
+        price_scale,
+        quantity_scale,
+        tick_size,
+        lot_size,
+        point_value,
+        currency: contract.and_then(|c| c.currency.as_deref()),
+        contract_expiry: contract.and_then(|c| c.contract_expiry.as_deref()),
+        asset_class,
+        exchange_timezone,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn study_live_market_data_full<'a>(
+    engine: &MarketEngine,
+    order_books: &'a BTreeMap<(String, String), ProviderOrderBook>,
+    catalog: Option<&'a BTreeMap<(String, String), aeris_contracts::InstallProviderInstrument>>,
+    liquidation_snapshots: Option<
+        &'a BTreeMap<BarSeriesKey, Vec<crate::study::StudyVenueLiquidations>>,
+    >,
+    oi_snapshots: Option<&'a BTreeMap<BarSeriesKey, Vec<crate::study::StudyOpenInterestSample>>>,
+    series_live: &SeriesLifecycles,
+    input: &StudyMarketInput,
+) -> Option<StudyLiveMarketData<'a>> {
+    let needs_live_book = input.streams.contains(MarketStream::Quotes)
+        || input.streams.contains(MarketStream::Trades)
+        || input.streams.contains(MarketStream::Depth);
+    let meta = order_books
+        .get(&(
+            input.series.provider_id.clone(),
+            input.series.instrument_id.clone(),
+        ))
+        .filter(|book| book.instrument.entitlement_id == input.series.entitlement_id)
+        .map(|book| build_instrument_meta(&book.instrument))
+        .or_else(|| {
+            catalog
+                .and_then(|cat| {
+                    cat.get(&(
+                        input.series.provider_id.clone(),
+                        input.series.instrument_id.clone(),
+                    ))
+                })
+                .filter(|inst| inst.entitlement_id == input.series.entitlement_id)
+                .map(build_instrument_meta)
+        });
+    let oi = oi_snapshots
+        .and_then(|map| map.get(&input.series))
+        .map_or(&[][..], Vec::as_slice);
+    let liqs = liquidation_snapshots
+        .and_then(|map| map.get(&input.series))
+        .map_or(&[][..], Vec::as_slice);
+
     if !study_market_series_live_ready(engine, series_live, input) {
+        if needs_live_book {
+            return None;
+        }
+        if meta.is_some() || !oi.is_empty() || !liqs.is_empty() {
+            return Some(
+                StudyLiveMarketData::default()
+                    .with_instrument_meta(meta)
+                    .with_open_interest(oi)
+                    .with_liquidations(liqs),
+            );
+        }
         return None;
     }
     let provider = engine.provider_status(&input.series.provider_id)?;
     let provider_generation = provider.generation?;
     let generation = provider_generation.0.get();
-    order_books
+    if let Some(live) = order_books
         .values()
         .find_map(|book| book.study_live_market_data(input, generation))
+    {
+        return Some(
+            live.with_instrument_meta(meta)
+                .with_open_interest(oi)
+                .with_liquidations(liqs),
+        );
+    }
+    if needs_live_book {
+        return None;
+    }
+    if meta.is_some() || !oi.is_empty() || !liqs.is_empty() {
+        return Some(
+            StudyLiveMarketData::default()
+                .with_instrument_meta(meta)
+                .with_open_interest(oi)
+                .with_liquidations(liqs),
+        );
+    }
+    None
 }
 
 impl Coordinator<'_> {
@@ -268,6 +396,11 @@ impl Coordinator<'_> {
                             background_colors: overlay.background_colors,
                             levels: overlay.levels,
                             fills: overlay.fills,
+                            fill_bottom_colors: overlay.fill_bottom_colors,
+                            fill_bar_colors: overlay.fill_bar_colors,
+                            output_presentations: overlay.output_presentations,
+                            candles: overlay.candles,
+                            candles_as_bars: overlay.candles_as_bars,
                         },
                     ));
                 }
@@ -297,16 +430,109 @@ impl Coordinator<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(in super::super) fn execute_study_change(
         &mut self,
         change: StudyChange<'_>,
     ) -> Result<StudyExecutionBatch, StudyRuntimeError> {
+        let mut liquidation_snapshots =
+            BTreeMap::<BarSeriesKey, Vec<crate::study::StudyVenueLiquidations>>::new();
+        if !self.liquidation_breakdowns.is_empty() {
+            for series in self.studies.market_leases_requiring_trades() {
+                if let Some(reader) = self.liquidation_breakdowns.get(series.provider_id.as_str())
+                    && let Some(provider_symbol) = self
+                        .order_books
+                        .get(&(series.provider_id.clone(), series.instrument_id.clone()))
+                        .map(|book| book.instrument.provider_symbol.as_str())
+                        .or_else(|| {
+                            self.catalog
+                                .get(&(series.provider_id.clone(), series.instrument_id.clone()))
+                                .map(|inst| inst.provider_symbol.as_str())
+                        })
+                {
+                    let raw_venues = reader(
+                        provider_symbol,
+                        series.period,
+                        aeris_provider_spi::MAXIMUM_LIQUIDATION_POINTS,
+                    );
+                    if !raw_venues.is_empty() {
+                        let converted = raw_venues
+                            .into_iter()
+                            .take(aeris_provider_spi::MAXIMUM_LIQUIDATION_VENUES)
+                            .map(|v| crate::study::StudyVenueLiquidations {
+                                venue_id: v.venue_id,
+                                samples: v
+                                    .samples
+                                    .into_iter()
+                                    .map(|s| crate::study::StudyLiquidationSample {
+                                        timestamp_unix_nanos: s.timestamp_unix_nanos,
+                                        long_usd: s.long_usd,
+                                        short_usd: s.short_usd,
+                                        long_contracts: s.long_contracts,
+                                        short_contracts: s.short_contracts,
+                                    })
+                                    .collect(),
+                            })
+                            .collect();
+                        liquidation_snapshots.insert(series.clone(), converted);
+                    }
+                }
+            }
+        }
+        let mut oi_snapshots =
+            BTreeMap::<BarSeriesKey, Vec<crate::study::StudyOpenInterestSample>>::new();
+        {
+            let oi_guard = self
+                .open_interest_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for series in self.studies.active_market_series() {
+                let key = super::super::OpenInterestCacheKey {
+                    provider: series.provider_id.clone(),
+                    instrument_id: series.instrument_id.clone(),
+                    period: series.period,
+                };
+                if let Some(samples) = oi_guard.get_any(&key)
+                    && !samples.is_empty()
+                {
+                    oi_snapshots.insert(
+                        series.clone(),
+                        samples
+                            .iter()
+                            .map(|s| {
+                                let close = s.contracts;
+                                let high = s.high_contracts.unwrap_or(close).max(close);
+                                let low = s.low_contracts.unwrap_or(close).min(close);
+                                crate::study::StudyOpenInterestSample {
+                                    timestamp_unix_nanos: s.timestamp_unix_nanos,
+                                    open: close,
+                                    high,
+                                    low,
+                                    close,
+                                }
+                            })
+                            .collect(),
+                    );
+                }
+            }
+        }
         let engine = &self.engine;
         let order_books = &self.order_books;
+        let catalog = &self.catalog;
         let series_live = &self.series;
         let studies = &mut self.studies;
+        let snapshots_ref = (!liquidation_snapshots.is_empty()).then_some(&liquidation_snapshots);
+        let oi_ref = (!oi_snapshots.is_empty()).then_some(&oi_snapshots);
         let mut live_market = |input: &StudyMarketInput| {
-            study_live_market_data(engine, order_books, series_live, input)
+            study_live_market_data_full(
+                engine,
+                order_books,
+                Some(catalog),
+                snapshots_ref,
+                oi_ref,
+                series_live,
+                input,
+            )
         };
         match change {
             StudyChange::Ready(study_id) => {

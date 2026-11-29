@@ -28,6 +28,12 @@ pub struct StrategyConfig {
     pub slippage_ticks: f64,
     /// Instrument tick size used to convert `slippage_ticks` into price units.
     pub tick_size: f64,
+    /// Default order quantity when an `Entry` specifies `0.0` or `NaN`.
+    pub default_qty: f64,
+    /// Maximum concurrent entries allowed in the same direction (`1` = no pyramiding).
+    pub pyramiding: u16,
+    /// Whether market entries fill on the signal bar's close (`true`) or next bar open (`false`).
+    pub process_orders_on_close: bool,
 }
 
 impl Default for StrategyConfig {
@@ -37,6 +43,9 @@ impl Default for StrategyConfig {
             commission_bps: 0.0,
             slippage_ticks: 0.0,
             tick_size: 0.01,
+            default_qty: 1.0,
+            pyramiding: 1,
+            process_orders_on_close: true,
         }
     }
 }
@@ -118,6 +127,7 @@ struct OpenPosition {
     qty: f64,
     entry_price: f64,
     entry_commission: f64,
+    entry_count: u16,
     entry_id: String,
     profit_price: Option<f64>,
     loss_price: Option<f64>,
@@ -126,7 +136,11 @@ struct OpenPosition {
 
 fn apply_slippage(price: f64, is_buy: bool, config: StrategyConfig) -> f64 {
     let slip = config.slippage_ticks.max(0.0) * config.tick_size.max(0.0);
-    if is_buy { price + slip } else { (price - slip).max(0.0) }
+    if is_buy {
+        price + slip
+    } else {
+        (price - slip).max(0.0)
+    }
 }
 
 fn side_commission(price: f64, qty: f64, config: StrategyConfig) -> f64 {
@@ -169,6 +183,296 @@ fn close_position(
 
 /// Evaluates `commands` deterministically bar-by-bar over `bars` and computes a full
 /// [`StrategyReport`].
+fn usize_to_f64(count: usize) -> f64 {
+    f64::from(u32::try_from(count).unwrap_or(u32::MAX))
+}
+
+#[derive(Clone, Copy)]
+struct BarTick {
+    idx: usize,
+    ts: i64,
+    high: f64,
+    low: f64,
+    close: f64,
+}
+
+struct StrategyEvalState {
+    cash: f64,
+    position: Option<OpenPosition>,
+    trades: Vec<StrategyTrade>,
+}
+
+impl StrategyEvalState {
+    fn record_trade(&mut self, trade: StrategyTrade) {
+        self.cash += trade.net_pnl;
+        if self.trades.len() < MAX_STRATEGY_TRADES {
+            self.trades.push(trade);
+        }
+    }
+
+    fn check_brackets(&mut self, bar: BarTick, config: StrategyConfig) {
+        let Some(pos_ref) = self.position.as_ref() else {
+            return;
+        };
+        if !bar.high.is_finite() || !bar.low.is_finite() {
+            return;
+        }
+        let hit_loss = pos_ref
+            .loss_price
+            .is_some_and(|sl| match pos_ref.direction {
+                StrategyDirection::Long => bar.low <= sl,
+                StrategyDirection::Short => bar.high >= sl,
+            });
+        let hit_profit = pos_ref
+            .profit_price
+            .is_some_and(|tp| match pos_ref.direction {
+                StrategyDirection::Long => bar.high >= tp,
+                StrategyDirection::Short => bar.low <= tp,
+            });
+        if (hit_loss || hit_profit)
+            && let Some(pos) = self.position.take()
+        {
+            let (fill_px, reason) = if hit_loss {
+                (
+                    pos.loss_price.unwrap_or(bar.close),
+                    pos.exit_id.clone().unwrap_or_else(|| "SL".to_string()),
+                )
+            } else {
+                (
+                    pos.profit_price.unwrap_or(bar.close),
+                    pos.exit_id.clone().unwrap_or_else(|| "TP".to_string()),
+                )
+            };
+            let trade = close_position(pos, bar.idx, bar.ts, fill_px, reason, config);
+            self.record_trade(trade);
+        }
+    }
+
+    fn handle_entry(
+        &mut self,
+        id: &str,
+        direction: StrategyDirection,
+        raw_qty: f64,
+        limit_price: Option<f64>,
+        bar: BarTick,
+        config: StrategyConfig,
+    ) {
+        let qty = if raw_qty.is_finite() && raw_qty > 0.0 {
+            raw_qty
+        } else if config.default_qty.is_finite() && config.default_qty > 0.0 {
+            config.default_qty
+        } else {
+            return;
+        };
+        let fill_raw = match limit_price {
+            Some(lp) if lp.is_finite() => {
+                let touched = match direction {
+                    StrategyDirection::Long => bar.low <= lp,
+                    StrategyDirection::Short => bar.high >= lp,
+                };
+                if !touched {
+                    return;
+                }
+                lp
+            }
+            _ => bar.close,
+        };
+        let is_buy = direction == StrategyDirection::Long;
+        let leg_price = apply_slippage(fill_raw, is_buy, config);
+        let leg_commission = side_commission(leg_price, qty, config);
+        let max_pyramiding = config.pyramiding.max(1);
+
+        if let Some(existing) = self.position.as_mut() {
+            if existing.direction == direction {
+                if existing.entry_count >= max_pyramiding {
+                    return;
+                }
+                let combined_qty = existing.qty + qty;
+                if combined_qty > 0.0 {
+                    existing.entry_price =
+                        (existing.entry_price * existing.qty + leg_price * qty) / combined_qty;
+                    existing.qty = combined_qty;
+                    existing.entry_commission += leg_commission;
+                    existing.entry_count = existing.entry_count.saturating_add(1);
+                }
+                return;
+            }
+            if let Some(old) = self.position.take() {
+                let trade = close_position(
+                    old,
+                    bar.idx,
+                    bar.ts,
+                    fill_raw,
+                    format!("Reverse:{id}"),
+                    config,
+                );
+                self.record_trade(trade);
+            }
+        }
+        self.position = Some(OpenPosition {
+            entry_bar: bar.idx,
+            entry_timestamp_ns: bar.ts,
+            direction,
+            qty,
+            entry_price: leg_price,
+            entry_commission: leg_commission,
+            entry_count: 1,
+            entry_id: id.to_string(),
+            profit_price: None,
+            loss_price: None,
+            exit_id: None,
+        });
+    }
+
+    fn process_commands(
+        &mut self,
+        cmds: &[&StrategyCommand],
+        bar: BarTick,
+        config: StrategyConfig,
+    ) {
+        if !bar.close.is_finite() {
+            return;
+        }
+        for cmd in cmds {
+            match cmd {
+                StrategyCommand::Entry {
+                    id,
+                    direction,
+                    qty,
+                    limit_price,
+                    ..
+                } => self.handle_entry(id, *direction, *qty, *limit_price, bar, config),
+                StrategyCommand::Exit {
+                    id,
+                    from_entry,
+                    profit_price,
+                    loss_price,
+                    ..
+                } => {
+                    if let Some(pos) = self.position.as_mut()
+                        && (from_entry.is_empty() || pos.entry_id == *from_entry)
+                    {
+                        pos.profit_price = *profit_price;
+                        pos.loss_price = *loss_price;
+                        pos.exit_id = Some(id.clone());
+                    }
+                }
+                StrategyCommand::Close { id, .. } => {
+                    if self
+                        .position
+                        .as_ref()
+                        .is_some_and(|p| id.is_empty() || p.entry_id == *id)
+                        && let Some(pos) = self.position.take()
+                    {
+                        let trade = close_position(
+                            pos,
+                            bar.idx,
+                            bar.ts,
+                            bar.close,
+                            format!("Close:{id}"),
+                            config,
+                        );
+                        self.record_trade(trade);
+                    }
+                }
+                StrategyCommand::CloseAll { .. } => {
+                    if let Some(pos) = self.position.take() {
+                        let trade = close_position(
+                            pos,
+                            bar.idx,
+                            bar.ts,
+                            bar.close,
+                            "CloseAll".to_string(),
+                            config,
+                        );
+                        self.record_trade(trade);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn finalize_strategy_report(
+    initial_capital: f64,
+    buy_and_hold_return_pct: f64,
+    max_drawdown: f64,
+    max_drawdown_pct: f64,
+    equity_curve: Vec<f64>,
+    trades: Vec<StrategyTrade>,
+) -> StrategyReport {
+    let final_equity = equity_curve.last().copied().unwrap_or(initial_capital);
+    let net_profit = final_equity - initial_capital;
+    let net_profit_pct = (net_profit / initial_capital) * 100.0;
+
+    let mut gross_profit = 0.0;
+    let mut gross_loss = 0.0;
+    let mut winning_trades = 0usize;
+    let mut losing_trades = 0usize;
+    for trade in &trades {
+        if trade.net_pnl >= 0.0 {
+            gross_profit += trade.net_pnl;
+            winning_trades += 1;
+        } else {
+            gross_loss += -trade.net_pnl;
+            losing_trades += 1;
+        }
+    }
+    let total_trades = trades.len();
+    let profit_factor = if gross_loss > 0.0 {
+        gross_profit / gross_loss
+    } else if gross_profit > 0.0 {
+        f64::INFINITY
+    } else {
+        0.0
+    };
+    let win_rate_pct = if total_trades > 0 {
+        (usize_to_f64(winning_trades) / usize_to_f64(total_trades)) * 100.0
+    } else {
+        0.0
+    };
+    let avg_win = if winning_trades > 0 {
+        gross_profit / usize_to_f64(winning_trades)
+    } else {
+        0.0
+    };
+    let avg_loss = if losing_trades > 0 {
+        gross_loss / usize_to_f64(losing_trades)
+    } else {
+        0.0
+    };
+    let expectancy = if total_trades > 0 {
+        (gross_profit - gross_loss) / usize_to_f64(total_trades)
+    } else {
+        0.0
+    };
+
+    let sharpe_ratio = compute_sharpe(&equity_curve);
+
+    StrategyReport {
+        initial_capital,
+        final_equity,
+        net_profit,
+        net_profit_pct,
+        gross_profit,
+        gross_loss,
+        profit_factor,
+        max_drawdown,
+        max_drawdown_pct,
+        total_trades,
+        winning_trades,
+        losing_trades,
+        win_rate_pct,
+        avg_win,
+        avg_loss,
+        expectancy,
+        sharpe_ratio,
+        buy_and_hold_return_pct,
+        equity_curve,
+        trades,
+    }
+}
+
 #[must_use]
 pub fn evaluate_strategy(
     bars: &StudySandboxColumnarBars,
@@ -191,20 +495,22 @@ pub fn evaluate_strategy(
 
     let mut by_bar: BTreeMap<usize, Vec<&StrategyCommand>> = BTreeMap::new();
     for cmd in commands {
-        let b = match cmd {
+        let bar_idx = match cmd {
             StrategyCommand::Entry { bar_index, .. }
             | StrategyCommand::Exit { bar_index, .. }
             | StrategyCommand::Close { bar_index, .. }
             | StrategyCommand::CloseAll { bar_index } => *bar_index,
         };
-        if b < n {
-            by_bar.entry(b).or_default().push(cmd);
+        if bar_idx < n {
+            by_bar.entry(bar_idx).or_default().push(cmd);
         }
     }
 
-    let mut cash = initial_capital;
-    let mut position: Option<OpenPosition> = None;
-    let mut trades: Vec<StrategyTrade> = Vec::new();
+    let mut state = StrategyEvalState {
+        cash: initial_capital,
+        position: None,
+        trades: Vec::new(),
+    };
     let mut equity_curve: Vec<f64> = Vec::with_capacity(n);
     let mut peak_equity = initial_capital;
     let mut max_dd = 0.0_f64;
@@ -224,155 +530,19 @@ pub fn evaluate_strategy(
         let close = fixed_point_to_f64(bars.close[i], bars.price_scale).unwrap_or(f64::NAN);
         let ts = bars.timestamps_unix_nanos[i];
 
-        // 1. Check active protective stop / take-profit brackets on this bar.
-        if let Some(pos) = position.as_ref()
-            && high.is_finite()
-            && low.is_finite()
-        {
-            let hit_loss = pos.loss_price.is_some_and(|sl| match pos.direction {
-                StrategyDirection::Long => low <= sl,
-                StrategyDirection::Short => high >= sl,
-            });
-            let hit_profit = pos.profit_price.is_some_and(|tp| match pos.direction {
-                StrategyDirection::Long => high >= tp,
-                StrategyDirection::Short => low <= tp,
-            });
-            if hit_loss || hit_profit {
-                let pos = position.take().expect("checked");
-                let (fill_px, reason) = if hit_loss {
-                    (
-                        pos.loss_price.unwrap_or(close),
-                        pos.exit_id.clone().unwrap_or_else(|| "SL".to_string()),
-                    )
-                } else {
-                    (
-                        pos.profit_price.unwrap_or(close),
-                        pos.exit_id.clone().unwrap_or_else(|| "TP".to_string()),
-                    )
-                };
-                let trade = close_position(pos, i, ts, fill_px, reason, config);
-                cash += trade.net_pnl;
-                if trades.len() < MAX_STRATEGY_TRADES {
-                    trades.push(trade);
-                }
-            }
+        let bar = BarTick {
+            idx: i,
+            ts,
+            high,
+            low,
+            close,
+        };
+        state.check_brackets(bar, config);
+        if let Some(cmds) = by_bar.get(&i) {
+            state.process_commands(cmds, bar, config);
         }
 
-        // 2. Process strategy commands scheduled on bar `i`.
-        if let Some(cmds) = by_bar.get(&i)
-            && close.is_finite()
-        {
-            for cmd in cmds {
-                match cmd {
-                    StrategyCommand::Entry {
-                        id,
-                        direction,
-                        qty,
-                        limit_price,
-                        ..
-                    } => {
-                        if !qty.is_finite() || *qty <= 0.0 {
-                            continue;
-                        }
-                        let fill_raw = match limit_price {
-                            Some(lp) if lp.is_finite() => {
-                                let touched = match direction {
-                                    StrategyDirection::Long => low <= *lp,
-                                    StrategyDirection::Short => high >= *lp,
-                                };
-                                if !touched {
-                                    continue;
-                                }
-                                *lp
-                            }
-                            _ => close,
-                        };
-                        // Reverse existing opposite position if open.
-                        if let Some(existing) = position.as_ref() {
-                            if existing.direction == *direction {
-                                continue;
-                            }
-                            let old = position.take().expect("checked");
-                            let trade = close_position(
-                                old,
-                                i,
-                                ts,
-                                fill_raw,
-                                format!("Reverse:{id}"),
-                                config,
-                            );
-                            cash += trade.net_pnl;
-                            if trades.len() < MAX_STRATEGY_TRADES {
-                                trades.push(trade);
-                            }
-                        }
-                        let is_buy = *direction == StrategyDirection::Long;
-                        let entry_price = apply_slippage(fill_raw, is_buy, config);
-                        let entry_commission = side_commission(entry_price, *qty, config);
-                        position = Some(OpenPosition {
-                            entry_bar: i,
-                            entry_timestamp_ns: ts,
-                            direction: *direction,
-                            qty: *qty,
-                            entry_price,
-                            entry_commission,
-                            entry_id: id.clone(),
-                            profit_price: None,
-                            loss_price: None,
-                            exit_id: None,
-                        });
-                    }
-                    StrategyCommand::Exit {
-                        id,
-                        from_entry,
-                        profit_price,
-                        loss_price,
-                        ..
-                    } => {
-                        if let Some(pos) = position.as_mut()
-                            && (from_entry.is_empty() || pos.entry_id == *from_entry)
-                        {
-                            pos.profit_price = *profit_price;
-                            pos.loss_price = *loss_price;
-                            pos.exit_id = Some(id.clone());
-                        }
-                    }
-                    StrategyCommand::Close { id, .. } => {
-                        if position
-                            .as_ref()
-                            .is_some_and(|p| id.is_empty() || p.entry_id == *id)
-                        {
-                            let pos = position.take().expect("checked");
-                            let trade =
-                                close_position(pos, i, ts, close, format!("Close:{id}"), config);
-                            cash += trade.net_pnl;
-                            if trades.len() < MAX_STRATEGY_TRADES {
-                                trades.push(trade);
-                            }
-                        }
-                    }
-                    StrategyCommand::CloseAll { .. } => {
-                        if let Some(pos) = position.take() {
-                            let trade = close_position(
-                                pos,
-                                i,
-                                ts,
-                                close,
-                                "CloseAll".to_string(),
-                                config,
-                            );
-                            cash += trade.net_pnl;
-                            if trades.len() < MAX_STRATEGY_TRADES {
-                                trades.push(trade);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Mark-to-market equity & drawdown tracking.
-        let unrealized = position.as_ref().map_or(0.0, |pos| {
+        let unrealized = state.position.as_ref().map_or(0.0, |pos| {
             if !close.is_finite() {
                 return 0.0;
             }
@@ -381,7 +551,7 @@ pub fn evaluate_strategy(
                 StrategyDirection::Short => (pos.entry_price - close) * pos.qty,
             }
         });
-        let equity = cash + unrealized;
+        let equity = state.cash + unrealized;
         equity_curve.push(equity);
         if equity > peak_equity {
             peak_equity = equity;
@@ -398,77 +568,14 @@ pub fn evaluate_strategy(
         }
     }
 
-    let final_equity = equity_curve.last().copied().unwrap_or(initial_capital);
-    let net_profit = final_equity - initial_capital;
-    let net_profit_pct = (net_profit / initial_capital) * 100.0;
-
-    let mut gross_profit = 0.0;
-    let mut gross_loss = 0.0;
-    let mut winning_trades = 0usize;
-    let mut losing_trades = 0usize;
-    for t in &trades {
-        if t.net_pnl >= 0.0 {
-            gross_profit += t.net_pnl;
-            winning_trades += 1;
-        } else {
-            gross_loss += -t.net_pnl;
-            losing_trades += 1;
-        }
-    }
-    let total_trades = trades.len();
-    let profit_factor = if gross_loss > 0.0 {
-        gross_profit / gross_loss
-    } else if gross_profit > 0.0 {
-        f64::INFINITY
-    } else {
-        0.0
-    };
-    let win_rate_pct = if total_trades > 0 {
-        (winning_trades as f64 / total_trades as f64) * 100.0
-    } else {
-        0.0
-    };
-    let avg_win = if winning_trades > 0 {
-        gross_profit / winning_trades as f64
-    } else {
-        0.0
-    };
-    let avg_loss = if losing_trades > 0 {
-        gross_loss / losing_trades as f64
-    } else {
-        0.0
-    };
-    let expectancy = if total_trades > 0 {
-        (gross_profit - gross_loss) / total_trades as f64
-    } else {
-        0.0
-    };
-
-    // Per-bar equity return Sharpe (non-annualized bar Sharpe scaled by sqrt(252) when std > 0).
-    let sharpe_ratio = compute_sharpe(&equity_curve);
-
-    StrategyReport {
+    finalize_strategy_report(
         initial_capital,
-        final_equity,
-        net_profit,
-        net_profit_pct,
-        gross_profit,
-        gross_loss,
-        profit_factor,
-        max_drawdown: max_dd,
-        max_drawdown_pct: max_dd_pct,
-        total_trades,
-        winning_trades,
-        losing_trades,
-        win_rate_pct,
-        avg_win,
-        avg_loss,
-        expectancy,
-        sharpe_ratio,
         buy_and_hold_return_pct,
+        max_dd,
+        max_dd_pct,
         equity_curve,
-        trades,
-    }
+        state.trades,
+    )
 }
 
 fn compute_sharpe(equity: &[f64]) -> f64 {
@@ -484,7 +591,8 @@ fn compute_sharpe(equity: &[f64]) -> f64 {
     if returns.len() < 2 {
         return 0.0;
     }
-    let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+    let count = usize_to_f64(returns.len());
+    let mean = returns.iter().sum::<f64>() / count;
     let var = returns
         .iter()
         .map(|r| {
@@ -492,7 +600,7 @@ fn compute_sharpe(equity: &[f64]) -> f64 {
             d * d
         })
         .sum::<f64>()
-        / returns.len() as f64;
+        / count;
     let std = var.sqrt();
     if std > 1e-12 {
         (mean / std) * (252.0_f64).sqrt()
@@ -549,6 +657,7 @@ mod tests {
             commission_bps: 10.0, // 0.10% per side
             slippage_ticks: 0.0,
             tick_size: 0.01,
+            ..StrategyConfig::default()
         };
 
         let report = evaluate_strategy(&bars, &commands, config);

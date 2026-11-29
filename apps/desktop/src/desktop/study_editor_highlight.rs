@@ -117,6 +117,30 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
         doc: "Per-bar aggressor delta (buy_vol - sell_vol)",
     },
     StudyCompletion {
+        trigger: "liq::venue_short_usd",
+        insert: "super::liq::venue_short_usd(0, i)",
+        signature: "liq::venue_short_usd(slot: usize, bar_index: usize) -> f64",
+        doc: "Short liquidation USD notional on constituent venue `slot` (`// @require: liquidations`)",
+    },
+    StudyCompletion {
+        trigger: "liq::venue_long_usd",
+        insert: "super::liq::venue_long_usd(0, i)",
+        signature: "liq::venue_long_usd(slot: usize, bar_index: usize) -> f64",
+        doc: "Long liquidation USD notional on constituent venue `slot` (`// @require: liquidations`)",
+    },
+    StudyCompletion {
+        trigger: "liq::total_short_usd",
+        insert: "super::liq::total_short_usd(i)",
+        signature: "liq::total_short_usd(bar_index: usize) -> f64",
+        doc: "Aggregated short liquidation USD notional across all active venues",
+    },
+    StudyCompletion {
+        trigger: "liq::total_long_usd",
+        insert: "super::liq::total_long_usd(i)",
+        signature: "liq::total_long_usd(bar_index: usize) -> f64",
+        doc: "Aggregated long liquidation USD notional across all active venues",
+    },
+    StudyCompletion {
         trigger: "strategy::entry",
         insert: "super::strategy::entry(i, \"Long\", true, 1.0);",
         signature: "strategy::entry(bar_idx, id, is_long, qty)",
@@ -182,6 +206,96 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
         signature: "// @use: <library_project_id>",
         doc: "Import reusable helper functions from another study project",
     },
+    StudyCompletion {
+        trigger: "//@version=2",
+        insert: "//@version=2\nindicator!(title = \"My Indicator\", shorttitle = \"MI\", overlay = true);\n\npub fn run(ctx: &mut super::Ctx<'_>) {\n    ctx.plot(0, ctx.close);\n}",
+        signature: "//@version=2",
+        doc: "Aeris Script v2 header + indicator!() + run(ctx) entrypoint",
+    },
+    StudyCompletion {
+        trigger: "indicator!",
+        insert: "indicator!(title = \"My Indicator\", shorttitle = \"MI\", overlay = true);",
+        signature: "indicator!(title = \"...\", shorttitle = \"...\", overlay = true|false, calc_mode = \"every_tick\"|\"bar_close\")",
+        doc: "Pine-style indicator metadata declaration",
+    },
+    StudyCompletion {
+        trigger: "strategy!",
+        insert: "strategy!(title = \"My Strategy\", overlay = true, initial_capital = 10000.0, commission_bps = 4.0);",
+        signature: "strategy!(title = \"...\", overlay = true|false, initial_capital = ..., commission_bps = ...)",
+        doc: "Pine-style backtesting strategy declaration",
+    },
+    StudyCompletion {
+        trigger: "library!",
+        insert: "library!(title = \"My Library\");",
+        signature: "library!(title = \"...\")",
+        doc: "Reusable library module declaration (excluded from Indicators menu)",
+    },
+    StudyCompletion {
+        trigger: "ta::supertrend",
+        insert: "super::ta::supertrend(ctx.high, ctx.low, ctx.close, 10, 3.0)",
+        signature: "ta::supertrend(high, low, close, atr_period, factor) -> (Vec<f64>, Vec<f64>)",
+        doc: "Supertrend (value, direction +1/-1)",
+    },
+    StudyCompletion {
+        trigger: "ta::dmi",
+        insert: "super::ta::dmi(ctx.high, ctx.low, ctx.close, 14, 14)",
+        signature: "ta::dmi(high, low, close, di_len, adx_len) -> (Vec<f64>, Vec<f64>, Vec<f64>)",
+        doc: "ADX, +DI, -DI directional movement index",
+    },
+    StudyCompletion {
+        trigger: "ta::stoch",
+        insert: "super::ta::stoch(ctx.high, ctx.low, ctx.close, 14, 3)",
+        signature: "ta::stoch(high, low, close, k_period, d_period) -> (Vec<f64>, Vec<f64>)",
+        doc: "Stochastic Oscillator (%K, %D)",
+    },
+    StudyCompletion {
+        trigger: "ta::linreg",
+        insert: "super::ta::linreg(ctx.close, 20, 0)",
+        signature: "ta::linreg(src, period, offset) -> Vec<f64>",
+        doc: "Linear regression moving curve",
+    },
+    StudyCompletion {
+        trigger: "syminfo::",
+        insert: "super::syminfo::tick_size()",
+        signature: "syminfo::{symbol, ticker, prefix, exchange, asset_class, tick_size, mintick, timeframe_seconds}",
+        doc: "Chart instrument metadata",
+    },
+    StudyCompletion {
+        trigger: "barstate::",
+        insert: "super::barstate::isconfirmed()",
+        signature: "barstate::{isfirst, islast, ishistory, isrealtime, isnew, isconfirmed}",
+        doc: "Current bar execution state",
+    },
+    StudyCompletion {
+        trigger: "quote::",
+        insert: "super::quote::spread()",
+        signature: "quote::{bid, ask, mid, spread, microprice}",
+        doc: "Live top-of-book L1 quote (requires // @require: quotes)",
+    },
+    StudyCompletion {
+        trigger: "book::",
+        insert: "super::book::imbalance(5)",
+        signature: "book::{bid_depth, ask_depth, imbalance}",
+        doc: "Live L2 order-book depth metrics (requires // @require: depth)",
+    },
+    StudyCompletion {
+        trigger: "oi::",
+        insert: "super::oi::open_interest(i)",
+        signature: "oi::{open_interest, change}",
+        doc: "Per-bar Open Interest (requires // @require: open_interest)",
+    },
+    StudyCompletion {
+        trigger: "BoxZone::new",
+        insert: "let mut bx = super::BoxZone::new(x1, top, x2, bottom);",
+        signature: "BoxZone::new(x1, top, x2, bottom) -> BoxZone",
+        doc: "Mutable keyed Box object (set_right, set_text, delete)",
+    },
+    StudyCompletion {
+        trigger: "Table::new",
+        insert: "let mut tbl = super::Table::new(super::POS_TOP_RIGHT, 2, 2);",
+        signature: "Table::new(position, cols, rows) -> Table",
+        doc: "Dashboard HUD table object",
+    },
 ];
 
 /// Returns up to `limit` API completions matching `query` (case-insensitive substring match).
@@ -234,6 +348,8 @@ pub(super) const STUDY_API_QUICK_REF: &str = "API: super::ta::{sma,ema,rma,rsi,a
 #[derive(Clone, Copy)]
 struct RustPalette {
     keyword: Hsla,
+    function: Hsla,
+    sdk: Hsla,
     ty: Hsla,
     number: Hsla,
     string: Hsla,
@@ -244,25 +360,32 @@ impl RustPalette {
     fn from_theme(theme: &AerisTheme) -> Self {
         let colors = theme.colors;
         Self {
-            keyword: gpui_color(colors.ring_primary),
+            keyword: gpui_color(colors.purple),
+            function: gpui_color(colors.primary),
+            sdk: gpui_color(colors.indigo),
             ty: gpui_color(colors.positive),
-            number: gpui_color(colors.warning),
+            number: gpui_color(colors.text_warning),
             string: gpui_color(colors.positive),
-            comment: gpui_color(colors.text_secondary),
+            comment: gpui_color(colors.text_muted),
         }
     }
 }
+
+fn is_study_sdk_namespace(word: &str) -> bool {
+    matches!(word, "super" | "ta" | "of" | "liq" | "strategy" | "syminfo")
+}
+
+type SyntaxHighlighterFn = Arc<dyn Fn(&str, &TextRun) -> Vec<TextRun> + Send + Sync>;
+type HighlightCacheEntry = (usize, u64, Hsla, Vec<TextRun>);
 
 /// Builds a theme-aware, cached Rust syntax highlighter callback for `gpui_base::input::TextareaState`.
 ///
 /// Caches the most recent tokenized run vector keyed by `(text_len, text_hash, base_color)` so
 /// live chart redraws never re-lex unchanged editor text.
 #[must_use]
-pub(super) fn rust_syntax_highlighter(
-    theme: &AerisTheme,
-) -> Arc<dyn Fn(&str, &TextRun) -> Vec<TextRun> + Send + Sync> {
+pub(super) fn rust_syntax_highlighter(theme: &AerisTheme) -> SyntaxHighlighterFn {
     let palette = RustPalette::from_theme(theme);
-    let cache: Mutex<Option<(usize, u64, Hsla, Vec<TextRun>)>> = Mutex::new(None);
+    let cache: Mutex<Option<HighlightCacheEntry>> = Mutex::new(None);
     Arc::new(move |text: &str, base: &TextRun| {
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
@@ -348,6 +471,21 @@ fn is_rust_type(word: &str) -> bool {
             | "NAN"
             | "INFINITY"
             | "NEG_INFINITY"
+            | "Ctx"
+            | "BoxZone"
+            | "Line"
+            | "LineFill"
+            | "Label"
+            | "Table"
+            | "Color"
+            | "HtfSeries"
+            | "IntrabarSlice"
+            | "syminfo"
+            | "barstate"
+            | "time_ctx"
+            | "quote"
+            | "book"
+            | "oi"
     )
 }
 
@@ -368,6 +506,39 @@ fn push_run(runs: &mut Vec<TextRun>, len: usize, color: Hsla, base: &TextRun) {
     });
 }
 
+fn push_line_comment_runs(
+    comment_slice: &str,
+    runs: &mut Vec<TextRun>,
+    base: &TextRun,
+    palette: RustPalette,
+) {
+    if let Some(at_pos) = comment_slice.find('@') {
+        let rest = &comment_slice[at_pos + 1..];
+        let tag_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        let tag = &rest[..tag_len];
+        if matches!(
+            tag,
+            "input" | "request_tf" | "require" | "use" | "overlay" | "pane"
+        ) {
+            let colon = usize::from(rest.as_bytes().get(tag_len) == Some(&b':'));
+            let directive_len = 1 + tag_len + colon;
+            push_run(runs, at_pos, palette.comment, base);
+            push_run(runs, directive_len, palette.sdk, base);
+            push_run(
+                runs,
+                comment_slice.len() - at_pos - directive_len,
+                palette.comment,
+                base,
+            );
+            return;
+        }
+    }
+    push_run(runs, comment_slice.len(), palette.comment, base);
+}
+
 fn tokenize_rust_runs(text: &str, base: &TextRun, palette: RustPalette) -> Vec<TextRun> {
     let bytes = text.as_bytes();
     let len = bytes.len();
@@ -375,14 +546,14 @@ fn tokenize_rust_runs(text: &str, base: &TextRun, palette: RustPalette) -> Vec<T
     let mut i = 0;
 
     while i < len {
-        // Line comment: // ... \n
+        // Line comment: // ... \n (highlighting Study SDK `@directive` tags)
         if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             let start = i;
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-            push_run(&mut runs, i - start, palette.comment, base);
+            push_line_comment_runs(&text[start..i], &mut runs, base, palette);
             continue;
         }
         // Block comment: /* ... */
@@ -394,6 +565,22 @@ fn tokenize_rust_runs(text: &str, base: &TextRun, palette: RustPalette) -> Vec<T
             }
             i = (i + 2).min(len);
             push_run(&mut runs, i - start, palette.comment, base);
+            continue;
+        }
+        // Attribute: #[...]
+        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'[' {
+                    depth += 1;
+                } else if bytes[i] == b']' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            push_run(&mut runs, i - start, palette.sdk, base);
             continue;
         }
         // String literal: "..."
@@ -425,17 +612,27 @@ fn tokenize_rust_runs(text: &str, base: &TextRun, palette: RustPalette) -> Vec<T
             push_run(&mut runs, i - start, palette.number, base);
             continue;
         }
-        // Identifier / keyword / type
+        // Identifier / keyword / SDK namespace / type / function / macro
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
             let word = &text[start..i];
+            if i < len && bytes[i] == b'!' {
+                i += 1;
+                push_run(&mut runs, i - start, palette.function, base);
+                continue;
+            }
+            let is_call = bytes.get(i) == Some(&b'(');
             let color = if is_rust_keyword(word) {
                 palette.keyword
+            } else if is_study_sdk_namespace(word) {
+                palette.sdk
             } else if is_rust_type(word) {
                 palette.ty
+            } else if is_call {
+                palette.function
             } else {
                 base.color
             };
@@ -480,24 +677,27 @@ mod tests {
 
     #[test]
     fn rust_highlighter_preserves_exact_utf8_byte_length_and_colors_tokens() {
-        let theme = AerisTheme::dark();
-        let palette = RustPalette::from_theme(&theme);
-        let base = TextRun {
-            len: 0,
-            font: gpui::font("Inter"),
-            color: gpui_color(theme.colors.text_secondary),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let src = "// comment — café\npub fn calculate(close: &[f64], out: &mut [f64]) {\n    let x = \"hi\";\n    out[0] = 42.5;\n}\n";
-        let runs = tokenize_rust_runs(src, &base, palette);
-        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), src.len());
-        assert!(runs.iter().any(|r| r.color == palette.comment));
-        assert!(runs.iter().any(|r| r.color == palette.keyword));
-        assert!(runs.iter().any(|r| r.color == palette.ty));
-        assert!(runs.iter().any(|r| r.color == palette.string));
-        assert!(runs.iter().any(|r| r.color == palette.number));
+        for theme in [AerisTheme::dark(), AerisTheme::light()] {
+            let palette = RustPalette::from_theme(&theme);
+            let base = TextRun {
+                len: 0,
+                font: gpui::font("Inter"),
+                color: gpui_color(theme.colors.text_default),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let src = "// @input: len | int | 20 | Length — café\npub fn calculate(close: &[f64], out: &mut [f64]) {\n    let ema = super::ta::ema(close, 20);\n    let msg = format!(\"hi\");\n    out[0] = 42.5;\n}\n";
+            let runs = tokenize_rust_runs(src, &base, palette);
+            assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), src.len());
+            assert!(runs.iter().any(|r| r.color == palette.comment));
+            assert!(runs.iter().any(|r| r.color == palette.sdk));
+            assert!(runs.iter().any(|r| r.color == palette.keyword));
+            assert!(runs.iter().any(|r| r.color == palette.function));
+            assert!(runs.iter().any(|r| r.color == palette.ty));
+            assert!(runs.iter().any(|r| r.color == palette.string));
+            assert!(runs.iter().any(|r| r.color == palette.number));
+        }
     }
 
     #[test]
