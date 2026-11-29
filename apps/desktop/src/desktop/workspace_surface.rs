@@ -3609,13 +3609,13 @@ impl WorkspaceSurface {
 
     #[allow(clippy::too_many_lines)]
     fn apply_study_style_overlay(
-        &self,
+        &mut self,
         overlay: &aeris_market_runtime::MarketStudyStyleOverlay,
         cx: &mut Context<Self>,
     ) {
-        let Some(chart) = &self.chart else {
+        if self.chart.is_none() {
             return;
-        };
+        }
         let bg_colors = overlay
             .background_colors
             .iter()
@@ -3687,43 +3687,66 @@ impl WorkspaceSurface {
             .collect::<Vec<_>>();
         let candles_as_bars = overlay.candles_as_bars;
         let study_id = overlay.study_id.get();
-        let candle_pane = self
+        let retained_output = self
             .studies
             .retained_outputs()
-            .find(|snap| snap.study_id == overlay.study_id)
-            .map_or(
-                aeris_chart_integration::ChartStudyPaneTarget::Price,
-                |snap| chart_study_pane(snap.output.pane),
-            );
-        let candle_scale = self
-            .studies
-            .retained_outputs()
-            .find(|snap| snap.study_id == overlay.study_id)
-            .map_or(
-                aeris_chart_integration::ChartStudyScaleTarget::Primary,
-                |snap| chart_study_scale(snap.output.scale),
-            );
-        let candle_generation = overlay.generation.map_or(1, |g| g.0.get().max(1));
-        let candle_title = self
-            .studies
-            .retained_outputs()
-            .find(|snap| snap.study_id == overlay.study_id)
+            .find(|snap| snap.study_id == overlay.study_id);
+        let fallback_spec = if retained_output.is_none()
+            && !candles.is_empty()
+            && !overlay.study_identifier.starts_with("builtin.")
+        {
+            aeris_platform_runtime::active_data_root()
+                .ok()
+                .and_then(|root| {
+                    let (lib, _) =
+                        super::study_editor_store::StudyProjectStore::new(root.path())
+                            .load_library();
+                    lib.get(&overlay.study_identifier).map(|proj| {
+                        let source = proj.last_good_source.as_deref().unwrap_or(&proj.source);
+                        super::study_editor_store::parse_study_source_spec(
+                            source,
+                            &proj.manifest.name,
+                        )
+                    })
+                })
+        } else {
+            None
+        };
+        let candle_pane = retained_output
+            .map(|snap| chart_study_pane(snap.output.pane))
+            .or_else(|| fallback_spec.as_ref().map(|spec| chart_study_pane(spec.pane)))
+            .unwrap_or(aeris_chart_integration::ChartStudyPaneTarget::Price);
+        let candle_scale = retained_output.map_or(
+            aeris_chart_integration::ChartStudyScaleTarget::Primary,
+            |snap| chart_study_scale(snap.output.scale),
+        );
+        let candle_title = retained_output
             .map(|snap| snap.output.title.clone())
             .filter(|title| !title.is_empty())
             .or_else(|| {
-                (!overlay.study_identifier.starts_with("builtin."))
-                    .then(|| aeris_platform_runtime::active_data_root().ok())
-                    .flatten()
-                    .and_then(|root| {
-                        let (lib, _) =
-                            super::study_editor_store::StudyProjectStore::new(root.path())
-                                .load_library();
-                        lib.get(&overlay.study_identifier)
-                            .map(|proj| proj.manifest.name.clone())
-                            .filter(|name| !name.is_empty())
-                    })
+                fallback_spec.as_ref().and_then(|spec| {
+                    spec.short_title
+                        .as_deref()
+                        .or(spec.declared_title.as_deref())
+                        .filter(|t| !t.trim().is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            spec.outputs
+                                .first()
+                                .map(|out| out.title.clone())
+                                .filter(|t| !t.trim().is_empty())
+                        })
+                })
             })
             .unwrap_or_else(|| overlay.study_identifier.clone());
+        let candle_generation = if candles.is_empty() {
+            overlay.generation.map_or(1, |g| g.0.get().max(1))
+        } else {
+            self.studies.next_candle_generation(overlay.study_id)
+        };
+        let Some(chart) = &self.chart else {
+            return;
+        };
         chart.update(cx, |chart, chart_cx| {
             let mut changed = false;
             match chart.set_study_overlay(study_id, bg_colors, levels, fills) {
@@ -3772,7 +3795,7 @@ impl WorkspaceSurface {
         });
     }
 
-    fn replay_retained_studies_to_chart(&self, cx: &mut Context<Self>) {
+    fn replay_retained_studies_to_chart(&mut self, cx: &mut Context<Self>) {
         if self.chart.is_none() {
             return;
         }

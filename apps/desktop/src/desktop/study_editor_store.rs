@@ -1234,9 +1234,18 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
         .filter(|t| !t.trim().is_empty());
     let mut output_presentations = Vec::new();
     for (idx, out) in spec.outputs.iter().enumerate() {
-        let output_group_title = study_legend_title.unwrap_or(&out.title);
+        // Output 0 carries the study's legend row title (`shorttitle` / `title`); subsequent
+        // outputs carry their own declared `@output:` name so each price-axis name chip names
+        // the line it belongs to instead of repeating the study title.
+        let output_title = if idx == 0 {
+            study_legend_title.unwrap_or(&out.title)
+        } else if !out.title.trim().is_empty() {
+            &out.title
+        } else {
+            study_legend_title.unwrap_or(&out.title)
+        };
         let mut out_builder =
-            StudyOutputBuilder::new(&out.identifier, output_group_title, out.plot).pane(spec.pane);
+            StudyOutputBuilder::new(&out.identifier, output_title, out.plot).pane(spec.pane);
         if study_legend_title.is_some() || spec.outputs.len() > 1 {
             out_builder = out_builder.legend_label(&out.title);
         }
@@ -5071,5 +5080,40 @@ pub fn run(_ctx: &mut super::Ctx<'_>) {}
         assert!(parse_hex_study_color("#══").is_none());
         let parsed = parse_study_source_spec(src, "Default");
         assert_eq!(parsed.declared_title.as_deref(), Some("Unicode Safe"));
+    }
+
+    #[test]
+    fn multi_output_study_keeps_study_title_on_first_output_and_output_names_on_additional_outputs() {
+        let src = r#"//@version=2
+// @output: fast | Fast Line | line | #22c55e
+// @output: slow | Slow Line | line | #ef4444
+indicator!(title = "Custom Oscillator", shorttitle = "COSC", overlay = false);
+pub fn run(_ctx: &mut super::Ctx<'_>) {}
+"#;
+        let spec = parse_study_source_spec(src, "Fallback");
+        assert_eq!(spec.pane, StudyPaneTarget::Dedicated { group: 0 });
+        assert_eq!(spec.short_title.as_deref(), Some("COSC"));
+        assert_eq!(spec.outputs.len(), 2);
+
+        let study_legend_title = spec
+            .short_title
+            .as_deref()
+            .or(spec.declared_title.as_deref())
+            .filter(|t| !t.trim().is_empty());
+        let titles: Vec<&str> = spec
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(idx, out)| {
+                if idx == 0 {
+                    study_legend_title.unwrap_or(&out.title)
+                } else if !out.title.trim().is_empty() {
+                    out.title.as_str()
+                } else {
+                    study_legend_title.unwrap_or(&out.title)
+                }
+            })
+            .collect();
+        assert_eq!(titles, vec!["COSC", "Slow Line"]);
     }
 }

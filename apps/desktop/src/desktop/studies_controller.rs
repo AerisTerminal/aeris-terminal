@@ -61,6 +61,8 @@ pub(super) struct StudiesController {
         StudyInstanceId,
         std::collections::BTreeMap<u64, aeris_market_runtime::study::StudySceneObject>,
     >,
+    /// Monotonic generation counter for study-owned custom candle series (`plot_candle` / `plot_bar`).
+    candle_generations: std::collections::BTreeMap<StudyInstanceId, u64>,
     next_local_id: u64,
 }
 
@@ -82,6 +84,7 @@ impl Default for StudiesController {
             retained_outputs: std::collections::BTreeMap::new(),
             retained_overlays: std::collections::BTreeMap::new(),
             retained_scenes: std::collections::BTreeMap::new(),
+            candle_generations: std::collections::BTreeMap::new(),
             next_local_id: 1,
         }
     }
@@ -568,6 +571,13 @@ impl StudiesController {
             .retain(|&(candidate, _), _| candidate != study_id);
         self.retained_overlays.remove(&study_id);
         self.retained_scenes.remove(&study_id);
+        self.candle_generations.remove(&study_id);
+    }
+
+    pub(super) fn next_candle_generation(&mut self, study_id: StudyInstanceId) -> u64 {
+        let entry = self.candle_generations.entry(study_id).or_insert(0);
+        *entry = entry.saturating_add(1).max(1);
+        *entry
     }
 
     pub(super) fn invalidate_study_outputs(&mut self, study_ids: &[StudyInstanceId]) {

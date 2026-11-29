@@ -7198,3 +7198,123 @@ fn study_point_colors_markers_and_bar_colors_project_to_engine() {
     assert!(chart.set_study_bar_colors(&[(first_bar_ns, 0x22C5_5EFF)]));
     assert!(chart.set_study_bar_colors(&[]));
 }
+
+#[test]
+fn separate_pane_and_overlay_external_studies_emit_name_chips_and_toggle_from_subpane() {
+    let mut chart = interactive_chart();
+    let times_ns: Vec<i64> = chart
+        .engine
+        .series_data(0)
+        .iter()
+        .map(|point| point.time.saturating_mul(1_000_000_000))
+        .collect();
+    let overlay_vals: Vec<Option<f64>> = chart
+        .engine
+        .series_data(0)
+        .iter()
+        .map(|point| Some(point.close))
+        .collect();
+    let osc_vals: Vec<Option<f64>> = (0..times_ns.len()).map(|i| Some(30.0 + (i % 40) as f64)).collect();
+
+    assert_eq!(
+        chart.install_study_output(
+            101,
+            0,
+            ChartStudyOutputDescriptor {
+                title: "My Overlay",
+                legend_label: None,
+                plot: ChartStudyPlotKind::Line,
+                pane: ChartStudyPaneTarget::Price,
+                scale: ChartStudyScaleTarget::Primary,
+                settings_available: true,
+                threshold_region: None,
+                point_style: ChartStudyPointStyle::Uniform,
+                input_requirements: ChartStudyInputRequirements::BARS,
+            },
+            1,
+            &times_ns,
+            &overlay_vals,
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        chart.install_study_output(
+            102,
+            0,
+            ChartStudyOutputDescriptor {
+                title: "My Oscillator",
+                legend_label: None,
+                plot: ChartStudyPlotKind::Line,
+                pane: ChartStudyPaneTarget::Dedicated { group: 0 },
+                scale: ChartStudyScaleTarget::Primary,
+                settings_available: true,
+                threshold_region: None,
+                point_style: ChartStudyPointStyle::Uniform,
+                input_requirements: ChartStudyInputRequirements::BARS,
+            },
+            1,
+            &times_ns,
+            &osc_vals,
+        ),
+        Ok(true)
+    );
+
+    let overlay_series = study_output(&chart, 101, 0).series_id;
+    let osc_series = study_output(&chart, 102, 0).series_id;
+    let osc_pane = series_entry(&chart, osc_series).pane_index;
+    assert_ne!(osc_pane, 0);
+
+    let axis_texts = |chart: &mut AerisChartView| -> Vec<String> {
+        let axis = chart.engine.build_axis_frame(
+            120.0,
+            |text, _| text.len() as f64 * 7.0,
+            |text, _| text.len() as f64 * 6.0,
+        );
+        axis.labels
+            .into_iter()
+            .filter(|label| label.background.is_some())
+            .map(|label| label.text)
+            .collect()
+    };
+
+    let initial = axis_texts(&mut chart);
+    assert!(
+        initial.iter().any(|text| text == "My Overlay"),
+        "overlay study name chip missing: {initial:?}"
+    );
+    assert!(
+        initial.iter().any(|text| text == "My Oscillator"),
+        "separate-pane study name chip missing: {initial:?}"
+    );
+
+    // Toggling from the separate pane turns off both overlay and separate-pane name chips.
+    assert!(chart.apply_price_axis_menu_action(
+        osc_pane,
+        false,
+        PriceAxisMenuAction::ToggleIndicatorNameLabels
+    ));
+    assert!(!chart.indicator_name_labels_visible());
+    assert!(!series_entry(&chart, overlay_series).title_visible);
+    assert!(!series_entry(&chart, osc_series).title_visible);
+    let hidden = axis_texts(&mut chart);
+    assert!(!hidden.iter().any(|text| text == "My Overlay"));
+    assert!(!hidden.iter().any(|text| text == "My Oscillator"));
+
+    // Even when the separate-pane study is hidden, its price-axis menu still reports the true
+    // indicator chrome state and lets the user re-enable name chips.
+    assert!(chart.set_study_visible(102, false));
+    let state = chart
+        .price_axis_menu_state(osc_pane, false)
+        .expect("sub-pane menu state remains readable while its series is hidden");
+    assert!(!state.enabled(PriceAxisMenuState::INDICATOR_NAMES));
+    assert!(chart.apply_price_axis_menu_action(
+        osc_pane,
+        false,
+        PriceAxisMenuAction::ToggleIndicatorNameLabels
+    ));
+    assert!(chart.indicator_name_labels_visible());
+    assert!(chart.set_study_visible(102, true));
+    let restored = axis_texts(&mut chart);
+    assert!(restored.iter().any(|text| text == "My Overlay"));
+    assert!(restored.iter().any(|text| text == "My Oscillator"));
+}

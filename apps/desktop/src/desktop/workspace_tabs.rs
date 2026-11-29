@@ -3857,18 +3857,29 @@ impl TerminalApp {
             if let ChartContextKind::PriceAxis { pane, left } = menu.kind {
                 let state = self
                     .context_menu_price_axis_state(&menu, pane, left, cx)
-                    .unwrap_or(PriceAxisMenuState {
-                        flags: PriceAxisMenuState::PRICE_LINE
+                    .unwrap_or_else(|| {
+                        let prefs = self.chrome.preferences();
+                        let mut flags = PriceAxisMenuState::PRICE_LINE
                             | PriceAxisMenuState::LAST_VALUE
                             | PriceAxisMenuState::TITLE
                             | PriceAxisMenuState::COUNTDOWN
-                            | PriceAxisMenuState::INDICATOR_NAMES
-                            | PriceAxisMenuState::INDICATOR_VALUES
                             | PriceAxisMenuState::AUTO_SCALE
-                            | PriceAxisMenuState::ALIGN_LABELS,
-                        mode: 0,
-                        left,
-                        precision: None,
+                            | PriceAxisMenuState::ALIGN_LABELS;
+                        if prefs.indicator_name_labels_visible {
+                            flags |= PriceAxisMenuState::INDICATOR_NAMES;
+                        }
+                        if prefs.indicator_value_labels_visible {
+                            flags |= PriceAxisMenuState::INDICATOR_VALUES;
+                        }
+                        if prefs.indicator_price_lines_visible {
+                            flags |= PriceAxisMenuState::INDICATOR_PRICE_LINES;
+                        }
+                        PriceAxisMenuState {
+                            flags,
+                            mode: 0,
+                            left,
+                            precision: None,
+                        }
                     });
                 return price_axis_menu_layer(terminal, &menu, state, viewport, &self.theme);
             }
