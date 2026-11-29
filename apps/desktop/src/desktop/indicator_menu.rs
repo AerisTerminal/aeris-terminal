@@ -312,7 +312,6 @@ pub(super) fn indicator_dialog_content(
     theme: &AerisTheme,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    const TITLE_HEADER_HEIGHT: f32 = 44.0;
     const COLUMN_HEADER_HEIGHT: f32 = 30.0;
     const SIDEBAR_WIDTH: f32 = 204.0;
 
@@ -561,39 +560,14 @@ pub(super) fn indicator_dialog_content(
     } else {
         state.extent.width
     };
-    let body_height = (state.extent.list_height - TITLE_HEADER_HEIGHT).max(0.0);
+    let body_height = state.extent.list_height;
     let scroll_extent = ChromeMenuExtent {
         width: list_width,
         list_height: (body_height - COLUMN_HEADER_HEIGHT).max(0.0),
     };
 
-    let close_app = app.clone();
     let editor_app = app.clone();
     let editor_terminal = state.templates.terminal.clone();
-
-    let title_bar = div()
-        .flex_none()
-        .h(px(TITLE_HEADER_HEIGHT))
-        .px_4()
-        .flex()
-        .items_center()
-        .justify_between()
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_default))
-                .child("Indicators & Scripts"),
-        )
-        .child(close_button(
-            "indicator_dialog_close",
-            theme,
-            move |window, cx| {
-                close_app.update(cx, |surface, surface_cx| {
-                    surface.close_chrome_overlay(window, surface_cx);
-                });
-            },
-        ));
 
     let sidebar = div()
         .flex_none()
@@ -711,7 +685,6 @@ pub(super) fn indicator_dialog_content(
         ));
 
     chrome_menu_surface(&colors, state.extent)
-        .child(title_bar)
         .child(chrome_menu_search_header(state.input, theme, app))
         .child(
             div()
