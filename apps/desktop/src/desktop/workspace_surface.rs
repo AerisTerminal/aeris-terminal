@@ -3423,6 +3423,9 @@ impl WorkspaceSurface {
                 self.studies.record_output(snapshot);
             }
             self.apply_study_output(snapshot, cx);
+            if self.study_editor.is_some() {
+                self.sync_strategy_tester_charts(true, cx);
+            }
         }
     }
 
@@ -4546,6 +4549,18 @@ impl WorkspaceSurface {
         });
         if let Some(chart) = &self.chart {
             chart.update(cx, |chart, chart_cx| {
+                chart.set_theme(*theme);
+                chart_cx.notify();
+            });
+        }
+        if let Some(editor) = &self.study_editor {
+            let eq = editor.strategy_equity_chart.clone();
+            let dd = editor.strategy_drawdown_chart.clone();
+            eq.update(cx, |chart, chart_cx| {
+                chart.set_theme(*theme);
+                chart_cx.notify();
+            });
+            dd.update(cx, |chart, chart_cx| {
                 chart.set_theme(*theme);
                 chart_cx.notify();
             });
@@ -7053,9 +7068,110 @@ impl WorkspaceSurface {
 
     pub(super) fn toggle_study_editor_console(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.console_open = !editor.console_open;
+            if editor.console_open
+                && editor.bottom_tab == super::study_editor_dialog::StudyEditorBottomTab::Console
+            {
+                editor.console_open = false;
+            } else {
+                editor.bottom_tab = super::study_editor_dialog::StudyEditorBottomTab::Console;
+                editor.console_open = true;
+            }
             editor.popover = StudyEditorPopover::None;
             cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_strategy_tester(&mut self, cx: &mut Context<Self>) {
+        self.sync_strategy_tester_charts(false, cx);
+        if let Some(editor) = self.study_editor.as_mut() {
+            if editor.console_open
+                && editor.bottom_tab
+                    == super::study_editor_dialog::StudyEditorBottomTab::StrategyTester
+            {
+                editor.console_open = false;
+            } else {
+                editor.bottom_tab =
+                    super::study_editor_dialog::StudyEditorBottomTab::StrategyTester;
+                editor.console_open = true;
+            }
+            editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_strategy_tester_subtab(
+        &mut self,
+        subtab: super::strategy_tester_panel::StrategyTesterSubtab,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.strategy_subtab = subtab;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn study_editor_symbol_timeframe(&self) -> String {
+        let symbol = self
+            .product
+            .as_ref()
+            .map(|p| p.display_symbol.as_str())
+            .unwrap_or("");
+        let tf = self.interval.label();
+        if symbol.is_empty() {
+            tf.to_string()
+        } else {
+            format!("{symbol} · {tf}")
+        }
+    }
+
+    pub(super) fn sync_strategy_tester_charts(
+        &mut self,
+        auto_open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let theme = self.theme;
+        let (report, eq_chart, dd_chart, changed) = {
+            let Some(editor) = self.study_editor.as_mut() else {
+                return;
+            };
+            let report = editor
+                .telemetry_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| editor.preview_telemetry.clone())
+                .and_then(|t| t.strategy_report);
+            let Some(report) = report else {
+                return;
+            };
+            let key = super::strategy_tester_panel::StrategyReportKey::of(&report);
+            let changed = editor.strategy_report_key != Some(key);
+            if changed {
+                editor.strategy_report_key = Some(key);
+            }
+            if auto_open && editor.diagnostics.is_empty() {
+                editor.bottom_tab =
+                    super::study_editor_dialog::StudyEditorBottomTab::StrategyTester;
+                editor.console_open = true;
+            }
+            (
+                report,
+                editor.strategy_equity_chart.clone(),
+                editor.strategy_drawdown_chart.clone(),
+                changed,
+            )
+        };
+        if changed {
+            let (eq_spec, dd_spec) =
+                super::strategy_tester_panel::build_equity_and_drawdown_specs(&report, &theme);
+            eq_chart.update(cx, |chart, chart_cx| {
+                chart.set_data(&eq_spec, theme);
+                chart_cx.notify();
+            });
+            dd_chart.update(cx, |chart, chart_cx| {
+                chart.set_data(&dd_spec, theme);
+                chart_cx.notify();
+            });
         }
     }
 

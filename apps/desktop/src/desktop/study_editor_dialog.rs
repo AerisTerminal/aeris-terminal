@@ -1,4 +1,7 @@
 use super::native_ui::input::{SyntaxHighlighter, TextArea, TextareaState};
+use super::strategy_tester_panel::{
+    StrategyReportKey, StrategyTesterSubtab, empty_curve_chart, strategy_tester_drawer,
+};
 use super::native_ui::menu::{MenuAlign, MenuAnchor, MenuPanel, MenuPlacement, MenuRow, MenuSide};
 use super::native_ui::theme::platform_border_width;
 use super::study_editor_highlight::{
@@ -30,6 +33,13 @@ pub(super) enum StudyEditorDock {
     #[default]
     Right,
     Bottom,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum StudyEditorBottomTab {
+    #[default]
+    Console,
+    StrategyTester,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -92,6 +102,11 @@ pub(super) struct StudyEditorDialogState {
     pub(super) find_open: bool,
     pub(super) snippets_open: bool,
     pub(super) console_open: bool,
+    pub(super) bottom_tab: StudyEditorBottomTab,
+    pub(super) strategy_subtab: StrategyTesterSubtab,
+    pub(super) strategy_report_key: Option<StrategyReportKey>,
+    pub(super) strategy_equity_chart: Entity<aeris_chart_integration::GeneralCurveChart>,
+    pub(super) strategy_drawdown_chart: Entity<aeris_chart_integration::GeneralCurveChart>,
     pub(super) line_numbers: bool,
     pub(super) word_wrap: bool,
     pub(super) font_size: f32,
@@ -206,6 +221,10 @@ impl StudyEditorDialogState {
                 .ok();
         });
 
+        let strategy_equity_chart = empty_curve_chart("Equity", theme.colors.positive, *theme, cx);
+        let strategy_drawdown_chart =
+            empty_curve_chart("Drawdown %", theme.colors.danger, *theme, cx);
+
         Self {
             store,
             library,
@@ -227,6 +246,11 @@ impl StudyEditorDialogState {
             find_open: false,
             snippets_open: false,
             console_open: false,
+            bottom_tab: StudyEditorBottomTab::Console,
+            strategy_subtab: StrategyTesterSubtab::Overview,
+            strategy_report_key: None,
+            strategy_equity_chart,
+            strategy_drawdown_chart,
             line_numbers: true,
             word_wrap: false,
             font_size: 13.0,
@@ -496,15 +520,27 @@ impl StudyEditorDialogState {
                         if dialog.active_job_id != job_id {
                             return;
                         }
+                        let has_strategy = telemetry
+                            .as_ref()
+                            .is_some_and(|t| t.strategy_report.is_some());
                         let has_console_output = telemetry
                             .as_ref()
                             .is_some_and(|t| !t.logs.is_empty() || t.strategy_report.is_some());
                         dialog.busy_label = None;
                         dialog.active_task = None;
-                        dialog.console_open = !diagnostics.is_empty() || has_console_output;
+                        if !diagnostics.is_empty() {
+                            dialog.bottom_tab = StudyEditorBottomTab::Console;
+                            dialog.console_open = true;
+                        } else if has_strategy {
+                            dialog.bottom_tab = StudyEditorBottomTab::StrategyTester;
+                            dialog.console_open = true;
+                        } else {
+                            dialog.console_open = has_console_output;
+                        }
                         dialog.diagnostics = diagnostics;
                         dialog.preview_telemetry = telemetry;
                         dialog.status_message = Some(summary);
+                        surface.sync_strategy_tester_charts(true, surface_cx);
                         surface_cx.notify();
                     }
                 })
@@ -2057,8 +2093,11 @@ fn editor_status_bar(
     let colors = theme.colors;
     let source_text = editor.source_input.read(cx).value();
     let script_version = super::study_editor_store::parse_script_version(&source_text);
+    let spec = super::study_editor_store::parse_study_source_spec(&source_text, "");
+    let is_strategy_script = spec.kind == aeris_study_sdk::project::StudyScriptKind::Strategy;
     let (line, col) = editor.source_input.read(cx).cursor_line_col();
     let toggle_console = app.clone();
+    let toggle_strategy = app.clone();
     let diag_count = editor.diagnostics.len();
     let console_label = if let Some(busy) = &editor.busy_label {
         busy.clone()
@@ -2066,6 +2105,20 @@ fn editor_status_bar(
         format!("Console ({diag_count})")
     } else {
         "Console".to_string()
+    };
+
+    let active_report = editor
+        .telemetry_sink
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| editor.preview_telemetry.clone())
+        .and_then(|t| t.strategy_report);
+    let show_strategy_tab = is_strategy_script || active_report.is_some();
+    let strategy_label = if let Some(rep) = &active_report {
+        format!("Strategy Tester ({:+.1}%)", rep.net_profit_pct)
+    } else {
+        "Strategy Tester".to_string()
     };
 
     div()
@@ -2080,17 +2133,48 @@ fn editor_status_bar(
         .border_t(platform_border_width(theme))
         .border_color(gpui_color(colors.border))
         .child(
-            Button::new("study_editor_status_btn", theme)
-                .variant(ButtonVariant::Ghost)
-                .button_size(ButtonSize::Sm)
-                .label(console_label)
-                .selected(editor.console_open)
-                .tooltip(
-                    TooltipSpec::new("Toggle Diagnostics console", theme)
-                        .show_delay(TOOLTIP_OPEN_DELAY),
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new("study_editor_status_btn", theme)
+                        .variant(ButtonVariant::Ghost)
+                        .button_size(ButtonSize::Sm)
+                        .label(console_label)
+                        .selected(
+                            editor.console_open
+                                && editor.bottom_tab == StudyEditorBottomTab::Console,
+                        )
+                        .tooltip(
+                            TooltipSpec::new("Toggle Diagnostics console", theme)
+                                .show_delay(TOOLTIP_OPEN_DELAY),
+                        )
+                        .on_click(move |_, _, cx| {
+                            toggle_console.update(cx, WorkspaceSurface::toggle_study_editor_console);
+                        }),
                 )
-                .on_click(move |_, _, cx| {
-                    toggle_console.update(cx, WorkspaceSurface::toggle_study_editor_console);
+                .when(show_strategy_tab, |row| {
+                    row.child(
+                        Button::new("study_editor_strategy_btn", theme)
+                            .variant(ButtonVariant::Ghost)
+                            .button_size(ButtonSize::Sm)
+                            .label(strategy_label)
+                            .selected(
+                                editor.console_open
+                                    && editor.bottom_tab == StudyEditorBottomTab::StrategyTester,
+                            )
+                            .tooltip(
+                                TooltipSpec::new("Toggle Strategy Tester", theme)
+                                    .show_delay(TOOLTIP_OPEN_DELAY),
+                            )
+                            .on_click(move |_, _, cx| {
+                                toggle_strategy.update(
+                                    cx,
+                                    WorkspaceSurface::toggle_study_editor_strategy_tester,
+                                );
+                            }),
+                    )
                 }),
         )
         .child(
@@ -2310,7 +2394,25 @@ pub(super) fn study_editor_docked_panel(
                 }),
         )
         .when(show_console, |el| {
-            el.child(diagnostics_drawer(app, editor, theme))
+            if editor.bottom_tab == StudyEditorBottomTab::StrategyTester {
+                let report = editor
+                    .telemetry_sink
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| editor.preview_telemetry.clone())
+                    .and_then(|t| t.strategy_report);
+                let symbol_tf = app.read(cx).study_editor_symbol_timeframe();
+                el.child(strategy_tester_drawer(
+                    app,
+                    editor,
+                    report.as_ref(),
+                    &symbol_tf,
+                    theme,
+                ))
+            } else {
+                el.child(diagnostics_drawer(app, editor, theme))
+            }
         })
         .child(editor_status_bar(app, editor, theme, cx))
         .child(editor_resize_handle(editor.dock, theme))

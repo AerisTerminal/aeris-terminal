@@ -6,6 +6,7 @@
 
 mod bridge;
 mod engine_bridge;
+mod general_chart;
 mod provenance;
 mod saved_drawings;
 mod trading_projection;
@@ -55,6 +56,7 @@ pub use aeris_charts_engine::{
 /// The keys a focused chart consumes; desktop shortcuts must stay off them.
 pub use aeris_charts_render_gpui::input::chart_keystrokes;
 pub use bridge::ChartBridgeMetrics;
+pub use general_chart::{GeneralCurveChart, GeneralCurveSpec};
 pub use saved_drawings::saved_drawings_document;
 pub use trading_projection::chart_order_status;
 pub use view::{

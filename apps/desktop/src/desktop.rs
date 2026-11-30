@@ -94,6 +94,7 @@ use saved_workspace::{SavedWorkspace, UnsavedEdit, WorkspaceSave, WorkspaceSnaps
 mod session_profile_dialog;
 mod side_panel_dock;
 mod sign_in_gate;
+mod strategy_tester_panel;
 mod study_editor_dialog;
 mod study_editor_highlight;
 mod study_editor_store;
