@@ -614,7 +614,6 @@ const WORKSPACE_PANE_BOTTOM_INSET: f32 = 2.0;
 // messages stay queued and wake the next GPUI frame.
 const MARKET_MESSAGES_PER_FRAME: usize = 64;
 const CHART_SYNC_EVENTS_PER_SURFACE: usize = 32;
-const WORKSPACE_TAB_MAX_WIDTH: f32 = 360.0;
 const WORKSPACE_TAB_HORIZONTAL_PADDING: f32 = 12.0;
 const WORKSPACE_TAB_CONTENT_GAP: f32 = 4.0;
 const WORKSPACE_TAB_CLOSE_GAP: f32 = 8.0;

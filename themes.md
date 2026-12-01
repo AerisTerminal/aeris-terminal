@@ -44,7 +44,7 @@ The default theme. It applies whenever no `data-theme` is set. Dark mode uses a 
 :root {
   /* Surfaces */
   --surface: #ffffff;
-  --surface-secondary: #f5f6f8;
+  --surface-secondary: #f7f7f7;
   --surface-backdrop: #e5e5e5;
 
   /* Borders */

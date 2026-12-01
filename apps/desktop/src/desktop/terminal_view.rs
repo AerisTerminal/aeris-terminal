@@ -1195,8 +1195,7 @@ fn workspace_tab_content(
             std::cmp::Ordering::Equal => theme.colors.text_secondary,
         });
     let content = div()
-        .flex_1()
-        .min_w_0()
+        .flex_none()
         .flex()
         .items_center()
         .gap_1()
@@ -1206,15 +1205,7 @@ fn workspace_tab_content(
             false,
             &theme.colors,
         ))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(label.clone()),
-        )
+        .child(div().flex_none().whitespace_nowrap().child(label.clone()))
         .children(unsaved.then(|| layouts_view::unsaved_layout_dot(theme)))
         .children(change_label.clone().map(|change| {
             div()
@@ -1236,8 +1227,7 @@ fn workspace_tab_page_content(
     let label = page.label().to_string();
     let aria_label = workspace_tab_aria_label(&label, unsaved, None);
     let content = div()
-        .flex_1()
-        .min_w_0()
+        .flex_none()
         .flex()
         .items_center()
         .gap_1()
@@ -1246,15 +1236,7 @@ fn workspace_tab_page_content(
                 .with_size(px(WORKSPACE_TAB_EXCHANGE_GLYPH))
                 .color(gpui_color(theme.colors.text_secondary)),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .text_ellipsis()
-                .whitespace_nowrap()
-                .child(label.clone()),
-        )
+        .child(div().flex_none().whitespace_nowrap().child(label.clone()))
         .children(unsaved.then(|| layouts_view::unsaved_layout_dot(theme)));
     (label, aria_label, content, None)
 }
@@ -1264,6 +1246,7 @@ fn workspace_tab_width(
     unsaved: bool,
     change: Option<&str>,
     show_close: bool,
+    border_width: f32,
     window: &Window,
 ) -> f32 {
     let mut font = gpui::font(aeris_design_system::platform_font_family());
@@ -1293,7 +1276,13 @@ fn workspace_tab_width(
         measure(change, rem * 0.75, font)
     });
     let marker_width = unsaved.then_some(layouts_view::UNSAVED_LAYOUT_DOT_SIZE);
-    workspace_tab_width_from_measurements(label_width, marker_width, change_width, show_close)
+    workspace_tab_width_from_measurements(
+        label_width,
+        marker_width,
+        change_width,
+        show_close,
+        border_width,
+    )
 }
 
 fn workspace_tab_width_from_measurements(
@@ -1301,8 +1290,10 @@ fn workspace_tab_width_from_measurements(
     marker_width: Option<f32>,
     change_width: Option<f32>,
     show_close: bool,
+    border_width: f32,
 ) -> f32 {
-    let mut width = WORKSPACE_TAB_HORIZONTAL_PADDING * 2.0
+    let mut width = border_width * 2.0
+        + WORKSPACE_TAB_HORIZONTAL_PADDING * 2.0
         + WORKSPACE_TAB_EXCHANGE_GLYPH
         + WORKSPACE_TAB_CONTENT_GAP
         + label_width;
@@ -1316,13 +1307,14 @@ fn workspace_tab_width_from_measurements(
         // The close control is the shared `close_button`, a small square button.
         width += WORKSPACE_TAB_CLOSE_GAP + ButtonSize::Sm.logical_height();
     }
-    width.ceil().min(WORKSPACE_TAB_MAX_WIDTH)
+    width.ceil()
 }
 
 fn workspace_tab_widths(
     visuals: &[(String, String, Div, Option<String>)],
     unsaved: &[bool],
     show_close: bool,
+    border_width: f32,
     window: &Window,
 ) -> Vec<f32> {
     visuals
@@ -1330,7 +1322,14 @@ fn workspace_tab_widths(
         .enumerate()
         .map(|(index, (label, _, _, change))| {
             let unsaved = unsaved.get(index).copied().unwrap_or(false);
-            workspace_tab_width(label, unsaved, change.as_deref(), show_close, window)
+            workspace_tab_width(
+                label,
+                unsaved,
+                change.as_deref(),
+                show_close,
+                border_width,
+                window,
+            )
         })
         .collect()
 }
@@ -1379,7 +1378,7 @@ fn workspace_tab(
     Tab::new(("workspace_tab", tab_id), &theme)
         .chrome(resting_fill, selected_fill)
         .selected(selected)
-        .w(px(width))
+        .min_w(px(width))
         .flex_none()
         .flex()
         .items_center()
@@ -1454,7 +1453,13 @@ pub(super) fn workspace_tab_strip(
             workspace_tab_content(workspace, page, unsaved, state.market_summaries, &theme, cx)
         })
         .collect();
-    let tab_widths = workspace_tab_widths(&visuals, state.unsaved, close_drag_enabled, window);
+    let tab_widths = workspace_tab_widths(
+        &visuals,
+        state.unsaved,
+        close_drag_enabled,
+        theme.dimensions.border_width,
+        window,
+    );
     let selected_tab = (state.start_page != Some(true)).then_some(state.active);
     let drag_widths = tab_widths.clone();
     let tabs = workspaces
@@ -1873,9 +1878,9 @@ mod tests {
     use aeris_design_system::AerisTheme;
 
     use super::{
-        MarketSummaryValues, WORKSPACE_TAB_MAX_WIDTH, workspace_tab_aria_label,
-        workspace_tab_change_label, workspace_tab_close_drag_enabled, workspace_tab_page_content,
-        workspace_tab_surface_colors, workspace_tab_width_from_measurements,
+        MarketSummaryValues, workspace_tab_aria_label, workspace_tab_change_label,
+        workspace_tab_close_drag_enabled, workspace_tab_page_content, workspace_tab_surface_colors,
+        workspace_tab_width_from_measurements,
     };
 
     #[test]
@@ -1934,13 +1939,26 @@ mod tests {
 
     #[test]
     fn workspace_tab_width_tracks_content_and_preserves_trailing_space() {
-        let without_close = workspace_tab_width_from_measurements(100.0, None, Some(50.0), false);
-        assert!((without_close - 198.0).abs() < f32::EPSILON);
-        let with_close = workspace_tab_width_from_measurements(100.0, None, Some(50.0), true);
-        assert!((with_close - 230.0).abs() < f32::EPSILON);
-        let unsaved = workspace_tab_width_from_measurements(100.0, Some(6.0), Some(50.0), false);
+        let border_width = AerisTheme::dark().dimensions.border_width;
+        let without_close =
+            workspace_tab_width_from_measurements(100.0, None, Some(50.0), false, border_width);
+        assert!((without_close - 200.0).abs() < f32::EPSILON);
+        let with_close =
+            workspace_tab_width_from_measurements(100.0, None, Some(50.0), true, border_width);
+        assert!((with_close - 232.0).abs() < f32::EPSILON);
+        let unsaved = workspace_tab_width_from_measurements(
+            100.0,
+            Some(6.0),
+            Some(50.0),
+            false,
+            border_width,
+        );
         assert!(unsaved > without_close, "the unsaved marker gets room");
-        let capped = workspace_tab_width_from_measurements(1_000.0, None, None, false);
-        assert!((capped - WORKSPACE_TAB_MAX_WIDTH).abs() < f32::EPSILON);
+        let long_asset =
+            workspace_tab_width_from_measurements(1_000.0, None, None, false, border_width);
+        assert!(
+            long_asset > 1_000.0,
+            "long asset labels never cap and always keep room for the full name"
+        );
     }
 }
