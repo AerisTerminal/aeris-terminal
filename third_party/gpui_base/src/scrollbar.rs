@@ -11,12 +11,14 @@ use crate::{
     animation::{ease_in_cubic, ease_out_cubic},
     theme::ActiveTheme as _,
 };
+#[cfg(test)]
+use gpui::IntoElement;
 use gpui::{
     Anchor, App, Axis, Background, BorderStyle, Bounds, ContentMask, CursorStyle, Edges, Element,
-    ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement,
-    IsZero, LayoutId, ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, Position, ScrollEvent, ScrollHandle, Size, Style, UniformListScrollHandle, Window, fill,
-    point, prelude::FluentBuilder, px, relative, size,
+    ElementId, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IsZero, LayoutId,
+    ListState, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Position,
+    ScrollEvent, ScrollHandle, Size, Style, UniformListScrollHandle, Window, fill, point,
+    prelude::FluentBuilder, px, relative, size,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -1103,14 +1105,6 @@ impl Scrollbar {
     }
 }
 
-impl IntoElement for Scrollbar {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 #[doc(hidden)]
 pub struct PrepaintState {
     hitbox: Hitbox,
@@ -1484,10 +1478,10 @@ impl Element for Scrollbar {
 
                     window.set_cursor_style(CursorStyle::default(), &state.bar_hitbox);
 
-                    window.paint_layer(hitbox_bounds, |cx| {
-                        cx.paint_quad(fill(painted_bounds, painted_track_bg));
+                    window.paint_layer(|window| {
+                        window.paint_quad(fill(painted_bounds, painted_track_bg));
 
-                        cx.paint_quad(PaintQuad {
+                        window.paint_quad(PaintQuad {
                             bounds: painted_bounds,
                             corner_radii: (0.).into(),
                             background: gpui::transparent_black().into(),
@@ -1496,7 +1490,7 @@ impl Element for Scrollbar {
                             border_style: BorderStyle::default(),
                         });
 
-                        cx.paint_quad(
+                        window.paint_quad(
                             fill(painted_thumb_bounds, painted_thumb_bg).corner_radii(radius),
                         );
                     });

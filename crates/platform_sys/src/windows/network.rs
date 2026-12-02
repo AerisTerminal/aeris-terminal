@@ -30,7 +30,7 @@ impl Registration {
             NotifyNetworkConnectivityHintChange(
                 Some(network_callback),
                 Arc::as_ptr(&context).cast(),
-                true,
+                1,
                 &raw mut handle,
             )
         };

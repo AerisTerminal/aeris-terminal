@@ -368,7 +368,7 @@ pub(super) struct BrokerFillRecord<'a> {
 
 impl TradingStore {
     #[cfg(test)]
-    pub(super) fn crash_during_commit(&self, nth: usize) {
+    pub(super) fn crash_during_commit(&mut self, nth: usize) {
         let mut remaining = nth;
         self.connection
             .commit_hook(Some(move || {

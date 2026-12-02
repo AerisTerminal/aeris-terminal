@@ -2843,8 +2843,7 @@ fn quote_interest_tracks_orders_held_legs_positions_tickets_and_capacity() {
                 .lock()
                 .unwrap()
                 .last()
-                .map(|item| item.routes.clone())
-                .unwrap_or_default(),
+                .map_or_default(|item| item.routes.clone()),
             expected
         );
     };
@@ -3100,8 +3099,7 @@ fn assert_group_only_interest(directory: &TestDirectory) {
             .lock()
             .unwrap()
             .last()
-            .map(|item| item.routes.clone())
-            .unwrap_or_default()
+            .map_or_default(|item| item.routes.clone())
     };
     assert_eq!(sent(), vec![route()], "the group alone holds the lease");
     service

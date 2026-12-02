@@ -7213,6 +7213,7 @@ fn study_point_colors_markers_and_bar_colors_project_to_engine() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn separate_pane_and_overlay_external_studies_emit_name_chips_and_toggle_from_subpane() {
     let mut chart = interactive_chart();
     let times_ns: Vec<i64> = chart
@@ -7228,7 +7229,7 @@ fn separate_pane_and_overlay_external_studies_emit_name_chips_and_toggle_from_su
         .map(|point| Some(point.close))
         .collect();
     let osc_vals: Vec<Option<f64>> = (0..times_ns.len())
-        .map(|i| Some(30.0 + (i % 40) as f64))
+        .map(|i| Some(30.0 + f64::from(u32::try_from(i % 40).unwrap_or(0))))
         .collect();
 
     assert_eq!(
@@ -7279,6 +7280,7 @@ fn separate_pane_and_overlay_external_studies_emit_name_chips_and_toggle_from_su
     let osc_pane = series_entry(&chart, osc_series).pane_index;
     assert_ne!(osc_pane, 0);
 
+    #[allow(clippy::cast_precision_loss)] // label text lengths are tiny and exact in f64.
     let axis_texts = |chart: &mut AerisChartView| -> Vec<String> {
         let axis = chart.engine.build_axis_frame(
             120.0,

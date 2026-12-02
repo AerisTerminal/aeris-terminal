@@ -144,7 +144,6 @@ fn interval_seconds(interval: ChartInterval) -> i64 {
         ChartInterval::Minute1 => 60,
         ChartInterval::Minute3 => 180,
         ChartInterval::Minute5 => 300,
-        ChartInterval::Minute15 => 900,
         ChartInterval::Minute30 => 1_800,
         ChartInterval::Hour1 => 3_600,
         ChartInterval::Hour4 => 14_400,
@@ -334,6 +333,18 @@ struct MatrixRow {
     report: StrategyReport,
 }
 
+struct StrategySummaryRow {
+    name: String,
+    profitable: usize,
+    total_runs: usize,
+    avg_net_pct: f64,
+    avg_profit_factor: f64,
+    avg_win_rate_pct: f64,
+    worst_drawdown_pct: f64,
+    total_trades: usize,
+}
+
+#[allow(clippy::too_many_lines)] // one linear probe pipeline: fetch, run strategies, print the matrix and summary, optionally write JSON.
 fn run(cfg: &Config) -> ProbeResult<()> {
     let root = initialize_data_root(DataRootMode::Validation {
         root: cfg.root.clone(),
@@ -444,7 +455,7 @@ fn run(cfg: &Config) -> ProbeResult<()> {
     }
 
     // Print aggregated summary ranked by average Net Profit %
-    let mut summary: Vec<(String, usize, usize, f64, f64, f64, f64, usize)> = Vec::new();
+    let mut summary: Vec<StrategySummaryRow> = Vec::new();
     for (name, rows) in &by_strategy {
         let count = rows.len().max(1);
         let profitable = rows
@@ -452,25 +463,32 @@ fn run(cfg: &Config) -> ProbeResult<()> {
             .filter(|r| r.report.net_profit_pct > 0.0)
             .count();
         let total_trades: usize = rows.iter().map(|r| r.report.total_trades).sum();
-        let avg_net = rows.iter().map(|r| r.report.net_profit_pct).sum::<f64>() / count as f64;
-        let avg_pf = rows.iter().map(|r| r.report.profit_factor).sum::<f64>() / count as f64;
-        let avg_wr = rows.iter().map(|r| r.report.win_rate_pct).sum::<f64>() / count as f64;
+        // count is a strategy-run tally, far below f64's exact integer range.
+        #[allow(clippy::cast_precision_loss)]
+        let count_f64 = count as f64;
+        let avg_net = rows.iter().map(|r| r.report.net_profit_pct).sum::<f64>() / count_f64;
+        let avg_pf = rows.iter().map(|r| r.report.profit_factor).sum::<f64>() / count_f64;
+        let avg_wr = rows.iter().map(|r| r.report.win_rate_pct).sum::<f64>() / count_f64;
         let worst_dd = rows
             .iter()
             .map(|r| r.report.max_drawdown_pct)
             .fold(0.0_f64, f64::max);
-        summary.push((
-            name.clone(),
+        summary.push(StrategySummaryRow {
+            name: name.clone(),
             profitable,
-            rows.len(),
-            avg_net,
-            avg_pf,
-            avg_wr,
-            worst_dd,
+            total_runs: rows.len(),
+            avg_net_pct: avg_net,
+            avg_profit_factor: avg_pf,
+            avg_win_rate_pct: avg_wr,
+            worst_drawdown_pct: worst_dd,
             total_trades,
-        ));
+        });
     }
-    summary.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
+    summary.sort_by(|a, b| {
+        b.avg_net_pct
+            .partial_cmp(&a.avg_net_pct)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     println!("\n=== STRATEGY RANKING ACROSS MATRIX ===");
     println!(
@@ -478,10 +496,17 @@ fn run(cfg: &Config) -> ProbeResult<()> {
         "Strategy", "Pos/Tot", "Trades", "AvgNet%", "AvgPF", "AvgWin%", "WorstDD%"
     );
     println!("{}", "-".repeat(82));
-    for (name, pos_cnt, tot_cnt, avg_net, avg_pf, avg_wr, worst_dd, trades) in &summary {
+    for row in &summary {
         println!(
             "{:<28} {:>3}/{:<4} {:>8} {:>+7.2}% {:>7.2} {:>6.1}% {:>7.2}%",
-            name, pos_cnt, tot_cnt, trades, avg_net, avg_pf, avg_wr, worst_dd
+            row.name,
+            row.profitable,
+            row.total_runs,
+            row.total_trades,
+            row.avg_net_pct,
+            row.avg_profit_factor,
+            row.avg_win_rate_pct,
+            row.worst_drawdown_pct
         );
     }
 

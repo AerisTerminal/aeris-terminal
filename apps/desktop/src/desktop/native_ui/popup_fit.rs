@@ -122,14 +122,6 @@ impl Element for FitToWindow {
     }
 }
 
-impl IntoElement for FitToWindow {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// How far `popup`, laid out against `trigger`, must move to stay inside a `viewport`-sized
 /// window.
 fn popup_offset_in_window(

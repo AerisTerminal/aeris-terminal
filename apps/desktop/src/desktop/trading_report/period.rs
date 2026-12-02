@@ -94,9 +94,7 @@ impl ReportZone {
     pub(super) fn local(self, unix_nanos: i64) -> NaiveDateTime {
         let utc_seconds = unix_nanos.div_euclid(NANOS_PER_SECOND);
         let local_seconds = utc_seconds.saturating_add(self.offset_seconds(utc_seconds));
-        chrono::DateTime::from_timestamp(local_seconds, 0)
-            .map(|time| time.naive_utc())
-            .unwrap_or_default()
+        chrono::DateTime::from_timestamp(local_seconds, 0).map_or_default(|time| time.naive_utc())
     }
 
     /// The UTC instant of local midnight starting `date`. The offset is looked up at the

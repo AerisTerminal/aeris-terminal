@@ -73,12 +73,10 @@ fn mnemonic_command_row(
         mnemonic.symbol.as_deref().unwrap_or_default(),
         mnemonic
             .chart
-            .map(|id| format!(" · {}", command_registry::command(id).short_title.get()))
-            .unwrap_or_default(),
+            .map_or_default(|id| format!(" · {}", command_registry::command(id).short_title.get())),
         mnemonic
             .interval
-            .map(|id| format!(" · {}", command_registry::command(id).short_title.get()))
-            .unwrap_or_default()
+            .map_or_default(|id| format!(" · {}", command_registry::command(id).short_title.get()))
     );
     let label = tr!(panels::PALETTE_RUN, command = detail);
     let execute = terminal.clone();

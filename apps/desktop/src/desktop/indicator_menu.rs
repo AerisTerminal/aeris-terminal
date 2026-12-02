@@ -216,20 +216,27 @@ fn indicator_template_row(
     .into_any_element()
 }
 
-fn sidebar_nav_item(
+#[derive(Clone, Copy)]
+struct SidebarNavItem {
     id: &'static str,
     label: &'static str,
     icon: HugeIcon,
     count: Option<usize>,
     section: IndicatorMenuSection,
     active: bool,
+}
+
+fn sidebar_nav_item(
+    item: SidebarNavItem,
     app: &Entity<WorkspaceSurface>,
     theme: &AerisTheme,
 ) -> AnyElement {
     let colors = theme.colors;
     let click_app = app.clone();
+    let active = item.active;
+    let section = item.section;
     div()
-        .id(id)
+        .id(item.id)
         .h(px(34.0))
         .px_2p5()
         .rounded_md()
@@ -267,10 +274,10 @@ fn sidebar_nav_item(
                 .items_center()
                 .gap_2p5()
                 .min_w_0()
-                .child(header_icon(icon).with_size(px(15.0)))
-                .child(div().truncate().child(label)),
+                .child(header_icon(item.icon).with_size(px(15.0)))
+                .child(div().truncate().child(item.label)),
         )
-        .when_some(count.filter(|n| *n > 0), |el, n| {
+        .when_some(item.count.filter(|n| *n > 0), |el, n| {
             el.child(
                 div()
                     .text_size(px(11.0))
@@ -582,32 +589,38 @@ pub(super) fn indicator_dialog_content(
         .border_color(gpui_color(colors.border_subtle))
         .child(chrome_menu_group_heading("PERSONAL", &colors))
         .child(sidebar_nav_item(
-            "ind_nav_favorites",
-            tr!(chart_menu::FAVORITES),
-            HugeIcon::Star,
-            Some(fav_count),
-            IndicatorMenuSection::Favorites,
-            !is_searching && state.section == IndicatorMenuSection::Favorites,
+            SidebarNavItem {
+                id: "ind_nav_favorites",
+                label: tr!(chart_menu::FAVORITES),
+                icon: HugeIcon::Star,
+                count: Some(fav_count),
+                section: IndicatorMenuSection::Favorites,
+                active: !is_searching && state.section == IndicatorMenuSection::Favorites,
+            },
             app,
             theme,
         ))
         .child(sidebar_nav_item(
-            "ind_nav_my_scripts",
-            tr!(chart_menu::MY_SCRIPTS),
-            HugeIcon::CodeSquare,
-            Some(scripts_count),
-            IndicatorMenuSection::MyScripts,
-            !is_searching && state.section == IndicatorMenuSection::MyScripts,
+            SidebarNavItem {
+                id: "ind_nav_my_scripts",
+                label: tr!(chart_menu::MY_SCRIPTS),
+                icon: HugeIcon::CodeSquare,
+                count: Some(scripts_count),
+                section: IndicatorMenuSection::MyScripts,
+                active: !is_searching && state.section == IndicatorMenuSection::MyScripts,
+            },
             app,
             theme,
         ))
         .child(sidebar_nav_item(
-            "ind_nav_my_templates",
-            tr!(chart_menu::MY_TEMPLATES),
-            HugeIcon::Template,
-            Some(templates_count),
-            IndicatorMenuSection::MyTemplates,
-            !is_searching && state.section == IndicatorMenuSection::MyTemplates,
+            SidebarNavItem {
+                id: "ind_nav_my_templates",
+                label: tr!(chart_menu::MY_TEMPLATES),
+                icon: HugeIcon::Template,
+                count: Some(templates_count),
+                section: IndicatorMenuSection::MyTemplates,
+                active: !is_searching && state.section == IndicatorMenuSection::MyTemplates,
+            },
             app,
             theme,
         ))
@@ -617,22 +630,26 @@ pub(super) fn indicator_dialog_content(
                 .child(chrome_menu_group_heading("BUILT-IN", &colors)),
         )
         .child(sidebar_nav_item(
-            "ind_nav_technicals",
-            "Technicals",
-            HugeIcon::Chart,
-            None,
-            IndicatorMenuSection::Technicals,
-            !is_searching && state.section == IndicatorMenuSection::Technicals,
+            SidebarNavItem {
+                id: "ind_nav_technicals",
+                label: "Technicals",
+                icon: HugeIcon::Chart,
+                count: None,
+                section: IndicatorMenuSection::Technicals,
+                active: !is_searching && state.section == IndicatorMenuSection::Technicals,
+            },
             app,
             theme,
         ))
         .child(sidebar_nav_item(
-            "ind_nav_order_flow",
-            tr!(chart_menu::ORDER_FLOW),
-            HugeIcon::OrderBook,
-            None,
-            IndicatorMenuSection::OrderFlow,
-            !is_searching && state.section == IndicatorMenuSection::OrderFlow,
+            SidebarNavItem {
+                id: "ind_nav_order_flow",
+                label: tr!(chart_menu::ORDER_FLOW),
+                icon: HugeIcon::OrderBook,
+                count: None,
+                section: IndicatorMenuSection::OrderFlow,
+                active: !is_searching && state.section == IndicatorMenuSection::OrderFlow,
+            },
             app,
             theme,
         ))

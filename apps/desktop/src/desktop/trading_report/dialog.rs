@@ -139,8 +139,7 @@ impl TerminalApp {
             TradeHistoryAccountFilter::All => tr!(panels::REPORT_ALL_ACCOUNTS).to_string(),
             TradeHistoryAccountFilter::Account(_) => accounts
                 .first()
-                .map(|account| account.display_name.clone())
-                .unwrap_or_default(),
+                .map_or_default(|account| account.display_name.clone()),
         };
         let request = ReportRequest {
             accounts,

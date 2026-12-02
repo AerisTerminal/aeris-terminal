@@ -1214,8 +1214,7 @@ mod tests {
                 values
                     .iter()
                     .find(|(candidate, _)| *candidate == field)
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or_default()
+                    .map_or_default(|(_, value)| value.clone())
             },
         );
         assert_eq!(built, Ok(saved));

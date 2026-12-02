@@ -433,7 +433,7 @@ pub(super) fn rust_syntax_highlighter_with_diagnostics(
     let warn_color = gpui_color(theme.colors.text_warning);
     let cache: Mutex<Option<HighlightCacheEntry>> = Mutex::new(None);
     Arc::new(move |text: &str, base: &TextRun| {
-        let diags = diagnostics.lock().map(|g| g.clone()).unwrap_or_default();
+        let diags = diagnostics.lock().map_or_default(|g| g.clone());
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let text_hash = hasher.finish();

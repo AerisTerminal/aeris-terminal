@@ -390,7 +390,7 @@ pub(super) fn persisted_order_flow_settings(
 
 /// An unset color persists as an empty string.
 fn persisted_chart_color(color: Option<ChartColor>) -> String {
-    color.map(chart_color_hex).unwrap_or_default()
+    color.map_or_default(chart_color_hex)
 }
 
 /// A saved color that does not parse. The saved settings are rejected rather than guessed.

@@ -244,6 +244,7 @@ pub(super) fn clamp_anchored_menu_left(
     left.min(max_left).max(px(0.0))
 }
 
+#[allow(clippy::too_many_arguments)] // each parameter is a distinct overlay-rendering input (state, host, extent, viewport, theme, context).
 pub(super) fn chrome_overlay_content(
     app_state: &WorkspaceSurface,
     app: &Entity<WorkspaceSurface>,

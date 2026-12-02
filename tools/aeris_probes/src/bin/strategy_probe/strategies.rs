@@ -6,6 +6,7 @@ use aeris_study_sdk::strategy::{
 };
 
 mod ta {
+    #[allow(clippy::cast_precision_loss)] // period is a small window length, exact in f64.
     pub(super) fn sma(src: &[f64], period: usize) -> Vec<f64> {
         let n = src.len();
         let mut out = vec![f64::NAN; n];
@@ -25,6 +26,7 @@ mod ta {
         out
     }
 
+    #[allow(clippy::cast_precision_loss)] // period is a small window length, exact in f64.
     pub(super) fn ema(src: &[f64], period: usize) -> Vec<f64> {
         let n = src.len();
         let mut out = vec![f64::NAN; n];
@@ -73,6 +75,7 @@ pub(super) struct BarSlices {
     pub volume: Vec<f64>,
 }
 
+#[allow(clippy::cast_precision_loss)] // bar prices/volumes are small enough to stay exact in f64.
 pub(super) fn columnar_to_f64(bars: &StudySandboxColumnarBars) -> BarSlices {
     let p_div = 10_f64.powi(i32::from(bars.price_scale));
     let q_div = 10_f64.powi(i32::from(bars.quantity_scale));
@@ -143,6 +146,7 @@ fn dmi(
     (adx, pdi, mdi)
 }
 
+#[allow(clippy::cast_precision_loss)] // period is a small window length, exact in f64.
 fn rma(src: &[f64], period: usize) -> Vec<f64> {
     let n = src.len();
     let mut out = vec![f64::NAN; n];
@@ -223,6 +227,7 @@ fn push_close(cmds: &mut Vec<StrategyCommand>, bar_index: usize, id: &str) {
     });
 }
 
+#[allow(clippy::too_many_lines)] // one dispatch arm per named strategy/sweep mode; splitting would scatter the mode list.
 pub(super) fn run_named_strategies(
     mode: &str,
     columnar: &StudySandboxColumnarBars,
@@ -411,6 +416,8 @@ pub(super) fn run_named_strategies(
     runs
 }
 
+#[allow(clippy::too_many_arguments)] // each parameter is a distinct, independently swept strategy input.
+#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_ema_stack(
     s: &BarSlices,
     fast: usize,
@@ -495,6 +502,8 @@ fn eval_ema_stack(
     cmds
 }
 
+#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
+#[allow(clippy::similar_names)] // em20/em50 are the per-bar values of e20/e50, named to mirror their source series.
 fn eval_raschke_holy_grail(
     s: &BarSlices,
     adx_min: f64,
@@ -581,6 +590,8 @@ fn eval_raschke_holy_grail(
     cmds
 }
 
+#[allow(clippy::too_many_lines)] // the long/short position management and entry logic mirror each other and don't factor cleanly.
+#[allow(clippy::many_single_char_names)] // c/o/h/l are the conventional OHLC bar fields used throughout this module.
 fn eval_qullamaggie(
     s: &BarSlices,
     coil_ratio: f64,
@@ -706,6 +717,7 @@ fn eval_qullamaggie(
     cmds
 }
 
+#[allow(clippy::many_single_char_names)] // c/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_turtle_donchian(
     s: &BarSlices,
     entry_len: usize,
@@ -780,6 +792,9 @@ fn eval_turtle_donchian(
     cmds
 }
 
+#[allow(clippy::many_single_char_names)] // c/o/h/l are the conventional OHLC bar fields used throughout this module.
+#[allow(clippy::similar_names)] // ema_pv/ema_v are the volume-weighted price*volume and volume EMAs, named to pair visibly.
+#[allow(clippy::cast_precision_loss)] // win is a small fixed window length, exact in f64.
 fn eval_quant_ou(s: &BarSlices, rr: f64, min_stop_pct: f64, capital: f64) -> Vec<StrategyCommand> {
     let mut cmds = Vec::new();
     let n = s.close.len();
@@ -865,6 +880,7 @@ fn eval_quant_ou(s: &BarSlices, rr: f64, min_stop_pct: f64, capital: f64) -> Vec
     cmds
 }
 
+#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_ema_adx_spread(
     s: &BarSlices,
     adx_min: f64,
@@ -960,6 +976,7 @@ fn eval_ema_adx_spread(
     cmds
 }
 
+#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_htf_pullback(
     s: &BarSlices,
     adx_min: f64,
@@ -1049,6 +1066,8 @@ fn eval_htf_pullback(
     cmds
 }
 
+#[allow(clippy::too_many_arguments)] // each parameter is a distinct, independently swept strategy input.
+#[allow(clippy::many_single_char_names)] // c/o/h/l are the conventional OHLC bar fields used throughout this module.
 fn eval_supertrend_pb(
     s: &BarSlices,
     factor: f64,
@@ -1073,7 +1092,7 @@ fn eval_supertrend_pb(
         if !a[i].is_finite() {
             continue;
         }
-        let hl2 = 0.5 * (s.high[i] + s.low[i]);
+        let hl2 = f64::midpoint(s.high[i], s.low[i]);
         let bu = hl2 + factor * a[i];
         let bl = hl2 - factor * a[i];
         if !upper.is_finite() {
@@ -1155,6 +1174,7 @@ fn eval_supertrend_pb(
     cmds
 }
 
+#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_rsi3_trend(
     s: &BarSlices,
     sma_len: usize,
@@ -1242,6 +1262,8 @@ fn eval_rsi3_trend(
     cmds
 }
 
+#[allow(clippy::many_single_char_names)] // c/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
+#[allow(clippy::cast_precision_loss)] // len is a small window length, exact in f64.
 fn eval_bb_squeeze(
     s: &BarSlices,
     len: usize,

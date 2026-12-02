@@ -234,7 +234,11 @@ impl ReplayHarness {
 
     fn crash_during_commit(&mut self, nth: usize) {
         assert!(nth > 0);
-        self.current().store.crash_during_commit(nth);
+        self.core
+            .as_mut()
+            .expect("replay core is open")
+            .store
+            .crash_during_commit(nth);
     }
 
     fn venue_event(&mut self, event: &crate::venue::VenueEvent) -> Result<(), String> {

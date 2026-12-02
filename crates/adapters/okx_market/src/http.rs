@@ -101,8 +101,7 @@ pub fn fetch_catalog(config: OkxHttpConfig) -> CryptoResult<OkxCatalog> {
                 ),
                 config,
             )
-            .map(|bytes| decode_ticker_volumes(&bytes, OkxMarketKind::Swap))
-            .unwrap_or_default()
+            .map_or_default(|bytes| decode_ticker_volumes(&bytes, OkxMarketKind::Swap))
         });
         let swap_info_task = scope.spawn(|| {
             get_with_agent(
@@ -123,8 +122,7 @@ pub fn fetch_catalog(config: OkxHttpConfig) -> CryptoResult<OkxCatalog> {
                 ),
                 config,
             )
-            .map(|bytes| decode_ticker_volumes(&bytes, OkxMarketKind::Spot))
-            .unwrap_or_default()
+            .map_or_default(|bytes| decode_ticker_volumes(&bytes, OkxMarketKind::Spot))
         });
         let spot_info_task = scope.spawn(|| {
             get_with_agent(

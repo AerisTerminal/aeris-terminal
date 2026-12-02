@@ -52,7 +52,6 @@ const DESKTOP_PROBATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Runs the native launcher for this process's arguments: the release origin is the
 /// configuration packaging embedded and HTTPS.
-#[must_use]
 pub fn run_native_launcher() -> ExitCode {
     let install_root = native_install_root().map_err(|error| error.to_string());
     let _log_guard = install_root

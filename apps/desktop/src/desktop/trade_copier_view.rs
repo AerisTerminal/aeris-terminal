@@ -1009,13 +1009,11 @@ fn recent_rows(
     source: &TradingAccountId,
     theme: &AerisTheme,
 ) -> Vec<AnyElement> {
-    let rows = working_set
-        .map(|set| {
-            recent_copies(&set.copy_dispatches, source)
-                .map(|dispatch| dispatch_row(set, dispatch, theme))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let rows = working_set.map_or_default(|set| {
+        recent_copies(&set.copy_dispatches, source)
+            .map(|dispatch| dispatch_row(set, dispatch, theme))
+            .collect::<Vec<_>>()
+    });
     if rows.is_empty() {
         return vec![note(
             tr!(trade_copier::RECENT_EMPTY),

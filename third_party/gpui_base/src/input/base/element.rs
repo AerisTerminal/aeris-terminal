@@ -127,14 +127,6 @@ impl<M: InputModeKind> EditorScrollbar<M> {
     }
 }
 
-impl<M: InputModeKind> IntoElement for EditorScrollbar<M> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl<M: InputModeKind> Element for EditorScrollbar<M> {
     type RequestLayoutState = ();
     type PrepaintState = Option<AnyElement>;
@@ -547,7 +539,7 @@ impl<M: InputModeKind> TextElement<M> {
         range: Range<usize>,
         last_layout: &LastLayout,
         bounds: &Bounds<Pixels>,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         if range.is_empty() {
             return None;
         }
@@ -694,7 +686,7 @@ impl<M: InputModeKind> TextElement<M> {
         bounds: &mut Bounds<Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<Path<Pixels>> {
+    ) -> Option<Path> {
         let state = self.state.read(cx);
         if !state.focus_handle.is_focused(window) {
             return None;
@@ -952,7 +944,7 @@ pub(super) struct PrepaintState {
     scroll_size: Size<Pixels>,
     cursor_bounds: Option<Bounds<Pixels>>,
     cursor_scroll_offset: Point<Pixels>,
-    selection_path: Option<Path<Pixels>>,
+    selection_path: Option<Path>,
     /// Scrolled content-space bounds (`viewport_bounds.origin + scroll_offset`).
     bounds: Bounds<Pixels>,
     /// Stationary viewport bounds of the code/text area (excluding any left gutter).
@@ -969,14 +961,6 @@ impl PrepaintState {
             bounds.origin.y += self.cursor_scroll_offset.y;
             bounds
         })
-    }
-}
-
-impl<M: InputModeKind> IntoElement for TextElement<M> {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
     }
 }
 

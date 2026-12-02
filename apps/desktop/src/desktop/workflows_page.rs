@@ -184,8 +184,7 @@ impl OpenWorkflow {
             Some(BoardItem::Node(id)) => self
                 .draft
                 .node(id)
-                .map(super::workflow_board::NodeDraft::fields)
-                .unwrap_or_default(),
+                .map_or_default(super::workflow_board::NodeDraft::fields),
         }
     }
 }

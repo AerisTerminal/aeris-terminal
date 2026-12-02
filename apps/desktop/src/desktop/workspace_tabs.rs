@@ -1624,14 +1624,13 @@ impl TerminalApp {
             .tabs
             .iter()
             .find(|workspace| workspace.id == menu.workspace_id)
-            .map(|workspace| {
+            .map_or_default(|workspace| {
                 workspace
                     .panes
                     .iter()
                     .map(|pane| pane.id)
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+            });
         for pane_id in pane_ids {
             let target = ChartContextMenu {
                 pane_id,

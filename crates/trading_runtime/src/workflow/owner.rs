@@ -284,8 +284,7 @@ impl TradingCore {
         let firings = self
             .workflows
             .remove(&workflow_id)
-            .map(|entry| entry.firings)
-            .unwrap_or_default();
+            .map_or_default(|entry| entry.firings);
         self.workflows
             .insert(workflow_id.clone(), WorkflowEntry::new(record, firings));
         self.bump_revision().map_err(WorkflowError::Owner)?;
@@ -1092,8 +1091,7 @@ impl TradingCore {
         let kept_best = self
             .workflows
             .get(workflow_id)
-            .map(|entry| entry.best_exits.clone())
-            .unwrap_or_default();
+            .map_or_default(|entry| entry.best_exits.clone());
         let path = self.resolve_workflow_path(&definition, targets, &kept_best);
         let acts = |path: &[WorkflowPathStep]| {
             path.iter()

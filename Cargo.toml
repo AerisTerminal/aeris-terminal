@@ -42,72 +42,72 @@ resolver = "3"
 edition = "2024"
 license = "Proprietary"
 publish = false
-rust-version = "1.99.0"
+rust-version = "1.100.1"
 version = "1.15.1"
 
 [workspace.dependencies]
-arboard = { version = "=3.6.1", default-features = false, features = ["image-data"] }
+arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 # Pinned to the version Aeris Charts already resolves, so the time zone database is built once.
 chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
-embed-resource = "=3.0.11"
+embed-resource = "=3.0.12"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "=0.4.3"
 # GPUI's own raster type; pinned to the version GPUI resolves so frames share one type.
 image = { version = "=0.25.10", default-features = false }
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
-notify-rust = "=4.18.1"
+notify-rust = "=4.19.0"
 num-traits = "=0.2.19"
-# Pinned to the version GPUI resolves so the SVG rasterizer stack is built once.
-resvg = { version = "=0.46.0", default-features = false }
+resvg = { version = "=0.50.0", default-features = false }
 # Pinned to the version rustls already resolves; account ID tokens are verified with its RSA API.
 ring = { version = "=0.17.14", default-features = false, features = ["alloc"] }
 serde = { version = "=1.0.229", features = ["derive"] }
-rustls = "=0.23.45"
+rustls = "=0.23.47"
 socket2 = { version = "=0.6.5", default-features = false }
-serde_json = "=1.0.151"
+serde_json = "=1.0.154"
 same-file = "=1.0.6"
-webpki-roots = "=1.0.9"
-sha2 = "=0.11.0"
-wasmi = { version = "=2.0.3", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
+webpki-roots = "=1.0.12"
+sha2 = "=0.11.3"
+wasmi = { version = "=2.0.5", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
 sys-locale = "=0.3.2"
-sysinfo = { version = "=0.39.6", default-features = false, features = ["system"] }
-windows-sys = { version = "=0.61.2", default-features = false }
-# Pinned to the version GPUI resolves; its safe API keeps registry access free of `unsafe`.
-windows-registry = "=0.6.1"
+sysinfo = { version = "=0.40.5", default-features = false, features = ["system"] }
+windows-sys = { version = "=0.101.0", default-features = false }
+# Its safe API keeps registry access free of `unsafe`.
+windows-registry = "=0.101.0"
 tungstenite = { version = "=0.30.0", default-features = false, features = [
     "handshake",
     "rustls-tls-webpki-roots",
 ] }
-ureq = { version = "=3.4.2", default-features = false, features = ["rustls", "json"] }
-zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
-zeroize = { version = "=1.9.0", default-features = false }
-prost = "=0.14.4"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls", "json"] }
+zbus = { version = "=6.6.0", default-features = false, features = ["default-rt", "proxy"] }
+futures-core = { version = "=0.3.34", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false }
+prost = "=0.14.6"
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring"] }
-rpassword = "=7.5.4"
-prost-build = "=0.14.4"
-protoc-bin-vendored = "=3.2.0"
+rpassword = "=7.5.5"
+prost-build = "=0.14.6"
+protoc-bin-vendored = "=3.3.0"
 gpui-base = { path = "third_party/gpui_base" }
 # The pinned GPUI component base (`third_party/gpui_base`) dependencies, at their resolved versions.
-objc2 = "=0.6.4"
+objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", features = ["NSView", "NSWindow"] }
 objc2-foundation = { version = "=0.3.2", features = ["NSGeometry", "NSString"] }
 raw-window-handle = "=0.6.2"
-regex = "=1.13.1"
+regex = "=1.13.2"
 ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
-schemars = "=1.2.2"
-smallvec = "=1.16.2"
+schemars = "=1.2.3"
+smallvec = "=1.16.6"
 sum-tree = { version = "=0.2.0", package = "zed-sum-tree" }
 unicode-segmentation = "=1.13.3"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "c7bea343838f42b4c14151393e41f0bbe033c95e", version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "c7bea343838f42b4c14151393e41f0bbe033c95e", default-features = false, features = ["font-kit", "wayland", "x11"] }
-rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled"] }
-aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "c25fcad13eddc4f27ada0e2e1182ae1db983ee04", version = "=0.3.0" }
-aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "c25fcad13eddc4f27ada0e2e1182ae1db983ee04", version = "=0.3.0" }
-aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "c25fcad13eddc4f27ada0e2e1182ae1db983ee04", version = "=0.3.0" }
-aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "c25fcad13eddc4f27ada0e2e1182ae1db983ee04", version = "=0.3.0", features = ["gpui-backend"] }
-aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "c25fcad13eddc4f27ada0e2e1182ae1db983ee04", version = "=0.3.0" }
+gpui = { git = "https://github.com/zed-industries/zed", rev = "2a1fed50ce8dc9e662fd0035ec577481f90fba25", version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2a1fed50ce8dc9e662fd0035ec577481f90fba25", default-features = false, features = ["font-kit", "wayland", "x11"] }
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
+aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "6cc3bf55624cc230798a37e56593b11a4155e4c9", version = "=0.3.0" }
+aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "6cc3bf55624cc230798a37e56593b11a4155e4c9", version = "=0.3.0" }
+aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "6cc3bf55624cc230798a37e56593b11a4155e4c9", version = "=0.3.0" }
+aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "6cc3bf55624cc230798a37e56593b11a4155e4c9", version = "=0.3.0", features = ["gpui-backend"] }
+aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "6cc3bf55624cc230798a37e56593b11a4155e4c9", version = "=0.3.0" }
 
 [profile.release]
 codegen-units = 1

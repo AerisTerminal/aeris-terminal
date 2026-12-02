@@ -254,6 +254,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::cast_precision_loss)] // text lengths in this fixture are tiny and exact in f64.
     fn general_curve_chart_emits_area_and_line_primitives() {
         let spec = GeneralCurveSpec {
             series_title: "Equity".to_string(),

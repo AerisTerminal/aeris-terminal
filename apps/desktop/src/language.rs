@@ -66,9 +66,7 @@ impl LanguagePreference {
 /// The operating system's display language, or English when it has no catalog.
 #[must_use]
 pub fn system_language() -> Language {
-    sys_locale::get_locale()
-        .map(|tag| Language::from_locale_tag(&tag))
-        .unwrap_or_default()
+    sys_locale::get_locale().map_or_default(|tag| Language::from_locale_tag(&tag))
 }
 
 #[cfg(test)]

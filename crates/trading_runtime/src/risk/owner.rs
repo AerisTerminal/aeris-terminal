@@ -880,8 +880,7 @@ impl TradingCore {
                 .risk_locks
                 .get(&session.account_id)
                 .filter(|lock| lock.kind.resets_at_session_boundary())
-                .map(|lock| vec![lock.account_id.clone()])
-                .unwrap_or_default();
+                .map_or_default(|lock| vec![lock.account_id.clone()]);
             // The boundary equity sample belongs to profiled simulated accounts; it commits
             // inside the same transaction as the session row.
             let sample = if profile.is_some()

@@ -512,8 +512,7 @@ impl AerisChartView {
         let value_format = self
             .study_styles
             .get(&study_id)
-            .map(|s| s.value_format)
-            .unwrap_or_default();
+            .map_or_default(|s| s.value_format);
         if value_format != ChartStudyValueFormat::Default
             && let Some(info) = self
                 .engine

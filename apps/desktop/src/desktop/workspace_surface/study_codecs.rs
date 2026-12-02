@@ -834,8 +834,7 @@ pub(super) fn persisted_runtime_studies(
     restored_chart_state: Option<&WorkspaceChartState>,
 ) -> Vec<PendingRuntimeStudyState> {
     restored_chart_state
-        .map(|state| state.studies.clone())
-        .unwrap_or_default()
+        .map_or_default(|state| state.studies.clone())
         .into_iter()
         .map(|persisted| PendingRuntimeStudyState {
             persisted,

@@ -25,9 +25,10 @@ use std::{
 };
 
 #[cfg(target_os = "linux")]
+use std::{future::poll_fn, num::NonZeroUsize, pin::Pin};
+#[cfg(target_os = "linux")]
 use zbus::{
-    MatchRule,
-    blocking::{Connection, MessageIterator, Proxy, connection},
+    Connection, MatchRule, Message, MessageStream, Proxy, block_on, connection,
     message::Type as MessageType,
 };
 
@@ -42,7 +43,7 @@ const STATE_CHANGED_SIGNAL: &str = "StateChanged";
 #[cfg(target_os = "linux")]
 const STATE_PROPERTY: &str = "State";
 #[cfg(target_os = "linux")]
-const MAX_QUEUED_NETWORK_EVENTS: usize = 16;
+const MAX_QUEUED_NETWORK_EVENTS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 #[cfg(target_os = "linux")]
 const MAX_OWNER_RECONCILIATION_ATTEMPTS: usize = 3;
 #[cfg(target_os = "linux")]
@@ -186,27 +187,25 @@ const fn network_event_from_network_manager_state(state: u32) -> NetworkEvent {
 
 #[cfg(target_os = "linux")]
 fn network_manager_state_rule() -> Result<MatchRule<'static>, zbus::Error> {
-    let rule = MatchRule::builder()
+    MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender(NETWORK_MANAGER_DESTINATION)?
-        .path(NETWORK_MANAGER_PATH)?
-        .interface(NETWORK_MANAGER_INTERFACE)?
-        .member(STATE_CHANGED_SIGNAL)?
-        .build();
-    Ok(rule)
+        .sender(NETWORK_MANAGER_DESTINATION)
+        .path(NETWORK_MANAGER_PATH)
+        .interface(NETWORK_MANAGER_INTERFACE)
+        .member(STATE_CHANGED_SIGNAL)
+        .build()
 }
 
 #[cfg(target_os = "linux")]
 fn network_manager_owner_rule() -> Result<MatchRule<'static>, zbus::Error> {
-    let rule = MatchRule::builder()
+    MatchRule::builder()
         .msg_type(MessageType::Signal)
-        .sender(DBUS_DESTINATION)?
-        .path(DBUS_PATH)?
-        .interface(DBUS_INTERFACE)?
-        .member(NAME_OWNER_CHANGED_SIGNAL)?
-        .add_arg(NETWORK_MANAGER_DESTINATION)?
-        .build();
-    Ok(rule)
+        .sender(DBUS_DESTINATION)
+        .path(DBUS_PATH)
+        .interface(DBUS_INTERFACE)
+        .member(NAME_OWNER_CHANGED_SIGNAL)
+        .add_arg(NETWORK_MANAGER_DESTINATION)
+        .build()
 }
 
 struct NetworkTransitionFilter {
@@ -241,7 +240,7 @@ pub struct NativeNetworkMonitor {
     transitions: NetworkTransitionFilter,
     cancellation: NativeNetworkMonitorCancellation,
     #[cfg(target_os = "linux")]
-    messages: MessageIterator,
+    messages: MessageStream,
     #[cfg(target_os = "linux")]
     query_connection: Connection,
     #[cfg(target_os = "linux")]
@@ -272,8 +271,8 @@ impl NativeNetworkMonitorCancellation {
         self.cancelled.store(true, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
-            let _ = self.messages.close();
-            let _ = self.query_connection.close();
+            let _ = block_on(self.messages.close());
+            let _ = block_on(self.query_connection.close());
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         match self.wake.try_send(()) {
@@ -283,35 +282,47 @@ impl NativeNetworkMonitorCancellation {
 }
 
 #[cfg(target_os = "linux")]
-fn dbus_proxy(connection: &Connection) -> Result<Proxy<'_>, zbus::Error> {
-    Proxy::new(connection, DBUS_DESTINATION, DBUS_PATH, DBUS_INTERFACE)
+async fn dbus_proxy(connection: &Connection) -> Result<Proxy<'_>, zbus::Error> {
+    Proxy::new(connection, DBUS_DESTINATION, DBUS_PATH, DBUS_INTERFACE).await
 }
 
 #[cfg(target_os = "linux")]
-fn install_match(connection: &Connection, rule: &MatchRule<'_>) -> Result<(), zbus::Error> {
-    dbus_proxy(connection)?.call("AddMatch", &(rule.to_string(),))
+async fn install_match(connection: &Connection, rule: &MatchRule<'_>) -> Result<(), zbus::Error> {
+    dbus_proxy(connection)
+        .await?
+        .call("AddMatch", &(rule.to_string(),))
+        .await
 }
 
 #[cfg(target_os = "linux")]
-fn network_manager_has_owner(connection: &Connection) -> Result<bool, zbus::Error> {
-    dbus_proxy(connection)?.call("NameHasOwner", &(NETWORK_MANAGER_DESTINATION,))
+async fn network_manager_has_owner(connection: &Connection) -> Result<bool, zbus::Error> {
+    dbus_proxy(connection)
+        .await?
+        .call("NameHasOwner", &(NETWORK_MANAGER_DESTINATION,))
+        .await
 }
 
 #[cfg(target_os = "linux")]
-fn network_manager_owner(
+async fn network_manager_owner(
     connection: &Connection,
 ) -> Result<Option<String>, NetworkNotificationError> {
     for _ in 0..MAX_OWNER_RECONCILIATION_ATTEMPTS {
-        if !network_manager_has_owner(connection).map_err(NetworkNotificationError::Platform)? {
+        if !network_manager_has_owner(connection)
+            .await
+            .map_err(NetworkNotificationError::Platform)?
+        {
             return Ok(None);
         }
         match dbus_proxy(connection)
+            .await
             .map_err(NetworkNotificationError::Platform)?
             .call("GetNameOwner", &(NETWORK_MANAGER_DESTINATION,))
+            .await
         {
             Ok(owner) => return Ok(Some(owner)),
             Err(_) => {
                 if !network_manager_has_owner(connection)
+                    .await
                     .map_err(NetworkNotificationError::Platform)?
                 {
                     return Ok(None);
@@ -323,9 +334,11 @@ fn network_manager_owner(
 }
 
 #[cfg(target_os = "linux")]
-fn read_network_event(connection: &Connection) -> Result<NetworkEvent, NetworkNotificationError> {
+async fn read_network_event(
+    connection: &Connection,
+) -> Result<NetworkEvent, NetworkNotificationError> {
     for _ in 0..MAX_OWNER_RECONCILIATION_ATTEMPTS {
-        let Some(owner_before) = network_manager_owner(connection)? else {
+        let Some(owner_before) = network_manager_owner(connection).await? else {
             return Ok(NetworkEvent::Unavailable);
         };
         let proxy = Proxy::new(
@@ -334,9 +347,10 @@ fn read_network_event(connection: &Connection) -> Result<NetworkEvent, NetworkNo
             NETWORK_MANAGER_PATH,
             NETWORK_MANAGER_INTERFACE,
         )
+        .await
         .map_err(NetworkNotificationError::Platform)?;
-        let state = proxy.get_property::<u32>(STATE_PROPERTY);
-        let owner_after = network_manager_owner(connection)?;
+        let state = proxy.get_property::<u32>(STATE_PROPERTY).await;
+        let owner_after = network_manager_owner(connection).await?;
         if owner_after.as_ref() != Some(&owner_before) {
             continue;
         }
@@ -345,6 +359,13 @@ fn read_network_event(connection: &Connection) -> Result<NetworkEvent, NetworkNo
             .map_err(NetworkNotificationError::Platform);
     }
     Err(NetworkNotificationError::OwnerChangedRepeatedly)
+}
+
+#[cfg(target_os = "linux")]
+fn next_message(messages: &mut MessageStream) -> Option<Result<Message, zbus::Error>> {
+    block_on(poll_fn(|cx| {
+        futures_core::Stream::poll_next(Pin::new(&mut *messages), cx)
+    }))
 }
 
 impl NativeNetworkMonitor {
@@ -371,33 +392,40 @@ impl NativeNetworkMonitor {
     pub fn connect() -> Result<Self, NetworkNotificationError> {
         #[cfg(target_os = "linux")]
         {
-            let connection = connection::Builder::system()
-                .map_err(NetworkNotificationError::Platform)?
-                .max_queued(MAX_QUEUED_NETWORK_EVENTS)
-                .build()
-                .map_err(NetworkNotificationError::Platform)?;
-            let messages = MessageIterator::from(&connection);
-            let state_rule =
-                network_manager_state_rule().map_err(NetworkNotificationError::Platform)?;
-            let owner_rule =
-                network_manager_owner_rule().map_err(NetworkNotificationError::Platform)?;
-            install_match(&connection, &state_rule).map_err(NetworkNotificationError::Platform)?;
-            install_match(&connection, &owner_rule).map_err(NetworkNotificationError::Platform)?;
-            let query_connection =
-                Connection::system().map_err(NetworkNotificationError::Platform)?;
-            let current = read_network_event(&query_connection)?;
-            let cancelled = Arc::new(AtomicBool::new(false));
-            Ok(Self {
-                transitions: NetworkTransitionFilter::new(current),
-                cancellation: NativeNetworkMonitorCancellation {
-                    cancelled,
-                    messages: Connection::from(&messages),
-                    query_connection: query_connection.clone(),
-                },
-                messages,
-                query_connection,
-                state_rule,
-                owner_rule,
+            block_on(async {
+                let connection = connection::Builder::system()
+                    .max_queued(MAX_QUEUED_NETWORK_EVENTS)
+                    .build()
+                    .await
+                    .map_err(NetworkNotificationError::Platform)?;
+                let messages = MessageStream::from(&connection);
+                let state_rule =
+                    network_manager_state_rule().map_err(NetworkNotificationError::Platform)?;
+                let owner_rule =
+                    network_manager_owner_rule().map_err(NetworkNotificationError::Platform)?;
+                install_match(&connection, &state_rule)
+                    .await
+                    .map_err(NetworkNotificationError::Platform)?;
+                install_match(&connection, &owner_rule)
+                    .await
+                    .map_err(NetworkNotificationError::Platform)?;
+                let query_connection = Connection::system()
+                    .await
+                    .map_err(NetworkNotificationError::Platform)?;
+                let current = read_network_event(&query_connection).await?;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                Ok(Self {
+                    transitions: NetworkTransitionFilter::new(current),
+                    cancellation: NativeNetworkMonitorCancellation {
+                        cancelled,
+                        messages: Connection::from(&messages),
+                        query_connection: query_connection.clone(),
+                    },
+                    messages,
+                    query_connection,
+                    state_rule,
+                    owner_rule,
+                })
             })
         }
 
@@ -447,7 +475,7 @@ impl NativeNetworkMonitor {
             if self.cancellation.cancelled.load(Ordering::Acquire) {
                 return Err(NetworkNotificationError::Cancelled);
             }
-            let message = self.messages.next();
+            let message = next_message(&mut self.messages);
             if self.cancellation.cancelled.load(Ordering::Acquire) {
                 return Err(NetworkNotificationError::Cancelled);
             }
@@ -465,7 +493,7 @@ impl NativeNetworkMonitor {
             {
                 continue;
             }
-            let current = read_network_event(&self.query_connection)?;
+            let current = block_on(read_network_event(&self.query_connection))?;
             if self.cancellation.cancelled.load(Ordering::Acquire) {
                 return Err(NetworkNotificationError::Cancelled);
             }

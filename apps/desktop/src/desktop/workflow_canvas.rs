@@ -1984,8 +1984,7 @@ fn inspector(
         Some(BoardItem::Node(id)) => open
             .draft
             .node(id)
-            .map(|node| node_settings(ui, open, node))
-            .unwrap_or_default(),
+            .map_or_default(|node| node_settings(ui, open, node)),
     };
     div()
         .id("workflow_inspector")

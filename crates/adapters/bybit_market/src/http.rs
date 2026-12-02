@@ -138,8 +138,7 @@ fn fetch_segment_catalog(
                 ),
                 config,
             )
-            .map(|bytes| decode_ticker_volumes(&bytes))
-            .unwrap_or_default()
+            .map_or_default(|bytes| decode_ticker_volumes(&bytes))
         });
         let info_task = scope.spawn(|| {
             let mut raw_pages = Vec::new();

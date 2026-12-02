@@ -47,7 +47,7 @@ impl StrategyReportKey {
 pub(super) fn empty_curve_chart(
     title: &str,
     color: ThemeColor,
-    theme: AerisTheme,
+    theme: &AerisTheme,
     cx: &mut Context<TerminalApp>,
 ) -> Entity<GeneralCurveChart> {
     let spec = GeneralCurveSpec {
@@ -58,6 +58,7 @@ pub(super) fn empty_curve_chart(
         y_domain: None,
         baseline: None,
     };
+    let theme = *theme;
     cx.new(|_| GeneralCurveChart::new(&spec, theme))
 }
 
@@ -71,12 +72,11 @@ fn downsample_curve(values: &[f64], max_points: usize) -> (Vec<String>, Vec<f64>
         return (cats, values.to_vec());
     }
     let bucket_count = (max_points / 2).max(1);
-    let step = (values.len() as f64) / (bucket_count as f64);
     let mut cats = Vec::with_capacity(max_points + 2);
     let mut out = Vec::with_capacity(max_points + 2);
     for b in 0..bucket_count {
-        let start = ((b as f64) * step) as usize;
-        let end = ((((b + 1) as f64) * step) as usize)
+        let start = b.saturating_mul(values.len()) / bucket_count;
+        let end = ((b + 1).saturating_mul(values.len()) / bucket_count)
             .max(start + 1)
             .min(values.len());
         let mut min_idx = start;
@@ -90,19 +90,23 @@ fn downsample_curve(values: &[f64], max_points: usize) -> (Vec<String>, Vec<f64>
                 max_idx = abs_idx;
             }
         }
-        if min_idx == max_idx {
-            cats.push(min_idx.to_string());
-            out.push(values[min_idx]);
-        } else if min_idx < max_idx {
-            cats.push(min_idx.to_string());
-            out.push(values[min_idx]);
-            cats.push(max_idx.to_string());
-            out.push(values[max_idx]);
-        } else {
-            cats.push(max_idx.to_string());
-            out.push(values[max_idx]);
-            cats.push(min_idx.to_string());
-            out.push(values[min_idx]);
+        match min_idx.cmp(&max_idx) {
+            std::cmp::Ordering::Equal => {
+                cats.push(min_idx.to_string());
+                out.push(values[min_idx]);
+            }
+            std::cmp::Ordering::Less => {
+                cats.push(min_idx.to_string());
+                out.push(values[min_idx]);
+                cats.push(max_idx.to_string());
+                out.push(values[max_idx]);
+            }
+            std::cmp::Ordering::Greater => {
+                cats.push(max_idx.to_string());
+                out.push(values[max_idx]);
+                cats.push(min_idx.to_string());
+                out.push(values[min_idx]);
+            }
         }
     }
     (cats, out)

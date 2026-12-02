@@ -136,8 +136,7 @@ impl LiquidationLedger {
         inner
             .by_symbol
             .get(&key)
-            .map(|buf| buf.events.iter().copied().collect())
-            .unwrap_or_default()
+            .map_or_default(|buf| buf.events.iter().copied().collect())
     }
 
     /// Buckets all retained liquidation events for `symbol` into bar-aligned aggregates.

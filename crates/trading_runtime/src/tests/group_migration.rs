@@ -453,7 +453,7 @@ fn failed_awaiting_conversion_rolls_back_and_retries_on_next_start() {
     let path = directory.0.join("trading.sqlite3");
     write_v19_bracket_fixture(&path, true);
     let configuration = config(&directory);
-    let store = TradingStore::open(&configuration.database_path, configuration.retention)
+    let mut store = TradingStore::open(&configuration.database_path, configuration.retention)
         .expect("store opens");
     store.crash_during_commit(1);
     let (sender, _receiver) = mpsc::sync_channel(1);

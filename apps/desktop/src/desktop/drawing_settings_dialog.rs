@@ -442,7 +442,7 @@ impl DrawingSettingsDialogState {
             let name = property.name.clone();
             let text = match property.property_type {
                 Type::Number | Type::Integer if number_menu(property).is_none() => {
-                    settings.number(&name).map(number_text).unwrap_or_default()
+                    settings.number(&name).map_or_default(number_text)
                 }
                 Type::String if name == "text" => {
                     text_body = Some(text_body_input(

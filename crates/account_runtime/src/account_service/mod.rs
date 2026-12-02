@@ -1235,8 +1235,7 @@ impl AccountService {
         let cached = self
             .endpoints
             .lock()
-            .map(|cached| cached.clone())
-            .unwrap_or_default();
+            .map_or_default(|cached| cached.clone());
         let revocation = cached.zip(token);
         let deleted = refresh_deleted && profile_deleted;
         let view = {
@@ -1338,8 +1337,7 @@ impl AccountService {
             .pending
             .as_ref()
             .filter(|pending| pending.generation == generation)
-            .map(|pending| pending.expires_at.saturating_duration_since(Instant::now()))
-            .unwrap_or_default()
+            .map_or_default(|pending| pending.expires_at.saturating_duration_since(Instant::now()))
     }
 
     fn apply_callback_query(&self, query: &str, generation: u64) -> Result<String, String> {

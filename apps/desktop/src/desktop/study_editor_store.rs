@@ -559,13 +559,12 @@ fn unquote_string_literal(raw: &str) -> Option<String> {
                     Some('n') => out.push('\n'),
                     Some('r') => out.push('\r'),
                     Some('t') => out.push('\t'),
-                    Some('\\') => out.push('\\'),
+                    Some('\\') | None => out.push('\\'),
                     Some('"') => out.push('"'),
                     Some(other) => {
                         out.push('\\');
                         out.push(other);
                     }
-                    None => out.push('\\'),
                 }
             } else {
                 out.push(ch);
@@ -794,9 +793,7 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
             let val_str = unquoted.as_deref().unwrap_or(val_raw);
             match key.as_str() {
                 "title" | "name" => {
-                    if !val_str.is_empty() {
-                        out.declared_title = Some(val_str.to_string());
-                    } else {
+                    if val_str.is_empty() {
                         out.diagnostics.push(StudyDiagnostic {
                             severity: StudyDiagnosticSeverity::Error,
                             line,
@@ -804,6 +801,8 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                             code: Some("AERIS_HEADER_VALUE".to_string()),
                             message: format!("header attribute `{key}` requires a non-empty string"),
                         });
+                    } else {
+                        out.declared_title = Some(val_str.to_string());
                     }
                 }
                 "shorttitle" | "short_title" => {
@@ -1062,8 +1061,7 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
     let header_macro = parse_header_macro_call(source);
     let mut diagnostics = header_macro
         .as_ref()
-        .map(|m| m.diagnostics.clone())
-        .unwrap_or_default();
+        .map_or_default(|m| m.diagnostics.clone());
     let mut kind = header_macro
         .as_ref()
         .map_or(StudyScriptKind::Indicator, |m| m.kind);
@@ -1084,10 +1082,7 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
         .as_ref()
         .and_then(|m| m.update_cadence)
         .unwrap_or(StudyUpdateCadence::EveryTick);
-    let strategy_config = header_macro
-        .as_ref()
-        .map(|m| m.strategy_config)
-        .unwrap_or_default();
+    let strategy_config = header_macro.as_ref().map_or_default(|m| m.strategy_config);
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     let mut fills = Vec::new();
@@ -1641,17 +1636,15 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
 
     let mut secondary_specs = Vec::new();
     let effective_secondaries: Vec<ParsedSecondaryRequest> = if spec.secondary_requests.is_empty() {
-        spec.default_timeframe
-            .map(|tf| {
-                vec![ParsedSecondaryRequest {
-                    alias: "_script_tf".to_string(),
-                    symbol: None,
-                    timeframe: tf,
-                    confirmation: StudyMtfConfirmation::ConfirmedOnly,
-                    gaps: StudyMtfGapPolicy::CarryForward,
-                }]
-            })
-            .unwrap_or_default()
+        spec.default_timeframe.map_or_default(|tf| {
+            vec![ParsedSecondaryRequest {
+                alias: "_script_tf".to_string(),
+                symbol: None,
+                timeframe: tf,
+                confirmation: StudyMtfConfirmation::ConfirmedOnly,
+                gaps: StudyMtfGapPolicy::CarryForward,
+            }]
+        })
     } else {
         spec.secondary_requests.clone()
     };
@@ -3057,8 +3050,7 @@ fn compile_study_source_to_wasm_impl(
     // Supersede-cancel any prior in-flight `rustc` process before spawning the new build.
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let rustc = resolve_rustc_binary_for_edition_2024()
-        .map(|(p, _)| p)
-        .unwrap_or_else(|| resolve_toolchain_binary("rustc"));
+        .map_or_else(|| resolve_toolchain_binary("rustc"), |(p, _)| p);
     let mut cmd = hidden_command(&rustc);
     cmd.args([
         "--edition",
@@ -4815,8 +4807,8 @@ pub fn calculate_multi(
         assert_eq!(res.outputs[2][2], Some(1_000_000.0));
 
         // Bar 3: zero liquidations -> all 6 histogram outputs None, zero baseline stays 0.0
-        for layer in 0..6 {
-            assert_eq!(res.outputs[layer][3], None);
+        for output in res.outputs.iter().take(6) {
+            assert_eq!(output[3], None);
         }
         assert_eq!(res.outputs[6][3], Some(0.0));
     }
@@ -5843,7 +5835,7 @@ pub fn run(_ctx: &mut super::Ctx<'_>) {}
         assert!(store.toggle_favorite("user.my_lib").expect("fav"));
 
         let (reloaded, warnings) = store.load_library();
-        assert!(warnings.is_empty());
+        assert_eq!(warnings, Vec::<String>::new());
         let proj = reloaded.get("user.my_lib").expect("reloaded project");
         assert_eq!(proj.manifest.kind, StudyScriptKind::Library);
         assert_eq!(proj.manifest.short_title.as_deref(), Some("MM"));

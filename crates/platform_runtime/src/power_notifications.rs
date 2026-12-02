@@ -20,11 +20,9 @@ use std::sync::{
 };
 
 #[cfg(target_os = "linux")]
-use zbus::{
-    MatchRule,
-    blocking::{Connection, MessageIterator},
-    message::Type as MessageType,
-};
+use std::{future::poll_fn, num::NonZeroUsize, pin::Pin};
+#[cfg(target_os = "linux")]
+use zbus::{Connection, MatchRule, MessageStream, block_on, message::Type as MessageType};
 
 #[cfg(target_os = "linux")]
 const LOGIND_DESTINATION: &str = "org.freedesktop.login1";
@@ -35,7 +33,7 @@ const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
 #[cfg(target_os = "linux")]
 const PREPARE_FOR_SLEEP_SIGNAL: &str = "PrepareForSleep";
 #[cfg(target_os = "linux")]
-const MAX_QUEUED_POWER_EVENTS: usize = 16;
+const MAX_QUEUED_POWER_EVENTS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 struct PowerEventPublisher {
@@ -150,7 +148,7 @@ const fn power_event_from_preparing_for_sleep(preparing: bool) -> PowerEvent {
 pub struct NativePowerMonitor {
     cancellation: NativePowerMonitorCancellation,
     #[cfg(target_os = "linux")]
-    messages: MessageIterator,
+    messages: MessageStream,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     events: PowerEventInbox,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -173,7 +171,7 @@ impl NativePowerMonitorCancellation {
         self.cancelled.store(true, Ordering::Release);
         #[cfg(target_os = "linux")]
         {
-            let _ = self.connection.close();
+            let _ = block_on(self.connection.close());
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         match self.wake.try_send(()) {
@@ -202,28 +200,30 @@ impl NativePowerMonitor {
     pub fn connect() -> Result<Self, PowerNotificationError> {
         #[cfg(target_os = "linux")]
         {
-            let connection = Connection::system().map_err(PowerNotificationError::Platform)?;
-            let rule = MatchRule::builder()
-                .msg_type(MessageType::Signal)
-                .sender(LOGIND_DESTINATION)
-                .map_err(PowerNotificationError::Platform)?
-                .path(LOGIND_PATH)
-                .map_err(PowerNotificationError::Platform)?
-                .interface(LOGIND_MANAGER_INTERFACE)
-                .map_err(PowerNotificationError::Platform)?
-                .member(PREPARE_FOR_SLEEP_SIGNAL)
-                .map_err(PowerNotificationError::Platform)?
-                .build();
-            let messages =
-                MessageIterator::for_match_rule(rule, &connection, Some(MAX_QUEUED_POWER_EVENTS))
+            block_on(async {
+                let connection = Connection::system()
+                    .await
                     .map_err(PowerNotificationError::Platform)?;
-            let cancelled = Arc::new(AtomicBool::new(false));
-            Ok(Self {
-                cancellation: NativePowerMonitorCancellation {
-                    cancelled,
-                    connection: connection.clone(),
-                },
-                messages,
+                let rule = MatchRule::builder()
+                    .msg_type(MessageType::Signal)
+                    .sender(LOGIND_DESTINATION)
+                    .path(LOGIND_PATH)
+                    .interface(LOGIND_MANAGER_INTERFACE)
+                    .member(PREPARE_FOR_SLEEP_SIGNAL)
+                    .build()
+                    .map_err(PowerNotificationError::Platform)?;
+                let messages =
+                    MessageStream::for_match_rule(rule, &connection, Some(MAX_QUEUED_POWER_EVENTS))
+                        .await
+                        .map_err(PowerNotificationError::Platform)?;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                Ok(Self {
+                    cancellation: NativePowerMonitorCancellation {
+                        cancelled,
+                        connection: connection.clone(),
+                    },
+                    messages,
+                })
             })
         }
 
@@ -262,7 +262,9 @@ impl NativePowerMonitor {
             if self.cancellation.cancelled.load(Ordering::Acquire) {
                 return Err(PowerNotificationError::Cancelled);
             }
-            let message = self.messages.next();
+            let message = block_on(poll_fn(|cx| {
+                futures_core::Stream::poll_next(Pin::new(&mut self.messages), cx)
+            }));
             if self.cancellation.cancelled.load(Ordering::Acquire) {
                 return Err(PowerNotificationError::Cancelled);
             }

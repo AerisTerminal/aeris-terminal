@@ -174,8 +174,7 @@ impl WorkspaceLayoutPersistence {
         let data_root = persistence
             .workspace_path()
             .parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_default();
+            .map_or_default(std::path::Path::to_path_buf);
         Ok(Self {
             data_root,
             latest,

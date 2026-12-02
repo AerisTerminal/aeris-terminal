@@ -774,8 +774,7 @@ impl ChartChromePreferences {
             indicator_favorites: self.indicator_favorites.encode(),
             order_template: self
                 .order_template
-                .map(aeris_trading_runtime::order_template_id)
-                .unwrap_or_default(),
+                .map_or_default(aeris_trading_runtime::order_template_id),
             shortcut_overrides: self.shortcut_overrides.to_workspace(),
         }
     }

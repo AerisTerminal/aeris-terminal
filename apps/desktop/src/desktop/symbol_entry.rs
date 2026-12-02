@@ -55,8 +55,7 @@ impl SymbolEntry {
     pub(super) fn query(&self, cx: &App) -> String {
         self.input
             .as_ref()
-            .map(|input| input.read(cx).value().to_string())
-            .unwrap_or_default()
+            .map_or_default(|input| input.read(cx).value().to_string())
     }
 
     /// Changes the providers searched, reporting whether the scope changed. A typed symbol

@@ -51,6 +51,16 @@ use aeris_localization::{tr, tr_count, workspace};
 use aeris_observability::diagnostic;
 use std::rc::Rc;
 
+enum MenuBuildOutcome {
+    Ready {
+        revision: u32,
+        spec: Box<super::study_editor_store::ParsedStudySpec>,
+        compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
+    },
+    MissingProject,
+    NeedsBuild,
+}
+
 #[cfg(feature = "diagnostics")]
 #[derive(serde::Serialize)]
 struct SnapshotGap {
@@ -239,9 +249,7 @@ fn restore_price_alerts(
     restored_chart_state: Option<&WorkspaceChartState>,
     market_worker: &MarketDataWorker,
 ) -> AlertsController {
-    let alerts = restored_chart_state
-        .map(|state| state.price_alerts.clone())
-        .unwrap_or_default();
+    let alerts = restored_chart_state.map_or_default(|state| state.price_alerts.clone());
     let installed = alerts.is_empty()
         || market_worker
             .try_replace_price_alerts(runtime_price_alerts(&alerts))
@@ -1518,7 +1526,7 @@ impl WorkspaceSurface {
                 self.scrolls.indicator.set_offset(point(px(0.0), px(0.0)));
                 self.indicator_input
                     .update(cx, |input, input_cx| input.focus(window, input_cx));
-                self.refresh_user_scripts_cache(cx);
+                Self::refresh_user_scripts_cache(cx);
             }
             ChromeOverlay::QuickTimeframe => {
                 self.timeframe_input
@@ -3480,8 +3488,7 @@ impl WorkspaceSurface {
         let output_colors = self
             .studies
             .active_study(snapshot.study_id)
-            .map(|state| persisted_study_output_colors(&state.persisted))
-            .unwrap_or_default();
+            .map_or_default(|state| persisted_study_output_colors(&state.persisted));
         let pane_key = self
             .studies
             .active_study(snapshot.study_id)
@@ -3618,15 +3625,11 @@ impl WorkspaceSurface {
                     .copied()
                     .flatten()
                     .map(aeris_market_runtime::study::StudyColor::to_rgba_u32);
-                let per_bar_colors = overlay
-                    .fill_bar_colors
-                    .get(idx)
-                    .map(|bars| {
-                        bars.iter()
-                            .map(|&(ts, c)| (ts, c.to_rgba_u32()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
+                let per_bar_colors = overlay.fill_bar_colors.get(idx).map_or_default(|bars| {
+                    bars.iter()
+                        .map(|&(ts, c)| (ts, c.to_rgba_u32()))
+                        .collect::<Vec<_>>()
+                });
                 aeris_chart_integration::ChartStudyFill {
                     first_output_index: fill.first_output_index,
                     second_output_index: fill.second_output_index,
@@ -4859,7 +4862,7 @@ impl WorkspaceSurface {
         entries
     }
 
-    pub(super) fn refresh_user_scripts_cache(&self, cx: &mut Context<Self>) {
+    pub(super) fn refresh_user_scripts_cache(cx: &mut Context<Self>) {
         let Ok(root) = aeris_platform_runtime::active_data_root() else {
             return;
         };
@@ -4894,7 +4897,7 @@ impl WorkspaceSurface {
                 self.add_indicator(ChartIndicator::Builtin(indicator), cx)
             }
             IndicatorMenuEntry::UserScript { identifier, .. } => {
-                self.add_user_script_from_menu(&identifier, cx)
+                Self::add_user_script_from_menu(&identifier, cx)
             }
         }
     }
@@ -4931,7 +4934,71 @@ impl WorkspaceSurface {
         .detach();
     }
 
-    fn add_user_script_from_menu(&mut self, identifier: &str, cx: &mut Context<Self>) -> bool {
+    fn load_or_build_menu_user_script(
+        root_path: &std::path::Path,
+        id_owned: &str,
+    ) -> MenuBuildOutcome {
+        let store = super::study_editor_store::StudyProjectStore::new(root_path);
+        let (library, _) = store.load_library();
+        let Some(project) = library.get(id_owned) else {
+            return MenuBuildOutcome::MissingProject;
+        };
+        let source = project.source.clone();
+        let revision = project.manifest.implementation_revision;
+        let spec =
+            super::study_editor_store::parse_study_source_spec(&source, &project.manifest.name);
+        let source_sha = super::study_editor_store::source_sha256_hex(&source);
+
+        if project.manifest.last_good_source_sha256.as_deref() == Some(source_sha.as_str())
+            && let Ok(Some(wasm_bytes)) = store.load_last_good_wasm(id_owned)
+            && let Ok(compiled) = aeris_study_sdk::wasm_runtime::CompiledWasmStudy::from_bytes(
+                &wasm_bytes,
+                aeris_study_sdk::sandbox::StudySandboxLimits::default(),
+            )
+        {
+            return MenuBuildOutcome::Ready {
+                revision,
+                spec: Box::new(spec),
+                compiled,
+            };
+        }
+
+        match super::study_editor_store::compile_study_source_to_wasm_with_store(
+            &source,
+            Some(&store),
+        ) {
+            Ok(artifact) => {
+                drop(store.save_last_good_wasm(
+                    id_owned,
+                    &artifact.source_sha256,
+                    &artifact.toolchain_identity,
+                    &artifact.wasm_bytes,
+                ));
+                let mut updated_lib = library;
+                if updated_lib
+                    .record_build_success(
+                        id_owned,
+                        artifact.source_sha256,
+                        artifact.artifact_sha256,
+                    )
+                    .is_ok()
+                    && let Some(proj) = updated_lib.get(id_owned)
+                {
+                    drop(store.save_project(proj));
+                }
+                MenuBuildOutcome::Ready {
+                    revision: updated_lib
+                        .get(id_owned)
+                        .map_or(revision, |p| p.manifest.implementation_revision),
+                    spec: Box::new(spec),
+                    compiled: artifact.compiled,
+                }
+            }
+            Err(_) => MenuBuildOutcome::NeedsBuild,
+        }
+    }
+
+    fn add_user_script_from_menu(identifier: &str, cx: &mut Context<Self>) -> bool {
         let Ok(root) = aeris_platform_runtime::active_data_root() else {
             return false;
         };
@@ -4939,81 +5006,9 @@ impl WorkspaceSurface {
         let id_owned = identifier.to_string();
         let id_for_attach = id_owned.clone();
         cx.spawn(async move |surface, cx| {
-            enum MenuBuildOutcome {
-                Ready {
-                    revision: u32,
-                    spec: super::study_editor_store::ParsedStudySpec,
-                    compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
-                },
-                MissingProject,
-                NeedsBuild,
-            }
             let outcome = cx
                 .background_executor()
-                .spawn(async move {
-                    let store = super::study_editor_store::StudyProjectStore::new(&root_path);
-                    let (library, _) = store.load_library();
-                    let Some(project) = library.get(&id_owned) else {
-                        return MenuBuildOutcome::MissingProject;
-                    };
-                    let source = project.source.clone();
-                    let revision = project.manifest.implementation_revision;
-                    let spec = super::study_editor_store::parse_study_source_spec(
-                        &source,
-                        &project.manifest.name,
-                    );
-                    let source_sha = super::study_editor_store::source_sha256_hex(&source);
-
-                    if project.manifest.last_good_source_sha256.as_deref()
-                        == Some(source_sha.as_str())
-                        && let Ok(Some(wasm_bytes)) = store.load_last_good_wasm(&id_owned)
-                        && let Ok(compiled) =
-                            aeris_study_sdk::wasm_runtime::CompiledWasmStudy::from_bytes(
-                                &wasm_bytes,
-                                aeris_study_sdk::sandbox::StudySandboxLimits::default(),
-                            )
-                    {
-                        return MenuBuildOutcome::Ready {
-                            revision,
-                            spec,
-                            compiled,
-                        };
-                    }
-
-                    match super::study_editor_store::compile_study_source_to_wasm_with_store(
-                        &source,
-                        Some(&store),
-                    ) {
-                        Ok(artifact) => {
-                            drop(store.save_last_good_wasm(
-                                &id_owned,
-                                &artifact.source_sha256,
-                                &artifact.toolchain_identity,
-                                &artifact.wasm_bytes,
-                            ));
-                            let mut updated_lib = library;
-                            if updated_lib
-                                .record_build_success(
-                                    &id_owned,
-                                    artifact.source_sha256,
-                                    artifact.artifact_sha256,
-                                )
-                                .is_ok()
-                                && let Some(proj) = updated_lib.get(&id_owned)
-                            {
-                                drop(store.save_project(proj));
-                            }
-                            MenuBuildOutcome::Ready {
-                                revision: updated_lib
-                                    .get(&id_owned)
-                                    .map_or(revision, |p| p.manifest.implementation_revision),
-                                spec,
-                                compiled: artifact.compiled,
-                            }
-                        }
-                        Err(_) => MenuBuildOutcome::NeedsBuild,
-                    }
-                })
+                .spawn(async move { Self::load_or_build_menu_user_script(&root_path, &id_owned) })
                 .await;
 
             drop(surface.update(cx, |app, app_cx| match outcome {
@@ -6942,8 +6937,7 @@ impl WorkspaceSurface {
         let symbol = self
             .product
             .as_ref()
-            .map(|p| p.display_symbol.as_str())
-            .unwrap_or("");
+            .map_or("", |p| p.display_symbol.as_str());
         let tf = self.interval.label();
         if symbol.is_empty() {
             tf.to_string()

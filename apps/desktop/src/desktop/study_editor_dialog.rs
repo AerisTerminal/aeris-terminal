@@ -145,49 +145,16 @@ impl StudyEditorDialogState {
         Self::open_for_project(data_root, None, theme, window, cx)
     }
 
-    pub(super) fn open_for_project(
-        data_root: &std::path::Path,
-        initial_project_id: Option<&str>,
-        theme: &AerisTheme,
+    fn spawn_initial_load_and_probe(
+        store: StudyProjectStore,
+        requested_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<TerminalApp>,
-    ) -> Self {
-        let store = StudyProjectStore::new(data_root);
-        let new_id_input =
-            cx.new(|input_cx| InputState::new(window, input_cx).placeholder("user.my_study"));
-        let search_input =
-            cx.new(|input_cx| InputState::new(window, input_cx).placeholder("Find in code..."));
-        let source_input = cx.new(|input_cx| {
-            TextareaState::new(window, input_cx).placeholder("// Rust study source")
-        });
-        source_input.update(cx, |input, input_cx| {
-            input.set_code_editor(true);
-            input.set_soft_wrap(false, window, input_cx);
-        });
-        let diagnostics_handle: Arc<Mutex<Vec<StudyDiagnostic>>> = Arc::new(Mutex::new(Vec::new()));
-        let highlighter_cache = RefCell::new((
-            highlighter_theme_key(theme),
-            rust_syntax_highlighter_with_diagnostics(theme, Arc::clone(&diagnostics_handle)),
-        ));
-
-        let _source_subscription = cx.subscribe(&source_input, |surface, input, event, cx| {
-            if matches!(event, gpui_base::input::InputEvent::Change) {
-                let source = input.read(cx).value().to_string();
-                let cursor = input.read(cx).cursor();
-                if let Some(dialog) = surface.study_editor.as_mut() {
-                    dialog.on_source_changed(&source, cursor);
-                    cx.notify();
-                }
-            }
-        });
-
-        // Load project library and probe rustc asynchronously off the GPUI thread so opening the
-        // Study Editor never stalls the live chart.
+    ) -> gpui::Task<()> {
         let load_store = store.clone();
-        let requested_id = initial_project_id.map(str::to_string);
-        let probe_store = store.clone();
-        let probe_task = cx.spawn_in(window, async move |surface, cx| {
-            let (mut library, warnings) = cx
+        let probe_store = store;
+        cx.spawn_in(window, async move |surface, cx| {
+            let (mut library, mut warnings) = cx
                 .background_executor()
                 .spawn(async move { load_store.load_library() })
                 .await;
@@ -201,13 +168,17 @@ impl StudyEditorDialogState {
             {
                 let cloned = project.clone();
                 let save_store = probe_store.clone();
-                let _ = cx
+                if let Err(error) = cx
                     .background_executor()
                     .spawn(async move { save_store.save_project(&cloned) })
-                    .await;
-                created_default = true;
+                    .await
+                {
+                    warnings.push(format!("Default script save failed: {error:?}"));
+                } else {
+                    created_default = true;
+                }
             }
-            let _ = surface
+            if surface
                 .update_in(cx, |surface, window, surface_cx| {
                     let selected_id = requested_id
                         .as_deref()
@@ -222,8 +193,7 @@ impl StudyEditorDialogState {
                     let initial_source = selected_id
                         .as_deref()
                         .and_then(|id| library.get(id))
-                        .map(|project| project.source.clone())
-                        .unwrap_or_default();
+                        .map_or_default(|project| project.source.clone());
                     let source_input_opt = surface
                         .study_editor
                         .as_ref()
@@ -250,7 +220,10 @@ impl StudyEditorDialogState {
                     }
                     surface_cx.notify();
                 })
-                .ok();
+                .is_err()
+            {
+                return;
+            }
 
             let status = cx
                 .background_executor()
@@ -264,7 +237,7 @@ impl StudyEditorDialogState {
                     status
                 })
                 .await;
-            let _ = surface
+            if surface
                 .update(cx, |surface, surface_cx| {
                     if let Some(dialog) = surface.study_editor.as_mut() {
                         dialog.dev_pack_status = Some(status);
@@ -272,12 +245,59 @@ impl StudyEditorDialogState {
                         surface_cx.notify();
                     }
                 })
-                .ok();
+                .is_err()
+            {}
+        })
+    }
+
+    pub(super) fn open_for_project(
+        data_root: &std::path::Path,
+        initial_project_id: Option<&str>,
+        theme: &AerisTheme,
+        window: &mut Window,
+        cx: &mut Context<TerminalApp>,
+    ) -> Self {
+        let store = StudyProjectStore::new(data_root);
+        let new_id_input =
+            cx.new(|input_cx| InputState::new(window, input_cx).placeholder("user.my_study"));
+        let search_input =
+            cx.new(|input_cx| InputState::new(window, input_cx).placeholder("Find in code..."));
+        let source_input = cx.new(|input_cx| {
+            TextareaState::new(window, input_cx).placeholder("// Rust study source")
+        });
+        source_input.update(cx, |input, input_cx| {
+            input.set_code_editor(true);
+            input.set_soft_wrap(false, window, input_cx);
+        });
+        let diagnostics_handle: Arc<Mutex<Vec<StudyDiagnostic>>> = Arc::new(Mutex::new(Vec::new()));
+        let highlighter_cache = RefCell::new((
+            highlighter_theme_key(theme),
+            rust_syntax_highlighter_with_diagnostics(theme, Arc::clone(&diagnostics_handle)),
+        ));
+
+        let source_subscription = cx.subscribe(&source_input, |surface, input, event, cx| {
+            if matches!(event, gpui_base::input::InputEvent::Change) {
+                let source = input.read(cx).value().to_string();
+                let cursor = input.read(cx).cursor();
+                if let Some(dialog) = surface.study_editor.as_mut() {
+                    dialog.on_source_changed(&source, cursor);
+                    cx.notify();
+                }
+            }
         });
 
-        let strategy_equity_chart = empty_curve_chart("Equity", theme.colors.positive, *theme, cx);
+        // Load project library and probe rustc asynchronously off the GPUI thread so opening the
+        // Study Editor never stalls the live chart.
+        let probe_task = Self::spawn_initial_load_and_probe(
+            store.clone(),
+            initial_project_id.map(str::to_string),
+            window,
+            cx,
+        );
+
+        let strategy_equity_chart = empty_curve_chart("Equity", theme.colors.positive, theme, cx);
         let strategy_drawdown_chart =
-            empty_curve_chart("Drawdown %", theme.colors.danger, *theme, cx);
+            empty_curve_chart("Drawdown %", theme.colors.danger, theme, cx);
 
         Self {
             store,
@@ -295,7 +315,7 @@ impl StudyEditorDialogState {
             autocomplete_prefix_start: 0,
             autocomplete_prefix_end: 0,
             hover_info: None,
-            _source_subscription,
+            _source_subscription: source_subscription,
             status_message: Some("Loading scripts...".to_string()),
             busy_label: None,
             dev_pack_status: None,
@@ -616,13 +636,15 @@ impl StudyEditorDialogState {
             .get(&identifier)
             .map_or_else(|| identifier.clone(), |p| p.manifest.name.clone());
         let parsed = parse_study_source_spec(&source, &fallback_name);
-        let _ = self.library.sync_manifest_metadata(
+        if let Err(error) = self.library.sync_manifest_metadata(
             &identifier,
             parsed.declared_title,
             parsed.short_title,
             parsed.script_version,
             parsed.kind,
-        );
+        ) {
+            self.status_message = Some(format!("Metadata sync failed: {error:?}"));
+        }
         let project_snapshot = self.library.get(&identifier).cloned();
 
         cancel_active_study_build();
@@ -808,13 +830,15 @@ impl StudyEditorDialogState {
             |p| (p.manifest.name.clone(), p.manifest.implementation_revision),
         );
         let spec = parse_study_source_spec(&source, &display_name);
-        let _ = self.library.sync_manifest_metadata(
+        if let Err(error) = self.library.sync_manifest_metadata(
             &identifier,
             spec.declared_title.clone(),
             spec.short_title.clone(),
             spec.script_version,
             spec.kind,
-        );
+        ) {
+            self.status_message = Some(format!("Metadata sync failed: {error:?}"));
+        }
         let project_snapshot = self.library.get(&identifier).cloned();
 
         cancel_active_study_build();
@@ -951,8 +975,7 @@ impl StudyEditorDialogState {
                 let restored = self
                     .library
                     .get(&identifier)
-                    .map(|project| project.source.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|project| project.source.clone());
                 if let Some(project) = self.library.get(&identifier).cloned() {
                     let store = self.store.clone();
                     cx.background_executor()
@@ -1005,8 +1028,7 @@ impl StudyEditorDialogState {
         let next_source = next_id
             .as_deref()
             .and_then(|id| self.library.get(id))
-            .map(|project| project.source.clone())
-            .unwrap_or_default();
+            .map_or_default(|project| project.source.clone());
         self.refresh_live_diagnostics(&next_source);
         self.source_input.update(cx, |input, input_cx| {
             input.set_value(next_source, window, input_cx);
@@ -1313,15 +1335,22 @@ impl StudyEditorDialogState {
                         if let Some(project) = self.library.get(&id).cloned() {
                             let store = self.store.clone();
                             cx.spawn(async move |surface, cx| {
-                                let _ = cx
+                                let save_result = cx
                                     .background_executor()
                                     .spawn(async move { store.save_project(&project) })
                                     .await;
-                                let _ = surface
+                                if surface
                                     .update(cx, |surface, surface_cx| {
+                                        if let Err(error) = save_result
+                                            && let Some(dialog) = surface.study_editor.as_mut()
+                                        {
+                                            dialog.status_message =
+                                                Some(format!("Save failed: {error:?}"));
+                                        }
                                         surface.refresh_active_surface_user_scripts(surface_cx);
                                     })
-                                    .ok();
+                                    .is_err()
+                                {}
                             })
                             .detach();
                         }
@@ -2654,8 +2683,7 @@ pub(super) fn study_editor_docked_panel(
         let diag_snapshot = editor
             .diagnostics_handle
             .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+            .map_or_default(|g| g.clone());
 
         let ac_popup = (!editor.autocomplete_items.is_empty()).then(|| {
             let input_state = editor.source_input.read(cx);
@@ -2979,9 +3007,9 @@ pub(super) fn study_editor_docked_panel(
 
 impl TerminalApp {
     fn refresh_active_surface_user_scripts(&self, cx: &mut Context<Self>) {
-        self.active_surface()
-            .clone()
-            .update(cx, |ws, ws_cx| ws.refresh_user_scripts_cache(ws_cx));
+        self.active_surface().clone().update(cx, |_, ws_cx| {
+            WorkspaceSurface::refresh_user_scripts_cache(ws_cx);
+        });
     }
 
     fn study_editor_data_root(&self) -> std::path::PathBuf {

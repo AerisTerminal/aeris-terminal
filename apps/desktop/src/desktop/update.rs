@@ -1059,7 +1059,8 @@ pub(super) fn schedule_versioned_launcher_promotion() -> Result<(), String> {
 
 fn system_version() -> String {
     sysinfo::System::long_os_version()
-        .or_else(sysinfo::System::name)
+        .ok()
+        .or_else(|| sysinfo::System::name().ok())
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| std::env::consts::OS.to_string())
 }

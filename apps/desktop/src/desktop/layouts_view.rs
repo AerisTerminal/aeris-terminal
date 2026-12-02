@@ -981,8 +981,7 @@ impl TerminalApp {
                 .tabs
                 .iter()
                 .find(|workspace| workspace.id == tab_id)
-                .map(|workspace| vec![workspace.label.clone()])
-                .unwrap_or_default(),
+                .map_or_default(|workspace| vec![workspace.label.clone()]),
             ClosePrompt::Window => self.unsaved_layout_names(cx),
         };
         let (title, message) = match names.as_slice() {

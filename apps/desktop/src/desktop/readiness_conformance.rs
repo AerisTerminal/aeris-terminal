@@ -414,7 +414,7 @@ impl ProcessMemoryProbe {
     pub(super) fn new() -> Result<Self, Box<dyn Error>> {
         let pid = sysinfo::get_current_pid()?;
         let mut probe = Self {
-            system: System::new(),
+            system: System::new()?,
             pid,
             baseline_bytes: 0,
             current_bytes: 0,

@@ -295,8 +295,7 @@ impl TerminalApp {
                 .saved
                 .layouts()
                 .get(layout_id)
-                .map(|layout| layout.instrument_drawings.clone())
-                .unwrap_or_default(),
+                .map_or_default(|layout| layout.instrument_drawings.clone()),
         };
         let now_unix_ms = self.now_unix_ms();
         let (library, drawings) = self.saved.layout_with_drawings_mut(layout_id);
@@ -356,8 +355,7 @@ impl TerminalApp {
             .saved
             .layout_drawings()
             .get(&original)
-            .map(LayoutDrawings::entries)
-            .unwrap_or_default();
+            .map_or_default(LayoutDrawings::entries);
         let now_unix_ms = self.now_unix_ms();
         let copy =
             self.saved

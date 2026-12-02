@@ -97,7 +97,7 @@ fn saved_draft(saved: Option<&RiskProfile>) -> RiskRulesDraft {
             texts: Default::default(),
         };
     };
-    let optional = |value: Option<FixedPoint>| value.map(decimal_text).unwrap_or_default();
+    let optional = |value: Option<FixedPoint>| value.map_or_default(decimal_text);
     let drawdown = profile.maximum_drawdown;
     RiskRulesDraft {
         enabled: profile.enabled,
@@ -109,8 +109,7 @@ fn saved_draft(saved: Option<&RiskProfile>) -> RiskRulesDraft {
             optional(profile.trailing_drawdown),
             profile
                 .consistency_max_single_trade_percent
-                .map(|percent| percent.to_string())
-                .unwrap_or_default(),
+                .map_or_default(|percent| percent.to_string()),
             optional(profile.daily_profit_target),
             optional(drawdown.map(|rule| rule.amount)),
             optional(drawdown.and_then(|rule| rule.floor_stops_at)),

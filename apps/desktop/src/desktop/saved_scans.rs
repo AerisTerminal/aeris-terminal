@@ -236,8 +236,7 @@ fn operand_state(operand: ScanOperand) -> WorkspaceScanOperandState {
                     .collect(),
                 study_output: study
                     .output_descriptor()
-                    .map(|output| output.name.identifier().to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|output| output.name.identifier().to_string()),
                 ..kind(WorkspaceScanOperandKind::Study)
             }
         }

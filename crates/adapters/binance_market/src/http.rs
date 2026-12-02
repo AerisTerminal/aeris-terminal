@@ -257,8 +257,7 @@ pub fn fetch_catalog(config: BinanceHttpConfig) -> CryptoResult<BinanceCatalog> 
                 &format!("{BINANCE_FUTURES_REST_URL}/fapi/v1/ticker/24hr"),
                 config,
             )
-            .map(|bytes| decode_ticker_volumes(&bytes))
-            .unwrap_or_default()
+            .map_or_default(|bytes| decode_ticker_volumes(&bytes))
         });
         let spot_info_task = scope.spawn(|| {
             get_with_agent(
@@ -287,8 +286,7 @@ pub fn fetch_catalog(config: BinanceHttpConfig) -> CryptoResult<BinanceCatalog> 
                     config,
                 )
             })
-            .map(|bytes| decode_ticker_volumes(&bytes))
-            .unwrap_or_default()
+            .map_or_default(|bytes| decode_ticker_volumes(&bytes))
         });
         (
             futures_info_task.join().unwrap_or_else(|_| {

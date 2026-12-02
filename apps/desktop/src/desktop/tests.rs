@@ -2851,19 +2851,14 @@ mod timeframe_input {
         cx: &VisualTestContext,
     ) -> Vec<ChartIndicator> {
         cx.read(|cx| {
-            surface
-                .read(cx)
-                .chart
-                .as_ref()
-                .map(|chart| {
-                    chart
-                        .read(cx)
-                        .indicator_states()
-                        .into_iter()
-                        .map(|state| state.indicator)
-                        .collect()
-                })
-                .unwrap_or_default()
+            surface.read(cx).chart.as_ref().map_or_default(|chart| {
+                chart
+                    .read(cx)
+                    .indicator_states()
+                    .into_iter()
+                    .map(|state| state.indicator)
+                    .collect()
+            })
         })
     }
 
