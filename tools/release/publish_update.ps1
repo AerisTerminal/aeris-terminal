@@ -157,9 +157,11 @@ try {
         foreach ($name in $releaseVariables) { Remove-Item "env:$name" -ErrorAction SilentlyContinue }
     }
     # A missing kit falls back to a kitless build silently; a release must carry it.
-    if (-not (Get-ChildItem -Path (Join-Path $repository 'target\release\build') -Directory `
-                -Filter 'aeris_rithmic_protocol_adapter-*' |
-            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'out\rithmic.protobuf.rs') })) {
+    $rithmicBuildOut = @(
+        Get-ChildItem -Path (Join-Path $repository 'target\release\build\aeris_rithmic_protocol_adapter\*\out\rithmic.protobuf.rs') -ErrorAction SilentlyContinue
+        Get-ChildItem -Path (Join-Path $repository 'target\release\build\aeris_rithmic_protocol_adapter-*\out\rithmic.protobuf.rs') -ErrorAction SilentlyContinue
+    )
+    if (-not $rithmicBuildOut) {
         throw 'The Rithmic kit was not compiled into the release.'
     }
 }
