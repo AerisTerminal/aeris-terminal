@@ -970,6 +970,12 @@ struct WorkspaceSurface {
     studies: studies_controller::StudiesController,
     study_retry: workspace_surface::StudyRetryTimer,
     indicator_settings_dialog: Option<IndicatorSettingsDialog>,
+    cached_user_scripts: Vec<aeris_study_sdk::project::StudyProjectManifest>,
+    cached_study_value_formats:
+        std::collections::BTreeMap<String, aeris_chart_integration::ChartStudyValueFormat>,
+    cached_study_candle_panes:
+        std::collections::BTreeMap<String, aeris_chart_integration::ChartStudyPaneTarget>,
+    cached_study_candle_titles: std::collections::BTreeMap<String, String>,
     chrome_focus: FocusHandle,
     provider: ProviderId,
     product: Option<InstallProviderInstrument>,

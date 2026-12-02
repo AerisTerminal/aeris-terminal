@@ -14,8 +14,8 @@ use aeris_study_sdk::builders::{StudyDefinitionBuilder, StudyOutputBuilder, Stud
 use aeris_study_sdk::project::{
     CURRENT_AERIS_SCRIPT_VERSION, MAXIMUM_STUDY_DIAGNOSTICS, MAXIMUM_STUDY_SOURCE_BYTES,
     MAXIMUM_USER_STUDY_PROJECTS, StudyDiagnostic, StudyDiagnosticSeverity, StudyProject,
-    StudyProjectCapability, StudyProjectLibrary, StudyProjectManifest, StudyProjectTemplate,
-    StudyScriptKind, validate_study_source,
+    StudyProjectCapability, StudyProjectLibrary, StudyProjectManifest, StudyScriptKind,
+    validate_study_source,
 };
 use aeris_study_sdk::sandbox::{STUDY_SANDBOX_ABI_VERSION, StudySandboxLimits};
 use aeris_study_sdk::strategy::StrategyConfig;
@@ -58,8 +58,52 @@ const SOURCE_FILE_NAME: &str = "lib.rs";
 const LAST_GOOD_FILE_NAME: &str = "last_good.rs";
 const LAST_GOOD_WASM_FILE_NAME: &str = "last_good.wasm";
 
+const RUSTC_MINIMUM_VERSION: (u32, u32) = (1, 85);
+const RUSTC_BUILD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 static BUILD_DIR_NONCE: AtomicU64 = AtomicU64::new(1);
 static DEV_PACK_CACHE: Mutex<Option<StudyDevPackStatus>> = Mutex::new(None);
+/// Tracks the currently executing `rustc` child PID and cancellation flag so clicking Build
+/// repeatedly kills any superseded compiler process instead of running unbounded concurrent builds.
+static ACTIVE_BUILD_SLOT: Mutex<Option<ActiveRustcProcess>> = Mutex::new(None);
+
+struct ActiveRustcProcess {
+    build_id: u64,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    child_pid: Option<u32>,
+}
+
+fn kill_pid_if_running(pid: u32) {
+    #[cfg(windows)]
+    {
+        let _ = hidden_command("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output()
+            .ok();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hidden_command("kill")
+            .args(["-9", &pid.to_string()])
+            .output()
+            .ok();
+    }
+}
+
+/// Cancels any active study compilation and kills its child `rustc` process if still running.
+pub(crate) fn cancel_active_study_build() {
+    let pid_to_kill = ACTIVE_BUILD_SLOT.lock().ok().and_then(|guard| {
+        if let Some(active) = guard.as_ref() {
+            active.cancelled.store(true, Ordering::Release);
+            active.child_pid
+        } else {
+            None
+        }
+    });
+    if let Some(pid) = pid_to_kill {
+        kill_pid_if_running(pid);
+    }
+}
 
 /// Creates a `Command` that never flashes a console window on Windows GUI builds.
 fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
@@ -373,22 +417,69 @@ fn parse_hex_study_color(raw: &str) -> Option<StudyColor> {
 }
 
 fn split_top_level_args(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
+    let mut idx = 0usize;
     let mut paren_depth = 0usize;
-    for (idx, ch) in body.char_indices() {
-        if escaped {
-            escaped = false;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while idx < bytes.len() {
+        // Line comment `// ...`
+        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
             continue;
         }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '(' | '[' | '{' if !in_quotes => paren_depth += 1,
-            ')' | ']' | '}' if !in_quotes => paren_depth = paren_depth.saturating_sub(1),
-            ',' if !in_quotes && paren_depth == 0 => {
+        // Block comment `/* ... */`
+        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+            idx += 2;
+            while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                idx += 1;
+            }
+            idx = (idx + 2).min(bytes.len());
+            continue;
+        }
+        // Raw string literal `r"..."` or `r#"..."#`
+        if bytes[idx] == b'r'
+            && let Some(end_idx) = scan_raw_string_end(bytes, idx)
+        {
+            idx = end_idx;
+            continue;
+        }
+        // Normal string literal `"..."`
+        if bytes[idx] == b'"' {
+            idx += 1;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' {
+                    idx = (idx + 2).min(bytes.len());
+                } else if bytes[idx] == b'"' {
+                    idx += 1;
+                    break;
+                } else {
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        // Char literal `'c'` or `'\''` (avoid mistaking lifetimes like `'a` for char literals)
+        if bytes[idx] == b'\''
+            && let Some(end_idx) = scan_char_literal_end(bytes, idx)
+        {
+            idx = end_idx;
+            continue;
+        }
+        match bytes[idx] {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                 let slice = body[start..idx].trim();
                 if !slice.is_empty() {
                     parts.push(slice);
@@ -397,6 +488,7 @@ fn split_top_level_args(body: &str) -> Vec<&str> {
             }
             _ => {}
         }
+        idx += 1;
     }
     let tail = body[start..].trim();
     if !tail.is_empty() {
@@ -405,13 +497,110 @@ fn split_top_level_args(body: &str) -> Vec<&str> {
     parts
 }
 
+fn scan_raw_string_end(bytes: &[u8], r_idx: usize) -> Option<usize> {
+    let mut pos = r_idx + 1;
+    let mut hashes = 0usize;
+    while pos < bytes.len() && bytes[pos] == b'#' {
+        hashes += 1;
+        pos += 1;
+    }
+    if pos >= bytes.len() || bytes[pos] != b'"' {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        if bytes[pos] == b'"' {
+            let mut match_hashes = 0usize;
+            while match_hashes < hashes
+                && pos + 1 + match_hashes < bytes.len()
+                && bytes[pos + 1 + match_hashes] == b'#'
+            {
+                match_hashes += 1;
+            }
+            if match_hashes == hashes {
+                return Some(pos + 1 + hashes);
+            }
+        }
+        pos += 1;
+    }
+    Some(bytes.len())
+}
+
+fn scan_char_literal_end(bytes: &[u8], quote_idx: usize) -> Option<usize> {
+    let mut pos = quote_idx + 1;
+    if pos >= bytes.len() {
+        return None;
+    }
+    if bytes[pos] == b'\\' {
+        pos += 1;
+        while pos < bytes.len() && pos < quote_idx + 8 {
+            if bytes[pos] == b'\'' {
+                return Some(pos + 1);
+            }
+            pos += 1;
+        }
+        return None;
+    }
+    let ch_len = std::str::from_utf8(&bytes[pos..])
+        .ok()
+        .and_then(|s| s.chars().next().map(char::len_utf8))?;
+    let close_idx = pos + ch_len;
+    (close_idx < bytes.len() && bytes[close_idx] == b'\'').then_some(close_idx + 1)
+}
+
 fn unquote_string_literal(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-        Some(trimmed[1..trimmed.len() - 1].to_string())
-    } else {
-        None
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Some(out);
     }
+    if let Some(after_r) = trimmed.strip_prefix('r') {
+        let hashes = after_r.bytes().take_while(|&b| b == b'#').count();
+        let rest = &after_r[hashes..];
+        let suffix = "#".repeat(hashes);
+        if let Some(inner) = rest
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix(&format!("\"{suffix}")))
+        {
+            return Some(inner.to_string());
+        }
+    }
+    None
+}
+
+fn is_valid_macro_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !key.as_bytes()[0].is_ascii_digit()
+}
+
+fn byte_offset_to_line_col(source: &str, offset: usize) -> (u32, u32) {
+    let clamped = offset.min(source.len());
+    let prefix = &source[..clamped];
+    let line =
+        u32::try_from(prefix.bytes().filter(|&b| b == b'\n').count() + 1).unwrap_or(u32::MAX);
+    let col_bytes = prefix.rsplit('\n').next().map_or(0, str::len);
+    let col = u32::try_from(col_bytes + 1).unwrap_or(u32::MAX);
+    (line, col)
 }
 
 struct ParsedHeaderMacro {
@@ -423,55 +612,149 @@ struct ParsedHeaderMacro {
     default_timeframe: Option<StudyTimeframe>,
     update_cadence: Option<StudyUpdateCadence>,
     strategy_config: StrategyConfig,
+    diagnostics: Vec<StudyDiagnostic>,
 }
 
 #[allow(clippy::too_many_lines)]
 fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
-    let mut non_comment = String::new();
-    for line in source.lines().take(120) {
-        let code = line.split("//").next().unwrap_or("");
-        non_comment.push_str(code);
-        non_comment.push('\n');
-    }
+    // Limit scan to the first 120 lines while preserving exact byte offsets into `source`
+    // for accurate line:column diagnostics and without stripping `//` inside string literals.
+    let scan_end = source
+        .match_indices('\n')
+        .nth(119)
+        .map_or(source.len(), |(idx, _)| idx + 1);
+    let window = &source[..scan_end];
+    let bytes = window.as_bytes();
 
+    let mut idx = 0usize;
     let mut found: Option<(usize, StudyScriptKind, usize)> = None;
-    for (needle, kind) in [
-        ("indicator!(", StudyScriptKind::Indicator),
-        ("strategy!(", StudyScriptKind::Strategy),
-        ("library!(", StudyScriptKind::Library),
-    ] {
-        if let Some(pos) = non_comment.find(needle)
-            && found.is_none_or(|(best_pos, _, _)| pos < best_pos)
-        {
-            found = Some((pos, kind, needle.len()));
-        }
-    }
-    let (start_pos, kind, needle_len) = found?;
-    let after_open = &non_comment[start_pos + needle_len..];
-    let mut depth = 1usize;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    let mut end_rel = None;
-    for (idx, ch) in after_open.char_indices() {
-        if escaped {
-            escaped = false;
+    while idx < bytes.len() {
+        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'/' {
+            idx += 2;
+            while idx < bytes.len() && bytes[idx] != b'\n' {
+                idx += 1;
+            }
             continue;
         }
-        match ch {
-            '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
-            '(' if !in_quotes => depth += 1,
-            ')' if !in_quotes => {
+        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+            idx += 2;
+            while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
+                idx += 1;
+            }
+            idx = (idx + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[idx] == b'r'
+            && let Some(end_idx) = scan_raw_string_end(bytes, idx)
+        {
+            idx = end_idx;
+            continue;
+        }
+        if bytes[idx] == b'"' {
+            idx += 1;
+            while idx < bytes.len() {
+                if bytes[idx] == b'\\' {
+                    idx = (idx + 2).min(bytes.len());
+                } else if bytes[idx] == b'"' {
+                    idx += 1;
+                    break;
+                } else {
+                    idx += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[idx] == b'\''
+            && let Some(end_idx) = scan_char_literal_end(bytes, idx)
+        {
+            idx = end_idx;
+            continue;
+        }
+        let rest = &window[idx..];
+        let prev_is_ident =
+            idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        if !prev_is_ident {
+            for (needle, kind) in [
+                ("indicator!(", StudyScriptKind::Indicator),
+                ("strategy!(", StudyScriptKind::Strategy),
+                ("library!(", StudyScriptKind::Library),
+            ] {
+                if rest.starts_with(needle) {
+                    found = Some((idx, kind, needle.len()));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        idx += 1;
+    }
+
+    let (start_pos, kind, needle_len) = found?;
+    let body_start = start_pos + needle_len;
+    let after_open = &window[body_start..];
+    let after_bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut end_rel = None;
+    let mut cur = 0usize;
+    while cur < after_bytes.len() {
+        if cur + 1 < after_bytes.len() && after_bytes[cur] == b'/' && after_bytes[cur + 1] == b'/' {
+            cur += 2;
+            while cur < after_bytes.len() && after_bytes[cur] != b'\n' {
+                cur += 1;
+            }
+            continue;
+        }
+        if cur + 1 < after_bytes.len() && after_bytes[cur] == b'/' && after_bytes[cur + 1] == b'*' {
+            cur += 2;
+            while cur + 1 < after_bytes.len()
+                && !(after_bytes[cur] == b'*' && after_bytes[cur + 1] == b'/')
+            {
+                cur += 1;
+            }
+            cur = (cur + 2).min(after_bytes.len());
+            continue;
+        }
+        if after_bytes[cur] == b'r'
+            && let Some(end_idx) = scan_raw_string_end(after_bytes, cur)
+        {
+            cur = end_idx;
+            continue;
+        }
+        if after_bytes[cur] == b'"' {
+            cur += 1;
+            while cur < after_bytes.len() {
+                if after_bytes[cur] == b'\\' {
+                    cur = (cur + 2).min(after_bytes.len());
+                } else if after_bytes[cur] == b'"' {
+                    cur += 1;
+                    break;
+                } else {
+                    cur += 1;
+                }
+            }
+            continue;
+        }
+        if after_bytes[cur] == b'\''
+            && let Some(end_idx) = scan_char_literal_end(after_bytes, cur)
+        {
+            cur = end_idx;
+            continue;
+        }
+        match after_bytes[cur] {
+            b'(' => depth += 1,
+            b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    end_rel = Some(idx);
+                    end_rel = Some(cur);
                     break;
                 }
             }
             _ => {}
         }
+        cur += 1;
     }
-    let body = &after_open[..end_rel?];
 
     let mut out = ParsedHeaderMacro {
         kind,
@@ -482,12 +765,29 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
         default_timeframe: None,
         update_cadence: None,
         strategy_config: StrategyConfig::default(),
+        diagnostics: Vec::new(),
     };
+    let Some(end_pos) = end_rel else {
+        let (line, column) = byte_offset_to_line_col(source, start_pos);
+        out.diagnostics.push(StudyDiagnostic {
+            severity: StudyDiagnosticSeverity::Error,
+            line,
+            column,
+            code: Some("AERIS_HEADER_SYNTAX".to_string()),
+            message: "unterminated header macro invocation; missing closing `)`".to_string(),
+        });
+        return Some(out);
+    };
+    let body = &after_open[..end_pos];
     let mut overlay_flag: Option<bool> = None;
     let mut dedicated_group: u8 = 0;
 
-    for (idx, arg) in split_top_level_args(body).into_iter().enumerate() {
-        if let Some((k, v)) = arg.split_once('=') {
+    for (arg_idx, arg) in split_top_level_args(body).into_iter().enumerate() {
+        let arg_offset = (arg.as_ptr() as usize).saturating_sub(source.as_ptr() as usize);
+        let (line, column) = byte_offset_to_line_col(source, arg_offset);
+        if let Some((k, v)) = arg.split_once('=')
+            && is_valid_macro_key(k.trim())
+        {
             let key = k.trim().to_ascii_lowercase();
             let val_raw = v.trim();
             let unquoted = unquote_string_literal(val_raw);
@@ -496,6 +796,14 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                 "title" | "name" => {
                     if !val_str.is_empty() {
                         out.declared_title = Some(val_str.to_string());
+                    } else {
+                        out.diagnostics.push(StudyDiagnostic {
+                            severity: StudyDiagnosticSeverity::Error,
+                            line,
+                            column,
+                            code: Some("AERIS_HEADER_VALUE".to_string()),
+                            message: format!("header attribute `{key}` requires a non-empty string"),
+                        });
                     }
                 }
                 "shorttitle" | "short_title" => {
@@ -503,16 +811,26 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                         out.short_title = Some(val_str.to_string());
                     }
                 }
-                "overlay" => {
-                    if let Ok(b) = val_str.parse::<bool>() {
-                        overlay_flag = Some(b);
-                    }
-                }
-                "pane_group" => {
-                    if let Ok(g) = val_str.parse::<u8>() {
-                        dedicated_group = g;
-                    }
-                }
+                "overlay" => match val_str.parse::<bool>() {
+                    Ok(b) => overlay_flag = Some(b),
+                    Err(_) => out.diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Error,
+                        line,
+                        column,
+                        code: Some("AERIS_HEADER_VALUE".to_string()),
+                        message: format!("invalid `overlay` value `{val_str}`; expected `true` or `false`"),
+                    }),
+                },
+                "pane_group" => match val_str.parse::<u8>() {
+                    Ok(g) => dedicated_group = g,
+                    Err(_) => out.diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Error,
+                        line,
+                        column,
+                        code: Some("AERIS_HEADER_VALUE".to_string()),
+                        message: format!("invalid `pane_group` value `{val_str}`; expected 0..=255"),
+                    }),
+                },
                 "format" => {
                     out.value_format = Some(match val_str.to_ascii_lowercase().as_str() {
                         "usd" | "usd_compact" | "currency" | "dollar" | "notional" => {
@@ -522,7 +840,19 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                         "percent" | "pct" => {
                             aeris_chart_integration::ChartStudyValueFormat::Percent
                         }
-                        _ => aeris_chart_integration::ChartStudyValueFormat::Default,
+                        "default" | "price" => {
+                            aeris_chart_integration::ChartStudyValueFormat::Default
+                        }
+                        other => {
+                            out.diagnostics.push(StudyDiagnostic {
+                                severity: StudyDiagnosticSeverity::Warning,
+                                line,
+                                column,
+                                code: Some("AERIS_HEADER_VALUE".to_string()),
+                                message: format!("unknown `format` value `{other}`; expected `default`, `usd`, `volume`, or `percent`"),
+                            });
+                            aeris_chart_integration::ChartStudyValueFormat::Default
+                        }
                     });
                 }
                 "precision" => {
@@ -537,28 +867,52 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                     }
                 }
                 "timeframe" => {
-                    if !val_str.is_empty()
-                        && !val_str.eq_ignore_ascii_case("current")
-                        && let Some(tf) = StudyTimeframe::parse_label(val_str)
-                    {
-                        out.default_timeframe = Some(tf);
+                    if !val_str.is_empty() && !val_str.eq_ignore_ascii_case("current") {
+                        if let Some(tf) = StudyTimeframe::parse_label(val_str) {
+                            out.default_timeframe = Some(tf);
+                        } else {
+                            out.diagnostics.push(StudyDiagnostic {
+                                severity: StudyDiagnosticSeverity::Error,
+                                line,
+                                column,
+                                code: Some("AERIS_HEADER_VALUE".to_string()),
+                                message: format!("invalid `timeframe` value `{val_str}`"),
+                            });
+                        }
                     }
                 }
-                "calc_on_every_tick" => {
-                    if let Ok(b) = val_str.parse::<bool>() {
+                "calc_on_every_tick" => match val_str.parse::<bool>() {
+                    Ok(b) => {
                         out.update_cadence = Some(if b {
                             StudyUpdateCadence::EveryTick
                         } else {
                             StudyUpdateCadence::OnBarClose
                         });
                     }
-                }
+                    Err(_) => out.diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Error,
+                        line,
+                        column,
+                        code: Some("AERIS_HEADER_VALUE".to_string()),
+                        message: format!("invalid `calc_on_every_tick` value `{val_str}`; expected `true` or `false`"),
+                    }),
+                },
                 "calc_mode" => {
                     out.update_cadence = Some(match val_str.to_ascii_lowercase().as_str() {
                         "bar_close" | "on_bar_close" | "close" => StudyUpdateCadence::OnBarClose,
                         "250ms" => StudyUpdateCadence::ThrottledMs(250),
                         "1s" | "1000ms" => StudyUpdateCadence::ThrottledMs(1000),
-                        _ => StudyUpdateCadence::EveryTick,
+                        "every_tick" | "tick" => StudyUpdateCadence::EveryTick,
+                        other => {
+                            out.diagnostics.push(StudyDiagnostic {
+                                severity: StudyDiagnosticSeverity::Warning,
+                                line,
+                                column,
+                                code: Some("AERIS_HEADER_VALUE".to_string()),
+                                message: format!("unknown `calc_mode` `{other}`; expected `every_tick`, `bar_close`, `250ms`, or `1s`"),
+                            });
+                            StudyUpdateCadence::EveryTick
+                        }
                     });
                 }
                 "initial_capital" => {
@@ -567,6 +921,14 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                         && cap > 0.0
                     {
                         out.strategy_config.initial_capital = cap;
+                    } else {
+                        out.diagnostics.push(StudyDiagnostic {
+                            severity: StudyDiagnosticSeverity::Error,
+                            line,
+                            column,
+                            code: Some("AERIS_HEADER_VALUE".to_string()),
+                            message: format!("`initial_capital` must be a positive finite number, got `{val_str}`"),
+                        });
                     }
                 }
                 "commission_bps" => {
@@ -598,18 +960,74 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                         out.strategy_config.pyramiding = pyr;
                     }
                 }
-                "process_orders_on_close" => {
-                    if let Ok(b) = val_str.parse::<bool>() {
-                        out.strategy_config.process_orders_on_close = b;
+                "process_orders_on_close" => match val_str.parse::<bool>() {
+                    Ok(b) => out.strategy_config.process_orders_on_close = b,
+                    Err(_) => out.diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Error,
+                        line,
+                        column,
+                        code: Some("AERIS_HEADER_VALUE".to_string()),
+                        message: format!("invalid `process_orders_on_close` value `{val_str}`; expected `true` or `false`"),
+                    }),
+                },
+                "qty_type" => match val_str.to_ascii_lowercase().as_str() {
+                    "fixed" | "cash" | "contracts" => {
+                        out.strategy_config.qty_type =
+                            aeris_study_sdk::strategy::StrategyQtyType::Fixed;
+                    }
+                    "percent_of_equity" | "pct_equity" | "percent" => {
+                        out.strategy_config.qty_type =
+                            aeris_study_sdk::strategy::StrategyQtyType::PercentOfEquity;
+                    }
+                    other => out.diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Error,
+                        line,
+                        column,
+                        code: Some("AERIS_HEADER_VALUE".to_string()),
+                        message: format!("unknown `qty_type` `{other}`; expected `fixed` or `percent_of_equity`"),
+                    }),
+                },
+                "margin_ratio" => {
+                    if val_str.eq_ignore_ascii_case("none") {
+                        out.strategy_config.margin_ratio = None;
+                    } else if let Ok(r) = val_str.parse::<f64>()
+                        && r.is_finite()
+                        && r > 0.0
+                    {
+                        out.strategy_config.margin_ratio = Some(r);
+                    } else {
+                        out.diagnostics.push(StudyDiagnostic {
+                            severity: StudyDiagnosticSeverity::Error,
+                            line,
+                            column,
+                            code: Some("AERIS_HEADER_VALUE".to_string()),
+                            message: format!("invalid `margin_ratio` `{val_str}`; expected positive ratio or `none`"),
+                        });
                     }
                 }
-                _ => {}
+                unknown => {
+                    out.diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Error,
+                        line,
+                        column,
+                        code: Some("AERIS_HEADER_KEY".to_string()),
+                        message: format!("unknown header attribute `{unknown}`"),
+                    });
+                }
             }
-        } else if idx == 0
+        } else if arg_idx == 0
             && let Some(title) = unquote_string_literal(arg)
             && !title.is_empty()
         {
             out.declared_title = Some(title);
+        } else {
+            out.diagnostics.push(StudyDiagnostic {
+                severity: StudyDiagnosticSeverity::Error,
+                line,
+                column,
+                code: Some("AERIS_HEADER_SYNTAX".to_string()),
+                message: format!("unexpected header argument `{arg}`"),
+            });
         }
     }
 
@@ -628,10 +1046,24 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
 /// Parses declarative presentation directives from the header comments and `indicator!`/`strategy!`/`library!`
 /// header macro of a user study.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> ParsedStudySpec {
+    parse_study_source_spec_with_diagnostics(source, default_title).0
+}
+
+/// Parses declarative presentation directives and collects any malformed header macro or
+/// `@directive` diagnostics.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn parse_study_source_spec_with_diagnostics(
+    source: &str,
+    default_title: &str,
+) -> (ParsedStudySpec, Vec<StudyDiagnostic>) {
     let script_version = parse_script_version(source);
     let header_macro = parse_header_macro_call(source);
+    let mut diagnostics = header_macro
+        .as_ref()
+        .map(|m| m.diagnostics.clone())
+        .unwrap_or_default();
     let mut kind = header_macro
         .as_ref()
         .map_or(StudyScriptKind::Indicator, |m| m.kind);
@@ -669,7 +1101,8 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
     let mut requires_open_interest = false;
     let mut requires_liquidations = false;
 
-    for raw_line in source.lines().take(96) {
+    for (line_idx, raw_line) in source.lines().take(96).enumerate() {
+        let line_no = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
         let trimmed = raw_line.trim();
         let Some(comment) = trimmed.strip_prefix("//") else {
             continue;
@@ -682,13 +1115,30 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                     pane = StudyPaneTarget::Dedicated { group: 0 };
                 }
                 "price" | "overlay" => pane = StudyPaneTarget::Price,
-                _ => {}
+                other => diagnostics.push(StudyDiagnostic {
+                    severity: StudyDiagnosticSeverity::Warning,
+                    line: line_no,
+                    column: 1,
+                    code: Some("AERIS_DIRECTIVE_VALUE".to_string()),
+                    message: format!("unknown `@pane:` value `{other}`"),
+                }),
             }
         } else if let Some(value) = lower.strip_prefix("@overlay:") {
             if value.trim() == "false" {
                 pane = StudyPaneTarget::Dedicated { group: 0 };
             } else if value.trim() == "true" {
                 pane = StudyPaneTarget::Price;
+            } else {
+                diagnostics.push(StudyDiagnostic {
+                    severity: StudyDiagnosticSeverity::Warning,
+                    line: line_no,
+                    column: 1,
+                    code: Some("AERIS_DIRECTIVE_VALUE".to_string()),
+                    message: format!(
+                        "invalid `@overlay:` value `{}`; expected `true` or `false`",
+                        value.trim()
+                    ),
+                });
             }
         } else if let Some(value) = lower.strip_prefix("@kind:") {
             kind = script_kind_from_str(value.trim());
@@ -1049,13 +1499,19 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
                 _ => aeris_chart_integration::ChartStudyValueFormat::Default,
             };
         } else if let Some(val) = lower.strip_prefix("@require:") {
-            for token in val.split(',').map(str::trim) {
+            for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                 match token {
                     "order_flow" | "orderflow" | "trades" => requires_order_flow = true,
                     "quotes" | "depth" | "book" => requires_quotes_depth = true,
                     "open_interest" | "openinterest" | "oi" => requires_open_interest = true,
                     "liquidations" | "liquidation" | "liq" => requires_liquidations = true,
-                    _ => {}
+                    other => diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Warning,
+                        line: line_no,
+                        column: 1,
+                        code: Some("AERIS_DIRECTIVE_VALUE".to_string()),
+                        message: format!("unknown `@require:` capability `{other}`"),
+                    }),
                 }
             }
         }
@@ -1127,32 +1583,35 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
         code.contains("visible_range")
     });
 
-    ParsedStudySpec {
-        script_version,
-        kind,
-        declared_title,
-        short_title,
-        pane,
-        line_width,
-        value_format,
-        default_timeframe,
-        update_cadence,
-        strategy_config,
-        inputs,
-        outputs,
-        fills,
-        levels,
-        secondary_requests,
-        ltf_requests,
-        sessions,
-        timezone_override,
-        requires_order_flow,
-        requires_quotes_depth,
-        requires_open_interest,
-        requires_liquidations,
-        uses_viewport,
-        uses_per_point_colors,
-    }
+    (
+        ParsedStudySpec {
+            script_version,
+            kind,
+            declared_title,
+            short_title,
+            pane,
+            line_width,
+            value_format,
+            default_timeframe,
+            update_cadence,
+            strategy_config,
+            inputs,
+            outputs,
+            fills,
+            levels,
+            secondary_requests,
+            ltf_requests,
+            sessions,
+            timezone_override,
+            requires_order_flow,
+            requires_quotes_depth,
+            requires_open_interest,
+            requires_liquidations,
+            uses_viewport,
+            uses_per_point_colors,
+        },
+        diagnostics,
+    )
 }
 
 /// Builds a `NativeStudyRegistration` for a compiled sandboxed WASM study with an optional
@@ -1409,6 +1868,15 @@ pub(crate) fn validate_study_source_static(source: &str) -> Vec<StudyDiagnostic>
             }
         }
     }
+    let (_, directive_diags) = parse_study_source_spec_with_diagnostics(source, "");
+    for diag in directive_diags {
+        if diagnostics.len() >= MAXIMUM_STUDY_DIAGNOSTICS {
+            break;
+        }
+        if diag.severity == StudyDiagnosticSeverity::Error {
+            diagnostics.push(diag);
+        }
+    }
     diagnostics
 }
 
@@ -1452,28 +1920,8 @@ impl StudyProjectStore {
             }
             match load_one_project(&dir) {
                 Ok(project) => {
-                    let id = project.manifest.identifier.clone();
-                    let name = project.manifest.name.clone();
-                    if library
-                        .create_from_template(&id, &name, StudyProjectTemplate::StatelessOverlay)
-                        .is_ok()
-                    {
-                        let _ = library.update_source(&id, project.source).ok();
-                        if let (Some(src_sha), Some(art_sha)) = (
-                            project.manifest.last_good_source_sha256,
-                            project.manifest.last_good_artifact_sha256,
-                        ) {
-                            if let Some(last_good) = project.last_good_source {
-                                let current = library.get(&id).map(|p| p.source.clone());
-                                let _ = library.update_source(&id, last_good).ok();
-                                let _ = library.record_build_success(&id, src_sha, art_sha).ok();
-                                if let Some(current) = current {
-                                    let _ = library.update_source(&id, current).ok();
-                                }
-                            } else {
-                                let _ = library.record_build_success(&id, src_sha, art_sha).ok();
-                            }
-                        }
+                    if let Err(err) = library.insert_loaded(project) {
+                        warnings.push(format!("skipped study in {}: {err:?}", dir.display()));
                     }
                 }
                 Err(detail) => warnings.push(detail),
@@ -1537,12 +1985,10 @@ impl StudyProjectStore {
                 source_sha256: key.source_sha256.clone(),
                 lockfile_sha256: key.lockfile_sha256.clone(),
             };
+            let slug = key.cache_slug();
+            let _ = atomic_write(&cache_dir.join(format!("{slug}.wasm")), wasm_bytes).ok();
             if let Ok(json) = serde_json::to_string_pretty(&stored) {
-                let _ = atomic_write(
-                    &cache_dir.join(format!("{}.json", key.cache_slug())),
-                    json.as_bytes(),
-                )
-                .ok();
+                let _ = atomic_write(&cache_dir.join(format!("{slug}.json")), json.as_bytes()).ok();
             }
         }
         Ok(())
@@ -1563,6 +2009,7 @@ impl StudyProjectStore {
     /// Saves edited `source` for `identifier` and syncs code-declared `title`, `shorttitle`,
     /// `kind`, and `script_version` into `manifest.json` immediately so the Indicators menu
     /// reflects the script right away.
+    #[cfg(test)]
     pub(crate) fn save_source_with_manifest_sync(
         &self,
         identifier: &str,
@@ -1635,10 +2082,10 @@ impl StudyProjectStore {
             if out.len() >= MAXIMUM_USER_STUDY_PROJECTS {
                 break;
             }
-            if let Ok(project) = load_one_project(&dir)
-                && project.manifest.kind != StudyScriptKind::Library
+            if let Ok(manifest) = load_one_manifest(&dir)
+                && manifest.kind != StudyScriptKind::Library
             {
-                out.push(project.manifest);
+                out.push(manifest);
             }
         }
         out.sort_by(|a, b| {
@@ -1699,26 +2146,6 @@ impl StudyProjectStore {
         ))
     }
 
-    /// Reads the saved `@format:` value-format directive for a user study project.
-    #[must_use]
-    pub(crate) fn load_study_value_format(
-        &self,
-        identifier: &str,
-    ) -> aeris_chart_integration::ChartStudyValueFormat {
-        let loaded_project = self
-            .project_dir(identifier)
-            .ok()
-            .and_then(|dir| load_one_project(&dir).ok());
-        let Some(project) = loaded_project else {
-            return aeris_chart_integration::ChartStudyValueFormat::Default;
-        };
-        let source_text = project
-            .last_good_source
-            .as_deref()
-            .unwrap_or(&project.source);
-        parse_study_source_spec(source_text, &project.manifest.name).value_format
-    }
-
     /// Saves a bounded local version-history snapshot of `source` under `<project>/history/`.
     /// Retains at most [`MAXIMUM_HISTORY_SNAPSHOTS`] newest snapshots per project.
     pub(crate) fn save_history_snapshot(
@@ -1734,7 +2161,7 @@ impl StudyProjectStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let name = format!("snap_{ts:012}_{seq:06}.rs");
-        fs::write(hist_dir.join(&name), source)
+        atomic_write(&hist_dir.join(&name), source.as_bytes())
             .map_err(|err| format!("write history snapshot failed: {err}"))?;
 
         if let Ok(entries) = fs::read_dir(&hist_dir) {
@@ -1870,12 +2297,20 @@ impl StudyProjectStore {
     }
 }
 
-fn load_one_project(dir: &Path) -> Result<StudyProject, String> {
+fn load_one_manifest(dir: &Path) -> Result<StudyProjectManifest, String> {
     let manifest_raw = fs::read_to_string(dir.join(MANIFEST_FILE_NAME))
         .map_err(|error| format!("read manifest in {}: {error}", dir.display()))?;
     let stored: StoredManifest = serde_json::from_str(&manifest_raw)
         .map_err(|error| format!("parse manifest in {}: {error}", dir.display()))?;
     let manifest = StudyProjectManifest::try_from(stored)?;
+    if !dir.join(SOURCE_FILE_NAME).is_file() {
+        return Err(format!("missing source in {}", dir.display()));
+    }
+    Ok(manifest)
+}
+
+fn load_one_project(dir: &Path) -> Result<StudyProject, String> {
+    let manifest = load_one_manifest(dir)?;
 
     let source_path = dir.join(SOURCE_FILE_NAME);
     let metadata = fs::metadata(&source_path)
@@ -1906,12 +2341,8 @@ fn load_one_project(dir: &Path) -> Result<StudyProject, String> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes).map_err(|error| format!("write {} failed: {error}", tmp.display()))?;
-    if path.exists() {
-        let _ = fs::remove_file(path).ok();
-    }
-    fs::rename(&tmp, path).map_err(|error| format!("commit {} failed: {error}", path.display()))
+    aeris_platform_runtime::fs::write_file_durably(path, bytes)
+        .map_err(|error| format!("durable write {} failed: {error}", path.display()))
 }
 
 const STUDY_PROJECT_BUNDLE_VERSION: u32 = 1;
@@ -1950,18 +2381,64 @@ pub(crate) fn probe_study_dev_pack_fresh() -> StudyDevPackStatus {
     status
 }
 
+fn parse_rustc_semver(version_line: &str) -> Option<(u32, u32, u32)> {
+    let token = version_line
+        .split_whitespace()
+        .find(|part| part.bytes().next().is_some_and(|b| b.is_ascii_digit()))?;
+    let core = token.split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn rustc_supports_edition_2024(version_line: &str) -> bool {
+    parse_rustc_semver(version_line)
+        .is_some_and(|(major, minor, _)| (major, minor) >= RUSTC_MINIMUM_VERSION)
+}
+
+fn resolve_rustc_binary_for_edition_2024() -> Option<(PathBuf, String)> {
+    let primary = resolve_toolchain_binary("rustc");
+    if let Ok(output) = hidden_command(&primary).arg("--version").output()
+        && output.status.success()
+    {
+        let ver = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if rustc_supports_edition_2024(&ver) {
+            return Some((primary, ver));
+        }
+    }
+    let rustup = resolve_toolchain_binary("rustup");
+    if let Ok(which_out) = hidden_command(&rustup)
+        .args(["which", "--toolchain", "stable", "rustc"])
+        .output()
+        && which_out.status.success()
+    {
+        let path_str = String::from_utf8_lossy(&which_out.stdout)
+            .trim()
+            .to_string();
+        if !path_str.is_empty() {
+            let candidate = PathBuf::from(path_str);
+            if let Ok(ver_out) = hidden_command(&candidate).arg("--version").output()
+                && ver_out.status.success()
+            {
+                let ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+                if rustc_supports_edition_2024(&ver) {
+                    return Some((candidate, ver));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn probe_study_dev_pack_uncached() -> StudyDevPackStatus {
-    let rustc = resolve_toolchain_binary("rustc");
-    let Ok(output) = hidden_command(&rustc).arg("--version").output() else {
+    let Some((rustc, rustc_version)) = resolve_rustc_binary_for_edition_2024() else {
         return StudyDevPackStatus::Unavailable;
     };
-    if !output.status.success() {
-        return StudyDevPackStatus::Unavailable;
-    }
-    let rustc_version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if rustc_version.is_empty() {
-        return StudyDevPackStatus::Unavailable;
-    }
     let target_ok = hidden_command(&rustc)
         .args([
             "--print",
@@ -2038,10 +2515,8 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
                 stderr.trim()
             ));
         }
-        let _ = hidden_command(&rustup)
-            .args(["default", "stable"])
-            .output()
-            .ok();
+        // Keep the user's global `rustup default` toolchain untouched; `resolve_rustc_binary_for_edition_2024`
+        // automatically probes `rustup which --toolchain stable rustc` when needed.
         let status = probe_study_dev_pack_fresh();
         return match status {
             StudyDevPackStatus::Ready { .. } => Ok(status),
@@ -2371,10 +2846,27 @@ pub(crate) fn compile_study_source_to_wasm(
 
 /// Compiles user-authored Rust study source into a zero-authority WebAssembly module, resolving
 /// any `// @use: <lib_id>` library imports from `store`.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn compile_study_source_to_wasm_with_store(
     source: &str,
     store: Option<&StudyProjectStore>,
+) -> Result<CompiledStudyArtifact, Vec<StudyDiagnostic>> {
+    compile_study_source_to_wasm_impl(source, store, false)
+}
+
+/// Interactive UI build entry point that supersedes and kills any prior in-flight UI `rustc`
+/// process before compiling.
+pub(crate) fn compile_study_source_to_wasm_superseding(
+    source: &str,
+    store: Option<&StudyProjectStore>,
+) -> Result<CompiledStudyArtifact, Vec<StudyDiagnostic>> {
+    compile_study_source_to_wasm_impl(source, store, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn compile_study_source_to_wasm_impl(
+    source: &str,
+    store: Option<&StudyProjectStore>,
+    supersede_active_ui_build: bool,
 ) -> Result<CompiledStudyArtifact, Vec<StudyDiagnostic>> {
     let static_diags = validate_study_source_static(source);
     if !static_diags.is_empty() {
@@ -2403,11 +2895,117 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
                 column: 1,
                 code: Some("AERIS_DEV_PACK_MISSING".to_string()),
                 message: format!(
-                    "Rust compiler (`rustc`) not found. Install Rust and `{STUDY_SANDBOX_TARGET_TRIPLE}` to build user studies."
+                    "Rust compiler (`rustc` >= {}.{}) not found. Install Rust 1.85+ and `{STUDY_SANDBOX_TARGET_TRIPLE}` to build user studies.",
+                    RUSTC_MINIMUM_VERSION.0, RUSTC_MINIMUM_VERSION.1
                 ),
             }]);
         }
     };
+
+    let mut lib_sources: Vec<(String, String, String)> = Vec::new();
+    let mut lib_decls = String::new();
+    for lib_id in parse_library_imports(source) {
+        let Some(project_store) = store else {
+            return Err(vec![StudyDiagnostic {
+                severity: StudyDiagnosticSeverity::Error,
+                line: 1,
+                column: 1,
+                code: Some("AERIS_LIB_UNAVAILABLE".to_string()),
+                message: format!(
+                    "library import `@use: {lib_id}` requires an active project store"
+                ),
+            }]);
+        };
+        let lib_src = match project_store.load_project_source(&lib_id) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(vec![StudyDiagnostic {
+                    severity: StudyDiagnosticSeverity::Error,
+                    line: 1,
+                    column: 1,
+                    code: Some("AERIS_LIB_NOT_FOUND".to_string()),
+                    message: err,
+                }]);
+            }
+        };
+        let lib_diags = validate_study_source_static(&lib_src);
+        if !lib_diags.is_empty() {
+            return Err(lib_diags);
+        }
+        let mod_name = sanitize_library_module_name(&lib_id);
+        let _ = std::fmt::Write::write_fmt(
+            &mut lib_decls,
+            format_args!("#[forbid(unsafe_code)]\n#[allow(dead_code)]\npub mod {mod_name};\n"),
+        )
+        .ok();
+        lib_sources.push((lib_id, mod_name, lib_src));
+    }
+
+    let harness_src = if source_uses_run_entrypoint(source) {
+        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_RUN_ENTRYPOINT}")
+    } else if source_uses_incremental_entrypoint(source) {
+        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_INCREMENTAL_ENTRYPOINT}")
+    } else if source_uses_multi_output_entrypoint(source) {
+        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_MULTI_ENTRYPOINT}")
+    } else {
+        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_SINGLE_ENTRYPOINT}")
+    };
+
+    // Content-addressed cache key covering toolchain, harness/prelude, libraries, and user source.
+    let mut cache_hasher = Sha256::new();
+    cache_hasher.update(harness_src.as_bytes());
+    cache_hasher.update(b"\0");
+    for (lib_id, _, lib_src) in &lib_sources {
+        cache_hasher.update(lib_id.as_bytes());
+        cache_hasher.update(b"=");
+        cache_hasher.update(lib_src.as_bytes());
+        cache_hasher.update(b"\0");
+    }
+    cache_hasher.update(source.as_bytes());
+    let mut effective_input_sha = String::with_capacity(64);
+    for byte in cache_hasher.finalize() {
+        use std::fmt::Write;
+        let _ = write!(&mut effective_input_sha, "{byte:02x}").ok();
+    }
+    let user_source_sha = source_sha256_hex(source);
+    let cache_key = StudyArtifactCacheKey::for_host(
+        &toolchain_identity,
+        &effective_input_sha,
+        &effective_input_sha,
+    );
+    if let Some(project_store) = store {
+        let cache_dir = project_store.root.join(ARTIFACT_CACHE_DIR_NAME);
+        let slug = cache_key.cache_slug();
+        let receipt_path = cache_dir.join(format!("{slug}.json"));
+        let cached_wasm_path = cache_dir.join(format!("{slug}.wasm"));
+        if let (Ok(receipt_raw), Ok(wasm_bytes)) = (
+            fs::read_to_string(&receipt_path),
+            fs::read(&cached_wasm_path),
+        ) && let Ok(stored) = serde_json::from_str::<StoredCacheKey>(&receipt_raw)
+            && stored.source_sha256 == effective_input_sha
+            && stored.toolchain_identity == toolchain_identity
+            && (StudyArtifactCacheKey {
+                policy_version: stored.policy_version,
+                sdk_compatibility_epoch: stored.sdk_compatibility_epoch,
+                sandbox_abi_version: stored.sandbox_abi_version,
+                toolchain_identity: stored.toolchain_identity,
+                target_triple: stored.target_triple,
+                source_sha256: stored.source_sha256,
+                lockfile_sha256: stored.lockfile_sha256,
+            })
+            .is_compatible_with_host(&toolchain_identity)
+            && let Ok(compiled) =
+                CompiledWasmStudy::from_bytes(&wasm_bytes, StudySandboxLimits::default())
+        {
+            return Ok(CompiledStudyArtifact {
+                artifact_sha256: bytes_sha256_hex(&wasm_bytes),
+                source_sha256: user_source_sha,
+                toolchain_identity,
+                wasm_bytes,
+                compiled,
+            });
+        }
+    }
 
     let nonce = BUILD_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
     let build_dir =
@@ -2429,41 +3027,9 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
     let user_path = build_dir.join("user_study.rs");
     let out_wasm_path = build_dir.join("study.wasm");
 
-    let mut lib_decls = String::new();
-    for lib_id in parse_library_imports(source) {
-        let Some(project_store) = store else {
-            cleanup(&build_dir);
-            return Err(vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_LIB_UNAVAILABLE".to_string()),
-                message: format!(
-                    "library import `@use: {lib_id}` requires an active project store"
-                ),
-            }]);
-        };
-        let lib_src = match project_store.load_project_source(&lib_id) {
-            Ok(s) => s,
-            Err(err) => {
-                cleanup(&build_dir);
-                return Err(vec![StudyDiagnostic {
-                    severity: StudyDiagnosticSeverity::Error,
-                    line: 1,
-                    column: 1,
-                    code: Some("AERIS_LIB_NOT_FOUND".to_string()),
-                    message: err,
-                }]);
-            }
-        };
-        let lib_diags = validate_study_source_static(&lib_src);
-        if !lib_diags.is_empty() {
-            cleanup(&build_dir);
-            return Err(lib_diags);
-        }
-        let mod_name = sanitize_library_module_name(&lib_id);
+    for (lib_id, mod_name, lib_src) in &lib_sources {
         let lib_file = build_dir.join(format!("{mod_name}.rs"));
-        if let Err(err) = fs::write(&lib_file, &lib_src) {
+        if let Err(err) = fs::write(&lib_file, lib_src) {
             cleanup(&build_dir);
             return Err(vec![StudyDiagnostic {
                 severity: StudyDiagnosticSeverity::Error,
@@ -2473,24 +3039,10 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
                 message: format!("failed to stage library `{lib_id}`: {err}"),
             }]);
         }
-        let _ = std::fmt::Write::write_fmt(
-            &mut lib_decls,
-            format_args!("#[forbid(unsafe_code)]\n#[allow(dead_code)]\npub mod {mod_name};\n"),
-        )
-        .ok();
     }
 
-    let harness_src = if source_uses_run_entrypoint(source) {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_RUN_ENTRYPOINT}")
-    } else if source_uses_incremental_entrypoint(source) {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_INCREMENTAL_ENTRYPOINT}")
-    } else if source_uses_multi_output_entrypoint(source) {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_MULTI_ENTRYPOINT}")
-    } else {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_SINGLE_ENTRYPOINT}")
-    };
     if let Err(err) =
-        fs::write(&harness_path, harness_src).and_then(|()| fs::write(&user_path, source))
+        fs::write(&harness_path, &harness_src).and_then(|()| fs::write(&user_path, source))
     {
         cleanup(&build_dir);
         return Err(vec![StudyDiagnostic {
@@ -2502,29 +3054,34 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
         }]);
     }
 
-    let rustc = resolve_toolchain_binary("rustc");
-    let output = hidden_command(&rustc)
-        .args([
-            "--edition",
-            "2024",
-            "--crate-type",
-            "cdylib",
-            "--target",
-            STUDY_SANDBOX_TARGET_TRIPLE,
-            "-O",
-            "-C",
-            "panic=abort",
-            "-C",
-            "strip=symbols",
-            "--error-format=json",
-        ])
-        .arg("-o")
-        .arg(&out_wasm_path)
-        .arg(&harness_path)
-        .output();
+    // Supersede-cancel any prior in-flight `rustc` process before spawning the new build.
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rustc = resolve_rustc_binary_for_edition_2024()
+        .map(|(p, _)| p)
+        .unwrap_or_else(|| resolve_toolchain_binary("rustc"));
+    let mut cmd = hidden_command(&rustc);
+    cmd.args([
+        "--edition",
+        "2024",
+        "--crate-type",
+        "cdylib",
+        "--target",
+        STUDY_SANDBOX_TARGET_TRIPLE,
+        "-O",
+        "-C",
+        "panic=abort",
+        "-C",
+        "strip=symbols",
+        "--error-format=json",
+    ])
+    .arg("-o")
+    .arg(&out_wasm_path)
+    .arg(&harness_path)
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::piped());
 
-    let output = match output {
-        Ok(out) => out,
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
         Err(err) => {
             cleanup(&build_dir);
             return Err(vec![StudyDiagnostic {
@@ -2536,9 +3093,113 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
             }]);
         }
     };
+    let child_pid = child.id();
+    let prior_pid = if supersede_active_ui_build {
+        ACTIVE_BUILD_SLOT.lock().ok().and_then(|mut guard| {
+            let prev = guard.as_ref().and_then(|active| {
+                active.cancelled.store(true, Ordering::Release);
+                active.child_pid
+            });
+            *guard = Some(ActiveRustcProcess {
+                build_id: nonce,
+                cancelled: std::sync::Arc::clone(&cancel_flag),
+                child_pid: Some(child_pid),
+            });
+            prev
+        })
+    } else {
+        None
+    };
+    if let Some(pid) = prior_pid {
+        kill_pid_if_running(pid);
+    }
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    // Read stderr on a helper thread while polling child exit against timeout/cancellation so
+    // pipe buffers never deadlock and superseded or stalled builds terminate promptly.
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf).ok();
+        }
+        buf
+    });
+    let started_at = std::time::Instant::now();
+    let mut exit_status = None;
+    let mut abort_reason: Option<(&'static str, String)> = None;
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            let _ = child.kill().ok();
+            let _ = child.wait().ok();
+            abort_reason = Some((
+                "AERIS_BUILD_CANCELLED",
+                "compilation cancelled by a newer build".to_string(),
+            ));
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                break;
+            }
+            Ok(None) => {
+                if started_at.elapsed() >= RUSTC_BUILD_TIMEOUT {
+                    let _ = child.kill().ok();
+                    let _ = child.wait().ok();
+                    abort_reason = Some((
+                        "AERIS_RUSTC_TIMEOUT",
+                        format!(
+                            "rustc compilation exceeded {}s timeout",
+                            RUSTC_BUILD_TIMEOUT.as_secs()
+                        ),
+                    ));
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(err) => {
+                let _ = child.kill().ok();
+                abort_reason = Some((
+                    "AERIS_RUSTC_SPAWN",
+                    format!("failed waiting on rustc: {err}"),
+                ));
+                break;
+            }
+        }
+    }
+    if supersede_active_ui_build
+        && let Ok(mut guard) = ACTIVE_BUILD_SLOT.lock()
+        && guard
+            .as_ref()
+            .is_some_and(|active| active.build_id == nonce)
+    {
+        *guard = None;
+    }
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+    if let Some((code, msg)) = abort_reason {
+        cleanup(&build_dir);
+        return Err(vec![StudyDiagnostic {
+            severity: StudyDiagnosticSeverity::Error,
+            line: 1,
+            column: 1,
+            code: Some(code.to_string()),
+            message: msg,
+        }]);
+    }
+    let Some(status) = exit_status else {
+        cleanup(&build_dir);
+        return Err(vec![StudyDiagnostic {
+            severity: StudyDiagnosticSeverity::Error,
+            line: 1,
+            column: 1,
+            code: Some("AERIS_RUSTC_SPAWN".to_string()),
+            message: "rustc exited without a status".to_string(),
+        }]);
+    };
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let diags = parse_rustc_json_diagnostics(&stderr);
         cleanup(&build_dir);
         return Err(diags);
@@ -2570,9 +3231,29 @@ pub(crate) fn compile_study_source_to_wasm_with_store(
             }]
         })?;
 
+    if let Some(project_store) = store {
+        let cache_dir = project_store.root.join(ARTIFACT_CACHE_DIR_NAME);
+        if fs::create_dir_all(&cache_dir).is_ok() {
+            let slug = cache_key.cache_slug();
+            let stored = StoredCacheKey {
+                policy_version: STUDY_TOOLCHAIN_POLICY_VERSION,
+                sdk_compatibility_epoch: cache_key.sdk_compatibility_epoch,
+                sandbox_abi_version: STUDY_SANDBOX_ABI_VERSION,
+                toolchain_identity: cache_key.toolchain_identity.clone(),
+                target_triple: cache_key.target_triple.clone(),
+                source_sha256: cache_key.source_sha256.clone(),
+                lockfile_sha256: cache_key.lockfile_sha256.clone(),
+            };
+            let _ = atomic_write(&cache_dir.join(format!("{slug}.wasm")), &wasm_bytes).ok();
+            if let Ok(json) = serde_json::to_string_pretty(&stored) {
+                let _ = atomic_write(&cache_dir.join(format!("{slug}.json")), json.as_bytes()).ok();
+            }
+        }
+    }
+
     Ok(CompiledStudyArtifact {
         artifact_sha256: bytes_sha256_hex(&wasm_bytes),
-        source_sha256: source_sha256_hex(source),
+        source_sha256: user_source_sha,
         toolchain_identity,
         wasm_bytes,
         compiled,
@@ -2639,20 +3320,23 @@ pub(crate) fn run_offline_preview_check(
                 is_new_bar: false,
                 symbol: "PREVIEW".to_string(),
             };
-            match artifact
-                .compiled
-                .execute_columnar_extended_with_liquidations(
-                    &fixture.bars,
-                    spec.outputs.len(),
-                    &[],
-                    &[],
-                    &[],
-                    preview_of.as_ref(),
-                    &preview_liq,
-                    None,
-                    &preview_meta,
-                    limits,
-                ) {
+            let preview_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+                strategy_config: Some(spec.strategy_config),
+                ..Default::default()
+            };
+            match artifact.compiled.execute_columnar_complete(
+                &fixture.bars,
+                spec.outputs.len(),
+                &[],
+                &[],
+                &[],
+                preview_of.as_ref(),
+                &preview_liq,
+                None,
+                &preview_meta,
+                Some(&preview_extras),
+                limits,
+            ) {
                 Ok(result) => {
                     let primary = result.outputs.first().map_or(&[][..], Vec::as_slice);
                     let finite_count = primary.iter().filter(|v| v.is_some()).count();
@@ -2891,6 +3575,7 @@ impl StudyBuildCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aeris_study_sdk::project::StudyProjectTemplate;
 
     #[test]
     fn study_project_store_round_trips_projects_and_isolates_corrupt_directories() {
@@ -5116,5 +5801,85 @@ pub fn run(_ctx: &mut super::Ctx<'_>) {}
             })
             .collect();
         assert_eq!(titles, vec!["COSC", "Slow Line"]);
+    }
+
+    #[test]
+    fn load_library_preserves_manifest_kind_favorite_revision_and_last_good() {
+        let dir =
+            std::env::temp_dir().join(format!("aeris_load_lib_preserve_{}", std::process::id()));
+        drop(fs::remove_dir_all(&dir));
+        let store = StudyProjectStore::new(&dir);
+        let mut lib = StudyProjectLibrary::new();
+        lib.create_from_template(
+            "user.my_lib",
+            "My Lib",
+            StudyProjectTemplate::StatelessOverlay,
+        )
+        .expect("create");
+        let src = "//@version=2\nlibrary!(title = \"My Math\", shorttitle = \"MM\");\npub fn helper() -> f64 { 1.0 }\n".to_string();
+        lib.update_source("user.my_lib", src.clone())
+            .expect("update");
+        lib.sync_manifest_metadata(
+            "user.my_lib",
+            Some("My Math".to_string()),
+            Some("MM".to_string()),
+            2,
+            StudyScriptKind::Library,
+        )
+        .expect("sync");
+        let digest = "b".repeat(64);
+        lib.record_build_success("user.my_lib", digest.clone(), digest.clone())
+            .expect("build success");
+        assert_eq!(
+            lib.get("user.my_lib")
+                .unwrap()
+                .manifest
+                .implementation_revision,
+            2
+        );
+        store
+            .save_project(lib.get("user.my_lib").unwrap())
+            .expect("save");
+        assert!(store.toggle_favorite("user.my_lib").expect("fav"));
+
+        let (reloaded, warnings) = store.load_library();
+        assert!(warnings.is_empty());
+        let proj = reloaded.get("user.my_lib").expect("reloaded project");
+        assert_eq!(proj.manifest.kind, StudyScriptKind::Library);
+        assert_eq!(proj.manifest.short_title.as_deref(), Some("MM"));
+        assert_eq!(proj.manifest.script_version, 2);
+        assert!(proj.manifest.favorite);
+        assert_eq!(proj.manifest.implementation_revision, 2);
+        assert_eq!(proj.last_good_source.as_deref(), Some(src.as_str()));
+        assert!(
+            store.list_menu_scripts().is_empty(),
+            "libraries excluded from Indicators menu"
+        );
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn header_macro_parser_handles_equals_in_title_and_reports_unknown_keys() {
+        let ok_src = r#"//@version=2
+indicator!("RSI = Momentum // v2", shorttitle = "R=M", overlay = false);
+pub fn run(_ctx: &mut super::Ctx<'_>) {}
+"#;
+        let (spec, diags) = parse_study_source_spec_with_diagnostics(ok_src, "Fallback");
+        assert!(diags.is_empty(), "expected no diagnostics, got {diags:?}");
+        assert_eq!(spec.declared_title.as_deref(), Some("RSI = Momentum // v2"));
+        assert_eq!(spec.short_title.as_deref(), Some("R=M"));
+        assert_eq!(spec.pane, StudyPaneTarget::Dedicated { group: 0 });
+
+        let bad_src = r#"//@version=2
+indicator!(title = "Bad", bogus_opt = true);
+pub fn run(_ctx: &mut super::Ctx<'_>) {}
+"#;
+        let (_, bad_diags) = parse_study_source_spec_with_diagnostics(bad_src, "Fallback");
+        assert!(
+            bad_diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("AERIS_HEADER_KEY")),
+            "expected AERIS_HEADER_KEY diagnostic, got {bad_diags:?}"
+        );
     }
 }

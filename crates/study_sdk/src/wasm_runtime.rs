@@ -140,6 +140,10 @@ const OP_FILL_COLOR: u8 = 22;
 const OP_PLOT_CANDLE: u8 = 23;
 const OP_KEYED_PREFIX: u8 = 24;
 const OP_DELETE_KEYED: u8 = 25;
+const OP_STRATEGY_ENTRY_EX: u8 = 26;
+const OP_STRATEGY_EXIT_TRAILING: u8 = 27;
+const OP_STRATEGY_CANCEL: u8 = 28;
+const OP_STRATEGY_CANCEL_ALL: u8 = 29;
 
 /// Maximum numeric/string input parameters passed across the WASM boundary.
 const MAX_WASM_PARAMS: usize = 32;
@@ -516,6 +520,49 @@ pub struct WasmIncrementalInstance {
     out_ptr: u32,
     limits: StudySandboxLimits,
     last_bar_count: usize,
+    transaction_generation: u64,
+}
+
+#[derive(Clone, Default)]
+struct WasmHostTransactionState {
+    generation: u64,
+    last_bar_count: usize,
+    memory_total_bytes: usize,
+    /// Trailing-zero-trimmed snapshot of WASM linear memory at the committed transaction boundary.
+    memory_prefix: Vec<u8>,
+    keyed_scene_ids: BTreeMap<u64, StudySceneObjectId>,
+    last_liq_bucket_total: usize,
+    last_oi_bucket_total: usize,
+}
+
+fn wasm_host_state_runtime_bytes(state: &WasmHostTransactionState) -> usize {
+    size_of::<WasmHostTransactionState>()
+        .saturating_add(state.memory_prefix.capacity())
+        .saturating_add(
+            state
+                .keyed_scene_ids
+                .len()
+                .saturating_mul(size_of::<(u64, StudySceneObjectId)>() * 2),
+        )
+}
+
+fn wasm_host_state_clone(state: &WasmHostTransactionState) -> WasmHostTransactionState {
+    state.clone()
+}
+
+// Signature is fixed by `aeris_market_runtime::study::NativeStudyStateFactory`; this factory
+// never fails but must still return `Result` to match that function-pointer type.
+#[allow(clippy::unnecessary_wraps)]
+fn wasm_host_state_factory(
+    _settings: &crate::StudySettings,
+) -> Result<aeris_market_runtime::study::NativeStudyState, String> {
+    Ok(
+        aeris_market_runtime::study::NativeStudyState::new_transactional(
+            WasmHostTransactionState::default(),
+            wasm_host_state_runtime_bytes,
+            wasm_host_state_clone,
+        ),
+    )
 }
 
 impl WasmIncrementalInstance {
@@ -599,6 +646,35 @@ impl WasmIncrementalInstance {
     /// Returns [`WasmSandboxError`] on trap or out-of-bounds memory read.
     pub fn read_scene_bytes(&mut self) -> Result<Vec<u8>, WasmSandboxError> {
         read_wasm_scene_buffer(self.instance, &mut self.store, self.memory)
+    }
+
+    fn snapshot_memory_trimmed(&self) -> (usize, Vec<u8>) {
+        let data = self.memory.data(&self.store);
+        let total = data.len();
+        let used = data.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+        (total, data[..used].to_vec())
+    }
+
+    fn restore_memory_trimmed(
+        &mut self,
+        total_bytes: usize,
+        prefix: &[u8],
+    ) -> Result<(), WasmSandboxError> {
+        let current_bytes = self.memory.data_size(&self.store);
+        if total_bytes > current_bytes {
+            let page_bytes = 65_536_usize;
+            let extra_pages = (total_bytes - current_bytes).div_ceil(page_bytes);
+            self.memory
+                .grow(&mut self.store, extra_pages as u64)
+                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+        }
+        let data = self.memory.data_mut(&mut self.store);
+        if prefix.len() > data.len() {
+            return Err(WasmSandboxError::MemoryAccessOutOfBounds);
+        }
+        data[..prefix.len()].copy_from_slice(prefix);
+        data[prefix.len()..].fill(0);
+        Ok(())
     }
 }
 
@@ -801,6 +877,7 @@ impl CompiledWasmStudy {
             out_ptr,
             limits,
             last_bar_count: 0,
+            transaction_generation: 0,
         })
     }
 
@@ -1143,14 +1220,12 @@ impl CompiledWasmStudy {
         } else {
             let decoded =
                 decode_wasm_scene_commands_with_config(&scene_bytes, bars, eff_strategy_cfg);
-            let report = (!decoded.strategy_commands.is_empty()).then(|| {
-                crate::strategy::evaluate_strategy(
-                    bars,
-                    &decoded.strategy_commands,
-                    eff_strategy_cfg,
-                )
-            });
-            (decoded.alerts, decoded.logs, decoded.objects.len(), report)
+            (
+                decoded.alerts,
+                decoded.logs,
+                decoded.objects.len(),
+                decoded.strategy_report,
+            )
         };
 
         let remaining_fuel = store.get_fuel().unwrap_or(0);
@@ -1313,15 +1388,17 @@ impl CompiledWasmStudy {
         let update_cadence = spec.update_cadence;
         let optional_secondary_inputs = spec.optional_secondary_inputs;
         let uses_viewport = spec.uses_viewport;
+        // Hot execution cache synchronized by `transaction_generation` against the authoritative
+        // `WasmHostTransactionState` owned by `StudyRuntime` (via `wasm_host_state_factory`).
         let persistent_instance: Arc<Mutex<Option<WasmIncrementalInstance>>> =
             Arc::new(Mutex::new(None));
-        let keyed_scene_ids: Arc<Mutex<BTreeMap<u64, StudySceneObjectId>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
-        let last_liq_bucket_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let last_oi_bucket_total = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
         let mut program = NativeStudyProgram::dynamic(Arc::new(
             move |context: &mut StudyExecutionContext<'_>| {
+                let mut tx_state = context
+                    .state_mut::<WasmHostTransactionState>()
+                    .cloned()
+                    .unwrap_or_default();
                 let Some(StudyInputSeries::Market(market)) = context.input(0) else {
                     return Err("sandboxed study requires primary market bar input".to_string());
                 };
@@ -1337,10 +1414,10 @@ impl CompiledWasmStudy {
                 let dirty = context.dirty_range();
                 let dirty_start = dirty.start.min(bar_count);
                 let dirty_end = dirty.end_exclusive.unwrap_or(bar_count).min(bar_count);
-                if dirty_start == 0
-                    && let Ok(mut map) = keyed_scene_ids.lock()
-                {
-                    map.clear();
+                let start = bar_count.saturating_sub(limits.max_output_points);
+                let slice_len = bar_count - start;
+                if dirty_start == 0 {
+                    tx_state.keyed_scene_ids.clear();
                 }
 
                 let mut params = Vec::with_capacity(spec.param_identifiers.len());
@@ -1408,8 +1485,6 @@ impl CompiledWasmStudy {
                 }
 
                 // Clamp to the newest `limits.max_output_points` bars if the input window is larger.
-                let start = bar_count.saturating_sub(limits.max_output_points);
-                let slice_len = bar_count.saturating_sub(start);
                 let build_columnar =
                     |ctx: &StudyExecutionContext<'_>, start: usize, end: usize, len: usize| {
                         let Some(StudyInputSeries::Market(market)) = ctx.input(0) else {
@@ -1472,6 +1547,8 @@ impl CompiledWasmStudy {
                     is_new_bar: exec_meta.is_new_bar,
                     symbol: symbol.clone(),
                 };
+                let prev_oi_total = tx_state.last_oi_bucket_total;
+                let prev_liq_total = tx_state.last_liq_bucket_total;
                 if compiled.supports_incremental()
                     && spec.secondary_specs.is_empty()
                     && spec.ltf_count == 0
@@ -1485,21 +1562,39 @@ impl CompiledWasmStudy {
                     let mut guard = persistent_instance
                         .lock()
                         .map_err(|_| "incremental wasm store lock poisoned".to_string())?;
-                    let needs_reset = dirty_start == 0
-                        || guard
-                            .as_ref()
-                            .is_none_or(|inst| bar_count < inst.last_bar_count);
-                    if needs_reset {
+                    let is_fresh_tx = dirty_start == 0 || tx_state.generation == 0;
+                    let needs_restore = !is_fresh_tx
+                        && guard.as_ref().is_none_or(|inst| {
+                            inst.transaction_generation != tx_state.generation
+                                || bar_count < inst.last_bar_count
+                        });
+                    if is_fresh_tx {
                         *guard = Some(
                             compiled
                                 .instantiate_incremental(&params, &str_params, &wasm_meta, limits)
                                 .map_err(|err| err.to_string())?,
                         );
+                        tx_state.last_bar_count = 0;
+                    } else if needs_restore {
+                        let mut restored = compiled
+                            .instantiate_incremental(&params, &str_params, &wasm_meta, limits)
+                            .map_err(|err| err.to_string())?;
+                        if tx_state.memory_total_bytes > 0 {
+                            restored
+                                .restore_memory_trimmed(
+                                    tx_state.memory_total_bytes,
+                                    &tx_state.memory_prefix,
+                                )
+                                .map_err(|err| err.to_string())?;
+                        }
+                        restored.last_bar_count = tx_state.last_bar_count;
+                        restored.transaction_generation = tx_state.generation;
+                        *guard = Some(restored);
                     }
                     let Some(inst) = guard.as_mut() else {
                         return Err("incremental wasm instance unavailable".to_string());
                     };
-                    let write_from = if needs_reset {
+                    let write_from = if is_fresh_tx {
                         start
                     } else {
                         dirty_start.max(start)
@@ -1511,6 +1606,8 @@ impl CompiledWasmStudy {
                         .filter_map(|row| bars.get(row).copied().map(|bar| (row, bar)))
                         .collect();
                     let mut total_fuel = 0_u64;
+                    let mut step_outputs: Vec<(usize, Vec<Option<f64>>)> =
+                        Vec::with_capacity(dirty_bars.len());
                     for (row, bar) in dirty_bars {
                         let local = row - start;
                         let open = fixed_point_to_f64(bar.open, price_scale).unwrap_or(f64::NAN);
@@ -1528,11 +1625,7 @@ impl CompiledWasmStudy {
                         ) {
                             Ok((vals, fuel)) => {
                                 total_fuel = total_fuel.saturating_add(fuel);
-                                for (out_idx, val) in vals.into_iter().enumerate() {
-                                    if let Some(output) = context.output(out_idx) {
-                                        output.set(row, val)?;
-                                    }
-                                }
+                                step_outputs.push((row, vals));
                             }
                             Err(err) => {
                                 let detail = err.to_string();
@@ -1563,29 +1656,67 @@ impl CompiledWasmStudy {
                     }
                     inst.last_bar_count = bar_count;
                     let scene_bytes = inst.read_scene_bytes().unwrap_or_default();
+                    let (mem_total, mem_prefix) = inst.snapshot_memory_trimmed();
+                    let next_gen = tx_state.generation.wrapping_add(1).max(1);
+                    inst.transaction_generation = next_gen;
+                    drop(guard);
+
+                    for (row, vals) in step_outputs {
+                        for (out_idx, val) in vals.into_iter().enumerate() {
+                            if let Some(output) = context.output(out_idx)
+                                && let Err(err) = output.set(row, val)
+                            {
+                                if let Ok(mut g) = persistent_instance.lock() {
+                                    *g = None;
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+
                     let mut scene_objs = 0usize;
                     let mut alert_count = 0usize;
                     let mut logs = Vec::new();
+                    let mut strategy_report = None;
                     if !scene_bytes.is_empty() {
                         let columnar = build_columnar(context, start, bar_count, slice_len);
-                        let decoded = decode_wasm_scene_commands_with_config(
+                        let mut decoded = decode_wasm_scene_commands_with_config(
                             &scene_bytes,
                             &columnar,
                             spec.strategy_config,
                         );
                         scene_objs = decoded.objects.len();
                         alert_count = decoded.alerts.len();
-                        logs = decoded.logs;
-                        apply_decoded_wasm_scene(
+                        logs = std::mem::take(&mut decoded.logs);
+                        strategy_report = decoded.strategy_report.take();
+                        if let Err(err) = apply_decoded_wasm_scene(
                             context,
-                            &scene_bytes,
-                            &columnar,
+                            decoded,
                             start,
                             write_from,
                             write_to,
-                            &keyed_scene_ids,
-                            spec.strategy_config,
-                        )?;
+                            &mut tx_state.keyed_scene_ids,
+                        ) {
+                            if let Ok(mut g) = persistent_instance.lock() {
+                                *g = None;
+                            }
+                            return Err(err);
+                        }
+                    }
+                    if let Err(err) =
+                        apply_static_spec_styles(context, dirty_start, dirty_end, bar_count, &spec)
+                    {
+                        if let Ok(mut g) = persistent_instance.lock() {
+                            *g = None;
+                        }
+                        return Err(err);
+                    }
+                    tx_state.generation = next_gen;
+                    tx_state.last_bar_count = bar_count;
+                    tx_state.memory_total_bytes = mem_total;
+                    tx_state.memory_prefix = mem_prefix;
+                    if let Some(state_slot) = context.state_mut::<WasmHostTransactionState>() {
+                        *state_slot = tx_state;
                     }
                     if let Some(sink) = &spec.telemetry_sink
                         && let Ok(mut t) = sink.lock()
@@ -1599,10 +1730,9 @@ impl CompiledWasmStudy {
                             scene_object_count: scene_objs,
                             alert_count,
                             logs,
-                            strategy_report: None,
+                            strategy_report,
                         });
                     }
-                    apply_static_spec_styles(context, dirty_start, dirty_end, bar_count, &spec)?;
                     return Ok(());
                 }
 
@@ -1719,8 +1849,7 @@ impl CompiledWasmStudy {
                     oi_bucket_total = samples.len();
                     align_open_interest_to_primary(&columnar.timestamps_unix_nanos, samples)
                 });
-                let prev_oi_total = last_oi_bucket_total
-                    .swap(oi_bucket_total, std::sync::atomic::Ordering::Relaxed);
+                tx_state.last_oi_bucket_total = oi_bucket_total;
                 let mut liq_bucket_total = 0usize;
                 let liquidations: Vec<WasmVenueLiquidationColumns> = if spec.include_liquidations {
                     let raw_venues = live_primary.map_or(
@@ -1732,8 +1861,7 @@ impl CompiledWasmStudy {
                 } else {
                     Vec::new()
                 };
-                let prev_liq_total = last_liq_bucket_total
-                    .swap(liq_bucket_total, std::sync::atomic::Ordering::Relaxed);
+                tx_state.last_liq_bucket_total = liq_bucket_total;
 
                 let extras = WasmExecutionExtras {
                     param_names: spec.param_identifiers.clone(),
@@ -1810,16 +1938,23 @@ impl CompiledWasmStudy {
                     }
                 }
                 if !result.scene_bytes.is_empty() {
-                    apply_decoded_wasm_scene(
-                        context,
+                    let decoded = decode_wasm_scene_commands_with_config(
                         &result.scene_bytes,
                         &columnar,
+                        spec.strategy_config,
+                    );
+                    apply_decoded_wasm_scene(
+                        context,
+                        decoded,
                         start,
                         write_from,
                         write_to,
-                        &keyed_scene_ids,
-                        spec.strategy_config,
+                        &mut tx_state.keyed_scene_ids,
                     )?;
+                }
+                apply_static_spec_styles(context, dirty_start, dirty_end, bar_count, &spec)?;
+                if let Some(state_slot) = context.state_mut::<WasmHostTransactionState>() {
+                    *state_slot = tx_state;
                 }
                 if let Some(sink) = &spec.telemetry_sink
                     && let Ok(mut guard) = sink.lock()
@@ -1835,10 +1970,10 @@ impl CompiledWasmStudy {
                         strategy_report: result.strategy_report,
                     });
                 }
-                apply_static_spec_styles(context, dirty_start, dirty_end, bar_count, &spec)?;
                 Ok(())
             },
         ))
+        .with_state(wasm_host_state_factory)
         .with_update_cadence(update_cadence);
         if optional_secondary_inputs {
             program = program.with_optional_secondary_inputs();
@@ -3437,7 +3572,7 @@ struct DecodedWasmScene {
     candles: Vec<(usize, bool, StudyCandleBar)>,
     alerts: Vec<StudyAlertEvent>,
     logs: Vec<WasmStudyLogEntry>,
-    strategy_commands: Vec<crate::strategy::StrategyCommand>,
+    strategy_report: Option<crate::strategy::StrategyReport>,
 }
 
 fn push_scene_object(
@@ -4025,6 +4160,7 @@ fn decode_wasm_scene_commands_with_config(
     let mut alerts: Vec<StudyAlertEvent> = Vec::new();
     let mut logs: Vec<WasmStudyLogEntry> = Vec::new();
     let mut strategy_commands: Vec<crate::strategy::StrategyCommand> = Vec::new();
+    let mut commands_truncated = false;
 
     while let Some(op) = cursor.u8() {
         let ok = match op {
@@ -4249,6 +4385,8 @@ fn decode_wasm_scene_commands_with_config(
                             qty,
                             limit_price: limit.is_finite().then_some(limit),
                         });
+                    } else {
+                        commands_truncated = true;
                     }
                     true
                 }
@@ -4270,6 +4408,8 @@ fn decode_wasm_scene_commands_with_config(
                             profit_price: tp.is_finite().then_some(tp),
                             loss_price: sl.is_finite().then_some(sl),
                         });
+                    } else {
+                        commands_truncated = true;
                     }
                     true
                 }
@@ -4282,6 +4422,8 @@ fn decode_wasm_scene_commands_with_config(
                             bar_index: bar_idx as usize,
                             id,
                         });
+                    } else {
+                        commands_truncated = true;
                     }
                     true
                 }
@@ -4293,6 +4435,110 @@ fn decode_wasm_scene_commands_with_config(
                         strategy_commands.push(crate::strategy::StrategyCommand::CloseAll {
                             bar_index: bar_idx as usize,
                         });
+                    } else {
+                        commands_truncated = true;
+                    }
+                    true
+                }
+                None => false,
+            },
+            OP_STRATEGY_ENTRY_EX => match (
+                cursor.u32(),
+                cursor.u8(),
+                cursor.f64(),
+                cursor.f64(),
+                cursor.f64(),
+                cursor.text(),
+                cursor.text(),
+            ) {
+                (
+                    Some(bar_idx),
+                    Some(dir),
+                    Some(qty),
+                    Some(limit),
+                    Some(stop),
+                    Some(id),
+                    Some(oca),
+                ) => {
+                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
+                        let direction = if dir == 0 {
+                            crate::strategy::StrategyDirection::Long
+                        } else {
+                            crate::strategy::StrategyDirection::Short
+                        };
+                        strategy_commands.push(crate::strategy::StrategyCommand::EntryOrder {
+                            bar_index: bar_idx as usize,
+                            id,
+                            direction,
+                            qty,
+                            limit_price: limit.is_finite().then_some(limit),
+                            stop_price: stop.is_finite().then_some(stop),
+                            oca_group: (!oca.is_empty()).then_some(oca),
+                        });
+                    } else {
+                        commands_truncated = true;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            OP_STRATEGY_EXIT_TRAILING => match (
+                cursor.u32(),
+                cursor.f64(),
+                cursor.f64(),
+                cursor.f64(),
+                cursor.f64(),
+                cursor.text(),
+                cursor.text(),
+            ) {
+                (
+                    Some(bar_idx),
+                    Some(tp),
+                    Some(sl),
+                    Some(trail_price),
+                    Some(trail_offset),
+                    Some(id),
+                    Some(from_entry),
+                ) => {
+                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
+                        strategy_commands.push(crate::strategy::StrategyCommand::ExitTrailing {
+                            bar_index: bar_idx as usize,
+                            id,
+                            from_entry,
+                            profit_price: tp.is_finite().then_some(tp),
+                            loss_price: sl.is_finite().then_some(sl),
+                            trail_price: trail_price.is_finite().then_some(trail_price),
+                            trail_offset: trail_offset.is_finite().then_some(trail_offset),
+                        });
+                    } else {
+                        commands_truncated = true;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            OP_STRATEGY_CANCEL => match (cursor.u32(), cursor.text()) {
+                (Some(bar_idx), Some(id)) => {
+                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
+                        strategy_commands.push(crate::strategy::StrategyCommand::Cancel {
+                            bar_index: bar_idx as usize,
+                            id,
+                        });
+                    } else {
+                        commands_truncated = true;
+                    }
+                    true
+                }
+                _ => false,
+            },
+            OP_STRATEGY_CANCEL_ALL => match cursor.u32() {
+                Some(bar_idx) => {
+                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
+                        strategy_commands.push(crate::strategy::StrategyCommand::CancelAll {
+                            bar_index: bar_idx as usize,
+                        });
+                    } else {
+                        commands_truncated = true;
                     }
                     true
                 }
@@ -4306,8 +4552,12 @@ fn decode_wasm_scene_commands_with_config(
     }
 
     // Auto-emit crisp chart entry/exit markers for strategy trades when room remains in scene.
-    if !strategy_commands.is_empty() {
-        let report = crate::strategy::evaluate_strategy(bars, &strategy_commands, strategy_config);
+    let strategy_report = if strategy_commands.is_empty() {
+        None
+    } else {
+        let mut report =
+            crate::strategy::evaluate_strategy(bars, &strategy_commands, strategy_config);
+        report.commands_truncated = commands_truncated;
         for trade in report.trades.iter().rev().take(128).rev() {
             if objects.len() + 2 > MAXIMUM_STUDY_SCENE_OBJECTS {
                 break;
@@ -4348,7 +4598,8 @@ fn decode_wasm_scene_commands_with_config(
             }));
             object_keys.push(None);
         }
-    }
+        Some(report)
+    };
 
     for table in tables.into_values() {
         if objects.len() < MAXIMUM_STUDY_SCENE_OBJECTS {
@@ -4368,7 +4619,7 @@ fn decode_wasm_scene_commands_with_config(
         candles,
         alerts,
         logs,
-        strategy_commands,
+        strategy_report,
     }
 }
 
@@ -4378,11 +4629,8 @@ fn reconcile_wasm_scene(
     object_keys: &[Option<u64>],
     deleted_keys: &[u64],
     line_fills: &[(usize, usize, StudyColor)],
-    keyed_ids: &Mutex<BTreeMap<u64, StudySceneObjectId>>,
+    keyed_map: &mut BTreeMap<u64, StudySceneObjectId>,
 ) -> Result<(), String> {
-    let mut keyed_map = keyed_ids
-        .lock()
-        .map_err(|_| "keyed scene id lock poisoned".to_string())?;
     for key in deleted_keys {
         if let Some(id) = keyed_map.remove(key) {
             let _ = scene.delete(id);
@@ -4452,15 +4700,12 @@ fn reconcile_wasm_scene(
 #[allow(clippy::too_many_arguments)]
 fn apply_decoded_wasm_scene(
     context: &mut StudyExecutionContext<'_>,
-    scene_bytes: &[u8],
-    bars: &StudySandboxColumnarBars,
+    decoded: DecodedWasmScene,
     slice_start: usize,
     write_from: usize,
     write_to: usize,
-    keyed_ids: &Mutex<BTreeMap<u64, StudySceneObjectId>>,
-    strategy_config: crate::strategy::StrategyConfig,
+    keyed_ids: &mut BTreeMap<u64, StudySceneObjectId>,
 ) -> Result<(), String> {
-    let decoded = decode_wasm_scene_commands_with_config(scene_bytes, bars, strategy_config);
     reconcile_wasm_scene(
         context.scene_mut(),
         decoded.objects,
@@ -4942,5 +5187,65 @@ mod tests {
         } else {
             panic!("expected Label shape at index 3");
         }
+    }
+
+    #[test]
+    fn incremental_wasm_host_transaction_rolls_back_memory_on_failure_and_restores() {
+        // Minimal WAT module exporting `aeris_study_on_bar` that increments an i32 counter in
+        // linear memory at offset 0 on each step and traps when close < 0.0.
+        let wat = r#"
+            (module
+              (memory (export "memory") 1)
+              (global $heap (mut i32) (i32.const 1024))
+              (func (export "aeris_study_abi_version") (result i32) (i32.const 1))
+              (func (export "aeris_study_alloc") (param $n i32) (result i32)
+                (local $p i32)
+                (local.set $p (global.get $heap))
+                (global.set $heap (i32.add (local.get $p) (local.get $n)))
+                (local.get $p))
+              (func (export "aeris_study_calculate") (param i32 i32 i32) (result i32) (i32.const 0))
+              (func (export "aeris_study_on_bar")
+                (param $idx i32) (param $flags i32)
+                (param $o f64) (param $h f64) (param $l f64) (param $c f64) (param $v f64)
+                (param $ts i64) (param $out i32) (param $cnt i32)
+                (result i32)
+                (local $n i32)
+                (if (f64.lt (local.get $c) (f64.const 0.0))
+                  (then (return (i32.const -1))))
+                (local.set $n (i32.add (i32.load (i32.const 0)) (i32.const 1)))
+                (i32.store (i32.const 0) (local.get $n))
+                (f64.store (local.get $out) (f64.convert_i32_s (local.get $n)))
+                (i32.const 0))
+            )
+        "#;
+        let limits = StudySandboxLimits::default();
+        let compiled = CompiledWasmStudy::from_bytes(wat.as_bytes(), limits).expect("compiles");
+        assert!(compiled.supports_incremental());
+
+        let meta = WasmStudyMeta::default();
+        let mut inst = compiled
+            .instantiate_incremental(&[], &[], &meta, limits)
+            .expect("instantiates");
+
+        // Step 1 succeeds: counter becomes 1.
+        let (v1, _) = inst
+            .step_bar(0, true, true, 10.0, 11.0, 9.0, 10.5, 1.0, 100, 1)
+            .expect("step 1");
+        assert_eq!(v1, vec![Some(1.0)]);
+        let (total, prefix) = inst.snapshot_memory_trimmed();
+
+        // Step 2 mutates linear memory to 2.
+        let (v2, _) = inst
+            .step_bar(1, true, true, 10.0, 11.0, 9.0, 10.5, 1.0, 200, 1)
+            .expect("step 2");
+        assert_eq!(v2, vec![Some(2.0)]);
+
+        // Host transaction rollback restores linear memory back to snapshot (counter = 1).
+        inst.restore_memory_trimmed(total, &prefix)
+            .expect("restores snapshot");
+        let (v3, _) = inst
+            .step_bar(1, true, true, 10.0, 11.0, 9.0, 10.5, 1.0, 200, 1)
+            .expect("step after rollback");
+        assert_eq!(v3, vec![Some(2.0)]);
     }
 }

@@ -368,6 +368,21 @@ pub(super) fn strategy_tester_drawer(
                     gpui_color(colors.danger)
                 };
 
+                let net_sub = if rep.open_profit.abs() >= 0.01 {
+                    format!(
+                        "{} (Open {})",
+                        format_money(rep.net_profit),
+                        format_money(rep.open_profit)
+                    )
+                } else {
+                    format_money(rep.net_profit)
+                };
+                let trades_sub = if rep.trades_truncated || rep.commands_truncated {
+                    format!("{} trades (truncated)", rep.total_trades)
+                } else {
+                    format!("{} trades", rep.total_trades)
+                };
+
                 let kpis = div()
                     .w_full()
                     .flex_none()
@@ -375,9 +390,9 @@ pub(super) fn strategy_tester_drawer(
                     .flex_wrap()
                     .gap_2()
                     .child(kpi_card(
-                        "Net Profit",
+                        "Net Profit (Closed)",
                         format!("{:+.2}%", rep.net_profit_pct),
-                        Some(format_money(rep.net_profit)),
+                        Some(net_sub),
                         net_color,
                         theme,
                     ))
@@ -401,7 +416,7 @@ pub(super) fn strategy_tester_drawer(
                     .child(kpi_card(
                         "Profit Factor",
                         pf_text,
-                        Some(format!("{} trades", rep.total_trades)),
+                        Some(trades_sub),
                         net_color,
                         theme,
                     ))
@@ -413,8 +428,8 @@ pub(super) fn strategy_tester_drawer(
                         theme,
                     ))
                     .child(kpi_card(
-                        "Sharpe Ratio",
-                        format!("{:.2}", rep.sharpe_ratio),
+                        "Sharpe / Sortino",
+                        format!("{:.2} / {:.2}", rep.sharpe_ratio, rep.sortino_ratio),
                         Some(format!("Avg W {}", format_money(rep.avg_win))),
                         gpui_color(colors.text_default),
                         theme,

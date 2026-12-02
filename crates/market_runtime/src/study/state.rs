@@ -205,6 +205,13 @@ impl NativeStudyProgram {
         }
     }
 
+    /// Attaches a transactional state factory to an existing program (including dynamic programs).
+    #[must_use]
+    pub const fn with_state(mut self, factory: NativeStudyStateFactory) -> Self {
+        self.state_factory = Some(factory);
+        self
+    }
+
     /// Attaches an optional intrabar-persistent state factory (Pine `varip` equivalent).
     #[must_use]
     pub const fn with_intrabar_state(mut self, factory: NativeStudyStateFactory) -> Self {

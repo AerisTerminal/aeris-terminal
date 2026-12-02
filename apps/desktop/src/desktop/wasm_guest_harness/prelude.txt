@@ -86,6 +86,10 @@ const OP_FILL_COLOR: u8 = 22;
 const OP_PLOT_CANDLE: u8 = 23;
 const OP_KEYED_PREFIX: u8 = 24;
 const OP_DELETE_KEYED: u8 = 25;
+const OP_STRATEGY_ENTRY_EX: u8 = 26;
+const OP_STRATEGY_EXIT_TRAILING: u8 = 27;
+const OP_STRATEGY_CANCEL: u8 = 28;
+const OP_STRATEGY_CANCEL_ALL: u8 = 29;
 
 #[allow(dead_code)]
 pub const LABEL_UP: u8 = 0;
@@ -1073,6 +1077,102 @@ pub mod strategy {
             && buf.len() + 5 <= MAX_SCENE_BYTES
         {
             buf.push(OP_STRATEGY_CLOSE_ALL);
+            buf.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+
+    /// Extended entry supporting limit, stop, stop-limit, resting orders, and OCA groups.
+    pub fn entry_order(
+        bar_index: usize,
+        id: &str,
+        is_long: bool,
+        qty: f64,
+        limit_price: f64,
+        stop_price: f64,
+        oca_group: &str,
+    ) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        let id_b = id.as_bytes();
+        let id_len = id_b.len().min(64);
+        let oca_b = oca_group.as_bytes();
+        let oca_len = oca_b.len().min(64);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 34 + id_len + oca_len <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_ENTRY_EX);
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.push(if is_long { 0 } else { 1 });
+            buf.extend_from_slice(&qty.to_le_bytes());
+            buf.extend_from_slice(&limit_price.to_le_bytes());
+            buf.extend_from_slice(&stop_price.to_le_bytes());
+            buf.extend_from_slice(&(id_len as u16).to_le_bytes());
+            buf.extend_from_slice(&id_b[..id_len]);
+            buf.extend_from_slice(&(oca_len as u16).to_le_bytes());
+            buf.extend_from_slice(&oca_b[..oca_len]);
+        }
+    }
+
+    /// Extended exit supporting trailing stops (`trail_price` activation, `trail_offset` distance).
+    pub fn exit_trailing(
+        bar_index: usize,
+        id: &str,
+        from_entry: &str,
+        profit_price: f64,
+        loss_price: f64,
+        trail_price: f64,
+        trail_offset: f64,
+    ) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        let id_b = id.as_bytes();
+        let id_len = id_b.len().min(64);
+        let from_b = from_entry.as_bytes();
+        let from_len = from_b.len().min(64);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 41 + id_len + from_len <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_EXIT_TRAILING);
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&profit_price.to_le_bytes());
+            buf.extend_from_slice(&loss_price.to_le_bytes());
+            buf.extend_from_slice(&trail_price.to_le_bytes());
+            buf.extend_from_slice(&trail_offset.to_le_bytes());
+            buf.extend_from_slice(&(id_len as u16).to_le_bytes());
+            buf.extend_from_slice(&id_b[..id_len]);
+            buf.extend_from_slice(&(from_len as u16).to_le_bytes());
+            buf.extend_from_slice(&from_b[..from_len]);
+        }
+    }
+
+    /// Cancels a resting pending order by identifier.
+    pub fn cancel(bar_index: usize, id: &str) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        let bytes = id.as_bytes();
+        let len = bytes.len().min(64);
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 7 + len <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_CANCEL);
+            buf.extend_from_slice(&idx.to_le_bytes());
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&bytes[..len]);
+        }
+    }
+
+    /// Cancels all resting pending orders.
+    pub fn cancel_all(bar_index: usize) {
+        let Ok(idx) = u32::try_from(bar_index) else {
+            return;
+        };
+        if let Ok(mut buf) = SCENE_BUF.lock()
+            && buf.len() + 5 <= MAX_SCENE_BYTES
+        {
+            buf.push(OP_STRATEGY_CANCEL_ALL);
             buf.extend_from_slice(&idx.to_le_bytes());
         }
     }
@@ -2310,6 +2410,222 @@ pub mod ta {
             }
         }
         (vwap_v, upper, lower)
+    }
+
+    /// O(1)-per-bar incremental SMA state for streaming `on_bar` studies and inner loops.
+    #[derive(Clone, Debug)]
+    pub struct SmaState {
+        period: usize,
+        ring: Vec<f64>,
+        cursor: usize,
+        filled: usize,
+        sum: f64,
+        bad: usize,
+    }
+
+    impl SmaState {
+        pub fn new(period: usize) -> Self {
+            let p = period.max(1);
+            Self {
+                period: p,
+                ring: vec![0.0; p],
+                cursor: 0,
+                filled: 0,
+                sum: 0.0,
+                bad: 0,
+            }
+        }
+
+        pub fn next(&mut self, value: f64) -> f64 {
+            if self.filled == self.period {
+                let old = self.ring[self.cursor];
+                if old.is_finite() {
+                    self.sum -= old;
+                } else {
+                    self.bad = self.bad.saturating_sub(1);
+                }
+            } else {
+                self.filled += 1;
+            }
+            self.ring[self.cursor] = value;
+            self.cursor = (self.cursor + 1) % self.period;
+            if value.is_finite() {
+                self.sum += value;
+            } else {
+                self.bad += 1;
+            }
+            if self.filled == self.period && self.bad == 0 {
+                self.sum / (self.period as f64)
+            } else {
+                f64::NAN
+            }
+        }
+    }
+
+    /// O(1)-per-bar incremental EMA state.
+    #[derive(Clone, Debug)]
+    pub struct EmaState {
+        period: usize,
+        alpha: f64,
+        prev: f64,
+        seed_sum: f64,
+        seed_cnt: usize,
+    }
+
+    impl EmaState {
+        pub fn new(period: usize) -> Self {
+            let p = period.max(1);
+            Self {
+                period: p,
+                alpha: 2.0 / ((p as f64) + 1.0),
+                prev: f64::NAN,
+                seed_sum: 0.0,
+                seed_cnt: 0,
+            }
+        }
+
+        pub fn next(&mut self, value: f64) -> f64 {
+            if !value.is_finite() {
+                return self.prev;
+            }
+            if !self.prev.is_finite() {
+                self.seed_sum += value;
+                self.seed_cnt += 1;
+                if self.seed_cnt == self.period {
+                    self.prev = self.seed_sum / (self.period as f64);
+                    self.prev
+                } else {
+                    f64::NAN
+                }
+            } else {
+                self.prev = self.alpha * value + (1.0 - self.alpha) * self.prev;
+                self.prev
+            }
+        }
+    }
+
+    /// O(1)-per-bar incremental Wilder's RMA state.
+    #[derive(Clone, Debug)]
+    pub struct RmaState {
+        period: usize,
+        alpha: f64,
+        prev: f64,
+        seed_sum: f64,
+        seed_cnt: usize,
+    }
+
+    impl RmaState {
+        pub fn new(period: usize) -> Self {
+            let p = period.max(1);
+            Self {
+                period: p,
+                alpha: 1.0 / (p as f64),
+                prev: f64::NAN,
+                seed_sum: 0.0,
+                seed_cnt: 0,
+            }
+        }
+
+        pub fn next(&mut self, value: f64) -> f64 {
+            if !value.is_finite() {
+                return self.prev;
+            }
+            if !self.prev.is_finite() {
+                self.seed_sum += value;
+                self.seed_cnt += 1;
+                if self.seed_cnt == self.period {
+                    self.prev = self.seed_sum / (self.period as f64);
+                    self.prev
+                } else {
+                    f64::NAN
+                }
+            } else {
+                self.prev = self.alpha * value + (1.0 - self.alpha) * self.prev;
+                self.prev
+            }
+        }
+    }
+
+    /// O(1)-per-bar incremental Wilder's RSI state.
+    #[derive(Clone, Debug)]
+    pub struct RsiState {
+        avg_gain: RmaState,
+        avg_loss: RmaState,
+        prev_src: f64,
+    }
+
+    impl RsiState {
+        pub fn new(period: usize) -> Self {
+            Self {
+                avg_gain: RmaState::new(period),
+                avg_loss: RmaState::new(period),
+                prev_src: f64::NAN,
+            }
+        }
+
+        pub fn next(&mut self, value: f64) -> f64 {
+            if !value.is_finite() {
+                return f64::NAN;
+            }
+            if !self.prev_src.is_finite() {
+                self.prev_src = value;
+                return f64::NAN;
+            }
+            let diff = value - self.prev_src;
+            self.prev_src = value;
+            let gain = if diff > 0.0 { diff } else { 0.0 };
+            let loss = if diff < 0.0 { -diff } else { 0.0 };
+            let ag = self.avg_gain.next(gain);
+            let al = self.avg_loss.next(loss);
+            if !ag.is_finite() || !al.is_finite() {
+                return f64::NAN;
+            }
+            if al == 0.0 {
+                if ag == 0.0 { 50.0 } else { 100.0 }
+            } else {
+                let rs = ag / al;
+                100.0 - (100.0 / (1.0 + rs))
+            }
+        }
+    }
+
+    /// Lazy call-site-memoized `Vec<f64>` series wrapper avoiding redundant `O(n)` recomputation
+    /// when a script calls `ta::*` multiple times over the same input slice and parameters.
+    #[derive(Clone, Debug, Default)]
+    pub struct SeriesMemo {
+        cache: std::collections::BTreeMap<(u8, usize, usize), Vec<f64>>,
+    }
+
+    impl SeriesMemo {
+        pub fn new() -> Self {
+            Self {
+                cache: std::collections::BTreeMap::new(),
+            }
+        }
+
+        pub fn sma(&mut self, slot: usize, src: &[f64], period: usize) -> &[f64] {
+            self.cache
+                .entry((1, slot, period))
+                .or_insert_with(|| sma(src, period))
+        }
+
+        pub fn ema(&mut self, slot: usize, src: &[f64], period: usize) -> &[f64] {
+            self.cache
+                .entry((2, slot, period))
+                .or_insert_with(|| ema(src, period))
+        }
+
+        pub fn rma(&mut self, slot: usize, src: &[f64], period: usize) -> &[f64] {
+            self.cache
+                .entry((3, slot, period))
+                .or_insert_with(|| rma(src, period))
+        }
+
+        pub fn rsi(&mut self, slot: usize, src: &[f64], period: usize) -> &[f64] {
+            self.cache
+                .entry((4, slot, period))
+                .or_insert_with(|| rsi(src, period))
+        }
     }
 }
 

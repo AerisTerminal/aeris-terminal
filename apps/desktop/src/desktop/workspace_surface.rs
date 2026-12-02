@@ -199,6 +199,10 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         studies: init.studies,
         study_retry: StudyRetryTimer::default(),
         indicator_settings_dialog: None,
+        cached_user_scripts: Vec::new(),
+        cached_study_value_formats: BTreeMap::new(),
+        cached_study_candle_panes: BTreeMap::new(),
+        cached_study_candle_titles: BTreeMap::new(),
         chrome_focus: init.chrome_focus,
         provider: init.startup.provider,
         product: init.startup.product,
@@ -1514,6 +1518,7 @@ impl WorkspaceSurface {
                 self.scrolls.indicator.set_offset(point(px(0.0), px(0.0)));
                 self.indicator_input
                     .update(cx, |input, input_cx| input.focus(window, input_cx));
+                self.refresh_user_scripts_cache(cx);
             }
             ChromeOverlay::QuickTimeframe => {
                 self.timeframe_input
@@ -3450,17 +3455,14 @@ impl WorkspaceSurface {
             .read(cx)
             .study_visible(snapshot.study_id.get())
             .is_none();
-        let value_format = if is_new_study_on_chart
-            && !snapshot.study_identifier.starts_with("builtin.")
-            && let Ok(root) = aeris_platform_runtime::active_data_root()
-        {
-            Some(
-                super::study_editor_store::StudyProjectStore::new(root.path())
-                    .load_study_value_format(&snapshot.study_identifier),
-            )
-        } else {
-            None
-        };
+        let value_format =
+            if is_new_study_on_chart && !snapshot.study_identifier.starts_with("builtin.") {
+                self.cached_study_value_formats
+                    .get(&snapshot.study_identifier)
+                    .copied()
+            } else {
+                None
+            };
         let visible = chart
             .read(cx)
             .study_visible(snapshot.study_id.get())
@@ -3661,32 +3663,12 @@ impl WorkspaceSurface {
             .studies
             .retained_outputs()
             .find(|snap| snap.study_id == overlay.study_id);
-        let fallback_spec = if retained_output.is_none()
-            && !candles.is_empty()
-            && !overlay.study_identifier.starts_with("builtin.")
-        {
-            aeris_platform_runtime::active_data_root()
-                .ok()
-                .and_then(|root| {
-                    let (lib, _) = super::study_editor_store::StudyProjectStore::new(root.path())
-                        .load_library();
-                    lib.get(&overlay.study_identifier).map(|proj| {
-                        let source = proj.last_good_source.as_deref().unwrap_or(&proj.source);
-                        super::study_editor_store::parse_study_source_spec(
-                            source,
-                            &proj.manifest.name,
-                        )
-                    })
-                })
-        } else {
-            None
-        };
         let candle_pane = retained_output
             .map(|snap| chart_study_pane(snap.output.pane))
             .or_else(|| {
-                fallback_spec
-                    .as_ref()
-                    .map(|spec| chart_study_pane(spec.pane))
+                self.cached_study_candle_panes
+                    .get(&overlay.study_identifier)
+                    .copied()
             })
             .unwrap_or(aeris_chart_integration::ChartStudyPaneTarget::Price);
         let candle_scale = retained_output.map_or(
@@ -3697,19 +3679,9 @@ impl WorkspaceSurface {
             .map(|snap| snap.output.title.clone())
             .filter(|title| !title.is_empty())
             .or_else(|| {
-                fallback_spec.as_ref().and_then(|spec| {
-                    spec.short_title
-                        .as_deref()
-                        .or(spec.declared_title.as_deref())
-                        .filter(|t| !t.trim().is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            spec.outputs
-                                .first()
-                                .map(|out| out.title.clone())
-                                .filter(|t| !t.trim().is_empty())
-                        })
-                })
+                self.cached_study_candle_titles
+                    .get(&overlay.study_identifier)
+                    .cloned()
             })
             .unwrap_or_else(|| overlay.study_identifier.clone());
         let candle_generation = if candles.is_empty() {
@@ -4862,12 +4834,9 @@ impl WorkspaceSurface {
                 .any(|value| chart_chrome::indicator_search_key(value).contains(&query_key))
             })
             .map(IndicatorMenuEntry::Builtin);
-        let user_scripts = aeris_platform_runtime::active_data_root()
-            .ok()
-            .into_iter()
-            .flat_map(|root| {
-                super::study_editor_store::StudyProjectStore::new(root.path()).list_menu_scripts()
-            })
+        let user_scripts = self
+            .cached_user_scripts
+            .iter()
             .filter(|manifest| {
                 chart_chrome::indicator_search_key(&manifest.name).contains(&query_key)
                     || chart_chrome::indicator_search_key(&manifest.identifier).contains(&query_key)
@@ -4876,8 +4845,8 @@ impl WorkspaceSurface {
                     })
             })
             .map(|manifest| IndicatorMenuEntry::UserScript {
-                identifier: manifest.identifier,
-                name: manifest.name,
+                identifier: manifest.identifier.clone(),
+                name: manifest.name.clone(),
                 favorite: manifest.favorite,
             });
         let favorites = self.chart_chrome.indicator_favorites;
@@ -4888,6 +4857,27 @@ impl WorkspaceSurface {
             .collect();
         entries.sort_by_key(|entry| entry.group(favorites));
         entries
+    }
+
+    pub(super) fn refresh_user_scripts_cache(&self, cx: &mut Context<Self>) {
+        let Ok(root) = aeris_platform_runtime::active_data_root() else {
+            return;
+        };
+        let root_path = root.path().to_path_buf();
+        cx.spawn(async move |surface, cx| {
+            let scripts = cx
+                .background_executor()
+                .spawn(async move {
+                    super::study_editor_store::StudyProjectStore::new(&root_path)
+                        .list_menu_scripts()
+                })
+                .await;
+            drop(surface.update(cx, |app, app_cx| {
+                app.cached_user_scripts = scripts;
+                app_cx.notify();
+            }));
+        })
+        .detach();
     }
 
     pub(super) fn add_indicator_menu_entry(
@@ -4909,74 +4899,160 @@ impl WorkspaceSurface {
         }
     }
 
-    pub(super) fn toggle_user_script_favorite(identifier: &str, cx: &mut Context<Self>) {
-        if let Ok(root) = aeris_platform_runtime::active_data_root() {
-            let store = super::study_editor_store::StudyProjectStore::new(root.path());
-            drop(store.toggle_favorite(identifier));
-            cx.notify();
+    pub(super) fn toggle_user_script_favorite(&mut self, identifier: &str, cx: &mut Context<Self>) {
+        if let Some(manifest) = self
+            .cached_user_scripts
+            .iter_mut()
+            .find(|m| m.identifier == identifier)
+        {
+            manifest.favorite = !manifest.favorite;
         }
+        cx.notify();
+
+        let Ok(root) = aeris_platform_runtime::active_data_root() else {
+            return;
+        };
+        let root_path = root.path().to_path_buf();
+        let id_owned = identifier.to_string();
+        cx.spawn(async move |surface, cx| {
+            let scripts = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = super::study_editor_store::StudyProjectStore::new(&root_path);
+                    drop(store.toggle_favorite(&id_owned));
+                    store.list_menu_scripts()
+                })
+                .await;
+            drop(surface.update(cx, |app, app_cx| {
+                app.cached_user_scripts = scripts;
+                app_cx.notify();
+            }));
+        })
+        .detach();
     }
 
     fn add_user_script_from_menu(&mut self, identifier: &str, cx: &mut Context<Self>) -> bool {
         let Ok(root) = aeris_platform_runtime::active_data_root() else {
             return false;
         };
-        let store = super::study_editor_store::StudyProjectStore::new(root.path());
-        let (library, _) = store.load_library();
-        let Some(project) = library.get(identifier) else {
-            return false;
-        };
-        let source = project.source.clone();
-        let revision = project.manifest.implementation_revision;
-        let spec =
-            super::study_editor_store::parse_study_source_spec(&source, &project.manifest.name);
-        let source_sha = super::study_editor_store::source_sha256_hex(&source);
-
-        if project.manifest.last_good_source_sha256.as_deref() == Some(source_sha.as_str())
-            && let Ok(Some(wasm_bytes)) = store.load_last_good_wasm(identifier)
-            && let Ok(compiled) = aeris_study_sdk::wasm_runtime::CompiledWasmStudy::from_bytes(
-                &wasm_bytes,
-                aeris_study_sdk::sandbox::StudySandboxLimits::default(),
-            )
-        {
-            drop(self.attach_compiled_wasm_study_to_chart(
-                identifier, revision, &spec, compiled, None, cx,
-            ));
-            return true;
-        }
-
+        let root_path = root.path().to_path_buf();
         let id_owned = identifier.to_string();
-        let store_bg = store;
+        let id_for_attach = id_owned.clone();
         cx.spawn(async move |surface, cx| {
-            let result = cx
+            enum MenuBuildOutcome {
+                Ready {
+                    revision: u32,
+                    spec: super::study_editor_store::ParsedStudySpec,
+                    compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
+                },
+                MissingProject,
+                NeedsBuild,
+            }
+            let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    super::study_editor_store::compile_study_source_to_wasm_with_store(
+                    let store = super::study_editor_store::StudyProjectStore::new(&root_path);
+                    let (library, _) = store.load_library();
+                    let Some(project) = library.get(&id_owned) else {
+                        return MenuBuildOutcome::MissingProject;
+                    };
+                    let source = project.source.clone();
+                    let revision = project.manifest.implementation_revision;
+                    let spec = super::study_editor_store::parse_study_source_spec(
                         &source,
-                        Some(&store_bg),
-                    )
+                        &project.manifest.name,
+                    );
+                    let source_sha = super::study_editor_store::source_sha256_hex(&source);
+
+                    if project.manifest.last_good_source_sha256.as_deref()
+                        == Some(source_sha.as_str())
+                        && let Ok(Some(wasm_bytes)) = store.load_last_good_wasm(&id_owned)
+                        && let Ok(compiled) =
+                            aeris_study_sdk::wasm_runtime::CompiledWasmStudy::from_bytes(
+                                &wasm_bytes,
+                                aeris_study_sdk::sandbox::StudySandboxLimits::default(),
+                            )
+                    {
+                        return MenuBuildOutcome::Ready {
+                            revision,
+                            spec,
+                            compiled,
+                        };
+                    }
+
+                    match super::study_editor_store::compile_study_source_to_wasm_with_store(
+                        &source,
+                        Some(&store),
+                    ) {
+                        Ok(artifact) => {
+                            drop(store.save_last_good_wasm(
+                                &id_owned,
+                                &artifact.source_sha256,
+                                &artifact.toolchain_identity,
+                                &artifact.wasm_bytes,
+                            ));
+                            let mut updated_lib = library;
+                            if updated_lib
+                                .record_build_success(
+                                    &id_owned,
+                                    artifact.source_sha256,
+                                    artifact.artifact_sha256,
+                                )
+                                .is_ok()
+                                && let Some(proj) = updated_lib.get(&id_owned)
+                            {
+                                drop(store.save_project(proj));
+                            }
+                            MenuBuildOutcome::Ready {
+                                revision: updated_lib
+                                    .get(&id_owned)
+                                    .map_or(revision, |p| p.manifest.implementation_revision),
+                                spec,
+                                compiled: artifact.compiled,
+                            }
+                        }
+                        Err(_) => MenuBuildOutcome::NeedsBuild,
+                    }
                 })
                 .await;
-            drop(surface.update(cx, |app, app_cx| {
-                if let Ok(artifact) = result {
-                    if let Ok(root) = aeris_platform_runtime::active_data_root() {
-                        let st = super::study_editor_store::StudyProjectStore::new(root.path());
-                        drop(st.save_last_good_wasm(
-                            &id_owned,
-                            &artifact.source_sha256,
-                            &artifact.toolchain_identity,
-                            &artifact.wasm_bytes,
-                        ));
+
+            drop(surface.update(cx, |app, app_cx| match outcome {
+                MenuBuildOutcome::Ready {
+                    revision,
+                    spec,
+                    compiled,
+                } => {
+                    app.cached_study_value_formats
+                        .insert(id_for_attach.clone(), spec.value_format);
+                    app.cached_study_candle_panes
+                        .insert(id_for_attach.clone(), chart_study_pane(spec.pane));
+                    if let Some(title) = spec
+                        .short_title
+                        .as_deref()
+                        .or(spec.declared_title.as_deref())
+                        .filter(|t| !t.trim().is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            spec.outputs
+                                .first()
+                                .map(|out| out.title.clone())
+                                .filter(|t| !t.trim().is_empty())
+                        })
+                    {
+                        app.cached_study_candle_titles
+                            .insert(id_for_attach.clone(), title);
                     }
                     drop(app.attach_compiled_wasm_study_to_chart(
-                        &id_owned,
+                        &id_for_attach,
                         revision,
                         &spec,
-                        artifact.compiled,
+                        compiled,
                         None,
                         app_cx,
                     ));
-                } else {
+                }
+                MenuBuildOutcome::MissingProject => {}
+                MenuBuildOutcome::NeedsBuild => {
                     Self::post_indicator_failure(
                         "user_script",
                         "Script build required",
@@ -6889,6 +6965,26 @@ impl WorkspaceSurface {
         let status = match self.current_runtime_series() {
             Err(error) => format!("Chart not ready: {error}"),
             Ok(series) => {
+                self.cached_study_value_formats
+                    .insert(identifier.to_owned(), spec.value_format);
+                self.cached_study_candle_panes
+                    .insert(identifier.to_owned(), chart_study_pane(spec.pane));
+                if let Some(title) = spec
+                    .short_title
+                    .as_deref()
+                    .or(spec.declared_title.as_deref())
+                    .filter(|t| !t.trim().is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        spec.outputs
+                            .first()
+                            .map(|out| out.title.clone())
+                            .filter(|t| !t.trim().is_empty())
+                    })
+                {
+                    self.cached_study_candle_titles
+                        .insert(identifier.to_owned(), title);
+                }
                 let registration =
                     super::study_editor_store::build_wasm_study_registration_with_telemetry(
                         identifier,

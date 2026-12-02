@@ -106,8 +106,8 @@ fn indicator_menu_row(
                 .debug_selector(|| "indicator_favorite_star".into())
                 .on_click(move |_, _, cx| {
                     if let Some(script_id) = &script_id_for_star {
-                        star_app.update(cx, |_, app_cx| {
-                            WorkspaceSurface::toggle_user_script_favorite(script_id, app_cx);
+                        star_app.update(cx, |surface, app_cx| {
+                            surface.toggle_user_script_favorite(script_id, app_cx);
                         });
                     } else if let Some(identifier) = static_identifier {
                         star_app.update(cx, |_, app_cx| {

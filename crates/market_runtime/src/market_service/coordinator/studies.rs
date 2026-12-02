@@ -579,6 +579,31 @@ impl Coordinator<'_> {
                     &mut market_ready,
                 )
             }
+            StudyChange::FlushThrottled(now) => {
+                let mut market_ready = |input: &StudyMarketInput| {
+                    study_market_series_live_ready(engine, series_live, input)
+                };
+                studies.flush_due_throttled_studies_with_live(
+                    engine,
+                    now,
+                    &mut live_market,
+                    Some(&mut market_ready),
+                )
+            }
+        }
+    }
+
+    pub(in super::super) fn flush_throttled_studies(&mut self) {
+        let now = std::time::Instant::now();
+        match self.execute_study_change(StudyChange::FlushThrottled(now)) {
+            Ok(batch) => {
+                if !batch.executed.is_empty() {
+                    self.publish_study_outputs(&batch.executed);
+                }
+            }
+            Err(error) => {
+                diagnostic!("Aeris throttled study flush failed: {error}");
+            }
         }
     }
 

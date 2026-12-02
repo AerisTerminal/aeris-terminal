@@ -459,6 +459,15 @@ impl<M: InputModeKind> InputBaseState<M> {
         Some((layout.cursor_bounds?, layout.line_height))
     }
 
+    #[doc(hidden)]
+    pub fn byte_offset_for_position(&self, position: Point<Pixels>) -> Option<usize> {
+        let bounds = self.last_bounds.as_ref()?;
+        if !bounds.contains(&position) {
+            return None;
+        }
+        Some(self.index_for_mouse_position(position).0)
+    }
+
     pub fn input_bounds(&self) -> Bounds<Pixels> {
         self.input_bounds
     }

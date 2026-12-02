@@ -73,6 +73,7 @@ impl TimerKey {
     const TRADE_TAPE: u8 = 8;
     const CONTROL_RETRY: u8 = 16;
     const CATALOG_DEADLINE: u8 = 32;
+    const STUDY_THROTTLE: u8 = 64;
 
     fn contains(self, timer: u8) -> bool {
         self.0 & timer != 0
@@ -87,6 +88,7 @@ pub(super) enum StudyChange<'a> {
     Bar(&'a BarSeriesKey, i64),
     History(&'a BarSeriesKey, i64, i64),
     NonBar(StudyNonBarChange<'a>),
+    FlushThrottled(Instant),
 }
 
 pub(super) fn spawn_coordinator(
@@ -265,6 +267,9 @@ fn coordinator_turn(
     }
     if due.contains(TimerKey::CATALOG_DEADLINE) {
         coordinator.expire_catalog_commands();
+    }
+    if due.contains(TimerKey::STUDY_THROTTLE) {
+        coordinator.flush_throttled_studies();
     }
     if active || due.contains(TimerKey::CONTROL_RETRY) {
         coordinator.resolve_trading_routes();
@@ -700,6 +705,9 @@ impl Coordinator<'_> {
         }
         if let Some(at) = self.command_fences.next_deadline() {
             deadlines.entry(at).or_default().0 |= TimerKey::CATALOG_DEADLINE;
+        }
+        if let Some(at) = self.studies.next_throttle_flush_deadline() {
+            deadlines.entry(at).or_default().0 |= TimerKey::STUDY_THROTTLE;
         }
         for (series, live) in self.series.iter() {
             if !live.connected || !live.history_ready() {

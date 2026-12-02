@@ -87,12 +87,98 @@ pub struct StudyRequestContext {
     pub gaps: StudyMtfGapPolicy,
 }
 
-/// Fixed duration in nanoseconds for deterministic clock-based `BarPeriod` values.
-fn fixed_period_nanos(period: BarPeriod) -> Option<i64> {
-    match period {
-        BarPeriod::Time { seconds } => i64::from(seconds).checked_mul(1_000_000_000),
-        _ => None,
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const SECONDS_PER_DAY: i64 = 86_400;
+const NANOS_PER_DAY: i64 = SECONDS_PER_DAY * NANOS_PER_SECOND;
+
+/// Converts days since Unix epoch (1970-01-01) to Gregorian `(year, month 1..=12, day 1..=31)`
+/// using Howard Hinnant's civil-from-days algorithm.
+#[allow(clippy::cast_possible_truncation)] // `m` is in `1..=12` and `d` is in `1..=31` by construction.
+const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097).cast_unsigned(); // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
+}
+
+/// Converts Gregorian `(year, month 1..=12, day 1..=31)` to days since Unix epoch (1970-01-01).
+const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400).cast_unsigned(); // [0, 399]
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe.cast_signed() - 719_468
+}
+
+const fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 30,
     }
+}
+
+/// Advances a UTC Unix-nanosecond timestamp by `months` calendar months, clamping the day of month
+/// to the target month's length and preserving time-of-day nanoseconds.
+fn add_utc_months_nanos(open_ns: i64, months: u32) -> Option<i64> {
+    let days = open_ns.div_euclid(NANOS_PER_DAY);
+    let time_of_day = open_ns.rem_euclid(NANOS_PER_DAY);
+    let (year, month, day) = civil_from_days(days);
+    let zero_based_month = i64::from(month - 1).checked_add(i64::from(months))?;
+    let next_year = year.checked_add(zero_based_month.div_euclid(12))?;
+    let next_month = u32::try_from(zero_based_month.rem_euclid(12) + 1).ok()?;
+    let next_day = day.min(days_in_month(next_year, next_month));
+    let next_days = days_from_civil(next_year, next_month, next_day);
+    next_days
+        .checked_mul(NANOS_PER_DAY)?
+        .checked_add(time_of_day)
+}
+
+/// Returns the deterministic close boundary (in Unix nanoseconds) for an HTF bar starting at
+/// `open_ns` with the given `period`.
+///
+/// For calendar periods (`Session`, `Week`, `Month`), uses the nominal calendar span clamped to
+/// `next_open_ns` when the subsequent bar is present, so a mid-period bar is never exposed before
+/// it closes even when `next_open_ns` is absent or `!htf.forming()`.
+fn estimated_bar_close_nanos(
+    open_ns: i64,
+    period: BarPeriod,
+    next_open_ns: Option<i64>,
+) -> Option<i64> {
+    let nominal = match period {
+        BarPeriod::Time { seconds } => {
+            let dur = i64::from(seconds).checked_mul(NANOS_PER_SECOND)?;
+            open_ns.checked_add(dur)?
+        }
+        BarPeriod::Session { days } => {
+            let dur = i64::from(days.max(1)).checked_mul(NANOS_PER_DAY)?;
+            open_ns.checked_add(dur)?
+        }
+        BarPeriod::Week { weeks } => {
+            let dur = i64::from(weeks.max(1))
+                .checked_mul(7)?
+                .checked_mul(NANOS_PER_DAY)?;
+            open_ns.checked_add(dur)?
+        }
+        BarPeriod::Month { months } => add_utc_months_nanos(open_ns, months.max(1))?,
+        BarPeriod::Tick { .. } => return next_open_ns,
+    };
+    Some(match next_open_ns {
+        Some(next) if next > open_ns => nominal.min(next),
+        _ => nominal,
+    })
 }
 
 fn resolve_htf_index_at(
@@ -111,11 +197,15 @@ fn resolve_htf_index_at(
     if confirmation == StudyMtfConfirmation::ConfirmedOnly {
         let is_forming_tail = candidate + 1 == bars.len() && htf.forming();
         let bar = bars.get(candidate)?;
-        let still_open_by_clock = fixed_period_nanos(htf.series().period).is_some_and(|dur| {
-            bar.exchange_timestamp_unix_nanos
-                .checked_add(dur)
-                .is_some_and(|close_ns| close_ns > primary_timestamp_unix_nanos)
-        });
+        let next_open_ns = bars
+            .get(candidate + 1)
+            .map(|next| next.exchange_timestamp_unix_nanos);
+        let still_open_by_clock = estimated_bar_close_nanos(
+            bar.exchange_timestamp_unix_nanos,
+            htf.series().period,
+            next_open_ns,
+        )
+        .is_some_and(|close_ns| close_ns > primary_timestamp_unix_nanos);
         if is_forming_tail || still_open_by_clock {
             candidate = candidate.checked_sub(1)?;
         }

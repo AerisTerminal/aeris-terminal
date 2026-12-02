@@ -101,10 +101,33 @@ struct StudyNode {
     program: Option<NativeStudyProgram>,
     state: Option<NativeStudyState>,
     state_bytes: usize,
+    /// Pending `var` state computed on the currently forming bar (`(forming_bar_ts, state, bytes)`).
+    ///
+    /// While the same bar is forming, `var` (`state`) rolls back to the last confirmed bar on
+    /// every intrabar tick, whereas `varip` (`intrabar_state`) advances every tick. If a newer
+    /// bar opens without an explicit `forming = false` wave for the prior bar, this snapshot is
+    /// promoted to `state` when the new bar's dirty range begins strictly after `forming_bar_ts`.
+    pending_forming_state: Option<(i64, NativeStudyState, usize)>,
     intrabar_state: Option<NativeStudyState>,
     intrabar_state_bytes: usize,
     last_live_bar_marker: Option<(usize, i64)>,
     last_live_exec_at: Option<std::time::Instant>,
+    /// Coalesced dirty range suppressed by `ThrottledMs`, flushed when `deferred_throttle_due_at`
+    /// elapses so quiet markets never stay stale after a throttled burst.
+    deferred_throttle_range: Option<StudyDirtyRange>,
+    deferred_throttle_due_at: Option<std::time::Instant>,
+}
+
+impl StudyNode {
+    fn total_state_bytes(&self) -> usize {
+        self.state_bytes
+            .saturating_add(self.intrabar_state_bytes)
+            .saturating_add(
+                self.pending_forming_state
+                    .as_ref()
+                    .map_or(0, |(_, _, bytes)| *bytes),
+            )
+    }
 }
 
 fn effective_update_cadence(node: &StudyNode) -> StudyUpdateCadence {
@@ -176,6 +199,17 @@ struct StudyMarketLease {
     lease_id: MarketDataLeaseId,
     streams: StreamRequirements,
 }
+
+/// `(candidate_state, promoted_confirmed_state, candidate_intrabar_state)` returned by
+/// [`StudyRuntime::prepare_candidate_states`]: the confirmed `var`-equivalent candidate, an
+/// optional pending-forming state promoted to confirmed (with its reported byte size) once a
+/// later bar's dirty start proves the forming bar closed, and the `varip`-equivalent intrabar
+/// candidate.
+type CandidateStudyStates = (
+    Option<NativeStudyState>,
+    Option<(NativeStudyState, usize)>,
+    Option<NativeStudyState>,
+);
 
 /// Bounded dependency owner for native studies.
 ///
@@ -569,10 +603,13 @@ impl StudyRuntime {
                 program: Some(registration.program),
                 state: root_state,
                 state_bytes: root_state_bytes,
+                pending_forming_state: None,
                 intrabar_state: root_intrabar_state,
                 intrabar_state_bytes: root_intrabar_state_bytes,
                 last_live_bar_marker: None,
                 last_live_exec_at: None,
+                deferred_throttle_range: None,
+                deferred_throttle_due_at: None,
             },
         );
         for (affected_id, (state, state_bytes, intrabar_state, intrabar_state_bytes)) in
@@ -581,10 +618,13 @@ impl StudyRuntime {
             if let Some(node) = self.studies.get_mut(&affected_id) {
                 node.state = state;
                 node.state_bytes = state_bytes;
+                node.pending_forming_state = None;
                 node.intrabar_state = intrabar_state;
                 node.intrabar_state_bytes = intrabar_state_bytes;
                 node.last_live_bar_marker = None;
                 node.last_live_exec_at = None;
+                node.deferred_throttle_range = None;
+                node.deferred_throttle_due_at = None;
             }
         }
         self.state_bytes = replacement_state_bytes;
@@ -671,10 +711,13 @@ impl StudyRuntime {
                 program,
                 state,
                 state_bytes,
+                pending_forming_state: None,
                 intrabar_state,
                 intrabar_state_bytes,
                 last_live_bar_marker: None,
                 last_live_exec_at: None,
+                deferred_throttle_range: None,
+                deferred_throttle_due_at: None,
             },
         );
         self.state_bytes = next_state_bytes;
@@ -724,9 +767,7 @@ impl StudyRuntime {
         }
         for study_id in &removed {
             if let Some(node) = self.studies.remove(study_id) {
-                self.state_bytes = self
-                    .state_bytes
-                    .saturating_sub(node.state_bytes.saturating_add(node.intrabar_state_bytes));
+                self.state_bytes = self.state_bytes.saturating_sub(node.total_state_bytes());
             }
             self.remove_outputs_for_study(*study_id);
             self.remove_study_artifacts(*study_id);
@@ -762,9 +803,7 @@ impl StudyRuntime {
 
         for id in &removed {
             if let Some(node) = self.studies.remove(id) {
-                self.state_bytes = self
-                    .state_bytes
-                    .saturating_sub(node.state_bytes.saturating_add(node.intrabar_state_bytes));
+                self.state_bytes = self.state_bytes.saturating_sub(node.total_state_bytes());
             }
             self.remove_outputs_for_study(*id);
             self.remove_study_artifacts(*id);
@@ -1072,7 +1111,7 @@ impl StudyRuntime {
                 node.program
                     .clone()
                     .ok_or(StudyRuntimeError::StudyNotExecutable(study_id))?,
-                node.state_bytes.saturating_add(node.intrabar_state_bytes),
+                node.total_state_bytes(),
             )
         };
         let Some(inputs) =
@@ -1117,11 +1156,27 @@ impl StudyRuntime {
         };
         let covering_execution = dirty.start == 0 && dirty.end_exclusive == Some(timeline.len());
         let meta = self.build_execution_meta(study_id, &inputs, &timeline, covering_execution);
+        let forming_bar_timestamp_unix_nanos = match inputs.first() {
+            Some(ResolvedStudyInput::Market(market)) if market.forming() => {
+                let bars = market.bars();
+                bars.len()
+                    .checked_sub(1)
+                    .and_then(|idx| bars.get(idx))
+                    .map(|bar| bar.exchange_timestamp_unix_nanos)
+            }
+            _ => None,
+        };
         let chart_context = owner
             .and_then(|id| self.chart_contexts.get(&id).copied())
             .unwrap_or_default();
-        let (mut candidate_state, mut candidate_intrabar_state) =
-            self.prepare_candidate_states(study_id, &program, &settings, covering_execution)?;
+        let (mut candidate_state, promoted_confirmed_state, mut candidate_intrabar_state) = self
+            .prepare_candidate_states(
+                study_id,
+                &program,
+                &settings,
+                covering_execution,
+                timeline.timestamp(dirty.start),
+            )?;
         let calculated = self.calculate_outputs(
             &NativeStudyCalculation {
                 study_id,
@@ -1141,20 +1196,47 @@ impl StudyRuntime {
         let candidate_state_bytes = Self::reported_state_bytes(candidate_state.as_ref())?;
         let candidate_intrabar_bytes =
             Self::reported_state_bytes(candidate_intrabar_state.as_ref())?;
-        let combined_candidate_bytes = candidate_state_bytes
+        let (next_confirmed_state, next_confirmed_bytes, next_pending_forming) =
+            if covering_execution || meta.is_confirmed_bar {
+                (candidate_state, candidate_state_bytes, None)
+            } else if let Some(forming_ts) = forming_bar_timestamp_unix_nanos {
+                let (confirmed_state, confirmed_bytes) =
+                    if let Some((promoted, bytes)) = promoted_confirmed_state {
+                        (Some(promoted), bytes)
+                    } else {
+                        let node = self
+                            .studies
+                            .get(&study_id)
+                            .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+                        (node.state.clone(), node.state_bytes)
+                    };
+                let pending =
+                    candidate_state.map(|state| (forming_ts, state, candidate_state_bytes));
+                (confirmed_state, confirmed_bytes, pending)
+            } else {
+                (candidate_state, candidate_state_bytes, None)
+            };
+        let pending_bytes = next_pending_forming
+            .as_ref()
+            .map_or(0, |(_, _, bytes)| *bytes);
+        let combined_candidate_bytes = next_confirmed_bytes
             .checked_add(candidate_intrabar_bytes)
+            .and_then(|bytes| bytes.checked_add(pending_bytes))
             .ok_or(StudyRuntimeError::RangeOverflow)?;
         let next_state_bytes =
             self.validate_state_memory_bytes(combined_candidate_bytes, previous_state_bytes)?;
         if let Some(live) = self.studies.get_mut(&study_id) {
-            live.state = candidate_state;
-            live.state_bytes = candidate_state_bytes;
+            live.state = next_confirmed_state;
+            live.state_bytes = next_confirmed_bytes;
+            live.pending_forming_state = next_pending_forming;
             live.intrabar_state = candidate_intrabar_state;
             live.intrabar_state_bytes = candidate_intrabar_bytes;
             live.last_live_bar_marker = timeline
                 .timestamp(timeline.len().saturating_sub(1))
                 .map(|ts| (timeline.len(), ts));
             live.last_live_exec_at = Some(std::time::Instant::now());
+            live.deferred_throttle_range = None;
+            live.deferred_throttle_due_at = None;
         }
         self.state_bytes = next_state_bytes;
         self.commit_wave_artifacts(
@@ -1163,7 +1245,7 @@ impl StudyRuntime {
             calculated,
             generation,
             total_points,
-            meta.is_confirmed_bar,
+            forming_bar_timestamp_unix_nanos,
         );
         self.next_output_generation = next_generation;
         Ok(true)
@@ -1208,19 +1290,42 @@ impl StudyRuntime {
         program: &NativeStudyProgram,
         settings: &StudySettings,
         covering_execution: bool,
-    ) -> Result<(Option<NativeStudyState>, Option<NativeStudyState>), StudyRuntimeError> {
-        let candidate_state = if covering_execution {
-            Self::fresh_state(Some(program), settings)?
+        dirty_start_timestamp_unix_nanos: Option<i64>,
+    ) -> Result<CandidateStudyStates, StudyRuntimeError> {
+        let (candidate_state, promoted_confirmed_state) = if covering_execution {
+            (Self::fresh_state(Some(program), settings)?, None)
         } else {
-            catch_unwind(AssertUnwindSafe(|| {
-                self.studies
-                    .get(&study_id)
-                    .and_then(|node| node.state.clone())
-            }))
-            .map_err(|_| StudyRuntimeError::ExecutionRejected {
-                study_id,
-                detail: "native study state clone panicked".to_string(),
-            })?
+            let promoted = self.studies.get(&study_id).and_then(|node| {
+                let (forming_ts, state, bytes) = node.pending_forming_state.as_ref()?;
+                let dirty_ts = dirty_start_timestamp_unix_nanos?;
+                (dirty_ts > *forming_ts).then_some((state, *bytes))
+            });
+            if let Some((pending_state, bytes)) = promoted {
+                let cloned =
+                    catch_unwind(AssertUnwindSafe(|| pending_state.clone())).map_err(|_| {
+                        StudyRuntimeError::ExecutionRejected {
+                            study_id,
+                            detail: "native study state clone panicked".to_string(),
+                        }
+                    })?;
+                let promoted_copy = catch_unwind(AssertUnwindSafe(|| pending_state.clone()))
+                    .map_err(|_| StudyRuntimeError::ExecutionRejected {
+                        study_id,
+                        detail: "native study state clone panicked".to_string(),
+                    })?;
+                (Some(cloned), Some((promoted_copy, bytes)))
+            } else {
+                let cloned = catch_unwind(AssertUnwindSafe(|| {
+                    self.studies
+                        .get(&study_id)
+                        .and_then(|node| node.state.clone())
+                }))
+                .map_err(|_| StudyRuntimeError::ExecutionRejected {
+                    study_id,
+                    detail: "native study state clone panicked".to_string(),
+                })?;
+                (cloned, None)
+            }
         };
         let candidate_intrabar_state = if covering_execution {
             Self::fresh_intrabar_state(Some(program), settings)?
@@ -1235,7 +1340,11 @@ impl StudyRuntime {
                 detail: "native study intrabar state clone panicked".to_string(),
             })?
         };
-        Ok((candidate_state, candidate_intrabar_state))
+        Ok((
+            candidate_state,
+            promoted_confirmed_state,
+            candidate_intrabar_state,
+        ))
     }
 
     fn commit_wave_artifacts(
@@ -1245,7 +1354,7 @@ impl StudyRuntime {
         calculated: CalculatedStudyOutputs,
         generation: u64,
         total_points: usize,
-        is_confirmed_bar: bool,
+        forming_bar_timestamp_unix_nanos: Option<i64>,
     ) {
         self.commit_outputs(
             study_id,
@@ -1272,7 +1381,7 @@ impl StudyRuntime {
                 .alert_ledgers
                 .entry(study_id)
                 .or_default()
-                .commit_wave(calculated.alerts, is_confirmed_bar);
+                .commit_wave(calculated.alerts, forming_bar_timestamp_unix_nanos);
             if !committed_alerts.is_empty() {
                 self.pending_alerts
                     .entry(study_id)
@@ -1398,7 +1507,7 @@ impl StudyRuntime {
         let replaced_bytes = affected
             .iter()
             .filter_map(|affected_id| self.studies.get(affected_id))
-            .map(|node| node.state_bytes.saturating_add(node.intrabar_state_bytes))
+            .map(StudyNode::total_state_bytes)
             .try_fold(0usize, usize::checked_add)
             .ok_or(StudyRuntimeError::RangeOverflow)?;
         let mut total = self
@@ -1629,11 +1738,20 @@ impl StudyRuntime {
                         let current_marker = self.primary_bar_marker(engine, &node.definition);
                         let is_same_bar =
                             current_marker.is_some() && current_marker == node.last_live_bar_marker;
+                        let throttle_window = std::time::Duration::from_millis(u64::from(ms));
                         if is_same_bar
-                            && node.last_live_exec_at.is_some_and(|t| {
-                                t.elapsed() < std::time::Duration::from_millis(u64::from(ms))
-                            })
+                            && let Some(last_exec) = node.last_live_exec_at
+                            && last_exec.elapsed() < throttle_window
                         {
+                            let due_at = last_exec + throttle_window;
+                            if let Some(node_mut) = self.studies.get_mut(&study_id) {
+                                node_mut.deferred_throttle_range = Some(
+                                    node_mut
+                                        .deferred_throttle_range
+                                        .map_or(range, |r| r.merge(range)),
+                                );
+                                node_mut.deferred_throttle_due_at = Some(due_at);
+                            }
                             continue;
                         }
                     }
@@ -1678,18 +1796,20 @@ impl StudyRuntime {
                 .cloned()
                 .unwrap_or_default();
             for study_id in direct {
-                if let Some(node) = self.studies.get(&study_id) {
+                let throttle_due_at = self.studies.get(&study_id).and_then(|node| {
                     match effective_update_cadence(node) {
-                        StudyUpdateCadence::EveryTick => {}
-                        StudyUpdateCadence::OnBarClose => continue,
+                        StudyUpdateCadence::EveryTick => None,
+                        StudyUpdateCadence::OnBarClose => Some(None),
                         StudyUpdateCadence::ThrottledMs(ms) => {
-                            if node.last_live_exec_at.is_some_and(|t| {
-                                t.elapsed() < std::time::Duration::from_millis(u64::from(ms))
-                            }) {
-                                continue;
-                            }
+                            let window = std::time::Duration::from_millis(u64::from(ms));
+                            node.last_live_exec_at.and_then(|last_exec| {
+                                (last_exec.elapsed() < window).then_some(Some(last_exec + window))
+                            })
                         }
                     }
+                });
+                if let Some(None) = throttle_due_at {
+                    continue;
                 }
                 let Some(range) = self.market_change_range(
                     engine,
@@ -1701,6 +1821,17 @@ impl StudyRuntime {
                 else {
                     continue;
                 };
+                if let Some(Some(due_at)) = throttle_due_at {
+                    if let Some(node_mut) = self.studies.get_mut(&study_id) {
+                        node_mut.deferred_throttle_range = Some(
+                            node_mut
+                                .deferred_throttle_range
+                                .map_or(range, |r| r.merge(range)),
+                        );
+                        node_mut.deferred_throttle_due_at = Some(due_at);
+                    }
+                    continue;
+                }
                 pending
                     .entry(study_id)
                     .and_modify(|current| *current = current.merge(range))
@@ -1708,6 +1839,47 @@ impl StudyRuntime {
             }
         }
         self.execute_pending_ranges_with_live(engine, pending, live_market, Some(market_ready))
+    }
+
+    /// Returns the earliest deadline at which a `ThrottledMs`-suppressed study needs a trailing
+    /// flush, or `None` when no study has a deferred throttled update.
+    #[must_use]
+    pub(crate) fn next_throttle_flush_deadline(&self) -> Option<std::time::Instant> {
+        self.studies
+            .values()
+            .filter_map(|node| {
+                node.deferred_throttle_range
+                    .and(node.deferred_throttle_due_at)
+            })
+            .min()
+    }
+
+    /// Executes any `ThrottledMs` studies whose trailing flush deadline has elapsed by `now`.
+    pub(crate) fn flush_due_throttled_studies_with_live<'a, F>(
+        &mut self,
+        engine: &MarketEngine,
+        now: std::time::Instant,
+        live_market: &mut F,
+        market_ready: Option<&mut dyn FnMut(&StudyMarketInput) -> bool>,
+    ) -> Result<StudyExecutionBatch, StudyRuntimeError>
+    where
+        F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
+    {
+        let mut pending = BTreeMap::<StudyInstanceId, StudyDirtyRange>::new();
+        for (&study_id, node) in &mut self.studies {
+            if let (Some(range), Some(due_at)) =
+                (node.deferred_throttle_range, node.deferred_throttle_due_at)
+                && due_at <= now
+            {
+                node.deferred_throttle_range = None;
+                node.deferred_throttle_due_at = None;
+                pending.insert(study_id, range);
+            }
+        }
+        if pending.is_empty() {
+            return Ok(StudyExecutionBatch::default());
+        }
+        self.execute_pending_ranges_with_live(engine, pending, live_market, market_ready)
     }
 
     /// Incrementally executes studies affected by one successful ranged

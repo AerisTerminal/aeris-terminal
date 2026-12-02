@@ -72,10 +72,16 @@ pub(super) struct StudyAlertLedger {
 
 impl StudyAlertLedger {
     /// Filters and records candidate alerts from one committed wave.
+    ///
+    /// `forming_bar_timestamp_unix_nanos` is `Some(ts)` when the primary series' newest bar at
+    /// timestamp `ts` is still forming, or `None` when all bars in the series are confirmed.
+    /// `OncePerBarClose` alerts are gated per-event against `forming_bar_timestamp_unix_nanos`
+    /// so an alert emitted for an already-closed earlier bar still fires even while a newer
+    /// bar is forming.
     pub(super) fn commit_wave(
         &mut self,
         candidates: Vec<StudyAlertEvent>,
-        is_confirmed_bar: bool,
+        forming_bar_timestamp_unix_nanos: Option<i64>,
     ) -> Vec<StudyAlertEvent> {
         let mut accepted = Vec::new();
         for event in candidates {
@@ -88,7 +94,9 @@ impl StudyAlertLedger {
                     }
                 }
                 StudyAlertFrequency::OncePerBarClose => {
-                    if !is_confirmed_bar {
+                    if forming_bar_timestamp_unix_nanos
+                        .is_some_and(|forming_ts| event.bar_timestamp_unix_nanos >= forming_ts)
+                    {
                         continue;
                     }
                     let key = (event.bar_timestamp_unix_nanos, event.condition_id.clone());

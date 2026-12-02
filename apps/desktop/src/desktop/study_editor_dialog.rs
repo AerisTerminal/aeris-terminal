@@ -5,14 +5,16 @@ use super::strategy_tester_panel::{
     StrategyReportKey, StrategyTesterSubtab, empty_curve_chart, strategy_tester_drawer,
 };
 use super::study_editor_highlight::{
-    STUDY_API_QUICK_REF, STUDY_SNIPPETS, line_column_to_byte_range, matching_completions,
-    rust_syntax_highlighter,
+    STUDY_API_QUICK_REF, STUDY_SNIPPETS, StudyCompletion, completion_prefix_at_cursor,
+    diagnostic_token_byte_range, doc_at_byte_offset, line_column_to_byte_range,
+    matching_completions, rust_syntax_highlighter_with_diagnostics,
 };
 use super::study_editor_store::{
-    CompiledStudyArtifact, StudyProjectStore, compile_study_source_to_wasm_with_store,
-    export_project_bundle_json, format_study_source, import_project_bundle_json,
-    install_rust_dev_pack, install_wasm_sandbox_target, parse_study_source_spec,
-    probe_study_dev_pack, probe_study_dev_pack_fresh, run_offline_preview_check,
+    CompiledStudyArtifact, StudyProjectStore, cancel_active_study_build,
+    compile_study_source_to_wasm_superseding, export_project_bundle_json, format_study_source,
+    import_project_bundle_json, install_rust_dev_pack, install_wasm_sandbox_target,
+    parse_study_source_spec, parse_study_source_spec_with_diagnostics, probe_study_dev_pack,
+    probe_study_dev_pack_fresh, run_offline_preview_check, validate_study_source_static,
 };
 use super::*;
 use aeris_design_system::ThemeColor;
@@ -90,6 +92,14 @@ pub(super) struct StudyEditorDialogState {
     pub(super) source_input: Entity<TextareaState>,
     pub(super) highlighter_cache: RefCell<(HighlighterThemeKey, SyntaxHighlighter)>,
     pub(super) diagnostics: Vec<StudyDiagnostic>,
+    pub(super) live_diagnostics: Vec<StudyDiagnostic>,
+    pub(super) diagnostics_handle: Arc<Mutex<Vec<StudyDiagnostic>>>,
+    pub(super) autocomplete_items: Vec<&'static StudyCompletion>,
+    pub(super) autocomplete_selection: usize,
+    pub(super) autocomplete_prefix_start: usize,
+    pub(super) autocomplete_prefix_end: usize,
+    pub(super) hover_info: Option<(gpui::Point<gpui::Pixels>, String, Option<String>)>,
+    pub(super) _source_subscription: gpui::Subscription,
     pub(super) status_message: Option<String>,
     pub(super) busy_label: Option<String>,
     pub(super) dev_pack_status: Option<StudyDevPackStatus>,
@@ -143,35 +153,6 @@ impl StudyEditorDialogState {
         cx: &mut Context<TerminalApp>,
     ) -> Self {
         let store = StudyProjectStore::new(data_root);
-        let (mut library, warnings) = store.load_library();
-
-        // Always open with a live, ready-to-edit Rust indicator project so the code
-        // editor is immediately visible and usable on the very first open.
-        if library.is_empty()
-            && let Ok(project) = library.create_from_template(
-                "user.my_study",
-                "My Study",
-                StudyProjectTemplate::StatelessOverlay,
-            )
-        {
-            drop(store.save_project(project));
-        }
-
-        let selected_id = initial_project_id
-            .filter(|id| library.get(id).is_some())
-            .map(str::to_string)
-            .or_else(|| {
-                library
-                    .iter()
-                    .next()
-                    .map(|project| project.manifest.identifier.clone())
-            });
-        let initial_source = selected_id
-            .as_deref()
-            .and_then(|id| library.get(id))
-            .map(|project| project.source.clone())
-            .unwrap_or_default();
-
         let new_id_input =
             cx.new(|input_cx| InputState::new(window, input_cx).placeholder("user.my_study"));
         let search_input =
@@ -182,22 +163,95 @@ impl StudyEditorDialogState {
         source_input.update(cx, |input, input_cx| {
             input.set_code_editor(true);
             input.set_soft_wrap(false, window, input_cx);
-            if !initial_source.is_empty() {
-                input.set_value(initial_source, window, input_cx);
+        });
+        let diagnostics_handle: Arc<Mutex<Vec<StudyDiagnostic>>> = Arc::new(Mutex::new(Vec::new()));
+        let highlighter_cache = RefCell::new((
+            highlighter_theme_key(theme),
+            rust_syntax_highlighter_with_diagnostics(theme, Arc::clone(&diagnostics_handle)),
+        ));
+
+        let _source_subscription = cx.subscribe(&source_input, |surface, input, event, cx| {
+            if matches!(event, gpui_base::input::InputEvent::Change) {
+                let source = input.read(cx).value().to_string();
+                let cursor = input.read(cx).cursor();
+                if let Some(dialog) = surface.study_editor.as_mut() {
+                    dialog.on_source_changed(&source, cursor);
+                    cx.notify();
+                }
             }
         });
-        let highlighter_cache =
-            RefCell::new((highlighter_theme_key(theme), rust_syntax_highlighter(theme)));
-        let status_message = if warnings.is_empty() {
-            Some("Ready".to_string())
-        } else {
-            Some(warnings.join(" · "))
-        };
 
-        // Probe rustc + wasm32-unknown-unknown asynchronously off the GPUI thread so
-        // opening the Study Editor never stalls the live chart.
+        // Load project library and probe rustc asynchronously off the GPUI thread so opening the
+        // Study Editor never stalls the live chart.
+        let load_store = store.clone();
+        let requested_id = initial_project_id.map(str::to_string);
         let probe_store = store.clone();
-        let probe_task = cx.spawn(async move |surface, cx| {
+        let probe_task = cx.spawn_in(window, async move |surface, cx| {
+            let (mut library, warnings) = cx
+                .background_executor()
+                .spawn(async move { load_store.load_library() })
+                .await;
+            let mut created_default = false;
+            if library.is_empty()
+                && let Ok(project) = library.create_from_template(
+                    "user.my_study",
+                    "My Study",
+                    StudyProjectTemplate::StatelessOverlay,
+                )
+            {
+                let cloned = project.clone();
+                let save_store = probe_store.clone();
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move { save_store.save_project(&cloned) })
+                    .await;
+                created_default = true;
+            }
+            let _ = surface
+                .update_in(cx, |surface, window, surface_cx| {
+                    let selected_id = requested_id
+                        .as_deref()
+                        .filter(|id| library.get(id).is_some())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            library
+                                .iter()
+                                .next()
+                                .map(|project| project.manifest.identifier.clone())
+                        });
+                    let initial_source = selected_id
+                        .as_deref()
+                        .and_then(|id| library.get(id))
+                        .map(|project| project.source.clone())
+                        .unwrap_or_default();
+                    let source_input_opt = surface
+                        .study_editor
+                        .as_ref()
+                        .map(|d| d.source_input.clone());
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        dialog.library = library;
+                        dialog.selected_id = selected_id;
+                        dialog.status_message = if warnings.is_empty() {
+                            Some("Ready".to_string())
+                        } else {
+                            Some(warnings.join(" · "))
+                        };
+                        dialog.refresh_live_diagnostics(&initial_source);
+                    }
+                    if let Some(src_ent) = source_input_opt
+                        && !initial_source.is_empty()
+                    {
+                        src_ent.update(surface_cx, |input, input_cx| {
+                            input.set_value(initial_source, window, input_cx);
+                        });
+                    }
+                    if created_default {
+                        surface.refresh_active_surface_user_scripts(surface_cx);
+                    }
+                    surface_cx.notify();
+                })
+                .ok();
+
             let status = cx
                 .background_executor()
                 .spawn(async move {
@@ -227,14 +281,22 @@ impl StudyEditorDialogState {
 
         Self {
             store,
-            library,
-            selected_id,
+            library: StudyProjectLibrary::new(),
+            selected_id: None,
             new_id_input,
             search_input,
             source_input,
             highlighter_cache,
             diagnostics: Vec::new(),
-            status_message,
+            live_diagnostics: Vec::new(),
+            diagnostics_handle,
+            autocomplete_items: Vec::new(),
+            autocomplete_selection: 0,
+            autocomplete_prefix_start: 0,
+            autocomplete_prefix_end: 0,
+            hover_info: None,
+            _source_subscription,
+            status_message: Some("Loading scripts...".to_string()),
             busy_label: None,
             dev_pack_status: None,
             dock: StudyEditorDock::Right,
@@ -262,6 +324,74 @@ impl StudyEditorDialogState {
         }
     }
 
+    fn sync_diagnostics_handle(&self) {
+        if let Ok(mut guard) = self.diagnostics_handle.lock() {
+            let mut merged = self.diagnostics.clone();
+            for diag in &self.live_diagnostics {
+                if !merged
+                    .iter()
+                    .any(|existing| existing.line == diag.line && existing.message == diag.message)
+                {
+                    merged.push(diag.clone());
+                }
+            }
+            *guard = merged;
+        }
+    }
+
+    fn refresh_live_diagnostics(&mut self, source: &str) {
+        let mut live = validate_study_source_static(source);
+        let (_, directive_diags) = parse_study_source_spec_with_diagnostics(source, "");
+        for d in directive_diags {
+            if !live
+                .iter()
+                .any(|existing| existing.line == d.line && existing.message == d.message)
+            {
+                live.push(d);
+            }
+        }
+        self.live_diagnostics = live;
+        self.sync_diagnostics_handle();
+    }
+
+    fn on_source_changed(&mut self, source: &str, cursor: usize) {
+        self.refresh_live_diagnostics(source);
+        self.hover_info = None;
+        if let Some((start, prefix)) = completion_prefix_at_cursor(source, cursor) {
+            let matches = matching_completions(&prefix, 8);
+            self.autocomplete_items = matches;
+            self.autocomplete_selection = 0;
+            self.autocomplete_prefix_start = start;
+            self.autocomplete_prefix_end = cursor;
+        } else {
+            self.autocomplete_items.clear();
+            self.autocomplete_selection = 0;
+        }
+    }
+
+    pub(super) fn accept_autocomplete(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<TerminalApp>,
+    ) -> bool {
+        let Some(item) = self.autocomplete_items.get(index).copied() else {
+            return false;
+        };
+        let start = self.autocomplete_prefix_start;
+        let end = self.autocomplete_prefix_end;
+        self.autocomplete_items.clear();
+        self.autocomplete_selection = 0;
+        self.source_input.update(cx, |input, input_cx| {
+            let len = input.value().len();
+            let s = start.min(len);
+            let e = end.min(len).max(s);
+            input.select_byte_range(s, e, window, input_cx);
+            input.insert(item.insert, window, input_cx);
+        });
+        true
+    }
+
     pub(super) fn select_project(
         &mut self,
         identifier: String,
@@ -273,6 +403,9 @@ impl StudyEditorDialogState {
         };
         let source = project.source.clone();
         self.diagnostics = project.diagnostics.clone();
+        self.refresh_live_diagnostics(&source);
+        self.autocomplete_items.clear();
+        self.hover_info = None;
         self.selected_id = Some(identifier);
         self.status_message = None;
         self.source_input.update(cx, |input, input_cx| {
@@ -309,20 +442,39 @@ impl StudyEditorDialogState {
             .create_from_template(&identifier, &display_name, template)
         {
             Ok(project) => {
-                let save_result = self.store.save_project(project);
+                let project_clone = project.clone();
                 let source = project.source.clone();
+                let save_store = self.store.clone();
+                let id_for_status = identifier.clone();
                 self.selected_id = Some(identifier.clone());
                 self.diagnostics.clear();
-                self.status_message = match save_result {
-                    Ok(()) => Some(format!("Created `{identifier}`")),
-                    Err(error) => Some(error),
-                };
+                self.refresh_live_diagnostics(&source);
+                self.status_message = Some(format!("Created `{identifier}`"));
                 self.new_id_input.update(cx, |input, input_cx| {
                     input.set_value(String::new(), window, input_cx);
                 });
                 self.source_input.update(cx, |input, input_cx| {
                     input.set_value(source, window, input_cx);
                 });
+                cx.spawn(async move |surface, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { save_store.save_project(&project_clone) })
+                        .await;
+                    let _ = surface
+                        .update(cx, |surface, surface_cx| {
+                            if let Err(err) = res
+                                && let Some(dialog) = surface.study_editor.as_mut()
+                            {
+                                dialog.status_message =
+                                    Some(format!("Save `{id_for_status}` failed: {err}"));
+                            }
+                            surface.refresh_active_surface_user_scripts(surface_cx);
+                            surface_cx.notify();
+                        })
+                        .ok();
+                })
+                .detach();
             }
             Err(error) => {
                 self.status_message = Some(format!("Create failed: {error:?}"));
@@ -336,11 +488,32 @@ impl StudyEditorDialogState {
         cx: &mut Context<TerminalApp>,
     ) {
         let current = self.source_input.read(cx).value().to_string();
-        let formatted = format_study_source(&current);
-        self.source_input.update(cx, |input, input_cx| {
-            input.set_value(formatted, window, input_cx);
-        });
-        self.status_message = Some("Formatted Rust study source".to_string());
+        let target_id = self.selected_id.clone();
+        self.status_message = Some("Formatting Rust study source...".to_string());
+        cx.spawn_in(window, async move |surface, cx| {
+            let formatted = cx
+                .background_executor()
+                .spawn(async move { format_study_source(&current) })
+                .await;
+            let _ = surface
+                .update_in(cx, |surface, window, surface_cx| {
+                    let src_ent = surface
+                        .study_editor
+                        .as_ref()
+                        .and_then(|d| (d.selected_id == target_id).then(|| d.source_input.clone()));
+                    if let Some(src_ent) = src_ent {
+                        src_ent.update(surface_cx, |input, input_cx| {
+                            input.set_value(formatted, window, input_cx);
+                        });
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.status_message = Some("Formatted Rust study source".to_string());
+                        }
+                        surface_cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub(super) fn save_current_snapshot(&mut self, cx: &mut Context<TerminalApp>) {
@@ -348,10 +521,26 @@ impl StudyEditorDialogState {
             return;
         };
         let source = self.source_input.read(cx).value().to_string();
-        self.status_message = match self.store.save_history_snapshot(&identifier, &source) {
-            Ok(name) => Some(format!("Saved snapshot `{name}`")),
-            Err(err) => Some(err),
-        };
+        let store = self.store.clone();
+        self.status_message = Some("Saving snapshot...".to_string());
+        cx.spawn(async move |surface, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { store.save_history_snapshot(&identifier, &source) })
+                .await;
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    if let Some(dialog) = surface.study_editor.as_mut() {
+                        dialog.status_message = match res {
+                            Ok(name) => Some(format!("Saved snapshot `{name}`")),
+                            Err(err) => Some(err),
+                        };
+                        surface_cx.notify();
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub(super) fn restore_latest_snapshot(
@@ -362,20 +551,55 @@ impl StudyEditorDialogState {
         let Some(identifier) = self.selected_id.clone() else {
             return;
         };
-        let snapshots = self.store.list_history_snapshots(&identifier);
-        let Some(latest) = snapshots.first() else {
-            self.status_message = Some("No saved snapshots for this script".to_string());
-            return;
-        };
-        match self.store.load_history_snapshot(&identifier, latest) {
-            Ok(restored) => {
-                self.source_input.update(cx, |input, input_cx| {
-                    input.set_value(restored, window, input_cx);
-                });
-                self.status_message = Some(format!("Restored snapshot `{latest}`"));
-            }
-            Err(err) => self.status_message = Some(err),
-        }
+        let store = self.store.clone();
+        self.status_message = Some("Loading latest snapshot...".to_string());
+        cx.spawn_in(window, async move |surface, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let snapshots = store.list_history_snapshots(&identifier);
+                    let Some(latest) = snapshots.first().cloned() else {
+                        return Ok(None);
+                    };
+                    store
+                        .load_history_snapshot(&identifier, &latest)
+                        .map(|src| Some((latest, src)))
+                })
+                .await;
+            let _ = surface
+                .update_in(cx, |surface, window, surface_cx| match res {
+                    Ok(Some((latest, restored))) => {
+                        let src_ent = surface
+                            .study_editor
+                            .as_ref()
+                            .map(|d| d.source_input.clone());
+                        if let Some(src_ent) = src_ent {
+                            src_ent.update(surface_cx, |input, input_cx| {
+                                input.set_value(restored, window, input_cx);
+                            });
+                        }
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.status_message = Some(format!("Restored snapshot `{latest}`"));
+                        }
+                        surface_cx.notify();
+                    }
+                    Ok(None) => {
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.status_message =
+                                Some("No saved snapshots for this script".to_string());
+                            surface_cx.notify();
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.status_message = Some(err);
+                            surface_cx.notify();
+                        }
+                    }
+                })
+                .ok();
+        })
+        .detach();
     }
 
     pub(super) fn start_build_and_save(&mut self, cx: &mut Context<TerminalApp>) {
@@ -391,14 +615,17 @@ impl StudyEditorDialogState {
             .library
             .get(&identifier)
             .map_or_else(|| identifier.clone(), |p| p.manifest.name.clone());
-        if self
-            .store
-            .save_source_with_manifest_sync(&identifier, &fallback_name, &source)
-            .is_ok()
-        {
-            let (reloaded, _) = self.store.load_library();
-            self.library = reloaded;
-        }
+        let parsed = parse_study_source_spec(&source, &fallback_name);
+        let _ = self.library.sync_manifest_metadata(
+            &identifier,
+            parsed.declared_title,
+            parsed.short_title,
+            parsed.script_version,
+            parsed.kind,
+        );
+        let project_snapshot = self.library.get(&identifier).cloned();
+
+        cancel_active_study_build();
         self.active_job_id = self.active_job_id.wrapping_add(1);
         let job_id = self.active_job_id;
         self.busy_label = Some(format!("Compiling `{identifier}` to WASM..."));
@@ -409,7 +636,10 @@ impl StudyEditorDialogState {
             let build_result = cx
                 .background_executor()
                 .spawn(async move {
-                    compile_study_source_to_wasm_with_store(&source, Some(&store_clone))
+                    if let Some(project) = project_snapshot {
+                        let _ = store_clone.save_project(&project).ok();
+                    }
+                    compile_study_source_to_wasm_superseding(&source, Some(&store_clone))
                 })
                 .await;
             let _ = surface
@@ -420,7 +650,7 @@ impl StudyEditorDialogState {
                         }
                         dialog.busy_label = None;
                         dialog.active_task = None;
-                        dialog.finish_build_and_save(&identifier, build_result);
+                        dialog.finish_build_and_save(&identifier, build_result, surface_cx);
                         if !dialog.diagnostics.is_empty() {
                             dialog.console_open = true;
                         }
@@ -435,19 +665,12 @@ impl StudyEditorDialogState {
         &mut self,
         identifier: &str,
         result: Result<CompiledStudyArtifact, Vec<StudyDiagnostic>>,
+        cx: &mut Context<TerminalApp>,
     ) {
         match result {
             Ok(artifact) => {
                 self.diagnostics.clear();
-                if let Err(error) = self.store.save_last_good_wasm(
-                    identifier,
-                    &artifact.source_sha256,
-                    &artifact.toolchain_identity,
-                    &artifact.wasm_bytes,
-                ) {
-                    self.status_message = Some(error);
-                    return;
-                }
+                self.sync_diagnostics_handle();
                 let _ = self
                     .library
                     .record_build_success(
@@ -457,37 +680,57 @@ impl StudyEditorDialogState {
                     )
                     .ok();
                 let kib = artifact.wasm_bytes.len().div_ceil(1024);
-                let save_result = self.library.get(identifier).map(|project| {
-                    self.store.save_source_with_manifest_sync(
-                        identifier,
-                        &project.manifest.name,
-                        &project.source,
-                    )?;
-                    self.store.save_last_good_wasm(
-                        identifier,
-                        &artifact.source_sha256,
-                        &artifact.toolchain_identity,
-                        &artifact.wasm_bytes,
-                    )?;
-                    Ok::<(), String>(())
-                });
-                self.status_message = match save_result {
-                    Some(Ok(())) => Some(format!(
-                        "Built WASM ({kib} KiB · {})",
-                        &artifact.artifact_sha256[..12]
-                    )),
-                    Some(Err(error)) => Some(error),
-                    None => None,
-                };
+                let sha_short = artifact.artifact_sha256[..12].to_string();
+                self.status_message = Some(format!("Built WASM ({kib} KiB · {sha_short})"));
+                if let Some(project) = self.library.get(identifier).cloned() {
+                    let store = self.store.clone();
+                    let id_owned = identifier.to_string();
+                    let src_sha = artifact.source_sha256;
+                    let toolchain_id = artifact.toolchain_identity;
+                    let wasm_bytes = artifact.wasm_bytes;
+                    cx.spawn(async move |surface, cx| {
+                        let save_res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                store.save_last_good_wasm(
+                                    &id_owned,
+                                    &src_sha,
+                                    &toolchain_id,
+                                    &wasm_bytes,
+                                )?;
+                                store.save_project(&project)?;
+                                Ok::<(), String>(())
+                            })
+                            .await;
+                        let _ = surface
+                            .update(cx, |surface, surface_cx| {
+                                if let Err(err) = save_res
+                                    && let Some(dialog) = surface.study_editor.as_mut()
+                                {
+                                    dialog.status_message = Some(err);
+                                }
+                                surface.refresh_active_surface_user_scripts(surface_cx);
+                                surface_cx.notify();
+                            })
+                            .ok();
+                    })
+                    .detach();
+                }
             }
             Err(diagnostics) => {
                 self.diagnostics.clone_from(&diagnostics);
+                self.sync_diagnostics_handle();
                 let _ = self
                     .library
                     .record_build_failure(identifier, diagnostics)
                     .ok();
-                if let Some(project) = self.library.get(identifier) {
-                    let _ = self.store.save_project(project).ok();
+                if let Some(project) = self.library.get(identifier).cloned() {
+                    let store = self.store.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = store.save_project(&project).ok();
+                        })
+                        .detach();
                 }
                 self.status_message = Some(format!(
                     "Build failed ({} diagnostic(s)); last-good artifact preserved",
@@ -502,6 +745,7 @@ impl StudyEditorDialogState {
             return;
         }
         let source = self.source_input.read(cx).value().to_string();
+        cancel_active_study_build();
         self.active_job_id = self.active_job_id.wrapping_add(1);
         let job_id = self.active_job_id;
         self.busy_label = Some("Compiling & running WASM preview...".to_string());
@@ -538,6 +782,7 @@ impl StudyEditorDialogState {
                             dialog.console_open = has_console_output;
                         }
                         dialog.diagnostics = diagnostics;
+                        dialog.sync_diagnostics_handle();
                         dialog.preview_telemetry = telemetry;
                         dialog.status_message = Some(summary);
                         surface.sync_strategy_tester_charts(true, surface_cx);
@@ -562,15 +807,17 @@ impl StudyEditorDialogState {
             || (identifier.clone(), 1),
             |p| (p.manifest.name.clone(), p.manifest.implementation_revision),
         );
-        if self
-            .store
-            .save_source_with_manifest_sync(&identifier, &display_name, &source)
-            .is_ok()
-        {
-            let (reloaded, _) = self.store.load_library();
-            self.library = reloaded;
-        }
         let spec = parse_study_source_spec(&source, &display_name);
+        let _ = self.library.sync_manifest_metadata(
+            &identifier,
+            spec.declared_title.clone(),
+            spec.short_title.clone(),
+            spec.script_version,
+            spec.kind,
+        );
+        let project_snapshot = self.library.get(&identifier).cloned();
+
+        cancel_active_study_build();
         self.active_job_id = self.active_job_id.wrapping_add(1);
         let job_id = self.active_job_id;
         self.busy_label = Some(format!("Building `{identifier}` for chart..."));
@@ -582,7 +829,10 @@ impl StudyEditorDialogState {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    match compile_study_source_to_wasm_with_store(&source, Some(&fallback_store)) {
+                    if let Some(project) = project_snapshot {
+                        let _ = fallback_store.save_project(&project).ok();
+                    }
+                    match compile_study_source_to_wasm_superseding(&source, Some(&fallback_store)) {
                         Ok(artifact) => Ok((Some(artifact.clone()), artifact.compiled)),
                         Err(diagnostics) => {
                             let fallback = fallback_store
@@ -617,37 +867,55 @@ impl StudyEditorDialogState {
                     dialog.active_task = None;
                     match outcome {
                         Ok((maybe_artifact, compiled)) => {
-                            if let Some(artifact) = maybe_artifact {
+                            let attach_revision = if let Some(artifact) = maybe_artifact {
                                 dialog.diagnostics.clear();
-                                let _ = dialog
-                                    .store
-                                    .save_last_good_wasm(
-                                        &identifier,
-                                        &artifact.source_sha256,
-                                        &artifact.toolchain_identity,
-                                        &artifact.wasm_bytes,
-                                    )
-                                    .ok();
+                                dialog.sync_diagnostics_handle();
                                 let _ = dialog
                                     .library
                                     .record_build_success(
                                         &identifier,
-                                        artifact.source_sha256,
+                                        artifact.source_sha256.clone(),
                                         artifact.artifact_sha256,
                                     )
                                     .ok();
-                                if let Some(project) = dialog.library.get(&identifier) {
-                                    let _ = dialog.store.save_project(project).ok();
+                                let next_rev = dialog
+                                    .library
+                                    .get(&identifier)
+                                    .map_or(revision, |p| p.manifest.implementation_revision);
+                                if let Some(project) = dialog.library.get(&identifier).cloned() {
+                                    let bg_store = dialog.store.clone();
+                                    let bg_id = identifier.clone();
+                                    let bg_src_sha = artifact.source_sha256;
+                                    let bg_tc = artifact.toolchain_identity;
+                                    let bg_wasm = artifact.wasm_bytes;
+                                    surface_cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let _ = bg_store
+                                                .save_last_good_wasm(
+                                                    &bg_id,
+                                                    &bg_src_sha,
+                                                    &bg_tc,
+                                                    &bg_wasm,
+                                                )
+                                                .ok();
+                                            let _ = bg_store.save_project(&project).ok();
+                                        })
+                                        .detach();
                                 }
-                            }
+                                next_rev
+                            } else {
+                                revision
+                            };
                             dialog.preview_telemetry = None;
                             if let Ok(mut guard) = dialog.telemetry_sink.lock() {
                                 *guard = None;
                             }
                             let telemetry_sink = dialog.telemetry_sink.clone();
+                            surface.refresh_active_surface_user_scripts(surface_cx);
                             surface.attach_compiled_wasm_study_to_chart(
                                 &identifier,
-                                revision,
+                                attach_revision,
                                 &spec,
                                 compiled,
                                 Some(telemetry_sink),
@@ -657,6 +925,7 @@ impl StudyEditorDialogState {
                         Err(diagnostics) => {
                             let count = diagnostics.len();
                             dialog.diagnostics = diagnostics;
+                            dialog.sync_diagnostics_handle();
                             dialog.console_open = true;
                             dialog.status_message = Some(format!(
                                 "Build failed ({count} diagnostic(s)) and no last-good WASM exists"
@@ -684,10 +953,16 @@ impl StudyEditorDialogState {
                     .get(&identifier)
                     .map(|project| project.source.clone())
                     .unwrap_or_default();
-                if let Some(project) = self.library.get(&identifier) {
-                    let _ = self.store.save_project(project).ok();
+                if let Some(project) = self.library.get(&identifier).cloned() {
+                    let store = self.store.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = store.save_project(&project).ok();
+                        })
+                        .detach();
                 }
                 self.diagnostics.clear();
+                self.refresh_live_diagnostics(&restored);
                 self.status_message = Some("Reverted to last known good source".to_string());
                 self.source_input.update(cx, |input, input_cx| {
                     input.set_value(restored, window, input_cx);
@@ -704,7 +979,21 @@ impl StudyEditorDialogState {
             return;
         };
         let _ = self.library.delete(&identifier);
-        let _ = self.store.delete_project(&identifier).ok();
+        let store = self.store.clone();
+        let del_id = identifier.clone();
+        cx.spawn(async move |surface, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = store.delete_project(&del_id).ok();
+                })
+                .await;
+            let _ = surface
+                .update(cx, |surface, surface_cx| {
+                    surface.refresh_active_surface_user_scripts(surface_cx);
+                })
+                .ok();
+        })
+        .detach();
         let next_id = self
             .library
             .iter()
@@ -718,6 +1007,7 @@ impl StudyEditorDialogState {
             .and_then(|id| self.library.get(id))
             .map(|project| project.source.clone())
             .unwrap_or_default();
+        self.refresh_live_diagnostics(&next_source);
         self.source_input.update(cx, |input, input_cx| {
             input.set_value(next_source, window, input_cx);
         });
@@ -746,17 +1036,36 @@ impl StudyEditorDialogState {
             .replace('_', " ");
         match self.library.duplicate(&source_id, &new_id, &new_name) {
             Ok(project) => {
-                let save_result = self.store.save_project(project);
+                let project_clone = project.clone();
                 let source = project.source.clone();
+                let store = self.store.clone();
+                let id_for_status = new_id.clone();
                 self.selected_id = Some(new_id.clone());
                 self.diagnostics.clear();
-                self.status_message = match save_result {
-                    Ok(()) => Some(format!("Duplicated to `{new_id}`")),
-                    Err(error) => Some(error),
-                };
+                self.refresh_live_diagnostics(&source);
+                self.status_message = Some(format!("Duplicated to `{new_id}`"));
                 self.source_input.update(cx, |input, input_cx| {
                     input.set_value(source, window, input_cx);
                 });
+                cx.spawn(async move |surface, cx| {
+                    let save_res = cx
+                        .background_executor()
+                        .spawn(async move { store.save_project(&project_clone) })
+                        .await;
+                    let _ = surface
+                        .update(cx, |surface, surface_cx| {
+                            if let Err(err) = save_res
+                                && let Some(dialog) = surface.study_editor.as_mut()
+                            {
+                                dialog.status_message =
+                                    Some(format!("Save `{id_for_status}` failed: {err}"));
+                            }
+                            surface.refresh_active_surface_user_scripts(surface_cx);
+                            surface_cx.notify();
+                        })
+                        .ok();
+                })
+                .detach();
             }
             Err(error) => {
                 self.status_message = Some(format!("Duplicate failed: {error:?}"));
@@ -1001,11 +1310,24 @@ impl StudyEditorDialogState {
                 ) {
                     Ok(_) => {
                         let _ = self.library.update_source(&id, source.clone()).ok();
-                        if let Some(project) = self.library.get(&id) {
-                            let _ = self.store.save_project(project).ok();
+                        if let Some(project) = self.library.get(&id).cloned() {
+                            let store = self.store.clone();
+                            cx.spawn(async move |surface, cx| {
+                                let _ = cx
+                                    .background_executor()
+                                    .spawn(async move { store.save_project(&project) })
+                                    .await;
+                                let _ = surface
+                                    .update(cx, |surface, surface_cx| {
+                                        surface.refresh_active_surface_user_scripts(surface_cx);
+                                    })
+                                    .ok();
+                            })
+                            .detach();
                         }
                         self.selected_id = Some(id.clone());
                         self.diagnostics.clear();
+                        self.refresh_live_diagnostics(&source);
                         self.status_message = Some(format!("Imported `{id}` from clipboard"));
                         self.source_input.update(cx, |input, input_cx| {
                             input.set_value(source, window, input_cx);
@@ -1029,7 +1351,10 @@ impl StudyEditorDialogState {
         let mut cache = self.highlighter_cache.borrow_mut();
         if cache.0 != key {
             cache.0 = key;
-            cache.1 = rust_syntax_highlighter(theme);
+            cache.1 = rust_syntax_highlighter_with_diagnostics(
+                theme,
+                Arc::clone(&self.diagnostics_handle),
+            );
         }
         cache.1.clone()
     }
@@ -2323,10 +2648,220 @@ pub(super) fn study_editor_docked_panel(
     let show_console = editor.console_open;
 
     let code_canvas = if has_selection {
-        TextArea::code_editor(&editor.source_input, theme)
-            .syntax_highlighter(editor.highlighter_for(theme))
-            .line_numbers(editor.line_numbers)
-            .font_size(px(editor.font_size))
+        let key_app = app.clone();
+        let hover_app = app.clone();
+        let hover_input = editor.source_input.clone();
+        let diag_snapshot = editor
+            .diagnostics_handle
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let ac_popup = (!editor.autocomplete_items.is_empty()).then(|| {
+            let input_state = editor.source_input.read(cx);
+            let input_bounds = input_state.input_bounds();
+            let (caret_left, caret_top) =
+                if let Some((caret_bounds, line_h)) = input_state.cursor_layout() {
+                    (
+                        (caret_bounds.left() - input_bounds.left()).max(px(8.0)),
+                        (caret_bounds.top() - input_bounds.top() + line_h + px(2.0)).max(px(16.0)),
+                    )
+                } else {
+                    (px(16.0), px(28.0))
+                };
+            let mut list = div()
+                .id("study_editor_autocomplete_popup")
+                .absolute()
+                .left(caret_left)
+                .top(caret_top)
+                .w(px(340.0))
+                .max_h(px(210.0))
+                .overflow_y_scroll()
+                .p_1()
+                .rounded_md()
+                .bg(gpui_color(colors.surface_secondary))
+                .border_1()
+                .border_color(gpui_color(colors.border))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap_0p5();
+            for (idx, item) in editor.autocomplete_items.iter().enumerate() {
+                let selected = idx == editor.autocomplete_selection;
+                let click_app = app.clone();
+                list = list.child(
+                    div()
+                        .id(("study_ac_item", idx))
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.bg(gpui_color(colors.primary).opacity(0.16))
+                        })
+                        .hover(|s| s.bg(gpui_color(colors.surface)))
+                        .on_click(move |_, window, cx| {
+                            click_app.update(cx, |surface, surface_cx| {
+                                if let Some(ed) = surface.study_editor.as_mut() {
+                                    ed.accept_autocomplete(idx, window, surface_cx);
+                                    surface_cx.notify();
+                                }
+                            });
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(gpui_color(colors.text_default))
+                                        .child(item.trigger),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(gpui_color(colors.text_muted))
+                                        .truncate()
+                                        .child(item.doc),
+                                ),
+                        ),
+                );
+            }
+            list.into_any_element()
+        });
+
+        let hover_popup = editor.hover_info.as_ref().map(|(pos, title, detail)| {
+            let input_bounds = editor.source_input.read(cx).input_bounds();
+            let left = (pos.x - input_bounds.left() + px(8.0)).max(px(8.0));
+            let top = (pos.y - input_bounds.top() + px(18.0)).max(px(8.0));
+            div()
+                .id("study_editor_hover_tooltip")
+                .absolute()
+                .left(left)
+                .top(top)
+                .max_w(px(380.0))
+                .px_2p5()
+                .py_1p5()
+                .rounded_md()
+                .bg(gpui_color(colors.surface_secondary))
+                .border_1()
+                .border_color(gpui_color(colors.border))
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui_color(colors.text_default))
+                        .child(title.clone()),
+                )
+                .when_some(detail.clone(), |el, doc| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(gpui_color(colors.text_secondary))
+                            .child(doc),
+                    )
+                })
+                .into_any_element()
+        });
+
+        div()
+            .id("study_editor_code_wrapper")
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .capture_key_down(move |ev, window, cx| {
+                let handled = key_app.update(cx, |surface, surface_cx| {
+                    let Some(ed) = surface.study_editor.as_mut() else {
+                        return false;
+                    };
+                    if ed.autocomplete_items.is_empty() {
+                        return false;
+                    }
+                    match ev.keystroke.key.as_str() {
+                        "down" => {
+                            let len = ed.autocomplete_items.len();
+                            ed.autocomplete_selection = (ed.autocomplete_selection + 1) % len;
+                            surface_cx.notify();
+                            true
+                        }
+                        "up" => {
+                            let len = ed.autocomplete_items.len();
+                            ed.autocomplete_selection = if ed.autocomplete_selection == 0 {
+                                len - 1
+                            } else {
+                                ed.autocomplete_selection - 1
+                            };
+                            surface_cx.notify();
+                            true
+                        }
+                        "tab" | "enter" => {
+                            let idx = ed.autocomplete_selection;
+                            ed.accept_autocomplete(idx, window, surface_cx);
+                            surface_cx.notify();
+                            true
+                        }
+                        "escape" => {
+                            ed.autocomplete_items.clear();
+                            surface_cx.notify();
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+                if handled {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_move(move |ev, _, cx| {
+                let offset_opt = hover_input.read(cx).byte_offset_for_position(ev.position);
+                let source = hover_input.read(cx).value().to_string();
+                let next_hover = offset_opt.and_then(|offset| {
+                    if let Some(diag) = diag_snapshot.iter().find(|d| {
+                        let (s, e) = diagnostic_token_byte_range(&source, d.line, d.column);
+                        offset >= s && offset <= e
+                    }) {
+                        let title = diag
+                            .code
+                            .as_deref()
+                            .map_or_else(|| "Diagnostic".to_string(), |c| format!("[{c}]"));
+                        return Some((ev.position, title, Some(diag.message.clone())));
+                    }
+                    doc_at_byte_offset(&source, offset).map(|comp| {
+                        (
+                            ev.position,
+                            comp.signature.to_string(),
+                            Some(comp.doc.to_string()),
+                        )
+                    })
+                });
+                hover_app.update(cx, |surface, surface_cx| {
+                    if let Some(ed) = surface.study_editor.as_mut()
+                        && ed.hover_info != next_hover
+                    {
+                        ed.hover_info = next_hover;
+                        surface_cx.notify();
+                    }
+                });
+            })
+            .child(
+                TextArea::code_editor(&editor.source_input, theme)
+                    .syntax_highlighter(editor.highlighter_for(theme))
+                    .line_numbers(editor.line_numbers)
+                    .font_size(px(editor.font_size)),
+            )
+            .children(ac_popup)
+            .children(hover_popup)
             .into_any_element()
     } else {
         let create_app = app.clone();
@@ -2443,6 +2978,12 @@ pub(super) fn study_editor_docked_panel(
 }
 
 impl TerminalApp {
+    fn refresh_active_surface_user_scripts(&self, cx: &mut Context<Self>) {
+        self.active_surface()
+            .clone()
+            .update(cx, |ws, ws_cx| ws.refresh_user_scripts_cache(ws_cx));
+    }
+
     fn study_editor_data_root(&self) -> std::path::PathBuf {
         self.saved
             .writer()
@@ -2709,6 +3250,7 @@ impl TerminalApp {
     pub(super) fn clear_study_editor_console(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
             editor.diagnostics.clear();
+            editor.sync_diagnostics_handle();
             editor.preview_telemetry = None;
             editor.status_message = None;
             if let Ok(mut guard) = editor.telemetry_sink.lock() {

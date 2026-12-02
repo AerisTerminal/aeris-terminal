@@ -508,6 +508,33 @@ impl StudyProjectLibrary {
         }))
     }
 
+    /// Inserts an already-persisted project into the library without resetting its manifest
+    /// fields (`short_title`, `script_version`, `kind`, `favorite`, `implementation_revision`,
+    /// `capabilities`, `last_good_*` digests).
+    ///
+    /// # Errors
+    /// Returns an error if the library is full, `identifier` already exists, or validation fails.
+    pub fn insert_loaded(&mut self, project: StudyProject) -> Result<(), StudyProjectLibraryError> {
+        if self.projects.len() >= MAXIMUM_USER_STUDY_PROJECTS {
+            return Err(StudyProjectLibraryError::LibraryFull {
+                maximum: MAXIMUM_USER_STUDY_PROJECTS,
+            });
+        }
+        if self.projects.contains_key(&project.manifest.identifier) {
+            return Err(StudyProjectLibraryError::DuplicateIdentifier(
+                project.manifest.identifier.clone(),
+            ));
+        }
+        project.manifest.validate()?;
+        validate_study_source(&project.source)?;
+        if let Some(last_good) = &project.last_good_source {
+            validate_study_source(last_good)?;
+        }
+        let key = project.manifest.identifier.clone();
+        self.projects.insert(key, project);
+        Ok(())
+    }
+
     /// Replaces the editable source text while preserving `last_good_source`.
     ///
     /// # Errors
@@ -526,7 +553,40 @@ impl StudyProjectLibrary {
         Ok(())
     }
 
-    /// Records a successful build, advancing `last_good_source` and digest metadata.
+    /// Updates code-declared presentation metadata fields (`name`, `short_title`,
+    /// `script_version`, `kind`) on an existing project while preserving `favorite`,
+    /// `implementation_revision`, `last_good_source`, and digest metadata.
+    ///
+    /// # Errors
+    /// Returns an error if the project does not exist or the resulting manifest is invalid.
+    pub fn sync_manifest_metadata(
+        &mut self,
+        identifier: &str,
+        declared_title: Option<String>,
+        short_title: Option<String>,
+        script_version: u32,
+        kind: StudyScriptKind,
+    ) -> Result<(), StudyProjectLibraryError> {
+        let project = self
+            .projects
+            .get_mut(identifier)
+            .ok_or_else(|| StudyProjectLibraryError::UnknownProject(identifier.to_string()))?;
+        let mut candidate = project.manifest.clone();
+        if let Some(title) = declared_title
+            && !title.is_empty()
+        {
+            candidate.name = title;
+        }
+        candidate.short_title = short_title;
+        candidate.script_version = script_version;
+        candidate.kind = kind;
+        candidate.validate()?;
+        project.manifest = candidate;
+        Ok(())
+    }
+
+    /// Records a successful build, advancing `last_good_source`, `implementation_revision`, and
+    /// digest metadata.
     ///
     /// # Errors
     /// Returns an error if the project does not exist or digests are malformed.
@@ -541,6 +601,7 @@ impl StudyProjectLibrary {
             .get_mut(identifier)
             .ok_or_else(|| StudyProjectLibraryError::UnknownProject(identifier.to_string()))?;
         let mut candidate = project.manifest.clone();
+        candidate.implementation_revision = candidate.implementation_revision.saturating_add(1);
         candidate.last_good_source_sha256 = Some(source_sha256);
         candidate.last_good_artifact_sha256 = Some(artifact_sha256);
         candidate.validate()?;

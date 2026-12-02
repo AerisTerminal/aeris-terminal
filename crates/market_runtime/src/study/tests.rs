@@ -4301,3 +4301,446 @@ fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
         .expect("intrabar with every_tick override");
     assert_eq!(executed, vec![study_id]);
 }
+
+#[test]
+#[allow(clippy::cast_precision_loss)] // test row index is small and exact in f64.
+fn once_per_bar_close_gates_per_alert_timestamp_even_while_newer_bar_is_forming() {
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(2);
+    let owner = ConsumerId(NonZeroU64::MIN);
+    let source = series("ES");
+    let gen1 = ProviderGeneration(NonZeroU64::MIN);
+
+    let study_id = runtime
+        .register_native_for_consumer(
+            owner,
+            NativeStudyRegistration {
+                definition: definition(
+                    "bar_close_alert_probe",
+                    vec![market(source.clone(), StreamRequirements::BARS)],
+                    1,
+                    StudyInvalidationPolicy::FromFirstChanged,
+                ),
+                settings: StudySettings::default(),
+                program: NativeStudyProgram::stateless(|ctx| {
+                    let ts = ctx.timestamps().to_vec();
+                    let start = ctx.dirty_range().start;
+                    for (row, &bar_ts) in ts.iter().enumerate().skip(start) {
+                        ctx.output(0).unwrap().set(row, Some(row as f64))?;
+                        ctx.emit_alert(StudyAlertEvent {
+                            condition_id: "bar_closed".to_string(),
+                            message: format!("closed at {row}"),
+                            bar_timestamp_unix_nanos: bar_ts,
+                            frequency: StudyAlertFrequency::OncePerBarClose,
+                        })?;
+                    }
+                    // Also emit an alert for the previous bar whenever we are on a new forming bar.
+                    if ts.len() >= 2 {
+                        let prev = ts.len() - 2;
+                        ctx.emit_alert(StudyAlertEvent {
+                            condition_id: "bar_closed".to_string(),
+                            message: format!("prev closed at {prev}"),
+                            bar_timestamp_unix_nanos: ts[prev],
+                            frequency: StudyAlertFrequency::OncePerBarClose,
+                        })?;
+                    }
+                    Ok(())
+                }),
+            },
+        )
+        .expect("register");
+    runtime.reconcile_market_leases(&mut engine).expect("lease");
+    engine
+        .install_history(gen1, &source, 2, 3, bars())
+        .expect("history");
+    assert!(runtime.execute_ready(&engine, study_id).expect("covering"));
+    let initial = runtime.take_triggered_alerts(study_id);
+    assert_eq!(initial.len(), 2, "both closed historical bars fire once");
+
+    // Bar 3 opens as forming: alert for bar 3 must be suppressed.
+    let bar3 = bar(3, 120, 10_500);
+    let ts3 = bar3.exchange_timestamp_unix_nanos;
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, bar3, true)
+        .expect("bar 3 forming");
+    runtime
+        .execute_live_market_change(&engine, &source, ts3)
+        .expect("bar 3 exec");
+    assert_eq!(
+        runtime.take_triggered_alerts(study_id),
+        Vec::new(),
+        "forming bar 3 must not trigger OncePerBarClose"
+    );
+
+    // Bar 4 opens as forming: bar 3 is now closed (< ts4), so its OncePerBarClose alert fires
+    // even though bar 4 is forming, while bar 4's own alert is suppressed.
+    let bar4 = bar(4, 180, 10_600);
+    let ts4 = bar4.exchange_timestamp_unix_nanos;
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, bar4, true)
+        .expect("bar 4 forming");
+    runtime
+        .execute_live_market_change(&engine, &source, ts4)
+        .expect("bar 4 exec");
+    let alerts = runtime.take_triggered_alerts(study_id);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].bar_timestamp_unix_nanos, ts3);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn calendar_htf_periods_prevent_lookahead_under_confirmed_only() {
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(4);
+    let primary = series("ES");
+    let gen1 = ProviderGeneration(NonZeroU64::MIN);
+
+    // Session (Daily): 2026-01-01 00:00 UTC and 2026-01-02 00:00 UTC
+    let jan1_secs: i64 = 1_767_225_600;
+    let day_secs: i64 = 86_400;
+    let ns = |secs: i64| secs * 1_000_000_000;
+
+    let mut daily = series("ES");
+    daily.period = BarPeriod::Session { days: 1 };
+    let mut monthly = series("ES");
+    monthly.period = BarPeriod::Month { months: 1 };
+
+    let study_id = runtime
+        .register(definition(
+            "calendar_htf_probe",
+            vec![
+                market(primary.clone(), StreamRequirements::BARS),
+                market(daily.clone(), StreamRequirements::BARS),
+                market(monthly.clone(), StreamRequirements::BARS),
+            ],
+            1,
+            StudyInvalidationPolicy::SameRange,
+        ))
+        .expect("register");
+    runtime
+        .reconcile_market_leases(&mut engine)
+        .expect("leases");
+
+    let make_bar = |seq: u64, ts_secs: i64, close: i64| MarketBar {
+        source_sequence: seq,
+        exchange_timestamp_seconds: ts_secs,
+        exchange_timestamp_unix_nanos: ns(ts_secs),
+        open: close,
+        high: close + 10,
+        low: close - 10,
+        close,
+        volume: 100,
+    };
+
+    engine
+        .install_history(
+            gen1,
+            &daily,
+            2,
+            3,
+            vec![
+                make_bar(1, jan1_secs, 100),
+                make_bar(2, jan1_secs + day_secs, 200),
+            ],
+        )
+        .expect("daily installs");
+    // 2026-01-01 and 2026-02-01 (31 days later)
+    engine
+        .install_history(
+            gen1,
+            &monthly,
+            2,
+            3,
+            vec![
+                make_bar(1, jan1_secs, 100),
+                make_bar(2, jan1_secs + 31 * day_secs, 200),
+            ],
+        )
+        .expect("monthly installs");
+
+    let daily_view = runtime
+        .market_input(&engine, study_id, 1)
+        .expect("valid")
+        .expect("daily ready");
+    let monthly_view = runtime
+        .market_input(&engine, study_id, 2)
+        .expect("valid")
+        .expect("monthly ready");
+    let confirmed = StudyRequestContext {
+        confirmation: StudyMtfConfirmation::ConfirmedOnly,
+        gaps: StudyMtfGapPolicy::CarryForward,
+    };
+
+    // Mid-day on Jan 1: Jan 1 daily bar is still open -> must NOT leak Jan 1 close.
+    assert_eq!(
+        align_higher_timeframe_bar(ns(jan1_secs + 12 * 3600), None, &daily_view, confirmed),
+        None
+    );
+    // Start of Jan 2: Jan 1 daily bar is confirmed, Jan 2 is still open -> returns Jan 1 (0).
+    assert_eq!(
+        align_higher_timeframe_bar(ns(jan1_secs + day_secs), None, &daily_view, confirmed),
+        Some(0)
+    );
+    // Mid-day on Jan 2 (tail bar, even when !forming): Jan 2 is still open -> returns Jan 1 (0).
+    assert_eq!(
+        align_higher_timeframe_bar(
+            ns(jan1_secs + day_secs + 6 * 3600),
+            None,
+            &daily_view,
+            confirmed
+        ),
+        Some(0)
+    );
+    // Start of Jan 3: Jan 2 daily bar has elapsed -> returns Jan 2 (1).
+    assert_eq!(
+        align_higher_timeframe_bar(ns(jan1_secs + 2 * day_secs), None, &daily_view, confirmed),
+        Some(1)
+    );
+
+    // Mid-January (Jan 15): Jan monthly bar is still open -> None.
+    assert_eq!(
+        align_higher_timeframe_bar(
+            ns(jan1_secs + 14 * day_secs),
+            None,
+            &monthly_view,
+            confirmed
+        ),
+        None
+    );
+    // Feb 15: Feb monthly bar is still open -> returns Jan (0).
+    assert_eq!(
+        align_higher_timeframe_bar(
+            ns(jan1_secs + 45 * day_secs),
+            None,
+            &monthly_view,
+            confirmed
+        ),
+        Some(0)
+    );
+    // Mar 1 (2026 is not leap, Feb has 28 days -> 31 + 28 = 59 days): Feb is confirmed -> returns Feb (1).
+    assert_eq!(
+        align_higher_timeframe_bar(
+            ns(jan1_secs + 59 * day_secs),
+            None,
+            &monthly_view,
+            confirmed
+        ),
+        Some(1)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn var_state_rolls_back_on_forming_bar_ticks_while_varip_persists() {
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(2);
+    let owner = ConsumerId(NonZeroU64::MIN);
+    let source = series("ES");
+    let gen1 = ProviderGeneration(NonZeroU64::MIN);
+
+    let study_id = runtime
+        .register_native_for_consumer(
+            owner,
+            NativeStudyRegistration {
+                definition: definition(
+                    "var_vs_varip_probe",
+                    vec![market(source.clone(), StreamRequirements::BARS)],
+                    2,
+                    StudyInvalidationPolicy::FromFirstChanged,
+                ),
+                settings: StudySettings::default(),
+                program: NativeStudyProgram::stateful(
+                    |ctx| {
+                        let var_count = ctx.state_mut::<u32>().unwrap();
+                        *var_count += 1;
+                        let v = f64::from(*var_count);
+                        let varip_count = ctx.intrabar_state_mut::<u32>().unwrap();
+                        *varip_count += 1;
+                        let vp = f64::from(*varip_count);
+                        let last = ctx.timestamps().len() - 1;
+                        for row in ctx.dirty_range().start..=last {
+                            ctx.output(0).unwrap().set(row, Some(v))?;
+                            ctx.output(1).unwrap().set(row, Some(vp))?;
+                        }
+                        Ok(())
+                    },
+                    |_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>())),
+                )
+                .with_intrabar_state(|_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>()))),
+            },
+        )
+        .expect("register");
+    runtime.reconcile_market_leases(&mut engine).expect("lease");
+    engine
+        .install_history(gen1, &source, 2, 3, bars())
+        .expect("history");
+    assert!(runtime.execute_ready(&engine, study_id).expect("covering"));
+    // Covering pass on closed bars: var=1, varip=1.
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values(),
+        &[Some(1.0), Some(1.0)]
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values(),
+        &[Some(1.0), Some(1.0)]
+    );
+
+    // Tick 1 on forming bar 3: var sees 1 -> 2 (not committed), varip sees 1 -> 2 (committed).
+    let b3 = bar(3, 120, 10_500);
+    let ts3 = b3.exchange_timestamp_unix_nanos;
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, b3, true)
+        .expect("tick 1");
+    runtime
+        .execute_live_market_change(&engine, &source, ts3)
+        .expect("exec tick 1");
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        Some(2.0)
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values()[2],
+        Some(2.0)
+    );
+
+    // Tick 2 on same forming bar 3: var rolls back to 1 -> 2; varip keeps 2 -> 3!
+    let b3_tick2 = MarketBar {
+        close: b3.close + 50,
+        ..b3
+    };
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, b3_tick2, true)
+        .expect("tick 2");
+    runtime
+        .execute_live_market_change(&engine, &source, ts3)
+        .expect("exec tick 2");
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        Some(2.0),
+        "var must roll back to last confirmed state across forming-bar ticks"
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values()[2],
+        Some(3.0),
+        "varip must persist across forming-bar ticks"
+    );
+
+    // Bar 3 closes (forming = false): var commits 1 -> 2 permanently.
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, b3_tick2, false)
+        .expect("close bar 3");
+    runtime
+        .execute_live_market_change(&engine, &source, ts3)
+        .expect("exec close bar 3");
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        Some(2.0)
+    );
+
+    // Bar 4 opens: var starts from committed 2 -> 3!
+    let b4 = bar(4, 180, 10_700);
+    let ts4 = b4.exchange_timestamp_unix_nanos;
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, b4, true)
+        .expect("bar 4");
+    runtime
+        .execute_live_market_change(&engine, &source, ts4)
+        .expect("exec bar 4");
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[3],
+        Some(3.0)
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values()[3],
+        Some(5.0)
+    );
+}
+
+#[test]
+#[allow(clippy::cast_precision_loss)] // test close price is small and exact in f64.
+fn throttled_cadence_schedules_and_flushes_trailing_update() {
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(2);
+    let owner = ConsumerId(NonZeroU64::MIN);
+    let source = series("ES");
+    let gen1 = ProviderGeneration(NonZeroU64::MIN);
+
+    let study_id = runtime
+        .register_native_for_consumer(
+            owner,
+            NativeStudyRegistration {
+                definition: definition(
+                    "throttled_probe",
+                    vec![market(source.clone(), StreamRequirements::BARS)],
+                    1,
+                    StudyInvalidationPolicy::FromFirstChanged,
+                ),
+                settings: StudySettings::default(),
+                program: NativeStudyProgram::stateless(|ctx| {
+                    let (inputs, outputs) = ctx.split();
+                    let Some(StudyInputSeries::Market(market)) = inputs.input(0) else {
+                        return Err("missing market".to_string());
+                    };
+                    let close = market.field(StudyBarField::Close);
+                    let dirty = inputs.dirty_range();
+                    let end = dirty.end_exclusive.unwrap_or(close.len()).min(close.len());
+                    for row in dirty.start..end {
+                        outputs[0].set(row, close.value(row).map(|v| v as f64))?;
+                    }
+                    Ok(())
+                })
+                .with_update_cadence(StudyUpdateCadence::ThrottledMs(500)),
+            },
+        )
+        .expect("register");
+    runtime.reconcile_market_leases(&mut engine).expect("lease");
+    engine
+        .install_history(gen1, &source, 2, 3, bars())
+        .expect("history");
+    assert!(runtime.execute_ready(&engine, study_id).expect("covering"));
+
+    // First tick on forming bar 3 runs immediately (new bar).
+    let b3 = bar(3, 120, 10_500);
+    let ts3 = b3.exchange_timestamp_unix_nanos;
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, b3, true)
+        .expect("tick 1");
+    let first = runtime
+        .execute_live_market_change(&engine, &source, ts3)
+        .expect("first live");
+    assert_eq!(first, vec![study_id]);
+    assert!(runtime.next_throttle_flush_deadline().is_none());
+
+    // Immediate second tick on same forming bar is throttled and schedules a trailing flush.
+    let b3_v2 = MarketBar {
+        high: 10_999,
+        close: 10_999,
+        ..b3
+    };
+    engine
+        .install_realtime_tail(gen1, &source, 2, 3, b3_v2, true)
+        .expect("tick 2");
+    let suppressed = runtime
+        .execute_live_market_change(&engine, &source, ts3)
+        .expect("suppressed live");
+    assert_eq!(suppressed, Vec::<StudyInstanceId>::new());
+    let due_at = runtime
+        .next_throttle_flush_deadline()
+        .expect("trailing flush deadline must be scheduled");
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        Some(10_500.0)
+    );
+
+    // Flushing at due_at delivers the latest tick value (10_999) and clears the deadline.
+    let mut no_live = |_: &StudyMarketInput| None;
+    let batch = runtime
+        .flush_due_throttled_studies_with_live(&engine, due_at, &mut no_live, None)
+        .expect("flush due");
+    assert_eq!(batch.executed, vec![study_id]);
+    assert!(runtime.next_throttle_flush_deadline().is_none());
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        Some(10_999.0)
+    );
+}

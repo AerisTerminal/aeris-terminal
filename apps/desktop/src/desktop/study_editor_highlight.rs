@@ -7,7 +7,8 @@
 
 use super::native_ui::theme::gpui_color;
 use aeris_design_system::AerisTheme;
-use gpui::{Hsla, TextRun};
+use aeris_study_sdk::project::{StudyDiagnostic, StudyDiagnosticSeverity};
+use gpui::{Hsla, TextRun, UnderlineStyle, px};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -151,6 +152,48 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
         insert: "super::strategy::exit(i, \"Exit\", \"Long\", tp, sl);",
         signature: "strategy::exit(bar_idx, id, from_entry, tp, sl)",
         doc: "Attach take-profit / stop-loss bracket",
+    },
+    StudyCompletion {
+        trigger: "strategy::entry_order",
+        insert: "super::strategy::entry_order(i, \"Break\", true, 1.0, f64::NAN, stop_px, \"OCA\");",
+        signature: "strategy::entry_order(bar_idx, id, is_long, qty, limit, stop, oca_group)",
+        doc: "Resting limit, stop, or stop-limit order with optional OCA group",
+    },
+    StudyCompletion {
+        trigger: "strategy::exit_trailing",
+        insert: "super::strategy::exit_trailing(i, \"Trail\", \"Long\", tp, sl, f64::NAN, trail_dist);",
+        signature: "strategy::exit_trailing(bar_idx, id, from_entry, tp, sl, trail_price, trail_offset)",
+        doc: "Attach bracket with trailing stop distance & optional activation price",
+    },
+    StudyCompletion {
+        trigger: "strategy::cancel",
+        insert: "super::strategy::cancel(i, \"Break\");",
+        signature: "strategy::cancel(bar_idx, id)",
+        doc: "Cancel a resting pending strategy order by id",
+    },
+    StudyCompletion {
+        trigger: "ta::SmaState",
+        insert: "let mut sma = super::ta::SmaState::new(20);",
+        signature: "ta::SmaState::new(period).next(val) -> f64",
+        doc: "O(1)-per-bar incremental SMA state for on_bar studies",
+    },
+    StudyCompletion {
+        trigger: "ta::EmaState",
+        insert: "let mut ema = super::ta::EmaState::new(20);",
+        signature: "ta::EmaState::new(period).next(val) -> f64",
+        doc: "O(1)-per-bar incremental EMA state for on_bar studies",
+    },
+    StudyCompletion {
+        trigger: "ta::RsiState",
+        insert: "let mut rsi = super::ta::RsiState::new(14);",
+        signature: "ta::RsiState::new(period).next(val) -> f64",
+        doc: "O(1)-per-bar incremental Wilder RSI state for on_bar studies",
+    },
+    StudyCompletion {
+        trigger: "ta::SeriesMemo",
+        insert: "let mut memo = super::ta::SeriesMemo::new();",
+        signature: "ta::SeriesMemo::new().ema(slot, src, period) -> &[f64]",
+        doc: "Lazy call-site-memoized TA series cache",
     },
     StudyCompletion {
         trigger: "draw_box_text",
@@ -376,34 +419,179 @@ fn is_study_sdk_namespace(word: &str) -> bool {
 }
 
 type SyntaxHighlighterFn = Arc<dyn Fn(&str, &TextRun) -> Vec<TextRun> + Send + Sync>;
-type HighlightCacheEntry = (usize, u64, Hsla, Vec<TextRun>);
+type HighlightCacheEntry = (usize, u64, u64, Hsla, Vec<TextRun>);
 
-/// Builds a theme-aware, cached Rust syntax highlighter callback for `gpui_base::input::TextareaState`.
-///
-/// Caches the most recent tokenized run vector keyed by `(text_len, text_hash, base_color)` so
-/// live chart redraws never re-lex unchanged editor text.
+/// Builds a theme-aware, cached Rust syntax highlighter callback for `gpui_base::input::TextareaState`
+/// that also overlays wavy diagnostic underlines from `diagnostics`.
 #[must_use]
-pub(super) fn rust_syntax_highlighter(theme: &AerisTheme) -> SyntaxHighlighterFn {
+pub(super) fn rust_syntax_highlighter_with_diagnostics(
+    theme: &AerisTheme,
+    diagnostics: Arc<Mutex<Vec<StudyDiagnostic>>>,
+) -> SyntaxHighlighterFn {
     let palette = RustPalette::from_theme(theme);
+    let err_color = gpui_color(theme.colors.danger);
+    let warn_color = gpui_color(theme.colors.text_warning);
     let cache: Mutex<Option<HighlightCacheEntry>> = Mutex::new(None);
     Arc::new(move |text: &str, base: &TextRun| {
+        let diags = diagnostics.lock().map(|g| g.clone()).unwrap_or_default();
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
-        let hash = hasher.finish();
+        let text_hash = hasher.finish();
+        let mut diag_hasher = DefaultHasher::new();
+        diags.len().hash(&mut diag_hasher);
+        for d in &diags {
+            d.line.hash(&mut diag_hasher);
+            d.column.hash(&mut diag_hasher);
+            (d.severity == StudyDiagnosticSeverity::Error).hash(&mut diag_hasher);
+        }
+        let diag_hash = diag_hasher.finish();
+
         if let Ok(guard) = cache.lock()
-            && let Some((cached_len, cached_hash, cached_color, runs)) = guard.as_ref()
+            && let Some((cached_len, cached_text_hash, cached_diag_hash, cached_color, runs)) =
+                guard.as_ref()
             && *cached_len == text.len()
-            && *cached_hash == hash
+            && *cached_text_hash == text_hash
+            && *cached_diag_hash == diag_hash
             && *cached_color == base.color
         {
             return runs.clone();
         }
-        let runs = tokenize_rust_runs(text, base, palette);
+        let mut runs = tokenize_rust_runs(text, base, palette);
+        if !diags.is_empty() {
+            let mut spans: Vec<(usize, usize, Hsla)> = diags
+                .iter()
+                .filter_map(|d| {
+                    let (start, end) = diagnostic_token_byte_range(text, d.line, d.column);
+                    (start < end).then_some((
+                        start,
+                        end,
+                        if d.severity == StudyDiagnosticSeverity::Error {
+                            err_color
+                        } else {
+                            warn_color
+                        },
+                    ))
+                })
+                .collect();
+            spans.sort_by_key(|(s, _, _)| *s);
+            runs = apply_wavy_underlines(runs, &spans);
+        }
         if let Ok(mut guard) = cache.lock() {
-            *guard = Some((text.len(), hash, base.color, runs.clone()));
+            *guard = Some((text.len(), text_hash, diag_hash, base.color, runs.clone()));
         }
         runs
     })
+}
+
+fn apply_wavy_underlines(runs: Vec<TextRun>, spans: &[(usize, usize, Hsla)]) -> Vec<TextRun> {
+    if spans.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + spans.len() * 2);
+    let mut offset = 0usize;
+    for run in runs {
+        let run_start = offset;
+        let run_end = offset + run.len;
+        offset = run_end;
+        let mut cur = run_start;
+        for &(sp_start, sp_end, color) in spans {
+            if sp_end <= cur || sp_start >= run_end {
+                continue;
+            }
+            let overlap_start = cur.max(sp_start);
+            let overlap_end = run_end.min(sp_end);
+            if overlap_start > cur {
+                let mut before = run.clone();
+                before.len = overlap_start - cur;
+                out.push(before);
+            }
+            if overlap_end > overlap_start {
+                let mut underlined = run.clone();
+                underlined.len = overlap_end - overlap_start;
+                underlined.underline = Some(UnderlineStyle {
+                    thickness: px(1.5),
+                    color: Some(color),
+                    wavy: true,
+                });
+                out.push(underlined);
+                cur = overlap_end;
+            }
+        }
+        if cur < run_end {
+            let mut tail = run;
+            tail.len = run_end - cur;
+            out.push(tail);
+        }
+    }
+    out
+}
+
+/// Computes a tight token/line byte range for an inline diagnostic squiggle.
+#[must_use]
+pub(super) fn diagnostic_token_byte_range(source: &str, line: u32, column: u32) -> (usize, usize) {
+    let (start, line_end) = line_column_to_byte_range(source, line, column);
+    if start >= line_end {
+        return (start, line_end);
+    }
+    let slice = &source[start..line_end];
+    let tok_len = slice
+        .char_indices()
+        .find(|&(i, ch)| i > 0 && !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '!')))
+        .map_or(slice.len(), |(i, _)| i);
+    (start, (start + tok_len).min(line_end).max(start))
+}
+
+/// Extracts the identifier/directive prefix immediately preceding `cursor` for live autocomplete.
+#[must_use]
+pub(super) fn completion_prefix_at_cursor(source: &str, cursor: usize) -> Option<(usize, String)> {
+    let clamped = cursor.min(source.len());
+    if !source.is_char_boundary(clamped) {
+        return None;
+    }
+    let prefix_slice = &source[..clamped];
+    let start = prefix_slice
+        .char_indices()
+        .rfind(|&(_, ch)| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '@' | '!')))
+        .map_or(0, |(idx, ch)| idx + ch.len_utf8());
+    let token = &source[start..clamped];
+    if token.len() < 2 {
+        return None;
+    }
+    Some((start, token.to_string()))
+}
+
+/// Looks up Study SDK hover documentation for the token under `byte_offset`.
+#[must_use]
+pub(super) fn doc_at_byte_offset(
+    source: &str,
+    byte_offset: usize,
+) -> Option<&'static StudyCompletion> {
+    if byte_offset >= source.len() || !source.is_char_boundary(byte_offset) {
+        return None;
+    }
+    let is_tok = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | ':' | '@' | '!');
+    let left = source[..byte_offset]
+        .char_indices()
+        .rfind(|&(_, ch)| !is_tok(ch))
+        .map_or(0, |(i, ch)| i + ch.len_utf8());
+    let right = source[byte_offset..]
+        .char_indices()
+        .find(|&(_, ch)| !is_tok(ch))
+        .map_or(source.len(), |(i, _)| byte_offset + i);
+    let token = source.get(left..right)?;
+    if token.len() < 2 {
+        return None;
+    }
+    let normalized = token.strip_prefix("super::").unwrap_or(token);
+    STUDY_COMPLETIONS
+        .iter()
+        .find(|c| c.trigger == normalized || c.trigger.trim_end_matches(':') == normalized)
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(super) fn rust_syntax_highlighter(theme: &AerisTheme) -> SyntaxHighlighterFn {
+    rust_syntax_highlighter_with_diagnostics(theme, Arc::new(Mutex::new(Vec::new())))
 }
 
 fn is_rust_keyword(word: &str) -> bool {
@@ -705,5 +893,38 @@ mod tests {
         let src = "fn a() {\n    out[0] = \"bad\";\n}\n";
         let (start, end) = line_column_to_byte_range(src, 2, 5);
         assert_eq!(&src[start..end], "out[0] = \"bad\";");
+    }
+
+    #[test]
+    fn highlighter_attaches_wavy_underlines_and_completion_helpers_resolve_tokens() {
+        let theme = AerisTheme::dark();
+        let diags = Arc::new(Mutex::new(vec![StudyDiagnostic {
+            severity: StudyDiagnosticSeverity::Error,
+            line: 1,
+            column: 5,
+            code: Some("E0425".to_string()),
+            message: "cannot find value".to_string(),
+        }]));
+        let hl = rust_syntax_highlighter_with_diagnostics(&theme, diags);
+        let src = "let x = super::ta::ema(close, 20);";
+        let base = TextRun {
+            len: 0,
+            font: gpui::font("Inter"),
+            color: gpui_color(theme.colors.text_default),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = hl(src, &base);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), src.len());
+        assert!(
+            runs.iter().any(|r| r.underline.is_some_and(|u| u.wavy)),
+            "expected wavy diagnostic underline"
+        );
+        let (p_start, p_tok) = completion_prefix_at_cursor("let v = ta::em", 14).unwrap();
+        assert_eq!(p_start, 8);
+        assert_eq!(p_tok, "ta::em");
+        let doc = doc_at_byte_offset(src, 20).expect("ta::ema doc");
+        assert_eq!(doc.trigger, "ta::ema");
     }
 }
