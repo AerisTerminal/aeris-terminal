@@ -463,15 +463,6 @@ fn run_realtime(
         ) {
             return;
         }
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connected(generation),
-            wake,
-            stop,
-        ) {
-            return;
-        }
 
         let mut ws = CoinbaseSocket::new();
         let mut books: BTreeMap<String, CoinbaseBookState> = BTreeMap::new();
@@ -479,6 +470,7 @@ fn run_realtime(
         let mut backfilled_trades: BTreeSet<String> = BTreeSet::new();
         let mut seq: u64 = 0;
         let mut demand_dirty = true;
+        let mut connected = false;
         let mut failed = false;
 
         'session: loop {
@@ -530,6 +522,19 @@ fn run_realtime(
                     &mut seq,
                 );
                 demand_dirty = false;
+                if !connected && ws.socket.is_some() {
+                    if !emit_lifecycle(
+                        sink,
+                        events,
+                        CryptoRealtimeEvent::Connected(generation),
+                        wake,
+                        stop,
+                    ) {
+                        ws.close();
+                        return;
+                    }
+                    connected = true;
+                }
             }
 
             if ws.socket.is_none() {

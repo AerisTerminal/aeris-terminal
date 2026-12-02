@@ -56,6 +56,7 @@ pub(super) struct ChartPaneController {
     current_generation: u64,
     displayed_generation: Option<u64>,
     initial_instrument_applied: bool,
+    initial_handoff_pending: bool,
 }
 
 impl Default for ChartPaneController {
@@ -68,6 +69,7 @@ impl Default for ChartPaneController {
             current_generation: 1,
             displayed_generation: None,
             initial_instrument_applied: false,
+            initial_handoff_pending: true,
         }
     }
 }
@@ -136,6 +138,15 @@ impl ChartPaneController {
 
     pub(super) fn finish_replacement(&mut self) {
         self.restore_target = None;
+        self.initial_handoff_pending = false;
+    }
+
+    pub(super) fn finish_initial_handoff(&mut self) {
+        self.initial_handoff_pending = false;
+    }
+
+    pub(super) fn awaiting_initial_handoff(&self) -> bool {
+        self.initial_handoff_pending
     }
 
     #[cfg(test)]
@@ -259,6 +270,20 @@ mod tests {
         assert!(pane.accept_publication(7));
         assert!(!pane.adopt_initial_instrument(7));
         assert!(!pane.adopt_initial_instrument(8));
+    }
+
+    #[test]
+    fn initial_handoff_stays_pending_after_chart_install_until_settled() {
+        let mut pane = ChartPaneController::default();
+        assert!(pane.awaiting_initial_handoff());
+        pane.chart_installed();
+        assert!(!pane.chart_needs_replacement());
+        assert!(
+            pane.awaiting_initial_handoff(),
+            "installing the initial history snapshot does not settle live handoff"
+        );
+        pane.finish_initial_handoff();
+        assert!(!pane.awaiting_initial_handoff());
     }
 
     #[test]

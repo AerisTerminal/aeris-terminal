@@ -662,6 +662,14 @@ impl SharedCryptoCatalogs {
         &self,
         force_refresh: bool,
     ) -> CryptoResult<Arc<aeris_binance_market_adapter::BinanceCatalog>> {
+        self.get_or_fetch_binance_with_timeout(force_refresh, None)
+    }
+
+    pub(crate) fn get_or_fetch_binance_with_timeout(
+        &self,
+        force_refresh: bool,
+        timeout: Option<Duration>,
+    ) -> CryptoResult<Arc<aeris_binance_market_adapter::BinanceCatalog>> {
         let mut guard = self
             .binance
             .lock()
@@ -672,9 +680,11 @@ impl SharedCryptoCatalogs {
         {
             return Ok(Arc::clone(catalog));
         }
-        let loaded = Arc::new(aeris_binance_market_adapter::fetch_catalog(
-            aeris_binance_market_adapter::BinanceHttpConfig::default(),
-        )?);
+        let mut config = aeris_binance_market_adapter::BinanceHttpConfig::default();
+        if let Some(timeout) = timeout {
+            config.timeout = timeout;
+        }
+        let loaded = Arc::new(aeris_binance_market_adapter::fetch_catalog(config)?);
         *guard = Some((Instant::now(), Arc::clone(&loaded)));
         Ok(loaded)
     }
@@ -682,6 +692,14 @@ impl SharedCryptoCatalogs {
     pub(crate) fn get_or_fetch_bybit(
         &self,
         force_refresh: bool,
+    ) -> CryptoResult<Arc<aeris_bybit_market_adapter::BybitCatalog>> {
+        self.get_or_fetch_bybit_with_timeout(force_refresh, None)
+    }
+
+    pub(crate) fn get_or_fetch_bybit_with_timeout(
+        &self,
+        force_refresh: bool,
+        timeout: Option<Duration>,
     ) -> CryptoResult<Arc<aeris_bybit_market_adapter::BybitCatalog>> {
         let mut guard = self
             .bybit
@@ -693,9 +711,11 @@ impl SharedCryptoCatalogs {
         {
             return Ok(Arc::clone(catalog));
         }
-        let loaded = Arc::new(aeris_bybit_market_adapter::fetch_catalog(
-            aeris_bybit_market_adapter::BybitHttpConfig::default(),
-        )?);
+        let mut config = aeris_bybit_market_adapter::BybitHttpConfig::default();
+        if let Some(timeout) = timeout {
+            config.timeout = timeout;
+        }
+        let loaded = Arc::new(aeris_bybit_market_adapter::fetch_catalog(config)?);
         *guard = Some((Instant::now(), Arc::clone(&loaded)));
         Ok(loaded)
     }
@@ -703,6 +723,14 @@ impl SharedCryptoCatalogs {
     pub(crate) fn get_or_fetch_okx(
         &self,
         force_refresh: bool,
+    ) -> CryptoResult<Arc<aeris_okx_market_adapter::OkxCatalog>> {
+        self.get_or_fetch_okx_with_timeout(force_refresh, None)
+    }
+
+    pub(crate) fn get_or_fetch_okx_with_timeout(
+        &self,
+        force_refresh: bool,
+        timeout: Option<Duration>,
     ) -> CryptoResult<Arc<aeris_okx_market_adapter::OkxCatalog>> {
         let mut guard = self
             .okx
@@ -714,9 +742,11 @@ impl SharedCryptoCatalogs {
         {
             return Ok(Arc::clone(catalog));
         }
-        let loaded = Arc::new(aeris_okx_market_adapter::fetch_catalog(
-            aeris_okx_market_adapter::OkxHttpConfig::default(),
-        )?);
+        let mut config = aeris_okx_market_adapter::OkxHttpConfig::default();
+        if let Some(timeout) = timeout {
+            config.timeout = timeout;
+        }
+        let loaded = Arc::new(aeris_okx_market_adapter::fetch_catalog(config)?);
         *guard = Some((Instant::now(), Arc::clone(&loaded)));
         Ok(loaded)
     }
@@ -724,6 +754,14 @@ impl SharedCryptoCatalogs {
     pub(crate) fn get_or_fetch_coinbase(
         &self,
         force_refresh: bool,
+    ) -> CryptoResult<Arc<aeris_coinbase_market_adapter::CoinbaseCatalog>> {
+        self.get_or_fetch_coinbase_with_timeout(force_refresh, None)
+    }
+
+    pub(crate) fn get_or_fetch_coinbase_with_timeout(
+        &self,
+        force_refresh: bool,
+        timeout: Option<Duration>,
     ) -> CryptoResult<Arc<aeris_coinbase_market_adapter::CoinbaseCatalog>> {
         let mut guard = self
             .coinbase
@@ -735,9 +773,11 @@ impl SharedCryptoCatalogs {
         {
             return Ok(Arc::clone(catalog));
         }
-        let loaded = Arc::new(aeris_coinbase_market_adapter::fetch_catalog(
-            aeris_coinbase_market_adapter::CoinbaseHttpConfig::default(),
-        )?);
+        let mut config = aeris_coinbase_market_adapter::CoinbaseHttpConfig::default();
+        if let Some(timeout) = timeout {
+            config.timeout = timeout;
+        }
+        let loaded = Arc::new(aeris_coinbase_market_adapter::fetch_catalog(config)?);
         *guard = Some((Instant::now(), Arc::clone(&loaded)));
         Ok(loaded)
     }

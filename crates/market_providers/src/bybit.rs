@@ -521,20 +521,12 @@ fn run_realtime(
         ) {
             return;
         }
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connected(generation),
-            wake,
-            stop,
-        ) {
-            return;
-        }
 
         let mut linear = BybitSegmentSocket::new(BybitMarketKind::Linear, BYBIT_LINEAR_WS_URL);
         let mut spot = BybitSegmentSocket::new(BybitMarketKind::Spot, BYBIT_SPOT_WS_URL);
         let mut seq: u64 = 0;
         let mut demand_dirty = true;
+        let mut connected = false;
         let mut failed = false;
 
         'session: loop {
@@ -558,13 +550,31 @@ fn run_realtime(
             }
 
             if demand_dirty {
-                if linear.reconcile(&demand, stop).is_err()
-                    || spot.reconcile(&demand, stop).is_err()
-                {
+                let reconcile_ok = std::thread::scope(|scope| {
+                    let lin = scope.spawn(|| linear.reconcile(&demand, stop));
+                    let sp = scope.spawn(|| spot.reconcile(&demand, stop));
+                    lin.join().is_ok_and(|res| res.is_ok())
+                        && sp.join().is_ok_and(|res| res.is_ok())
+                });
+                if !reconcile_ok {
                     failed = true;
                     break 'session;
                 }
                 demand_dirty = false;
+                if !connected && (linear.socket.is_some() || spot.socket.is_some()) {
+                    if !emit_lifecycle(
+                        sink,
+                        events,
+                        CryptoRealtimeEvent::Connected(generation),
+                        wake,
+                        stop,
+                    ) {
+                        linear.close();
+                        spot.close();
+                        return;
+                    }
+                    connected = true;
+                }
             }
 
             let mut any_socket = false;

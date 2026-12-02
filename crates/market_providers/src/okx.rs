@@ -494,15 +494,6 @@ fn run_realtime(
         ) {
             return;
         }
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connected(generation),
-            wake,
-            stop,
-        ) {
-            return;
-        }
 
         let mut public_ws = OkxSocket::new(OKX_PUBLIC_WS_URL);
         let mut business_ws = OkxSocket::new(OKX_BUSINESS_WS_URL);
@@ -510,6 +501,7 @@ fn run_realtime(
         let mut trade_dedup: BTreeMap<String, TradeDedupRing<String>> = BTreeMap::new();
         let mut seq: u64 = 0;
         let mut demand_dirty = true;
+        let mut connected = false;
         let mut failed = false;
 
         'session: loop {
@@ -544,48 +536,19 @@ fn run_realtime(
                         pub_args.insert(("books".to_string(), sym.inst_id));
                     }
                 }
-                let has_swap_demand = demand
+                let swap_inst_ids: BTreeSet<String> = demand
                     .candles
                     .iter()
                     .map(|c| &c.instrument)
                     .chain(&demand.trades)
                     .chain(&demand.quotes)
                     .chain(&demand.books)
-                    .any(|inst| {
-                        parse_provider_symbol(&inst.provider_symbol)
-                            .is_ok_and(|sym| sym.kind == OkxMarketKind::Swap)
-                    });
-                if has_swap_demand {
+                    .filter_map(|inst| parse_provider_symbol(&inst.provider_symbol).ok())
+                    .filter(|sym| sym.kind == OkxMarketKind::Swap)
+                    .map(|sym| sym.inst_id)
+                    .collect();
+                if !swap_inst_ids.is_empty() {
                     pub_args.insert(("liquidation-orders".to_string(), "SWAP".to_string()));
-                    for inst in demand
-                        .candles
-                        .iter()
-                        .map(|c| &c.instrument)
-                        .chain(&demand.trades)
-                        .chain(&demand.quotes)
-                        .chain(&demand.books)
-                    {
-                        if let Ok(sym) = parse_provider_symbol(&inst.provider_symbol)
-                            && sym.kind == OkxMarketKind::Swap
-                        {
-                            let ct_scale = ct_vals
-                                .read()
-                                .ok()
-                                .and_then(|m| m.get(&sym.inst_id).copied())
-                                .map_or(1.0, aeris_okx_market_adapter::liquidations::ct_val_scale);
-                            if let Ok(rest_events) =
-                                aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
-                                    &sym.inst_id,
-                                    ct_scale,
-                                    stop,
-                                )
-                            {
-                                for ev in rest_events {
-                                    liquidation_ledger.record(&sym.inst_id, ev);
-                                }
-                            }
-                        }
-                    }
                 }
                 let mut biz_args = BTreeSet::new();
                 for c in &demand.candles {
@@ -593,13 +556,47 @@ fn run_realtime(
                         biz_args.insert((format!("candle{}", c.interval), sym.inst_id));
                     }
                 }
-                if public_ws.reconcile(&pub_args, stop).is_err()
-                    || business_ws.reconcile(&biz_args, stop).is_err()
-                {
+                let reconcile_ok = std::thread::scope(|scope| {
+                    let pub_task = scope.spawn(|| public_ws.reconcile(&pub_args, stop));
+                    let biz_task = scope.spawn(|| business_ws.reconcile(&biz_args, stop));
+                    pub_task.join().is_ok_and(|res| res.is_ok())
+                        && biz_task.join().is_ok_and(|res| res.is_ok())
+                });
+                if !reconcile_ok {
                     failed = true;
                     break 'session;
                 }
+                for inst_id in &swap_inst_ids {
+                    let ct_scale = ct_vals
+                        .read()
+                        .ok()
+                        .and_then(|m| m.get(inst_id).copied())
+                        .map_or(1.0, aeris_okx_market_adapter::liquidations::ct_val_scale);
+                    if let Ok(rest_events) =
+                        aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
+                            inst_id, ct_scale, stop,
+                        )
+                    {
+                        for ev in rest_events {
+                            liquidation_ledger.record(inst_id, ev);
+                        }
+                    }
+                }
                 demand_dirty = false;
+                if !connected && (public_ws.socket.is_some() || business_ws.socket.is_some()) {
+                    if !emit_lifecycle(
+                        sink,
+                        events,
+                        CryptoRealtimeEvent::Connected(generation),
+                        wake,
+                        stop,
+                    ) {
+                        public_ws.close();
+                        business_ws.close();
+                        return;
+                    }
+                    connected = true;
+                }
             }
 
             let mut any_socket = false;

@@ -168,6 +168,9 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
     let mut chart_pane_controller = chart_pane_controller::ChartPaneController::default();
     if init.startup.chart.is_some() {
         chart_pane_controller.chart_installed();
+        if init.startup.chart_state == ChartState::Ready {
+            chart_pane_controller.finish_initial_handoff();
+        }
     }
     WorkspaceSurface {
         chart: init.startup.chart,
@@ -2413,15 +2416,17 @@ impl WorkspaceSurface {
     ///
     /// Until the replacement's covering snapshot and its readiness have both
     /// arrived, the pixels belong to the series the trader just left, whether
-    /// the instrument or only the interval changed. Showing them uncovered
-    /// presents the old series as the new selection and then pops the
-    /// replacement in without any loading state.
+    /// the instrument or only the interval changed. On initial launch, the
+    /// snapshot may also arrive before the live handoff settles. Showing those
+    /// pixels uncovered presents a stale or frozen chart without any loading
+    /// state until live data suddenly starts.
     pub(super) fn showing_superseded_series(&self) -> bool {
         super::provider_presentation(self.provider).is_some()
             && self.chart.is_some()
             && (self.chart_pane_controller.has_pending_selection()
                 || self.chart_pane_controller.chart_needs_replacement()
-                || (self.chart_pane_controller.has_restore_target()
+                || ((self.chart_pane_controller.has_restore_target()
+                    || self.chart_pane_controller.awaiting_initial_handoff())
                     && self.chart_state != ChartState::Ready))
     }
 
@@ -4018,17 +4023,21 @@ impl WorkspaceSurface {
             }
             self.chart_pane_controller.finish_replacement();
         } else if engine_provider && state == ChartState::Ready {
-            if !self.chart_pane_controller.chart_needs_replacement() {
+            if self.chart_pane_controller.chart_needs_replacement() {
+                self.chart_pane_controller.finish_initial_handoff();
+            } else {
                 self.chart_pane_controller.finish_replacement();
             }
             self.market_state.symbol_selection_pending = false;
         } else if engine_provider && state == ChartState::HistoryUnavailable {
             // The selection is installed and live; only covering history is
             // still catching up, so the instrument handoff is covered.
+            self.chart_pane_controller.finish_initial_handoff();
             self.market_state.symbol_selection_pending = false;
         } else if engine_provider && state == ChartState::AwaitingData {
             // Coverage may arrive before readiness; keep the instrument handoff
             // covered until both have arrived.
+            self.chart_pane_controller.finish_initial_handoff();
             self.market_state.symbol_selection_pending = false;
         }
         self.set_chart_state(state, message, cx);

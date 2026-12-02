@@ -582,15 +582,6 @@ fn run_realtime(
         ) {
             return;
         }
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connected(generation),
-            wake,
-            stop,
-        ) {
-            return;
-        }
 
         let mut futures_market = SegmentSocket::new(
             BinanceMarketKind::UsdmPerp,
@@ -609,6 +600,7 @@ fn run_realtime(
         );
         let mut seq: u64 = 0;
         let mut demand_dirty = true;
+        let mut connected = false;
         let mut failed = false;
         let mut backfilled_trades: BTreeSet<String> = BTreeSet::new();
 
@@ -635,10 +627,15 @@ fn run_realtime(
             }
 
             if demand_dirty {
-                if futures_market.reconcile(&demand, stop).is_err()
-                    || futures_public.reconcile(&demand, stop).is_err()
-                    || spot.reconcile(&demand, stop).is_err()
-                {
+                let reconcile_ok = std::thread::scope(|scope| {
+                    let fm = scope.spawn(|| futures_market.reconcile(&demand, stop));
+                    let fp = scope.spawn(|| futures_public.reconcile(&demand, stop));
+                    let sp = scope.spawn(|| spot.reconcile(&demand, stop));
+                    fm.join().is_ok_and(|res| res.is_ok())
+                        && fp.join().is_ok_and(|res| res.is_ok())
+                        && sp.join().is_ok_and(|res| res.is_ok())
+                });
+                if !reconcile_ok {
                     failed = true;
                     break 'session;
                 }
@@ -656,6 +653,25 @@ fn run_realtime(
                     &mut seq,
                 );
                 demand_dirty = false;
+                if !connected
+                    && (futures_market.socket.is_some()
+                        || futures_public.socket.is_some()
+                        || spot.socket.is_some())
+                {
+                    if !emit_lifecycle(
+                        sink,
+                        events,
+                        CryptoRealtimeEvent::Connected(generation),
+                        wake,
+                        stop,
+                    ) {
+                        futures_market.close();
+                        futures_public.close();
+                        spot.close();
+                        return;
+                    }
+                    connected = true;
+                }
             }
 
             let mut any_socket = false;

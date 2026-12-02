@@ -2308,6 +2308,82 @@ fn pane_harness_interval_switch_covers_chart_until_replacement(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn pane_harness_initial_snapshot_stays_covered_with_loading_until_live(cx: &mut TestAppContext) {
+    let (mut harness, cx) = PaneHarness::open(cx);
+    let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
+    let snapshot = harness.fixture_snapshot(&product, ChartInterval::Minute1, 1, 12);
+    harness
+        .publications
+        .send(snapshot)
+        .expect("initial history snapshot enters mailbox");
+    harness
+        .publications
+        .send(harness.fixture_readiness(
+            1,
+            aeris_market_runtime::SeriesLoadState::Ready,
+            "Market history is loaded; connecting the live edge",
+        ))
+        .expect("initial ready state enters mailbox");
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 2);
+    });
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert!(pane.chart.is_some());
+        assert_eq!(pane.chart_state, ChartState::Loading);
+        assert!(
+            pane.showing_superseded_series(),
+            "initial history snapshot must stay covered until live handoff completes"
+        );
+        let notice = workspace_layout::pane_chart_notice(pane, cx)
+            .expect("loading overlay must remain visible while connecting live edge");
+        assert_eq!(notice.label, ChartState::Loading.label());
+        assert_eq!(notice.placement, ChartNoticePlacement::Center);
+    });
+
+    harness
+        .publications
+        .send(harness.fixture_readiness(
+            1,
+            aeris_market_runtime::SeriesLoadState::Live,
+            "current coverage is live",
+        ))
+        .expect("runtime ready");
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+    });
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(pane.chart_state, ChartState::Ready);
+        assert!(!pane.showing_superseded_series());
+        assert!(workspace_layout::pane_chart_notice(pane, cx).is_none());
+    });
+
+    harness
+        .publications
+        .send(harness.fixture_readiness(
+            1,
+            aeris_market_runtime::SeriesLoadState::Resolving,
+            "repairing coverage",
+        ))
+        .expect("runtime repairing");
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+    });
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(pane.chart_state, ChartState::Loading);
+        assert!(
+            !pane.showing_superseded_series(),
+            "background repairs after initial live handoff must not re-cover the chart"
+        );
+        let notice = workspace_layout::pane_chart_notice(pane, cx)
+            .expect("repair notice stays in corner placement");
+        assert_eq!(notice.placement, ChartNoticePlacement::Corner);
+    });
+}
+
+#[gpui::test]
 fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContext) {
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);

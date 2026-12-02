@@ -69,11 +69,11 @@ use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
 use aeris_provider_spi::HistoryInstrument;
 
 use crate::crypto_runtime::{
-    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCatalogControl,
-    CryptoCatalogEvent, CryptoDemand, CryptoHistorySource, CryptoRealtimeControl,
-    CryptoRealtimeEvent, IDLE_CONTROL_POLL, READ_TIMEOUT, SharedCryptoCatalogs,
-    SharedLiquidationLedgers, build_install_instrument, crypto_provider_spec, emit_data,
-    emit_lifecycle, now_unix_nanos, publish_catalog_event, reject_catalog,
+    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CryptoCatalogControl, CryptoCatalogEvent,
+    CryptoDemand, CryptoHistorySource, CryptoRealtimeControl, CryptoRealtimeEvent,
+    IDLE_CONTROL_POLL, READ_TIMEOUT, SharedCryptoCatalogs, SharedLiquidationLedgers,
+    build_install_instrument, crypto_provider_spec, emit_data, emit_lifecycle, now_unix_nanos,
+    publish_catalog_event, reject_catalog,
 };
 
 pub(crate) const AGGREGATED_ACCOUNT_ID: &str = "crypto-agg-public";
@@ -83,6 +83,10 @@ const PROVIDER_WORKER_NAME: &str = "aeris-crypto-agg-provider";
 const BOOK_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
 const CANDLE_PUBLISH_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_GAP_FILL_BARS: usize = 10;
+/// Bounded per-venue timeout for best-effort multi-venue catalog and socket
+/// startup so one unreachable or geo-blocked exchange cannot stall the whole
+/// aggregated feed for 15+ seconds.
+const AGGREGATED_VENUE_TIMEOUT: Duration = Duration::from_secs(5);
 const VENUE_STALE_TIMEOUT: Duration = Duration::from_secs(15);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const RESYNC_COOLDOWN: Duration = Duration::from_secs(2);
@@ -981,14 +985,32 @@ fn fetch_combined_catalog(
     force_refresh: bool,
 ) -> CryptoResult<AggregatedCatalog> {
     let (binance, bybit, okx, coinbase, hyperliquid) = thread::scope(|scope| {
-        let binance_task = scope.spawn(|| shared_catalogs.get_or_fetch_binance(force_refresh).ok());
-        let bybit_task = scope.spawn(|| shared_catalogs.get_or_fetch_bybit(force_refresh).ok());
-        let okx_task = scope.spawn(|| shared_catalogs.get_or_fetch_okx(force_refresh).ok());
-        let coinbase_task =
-            scope.spawn(|| shared_catalogs.get_or_fetch_coinbase(force_refresh).ok());
-        let hl_task = scope.spawn(|| {
-            aeris_hyperliquid_market_adapter::fetch_meta_bundle(HyperliquidHttpConfig::default())
+        let binance_task = scope.spawn(|| {
+            shared_catalogs
+                .get_or_fetch_binance_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
                 .ok()
+        });
+        let bybit_task = scope.spawn(|| {
+            shared_catalogs
+                .get_or_fetch_bybit_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
+                .ok()
+        });
+        let okx_task = scope.spawn(|| {
+            shared_catalogs
+                .get_or_fetch_okx_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
+                .ok()
+        });
+        let coinbase_task = scope.spawn(|| {
+            shared_catalogs
+                .get_or_fetch_coinbase_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
+                .ok()
+        });
+        let hl_task = scope.spawn(|| {
+            aeris_hyperliquid_market_adapter::fetch_meta_bundle(HyperliquidHttpConfig {
+                timeout: AGGREGATED_VENUE_TIMEOUT,
+                ..HyperliquidHttpConfig::default()
+            })
+            .ok()
         });
         (
             binance_task.join().ok().flatten(),
@@ -1755,15 +1777,6 @@ fn run_realtime(
         ) {
             return;
         }
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connected(generation),
-            wake,
-            stop,
-        ) {
-            return;
-        }
 
         let mut states: BTreeMap<String, AggregatedInstrumentState> = BTreeMap::new();
         let mut sockets = VenueSockets::default();
@@ -1772,6 +1785,8 @@ fn run_realtime(
         let mut backfilled_trades: BTreeSet<String> = BTreeSet::new();
         let mut seq: u64 = 0;
         let mut demand_dirty = true;
+        let mut connected = false;
+        let mut failed = false;
 
         'session: loop {
             if stop.load(Ordering::Acquire) {
@@ -1827,19 +1842,22 @@ fn run_realtime(
                     state.sync_candle_intervals(&demand, shared_seeds);
                 }
 
-                // Reconcile each constituent venue socket (best-effort: one venue down never blocks others).
+                // Reconcile each constituent venue socket in parallel so one unreachable venue
+                // never stalls the others.
                 sockets.close_all();
                 connect_constituent_venues(&states, stop, &mut sockets);
-                for state in states.values() {
-                    if let Some((OkxMarketKind::Swap, inst_id, ct)) = &state.meta.okx {
-                        let ct_scale = aeris_okx_market_adapter::liquidations::ct_val_scale(*ct);
-                        if let Ok(rest_events) =
-                            aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
-                                inst_id, ct_scale, stop,
-                            )
-                        {
-                            for ev in rest_events {
-                                shared_liquidations.okx.record(inst_id, ev);
+                if sockets.okx.is_some() {
+                    for state in states.values() {
+                        if let Some((OkxMarketKind::Swap, inst_id, ct)) = &state.meta.okx {
+                            let ct_scale = aeris_okx_market_adapter::liquidations::ct_val_scale(*ct);
+                            if let Ok(rest_events) =
+                                aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
+                                    inst_id, ct_scale, stop,
+                                )
+                            {
+                                for ev in rest_events {
+                                    shared_liquidations.okx.record(inst_id, ev);
+                                }
                             }
                         }
                     }
@@ -1847,6 +1865,8 @@ fn run_realtime(
                 backfill_aggregated_trades(
                     &demand,
                     &states,
+                    sockets.bin_fut_market.is_some() || sockets.bin_spot.is_some(),
+                    sockets.coinbase.is_some(),
                     &mut backfilled_trades,
                     &mut binance_http,
                     &mut coinbase_http,
@@ -1860,6 +1880,23 @@ fn run_realtime(
                 );
                 last_ping = Instant::now();
                 demand_dirty = false;
+                if !needed_keys.is_empty() && !sockets.has_any_socket() {
+                    failed = true;
+                    break 'session;
+                }
+                if !connected && sockets.has_any_socket() {
+                    if !emit_lifecycle(
+                        sink,
+                        events,
+                        CryptoRealtimeEvent::Connected(generation),
+                        wake,
+                        stop,
+                    ) {
+                        sockets.close_all();
+                        return;
+                    }
+                    connected = true;
+                }
             }
 
             if last_ping.elapsed() >= PING_INTERVAL {
@@ -2076,6 +2113,28 @@ fn run_realtime(
                 thread::sleep(Duration::from_millis(10));
             }
         }
+
+        sockets.close_all();
+        if failed && !stop.load(Ordering::Acquire) {
+            if !emit_lifecycle(
+                sink,
+                events,
+                CryptoRealtimeEvent::Recovering(generation),
+                wake,
+                stop,
+            ) {
+                return;
+            }
+            if !emit_lifecycle(
+                sink,
+                events,
+                CryptoRealtimeEvent::Disconnected(generation),
+                wake,
+                stop,
+            ) {
+                return;
+            }
+        }
     }
 }
 
@@ -2092,6 +2151,17 @@ struct VenueSockets {
 }
 
 impl VenueSockets {
+    const fn has_any_socket(&self) -> bool {
+        self.bin_fut_market.is_some()
+            || self.bin_fut_public.is_some()
+            || self.bin_spot.is_some()
+            || self.byb_lin.is_some()
+            || self.byb_spot.is_some()
+            || self.okx.is_some()
+            || self.coinbase.is_some()
+            || self.hl.is_some()
+    }
+
     fn close_all(&mut self) {
         for slot in [
             &mut self.bin_fut_market,
@@ -2139,6 +2209,8 @@ fn drain_socket(slot: &mut Option<MarketSocket>, mut on_text: impl FnMut(&str)) 
 fn backfill_aggregated_trades(
     demand: &CryptoDemand,
     states: &BTreeMap<String, AggregatedInstrumentState>,
+    binance_connected: bool,
+    coinbase_connected: bool,
     backfilled: &mut BTreeSet<String>,
     binance_http: &mut BinanceHttpClient,
     coinbase_http: &mut CoinbaseHttpClient,
@@ -2166,7 +2238,8 @@ fn backfill_aggregated_trades(
         };
         let mut batch = Vec::with_capacity(CHUNK_SIZE);
         let mut fetched_primary = false;
-        if let Some((kind, wire_symbol)) = &state.meta.binance
+        if binance_connected
+            && let Some((kind, wire_symbol)) = &state.meta.binance
             && let Ok(trades) = binance_http.fetch_recent_agg_trades(
                 *kind,
                 wire_symbol,
@@ -2176,7 +2249,10 @@ fn backfill_aggregated_trades(
                 seq,
                 now_unix_nanos(),
                 BACKFILL_PAGES,
-                BinanceHttpConfig::default(),
+                BinanceHttpConfig {
+                    timeout: AGGREGATED_VENUE_TIMEOUT,
+                    ..BinanceHttpConfig::default()
+                },
                 stop,
             )
         {
@@ -2204,6 +2280,7 @@ fn backfill_aggregated_trades(
             }
         }
         if !fetched_primary
+            && coinbase_connected
             && let Some(product_id) = &state.meta.coinbase
             && let Ok(trades) = coinbase_http.fetch_recent_trades(
                 product_id,
@@ -2213,7 +2290,10 @@ fn backfill_aggregated_trades(
                 seq,
                 now_unix_nanos(),
                 COINBASE_BACKFILL_LIMIT,
-                CoinbaseHttpConfig::default(),
+                CoinbaseHttpConfig {
+                    timeout: AGGREGATED_VENUE_TIMEOUT,
+                    ..CoinbaseHttpConfig::default()
+                },
                 stop,
             )
         {
@@ -2310,113 +2390,145 @@ fn connect_constituent_venues(
         okx_args.push(("liquidation-orders".to_string(), "SWAP".to_string()));
     }
 
-    if !bin_fut_market_streams.is_empty()
-        && let Ok((mut sock, _)) =
-            MarketSocket::connect(BINANCE_FUTURES_MARKET_WS_URL, CONNECT_TIMEOUT, stop)
-        && sock
-            .send_text(&aeris_binance_market_adapter::build_subscribe(
-                &bin_fut_market_streams,
-                1,
-            ))
-            .is_ok()
-    {
-        sockets.bin_fut_market = Some(sock);
-    }
-    if !bin_fut_public_streams.is_empty()
-        && let Ok((mut sock, _)) =
-            MarketSocket::connect(BINANCE_FUTURES_PUBLIC_WS_URL, CONNECT_TIMEOUT, stop)
-        && sock
-            .send_text(&aeris_binance_market_adapter::build_subscribe(
-                &bin_fut_public_streams,
-                1,
-            ))
-            .is_ok()
-    {
-        sockets.bin_fut_public = Some(sock);
-    }
-    if !bin_spot_streams.is_empty()
-        && let Ok((mut sock, _)) = MarketSocket::connect(BINANCE_SPOT_WS_URL, CONNECT_TIMEOUT, stop)
-        && sock
-            .send_text(&aeris_binance_market_adapter::build_subscribe(
-                &bin_spot_streams,
-                1,
-            ))
-            .is_ok()
-    {
-        sockets.bin_spot = Some(sock);
-    }
-    if !byb_lin_topics.is_empty()
-        && let Ok((mut sock, _)) = MarketSocket::connect(BYBIT_LINEAR_WS_URL, CONNECT_TIMEOUT, stop)
-        && byb_lin_topics.chunks(10).all(|chunk| {
-            sock.send_text(&aeris_bybit_market_adapter::build_subscribe(chunk))
-                .is_ok()
-        })
-    {
-        sockets.byb_lin = Some(sock);
-    }
-    if !byb_spot_topics.is_empty()
-        && let Ok((mut sock, _)) = MarketSocket::connect(BYBIT_SPOT_WS_URL, CONNECT_TIMEOUT, stop)
-        && byb_spot_topics.chunks(10).all(|chunk| {
-            sock.send_text(&aeris_bybit_market_adapter::build_subscribe(chunk))
-                .is_ok()
-        })
-    {
-        sockets.byb_spot = Some(sock);
-    }
-    if !okx_args.is_empty()
-        && let Ok((mut sock, _)) = MarketSocket::connect(OKX_PUBLIC_WS_URL, CONNECT_TIMEOUT, stop)
-        && sock
-            .send_text(&aeris_okx_market_adapter::build_subscribe(&okx_args))
-            .is_ok()
-    {
-        sockets.okx = Some(sock);
-    }
-    if !cb_products.is_empty() {
-        let products: Vec<String> = cb_products.into_iter().collect();
-        if let Ok((mut sock, _)) = MarketSocket::connect(COINBASE_WS_URL, CONNECT_TIMEOUT, stop)
-            && sock
-                .send_text(&aeris_coinbase_market_adapter::build_subscribe(
+    let cb_products: Vec<String> = cb_products.into_iter().collect();
+    thread::scope(|scope| {
+        let bin_fut_market = (!bin_fut_market_streams.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) = MarketSocket::connect(
+                    BINANCE_FUTURES_MARKET_WS_URL,
+                    AGGREGATED_VENUE_TIMEOUT,
+                    stop,
+                )
+                .ok()?;
+                sock.send_text(&aeris_binance_market_adapter::build_subscribe(
+                    &bin_fut_market_streams,
+                    1,
+                ))
+                .ok()?;
+                Some(sock)
+            })
+        });
+        let bin_fut_public = (!bin_fut_public_streams.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) = MarketSocket::connect(
+                    BINANCE_FUTURES_PUBLIC_WS_URL,
+                    AGGREGATED_VENUE_TIMEOUT,
+                    stop,
+                )
+                .ok()?;
+                sock.send_text(&aeris_binance_market_adapter::build_subscribe(
+                    &bin_fut_public_streams,
+                    1,
+                ))
+                .ok()?;
+                Some(sock)
+            })
+        });
+        let bin_spot = (!bin_spot_streams.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) =
+                    MarketSocket::connect(BINANCE_SPOT_WS_URL, AGGREGATED_VENUE_TIMEOUT, stop)
+                        .ok()?;
+                sock.send_text(&aeris_binance_market_adapter::build_subscribe(
+                    &bin_spot_streams,
+                    1,
+                ))
+                .ok()?;
+                Some(sock)
+            })
+        });
+        let byb_lin = (!byb_lin_topics.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) =
+                    MarketSocket::connect(BYBIT_LINEAR_WS_URL, AGGREGATED_VENUE_TIMEOUT, stop)
+                        .ok()?;
+                byb_lin_topics
+                    .chunks(10)
+                    .all(|chunk| {
+                        sock.send_text(&aeris_bybit_market_adapter::build_subscribe(chunk))
+                            .is_ok()
+                    })
+                    .then_some(sock)
+            })
+        });
+        let byb_spot = (!byb_spot_topics.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) =
+                    MarketSocket::connect(BYBIT_SPOT_WS_URL, AGGREGATED_VENUE_TIMEOUT, stop)
+                        .ok()?;
+                byb_spot_topics
+                    .chunks(10)
+                    .all(|chunk| {
+                        sock.send_text(&aeris_bybit_market_adapter::build_subscribe(chunk))
+                            .is_ok()
+                    })
+                    .then_some(sock)
+            })
+        });
+        let okx = (!okx_args.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) =
+                    MarketSocket::connect(OKX_PUBLIC_WS_URL, AGGREGATED_VENUE_TIMEOUT, stop)
+                        .ok()?;
+                sock.send_text(&aeris_okx_market_adapter::build_subscribe(&okx_args))
+                    .ok()?;
+                Some(sock)
+            })
+        });
+        let coinbase = (!cb_products.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) =
+                    MarketSocket::connect(COINBASE_WS_URL, AGGREGATED_VENUE_TIMEOUT, stop).ok()?;
+                sock.send_text(&aeris_coinbase_market_adapter::build_subscribe(
                     "heartbeats",
                     &[],
                 ))
-                .is_ok()
-            && sock
-                .send_text(&aeris_coinbase_market_adapter::build_subscribe(
+                .ok()?;
+                sock.send_text(&aeris_coinbase_market_adapter::build_subscribe(
                     "market_trades",
-                    &products,
+                    &cb_products,
                 ))
-                .is_ok()
-            && sock
-                .send_text(&aeris_coinbase_market_adapter::build_subscribe(
-                    "level2", &products,
+                .ok()?;
+                sock.send_text(&aeris_coinbase_market_adapter::build_subscribe(
+                    "level2",
+                    &cb_products,
                 ))
-                .is_ok()
-        {
-            sockets.coinbase = Some(sock);
-        }
-    }
-    if !hl_coins.is_empty()
-        && let Ok((mut sock, _)) = MarketSocket::connect(HYPERLIQUID_WS_URL, CONNECT_TIMEOUT, stop)
-    {
-        let mut ok = true;
-        for coin in &hl_coins {
-            if let Ok(frame) = aeris_hyperliquid_market_adapter::build_trades_subscription(coin)
-                && sock.send_text(&frame).is_err()
-            {
-                ok = false;
-                break;
-            }
-            if let Ok(frame) = aeris_hyperliquid_market_adapter::build_l2_subscription(coin)
-                && sock.send_text(&frame).is_err()
-            {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            sockets.hl = Some(sock);
-        }
-    }
+                .ok()?;
+                Some(sock)
+            })
+        });
+        let hl = (!hl_coins.is_empty()).then(|| {
+            scope.spawn(|| {
+                let (mut sock, _) =
+                    MarketSocket::connect(HYPERLIQUID_WS_URL, AGGREGATED_VENUE_TIMEOUT, stop)
+                        .ok()?;
+                for coin in &hl_coins {
+                    if let Ok(frame) =
+                        aeris_hyperliquid_market_adapter::build_trades_subscription(coin)
+                        && sock.send_text(&frame).is_err()
+                    {
+                        return None;
+                    }
+                    if let Ok(frame) =
+                        aeris_hyperliquid_market_adapter::build_l2_subscription(coin)
+                        && sock.send_text(&frame).is_err()
+                    {
+                        return None;
+                    }
+                }
+                Some(sock)
+            })
+        });
+
+        sockets.bin_fut_market = bin_fut_market.and_then(|h| h.join().ok().flatten());
+        sockets.bin_fut_public = bin_fut_public.and_then(|h| h.join().ok().flatten());
+        sockets.bin_spot = bin_spot.and_then(|h| h.join().ok().flatten());
+        sockets.byb_lin = byb_lin.and_then(|h| h.join().ok().flatten());
+        sockets.byb_spot = byb_spot.and_then(|h| h.join().ok().flatten());
+        sockets.okx = okx.and_then(|h| h.join().ok().flatten());
+        sockets.coinbase = coinbase.and_then(|h| h.join().ok().flatten());
+        sockets.hl = hl.and_then(|h| h.join().ok().flatten());
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
