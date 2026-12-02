@@ -153,6 +153,13 @@ impl AerisChartView {
         self.teardown_order_flow();
     }
 
+    /// Whether the chart is currently showing or retaining an order-flow tape
+    /// presentation that needs incoming trade-tape updates.
+    #[must_use]
+    pub fn follows_order_flow_trades(&self) -> bool {
+        self.order_flow_presentation_requested() || self.order_flow_state.is_some()
+    }
+
     /// Applies one incremental tape publication to the chart-owned footprint
     /// cache. The pane's order-flow presenter owns tape continuity from the
     /// runtime's `Reset`/`Append` stream: a [`OrderFlowTapeChange::ReplaceWindow`]

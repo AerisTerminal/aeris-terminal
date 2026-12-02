@@ -87,15 +87,17 @@ fn chart_streams(order_book: OrderBookDetail) -> StreamRequirements {
 /// What a runtime consumer endpoint is for, which decides whether it ever demands a series.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EndpointRole {
-    /// Chart or market-summary demand for one instrument.
+    /// Chart pane demand for one instrument (bars, trades, quotes, and optional depth).
     Market,
+    /// Tab/watchlist summary demand for one instrument (daily bars only).
+    Summary,
     /// Catalog searches, listed-market screens and their selections; never demands a series.
     Catalog,
 }
 
 impl EndpointRole {
     const fn demands_series(self) -> bool {
-        matches!(self, Self::Market)
+        matches!(self, Self::Market | Self::Summary)
     }
 }
 
@@ -173,8 +175,14 @@ impl WorkspaceMarketFactory {
         interval: ChartInterval,
         resource_class: ConsumerResourceClass,
     ) -> Result<MarketDataWorker, String> {
-        self.create_endpoint(workspace_id, product, interval, resource_class)
-            .map(|endpoint| endpoint.worker)
+        self.add_endpoint(
+            workspace_id,
+            product,
+            interval,
+            resource_class,
+            EndpointRole::Summary,
+        )
+        .map(|endpoint| endpoint.worker)
     }
 
     /// Starts a consumer that only searches and screens provider catalogs and resolves their
@@ -227,7 +235,7 @@ impl WorkspaceMarketFactory {
         );
         endpoint.endpoint.resource_class = resource_class;
         endpoint.role = role;
-        if role == EndpointRole::Market {
+        if role.demands_series() {
             endpoint.initial_instrument =
                 aeris_market_runtime::InstrumentRequest::restored(&endpoint.product);
         }

@@ -217,6 +217,8 @@ pub(super) fn chart_legend_layers(
             }
             for row in pane_rows {
                 row_count += 1;
+                let stack_values =
+                    row.item == LegendItem::Asset && available_width < ASSET_INLINE_OHLC_MIN_WIDTH;
                 layer = layer.child(chart_legend_row(
                     chart,
                     row,
@@ -224,6 +226,7 @@ pub(super) fn chart_legend_layers(
                     palette,
                     loading,
                     host.symbol_mark,
+                    stack_values,
                 ));
                 if row.item == LegendItem::Asset
                     && let Some(accessory) = accessory.take()
@@ -315,54 +318,56 @@ fn indicator_legend_toggle(
         .into_any_element()
 }
 
-fn chart_legend_row(
+/// Below this available legend width (e.g. side-by-side split panes), the primary symbol row
+/// stacks its OHLC readout cleanly underneath the title and controls instead of letting individual
+/// values and the eye toggle wrap awkwardly across three lines.
+const ASSET_INLINE_OHLC_MIN_WIDTH: f32 = 520.0;
+
+fn legend_value_elements(row: &LegendRow, palette: LegendPalette) -> Vec<AnyElement> {
+    if !row.visible {
+        return Vec::new();
+    }
+    row.values
+        .iter()
+        .map(|value| {
+            let color = value
+                .color
+                .as_deref()
+                .and_then(Color::parse_css)
+                .map_or(palette.muted, |color| rgba(color.0));
+            // A wrapping text element shapes at whatever width the row's flex-wrap pass offers it,
+            // so a labelled value such as "C 6812.25" could break at its space and jump inside the
+            // fixed-height cell as its digits change. Each value moves to a new row line as a whole.
+            div()
+                .flex_none()
+                .h(px(LEGEND_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .font_family(platform_numeric_font_family())
+                .font_features(platform_tabular_numerals())
+                .text_color(color)
+                .child(value.text.clone())
+                .into_any_element()
+        })
+        .collect()
+}
+
+fn legend_row_container(
     chart: &Entity<AerisChartView>,
     row: &LegendRow,
     active: bool,
     palette: LegendPalette,
-    loading: bool,
-    symbol_mark: Option<&AnyView>,
-) -> AnyElement {
-    let group: SharedString = format!("chart-legend-row-{}", row.item.key()).into();
-    let controls = legend_row_controls(chart, row, active, palette, &group);
+    group: SharedString,
+) -> gpui::Stateful<gpui::Div> {
     let activate_chart = chart.clone();
     let click_chart = chart.clone();
     let row_item = row.item;
-    let values = if row.visible {
-        row.values.clone()
-    } else {
-        Vec::new()
-    };
-    let values = values.into_iter().map(|value| {
-        let color = value
-            .color
-            .as_deref()
-            .and_then(Color::parse_css)
-            .map_or(palette.muted, |color| rgba(color.0));
-        // A wrapping text element shapes at whatever width the row's flex-wrap pass offers it,
-        // so a labelled value such as "C 6812.25" could break at its space and jump inside the
-        // fixed-height cell as its digits change. Each value moves to a new row line as a whole.
-        div()
-            .flex_none()
-            .h(px(LEGEND_ROW_HEIGHT))
-            .flex()
-            .items_center()
-            .whitespace_nowrap()
-            .font_family(platform_numeric_font_family())
-            .font_features(platform_tabular_numerals())
-            .text_color(color)
-            .child(value.text)
-            .into_any_element()
-    });
     div()
         .id(("chart_legend_row", row.item.key()))
-        .group(group.clone())
+        .group(group)
         .min_h(px(LEGEND_ROW_HEIGHT))
         .max_w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap_x_2()
         .px_1()
         .rounded(px(f32::from(
             aeris_design_system::RadiusToken::Sm.logical_pixels(),
@@ -399,34 +404,84 @@ fn chart_legend_row(
             });
             cx.stop_propagation();
         })
-        .children((loading && row.item == LegendItem::Asset).then(|| legend_loading_glyph(palette)))
-        .children(
-            symbol_mark
-                .filter(|_| row.item == LegendItem::Asset)
-                .map(|mark| {
-                    div()
-                        .flex_none()
-                        .h(px(LEGEND_ROW_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .child(mark.clone())
-                }),
-        )
-        .child(
+}
+
+fn chart_legend_row(
+    chart: &Entity<AerisChartView>,
+    row: &LegendRow,
+    active: bool,
+    palette: LegendPalette,
+    loading: bool,
+    symbol_mark: Option<&AnyView>,
+    stack_values: bool,
+) -> AnyElement {
+    let values = legend_value_elements(row, palette);
+    let group: SharedString = format!("chart-legend-row-{}", row.item.key()).into();
+    let controls = legend_row_controls(chart, row, active, palette, &group);
+    let loading_glyph =
+        (loading && row.item == LegendItem::Asset).then(|| legend_loading_glyph(palette));
+    let mark = symbol_mark
+        .filter(|_| row.item == LegendItem::Asset)
+        .map(|mark| {
             div()
                 .flex_none()
                 .h(px(LEGEND_ROW_HEIGHT))
                 .flex()
                 .items_center()
-                .whitespace_nowrap()
-                // The asset title (symbol, venue and interval) leads the legend one step up the
-                // type scale, at the surface's regular weight like every other legend row.
-                .when(row.item == LegendItem::Asset, gpui::Styled::text_sm)
-                .child(row.title.clone()),
-        )
-        .children(values)
-        .child(controls)
-        .into_any_element()
+                .child(mark.clone())
+        });
+    let title = div()
+        .when(!stack_values, gpui::Styled::flex_none)
+        .when(stack_values, |el| el.min_w_0().text_ellipsis())
+        .h(px(LEGEND_ROW_HEIGHT))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        // The asset title (symbol, venue and interval) leads the legend one step up the
+        // type scale, at the surface's regular weight like every other legend row.
+        .when(row.item == LegendItem::Asset, gpui::Styled::text_sm)
+        .child(row.title.clone());
+    let base = legend_row_container(chart, row, active, palette, group);
+    if stack_values {
+        base.flex()
+            .flex_col()
+            .items_start()
+            .child(
+                div()
+                    .max_w_full()
+                    .h(px(LEGEND_ROW_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .gap_x_1p5()
+                    .children(loading_glyph)
+                    .children(mark)
+                    .child(title)
+                    .child(controls),
+            )
+            .when(!values.is_empty(), |el| {
+                el.child(
+                    div()
+                        .max_w_full()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x_2()
+                        .children(values),
+                )
+            })
+            .into_any_element()
+    } else {
+        base.flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .children(loading_glyph)
+            .children(mark)
+            .child(title)
+            .children(values)
+            .child(controls)
+            .into_any_element()
+    }
 }
 
 impl LegendItem {
@@ -454,7 +509,7 @@ fn legend_row_controls(
     active: bool,
     palette: LegendPalette,
     group: &SharedString,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let visibility = legend_control(
         chart,
         row.item,

@@ -381,7 +381,9 @@ fn initialize_record(
     record: &mut EndpointRecord,
 ) -> Result<(), String> {
     match record.role {
-        EndpointRole::Market => initialize_endpoint(market, client_id, record),
+        EndpointRole::Market | EndpointRole::Summary => {
+            initialize_endpoint(market, client_id, record)
+        }
         EndpointRole::Catalog => {
             initialize_catalog_endpoint(market, client_id, record.workspace_id, &record.endpoint)
         }
@@ -502,7 +504,7 @@ pub(super) fn deliver_provider_catalog_event(
 ) -> bool {
     let mut changed = false;
     if let MarketRuntimeEvent::ProviderInstrumentSelection(selection) = &event.value
-        && record.role == EndpointRole::Market
+        && record.role.demands_series()
         && verified_terms_supersede(&record.product, &selection.instrument)
     {
         // Verified Terms supersede the provisional selected descriptor, not

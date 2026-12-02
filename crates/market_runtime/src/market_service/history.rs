@@ -370,6 +370,7 @@ pub(super) fn run_history_worker(
     completions: &SyncSender<Command>,
     shutdown: &AtomicBool,
 ) {
+    const HISTORY_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
     let mut queued = Vec::<HistoryRequest>::new();
     let mut current_burst = 0usize;
     loop {
@@ -377,7 +378,7 @@ pub(super) fn run_history_worker(
             return;
         }
         if queued.is_empty() {
-            match requests.recv_timeout(super::COORDINATOR_TICK) {
+            match requests.recv_timeout(HISTORY_IDLE_POLL) {
                 Ok(request) => queued.push(request),
                 Err(super::RecvTimeoutError::Timeout) => continue,
                 Err(super::RecvTimeoutError::Disconnected) => return,

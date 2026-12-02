@@ -169,7 +169,7 @@ fn watchlist_columns(theme: &AerisTheme) -> impl IntoElement + use<> {
         .flex_none()
         .flex()
         .items_center()
-        .border_b_1()
+        .border_b(super::native_ui::theme::platform_border_width(theme))
         .border_color(gpui_color(colors.border))
         .text_xs()
         .text_color(gpui_color(colors.text_muted))
@@ -189,30 +189,22 @@ fn watchlist_columns(theme: &AerisTheme) -> impl IntoElement + use<> {
         .child(watchlist_header_cell(
             tr!(panels::WATCHLIST_COLUMN_LAST),
             WATCHLIST_LAST_WIDTH,
-            theme,
         ))
         .child(watchlist_header_cell(
             tr!(panels::WATCHLIST_COLUMN_CHANGE),
             WATCHLIST_CHANGE_WIDTH,
-            theme,
         ))
         .child(watchlist_header_cell(
             tr!(panels::WATCHLIST_COLUMN_CHANGE_PERCENT),
             WATCHLIST_CHANGE_PERCENT_WIDTH,
-            theme,
         ))
         .child(watchlist_header_cell(
             tr!(panels::WATCHLIST_COLUMN_VOLUME),
             WATCHLIST_VOLUME_WIDTH,
-            theme,
         ))
 }
 
-fn watchlist_header_cell(
-    value: impl Into<gpui::SharedString>,
-    width: f32,
-    theme: &AerisTheme,
-) -> Div {
+fn watchlist_header_cell(value: impl Into<gpui::SharedString>, width: f32) -> Div {
     div()
         .w(px(width))
         .h_full()
@@ -221,8 +213,6 @@ fn watchlist_header_cell(
         .items_center()
         .justify_end()
         .px_1()
-        .border_l_1()
-        .border_color(gpui_color(theme.colors.border))
         .text_right()
         .whitespace_nowrap()
         .text_ellipsis()

@@ -32,6 +32,7 @@ pub(super) struct ProviderOrderBook {
     /// Sweeps classified once per ingested trade over the trailing window of
     /// `recent_trades`; shared by every tape publication until reclassified.
     pub(super) trade_sweeps: Arc<[crate::MarketTradeSweep]>,
+    sweep_scratch: Vec<super::trade_sweeps::SweepClassifierTrade>,
     pub(super) traded_volumes: BTreeMap<i64, AggressorTradeVolumes>,
     pub(super) trade_session_generation: u64,
     pub(super) last_trade_source_sequence: u64,
@@ -78,6 +79,7 @@ impl ProviderOrderBook {
             top_of_book: None,
             recent_trades: VecDeque::new(),
             trade_sweeps: std::sync::Arc::from([]),
+            sweep_scratch: Vec::new(),
             traded_volumes: BTreeMap::new(),
             trade_session_generation,
             last_trade_source_sequence: 0,
@@ -198,6 +200,10 @@ impl ProviderOrderBook {
         self.top_of_book_only || self.depth_unsubscribed
     }
 
+    pub(super) const fn is_depth_unsubscribed(&self) -> bool {
+        self.depth_unsubscribed
+    }
+
     pub(super) fn update_instrument(&mut self, instrument: InstallProviderInstrument) {
         if instrument.session_generation != self.instrument.session_generation
             || instrument.entitlement_id != self.instrument.entitlement_id
@@ -251,7 +257,7 @@ impl ProviderOrderBook {
         }
     }
 
-    pub(super) fn prune_recent_trades(&mut self, observed_unix_nanos: i64) -> bool {
+    fn prune_expired_trades(&mut self, observed_unix_nanos: i64, cap: usize) -> bool {
         self.retention_clock_unix_nanos = self
             .retention_clock_unix_nanos
             .max(observed_unix_nanos.max(0));
@@ -263,7 +269,7 @@ impl ProviderOrderBook {
             .recent_trades
             .front()
             .is_some_and(|trade| trade.observed_unix_nanos < cutoff)
-            || self.recent_trades.len() > MAXIMUM_RECENT_LADDER_TRADES
+            || self.recent_trades.len() > cap
         {
             let Some(expired) = self.recent_trades.pop_front() else {
                 break;
@@ -271,6 +277,11 @@ impl ProviderOrderBook {
             self.remove_recent_trade(expired);
             changed = true;
         }
+        changed
+    }
+
+    pub(super) fn prune_recent_trades(&mut self, observed_unix_nanos: i64) -> bool {
+        let changed = self.prune_expired_trades(observed_unix_nanos, MAXIMUM_RECENT_LADDER_TRADES);
         if changed {
             self.trade_tape_revision = self.trade_tape_revision.saturating_add(1);
             self.trade_tape_dirty = true;
@@ -290,10 +301,11 @@ impl ProviderOrderBook {
             self.trade_sweeps = std::sync::Arc::from([]);
             return;
         };
-        self.trade_sweeps = super::trade_sweeps::classify_recent_trade_sweeps(
+        self.trade_sweeps = super::trade_sweeps::classify_recent_trade_sweeps_with_scratch(
             &self.recent_trades,
             price_scale,
             quantity_scale,
+            &mut self.sweep_scratch,
         );
     }
 
@@ -320,7 +332,8 @@ impl ProviderOrderBook {
         let observed_unix_nanos = self
             .retention_clock_unix_nanos
             .max(trade.metadata.timestamps.received_unix_nanos);
-        self.prune_recent_trades(observed_unix_nanos);
+        let pruned_before =
+            self.prune_expired_trades(observed_unix_nanos, MAXIMUM_RECENT_LADDER_TRADES - 1);
         match trade.aggressor {
             AggressorSide::Buy => {
                 let volumes = self.traded_volumes.entry(trade.price).or_default();
@@ -349,15 +362,13 @@ impl ProviderOrderBook {
             trading_day,
             trade: std::sync::Arc::new(trade.clone()),
         };
-        self.recent_trades.push_back(retained.clone());
-        self.trade_tape_revision = self.trade_tape_revision.saturating_add(1);
+        self.recent_trades.push_back(retained);
+        self.trade_tape_revision = self
+            .trade_tape_revision
+            .saturating_add(1 + u64::from(pruned_before));
         self.trade_tape_dirty = true;
-        let mut changed = true;
-        if self.recent_trades.len() > MAXIMUM_RECENT_LADDER_TRADES {
-            changed |= self.prune_recent_trades(observed_unix_nanos);
-        }
         self.refresh_trade_sweeps();
-        changed
+        true
     }
 
     pub(super) fn install_top_of_book(&mut self, quote: &TopOfBookQuote) -> bool {

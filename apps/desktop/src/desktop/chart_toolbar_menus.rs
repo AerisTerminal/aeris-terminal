@@ -48,14 +48,14 @@ pub(super) fn chrome_overlay_layer(
     let extent = chrome_menu_extent(viewport, chrome_height);
     // The Accounts panel floats over the whole window, centered until it is dragged.
     let floating = (overlay == ChromeOverlay::Accounts)
-        .then(|| accounts_panel::accounts_panel_bounds(app_state, extent, viewport));
+        .then(|| accounts_panel::accounts_panel_bounds(app_state, viewport));
     let menu_left = compact_menu_left(overlay, app_state, viewport);
     let animation_origin =
         chrome_overlay_animation_origin(overlay, app_state, menu_left, viewport, floating);
     let phase = app_state.chrome.overlay_phase();
     let generation = app_state.chrome.overlay_generation();
     let closing = phase == ChromeOverlayPhase::Closing;
-    let panel = chrome_overlay_content(app_state, app, overlay, host, extent, theme, cx);
+    let panel = chrome_overlay_content(app_state, app, overlay, host, extent, viewport, theme, cx);
     let close_app = app.clone();
     let move_app = app.clone();
     let panel = chrome_overlay_panel(
@@ -250,6 +250,7 @@ pub(super) fn chrome_overlay_content(
     overlay: ChromeOverlay,
     host: ChromeOverlayHost<'_>,
     extent: super::chrome_menu::ChromeMenuExtent,
+    viewport: gpui::Size<Pixels>,
     theme: &AerisTheme,
     cx: &App,
 ) -> AnyElement {
@@ -346,7 +347,7 @@ pub(super) fn chrome_overlay_content(
                 app,
                 host.connections,
                 working_set,
-                accounts_panel::accounts_panel_size(extent),
+                accounts_panel::accounts_panel_size(viewport),
                 theme,
                 cx,
             )

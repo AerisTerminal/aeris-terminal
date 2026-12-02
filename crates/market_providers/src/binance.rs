@@ -40,9 +40,9 @@ use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
 use crate::crypto_runtime::{
     CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCatalogControl,
     CryptoCatalogEvent, CryptoDemand, CryptoHistorySource, CryptoInstrumentDemand,
-    CryptoRealtimeControl, CryptoRealtimeEvent, READ_TIMEOUT, SharedCryptoCatalogs,
-    build_install_instrument, crypto_provider_spec, emit_data, emit_lifecycle, now_unix_nanos,
-    publish_catalog_event, reject_catalog,
+    CryptoRealtimeControl, CryptoRealtimeEvent, IDLE_CONTROL_POLL, READ_TIMEOUT,
+    SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
+    emit_lifecycle, now_unix_nanos, publish_catalog_event, reject_catalog,
 };
 
 pub(crate) const BINANCE_PUBLIC_ACCOUNT_ID: &str = "binance-public";
@@ -210,15 +210,6 @@ fn run_catalog(
     let mut fetched_at: Option<Instant> = None;
     let mut selection_generation: u64 = 0;
     let mut next_refresh = Instant::now();
-
-    // Warm the public catalog on startup so the symbol browser populates instantly.
-    if !stop.load(Ordering::Acquire)
-        && let Ok(loaded) = shared_catalogs.get_or_fetch_binance(false)
-    {
-        catalog = Some(loaded);
-        fetched_at = Some(Instant::now());
-        next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-    }
 
     loop {
         if stop.load(Ordering::Acquire) {
@@ -570,7 +561,7 @@ fn run_realtime(
             return;
         }
         // Wait for Connect while keeping the latest demand.
-        let sink = match controls.recv_timeout(Duration::from_millis(50)) {
+        let sink = match controls.recv_timeout(IDLE_CONTROL_POLL) {
             Ok(CryptoRealtimeControl::Connect(sink)) => sink,
             Ok(CryptoRealtimeControl::Subscribe(next)) => {
                 demand = next;

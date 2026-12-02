@@ -65,27 +65,62 @@ fn classifier_trade(
 }
 
 /// Classifies the trailing [`SWEEP_CLASSIFICATION_WINDOW`] of the retained
-/// tape. Called once per ingested trade and whenever retention evicts prints,
-/// so the published sweeps always describe exactly the retained window.
+/// tape, reusing `scratch` to avoid per-trade heap allocations.
+pub(crate) fn classify_recent_trade_sweeps_with_scratch(
+    recent_trades: &VecDeque<RetainedMarketTrade>,
+    price_scale: u8,
+    quantity_scale: u8,
+    scratch: &mut Vec<SweepClassifierTrade>,
+) -> Arc<[MarketTradeSweep]> {
+    scratch.clear();
+    let start = recent_trades
+        .len()
+        .saturating_sub(SWEEP_CLASSIFICATION_WINDOW);
+    for retained in recent_trades.range(start..) {
+        if let Some(mapped) = classifier_trade(retained, price_scale, quantity_scale) {
+            scratch.push(mapped);
+        }
+    }
+    classify_trade_sweeps(scratch).into()
+}
+
+#[cfg(test)]
 pub(crate) fn classify_recent_trade_sweeps(
     recent_trades: &VecDeque<RetainedMarketTrade>,
     price_scale: u8,
     quantity_scale: u8,
 ) -> Arc<[MarketTradeSweep]> {
-    let start = recent_trades
-        .len()
-        .saturating_sub(SWEEP_CLASSIFICATION_WINDOW);
-    let trades = recent_trades
-        .iter()
-        .skip(start)
-        .filter_map(|retained| classifier_trade(retained, price_scale, quantity_scale))
-        .collect::<Vec<_>>();
-    classify_trade_sweeps(&trades).into()
+    classify_recent_trade_sweeps_with_scratch(
+        recent_trades,
+        price_scale,
+        quantity_scale,
+        &mut Vec::new(),
+    )
 }
 
 /// The 90th percentile of the positive print volumes, so a sweep is a run that together outsizes
 /// nine in ten recent prints. `f64::MAX` when there is no positive print.
 fn sweep_volume_threshold(trades: &[SweepClassifierTrade]) -> f64 {
+    if trades.len() <= SWEEP_CLASSIFICATION_WINDOW {
+        let mut stack_vols = [0.0_f64; SWEEP_CLASSIFICATION_WINDOW];
+        let mut len = 0usize;
+        for trade in trades {
+            if trade.volume.is_finite()
+                && trade.volume > 0.0
+                && let Some(slot) = stack_vols.get_mut(len)
+            {
+                *slot = trade.volume;
+                len += 1;
+            }
+        }
+        if len == 0 {
+            return f64::MAX;
+        }
+        let volumes = &mut stack_vols[..len];
+        let index = volumes.len().saturating_mul(9).saturating_sub(1) / 10;
+        volumes.select_nth_unstable_by(index, f64::total_cmp);
+        return volumes[index];
+    }
     let mut volumes = trades
         .iter()
         .map(|trade| trade.volume)

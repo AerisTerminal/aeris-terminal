@@ -719,11 +719,15 @@ pub(super) struct PanelSidebarState {
 }
 
 impl PanelSidebarState {
-    pub(super) fn of(surface: &WorkspaceSurface, unread_notifications: usize) -> Self {
+    pub(super) fn of(
+        surface: &WorkspaceSurface,
+        study_editor_open: bool,
+        unread_notifications: usize,
+    ) -> Self {
         Self {
             side_panels: surface.chrome.side_panels(),
             context_visible: surface.context_panel.is_visible(),
-            study_editor_open: surface.study_editor.is_some(),
+            study_editor_open,
             market_selected: surface.has_market_selection(),
             unread_notifications,
         }
@@ -765,7 +769,6 @@ pub(super) fn panel_sidebar(
         app.clone(),
     );
     let editor_terminal = terminal.clone();
-    let editor_app = app.clone();
     let study_editor_toggle = Button::new("study_editor_rail_toggle", theme)
         .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Default)
@@ -779,19 +782,8 @@ pub(super) fn panel_sidebar(
         .text_toggle()
         .selected(state.study_editor_open)
         .on_click(move |_, window, cx| {
-            let data_root = editor_terminal
-                .read(cx)
-                .saved
-                .writer()
-                .map(|writer| writer.data_root().to_path_buf())
-                .or_else(|| {
-                    aeris_platform_runtime::active_data_root()
-                        .ok()
-                        .map(|root| root.path().to_path_buf())
-                })
-                .unwrap_or_default();
-            editor_app.update(cx, |surface, surface_cx| {
-                surface.toggle_study_editor_panel(&data_root, window, surface_cx);
+            editor_terminal.update(cx, |terminal, terminal_cx| {
+                terminal.toggle_study_editor_panel(window, terminal_cx);
             });
         });
     div()

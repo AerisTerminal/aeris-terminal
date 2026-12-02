@@ -411,9 +411,9 @@ impl OrderBook {
         }
     }
 
-    /// Returns the current immutable top-N image.
+    /// Returns metadata and state without cloning depth levels, for top-of-book-only snapshots.
     #[must_use]
-    pub fn publication(&self) -> OrderBookPublication {
+    pub fn header_publication(&self) -> OrderBookPublication {
         let (provider_id, instrument_id, entitlement_id, session_generation) =
             self.identity.as_ref().map_or_else(
                 || (String::new(), String::new(), String::new(), 0),
@@ -436,13 +436,22 @@ impl OrderBook {
             best_bid: None,
             best_ask: None,
             bbo_source_watermark: 0,
-            bids: self.bids.values().rev().copied().collect(),
-            asks: self.asks.values().copied().collect(),
+            bids: Vec::new(),
+            asks: Vec::new(),
             traded_volumes: BTreeMap::new(),
             trade_source_watermark: 0,
             top_of_book_only: false,
             state: self.state,
         }
+    }
+
+    /// Returns the current immutable top-N image.
+    #[must_use]
+    pub fn publication(&self) -> OrderBookPublication {
+        let mut publication = self.header_publication();
+        publication.bids = self.bids.values().rev().copied().collect();
+        publication.asks = self.asks.values().copied().collect();
+        publication
     }
 
     fn require_recovery(&mut self, reason: OrderBookRecoveryReason, observed_sequence: u64) {

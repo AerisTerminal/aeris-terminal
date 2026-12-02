@@ -9,7 +9,9 @@ use aeris_charts_render::draw_list::Prim;
 use aeris_charts_render_gpui::backend::measure_text;
 use aeris_charts_render_gpui::input::{GpuiChartInput, install_text_metrics};
 use aeris_charts_render_gpui::{AerisViewport, GpuiChartRenderer, PreparedAerisFrame};
-use aeris_design_system::{AerisTheme, ThemeMode, TypographyRole, platform_typography};
+use aeris_design_system::{
+    AerisTheme, ThemeMode, TypographyRole, platform_numeric_font_stack, platform_typography,
+};
 use gpui::{
     App, Bounds, Context, IntoElement, MouseMoveEvent, Render, Window, canvas, div, prelude::*,
 };
@@ -75,6 +77,7 @@ impl GeneralCurveChart {
             ThemeMode::Dark => ChartTheme::Dark,
         };
         self.engine.set_theme(mode);
+        apply_general_platform_font(&mut self.engine);
         self.dirty = true;
     }
 
@@ -140,8 +143,8 @@ impl GeneralCurveChart {
             width,
             height,
         );
-        let prepared =
-            PreparedAerisFrame::from_engine(&self.frame, &self.engine).with_axis(&self.axis_prims, &[]);
+        let prepared = PreparedAerisFrame::from_engine(&self.frame, &self.engine)
+            .with_axis(&self.axis_prims, &[]);
         let _ = self
             .renderer
             .paint_frame(&prepared, viewport, scale_factor, window, cx);
@@ -169,6 +172,19 @@ impl Render for GeneralCurveChart {
     }
 }
 
+fn apply_general_platform_font(engine: &mut ChartEngine) {
+    let options = serde_json::json!({
+        "layout": {
+            "fontFamily": platform_numeric_font_stack(),
+            "fontWeight": platform_typography().weight(TypographyRole::Normal),
+        },
+    })
+    .to_string();
+    engine
+        .apply_options(&options)
+        .expect("the platform text options derived from platform.css are valid");
+}
+
 fn build_general_engine(
     spec: &GeneralCurveSpec,
     theme: &AerisTheme,
@@ -191,6 +207,7 @@ fn build_general_engine(
         ThemeMode::Light => ChartTheme::Light,
         ThemeMode::Dark => ChartTheme::Dark,
     });
+    apply_general_platform_font(&mut engine);
     let mut x = GeneralAxisOptions::new("x", 0, AxisDimension::X, GeneralScaleType::Linear);
     if count > 1 {
         x.domain = GeneralAxisDomain::Numeric([
@@ -241,7 +258,10 @@ mod tests {
         let spec = GeneralCurveSpec {
             series_title: "Equity".to_string(),
             categories: (0..10).map(|i| i.to_string()).collect(),
-            values: vec![10000.0, 10200.0, 9900.0, 10500.0, 10400.0, 10800.0, 11000.0, 10900.0, 11200.0, 11500.0],
+            values: vec![
+                10000.0, 10200.0, 9900.0, 10500.0, 10400.0, 10800.0, 11000.0, 10900.0, 11200.0,
+                11500.0,
+            ],
             color_hex: "#10b981".to_string(),
             y_domain: Some([9900.0, 11500.0]),
             baseline: Some(9900.0),

@@ -334,6 +334,7 @@ impl TerminalApp {
             provider_login: provider_login::ProviderLoginFlow::default(),
             chrome: AppChrome::new(init.chart_chrome),
             shortcut_editor: keyboard_shortcuts::ShortcutEditor::default(),
+            study_editor: None,
             recording,
         };
         if records_market {
@@ -3135,6 +3136,20 @@ impl TerminalApp {
                 });
             }
         }
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.strategy_report_key = None;
+            let eq = editor.strategy_equity_chart.clone();
+            let dd = editor.strategy_drawdown_chart.clone();
+            eq.update(cx, |chart, chart_cx| {
+                chart.set_theme(self.theme);
+                chart_cx.notify();
+            });
+            dd.update(cx, |chart, chart_cx| {
+                chart.set_theme(self.theme);
+                chart_cx.notify();
+            });
+        }
+        self.sync_strategy_tester_charts(false, cx);
         cx.notify();
     }
 

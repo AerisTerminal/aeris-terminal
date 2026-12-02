@@ -18,11 +18,11 @@ pub use aeris_charts_engine::DrawingKind as ChartDrawingKind;
 #[cfg(test)]
 use aeris_charts_engine::FinancialThemeColors;
 use aeris_charts_engine::{
-    AlertCreateRequest, AlertSnapshot, ChartEngine, ChartFrame, DeltaTooltipOptions, DrawingId,
-    DrawingInterval, DrawingIntervalUnit, FinancialAppearance, FinancialLegendIdentity,
-    FinancialLegendRequest, FinancialSeriesColors, HostLegendSeries, IndicatorChromeOptions,
-    IndicatorKind, IndicatorPane, InteractionOptions, PriceScaleTarget, TradingIntent,
-    TradingSnapshot,
+    AlertCreateRequest, AlertRemoveRequest, AlertSnapshot, ChartEngine, ChartFrame,
+    DeltaTooltipOptions, DrawingId, DrawingInterval, DrawingIntervalUnit, FinancialAppearance,
+    FinancialLegendIdentity, FinancialLegendRequest, FinancialSeriesColors, HostLegendSeries,
+    IndicatorChromeOptions, IndicatorKind, IndicatorPane, InteractionOptions, PriceScaleTarget,
+    TradingIntent, TradingSnapshot,
 };
 pub use aeris_charts_engine::{
     BigTradesFilter, BigTradesIntensity, BigTradesSize, CumulativeDeltaStyle,
@@ -2176,10 +2176,12 @@ impl AerisChartView {
     /// remain owned and preserved by Aeris Charts.
     pub fn reset_appearance_settings(&mut self) {
         let volume_visible = self.volume_visible();
+        let time_labels = TimeAxisLabels::of(&self.engine);
         self.engine.reset_style_to_defaults();
         self.appearance_intent = None;
         self.axis_appearance = ChartAxisAppearance::default();
         self.sync_painted_appearance();
+        apply_platform_chrome_contract(&mut self.engine, time_labels);
         self.engine
             .set_candle_body(0, self.chart_type.candle_body());
         apply_product_series_style(&mut self.engine, self.chart_type);
@@ -2221,6 +2223,12 @@ impl AerisChartView {
     /// crosshair action chip.
     pub fn take_alert_create_requests(&mut self) -> Vec<AlertCreateRequest> {
         self.engine.take_alert_create_requests()
+    }
+
+    /// Drains host-facing alert-remove requests produced by Aeris Charts'
+    /// alert-line remove pill or keyboard deletion.
+    pub fn take_alert_remove_requests(&mut self) -> Vec<AlertRemoveRequest> {
+        self.engine.take_alert_remove_requests()
     }
 
     /// Replaces the chart trading layer from host-authoritative runtime state.

@@ -71,9 +71,9 @@ use aeris_provider_spi::HistoryInstrument;
 use crate::crypto_runtime::{
     CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCatalogControl,
     CryptoCatalogEvent, CryptoDemand, CryptoHistorySource, CryptoRealtimeControl,
-    CryptoRealtimeEvent, READ_TIMEOUT, SharedCryptoCatalogs, SharedLiquidationLedgers,
-    build_install_instrument, crypto_provider_spec, emit_data, emit_lifecycle, now_unix_nanos,
-    publish_catalog_event, reject_catalog,
+    CryptoRealtimeEvent, IDLE_CONTROL_POLL, READ_TIMEOUT, SharedCryptoCatalogs,
+    SharedLiquidationLedgers, build_install_instrument, crypto_provider_spec, emit_data,
+    emit_lifecycle, now_unix_nanos, publish_catalog_event, reject_catalog,
 };
 
 pub(crate) const AGGREGATED_ACCOUNT_ID: &str = "crypto-agg-public";
@@ -356,6 +356,7 @@ pub(crate) fn provider_spec(
     let liq_for_rt = Arc::clone(&shared_liquidations);
     let liq_for_breakdown = Arc::clone(&shared_liquidations);
     let seeds_for_rt = Arc::clone(&shared_seeds);
+    let shared_cats_for_rt = Arc::clone(&shared_catalogs);
     crypto_provider_spec(
         AGGREGATED_DESCRIPTOR,
         history,
@@ -382,6 +383,7 @@ pub(crate) fn provider_spec(
                 ws_gen,
                 wake,
                 &cat_for_rt,
+                &shared_cats_for_rt,
                 &seeds_for_rt,
                 &liq_for_rt,
             );
@@ -1171,18 +1173,6 @@ fn run_catalog(
     let mut selection_generation: u64 = 0;
     let mut next_refresh = Instant::now();
 
-    // Warm the combined catalog on startup (reusing individual venue caches) so the symbol browser
-    // populates instantly without duplicate HTTP fetches.
-    if !stop.load(Ordering::Acquire)
-        && let Ok(loaded) = fetch_combined_catalog(shared_catalogs, false)
-    {
-        if let Ok(mut guard) = shared.write() {
-            *guard = loaded;
-        }
-        fetched_at = Some(Instant::now());
-        next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-    }
-
     loop {
         if stop.load(Ordering::Acquire) {
             return;
@@ -1732,6 +1722,7 @@ fn run_realtime(
     ws_generation: &Arc<AtomicU64>,
     wake: &ProviderCoordinatorWake,
     shared_catalog: &SharedAggregatedCatalog,
+    shared_catalogs: &SharedCryptoCatalogs,
     shared_seeds: &SharedFormingSeeds,
     shared_liquidations: &SharedLiquidationLedgers,
 ) {
@@ -1743,7 +1734,7 @@ fn run_realtime(
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let sink = match controls.recv_timeout(Duration::from_millis(50)) {
+        let sink = match controls.recv_timeout(IDLE_CONTROL_POLL) {
             Ok(CryptoRealtimeControl::Connect(sink)) => sink,
             Ok(CryptoRealtimeControl::Subscribe(next)) => {
                 demand = next;
@@ -1815,6 +1806,13 @@ fn run_realtime(
                     needed_keys.insert(i.provider_symbol.clone());
                 }
                 states.retain(|k, _| needed_keys.contains(k));
+                if !needed_keys.is_empty()
+                    && shared_catalog.read().is_ok_and(|cat| cat.is_empty())
+                    && let Ok(loaded) = fetch_combined_catalog(shared_catalogs, false)
+                    && let Ok(mut guard) = shared_catalog.write()
+                {
+                    *guard = loaded;
+                }
                 if let Ok(cat) = shared_catalog.read() {
                     for key in &needed_keys {
                         if !states.contains_key(key)
@@ -2798,8 +2796,8 @@ fn poll_coinbase_agg(
             }
         }
         CoinbaseWsEvent::Heartbeat { .. }
-        | CoinbaseWsEvent::Subscriptions
-        | CoinbaseWsEvent::Ignored => {}
+        | CoinbaseWsEvent::Subscriptions { .. }
+        | CoinbaseWsEvent::Ignored { .. } => {}
     }
 }
 

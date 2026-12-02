@@ -29,7 +29,7 @@ use aeris_trading_runtime::{WorkflowActionResult, WorkflowFiringOutcome, Workflo
 use gpui::{DispatchPhase, EntityId, MouseMoveEvent, MouseUpEvent};
 use std::collections::{BTreeMap, BTreeSet};
 
-const TOAST_WIDTH: f32 = 320.0;
+const TOAST_WIDTH: f32 = 360.0;
 /// The narrowest a stack shrinks to in a narrow chart; below it a toast overflows the plot.
 const MINIMUM_TOAST_WIDTH: f32 = 160.0;
 /// Space between the stack and the pane's top edge and price axis.
@@ -45,7 +45,9 @@ const COLLAPSED_VISIBLE: usize = 3;
 /// Live toasts a stack holds; a newer one retires the oldest timed toast past this.
 const MAXIMUM_TOASTS: usize = 5;
 /// Height assumed for a toast until its first layout measures it.
-const ESTIMATED_HEIGHT: f32 = 52.0;
+const ESTIMATED_HEIGHT: f32 = 64.0;
+/// Height assumed for a toast with an action button row until its first layout measures it.
+const ESTIMATED_ACTION_HEIGHT: f32 = 104.0;
 const MOVE_DURATION: Duration = Duration::from_millis(400);
 const EXIT_DURATION: Duration = Duration::from_millis(250);
 const SPRING_BACK_DURATION: Duration = Duration::from_millis(200);
@@ -62,10 +64,10 @@ const SWIPE_VELOCITY: f32 = 0.11;
 /// A press that travels less than this is a click.
 const CLICK_SLOP: f32 = 3.0;
 const ICON_SIZE: f32 = 16.0;
-/// The title's line; the icon and the action button centre on it.
-const TITLE_LINE_HEIGHT: f32 = 18.0;
-/// Lets the small action button overhang the title line instead of making it taller.
-const ACTION_OVERHANG: f32 = 3.0;
+/// The title's line height; the leading icon aligns to its vertical centre.
+const TITLE_LINE_HEIGHT: f32 = 20.0;
+/// Line height for secondary toast description text.
+const DESCRIPTION_LINE_HEIGHT: f32 = 16.0;
 /// A fill or order event first reported this long after it happened is history the owner
 /// caught up on after a reconnect or restart, not news.
 const NEWS_FRESHNESS_NANOS: i64 = 60_000_000_000;
@@ -249,6 +251,7 @@ struct ToastContent {
 struct Toast {
     id: u64,
     notice_key: Option<NoticeKey>,
+    has_action: bool,
     stack: ToastStack,
     kind: ToastKind,
     tone: ToastTone,
@@ -266,8 +269,17 @@ impl Toast {
         self.exit.is_none()
     }
 
+    fn initial_height(&self) -> f32 {
+        if self.has_action {
+            ESTIMATED_ACTION_HEIGHT
+        } else {
+            ESTIMATED_HEIGHT
+        }
+    }
+
     fn height(&self) -> f32 {
-        self.measured_height.unwrap_or(ESTIMATED_HEIGHT)
+        self.measured_height
+            .unwrap_or_else(|| self.initial_height())
     }
 
     fn frame(&self, now: Instant, stack_width: f32) -> ToastFrame {
@@ -409,6 +421,7 @@ impl Toaster {
             return;
         };
         let tone = match notice.tone {
+            NoticeTone::Positive => ToastTone::Buy,
             NoticeTone::Info => ToastTone::Muted,
             NoticeTone::Warning => ToastTone::Warning,
             NoticeTone::Loss => ToastTone::Loss,
@@ -519,10 +532,20 @@ impl Toaster {
         } = content;
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
+        let has_action = notice_key
+            .as_ref()
+            .and_then(|key| self.notice_action(key))
+            .is_some();
+        let initial_height = if has_action {
+            ESTIMATED_ACTION_HEIGHT
+        } else {
+            ESTIMATED_HEIGHT
+        };
         // A new toast enters from one toast-height above its place, transparent.
         self.toasts.push(Toast {
             id,
             notice_key,
+            has_action,
             stack,
             kind,
             tone,
@@ -536,8 +559,8 @@ impl Toaster {
             exit: None,
             motion: ToastMotion {
                 x: Tween::settled(0.0, now),
-                y: Tween::settled(-ESTIMATED_HEIGHT, now),
-                height: Tween::settled(ESTIMATED_HEIGHT, now),
+                y: Tween::settled(-initial_height, now),
+                height: Tween::settled(initial_height, now),
                 scale: Tween::settled(1.0, now),
                 opacity: Tween::settled(0.0, now),
                 content_opacity: Tween::settled(1.0, now),
@@ -1386,7 +1409,8 @@ fn toast_surface(theme: &AerisTheme) -> Div {
     popover_surface(div(), theme, toast_radius())
 }
 
-/// A toast's content: its icon, title and description.
+/// A toast's content: leading status icon alongside a clear vertical hierarchy of title,
+/// description, and optional action row.
 fn toast_body(
     tone: ToastTone,
     title: SharedString,
@@ -1397,12 +1421,13 @@ fn toast_body(
     let colors = theme.colors;
     let (icon, icon_color) = tone_icon(tone, theme);
     let title_line = px(TITLE_LINE_HEIGHT);
+    let description_line = px(DESCRIPTION_LINE_HEIGHT);
     div()
         .flex()
         .items_start()
-        .gap_2()
+        .gap_3()
         .px_3()
-        .py_2()
+        .py_3()
         .child(
             div().flex().flex_none().items_center().h(title_line).child(
                 Icon::new(icon.path())
@@ -1416,30 +1441,31 @@ fn toast_body(
                 .flex_col()
                 .flex_1()
                 .min_w_0()
+                .gap_1()
                 .child(
                     div()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .line_height(title_line)
-                                .font_weight(platform_font_weight(TypographyRole::Strong))
-                                .text_color(gpui_color(colors.text_default))
-                                .child(title),
-                        )
-                        .children(action.map(|action| {
-                            div().flex_none().my(px(-ACTION_OVERHANG)).child(action)
-                        })),
+                        .w_full()
+                        .text_sm()
+                        .line_height(title_line)
+                        .font_weight(platform_font_weight(TypographyRole::Strong))
+                        .text_color(gpui_color(colors.text_default))
+                        .child(title),
                 )
                 .children(description.map(|description| {
                     div()
+                        .w_full()
                         .text_xs()
+                        .line_height(description_line)
                         .text_color(gpui_color(colors.text_secondary))
                         .child(description)
+                }))
+                .children(action.map(|action| {
+                    div()
+                        .pt_1p5()
+                        .flex()
+                        .items_center()
+                        .justify_start()
+                        .child(action)
                 })),
         )
 }

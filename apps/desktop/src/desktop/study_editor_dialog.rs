@@ -1,9 +1,9 @@
 use super::native_ui::input::{SyntaxHighlighter, TextArea, TextareaState};
+use super::native_ui::menu::{MenuAlign, MenuAnchor, MenuPanel, MenuPlacement, MenuRow, MenuSide};
+use super::native_ui::theme::platform_border_width;
 use super::strategy_tester_panel::{
     StrategyReportKey, StrategyTesterSubtab, empty_curve_chart, strategy_tester_drawer,
 };
-use super::native_ui::menu::{MenuAlign, MenuAnchor, MenuPanel, MenuPlacement, MenuRow, MenuSide};
-use super::native_ui::theme::platform_border_width;
 use super::study_editor_highlight::{
     STUDY_API_QUICK_REF, STUDY_SNIPPETS, line_column_to_byte_range, matching_completions,
     rust_syntax_highlighter,
@@ -130,7 +130,7 @@ impl StudyEditorDialogState {
         data_root: &std::path::Path,
         theme: &AerisTheme,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) -> Self {
         Self::open_for_project(data_root, None, theme, window, cx)
     }
@@ -140,7 +140,7 @@ impl StudyEditorDialogState {
         initial_project_id: Option<&str>,
         theme: &AerisTheme,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) -> Self {
         let store = StudyProjectStore::new(data_root);
         let (mut library, warnings) = store.load_library();
@@ -266,7 +266,7 @@ impl StudyEditorDialogState {
         &mut self,
         identifier: String,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let Some(project) = self.library.get(&identifier) else {
             return;
@@ -284,7 +284,7 @@ impl StudyEditorDialogState {
         &mut self,
         template: StudyProjectTemplate,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let raw_id = self.new_id_input.read(cx).value().trim().to_string();
         let identifier = if raw_id.is_empty() {
@@ -333,7 +333,7 @@ impl StudyEditorDialogState {
     pub(super) fn format_current_source(
         &mut self,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let current = self.source_input.read(cx).value().to_string();
         let formatted = format_study_source(&current);
@@ -343,7 +343,7 @@ impl StudyEditorDialogState {
         self.status_message = Some("Formatted Rust study source".to_string());
     }
 
-    pub(super) fn save_current_snapshot(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn save_current_snapshot(&mut self, cx: &mut Context<TerminalApp>) {
         let Some(identifier) = self.selected_id.clone() else {
             return;
         };
@@ -357,7 +357,7 @@ impl StudyEditorDialogState {
     pub(super) fn restore_latest_snapshot(
         &mut self,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let Some(identifier) = self.selected_id.clone() else {
             return;
@@ -378,7 +378,7 @@ impl StudyEditorDialogState {
         }
     }
 
-    pub(super) fn start_build_and_save(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn start_build_and_save(&mut self, cx: &mut Context<TerminalApp>) {
         let Some(identifier) = self.selected_id.clone() else {
             return;
         };
@@ -497,7 +497,7 @@ impl StudyEditorDialogState {
         }
     }
 
-    pub(super) fn start_preview_test(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn start_preview_test(&mut self, cx: &mut Context<TerminalApp>) {
         if self.selected_id.is_none() {
             return;
         }
@@ -549,7 +549,7 @@ impl StudyEditorDialogState {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub(super) fn start_build_for_chart(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn start_build_for_chart(&mut self, cx: &mut Context<TerminalApp>) {
         let Some(identifier) = self.selected_id.clone() else {
             return;
         };
@@ -672,7 +672,7 @@ impl StudyEditorDialogState {
     pub(super) fn revert_to_last_good(
         &mut self,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let Some(identifier) = self.selected_id.clone() else {
             return;
@@ -699,11 +699,7 @@ impl StudyEditorDialogState {
         }
     }
 
-    pub(super) fn delete_selected(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
-    ) {
+    pub(super) fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<TerminalApp>) {
         let Some(identifier) = self.selected_id.clone() else {
             return;
         };
@@ -730,7 +726,7 @@ impl StudyEditorDialogState {
     pub(super) fn duplicate_selected(
         &mut self,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let Some(source_id) = self.selected_id.clone() else {
             return;
@@ -768,7 +764,7 @@ impl StudyEditorDialogState {
         }
     }
 
-    pub(super) fn export_selected_bundle(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn export_selected_bundle(&mut self, cx: &mut Context<TerminalApp>) {
         let Some(identifier) = self.selected_id.as_deref() else {
             return;
         };
@@ -791,7 +787,7 @@ impl StudyEditorDialogState {
         snippet: &'static str,
         doc: &'static str,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         if self.selected_id.is_none() {
             return;
@@ -805,7 +801,7 @@ impl StudyEditorDialogState {
     pub(super) fn find_next_in_source(
         &mut self,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let query = self.search_input.read(cx).value().to_string();
         if query.is_empty() {
@@ -833,7 +829,7 @@ impl StudyEditorDialogState {
         line: u32,
         column: u32,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let source = self.source_input.read(cx).value().to_string();
         let (start, end) = line_column_to_byte_range(&source, line, column);
@@ -842,7 +838,7 @@ impl StudyEditorDialogState {
         });
     }
 
-    pub(super) fn start_install_rust_dev_pack(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn start_install_rust_dev_pack(&mut self, cx: &mut Context<TerminalApp>) {
         self.busy_label =
             Some("Installing minimal Rust + WASM Dev Pack (~20s, runs locally)...".to_string());
         self.status_message = None;
@@ -853,22 +849,39 @@ impl StudyEditorDialogState {
                 .await;
             let _ = surface
                 .update(cx, |surface, surface_cx| {
-                    if let Some(dialog) = surface.study_editor.as_mut() {
+                    let notice = if let Some(dialog) = surface.study_editor.as_mut() {
                         dialog.busy_label = None;
                         dialog.probe_task = None;
                         match result {
                             Ok(status) => {
+                                let notice = toolchain_verification_notice(
+                                    surface_cx.entity_id().as_u64(),
+                                    &status,
+                                    0,
+                                );
                                 dialog.dev_pack_status = Some(status);
                                 dialog.status_message = Some(
                                     "Rust + WASM Dev Pack installed and ready — no restart needed"
                                         .to_string(),
                                 );
+                                Some(notice)
                             }
                             Err(error) => {
+                                let detail = error.clone();
                                 dialog.status_message = Some(error);
                                 dialog.console_open = true;
+                                Some(toolchain_failure_notice(
+                                    surface_cx.entity_id().as_u64(),
+                                    "Rust Dev Pack install failed",
+                                    detail,
+                                ))
                             }
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(notice) = notice {
+                        surface.post_study_editor_notice(notice);
                         surface_cx.notify();
                     }
                 })
@@ -876,7 +889,7 @@ impl StudyEditorDialogState {
         }));
     }
 
-    pub(super) fn start_install_dev_pack_target(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn start_install_dev_pack_target(&mut self, cx: &mut Context<TerminalApp>) {
         self.busy_label = Some("Installing `wasm32-unknown-unknown` target...".to_string());
         self.probe_task = Some(cx.spawn(async move |surface, cx| {
             let result = cx
@@ -885,21 +898,38 @@ impl StudyEditorDialogState {
                 .await;
             let _ = surface
                 .update(cx, |surface, surface_cx| {
-                    if let Some(dialog) = surface.study_editor.as_mut() {
+                    let notice = if let Some(dialog) = surface.study_editor.as_mut() {
                         dialog.busy_label = None;
                         dialog.probe_task = None;
                         match result {
                             Ok(status) => {
+                                let notice = toolchain_verification_notice(
+                                    surface_cx.entity_id().as_u64(),
+                                    &status,
+                                    0,
+                                );
                                 dialog.dev_pack_status = Some(status);
                                 dialog.status_message = Some(
                                     "Installed `wasm32-unknown-unknown` sandbox target".to_string(),
                                 );
+                                Some(notice)
                             }
                             Err(error) => {
+                                let detail = error.clone();
                                 dialog.status_message = Some(error);
                                 dialog.console_open = true;
+                                Some(toolchain_failure_notice(
+                                    surface_cx.entity_id().as_u64(),
+                                    "WASM target install failed",
+                                    detail,
+                                ))
                             }
                         }
+                    } else {
+                        None
+                    };
+                    if let Some(notice) = notice {
+                        surface.post_study_editor_notice(notice);
                         surface_cx.notify();
                     }
                 })
@@ -907,7 +937,7 @@ impl StudyEditorDialogState {
         }));
     }
 
-    pub(super) fn start_clean_dev_pack_cache(&mut self, cx: &mut Context<WorkspaceSurface>) {
+    pub(super) fn start_clean_dev_pack_cache(&mut self, cx: &mut Context<TerminalApp>) {
         self.busy_label = Some("Re-checking Rust Dev Pack...".to_string());
         let store = self.store.clone();
         self.probe_task = Some(cx.spawn(async move |surface, cx| {
@@ -928,13 +958,22 @@ impl StudyEditorDialogState {
                 .await;
             let _ = surface
                 .update(cx, |surface, surface_cx| {
-                    if let Some(dialog) = surface.study_editor.as_mut() {
+                    let notice = if let Some(dialog) = surface.study_editor.as_mut() {
+                        let notice = toolchain_verification_notice(
+                            surface_cx.entity_id().as_u64(),
+                            &status,
+                            removed,
+                        );
                         dialog.busy_label = None;
                         dialog.probe_task = None;
                         dialog.dev_pack_status = Some(status);
-                        dialog.status_message = Some(format!(
-                            "Dev Pack re-checked; pruned {removed} stale cache receipt(s)"
-                        ));
+                        dialog.status_message = Some(notice.detail.clone());
+                        Some(notice)
+                    } else {
+                        None
+                    };
+                    if let Some(notice) = notice {
+                        surface.post_study_editor_notice(notice);
                         surface_cx.notify();
                     }
                 })
@@ -945,7 +984,7 @@ impl StudyEditorDialogState {
     pub(super) fn import_bundle_from_clipboard(
         &mut self,
         window: &mut Window,
-        cx: &mut Context<WorkspaceSurface>,
+        cx: &mut Context<TerminalApp>,
     ) {
         let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.status_message = Some("Clipboard does not contain a study bundle".to_string());
@@ -1012,7 +1051,7 @@ fn menu_section_heading(title: &'static str, theme: &AerisTheme) -> AnyElement {
 
 #[allow(clippy::too_many_lines)]
 fn editor_top_bar(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
 ) -> AnyElement {
@@ -1090,7 +1129,7 @@ fn editor_top_bar(
                             TooltipSpec::new(toolchain_tip, theme).show_delay(TOOLTIP_OPEN_DELAY),
                         )
                         .on_click(move |_, _, cx| {
-                            console_app.update(cx, WorkspaceSurface::toggle_study_editor_console);
+                            console_app.update(cx, TerminalApp::toggle_study_editor_console);
                         })
                         .leading(div().size(px(7.0)).rounded_full().bg(dot_color)),
                 ),
@@ -1108,7 +1147,7 @@ fn editor_top_bar(
                         .aria_label(dock_tip)
                         .tooltip(TooltipSpec::new(dock_tip, theme).show_delay(TOOLTIP_OPEN_DELAY))
                         .on_click(move |_, _, cx| {
-                            dock_app.update(cx, WorkspaceSurface::toggle_study_editor_dock);
+                            dock_app.update(cx, TerminalApp::toggle_study_editor_dock);
                         }),
                 )
                 .child(
@@ -1122,14 +1161,14 @@ fn editor_top_bar(
                                 .show_delay(TOOLTIP_OPEN_DELAY),
                         )
                         .on_click(move |_, _, cx| {
-                            expand_app.update(cx, WorkspaceSurface::toggle_study_editor_expanded);
+                            expand_app.update(cx, TerminalApp::toggle_study_editor_expanded);
                         }),
                 )
                 .child(chrome_tooltip(
                     "study_editor_close_btn",
                     "Close",
                     close_button("study_editor_close_btn", theme, move |_, cx| {
-                        close_app.update(cx, WorkspaceSurface::close_study_editor_dialog);
+                        close_app.update(cx, TerminalApp::close_study_editor_dialog);
                     }),
                     theme,
                 )),
@@ -1139,7 +1178,7 @@ fn editor_top_bar(
 
 #[allow(clippy::too_many_lines)]
 fn editor_action_bar(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
     cx: &App,
@@ -1189,13 +1228,7 @@ fn editor_action_bar(
         .text_sm()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(gpui_color(colors.text_default))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(script_title),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(script_title))
         .child(
             div()
                 .flex_none()
@@ -1259,7 +1292,7 @@ fn editor_action_bar(
                 .label("Add to chart")
                 .disabled(!has_selection || is_busy)
                 .on_click(move |_, _, cx| {
-                    add_chart.update(cx, WorkspaceSurface::add_study_editor_project_to_chart);
+                    add_chart.update(cx, TerminalApp::add_study_editor_project_to_chart);
                 }),
         )
         .child(
@@ -1274,7 +1307,7 @@ fn editor_action_bar(
                 .label("Save")
                 .disabled(!has_selection || is_busy)
                 .on_click(move |_, _, cx| {
-                    save.update(cx, WorkspaceSurface::validate_and_save_study_editor_project);
+                    save.update(cx, TerminalApp::validate_and_save_study_editor_project);
                 }),
         )
         .child(div().flex_1())
@@ -1284,7 +1317,7 @@ fn editor_action_bar(
 
 #[allow(clippy::too_many_lines)]
 fn scripts_menu_panel(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
 ) -> MenuPanel {
@@ -1346,7 +1379,6 @@ fn scripts_menu_panel(
         theme,
     )
     .width(px(300.0))
-    .max_height(px(420.0))
     .header(create_header)
     .child(menu_section_heading("RECENTLY USED", theme));
 
@@ -1374,7 +1406,7 @@ fn scripts_menu_panel(
                 .leading_icon(header_icon(HugeIcon::CheckIcon))
                 .disabled(!has_selection || is_busy)
                 .on_click(move |_, _, cx| {
-                    save_app.update(cx, WorkspaceSurface::validate_and_save_study_editor_project);
+                    save_app.update(cx, TerminalApp::validate_and_save_study_editor_project);
                 }),
         )
         .child(
@@ -1402,7 +1434,7 @@ fn scripts_menu_panel(
                 .leading_icon(header_icon(HugeIcon::Copy))
                 .disabled(!has_selection)
                 .on_click(move |_, _, cx| {
-                    copy_app.update(cx, WorkspaceSurface::export_study_editor_bundle);
+                    copy_app.update(cx, TerminalApp::export_study_editor_bundle);
                 }),
         )
         .child(
@@ -1430,7 +1462,7 @@ fn scripts_menu_panel(
 
 #[allow(clippy::too_many_lines)]
 fn more_menu_panel(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
 ) -> MenuPanel {
@@ -1479,7 +1511,6 @@ fn more_menu_panel(
         theme,
     )
     .width(px(264.0))
-    .max_height(px(440.0))
     .child(menu_section_heading("TOOLS", theme))
     .child(
         MenuRow::compact("se_more_preview", "Preview / Test script", theme)
@@ -1515,7 +1546,7 @@ fn more_menu_panel(
         )
         .leading_icon(header_icon(HugeIcon::Search))
         .on_click(move |_, _, cx| {
-            find_app.update(cx, WorkspaceSurface::toggle_study_editor_find);
+            find_app.update(cx, TerminalApp::toggle_study_editor_find);
         }),
     )
     .child(
@@ -1530,7 +1561,7 @@ fn more_menu_panel(
         )
         .leading_icon(header_icon(HugeIcon::Add))
         .on_click(move |_, _, cx| {
-            snip_app.update(cx, WorkspaceSurface::toggle_study_editor_snippets);
+            snip_app.update(cx, TerminalApp::toggle_study_editor_snippets);
         }),
     )
     .child(
@@ -1565,7 +1596,7 @@ fn more_menu_panel(
         )
         .leading_icon(header_icon(HugeIcon::Info))
         .on_click(move |_, _, cx| {
-            cons_app.update(cx, WorkspaceSurface::toggle_study_editor_console);
+            cons_app.update(cx, TerminalApp::toggle_study_editor_console);
         }),
     )
     .separator()
@@ -1574,7 +1605,7 @@ fn more_menu_panel(
         MenuRow::compact("se_more_ln", "Line numbers", theme)
             .checked(editor.line_numbers)
             .on_click(move |_, _, cx| {
-                ln_app.update(cx, WorkspaceSurface::toggle_study_editor_line_numbers);
+                ln_app.update(cx, TerminalApp::toggle_study_editor_line_numbers);
             }),
     )
     .child(
@@ -1590,7 +1621,7 @@ fn more_menu_panel(
         MenuRow::compact("se_more_minimap", "Minimap", theme)
             .checked(editor.minimap)
             .on_click(move |_, _, cx| {
-                mini_app.update(cx, WorkspaceSurface::toggle_study_editor_minimap);
+                mini_app.update(cx, TerminalApp::toggle_study_editor_minimap);
             }),
     )
     .child(
@@ -1622,7 +1653,7 @@ fn more_menu_panel(
             .leading_icon(header_icon(HugeIcon::Download))
             .disabled(is_busy)
             .on_click(move |_, _, cx| {
-                install_app.update(cx, WorkspaceSurface::install_study_editor_rust_dev_pack);
+                install_app.update(cx, TerminalApp::install_study_editor_rust_dev_pack);
             }),
         );
     } else if matches!(
@@ -1635,7 +1666,7 @@ fn more_menu_panel(
                 .leading_icon(header_icon(HugeIcon::Download))
                 .disabled(is_busy)
                 .on_click(move |_, _, cx| {
-                    install_app.update(cx, WorkspaceSurface::install_study_editor_dev_pack_target);
+                    install_app.update(cx, TerminalApp::install_study_editor_dev_pack_target);
                 }),
         );
     }
@@ -1645,13 +1676,13 @@ fn more_menu_panel(
             .leading_icon(header_icon(HugeIcon::Refresh))
             .disabled(is_busy)
             .on_click(move |_, _, cx| {
-                recheck_app.update(cx, WorkspaceSurface::clean_study_editor_cache);
+                recheck_app.update(cx, TerminalApp::clean_study_editor_cache);
             }),
     )
 }
 
 fn dev_pack_setup_banner(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
 ) -> Option<AnyElement> {
@@ -1700,11 +1731,10 @@ fn dev_pack_setup_banner(
                     .disabled(is_busy)
                     .on_click(move |_, _, cx| {
                         if is_full_install {
-                            install_app
-                                .update(cx, WorkspaceSurface::install_study_editor_rust_dev_pack);
+                            install_app.update(cx, TerminalApp::install_study_editor_rust_dev_pack);
                         } else {
                             install_app
-                                .update(cx, WorkspaceSurface::install_study_editor_dev_pack_target);
+                                .update(cx, TerminalApp::install_study_editor_dev_pack_target);
                         }
                     }),
             )
@@ -1713,7 +1743,7 @@ fn dev_pack_setup_banner(
 }
 
 fn find_strip(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
 ) -> AnyElement {
@@ -1751,13 +1781,13 @@ fn find_strip(
             "study_editor_find_close",
             theme,
             move |_, cx| {
-                close_app.update(cx, WorkspaceSurface::close_study_editor_find);
+                close_app.update(cx, TerminalApp::close_study_editor_find);
             },
         ))
         .into_any_element()
 }
 
-fn snippets_strip(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> AnyElement {
+fn snippets_strip(app: &Entity<TerminalApp>, theme: &AerisTheme) -> AnyElement {
     let colors = theme.colors;
     let close_app = app.clone();
     let mut row = div().flex().flex_wrap().items_center().gap_1p5();
@@ -1826,7 +1856,7 @@ fn snippets_strip(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> AnyElem
                     "study_editor_snippets_close",
                     theme,
                     move |_, cx| {
-                        close_app.update(cx, WorkspaceSurface::close_study_editor_snippets);
+                        close_app.update(cx, TerminalApp::close_study_editor_snippets);
                     },
                 )),
         )
@@ -1852,7 +1882,7 @@ fn snippets_strip(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> AnyElem
 
 #[allow(clippy::too_many_lines)]
 fn diagnostics_drawer(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
 ) -> AnyElement {
@@ -2052,10 +2082,7 @@ fn diagnostics_drawer(
                                             .show_delay(TOOLTIP_OPEN_DELAY),
                                     )
                                     .on_click(move |_, _, cx| {
-                                        copy_app.update(
-                                            cx,
-                                            WorkspaceSurface::copy_study_editor_console,
-                                        );
+                                        copy_app.update(cx, TerminalApp::copy_study_editor_console);
                                     }),
                             )
                             .child(
@@ -2064,10 +2091,8 @@ fn diagnostics_drawer(
                                     .button_size(ButtonSize::Sm)
                                     .label("Clear")
                                     .on_click(move |_, _, cx| {
-                                        clear_app.update(
-                                            cx,
-                                            WorkspaceSurface::clear_study_editor_console,
-                                        );
+                                        clear_app
+                                            .update(cx, TerminalApp::clear_study_editor_console);
                                     }),
                             )
                         })
@@ -2075,7 +2100,7 @@ fn diagnostics_drawer(
                             "study_editor_console_close",
                             theme,
                             move |_, cx| {
-                                close_app.update(cx, WorkspaceSurface::close_study_editor_console);
+                                close_app.update(cx, TerminalApp::close_study_editor_console);
                             },
                         )),
                 ),
@@ -2085,7 +2110,7 @@ fn diagnostics_drawer(
 }
 
 fn editor_status_bar(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
     cx: &App,
@@ -2151,7 +2176,7 @@ fn editor_status_bar(
                                 .show_delay(TOOLTIP_OPEN_DELAY),
                         )
                         .on_click(move |_, _, cx| {
-                            toggle_console.update(cx, WorkspaceSurface::toggle_study_editor_console);
+                            toggle_console.update(cx, TerminalApp::toggle_study_editor_console);
                         }),
                 )
                 .when(show_strategy_tab, |row| {
@@ -2169,10 +2194,8 @@ fn editor_status_bar(
                                     .show_delay(TOOLTIP_OPEN_DELAY),
                             )
                             .on_click(move |_, _, cx| {
-                                toggle_strategy.update(
-                                    cx,
-                                    WorkspaceSurface::toggle_study_editor_strategy_tester,
-                                );
+                                toggle_strategy
+                                    .update(cx, TerminalApp::toggle_study_editor_strategy_tester);
                             }),
                     )
                 }),
@@ -2289,8 +2312,9 @@ fn code_minimap(source: &str, theme: &AerisTheme) -> AnyElement {
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn study_editor_docked_panel(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
+    symbol_timeframe: &str,
     theme: &AerisTheme,
     cx: &App,
 ) -> AnyElement {
@@ -2402,12 +2426,11 @@ pub(super) fn study_editor_docked_panel(
                     .and_then(|g| g.clone())
                     .or_else(|| editor.preview_telemetry.clone())
                     .and_then(|t| t.strategy_report);
-                let symbol_tf = app.read(cx).study_editor_symbol_timeframe();
                 el.child(strategy_tester_drawer(
                     app,
                     editor,
                     report.as_ref(),
-                    &symbol_tf,
+                    symbol_timeframe,
                     theme,
                 ))
             } else {
@@ -2417,4 +2440,687 @@ pub(super) fn study_editor_docked_panel(
         .child(editor_status_bar(app, editor, theme, cx))
         .child(editor_resize_handle(editor.dock, theme))
         .into_any_element()
+}
+
+impl TerminalApp {
+    fn study_editor_data_root(&self) -> std::path::PathBuf {
+        self.saved
+            .writer()
+            .map(|writer| writer.data_root().to_path_buf())
+            .or_else(|| {
+                aeris_platform_runtime::active_data_root()
+                    .ok()
+                    .map(|root| root.path().to_path_buf())
+            })
+            .unwrap_or_default()
+    }
+
+    fn post_study_editor_notice(&mut self, notice: notification_center::UserNotice) {
+        let stack = toaster::ToastStack::of(&self.active_surface());
+        self.notices
+            .toaster_mut()
+            .post_notice(stack, notice, Instant::now());
+    }
+
+    pub(super) fn open_study_editor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.study_editor.is_none() {
+            let data_root = self.study_editor_data_root();
+            let theme = self.theme;
+            self.study_editor = Some(StudyEditorDialogState::open(&data_root, &theme, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_study_editor_for_project(
+        &mut self,
+        identifier: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let data_root = self.study_editor_data_root();
+        if data_root.as_os_str().is_empty() {
+            return;
+        }
+        let theme = self.theme;
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.select_project(identifier.to_string(), window, cx);
+        } else {
+            self.study_editor = Some(StudyEditorDialogState::open_for_project(
+                &data_root,
+                Some(identifier),
+                &theme,
+                window,
+                cx,
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_study_editor_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.study_editor.is_some() {
+            self.study_editor = None;
+        } else {
+            let data_root = self.study_editor_data_root();
+            let theme = self.theme;
+            self.study_editor = Some(StudyEditorDialogState::open(&data_root, &theme, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_study_editor_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.study_editor.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_dock(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.dock = match editor.dock {
+                StudyEditorDock::Right => StudyEditorDock::Bottom,
+                StudyEditorDock::Bottom => StudyEditorDock::Right,
+            };
+            editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_expanded(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            match editor.dock {
+                StudyEditorDock::Right => {
+                    editor.maximized = !editor.maximized;
+                }
+                StudyEditorDock::Bottom => {
+                    editor.height = if editor.height >= 480.0 { 340.0 } else { 540.0 };
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_minimap(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.minimap = !editor.minimap;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_study_editor_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.maximized = false;
+            let clamped = width.clamp(380.0, 1400.0);
+            if (editor.width - clamped).abs() >= 1.0 {
+                editor.width = clamped;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn set_study_editor_height(&mut self, height: f32, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            let clamped = height.clamp(220.0, 640.0);
+            if (editor.height - clamped).abs() >= 1.0 {
+                editor.height = clamped;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn toggle_study_editor_popover(
+        &mut self,
+        target: StudyEditorPopover,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.popover = if editor.popover == target {
+                StudyEditorPopover::None
+            } else {
+                target
+            };
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.find_open = !editor.find_open;
+            editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_study_editor_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.find_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_snippets(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.snippets_open = !editor.snippets_open;
+            editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn close_study_editor_snippets(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.snippets_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_console(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            if editor.console_open && editor.bottom_tab == StudyEditorBottomTab::Console {
+                editor.console_open = false;
+            } else {
+                editor.bottom_tab = StudyEditorBottomTab::Console;
+                editor.console_open = true;
+            }
+            editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_strategy_tester(&mut self, cx: &mut Context<Self>) {
+        self.sync_strategy_tester_charts(false, cx);
+        if let Some(editor) = self.study_editor.as_mut() {
+            if editor.console_open && editor.bottom_tab == StudyEditorBottomTab::StrategyTester {
+                editor.console_open = false;
+            } else {
+                editor.bottom_tab = StudyEditorBottomTab::StrategyTester;
+                editor.console_open = true;
+            }
+            editor.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_strategy_tester_subtab(
+        &mut self,
+        subtab: StrategyTesterSubtab,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.strategy_subtab = subtab;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn sync_strategy_tester_charts(&mut self, auto_open: bool, cx: &mut Context<Self>) {
+        let theme = self.theme;
+        let (report, eq_chart, dd_chart, changed) = {
+            let Some(editor) = self.study_editor.as_mut() else {
+                return;
+            };
+            let report = editor
+                .telemetry_sink
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| editor.preview_telemetry.clone())
+                .and_then(|t| t.strategy_report);
+            let Some(report) = report else {
+                return;
+            };
+            let key = StrategyReportKey::of(&report);
+            let changed = editor.strategy_report_key != Some(key);
+            if changed {
+                editor.strategy_report_key = Some(key);
+            }
+            if auto_open && editor.diagnostics.is_empty() {
+                editor.bottom_tab = StudyEditorBottomTab::StrategyTester;
+                editor.console_open = true;
+            }
+            (
+                report,
+                editor.strategy_equity_chart.clone(),
+                editor.strategy_drawdown_chart.clone(),
+                changed,
+            )
+        };
+        if changed {
+            let (eq_spec, dd_spec) =
+                super::strategy_tester_panel::build_equity_and_drawdown_specs(&report, &theme);
+            eq_chart.update(cx, |chart, chart_cx| {
+                chart.set_data(&eq_spec, theme);
+                chart_cx.notify();
+            });
+            dd_chart.update(cx, |chart, chart_cx| {
+                chart.set_data(&dd_spec, theme);
+                chart_cx.notify();
+            });
+        }
+    }
+
+    pub(super) fn close_study_editor_console(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.console_open = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_study_editor_console(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.diagnostics.clear();
+            editor.preview_telemetry = None;
+            editor.status_message = None;
+            if let Ok(mut guard) = editor.telemetry_sink.lock() {
+                *guard = None;
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn copy_study_editor_console(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.study_editor.as_mut() else {
+            return;
+        };
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(busy) = &editor.busy_label {
+            lines.push(busy.clone());
+        } else if let Some(status) = &editor.status_message {
+            lines.push(status.clone());
+        }
+        let active_telemetry = editor
+            .telemetry_sink
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| editor.preview_telemetry.clone());
+        if let Some(telemetry) = &active_telemetry {
+            #[allow(clippy::cast_precision_loss)]
+            let elapsed_ms = (telemetry.elapsed_micros as f64) / 1000.0;
+            lines.push(format!(
+                "Profile: {elapsed_ms:.2} ms · fuel {}/{} · {} bars · {} scene objs · {} alert(s)",
+                telemetry.fuel_consumed,
+                telemetry.fuel_limit,
+                telemetry.bar_count,
+                telemetry.scene_object_count,
+                telemetry.alert_count,
+            ));
+            for entry in &telemetry.logs {
+                let tag = match entry.level {
+                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Info => "INFO",
+                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Warn => "WARN",
+                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Error => "ERR",
+                };
+                lines.push(format!("[{tag}] {}", entry.message));
+            }
+        }
+        for diag in &editor.diagnostics {
+            let code = diag.code.as_deref().unwrap_or("STUDY");
+            lines.push(format!(
+                "{}:{} [{code}] {}",
+                diag.line, diag.column, diag.message
+            ));
+        }
+        if !lines.is_empty() {
+            let count = lines.len();
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
+            editor.status_message = Some(format!("Copied {count} console line(s) to clipboard"));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_line_numbers(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.line_numbers = !editor.line_numbers;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn toggle_study_editor_word_wrap(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.word_wrap = !editor.word_wrap;
+            let wrap = editor.word_wrap;
+            editor.source_input.update(cx, |input, input_cx| {
+                input.set_soft_wrap(wrap, window, input_cx);
+            });
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_study_editor_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.font_size = size.clamp(11.0, 16.0);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn select_study_editor_project(
+        &mut self,
+        identifier: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.select_project(identifier, window, cx);
+            dialog.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn create_study_editor_project(
+        &mut self,
+        template: aeris_study_sdk::project::StudyProjectTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.create_from_template(template, window, cx);
+            dialog.popover = StudyEditorPopover::None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn validate_and_save_study_editor_project(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.start_build_and_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn revert_study_editor_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.revert_to_last_good(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn delete_study_editor_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.delete_selected(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn duplicate_study_editor_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.duplicate_selected(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn export_study_editor_bundle(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.export_selected_bundle(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn import_study_editor_bundle(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.import_bundle_from_clipboard(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn run_study_editor_preview_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.start_preview_test(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn format_study_editor_source(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.format_current_source(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn save_study_editor_snapshot(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.save_current_snapshot(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn restore_study_editor_snapshot(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.restore_latest_snapshot(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn add_study_editor_project_to_chart(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.start_build_for_chart(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn attach_compiled_wasm_study_to_chart(
+        &mut self,
+        identifier: &str,
+        revision: u32,
+        spec: &super::study_editor_store::ParsedStudySpec,
+        compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
+        telemetry_sink: Option<aeris_study_sdk::wasm_runtime::WasmStudyTelemetrySink>,
+        cx: &mut Context<Self>,
+    ) {
+        let status = self.active_surface().update(cx, |surface, surface_cx| {
+            surface.attach_compiled_wasm_study_to_chart(
+                identifier,
+                revision,
+                spec,
+                compiled,
+                telemetry_sink,
+                surface_cx,
+            )
+        });
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.status_message = Some(status);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn insert_study_editor_snippet(
+        &mut self,
+        snippet: &'static str,
+        doc: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.insert_snippet(snippet, doc, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn find_in_study_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.find_next_in_source(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn jump_to_study_editor_diagnostic(
+        &mut self,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.jump_to_diagnostic(line, column, window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn install_study_editor_rust_dev_pack(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.start_install_rust_dev_pack(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn install_study_editor_dev_pack_target(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.start_install_dev_pack_target(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clean_study_editor_cache(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.start_clean_dev_pack_cache(cx);
+            cx.notify();
+        }
+    }
+}
+
+fn toolchain_verification_notice(
+    pane_id: u64,
+    status: &StudyDevPackStatus,
+    removed: usize,
+) -> notification_center::UserNotice {
+    let cache_suffix = if removed > 0 {
+        format!(" Pruned {removed} stale cache receipt(s).")
+    } else {
+        String::new()
+    };
+    let (severity, tone, title, detail) = match status {
+        StudyDevPackStatus::Ready { rustc_version, .. } => (
+            notification_center::NoticeSeverity::Info,
+            notification_center::NoticeTone::Positive,
+            "Rust toolchain ready",
+            format!("{rustc_version} with wasm32-unknown-unknown target verified.{cache_suffix}"),
+        ),
+        StudyDevPackStatus::MissingSandboxTarget { rustc_version, .. } => (
+            notification_center::NoticeSeverity::Warning,
+            notification_center::NoticeTone::Warning,
+            "Rust WASM target missing",
+            format!(
+                "{rustc_version} found, but wasm32-unknown-unknown target is not installed.{cache_suffix}"
+            ),
+        ),
+        StudyDevPackStatus::Unavailable => (
+            notification_center::NoticeSeverity::Error,
+            notification_center::NoticeTone::Loss,
+            "Rust toolchain unavailable",
+            format!(
+                "Rust compiler (rustc) was not found. Install the Rust Dev Pack from the Study Editor menu.{cache_suffix}"
+            ),
+        ),
+    };
+    notification_center::UserNotice {
+        key: notification_center::NoticeKey {
+            scope: pane_id,
+            kind: "study_editor_toolchain",
+        },
+        severity,
+        tone,
+        source: notification_center::NoticeSource::Pane(pane_id),
+        title,
+        detail,
+        action: None,
+        lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(6)),
+    }
+}
+
+fn toolchain_failure_notice(
+    pane_id: u64,
+    title: &'static str,
+    detail: String,
+) -> notification_center::UserNotice {
+    notification_center::UserNotice {
+        key: notification_center::NoticeKey {
+            scope: pane_id,
+            kind: "study_editor_toolchain",
+        },
+        severity: notification_center::NoticeSeverity::Error,
+        tone: notification_center::NoticeTone::Loss,
+        source: notification_center::NoticeSource::Pane(pane_id),
+        title,
+        detail,
+        action: None,
+        lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(8)),
+    }
+}
+
+#[cfg(test)]
+mod toolchain_notice_tests {
+    use super::*;
+
+    #[test]
+    fn toolchain_verification_notice_covers_ready_missing_target_and_unavailable() {
+        let ready = toolchain_verification_notice(
+            1,
+            &StudyDevPackStatus::Ready {
+                rustc_version: "rustc 1.85.0".to_string(),
+                target_triple: "wasm32-unknown-unknown".to_string(),
+            },
+            2,
+        );
+        assert_eq!(ready.tone, notification_center::NoticeTone::Positive);
+        assert_eq!(ready.title, "Rust toolchain ready");
+        assert!(ready.detail.contains("rustc 1.85.0"));
+        assert!(ready.detail.contains("Pruned 2 stale cache receipt(s)."));
+
+        let missing = toolchain_verification_notice(
+            1,
+            &StudyDevPackStatus::MissingSandboxTarget {
+                rustc_version: "rustc 1.85.0".to_string(),
+                required_target: "wasm32-unknown-unknown".to_string(),
+            },
+            0,
+        );
+        assert_eq!(missing.tone, notification_center::NoticeTone::Warning);
+        assert_eq!(missing.title, "Rust WASM target missing");
+        assert!(missing.detail.contains("wasm32-unknown-unknown"));
+
+        let unavailable = toolchain_verification_notice(1, &StudyDevPackStatus::Unavailable, 0);
+        assert_eq!(unavailable.tone, notification_center::NoticeTone::Loss);
+        assert_eq!(unavailable.title, "Rust toolchain unavailable");
+    }
 }

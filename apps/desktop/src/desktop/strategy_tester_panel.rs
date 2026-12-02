@@ -48,7 +48,7 @@ pub(super) fn empty_curve_chart(
     title: &str,
     color: ThemeColor,
     theme: AerisTheme,
-    cx: &mut Context<WorkspaceSurface>,
+    cx: &mut Context<TerminalApp>,
 ) -> Entity<GeneralCurveChart> {
     let spec = GeneralCurveSpec {
         series_title: title.to_string(),
@@ -242,7 +242,7 @@ fn kpi_card(
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn strategy_tester_drawer(
-    app: &Entity<WorkspaceSurface>,
+    app: &Entity<TerminalApp>,
     editor: &super::study_editor_dialog::StudyEditorDialogState,
     report: Option<&StrategyReport>,
     symbol_timeframe: &str,
@@ -314,10 +314,8 @@ pub(super) fn strategy_tester_drawer(
                         .selected(subtab == StrategyTesterSubtab::Overview)
                         .on_click(move |_, _, cx| {
                             overview_app.update(cx, |surface, cx| {
-                                surface.set_strategy_tester_subtab(
-                                    StrategyTesterSubtab::Overview,
-                                    cx,
-                                );
+                                surface
+                                    .set_strategy_tester_subtab(StrategyTesterSubtab::Overview, cx);
                             });
                         }),
                 )
@@ -340,7 +338,7 @@ pub(super) fn strategy_tester_drawer(
                         .button_size(ButtonSize::Sm)
                         .icon(header_icon(HugeIcon::Close))
                         .on_click(move |_, _, cx| {
-                            close_app.update(cx, WorkspaceSurface::close_study_editor_console);
+                            close_app.update(cx, TerminalApp::close_study_editor_console);
                         }),
                 ),
         );
@@ -393,7 +391,10 @@ pub(super) fn strategy_tester_drawer(
                     .child(kpi_card(
                         "Win Rate",
                         format!("{:.1}%", rep.win_rate_pct),
-                        Some(format!("{} W / {} L", rep.winning_trades, rep.losing_trades)),
+                        Some(format!(
+                            "{} W / {} L",
+                            rep.winning_trades, rep.losing_trades
+                        )),
                         wr_color,
                         theme,
                     ))

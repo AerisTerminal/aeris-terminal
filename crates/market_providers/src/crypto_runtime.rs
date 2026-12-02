@@ -38,7 +38,8 @@ use aeris_market_runtime::{
 
 pub(crate) const REALTIME_CONTROL_CAPACITY: usize = 2;
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-pub(crate) const READ_TIMEOUT: Duration = Duration::from_millis(5);
+pub(crate) const READ_TIMEOUT: Duration = Duration::from_millis(15);
+pub(crate) const IDLE_CONTROL_POLL: Duration = Duration::from_secs(1);
 pub(crate) const LIFECYCLE_EMIT_BACKPRESSURE: Duration = Duration::from_secs(2);
 pub(crate) const LIFECYCLE_EMIT_POLL: Duration = Duration::from_millis(20);
 pub(crate) const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_mins(5);

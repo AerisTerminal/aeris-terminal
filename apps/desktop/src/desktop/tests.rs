@@ -1143,7 +1143,6 @@ mod timeframe_input {
     ) {
         let (surface, _requests, _publications, cx) = harness(cx);
         let viewport = size(px(1600.0), px(1000.0));
-        let extent = chrome_menu_extent(viewport, 80.0);
         let open = |cx: &mut VisualTestContext| {
             cx.update(|window, cx| {
                 surface.update(cx, |surface, surface_cx| {
@@ -1158,7 +1157,7 @@ mod timeframe_input {
         };
         open(cx);
         let centered =
-            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), extent, viewport));
+            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
         assert_eq!(
             centered.origin,
             point(
@@ -1176,8 +1175,7 @@ mod timeframe_input {
                 surface.move_accounts_panel(point(px(240.0), px(110.0)), surface_cx);
             });
         });
-        let moved =
-            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), extent, viewport));
+        let moved = cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
         assert_eq!(
             moved.origin,
             point(px(200.0), px(100.0)),
@@ -1189,7 +1187,7 @@ mod timeframe_input {
             });
         });
         let clamped =
-            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), extent, viewport));
+            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
         assert_eq!(
             clamped.origin,
             point(px(OVERLAY_EDGE_MARGIN), px(OVERLAY_EDGE_MARGIN)),
@@ -1203,7 +1201,7 @@ mod timeframe_input {
         cx.run_until_parked();
         open(cx);
         let reopened =
-            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), extent, viewport));
+            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
         assert_eq!(
             reopened.origin, centered.origin,
             "every fresh open starts centered"
@@ -1211,20 +1209,23 @@ mod timeframe_input {
     }
 
     #[test]
-    fn accounts_panel_shrinks_to_the_room_under_the_header() {
-        let roomy = accounts_panel::accounts_panel_size(chrome_menu_extent(
-            size(px(1600.0), px(1000.0)),
-            80.0,
-        ));
+    fn accounts_panel_matches_settings_panel_size_and_shrinks_inside_small_windows() {
+        let roomy = accounts_panel::accounts_panel_size(size(px(1_400.0), px(1_000.0)));
         assert_eq!(
             roomy,
-            size(px(ACCOUNTS_PANEL_WIDTH), px(ACCOUNTS_PANEL_HEIGHT))
+            size(
+                px(CHART_SETTINGS_PANEL_WIDTH),
+                px(CHART_SETTINGS_PANEL_HEIGHT)
+            )
         );
-        let small = accounts_panel::accounts_panel_size(chrome_menu_extent(
-            size(px(500.0), px(400.0)),
-            80.0,
-        ));
-        assert!(small.width < px(500.0) && small.height < px(400.0 - 80.0));
+        let small = accounts_panel::accounts_panel_size(size(px(500.0), px(400.0)));
+        assert_eq!(
+            small,
+            size(
+                px(500.0 - OVERLAY_EDGE_MARGIN * 2.0),
+                px(400.0 - OVERLAY_EDGE_MARGIN * 2.0)
+            )
+        );
     }
 
     #[gpui::test]

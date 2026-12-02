@@ -22,13 +22,13 @@ use aeris_market_runtime::{
         ActiveWorkerGuard, AlertDemandUpdate, COMMAND_CAPACITY, CalendarBarStamp,
         CandleDemandPolicy, CatalogPublisher, CatalogSessionBinding, ConcurrencyLimits,
         DemandFlushPolicy, DepthCapabilities, HistoryRequest, HistorySnapshot, HistorySource,
-        LiveModel, ProviderCapabilities, ProviderCatalogChannelImpl, ProviderCatalogChannels,
-        ProviderCatalogCommand, ProviderCatalogEvent, ProviderDemand, ProviderDescriptor,
-        ProviderEvent, ProviderEventKind, ProviderEventSink, ProviderHistoryCapabilities,
-        ProviderRealtimeChannels, ProviderRecoveryPolicy, ProviderRuntimeRecord,
-        ProviderRuntimeSpec, ProviderSession, ProviderSessionError, ProviderStartHandle,
-        QuoteCapability, REALTIME_CAPACITY, ReconnectPolicy, TradeDemandPolicy,
-        history_instrument_from_install, try_control, try_send_catalog_control,
+        LiveModel, ProviderCapabilities, ProviderCatalogChannels, ProviderCatalogCommand,
+        ProviderCatalogEvent, ProviderDemand, ProviderDescriptor, ProviderEvent, ProviderEventKind,
+        ProviderEventSink, ProviderHistoryCapabilities, ProviderRealtimeChannels,
+        ProviderRecoveryPolicy, ProviderRuntimeRecord, ProviderRuntimeSpec, ProviderSession,
+        ProviderSessionError, ProviderStartHandle, QuoteCapability, REALTIME_CAPACITY,
+        ReconnectPolicy, TradeDemandPolicy, history_instrument_from_install, try_control,
+        try_send_catalog_control,
     },
 };
 pub(crate) use aeris_rithmic_protocol_adapter::{
@@ -171,8 +171,72 @@ pub(crate) fn rithmic_wire(demand: &ProviderDemand) -> Result<RithmicRealtimeDem
     })
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RithmicWorkerWake(Arc<Mutex<Option<thread::Thread>>>);
+
+impl RithmicWorkerWake {
+    pub(crate) fn bind(&self, worker: thread::Thread) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+    }
+
+    pub(crate) fn notify(&self) {
+        if let Some(worker) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            worker.unpark();
+        }
+    }
+}
+
+pub(crate) struct RithmicControlSender<T> {
+    sender: SyncSender<T>,
+    wake: RithmicWorkerWake,
+}
+
+impl<T> Clone for RithmicControlSender<T> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            wake: self.wake.clone(),
+        }
+    }
+}
+
+impl<T> RithmicControlSender<T> {
+    pub(crate) fn new(sender: SyncSender<T>, wake: RithmicWorkerWake) -> Self {
+        Self { sender, wake }
+    }
+}
+
+impl<T> Drop for RithmicControlSender<T> {
+    fn drop(&mut self) {
+        self.wake.notify();
+    }
+}
+
+struct RithmicCatalogChannel {
+    controls: RithmicControlSender<RithmicCatalogControl>,
+    events: Receiver<RithmicCatalogEvent>,
+}
+
+impl aeris_market_runtime::plugin::ProviderCatalogChannel for RithmicCatalogChannel {
+    fn try_recv(&self) -> Option<ProviderCatalogEvent> {
+        self.events.try_recv().ok().map(Into::into)
+    }
+
+    fn send(&self, provider_id: &str, command: ProviderCatalogCommand) -> Result<(), String> {
+        dispatch_catalog(&self.controls, provider_id, command)
+    }
+}
+
 pub(crate) struct RithmicSession {
-    pub(crate) controls: SyncSender<RithmicRealtimeControl>,
+    pub(crate) controls: RithmicControlSender<RithmicRealtimeControl>,
     pub(crate) history: SyncSender<HistoryRequest>,
     pub(crate) binding: Arc<Mutex<RithmicBinding>>,
 }
@@ -226,7 +290,14 @@ impl ProviderSession for RithmicSession {
 
     fn apply_demand(&self, demand: &ProviderDemand) -> Result<bool, ProviderSessionError> {
         let wire = rithmic_wire(demand).map_err(|_| ProviderSessionError::InvalidDemand)?;
-        try_control(&self.controls, RithmicRealtimeControl::Subscribe(wire))
+        let sent = try_control(
+            &self.controls.sender,
+            RithmicRealtimeControl::Subscribe(wire),
+        );
+        if matches!(sent, Ok(true)) {
+            self.controls.wake.notify();
+        }
+        sent
     }
 
     fn request_history(&self, request: HistoryRequest) -> Result<bool, ProviderSessionError> {
@@ -234,7 +305,11 @@ impl ProviderSession for RithmicSession {
     }
 
     fn release_idle(&self) -> Result<bool, ProviderSessionError> {
-        try_control(&self.controls, RithmicRealtimeControl::Stop)
+        let sent = try_control(&self.controls.sender, RithmicRealtimeControl::Stop);
+        if matches!(sent, Ok(true)) {
+            self.controls.wake.notify();
+        }
+        sent
     }
 
     fn shutdown(&self) {
@@ -279,7 +354,7 @@ impl RithmicBinding {
 }
 
 pub(crate) fn realtime_channels(
-    controls: SyncSender<RithmicRealtimeControl>,
+    controls: RithmicControlSender<RithmicRealtimeControl>,
     events: Receiver<RithmicRealtimeEvent>,
     binding: Arc<Mutex<RithmicBinding>>,
 ) -> ProviderRealtimeChannels {
@@ -302,7 +377,7 @@ pub(crate) fn realtime_channels(
 }
 
 pub(crate) fn dispatch_catalog(
-    controls: &SyncSender<RithmicCatalogControl>,
+    controls: &RithmicControlSender<RithmicCatalogControl>,
     provider: &str,
     command: ProviderCatalogCommand,
 ) -> Result<(), String> {
@@ -316,7 +391,11 @@ pub(crate) fn dispatch_catalog(
             return Err(format!("{provider} does not provide a market scan"));
         }
     };
-    try_send_catalog_control(controls, control, provider)
+    let result = try_send_catalog_control(&controls.sender, control, provider);
+    if result.is_ok() {
+        controls.wake.notify();
+    }
+    result
 }
 
 impl From<RithmicCatalogEvent> for ProviderCatalogEvent {
@@ -383,11 +462,14 @@ fn start_rithmic_runtime(
     };
     let (catalog_events_tx, catalog_events) = mpsc::sync_channel(COMMAND_CAPACITY);
     let catalog_events_tx = CatalogPublisher::new(catalog_events_tx, descriptor.id, wake.clone());
-    let (catalog_controls, catalog_controls_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
+    let (catalog_controls_tx, catalog_controls_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
     let (realtime_events_tx, realtime_events) = mpsc::sync_channel(REALTIME_CAPACITY);
     let binding = Arc::new(Mutex::new(RithmicBinding::default()));
-    let (realtime_controls, realtime_controls_rx) =
+    let (realtime_controls_tx, realtime_controls_rx) =
         mpsc::sync_channel(RITHMIC_REALTIME_CONTROL_CAPACITY);
+    let worker_wake = RithmicWorkerWake::default();
+    let catalog_controls = RithmicControlSender::new(catalog_controls_tx, worker_wake.clone());
+    let realtime_controls = RithmicControlSender::new(realtime_controls_tx, worker_wake.clone());
     if enabled {
         let worker_cancellation = Arc::clone(&started.cancellation);
         let worker_lifecycle = Arc::clone(&started.lifecycle);
@@ -396,9 +478,11 @@ fn start_rithmic_runtime(
             return Err("Provider reconnect policy is unavailable".to_string());
         };
         let worker_activity = Arc::clone(&active_workers);
+        let provider_wake = worker_wake;
         let provider = thread::Builder::new()
             .name(crate::rithmic_realtime::WORKER_NAME.to_string())
             .spawn(move || {
+                provider_wake.bind(thread::current());
                 let _activity = ActiveWorkerGuard::register(
                     crate::rithmic_realtime::WORKER_NAME,
                     worker_activity,
@@ -436,11 +520,10 @@ fn start_rithmic_runtime(
         display_depth: None,
         catalog: ProviderCatalogChannels {
             enabled,
-            channels: Box::new(ProviderCatalogChannelImpl::new(
-                catalog_controls,
-                catalog_events,
-                dispatch_catalog,
-            )),
+            channels: Box::new(RithmicCatalogChannel {
+                controls: catalog_controls,
+                events: catalog_events,
+            }),
         },
         workers: started.workers,
     })

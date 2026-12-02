@@ -6966,6 +6966,19 @@ fn axis_colors_survive_theme_switches_and_canvas_edits_until_reset() {
     assert_eq!(chart.axis_appearance(), ChartAxisAppearance::default());
     let defaults = chart.theme_defaults();
     let options = chart.engine.options.get();
+    assert_eq!(
+        options.layout.font_family,
+        aeris_design_system::platform_numeric_font_stack()
+    );
+    assert_eq!(
+        options.layout.font_weight,
+        aeris_design_system::platform_typography()
+            .weight(aeris_design_system::TypographyRole::Normal)
+    );
+    assert_eq!(
+        options.watermark.font_family,
+        aeris_design_system::platform_font_stack()
+    );
     assert_eq!(options.time_scale.border_color, defaults.axis_border);
     assert!(options.time_scale.border_visible);
     assert!(options.right_price_scale.border_visible);
@@ -7214,7 +7227,9 @@ fn separate_pane_and_overlay_external_studies_emit_name_chips_and_toggle_from_su
         .iter()
         .map(|point| Some(point.close))
         .collect();
-    let osc_vals: Vec<Option<f64>> = (0..times_ns.len()).map(|i| Some(30.0 + (i % 40) as f64)).collect();
+    let osc_vals: Vec<Option<f64>> = (0..times_ns.len())
+        .map(|i| Some(30.0 + (i % 40) as f64))
+        .collect();
 
     assert_eq!(
         chart.install_study_output(

@@ -21,8 +21,9 @@ use tungstenite::{
     Connector, Message, WebSocket, protocol::WebSocketConfig, stream::MaybeTlsStream,
 };
 
-/// Largest single WebSocket message accepted from a provider feed.
-pub const MAXIMUM_MARKET_SOCKET_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest single WebSocket message accepted from a provider feed (32 MiB to cover full L2
+/// snapshots on deep spot books such as Coinbase `BTC-USD` while keeping memory bounded).
+pub const MAXIMUM_MARKET_SOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 /// How long one socket read or write waits before the worker re-checks its
 /// controls, heartbeat, and cancellation flag.
 const NETWORK_POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -185,6 +186,8 @@ impl MarketSocket {
             stop: Arc::clone(stop),
             read_deadline: deadline,
             write_deadline: deadline,
+            applied_read_timeout_ms: None,
+            applied_write_timeout_ms: None,
         };
         let websocket_config = WebSocketConfig::default()
             .read_buffer_size(64 * 1024)
@@ -441,6 +444,8 @@ struct DeadlineTcpStream {
     stop: Arc<AtomicBool>,
     read_deadline: Instant,
     write_deadline: Instant,
+    applied_read_timeout_ms: Option<u64>,
+    applied_write_timeout_ms: Option<u64>,
 }
 
 impl DeadlineTcpStream {
@@ -470,13 +475,38 @@ impl DeadlineTcpStream {
         }
         Ok(remaining.min(NETWORK_POLL_INTERVAL))
     }
+
+    fn sync_read_timeout(&mut self) -> std::io::Result<()> {
+        let timeout = self.operation_timeout(self.read_deadline)?;
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if self.applied_read_timeout_ms != Some(timeout_ms) {
+            self.stream
+                .set_read_timeout(Some(Duration::from_millis(timeout_ms)))?;
+            self.applied_read_timeout_ms = Some(timeout_ms);
+        }
+        Ok(())
+    }
+
+    fn sync_write_timeout(&mut self) -> std::io::Result<()> {
+        let timeout = self.operation_timeout(self.write_deadline)?;
+        let timeout_ms = u64::try_from(timeout.as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        if self.applied_write_timeout_ms != Some(timeout_ms) {
+            self.stream
+                .set_write_timeout(Some(Duration::from_millis(timeout_ms)))?;
+            self.applied_write_timeout_ms = Some(timeout_ms);
+        }
+        Ok(())
+    }
 }
 
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         loop {
-            self.stream
-                .set_read_timeout(Some(self.operation_timeout(self.read_deadline)?))?;
+            self.sync_read_timeout()?;
             match (&*self.stream).read(buffer) {
                 Err(error)
                     if matches!(
@@ -492,8 +522,7 @@ impl Read for DeadlineTcpStream {
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         loop {
-            self.stream
-                .set_write_timeout(Some(self.operation_timeout(self.write_deadline)?))?;
+            self.sync_write_timeout()?;
             match (&*self.stream).write(buffer) {
                 Err(error)
                     if matches!(
@@ -507,8 +536,7 @@ impl Write for DeadlineTcpStream {
 
     fn flush(&mut self) -> std::io::Result<()> {
         loop {
-            self.stream
-                .set_write_timeout(Some(self.operation_timeout(self.write_deadline)?))?;
+            self.sync_write_timeout()?;
             match (&*self.stream).flush() {
                 Err(error)
                     if matches!(
@@ -545,6 +573,8 @@ mod tests {
             stop: Arc::new(AtomicBool::new(false)),
             read_deadline: Instant::now() + Duration::from_secs(60),
             write_deadline: Instant::now() + Duration::from_secs(60),
+            applied_read_timeout_ms: None,
+            applied_write_timeout_ms: None,
         };
         (stream, server)
     }

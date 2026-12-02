@@ -437,6 +437,7 @@ pub(super) struct WorkspaceMarketArea<'a> {
     pub(super) workspace: &'a WorkspaceTab,
     pub(super) active_surface: &'a Entity<WorkspaceSurface>,
     pub(super) expanded_drawing_toolbar: Option<DrawingSidebar<'a>>,
+    pub(super) study_editor: Option<&'a StudyEditorDialogState>,
     pub(super) watchlist: WatchlistPanelState,
     pub(super) toaster: &'a Toaster,
     pub(super) unread_notifications: usize,
@@ -455,6 +456,7 @@ pub(super) fn workspace_market_area(
         workspace,
         active_surface,
         expanded_drawing_toolbar,
+        study_editor,
         watchlist,
         toaster,
         unread_notifications,
@@ -520,46 +522,71 @@ pub(super) fn workspace_market_area(
     let panel_sidebar = super::terminal_chrome::panel_sidebar(
         terminal,
         active_surface,
-        super::terminal_chrome::PanelSidebarState::of(surface, unread_notifications),
+        super::terminal_chrome::PanelSidebarState::of(
+            surface,
+            study_editor.is_some(),
+            unread_notifications,
+        ),
         theme,
     );
-    let study_editor_bottom = surface
-        .study_editor
-        .as_ref()
+    let symbol_timeframe = surface.study_editor_symbol_timeframe();
+    let study_editor_bottom = study_editor
         .filter(|editor| editor.dock == StudyEditorDock::Bottom)
-        .map(|editor| study_editor_docked_panel(active_surface, editor, theme, cx));
-    let study_editor_maximized = surface
-        .study_editor
-        .as_ref()
+        .map(|editor| study_editor_docked_panel(terminal, editor, &symbol_timeframe, theme, cx));
+    let study_editor_maximized = study_editor
         .is_some_and(|editor| editor.dock == StudyEditorDock::Right && editor.maximized);
-    let study_editor_right = surface
-        .study_editor
-        .as_ref()
+    let study_editor_right = study_editor
         .filter(|editor| editor.dock == StudyEditorDock::Right)
         .map(|editor| {
-            let mut container = div()
-                .relative()
-                .h_full()
-                .flex()
-                .flex_col()
-                .border_l(super::native_ui::theme::platform_border_width(theme))
-                .border_color(gpui_color(theme.colors.border));
+            let mut container = div().relative().h_full().flex().flex_col();
             container = if editor.maximized {
-                container.flex_1().min_w_0()
+                container
+                    .flex_1()
+                    .min_w_0()
+                    .when(center_edges.has(PanelEdges::LEFT), |el| {
+                        el.ml(px(chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP))
+                    })
             } else {
-                container.flex_none()
+                container
+                    .flex_none()
+                    .border_l(super::native_ui::theme::platform_border_width(theme))
+                    .border_color(gpui_color(theme.colors.border))
             };
+            let edges = if editor.maximized {
+                center_edges
+            } else {
+                PanelEdges::INNER
+            };
+            let editor_toasts = editor.maximized.then(|| {
+                toast_stack(&ToastLayer {
+                    host: terminal,
+                    toaster,
+                    stack: ToastStack::of(active_surface),
+                    price_axis_width: 0.0,
+                    plot_width: None,
+                    theme,
+                    now: Instant::now(),
+                })
+            });
             container
-                .child(study_editor_docked_panel(active_surface, editor, theme, cx))
-                .children(panel_corners(theme, PanelEdges::INNER))
+                .child(study_editor_docked_panel(
+                    terminal,
+                    editor,
+                    &symbol_timeframe,
+                    theme,
+                    cx,
+                ))
+                .children(editor_toasts.flatten())
+                .children(panel_corners(theme, edges))
         });
     let below = [
         docked_replay_panel(active_surface, theme, cx),
         workspace_context_panel(surface, active_surface, theme),
         study_editor_bottom,
     ];
-    let center = workspace_center_column(grid, below, center_edges, active_surface, theme);
-    let editor_width_drag_app = active_surface.clone();
+    let center =
+        workspace_center_column(grid, below, center_edges, terminal, active_surface, theme);
+    let editor_width_drag_terminal = terminal.clone();
     div()
         .relative()
         .flex()
@@ -568,17 +595,19 @@ pub(super) fn workspace_market_area(
         .overflow_hidden()
         .track_focus(&chrome_focus)
         .on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
-            let right = f32::from(event.bounds.right());
+            let right = f32::from(event.bounds.right())
+                - super::terminal_chrome::PANEL_SIDEBAR_WIDTH
+                - PANEL_GAP;
             let width = right - f32::from(event.event.position.x);
-            editor_width_drag_app.update(cx, |surface, surface_cx| {
-                surface.set_study_editor_width(width, surface_cx);
+            editor_width_drag_terminal.update(cx, |terminal, terminal_cx| {
+                terminal.set_study_editor_width(width, terminal_cx);
             });
         })
         .when(!study_editor_maximized, |el| {
             el.child(center).children(side_panel)
         })
-        .child(panel_sidebar)
         .children(study_editor_right)
+        .child(panel_sidebar)
         .when_some(expanded_drawing_toolbar, |market, sidebar| {
             market.child(drawing_toolbar(
                 terminal,
@@ -613,6 +642,7 @@ fn workspace_center_column(
     grid: impl IntoElement,
     below: [Option<AnyElement>; 3],
     edges: PanelEdges,
+    terminal: &Entity<TerminalApp>,
     active_surface: &Entity<WorkspaceSurface>,
     theme: &AerisTheme,
 ) -> Div {
@@ -627,7 +657,7 @@ fn workspace_center_column(
             .children(panel_corners(theme, edges))
     });
     let context_drag_app = active_surface.clone();
-    let editor_height_drag_app = active_surface.clone();
+    let editor_height_drag_terminal = terminal.clone();
     // The drawing toolbar overlays the left edge of the whole center column, so
     // the chart grid and the context panel beneath it share one inset.
     div()
@@ -657,8 +687,8 @@ fn workspace_center_column(
             let available =
                 f32::from(event.bounds.size.height) - CONTEXT_PANEL_MINIMUM_CHART_HEIGHT;
             let height = (bottom - f32::from(event.event.position.y)).min(available);
-            editor_height_drag_app.update(cx, |surface, surface_cx| {
-                surface.set_study_editor_height(height, surface_cx);
+            editor_height_drag_terminal.update(cx, |terminal, terminal_cx| {
+                terminal.set_study_editor_height(height, terminal_cx);
             });
         })
 }

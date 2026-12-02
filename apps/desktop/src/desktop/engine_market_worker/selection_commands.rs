@@ -80,7 +80,13 @@ fn begin_endpoint_demand(
     client_id: u64,
     record: &mut EndpointRecord,
 ) -> Result<(), String> {
-    let streams = if matches!(record.initial_instrument, InstrumentRequest::Default) {
+    let streams = if record.role == super::EndpointRole::Summary {
+        if matches!(record.initial_instrument, InstrumentRequest::Default) {
+            StreamRequirements::BARS
+        } else {
+            market.available_streams(&record.product.provider, StreamRequirements::BARS)?
+        }
+    } else if matches!(record.initial_instrument, InstrumentRequest::Default) {
         super::chart_streams(record.endpoint.order_book)
     } else {
         chart_demand_streams(market, &record.product.provider, record.endpoint.order_book)?
@@ -156,6 +162,9 @@ pub(super) fn apply_order_book_detail(
     client_id: u64,
     record: &EndpointRecord,
 ) -> Result<(), String> {
+    if record.role == super::EndpointRole::Summary {
+        return Ok(());
+    }
     let endpoint = &record.endpoint;
     market.set_streams(
         client_id,

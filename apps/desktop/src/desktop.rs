@@ -130,7 +130,7 @@ use aeris_chart_integration::{
     BigTradesSize, BuiltinIndicator, ChartAggressorSide, ChartAlertCondition,
     ChartAlertCreateRequest, ChartAlertFrequency, ChartAlertId, ChartAlertLine,
     ChartAlertLineStatus, ChartAlertPriceScale, ChartAlertSnapshot, ChartAppearanceColor,
-    ChartAppearanceSettings, ChartAxisAppearance, ChartBridgeMetrics, ChartColor, ChartContextKind,
+    ChartAppearanceSettings, ChartAxisAppearance, ChartColor, ChartContextKind,
     ChartContextRequest, ChartDepthLevel, ChartDrawingId, ChartDrawingKind, ChartDrawingStamp,
     ChartExecutionId, ChartExecutionKind, ChartExecutionMarkerShape, ChartHostEvent,
     ChartHostEventMarker, ChartHostOverlaySnapshot, ChartHostTimeWindow, ChartIndicator,
@@ -309,8 +309,8 @@ use std::{
     time::{Duration, Instant},
 };
 use study_editor_dialog::{
-    StudyEditorDialogState, StudyEditorDock, StudyEditorHeightDrag, StudyEditorPopover,
-    StudyEditorWidthDrag, study_editor_docked_panel,
+    StudyEditorDialogState, StudyEditorDock, StudyEditorHeightDrag, StudyEditorWidthDrag,
+    study_editor_docked_panel,
 };
 use study_settings_dialog::study_settings_dialog_layer;
 use symbol_browser::{
@@ -593,8 +593,6 @@ const OVERLAY_EDGE_MARGIN: f32 = 8.0;
 const TIMEFRAME_MENU_WIDTH: f32 = 168.0;
 const TIME_ZONE_MENU_WIDTH: f32 = 320.0;
 const TIME_ZONE_MENU_MAX_HEIGHT: f32 = 520.0;
-const ACCOUNTS_PANEL_WIDTH: f32 = 760.0;
-const ACCOUNTS_PANEL_HEIGHT: f32 = 560.0;
 const TIMEFRAME_FLYOUT_WIDTH: f32 = 136.0;
 const TIMEFRAME_FLYOUT_GAP: f32 = 5.0;
 const QUICK_TIMEFRAME_POPUP_WIDTH: f32 = 300.0;
@@ -716,21 +714,6 @@ fn generation_status(
         "{worker_label} · {subscription_id} · model g{} · {} retained · seq {first_sequence}–{last_sequence}",
         generation.publication_generation(),
         generation.retained_items(),
-    )
-}
-
-fn bridge_status(metrics: ChartBridgeMetrics) -> String {
-    format!(
-        "bridge q{} · overflows {} · recoveries {}/{}{}",
-        metrics.queued_updates,
-        metrics.queue_overflows,
-        metrics.completed_recoveries,
-        metrics.failed_recoveries,
-        if metrics.recovery_pending {
-            " · snapshot pending"
-        } else {
-            ""
-        }
     )
 }
 
@@ -964,7 +947,6 @@ struct WorkspaceSurface {
     replay_label: String,
     worker_label: String,
     subscription_id: String,
-    bridge_label: String,
     market_worker: MarketDataWorker,
     lifecycle: DesktopLifecycle,
     /// The newest publication awaiting its presented-frame timestamp; UI diagnostics are
@@ -987,7 +969,6 @@ struct WorkspaceSurface {
     time_zone_input: Entity<InputState>,
     studies: studies_controller::StudiesController,
     study_retry: workspace_surface::StudyRetryTimer,
-    study_editor: Option<StudyEditorDialogState>,
     indicator_settings_dialog: Option<IndicatorSettingsDialog>,
     chrome_focus: FocusHandle,
     provider: ProviderId,
@@ -2917,11 +2898,17 @@ fn observe_chart(chart: Option<&Entity<AerisChartView>>, cx: &mut Context<Worksp
             for intent in intents {
                 dispatch_chart_trading_intent(chart.clone(), &intent, app, cx);
             }
-            let alert_request = chart
-                .update(cx, |chart, _| chart.take_alert_create_requests())
-                .into_iter()
-                .last();
-            let had_alert_request = alert_request.is_some();
+            let (alert_create_requests, alert_remove_requests) = chart.update(cx, |chart, _| {
+                (
+                    chart.take_alert_create_requests(),
+                    chart.take_alert_remove_requests(),
+                )
+            });
+            let alert_request = alert_create_requests.into_iter().last();
+            let had_alert_request = alert_request.is_some() || !alert_remove_requests.is_empty();
+            for removal in alert_remove_requests {
+                app.delete_price_alert(removal.id.as_str(), cx);
+            }
             if let Some(request) = alert_request {
                 app.open_price_alert_dialog(request, cx);
             }
@@ -3534,7 +3521,14 @@ impl MarketSummaryEntry {
             return false;
         };
         let (messages, disconnected) = worker.drain_messages_up_to(32);
-        let changed = !messages.is_empty() || disconnected;
+        if messages.is_empty() && !disconnected {
+            return false;
+        }
+        let previous_close = self.previous_close;
+        let previous_last_close = self.last.as_ref().map(|bar| bar.close);
+        let previous_tick_reference = self.tick_reference;
+        let previous_message = self.message.clone();
+        let previous_symbol = self.instrument.display_symbol.clone();
         for message in messages {
             match message {
                 PaneProjectionEvent::LocalCommandOutcome(
@@ -3588,7 +3582,12 @@ impl MarketSummaryEntry {
             self.message = Some(tr!(workspace::MARKET_DATA_UNAVAILABLE).to_string());
             self.worker = None;
         }
-        changed
+        disconnected
+            || self.previous_close != previous_close
+            || self.last.as_ref().map(|bar| bar.close) != previous_last_close
+            || self.tick_reference != previous_tick_reference
+            || self.message != previous_message
+            || self.instrument.display_symbol != previous_symbol
     }
 
     fn values(&self) -> MarketSummaryValues {
@@ -5216,6 +5215,7 @@ struct TerminalApp {
     provider_login: provider_login::ProviderLoginFlow,
     chrome: AppChrome,
     shortcut_editor: keyboard_shortcuts::ShortcutEditor,
+    study_editor: Option<StudyEditorDialogState>,
     recording: market_recording::MarketRecordingUi,
 }
 

@@ -141,23 +141,18 @@ impl WorkspaceSurface {
     }
 }
 
-/// The panel's size: the design size, shrunk to the room the window leaves.
-pub(super) fn accounts_panel_size(
-    extent: super::chrome_menu::ChromeMenuExtent,
-) -> gpui::Size<Pixels> {
-    size(
-        px(ACCOUNTS_PANEL_WIDTH.min(extent.width)),
-        px(ACCOUNTS_PANEL_HEIGHT.min(extent.height())),
-    )
+/// The panel's size: matches the chart settings panel so it grows with large screens and shrinks
+/// cleanly inside smaller windows.
+pub(super) fn accounts_panel_size(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    chart_context_menus::chart_settings_panel_size(viewport)
 }
 
 /// Where the panel sits: centered until the viewer drags it, and always inside the window.
 pub(super) fn accounts_panel_bounds(
     app_state: &WorkspaceSurface,
-    extent: super::chrome_menu::ChromeMenuExtent,
     viewport: gpui::Size<Pixels>,
 ) -> Bounds<Pixels> {
-    let panel_size = accounts_panel_size(extent);
+    let panel_size = accounts_panel_size(viewport);
     let origin = chart_context_menus::clamp_floating_panel_origin(
         app_state
             .chrome
@@ -347,37 +342,82 @@ fn panel_sidebar(
 }
 
 fn connections_groups(connections: ConnectionsView<'_>, theme: &AerisTheme) -> Vec<AnyElement> {
-    connection_provider_ids(aeris_market_providers::published_provider_descriptors())
-        .into_iter()
-        .enumerate()
-        .map(|(index, provider)| {
-            let descriptor = provider.descriptor().expect("published provider");
-            match descriptor.connect {
-                aeris_market_runtime::ConnectMethod::VaultCredentials { .. } => {
-                    credential_group(connections, provider, index, theme)
-                }
-                aeris_market_runtime::ConnectMethod::Public
-                | aeris_market_runtime::ConnectMethod::Local => settings_group(
-                    descriptor.display_name,
-                    [described_setting_row(
-                        descriptor.display_name,
-                        [SharedString::from(tr!(trading::PUBLIC_MARKET_DATA))],
-                        control_strip(feed_level_pill(provider, theme).into_iter().chain(
-                            std::iter::once(pill(
-                                tr!(trading::NO_LOGIN_NEEDED),
-                                theme.colors.surface_secondary,
-                                theme.colors.text_secondary,
-                                Some(theme.colors.border_subtle),
-                                theme,
-                            )),
-                        )),
-                        theme,
-                    )],
-                    theme,
-                ),
+    let mut groups = Vec::new();
+    let mut public_providers = Vec::new();
+    for (index, provider) in
+        connection_provider_ids(aeris_market_providers::published_provider_descriptors())
+            .into_iter()
+            .enumerate()
+    {
+        let descriptor = provider.descriptor().expect("published provider");
+        match descriptor.connect {
+            aeris_market_runtime::ConnectMethod::VaultCredentials { .. } => {
+                groups.push(credential_group(connections, provider, index, theme));
             }
+            aeris_market_runtime::ConnectMethod::Public => {
+                public_providers.push(provider);
+            }
+            aeris_market_runtime::ConnectMethod::Local => {}
+        }
+    }
+    if let Some(group) = public_feeds_group(&public_providers, theme) {
+        groups.push(group);
+    }
+    groups
+}
+
+/// Joins public market-data feeds into one summary line so they appear in a single row instead of
+/// repeating identical no-API-key cards for each exchange.
+fn public_feeds_summary(providers: &[ProviderId]) -> Option<String> {
+    let names: Vec<&str> = providers
+        .iter()
+        .filter_map(|provider| {
+            provider
+                .descriptor()
+                .map(|descriptor| descriptor.display_name)
         })
-        .collect()
+        .collect();
+    (!names.is_empty()).then(|| names.join(" · "))
+}
+
+fn public_feeds_group(providers: &[ProviderId], theme: &AerisTheme) -> Option<AnyElement> {
+    let summary = public_feeds_summary(providers)?;
+    let mut feed_levels: Vec<&'static str> = Vec::new();
+    for &provider in providers {
+        if let Some(label) = provider_presentation(provider).and_then(|p| p.feed_level.label())
+            && !feed_levels.contains(&label)
+        {
+            feed_levels.push(label);
+        }
+    }
+    let pills = feed_levels
+        .into_iter()
+        .map(|label| {
+            pill(
+                label,
+                theme.colors.surface_secondary,
+                theme.colors.text_secondary,
+                Some(theme.colors.border_subtle),
+                theme,
+            )
+        })
+        .chain(std::iter::once(pill(
+            tr!(trading::NO_API_KEY_REQUIRED),
+            theme.colors.surface_secondary,
+            theme.colors.text_secondary,
+            Some(theme.colors.border_subtle),
+            theme,
+        )));
+    Some(settings_group(
+        tr!(trading::PUBLIC_MARKET_DATA),
+        [described_setting_row(
+            tr!(trading::CRYPTO_FEEDS),
+            [SharedString::from(summary)],
+            control_strip(pills),
+            theme,
+        )],
+        theme,
+    ))
 }
 
 fn connection_provider_ids(
@@ -973,6 +1013,24 @@ mod provider_descriptor_tests {
             providers.last().map(|provider| provider.id()),
             Some("fixture-third")
         );
+    }
+
+    #[test]
+    fn public_feeds_summary_joins_all_public_providers_into_one_row() {
+        let published = aeris_market_providers::published_provider_descriptors();
+        let public_providers: Vec<ProviderId> = published
+            .iter()
+            .filter(|descriptor| descriptor.connect == aeris_market_runtime::ConnectMethod::Public)
+            .map(|descriptor| ProviderId(descriptor.id))
+            .collect();
+        let expected = published
+            .iter()
+            .filter(|descriptor| descriptor.connect == aeris_market_runtime::ConnectMethod::Public)
+            .map(|descriptor| descriptor.display_name)
+            .collect::<Vec<_>>()
+            .join(" · ");
+        assert_eq!(public_feeds_summary(&public_providers), Some(expected));
+        assert_eq!(public_feeds_summary(&[]), None);
     }
 
     #[test]

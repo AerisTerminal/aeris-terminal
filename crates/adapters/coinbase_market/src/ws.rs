@@ -12,7 +12,9 @@ pub enum CoinbaseWsEvent {
     Heartbeat {
         sequence_num: u64,
     },
-    Subscriptions,
+    Subscriptions {
+        sequence_num: Option<u64>,
+    },
     MarketTrades {
         sequence_num: u64,
         events: Box<serde_json::value::RawValue>,
@@ -22,7 +24,9 @@ pub enum CoinbaseWsEvent {
         timestamp_nanos: i64,
         events: Box<serde_json::value::RawValue>,
     },
-    Ignored,
+    Ignored {
+        sequence_num: Option<u64>,
+    },
 }
 
 #[derive(Deserialize)]
@@ -32,7 +36,7 @@ struct WireFrame {
     #[serde(default)]
     timestamp: String,
     #[serde(default)]
-    sequence_num: u64,
+    sequence_num: Option<u64>,
     #[serde(default)]
     events: Option<Box<serde_json::value::RawValue>>,
 }
@@ -84,28 +88,36 @@ pub fn parse_ws_frame(text: &str) -> CryptoResult<CoinbaseWsEvent> {
         .map_err(|_| CryptoError::MalformedPayload("coinbase ws frame is malformed".to_string()))?;
     match frame.channel.as_str() {
         "heartbeats" => Ok(CoinbaseWsEvent::Heartbeat {
+            sequence_num: frame.sequence_num.unwrap_or(0),
+        }),
+        "subscriptions" => Ok(CoinbaseWsEvent::Subscriptions {
             sequence_num: frame.sequence_num,
         }),
-        "subscriptions" => Ok(CoinbaseWsEvent::Subscriptions),
         "market_trades" => match frame.events {
             Some(events) => Ok(CoinbaseWsEvent::MarketTrades {
-                sequence_num: frame.sequence_num,
+                sequence_num: frame.sequence_num.unwrap_or(0),
                 events,
             }),
-            None => Ok(CoinbaseWsEvent::Ignored),
+            None => Ok(CoinbaseWsEvent::Ignored {
+                sequence_num: frame.sequence_num,
+            }),
         },
         "l2_data" => match frame.events {
             Some(events) => {
                 let timestamp_nanos = parse_rfc3339_nanos(&frame.timestamp).unwrap_or(0);
                 Ok(CoinbaseWsEvent::L2Data {
-                    sequence_num: frame.sequence_num,
+                    sequence_num: frame.sequence_num.unwrap_or(0),
                     timestamp_nanos,
                     events,
                 })
             }
-            None => Ok(CoinbaseWsEvent::Ignored),
+            None => Ok(CoinbaseWsEvent::Ignored {
+                sequence_num: frame.sequence_num,
+            }),
         },
-        _ => Ok(CoinbaseWsEvent::Ignored),
+        _ => Ok(CoinbaseWsEvent::Ignored {
+            sequence_num: frame.sequence_num,
+        }),
     }
 }
 
@@ -127,6 +139,15 @@ mod tests {
         assert!(matches!(
             hb,
             CoinbaseWsEvent::Heartbeat { sequence_num: 42 }
+        ));
+
+        let subs = parse_ws_frame(r#"{"channel":"subscriptions","sequence_num":43,"events":[]}"#)
+            .expect("subscriptions");
+        assert!(matches!(
+            subs,
+            CoinbaseWsEvent::Subscriptions {
+                sequence_num: Some(43)
+            }
         ));
 
         let l2 = parse_ws_frame(
@@ -208,7 +229,8 @@ mod tests {
                                 }
                             }
                         }
-                        CoinbaseWsEvent::Subscriptions | CoinbaseWsEvent::Ignored => {}
+                        CoinbaseWsEvent::Subscriptions { .. } | CoinbaseWsEvent::Ignored { .. } => {
+                        }
                     }
                     if got_hb && trade_count > 0 && book.is_synced() {
                         break;

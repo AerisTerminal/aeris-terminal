@@ -68,8 +68,19 @@ impl TerminalApp {
     }
 
     pub(in crate::desktop) fn watchlist_panel_state(&self, cx: &App) -> WatchlistPanelState {
+        let rows = if self
+            .active_surface()
+            .read(cx)
+            .chrome
+            .side_panels()
+            .contains(SidePanel::Watchlist)
+        {
+            self.watchlist_rows(cx)
+        } else {
+            Vec::new()
+        };
         WatchlistPanelState {
-            rows: self.watchlist_rows(cx),
+            rows,
             drag: self.market_watch.drag().cloned(),
             scroll: self.market_watch.scroll().clone(),
             focus: self.market_watch.focus().clone(),

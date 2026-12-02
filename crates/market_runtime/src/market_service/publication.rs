@@ -115,12 +115,11 @@ pub(super) fn order_book_snapshot(
     order_levels_demanded: bool,
 ) -> MarketRuntimeEvent {
     let top_of_book_only = order_book.publishes_top_of_book_only();
-    let mut publication = order_book.book.publication();
-    if top_of_book_only {
-        // Without a depth subscription the retained image is no longer current.
-        publication.bids.clear();
-        publication.asks.clear();
-    }
+    let mut publication = if top_of_book_only {
+        order_book.book.header_publication()
+    } else {
+        order_book.book.publication()
+    };
     if publication.provider_id.is_empty() {
         publication
             .provider_id
@@ -144,7 +143,9 @@ pub(super) fn order_book_snapshot(
         publication.source_watermark = 0;
     }
     let provider_generation = publication.session_generation;
-    if order_book.trade_session_generation == provider_generation {
+    if order_book.trade_session_generation == provider_generation
+        && !order_book.is_depth_unsubscribed()
+    {
         publication
             .traded_volumes
             .clone_from(&order_book.traded_volumes);
@@ -196,6 +197,29 @@ fn demands_order_levels(demand: &aeris_market_engine::ConsumerDemand) -> bool {
         .is_some_and(|streams| streams.contains(crate::MarketStream::OrderLevels))
 }
 
+fn demands_order_book(demand: &aeris_market_engine::ConsumerDemand) -> bool {
+    demand.streams.is_some_and(|streams| {
+        streams.contains(crate::MarketStream::Quotes)
+            || streams.contains(crate::MarketStream::Depth)
+            || streams.contains(crate::MarketStream::OrderLevels)
+    })
+}
+
+fn trade_suffix_start(
+    recent_trades: &std::collections::VecDeque<crate::RetainedMarketTrade>,
+    through_ordinal: u64,
+) -> usize {
+    let (head, tail) = recent_trades.as_slices();
+    if head
+        .last()
+        .is_some_and(|trade| trade.ingestion_ordinal <= through_ordinal)
+    {
+        head.len() + tail.partition_point(|trade| trade.ingestion_ordinal <= through_ordinal)
+    } else {
+        head.partition_point(|trade| trade.ingestion_ordinal <= through_ordinal)
+    }
+}
+
 /// Queues one incremental tape update for a consumer. The first publication of
 /// a selection, a provider-session
 /// restart, a retained-prefix rewrite and an eviction gap each start a new
@@ -207,7 +231,7 @@ pub(super) fn queue_trade_tape_update(
     consumer_id: ConsumerId,
     generation: GenerationId,
     order_book: &ProviderOrderBook,
-    trades: &Arc<[crate::RetainedMarketTrade]>,
+    cached_reset: &mut Option<Arc<[crate::RetainedMarketTrade]>>,
 ) {
     let (Ok(price_scale), Ok(quantity_scale)) = (
         u8::try_from(order_book.instrument.price_scale),
@@ -230,28 +254,40 @@ pub(super) fn queue_trade_tape_update(
         events.tape_updates.clear();
         cursor = None;
     }
+    let recent_trades = &order_book.recent_trades;
     let suffix_start = cursor.map_or(0, |cursor| {
-        trades.partition_point(|trade| trade.ingestion_ordinal <= cursor.through_ordinal)
+        trade_suffix_start(recent_trades, cursor.through_ordinal)
     });
-    if cursor.is_some() && suffix_start == trades.len() {
+    if cursor.is_some() && suffix_start == recent_trades.len() {
         return;
     }
     let operation = match cursor {
         Some(cursor)
-            if trades
+            if recent_trades
                 .get(suffix_start)
                 .is_some_and(|trade| trade.ingestion_ordinal == cursor.through_ordinal + 1) =>
         {
+            let appended: Arc<[crate::RetainedMarketTrade]> = recent_trades
+                .range(suffix_start..)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
             MarketTradeTapeOperation::Append {
-                from_ordinal: trades[suffix_start].ingestion_ordinal,
-                trades: Arc::from(&trades[suffix_start..]),
+                from_ordinal: appended[0].ingestion_ordinal,
+                trades: appended,
             }
         }
-        _ => MarketTradeTapeOperation::Reset {
-            trades: Arc::clone(trades),
-        },
+        _ => {
+            let full = cached_reset
+                .get_or_insert_with(|| recent_trades.iter().cloned().collect::<Vec<_>>().into());
+            MarketTradeTapeOperation::Reset {
+                trades: Arc::clone(full),
+            }
+        }
     };
-    let through_ordinal = trades.last().map_or(0, |trade| trade.ingestion_ordinal);
+    let through_ordinal = recent_trades
+        .back()
+        .map_or(0, |trade| trade.ingestion_ordinal);
     events.tape_cursor = Some(TapeStreamCursor {
         through_ordinal,
         ..stream
@@ -940,7 +976,7 @@ impl Coordinator<'_> {
         let Some(demand) = self.engine.current_demand(consumer_id) else {
             return;
         };
-        if !demand.resource_class.publishes_ui() {
+        if !demand.resource_class.publishes_ui() || !demands_order_book(demand) {
             return;
         }
         let Some(series) = demand.series.as_ref() else {
@@ -980,7 +1016,7 @@ impl Coordinator<'_> {
             .keys()
             .filter_map(|consumer_id| {
                 let demand = self.engine.current_demand(*consumer_id)?;
-                if !demand.resource_class.publishes_ui() {
+                if !demand.resource_class.publishes_ui() || !demands_order_book(demand) {
                     return None;
                 }
                 let generation = demand.generation?;
@@ -989,6 +1025,9 @@ impl Coordinator<'_> {
                     .then_some((*consumer_id, generation, demands_order_levels(demand)))
             })
             .collect::<Vec<_>>();
+        if consumers.is_empty() {
+            return;
+        }
         let Some(order_book) = self
             .order_books
             .get(&(provider.to_string(), instrument_id.to_string()))
@@ -1035,14 +1074,15 @@ impl Coordinator<'_> {
         if order_book.instrument.entitlement_id != series.entitlement_id {
             return;
         }
-        let trades = order_book
-            .recent_trades
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .into();
+        let mut cached_reset = None;
         if let Some(events) = self.events.get_mut(&consumer_id) {
-            queue_trade_tape_update(events, consumer_id, generation, order_book, &trades);
+            queue_trade_tape_update(
+                events,
+                consumer_id,
+                generation,
+                order_book,
+                &mut cached_reset,
+            );
         }
     }
 
@@ -1092,17 +1132,21 @@ impl Coordinator<'_> {
                     .then_some((*consumer_id, demand.generation?))
             })
             .collect::<Vec<_>>();
-        let trades: Arc<[crate::RetainedMarketTrade]> = order_book
-            .recent_trades
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .into();
         order_book.trade_tape_dirty = false;
         order_book.trade_tape_published_at = Some(self.clock.monotonic());
+        if consumers.is_empty() {
+            return;
+        }
+        let mut cached_reset = None;
         for (consumer_id, generation) in consumers {
             if let Some(events) = self.events.get_mut(&consumer_id) {
-                queue_trade_tape_update(events, consumer_id, generation, order_book, &trades);
+                queue_trade_tape_update(
+                    events,
+                    consumer_id,
+                    generation,
+                    order_book,
+                    &mut cached_reset,
+                );
             }
         }
     }
@@ -1492,15 +1536,6 @@ mod tests {
         }
     }
 
-    fn tape_trades(order_book: &ProviderOrderBook) -> Arc<[crate::RetainedMarketTrade]> {
-        order_book
-            .recent_trades
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .into()
-    }
-
     fn consumer_events() -> (ConsumerId, GenerationId, ConsumerEvents) {
         (
             ConsumerId(std::num::NonZeroU64::MIN),
@@ -1532,12 +1567,17 @@ mod tests {
             )));
         }
         let (consumer_id, generation, mut events) = consumer_events();
+        let mut cached_reset = None;
         queue_trade_tape_update(
             &mut events,
             consumer_id,
             generation,
             &order_book,
-            &tape_trades(&order_book),
+            &mut cached_reset,
+        );
+        assert!(
+            cached_reset.is_some(),
+            "initial reset materializes the snapshot"
         );
 
         let reset = queued_tape_update(&mut events);
@@ -1561,12 +1601,17 @@ mod tests {
                 10
             )));
         }
+        let mut append_cache = None;
         queue_trade_tape_update(
             &mut events,
             consumer_id,
             generation,
             &order_book,
-            &tape_trades(&order_book),
+            &mut append_cache,
+        );
+        assert!(
+            append_cache.is_none(),
+            "continuing append must not clone the full retained deque"
         );
         let append = queued_tape_update(&mut events);
         let MarketTradeTapeOperation::Append {
@@ -1582,13 +1627,7 @@ mod tests {
         assert_eq!(append.sweeps.len(), 1);
 
         // No new prints means no queued update.
-        queue_trade_tape_update(
-            &mut events,
-            consumer_id,
-            generation,
-            &order_book,
-            &tape_trades(&order_book),
-        );
+        queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
         assert!(events.tape_updates.is_empty());
     }
 
@@ -1598,25 +1637,13 @@ mod tests {
         let mut order_book = ProviderOrderBook::new(instrument.clone(), false);
         assert!(order_book.accept_recent_trade(&tape_trade(&instrument, 1, 1, 100, 1)));
         let (consumer_id, generation, mut events) = consumer_events();
-        queue_trade_tape_update(
-            &mut events,
-            consumer_id,
-            generation,
-            &order_book,
-            &tape_trades(&order_book),
-        );
+        queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
         let _ = queued_tape_update(&mut events);
 
         // A provider-session restart rewinds ordinals and rewrites the tape.
         order_book.update_instrument(hyperliquid_instrument(2));
         assert!(order_book.accept_recent_trade(&tape_trade(&instrument, 2, 1, 200, 1)));
-        queue_trade_tape_update(
-            &mut events,
-            consumer_id,
-            generation,
-            &order_book,
-            &tape_trades(&order_book),
-        );
+        queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
         let restarted = queued_tape_update(&mut events);
         assert_eq!(restarted.provider_generation, 2);
         assert!(restarted.rewrite_generation > 0);
@@ -1632,7 +1659,7 @@ mod tests {
             consumer_id,
             new_generation,
             &order_book,
-            &tape_trades(&order_book),
+            &mut None,
         );
         let reselected = queued_tape_update(&mut events);
         assert_eq!(reselected.generation, new_generation);
@@ -1656,13 +1683,7 @@ mod tests {
         let total = u64::try_from(super::CONSUMER_TAPE_UPDATE_CAPACITY).expect("small") + 10;
         for sequence in 1..=total {
             assert!(order_book.accept_recent_trade(&tape_trade(&instrument, 1, sequence, 100, 1)));
-            queue_trade_tape_update(
-                &mut events,
-                consumer_id,
-                generation,
-                &order_book,
-                &tape_trades(&order_book),
-            );
+            queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
             assert!(events.tape_updates.len() <= super::CONSUMER_TAPE_UPDATE_CAPACITY);
         }
 

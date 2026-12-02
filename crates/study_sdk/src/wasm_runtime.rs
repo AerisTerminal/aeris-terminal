@@ -1410,45 +1410,63 @@ impl CompiledWasmStudy {
                 // Clamp to the newest `limits.max_output_points` bars if the input window is larger.
                 let start = bar_count.saturating_sub(limits.max_output_points);
                 let slice_len = bar_count.saturating_sub(start);
-                let mut columnar = StudySandboxColumnarBars {
+                let build_columnar =
+                    |ctx: &StudyExecutionContext<'_>, start: usize, end: usize, len: usize| {
+                        let Some(StudyInputSeries::Market(market)) = ctx.input(0) else {
+                            return StudySandboxColumnarBars {
+                                price_scale: 0,
+                                quantity_scale: 0,
+                                timestamps_unix_nanos: Vec::new(),
+                                open: Vec::new(),
+                                high: Vec::new(),
+                                low: Vec::new(),
+                                close: Vec::new(),
+                                volume: Vec::new(),
+                            };
+                        };
+                        let bars = market.bars();
+                        let mut columnar = StudySandboxColumnarBars {
+                            price_scale: bars.price_scale(),
+                            quantity_scale: bars.quantity_scale(),
+                            timestamps_unix_nanos: Vec::with_capacity(len),
+                            open: Vec::with_capacity(len),
+                            high: Vec::with_capacity(len),
+                            low: Vec::with_capacity(len),
+                            close: Vec::with_capacity(len),
+                            volume: Vec::with_capacity(len),
+                        };
+                        for idx in start..end {
+                            if let Some(bar) = bars.get(idx) {
+                                columnar
+                                    .timestamps_unix_nanos
+                                    .push(bar.exchange_timestamp_unix_nanos);
+                                columnar.open.push(bar.open);
+                                columnar.high.push(bar.high);
+                                columnar.low.push(bar.low);
+                                columnar.close.push(bar.close);
+                                columnar.volume.push(bar.volume);
+                            }
+                        }
+                        columnar
+                    };
+                let inferred_timeframe_seconds = if timeframe_seconds > 0 {
+                    timeframe_seconds
+                } else {
+                    let mut sample_ts = [0_i64; 16];
+                    let mut sample_len = 0usize;
+                    for idx in start..bar_count.min(start.saturating_add(sample_ts.len())) {
+                        if let Some(bar) = bars.get(idx) {
+                            sample_ts[sample_len] = bar.exchange_timestamp_unix_nanos;
+                            sample_len += 1;
+                        }
+                    }
+                    u32::try_from(estimate_bar_step_ns(&sample_ts[..sample_len]) / 1_000_000_000)
+                        .unwrap_or(60)
+                };
+                let wasm_meta = WasmStudyMeta {
+                    timeframe_seconds: inferred_timeframe_seconds,
                     price_scale: bars.price_scale(),
                     quantity_scale: bars.quantity_scale(),
-                    timestamps_unix_nanos: Vec::with_capacity(slice_len),
-                    open: Vec::with_capacity(slice_len),
-                    high: Vec::with_capacity(slice_len),
-                    low: Vec::with_capacity(slice_len),
-                    close: Vec::with_capacity(slice_len),
-                    volume: Vec::with_capacity(slice_len),
-                };
-                for idx in start..bar_count {
-                    if let Some(bar) = bars.get(idx) {
-                        columnar
-                            .timestamps_unix_nanos
-                            .push(bar.exchange_timestamp_unix_nanos);
-                        columnar.open.push(bar.open);
-                        columnar.high.push(bar.high);
-                        columnar.low.push(bar.low);
-                        columnar.close.push(bar.close);
-                        columnar.volume.push(bar.volume);
-                    }
-                }
-
-                let viewport = resolve_visible_bar_range(
-                    &columnar.timestamps_unix_nanos,
-                    context.chart_context().visible_start_unix_nanos,
-                    context.chart_context().visible_end_unix_nanos,
-                );
-                let wasm_meta = WasmStudyMeta {
-                    timeframe_seconds: if timeframe_seconds > 0 {
-                        timeframe_seconds
-                    } else {
-                        u32::try_from(
-                            estimate_bar_step_ns(&columnar.timestamps_unix_nanos) / 1_000_000_000,
-                        )
-                        .unwrap_or(60)
-                    },
-                    price_scale: columnar.price_scale,
-                    quantity_scale: columnar.quantity_scale,
                     is_realtime: exec_meta.is_realtime(),
                     is_confirmed_bar: exec_meta.is_confirmed_bar,
                     is_new_bar: exec_meta.is_new_bar,
@@ -1487,21 +1505,21 @@ impl CompiledWasmStudy {
                         dirty_start.max(start)
                     };
                     let write_to = dirty_end.min(bar_count);
+                    let price_scale = bars.price_scale();
+                    let quantity_scale = bars.quantity_scale();
+                    let dirty_bars: Vec<_> = (write_from..write_to)
+                        .filter_map(|row| bars.get(row).copied().map(|bar| (row, bar)))
+                        .collect();
                     let mut total_fuel = 0_u64;
-                    for row in write_from..write_to {
+                    for (row, bar) in dirty_bars {
                         let local = row - start;
-                        let open = fixed_point_to_f64(columnar.open[local], columnar.price_scale)
-                            .unwrap_or(f64::NAN);
-                        let high = fixed_point_to_f64(columnar.high[local], columnar.price_scale)
-                            .unwrap_or(f64::NAN);
-                        let low = fixed_point_to_f64(columnar.low[local], columnar.price_scale)
-                            .unwrap_or(f64::NAN);
-                        let close = fixed_point_to_f64(columnar.close[local], columnar.price_scale)
-                            .unwrap_or(f64::NAN);
+                        let open = fixed_point_to_f64(bar.open, price_scale).unwrap_or(f64::NAN);
+                        let high = fixed_point_to_f64(bar.high, price_scale).unwrap_or(f64::NAN);
+                        let low = fixed_point_to_f64(bar.low, price_scale).unwrap_or(f64::NAN);
+                        let close = fixed_point_to_f64(bar.close, price_scale).unwrap_or(f64::NAN);
                         let volume =
-                            fixed_point_to_f64(columnar.volume[local], columnar.quantity_scale)
-                                .unwrap_or(f64::NAN);
-                        let ts = columnar.timestamps_unix_nanos[local];
+                            fixed_point_to_f64(bar.volume, quantity_scale).unwrap_or(f64::NAN);
+                        let ts = bar.exchange_timestamp_unix_nanos;
                         let is_last = row + 1 == bar_count;
                         let is_new = row >= inst.last_bar_count;
                         let is_conf = !is_last || exec_meta.is_confirmed_bar;
@@ -1549,6 +1567,7 @@ impl CompiledWasmStudy {
                     let mut alert_count = 0usize;
                     let mut logs = Vec::new();
                     if !scene_bytes.is_empty() {
+                        let columnar = build_columnar(context, start, bar_count, slice_len);
                         let decoded = decode_wasm_scene_commands_with_config(
                             &scene_bytes,
                             &columnar,
@@ -1586,6 +1605,13 @@ impl CompiledWasmStudy {
                     apply_static_spec_styles(context, dirty_start, dirty_end, bar_count, &spec)?;
                     return Ok(());
                 }
+
+                let columnar = build_columnar(context, start, bar_count, slice_len);
+                let viewport = resolve_visible_bar_range(
+                    &columnar.timestamps_unix_nanos,
+                    context.chart_context().visible_start_unix_nanos,
+                    context.chart_context().visible_end_unix_nanos,
+                );
 
                 let mut secondaries =
                     Vec::with_capacity(spec.secondary_specs.len().min(MAX_WASM_SECONDARY_SERIES));
@@ -1740,19 +1766,16 @@ impl CompiledWasmStudy {
                         if let Some(sink) = &spec.telemetry_sink
                             && let Ok(mut guard) = sink.lock()
                         {
-                            let fuel_consumed =
-                                if matches!(err, WasmSandboxError::FuelExhausted) {
-                                    limits.max_instruction_fuel
-                                } else {
-                                    0
-                                };
+                            let fuel_consumed = if matches!(err, WasmSandboxError::FuelExhausted) {
+                                limits.max_instruction_fuel
+                            } else {
+                                0
+                            };
                             *guard = Some(WasmStudyTelemetry {
                                 fuel_consumed,
                                 fuel_limit: limits.max_instruction_fuel,
-                                elapsed_micros: u64::try_from(
-                                    exec_started.elapsed().as_micros(),
-                                )
-                                .unwrap_or(u64::MAX),
+                                elapsed_micros: u64::try_from(exec_started.elapsed().as_micros())
+                                    .unwrap_or(u64::MAX),
                                 bar_count: slice_len,
                                 scene_object_count: 0,
                                 alert_count: 0,

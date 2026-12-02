@@ -68,6 +68,7 @@ fn entry_source_badge(entry: &IndicatorMenuEntry) -> &'static str {
 
 fn indicator_menu_row(
     app: &Entity<WorkspaceSurface>,
+    terminal: &Entity<TerminalApp>,
     index: usize,
     entry: &IndicatorMenuEntry,
     state: (bool, bool),
@@ -79,6 +80,7 @@ fn indicator_menu_row(
     let add_app = app.clone();
     let star_app = app.clone();
     let edit_app = app.clone();
+    let edit_terminal = terminal.clone();
     let row_entry = entry.clone();
     let add_entry = entry.clone();
     let script_id_for_edit = match entry {
@@ -125,7 +127,9 @@ fn indicator_menu_row(
                 .on_click(move |_, window, cx| {
                     edit_app.update(cx, |app, app_cx| {
                         app.close_chrome_overlay(window, app_cx);
-                        app.open_study_editor_for_project(&script_id, window, app_cx);
+                    });
+                    edit_terminal.update(cx, |terminal, terminal_cx| {
+                        terminal.open_study_editor_for_project(&script_id, window, terminal_cx);
                     });
                     cx.stop_propagation();
                 }),
@@ -288,20 +292,11 @@ fn open_study_editor_action(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let data_root = terminal
-        .read(cx)
-        .saved
-        .writer()
-        .map(|writer| writer.data_root().to_path_buf())
-        .or_else(|| {
-            aeris_platform_runtime::active_data_root()
-                .ok()
-                .map(|root| root.path().to_path_buf())
-        })
-        .unwrap_or_default();
     app.update(cx, |surface, surface_cx| {
         surface.close_chrome_overlay(window, surface_cx);
-        surface.open_study_editor_dialog(&data_root, window, surface_cx);
+    });
+    terminal.update(cx, |terminal, terminal_cx| {
+        terminal.open_study_editor_dialog(window, terminal_cx);
     });
 }
 
@@ -370,6 +365,7 @@ pub(super) fn indicator_dialog_content(
                 }
                 list = list.child(indicator_menu_row(
                     app,
+                    state.templates.terminal,
                     index,
                     entry,
                     (
@@ -415,6 +411,7 @@ pub(super) fn indicator_dialog_content(
                     for (index, entry) in fav_entries {
                         list = list.child(indicator_menu_row(
                             app,
+                            state.templates.terminal,
                             index,
                             entry,
                             (highlighted == Some(index), true),
@@ -469,6 +466,7 @@ pub(super) fn indicator_dialog_content(
                         let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
                         list = list.child(indicator_menu_row(
                             app,
+                            state.templates.terminal,
                             index,
                             entry,
                             (highlighted == Some(index), is_fav),
@@ -518,6 +516,7 @@ pub(super) fn indicator_dialog_content(
                         let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
                         list = list.child(indicator_menu_row(
                             app,
+                            state.templates.terminal,
                             index,
                             entry,
                             (highlighted == Some(index), is_fav),
@@ -543,6 +542,7 @@ pub(super) fn indicator_dialog_content(
                         let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
                         list = list.child(indicator_menu_row(
                             app,
+                            state.templates.terminal,
                             index,
                             entry,
                             (highlighted == Some(index), is_fav),

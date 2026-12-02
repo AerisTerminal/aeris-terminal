@@ -1223,7 +1223,7 @@ pub(super) fn clamp_panel_origin_within(
 
 /// Grows the 840x600 design with the compact settings scale and insets it inside smaller
 /// viewports.
-fn chart_settings_panel_size(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+pub(super) fn chart_settings_panel_size(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     let scale = chart_settings_scale(viewport);
     let horizontal_margin = OVERLAY_EDGE_MARGIN * 2.0;
     let vertical_margin = OVERLAY_EDGE_MARGIN * 2.0;

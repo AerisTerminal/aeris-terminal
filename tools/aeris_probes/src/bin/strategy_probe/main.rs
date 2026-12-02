@@ -133,7 +133,9 @@ fn parse_interval(s: &str) -> Result<ChartInterval, String> {
         "1h" => Ok(ChartInterval::Hour1),
         "4h" => Ok(ChartInterval::Hour4),
         "1d" => Ok(ChartInterval::Day1),
-        _ => Err(format!("unsupported interval '{s}' (use 1m,3m,5m,15m,30m,1h,4h,1d)")),
+        _ => Err(format!(
+            "unsupported interval '{s}' (use 1m,3m,5m,15m,30m,1h,4h,1d)"
+        )),
     }
 }
 
@@ -384,12 +386,8 @@ fn run(cfg: &Config) -> ProbeResult<()> {
                 tick_size: 10_f64.powi(-i32::from(descriptor.price_scale)),
                 ..StrategyConfig::default()
             };
-            let runs = strategies::run_named_strategies(
-                &cfg.strategy_mode,
-                &columnar,
-                &slices,
-                strat_cfg,
-            );
+            let runs =
+                strategies::run_named_strategies(&cfg.strategy_mode, &columnar, &slices, strat_cfg);
             for r in runs {
                 all_rows.push(MatrixRow {
                     symbol: symbol.clone(),
@@ -408,7 +406,17 @@ fn run(cfg: &Config) -> ProbeResult<()> {
     // Print detailed matrix
     println!(
         "\n{:<10} {:<4} {:>5} {:<28} {:>6} {:>6} {:>6} {:>8} {:>7} {:>8} {:>7}",
-        "Symbol", "TF", "Bars", "Strategy", "Trades", "Win%", "PF", "Net%", "MaxDD%", "Exp($)", "B&H%"
+        "Symbol",
+        "TF",
+        "Bars",
+        "Strategy",
+        "Trades",
+        "Win%",
+        "PF",
+        "Net%",
+        "MaxDD%",
+        "Exp($)",
+        "B&H%"
     );
     println!("{}", "-".repeat(108));
 
@@ -439,7 +447,10 @@ fn run(cfg: &Config) -> ProbeResult<()> {
     let mut summary: Vec<(String, usize, usize, f64, f64, f64, f64, usize)> = Vec::new();
     for (name, rows) in &by_strategy {
         let count = rows.len().max(1);
-        let profitable = rows.iter().filter(|r| r.report.net_profit_pct > 0.0).count();
+        let profitable = rows
+            .iter()
+            .filter(|r| r.report.net_profit_pct > 0.0)
+            .count();
         let total_trades: usize = rows.iter().map(|r| r.report.total_trades).sum();
         let avg_net = rows.iter().map(|r| r.report.net_profit_pct).sum::<f64>() / count as f64;
         let avg_pf = rows.iter().map(|r| r.report.profit_factor).sum::<f64>() / count as f64;
@@ -497,7 +508,8 @@ fn run(cfg: &Config) -> ProbeResult<()> {
         }
         std::fs::write(
             out_path,
-            serde_json::to_string_pretty(&payload).map_err(|e| ProbeError::Runtime(e.to_string()))?,
+            serde_json::to_string_pretty(&payload)
+                .map_err(|e| ProbeError::Runtime(e.to_string()))?,
         )
         .map_err(ProbeError::Io)?;
         println!("\nWrote JSON report: {}", out_path.display());

@@ -1749,7 +1749,6 @@ fn position_close_button(
     let button = Button::new(("position_close", index), theme)
         .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Sm)
-        .round()
         .danger_on_hover()
         .icon(header_icon(HugeIcon::Close))
         .aria_label(tr!(trading::CLOSE_POSITION))

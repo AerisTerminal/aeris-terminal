@@ -325,8 +325,11 @@ pub(super) fn side_panel_header(
         .flex()
         .items_center()
         .px_2()
-        .border_b_1()
-        .border_color(gpui_color(colors.border))
+        .when(panel != SidePanel::Watchlist, |header| {
+            header
+                .border_b(super::native_ui::theme::platform_border_width(theme))
+                .border_color(gpui_color(colors.border))
+        })
         .bg(gpui_color(colors.surface))
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))

@@ -5083,7 +5083,8 @@ pub fn run(_ctx: &mut super::Ctx<'_>) {}
     }
 
     #[test]
-    fn multi_output_study_keeps_study_title_on_first_output_and_output_names_on_additional_outputs() {
+    fn multi_output_study_keeps_study_title_on_first_output_and_output_names_on_additional_outputs()
+    {
         let src = r#"//@version=2
 // @output: fast | Fast Line | line | #22c55e
 // @output: slow | Slow Line | line | #ef4444

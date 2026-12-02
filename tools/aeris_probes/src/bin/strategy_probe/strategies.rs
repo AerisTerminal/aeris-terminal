@@ -98,7 +98,13 @@ pub(super) fn columnar_to_f64(bars: &StudySandboxColumnarBars) -> BarSlices {
     }
 }
 
-fn dmi(high: &[f64], low: &[f64], close: &[f64], di_len: usize, adx_len: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+fn dmi(
+    high: &[f64],
+    low: &[f64],
+    close: &[f64],
+    di_len: usize,
+    adx_len: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let n = high.len().min(low.len()).min(close.len());
     let mut tr = vec![0.0; n];
     let mut plus_dm = vec![0.0; n];
@@ -174,7 +180,13 @@ fn rma(src: &[f64], period: usize) -> Vec<f64> {
     out
 }
 
-fn push_entry(cmds: &mut Vec<StrategyCommand>, bar_index: usize, id: &str, is_long: bool, qty: f64) {
+fn push_entry(
+    cmds: &mut Vec<StrategyCommand>,
+    bar_index: usize,
+    id: &str,
+    is_long: bool,
+    qty: f64,
+) {
     cmds.push(StrategyCommand::Entry {
         bar_index,
         id: id.to_string(),
@@ -188,7 +200,13 @@ fn push_entry(cmds: &mut Vec<StrategyCommand>, bar_index: usize, id: &str, is_lo
     });
 }
 
-fn push_exit(cmds: &mut Vec<StrategyCommand>, bar_index: usize, from_entry: &str, tp: Option<f64>, sl: Option<f64>) {
+fn push_exit(
+    cmds: &mut Vec<StrategyCommand>,
+    bar_index: usize,
+    from_entry: &str,
+    tp: Option<f64>,
+    sl: Option<f64>,
+) {
     cmds.push(StrategyCommand::Exit {
         bar_index,
         id: format!("Exit{from_entry}"),
@@ -278,8 +296,19 @@ pub(super) fn run_named_strategies(
                     for &rr in &[2.0, 2.2, 2.5] {
                         for &floor in &[0.003, 0.004, 0.005] {
                             runs.push(run_one(
-                                &format!("ST_f{factor:.1}_adx{adx_min:.0}_rr{rr:.1}_fl{:.1}", floor * 100.0),
-                                eval_supertrend_pb(s, factor, 10, adx_min, rr, floor, config.initial_capital),
+                                &format!(
+                                    "ST_f{factor:.1}_adx{adx_min:.0}_rr{rr:.1}_fl{:.1}",
+                                    floor * 100.0
+                                ),
+                                eval_supertrend_pb(
+                                    s,
+                                    factor,
+                                    10,
+                                    adx_min,
+                                    rr,
+                                    floor,
+                                    config.initial_capital,
+                                ),
                             ));
                         }
                     }
@@ -417,7 +446,13 @@ fn eval_ema_stack(
         let em = e_mid[i];
         let es = e_slow[i];
         let a = atr[i];
-        if !c.is_finite() || !ef.is_finite() || !em.is_finite() || !es.is_finite() || !a.is_finite() || a <= 0.0 {
+        if !c.is_finite()
+            || !ef.is_finite()
+            || !em.is_finite()
+            || !es.is_finite()
+            || !a.is_finite()
+            || a <= 0.0
+        {
             continue;
         }
         if pos == 1 {
@@ -448,7 +483,8 @@ fn eval_ema_stack(
             pos = 1;
             push_entry(&mut cmds, i, "Long", true, qty);
             push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if ef < em && em < es && es < e_slow[i - 3] && h >= em - 0.35 * a && c < o && c < ef {
+        } else if ef < em && em < es && es < e_slow[i - 3] && h >= em - 0.35 * a && c < o && c < ef
+        {
             sl_px = c + stop_dist;
             tp_px = c - tp_dist;
             pos = -1;
@@ -492,7 +528,15 @@ fn eval_raschke_holy_grail(
         let adx_v = adx[i];
         let p_v = pdi[i];
         let m_v = mdi[i];
-        if !c.is_finite() || !em20.is_finite() || !em50.is_finite() || !a.is_finite() || a <= 0.0 || !adx_v.is_finite() || !p_v.is_finite() || !m_v.is_finite() {
+        if !c.is_finite()
+            || !em20.is_finite()
+            || !em50.is_finite()
+            || !a.is_finite()
+            || a <= 0.0
+            || !adx_v.is_finite()
+            || !p_v.is_finite()
+            || !m_v.is_finite()
+        {
             continue;
         }
         if pos == 1 {
@@ -567,7 +611,15 @@ fn eval_qullamaggie(
         let o = s.open[i];
         let h = s.high[i];
         let l = s.low[i];
-        if !c.is_finite() || !s10[i].is_finite() || !s20[i].is_finite() || !s50[i].is_finite() || !atr_f[i].is_finite() || !atr_s[i].is_finite() || atr_s[i] <= 0.0 || !vol_ma[i].is_finite() {
+        if !c.is_finite()
+            || !s10[i].is_finite()
+            || !s20[i].is_finite()
+            || !s50[i].is_finite()
+            || !atr_f[i].is_finite()
+            || !atr_s[i].is_finite()
+            || atr_s[i] <= 0.0
+            || !vol_ma[i].is_finite()
+        {
             continue;
         }
         if pos == 1 {
@@ -611,7 +663,14 @@ fn eval_qullamaggie(
         let tight = atr_f[i] <= atr_s[i] * coil_ratio;
         let vol_ok = s.volume[i] > vol_ma[i] * vol_mult;
 
-        if s10[i] > s20[i] && s20[i] > s50[i] && s20[i] > s20[i - 3] && c > o && c > box_h && tight && vol_ok {
+        if s10[i] > s20[i]
+            && s20[i] > s50[i]
+            && s20[i] > s20[i - 3]
+            && c > o
+            && c > box_h
+            && tight
+            && vol_ok
+        {
             let stop_dist = (c - l).max(c * 0.0025);
             if stop_dist <= 1.2 * atr_s[i] {
                 let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
@@ -623,7 +682,14 @@ fn eval_qullamaggie(
                 push_entry(&mut cmds, i, "Long", true, qty);
                 push_exit(&mut cmds, i, "Long", None, Some(sl_px));
             }
-        } else if s10[i] < s20[i] && s20[i] < s50[i] && s20[i] < s20[i - 3] && c < o && c < box_l && tight && vol_ok {
+        } else if s10[i] < s20[i]
+            && s20[i] < s50[i]
+            && s20[i] < s20[i - 3]
+            && c < o
+            && c < box_l
+            && tight
+            && vol_ok
+        {
             let stop_dist = (h - c).max(c * 0.0025);
             if stop_dist <= 1.2 * atr_s[i] {
                 let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
@@ -714,12 +780,7 @@ fn eval_turtle_donchian(
     cmds
 }
 
-fn eval_quant_ou(
-    s: &BarSlices,
-    rr: f64,
-    min_stop_pct: f64,
-    capital: f64,
-) -> Vec<StrategyCommand> {
+fn eval_quant_ou(s: &BarSlices, rr: f64, min_stop_pct: f64, capital: f64) -> Vec<StrategyCommand> {
     let mut cmds = Vec::new();
     let n = s.close.len();
     if n < 30 {
@@ -740,7 +801,11 @@ fn eval_quant_ou(
         let v = s.volume[i].max(1.0);
         ema_pv = alpha * (s.close[i] * v) + (1.0 - alpha) * ema_pv;
         ema_v = alpha * v + (1.0 - alpha) * ema_v;
-        vw_mu[i] = if ema_v > 0.0 { ema_pv / ema_v } else { s.close[i] };
+        vw_mu[i] = if ema_v > 0.0 {
+            ema_pv / ema_v
+        } else {
+            s.close[i]
+        };
     }
 
     let mut pos: i8 = 0;
@@ -831,7 +896,14 @@ fn eval_ema_adx_spread(
         let h = s.high[i];
         let l = s.low[i];
         let a = atr[i];
-        if !c.is_finite() || !e10[i].is_finite() || !e20[i].is_finite() || !e65[i].is_finite() || !a.is_finite() || a <= 0.0 || !adx[i].is_finite() {
+        if !c.is_finite()
+            || !e10[i].is_finite()
+            || !e20[i].is_finite()
+            || !e65[i].is_finite()
+            || !a.is_finite()
+            || a <= 0.0
+            || !adx[i].is_finite()
+        {
             continue;
         }
         if pos == 1 {
@@ -859,13 +931,25 @@ fn eval_ema_adx_spread(
         let stop_dist = (2.0_f64 * a).max(c * min_stop_pct);
         let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
 
-        if e10[i] > e20[i] && e20[i] > e65[i] && pdi[i] > mdi[i] && l <= e20[i] + 0.35 * a && c > o && c > e10[i] {
+        if e10[i] > e20[i]
+            && e20[i] > e65[i]
+            && pdi[i] > mdi[i]
+            && l <= e20[i] + 0.35 * a
+            && c > o
+            && c > e10[i]
+        {
             sl_px = c - stop_dist;
             tp_px = c + stop_dist * rr;
             pos = 1;
             push_entry(&mut cmds, i, "Long", true, qty);
             push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if e10[i] < e20[i] && e20[i] < e65[i] && mdi[i] > pdi[i] && h >= e20[i] - 0.35 * a && c < o && c < e10[i] {
+        } else if e10[i] < e20[i]
+            && e20[i] < e65[i]
+            && mdi[i] > pdi[i]
+            && h >= e20[i] - 0.35 * a
+            && c < o
+            && c < e10[i]
+        {
             sl_px = c + stop_dist;
             tp_px = c - stop_dist * rr;
             pos = -1;
@@ -906,7 +990,15 @@ fn eval_htf_pullback(
         let h = s.high[i];
         let l = s.low[i];
         let a = atr[i];
-        if !c.is_finite() || !e10[i].is_finite() || !e20[i].is_finite() || !e50[i].is_finite() || !e200[i].is_finite() || !a.is_finite() || a <= 0.0 || !adx[i].is_finite() {
+        if !c.is_finite()
+            || !e10[i].is_finite()
+            || !e20[i].is_finite()
+            || !e50[i].is_finite()
+            || !e200[i].is_finite()
+            || !a.is_finite()
+            || a <= 0.0
+            || !adx[i].is_finite()
+        {
             continue;
         }
         if pos == 1 {
@@ -928,13 +1020,25 @@ fn eval_htf_pullback(
         let stop_dist = (2.0_f64 * a).max(c * min_stop_pct);
         let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
 
-        if e50[i] > e200[i] && e10[i] > e20[i] && pdi[i] > mdi[i] && l <= e20[i] + 0.3 * a && c > o && c > e10[i] {
+        if e50[i] > e200[i]
+            && e10[i] > e20[i]
+            && pdi[i] > mdi[i]
+            && l <= e20[i] + 0.3 * a
+            && c > o
+            && c > e10[i]
+        {
             sl_px = c - stop_dist;
             tp_px = c + stop_dist * rr;
             pos = 1;
             push_entry(&mut cmds, i, "Long", true, qty);
             push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if e50[i] < e200[i] && e10[i] < e20[i] && mdi[i] > pdi[i] && h >= e20[i] - 0.3 * a && c < o && c < e10[i] {
+        } else if e50[i] < e200[i]
+            && e10[i] < e20[i]
+            && mdi[i] > pdi[i]
+            && h >= e20[i] - 0.3 * a
+            && c < o
+            && c < e10[i]
+        {
             sl_px = c + stop_dist;
             tp_px = c - stop_dist * rr;
             pos = -1;
@@ -977,8 +1081,16 @@ fn eval_supertrend_pb(
             lower = bl;
             continue;
         }
-        upper = if bu < upper || s.close[i - 1] > upper { bu } else { upper };
-        lower = if bl > lower || s.close[i - 1] < lower { bl } else { lower };
+        upper = if bu < upper || s.close[i - 1] > upper {
+            bu
+        } else {
+            upper
+        };
+        lower = if bl > lower || s.close[i - 1] < lower {
+            bl
+        } else {
+            lower
+        };
         let prev_d = dir[i - 1];
         dir[i] = if prev_d > 0.0 {
             if s.close[i] < lower { -1.0 } else { 1.0 }
@@ -999,7 +1111,12 @@ fn eval_supertrend_pb(
         let o = s.open[i];
         let h = s.high[i];
         let l = s.low[i];
-        if !c.is_finite() || !e14[i].is_finite() || !a[i].is_finite() || a[i] <= 0.0 || !adx[i].is_finite() {
+        if !c.is_finite()
+            || !e14[i].is_finite()
+            || !a[i].is_finite()
+            || a[i] <= 0.0
+            || !adx[i].is_finite()
+        {
             continue;
         }
         if pos == 1 {
@@ -1078,7 +1195,13 @@ fn eval_rsi3_trend(
         let h = s.high[i];
         let l = s.low[i];
         let a = atr[i];
-        if !c.is_finite() || !sma_m[i].is_finite() || !a.is_finite() || a <= 0.0 || !avg_g[i].is_finite() || !avg_l[i].is_finite() {
+        if !c.is_finite()
+            || !sma_m[i].is_finite()
+            || !a.is_finite()
+            || a <= 0.0
+            || !avg_g[i].is_finite()
+            || !avg_l[i].is_finite()
+        {
             continue;
         }
         let rsi3 = if avg_l[i] <= 1e-12 {

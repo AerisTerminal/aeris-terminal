@@ -425,6 +425,9 @@ impl TerminalApp {
         self.sync_drawing_context_toolbar(cx);
         self.dispatch_due_economic_event_rules(cx);
         self.sync_market_summaries(cx);
+        if self.study_editor.is_some() {
+            self.sync_strategy_tester_charts(true, cx);
+        }
     }
 
     fn rendered_command_palette(&self, terminal: &Entity<Self>, cx: &App) -> Option<AnyElement> {
@@ -570,6 +573,7 @@ impl TerminalApp {
                         favorites: self.chrome.preferences().drawing_favorites,
                         drawings: self.chrome.preferences().drawings,
                     }),
+                study_editor: self.study_editor.as_ref(),
                 watchlist,
                 toaster: self.notices.toaster(),
                 unread_notifications: self.unread_notifications(),

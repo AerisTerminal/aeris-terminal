@@ -920,7 +920,7 @@ impl RenderOnce for Button {
     }
 }
 
-/// The one close control for dialogs, panels and menus: a small round ghost button that turns
+/// The one close control for dialogs, panels and menus: a small ghost button that turns
 /// `danger` on hover. It activates on press so the overlay it closes never sees the mouse-down.
 pub(crate) fn close_button(
     id: impl Into<ElementId>,
@@ -930,7 +930,6 @@ pub(crate) fn close_button(
     Button::new(id, theme)
         .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Sm)
-        .round()
         .danger_on_hover()
         .icon(Icon::new(UiIcon::Close.path()))
         .aria_label("Close")
@@ -1030,6 +1029,16 @@ mod tests {
         );
         assert_eq!(ButtonSize::default(), ButtonSize::Default);
         assert_eq!(ButtonVariant::default(), ButtonVariant::Default);
+    }
+
+    #[test]
+    fn close_button_uses_default_radius_token() {
+        let theme = AerisTheme::dark();
+        let button = super::close_button("test_close", &theme, |_, _| {});
+        assert_eq!(
+            button.radius(),
+            px(f32::from(RadiusToken::Default.logical_pixels()))
+        );
     }
 
     #[test]

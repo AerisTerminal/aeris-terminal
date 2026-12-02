@@ -52,9 +52,10 @@ pub(crate) const HYPERLIQUID_PUBLIC_ENTITLEMENT_ID: &str = "hyperliquid-public";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Quiet-socket control responsiveness bound. A demanded symbol change is
-/// reconciled between reads, so keeping this short prevents a healthy but
-/// temporarily quiet socket from adding human-visible subscription latency.
-const READ_TIMEOUT: Duration = Duration::from_millis(2);
+/// reconciled between reads, so keeping this within one presentation frame
+/// prevents a healthy quiet socket from adding human-visible subscription
+/// latency without waking the Winsock read loop hundreds of times per second.
+const READ_TIMEOUT: Duration = Duration::from_millis(20);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const MESSAGE_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 /// Retry bound for an epoch-lifecycle emission against a full event queue.

@@ -1496,30 +1496,45 @@ pub(crate) fn run(
         reconnect_delay,
         login,
     };
-    let mut environment = match start_environment_monitors() {
-        Ok(environment) => environment,
-        Err(error) => {
-            diagnostic!("Aeris Rithmic provider is unavailable: {error}");
-            reject_unavailable_provider(channels);
-            return;
-        }
-    };
+    let mut environment: Option<EnvironmentMonitors> = None;
     let mut last_generation = 0_u64;
     loop {
         match realtime_controls.try_recv() {
             Ok(RithmicRealtimeControl::Subscribe(demand)) if !demand.is_empty() => {
+                let Some(env) = ensure_environment(&mut environment, channels) else {
+                    channels.publish_realtime(RithmicRealtimeEvent::Disconnected(
+                        demand.requested_generation(),
+                        None,
+                    ));
+                    reject_unavailable_provider(channels);
+                    return;
+                };
                 let generation = next_generation(last_generation, demand.requested_generation());
-                match serve_demand(demand, generation, None, channels, &mut environment) {
+                match serve_demand(demand, generation, None, channels, env) {
                     DemandExit::Idle(generation) => last_generation = generation,
                     DemandExit::Closed => return,
                 }
+                continue;
             }
             Ok(RithmicRealtimeControl::Subscribe(_) | RithmicRealtimeControl::Stop)
             | Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => return,
         }
 
-        match handle_idle_catalog(&mut environment, channels, last_generation) {
+        let control = match channels.catalog_controls.try_recv() {
+            Ok(control) => control,
+            Err(TryRecvError::Empty) => {
+                thread::park_timeout(Duration::from_secs(1));
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => return,
+        };
+        let Some(env) = ensure_environment(&mut environment, channels) else {
+            reject_catalog_control(channels.catalog_publications, &control, None);
+            reject_unavailable_provider(channels);
+            return;
+        };
+        match handle_idle_catalog(env, channels, last_generation, control) {
             IdleCatalogOutcome::Unchanged => {}
             IdleCatalogOutcome::Retired(generation) => last_generation = generation,
             IdleCatalogOutcome::Demand {
@@ -1528,13 +1543,7 @@ pub(crate) fn run(
                 demand,
             } => {
                 let generation = handoff_generation(generation, demand.requested_generation());
-                match serve_demand(
-                    demand,
-                    generation,
-                    Some(handoff),
-                    channels,
-                    &mut environment,
-                ) {
+                match serve_demand(demand, generation, Some(handoff), channels, env) {
                     DemandExit::Idle(generation) => last_generation = generation,
                     DemandExit::Closed => return,
                 }
@@ -1542,6 +1551,22 @@ pub(crate) fn run(
             IdleCatalogOutcome::Closed => return,
         }
     }
+}
+
+fn ensure_environment<'a>(
+    slot: &'a mut Option<EnvironmentMonitors>,
+    _channels: ProviderChannels<'_>,
+) -> Option<&'a mut EnvironmentMonitors> {
+    if slot.is_none() {
+        match start_environment_monitors() {
+            Ok(monitors) => *slot = Some(monitors),
+            Err(error) => {
+                diagnostic!("Aeris Rithmic provider is unavailable: {error}");
+                return None;
+            }
+        }
+    }
+    slot.as_mut()
 }
 
 enum DemandExit {
@@ -1670,12 +1695,8 @@ fn handle_idle_catalog(
     environment: &mut EnvironmentMonitors,
     channels: ProviderChannels<'_>,
     last_generation: u64,
+    control: RithmicCatalogControl,
 ) -> IdleCatalogOutcome {
-    let control = match channels.catalog_controls.recv_timeout(ADAPTER_CONTROL_WAIT) {
-        Ok(control) => control,
-        Err(RecvTimeoutError::Timeout) => return IdleCatalogOutcome::Unchanged,
-        Err(RecvTimeoutError::Disconnected) => return IdleCatalogOutcome::Closed,
-    };
     let (runtime, events) = match open_catalog_runtime() {
         Ok(opened) => opened,
         Err(error) => {
@@ -1715,20 +1736,20 @@ fn reject_unavailable_provider(channels: ProviderChannels<'_>) {
         while let Ok(control) = channels.catalog_controls.try_recv() {
             reject_catalog_control(channels.catalog_publications, &control, None);
         }
-        match channels
-            .realtime_controls
-            .recv_timeout(ADAPTER_CONTROL_WAIT)
-        {
-            Ok(RithmicRealtimeControl::Subscribe(demand)) if !demand.is_empty() => {
-                channels.publish_realtime(RithmicRealtimeEvent::Disconnected(
-                    demand.requested_generation(),
-                    None,
-                ));
+        loop {
+            match channels.realtime_controls.try_recv() {
+                Ok(RithmicRealtimeControl::Subscribe(demand)) if !demand.is_empty() => {
+                    channels.publish_realtime(RithmicRealtimeEvent::Disconnected(
+                        demand.requested_generation(),
+                        None,
+                    ));
+                }
+                Ok(RithmicRealtimeControl::Subscribe(_) | RithmicRealtimeControl::Stop) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
             }
-            Ok(RithmicRealtimeControl::Subscribe(_) | RithmicRealtimeControl::Stop)
-            | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
         }
+        thread::park_timeout(Duration::from_secs(1));
     }
 }
 

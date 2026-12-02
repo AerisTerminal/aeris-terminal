@@ -21,15 +21,15 @@ use super::{
 type SelectionHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type DismissHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Wide enough that the hex field shows a full `#RRGGBBAA` value beside the preview and Set.
-const PANEL_WIDTH: f32 = 288.0;
-const PANEL_PADDING: f32 = 12.0;
-const FIELD_HEIGHT: f32 = 132.0;
-const SLIDER_HEIGHT: f32 = 10.0;
-/// The hex row is the `Default` button height, in design rems like the button, so the preview,
-/// the field and Set stay the same height inside a rem-scaled panel.
-const HEX_ROW_HEIGHT: f32 = ButtonSize::Default.logical_height();
-const SWATCH_SIZE: f32 = 20.0;
+/// Compact width that still fits a full `#RRGGBBAA` hex value beside the preview and Set.
+const PANEL_WIDTH: f32 = 220.0;
+const PANEL_PADDING: f32 = 10.0;
+const FIELD_HEIGHT: f32 = 110.0;
+const SLIDER_HEIGHT: f32 = 8.0;
+/// The hex row matches the `Sm` button height, in design rems like the button, so the preview,
+/// the field and Set stay compact and aligned inside a rem-scaled panel.
+const HEX_ROW_HEIGHT: f32 = ButtonSize::Sm.logical_height();
+const SWATCH_SIZE: f32 = 18.0;
 
 /// The swatches offered under the picker, in display order.
 const fn recommended_colors_of(colors: &ThemeColors) -> [ThemeColor; 8] {
@@ -266,7 +266,7 @@ impl RenderOnce for ColorPicker {
             .p(px(PANEL_PADDING))
             .flex()
             .flex_col()
-            .gap_2p5()
+            .gap_2()
             .occlude()
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(saturation_value_field(&picking, &theme))
@@ -471,8 +471,8 @@ fn slider_outline(theme: &AerisTheme) -> gpui::Div {
         .border_color(gpui_color(theme.colors.border_secondary))
 }
 
-const HANDLE_SIZE: f32 = 14.0;
-const HANDLE_HOLE: f32 = 6.0;
+const HANDLE_SIZE: f32 = 12.0;
+const HANDLE_HOLE: f32 = 5.0;
 
 /// A solid disc with a centered hole that shows the selected color, edged so it stays visible
 /// over light colors without a shadow.
@@ -516,10 +516,10 @@ fn hex_input_row(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
         .h(design_rems(HEX_ROW_HEIGHT))
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1p5()
         // The input shapes its text from the inherited style; pin it so typed text stays the
         // size it opened at, whatever the picker is drawn over.
-        .text_sm()
+        .text_xs()
         .child(
             div()
                 .size(design_rems(HEX_ROW_HEIGHT))
@@ -532,7 +532,7 @@ fn hex_input_row(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
                 .border_color(gpui_color(theme.colors.border_secondary))
                 .child(
                     div()
-                        .size(px(14.0))
+                        .size(px(12.0))
                         .rounded_full()
                         .bg(selected_color(selected)),
                 ),
@@ -548,7 +548,7 @@ fn hex_input_row(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
         .child(
             Button::new("native_color_apply", theme)
                 .variant(ButtonVariant::Primary)
-                .button_size(ButtonSize::Default)
+                .button_size(ButtonSize::Sm)
                 .label("Set")
                 .on_click(move |_, window, cx| {
                     if let Some(handler) = &submit_handler {

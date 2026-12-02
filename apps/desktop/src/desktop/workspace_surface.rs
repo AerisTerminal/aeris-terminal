@@ -128,7 +128,6 @@ struct WorkspaceSurfaceInitialization {
     symbol_entry: SymbolEntry,
     studies: StudiesController,
     alerts: AlertsController,
-    bridge_label: String,
     order_book: Entity<ReadOnlyOrderBookView>,
     context_panel: ContextPanelController,
     chart_time_zone: String,
@@ -179,7 +178,6 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         replay_label: init.startup.replay_label,
         worker_label: init.startup.worker_label,
         subscription_id: init.startup.subscription_id,
-        bridge_label: init.bridge_label,
         market_worker: init.market_worker,
         lifecycle: init.lifecycle,
         #[cfg(feature = "diagnostics")]
@@ -200,7 +198,6 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         time_zone_input: init.time_zone_input,
         studies: init.studies,
         study_retry: StudyRetryTimer::default(),
-        study_editor: None,
         indicator_settings_dialog: None,
         chrome_focus: init.chrome_focus,
         provider: init.startup.provider,
@@ -246,13 +243,6 @@ fn restore_price_alerts(
             .try_replace_price_alerts(runtime_price_alerts(&alerts))
             .is_ok();
     AlertsController::restore(alerts, installed)
-}
-
-fn chart_bridge_label(chart: Option<&Entity<AerisChartView>>, cx: &App) -> String {
-    chart.map_or_else(
-        || "bridge awaiting snapshot".to_string(),
-        |chart| bridge_status(chart.read(cx).replay_bridge_metrics()),
-    )
 }
 
 /// Only a provider calendar that positively reports the product's session as closed stops the
@@ -642,7 +632,6 @@ impl WorkspaceSurface {
             startup_state.product.as_ref(),
             cx,
         );
-        let bridge_label = chart_bridge_label(startup_state.chart.as_ref(), cx);
         let order_queues_offered = super::provider_order_queues_available(startup_state.provider);
         let order_book = cx.new(move |cx| {
             let mut order_book = ReadOnlyOrderBookView::new(theme);
@@ -671,7 +660,6 @@ impl WorkspaceSurface {
             symbol_entry,
             studies,
             alerts,
-            bridge_label,
             order_book,
             context_panel,
             chart_time_zone,
@@ -2845,7 +2833,9 @@ impl WorkspaceSurface {
             }
             apply => {
                 self.apply_trade_tape_to_chart(apply, cx);
-                cx.notify();
+                if self.chrome.side_panels().contains(SidePanel::TimeSales) {
+                    cx.notify();
+                }
             }
         }
     }
@@ -3093,19 +3083,11 @@ impl WorkspaceSurface {
         match runtime_study_registration(persisted, series, self.studies.active()) {
             Ok(registration) => Ok(registration),
             Err(error) => {
-                let telemetry_sink = self.study_editor.as_ref().and_then(|ed| {
-                    (ed.selected_id.as_deref() == Some(persisted.identifier.as_str()))
-                        .then(|| ed.telemetry_sink.clone())
-                });
                 if !persisted.identifier.starts_with("builtin.")
                     && let Ok(root) = aeris_platform_runtime::active_data_root()
                     && let Ok(registration) =
                         super::study_editor_store::StudyProjectStore::new(root.path())
-                            .restore_wasm_study_registration_with_telemetry(
-                                persisted,
-                                series,
-                                telemetry_sink,
-                            )
+                            .restore_wasm_study_registration_with_telemetry(persisted, series, None)
                 {
                     return Ok(registration);
                 }
@@ -3326,12 +3308,6 @@ impl WorkspaceSurface {
         if state.persist_on_registration {
             self.persistence.mark_dirty();
         }
-        if let Some(dialog) = self.study_editor.as_mut()
-            && dialog.selected_id.as_deref() == Some(state.persisted.identifier.as_str())
-        {
-            dialog.status_message =
-                Some(format!("Live on chart: `{}`", state.persisted.identifier));
-        }
         if let Some(chart) = &self.chart {
             chart.update(cx, |chart, chart_cx| {
                 if chart.set_study_visible(study_id.get(), state.persisted.visible) {
@@ -3357,12 +3333,6 @@ impl WorkspaceSurface {
             "Aeris study registration failed for {}: {message}",
             state.persisted.identifier
         );
-        if let Some(dialog) = self.study_editor.as_mut()
-            && dialog.selected_id.as_deref() == Some(state.persisted.identifier.as_str())
-        {
-            dialog.status_message = Some(format!("Chart rejected study: {message}"));
-            dialog.console_open = true;
-        }
         if state.persist_on_registration {
             self.persistence.mark_dirty();
         }
@@ -3423,9 +3393,6 @@ impl WorkspaceSurface {
                 self.studies.record_output(snapshot);
             }
             self.apply_study_output(snapshot, cx);
-            if self.study_editor.is_some() {
-                self.sync_strategy_tester_charts(true, cx);
-            }
         }
     }
 
@@ -3701,9 +3668,8 @@ impl WorkspaceSurface {
             aeris_platform_runtime::active_data_root()
                 .ok()
                 .and_then(|root| {
-                    let (lib, _) =
-                        super::study_editor_store::StudyProjectStore::new(root.path())
-                            .load_library();
+                    let (lib, _) = super::study_editor_store::StudyProjectStore::new(root.path())
+                        .load_library();
                     lib.get(&overlay.study_identifier).map(|proj| {
                         let source = proj.last_good_source.as_deref().unwrap_or(&proj.source);
                         super::study_editor_store::parse_study_source_spec(
@@ -3717,7 +3683,11 @@ impl WorkspaceSurface {
         };
         let candle_pane = retained_output
             .map(|snap| chart_study_pane(snap.output.pane))
-            .or_else(|| fallback_spec.as_ref().map(|spec| chart_study_pane(spec.pane)))
+            .or_else(|| {
+                fallback_spec
+                    .as_ref()
+                    .map(|spec| chart_study_pane(spec.pane))
+            })
             .unwrap_or(aeris_chart_integration::ChartStudyPaneTarget::Price);
         let candle_scale = retained_output.map_or(
             aeris_chart_integration::ChartStudyScaleTarget::Primary,
@@ -4446,22 +4416,13 @@ impl WorkspaceSurface {
     }
 
     fn reconcile_bridge_presentation(&mut self, cx: &mut Context<Self>) {
-        let status = self.chart.as_ref().map_or_else(
-            || "bridge awaiting snapshot".to_string(),
-            |chart| {
-                let metrics = chart.read(cx).replay_bridge_metrics();
-                let reconciled =
-                    reconciled_bridge_state(self.chart_state, metrics.recovery_pending);
-                if reconciled != self.chart_state {
-                    self.chart_state = reconciled;
-                    cx.notify();
-                }
-                bridge_status(metrics)
-            },
-        );
-        if self.bridge_label != status {
-            self.bridge_label = status;
-            cx.notify();
+        if let Some(chart) = &self.chart {
+            let metrics = chart.read(cx).replay_bridge_metrics();
+            let reconciled = reconciled_bridge_state(self.chart_state, metrics.recovery_pending);
+            if reconciled != self.chart_state {
+                self.chart_state = reconciled;
+                cx.notify();
+            }
         }
         let loading = self.chart_state == ChartState::Loading;
         if let Some(chart) = &self.chart {
@@ -4549,18 +4510,6 @@ impl WorkspaceSurface {
         });
         if let Some(chart) = &self.chart {
             chart.update(cx, |chart, chart_cx| {
-                chart.set_theme(*theme);
-                chart_cx.notify();
-            });
-        }
-        if let Some(editor) = &self.study_editor {
-            let eq = editor.strategy_equity_chart.clone();
-            let dd = editor.strategy_drawdown_chart.clone();
-            eq.update(cx, |chart, chart_cx| {
-                chart.set_theme(*theme);
-                chart_cx.notify();
-            });
-            dd.update(cx, |chart, chart_cx| {
                 chart.set_theme(*theme);
                 chart_cx.notify();
             });
@@ -4982,9 +4931,6 @@ impl WorkspaceSurface {
         let spec =
             super::study_editor_store::parse_study_source_spec(&source, &project.manifest.name);
         let source_sha = super::study_editor_store::source_sha256_hex(&source);
-        let telemetry_sink = self.study_editor.as_ref().and_then(|ed| {
-            (ed.selected_id.as_deref() == Some(identifier)).then(|| ed.telemetry_sink.clone())
-        });
 
         if project.manifest.last_good_source_sha256.as_deref() == Some(source_sha.as_str())
             && let Ok(Some(wasm_bytes)) = store.load_last_good_wasm(identifier)
@@ -4993,14 +4939,9 @@ impl WorkspaceSurface {
                 aeris_study_sdk::sandbox::StudySandboxLimits::default(),
             )
         {
-            self.attach_compiled_wasm_study_to_chart(
-                identifier,
-                revision,
-                &spec,
-                compiled,
-                telemetry_sink,
-                cx,
-            );
+            drop(self.attach_compiled_wasm_study_to_chart(
+                identifier, revision, &spec, compiled, None, cx,
+            ));
             return true;
         }
 
@@ -5027,14 +4968,14 @@ impl WorkspaceSurface {
                             &artifact.wasm_bytes,
                         ));
                     }
-                    app.attach_compiled_wasm_study_to_chart(
+                    drop(app.attach_compiled_wasm_study_to_chart(
                         &id_owned,
                         revision,
                         &spec,
                         artifact.compiled,
-                        telemetry_sink,
+                        None,
                         app_cx,
-                    );
+                    ));
                 } else {
                     Self::post_indicator_failure(
                         "user_script",
@@ -5117,16 +5058,25 @@ impl WorkspaceSurface {
     #[allow(clippy::too_many_lines)]
     pub(super) fn sync_open_interest(&mut self, cx: &mut Context<Self>) {
         const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-        let active_study_needs_oi = aeris_platform_runtime::active_data_root().is_ok_and(|root| {
-            let store = super::study_editor_store::StudyProjectStore::new(root.path());
-            let (library, _) = store.load_library();
-            self.studies.active().iter().any(|active| {
-                library.get(&active.persisted.identifier).is_some_and(|p| {
-                    super::study_editor_store::parse_study_source_spec(&p.source, &p.manifest.name)
+        let has_custom_study = self
+            .studies
+            .active()
+            .iter()
+            .any(|active| !active.persisted.identifier.starts_with("builtin."));
+        let active_study_needs_oi = has_custom_study
+            && aeris_platform_runtime::active_data_root().is_ok_and(|root| {
+                let store = super::study_editor_store::StudyProjectStore::new(root.path());
+                let (library, _) = store.load_library();
+                self.studies.active().iter().any(|active| {
+                    library.get(&active.persisted.identifier).is_some_and(|p| {
+                        super::study_editor_store::parse_study_source_spec(
+                            &p.source,
+                            &p.manifest.name,
+                        )
                         .requires_open_interest
+                    })
                 })
-            })
-        });
+            });
         let enabled = self
             .chart
             .as_ref()
@@ -5528,14 +5478,16 @@ impl WorkspaceSurface {
         if self.chart_pane_controller.chart_needs_replacement() {
             return;
         }
+        let Some(chart) = self.chart.as_ref() else {
+            return;
+        };
+        if !chart.read(cx).follows_order_flow_trades() {
+            return;
+        }
         let Some((trades, change)) = self.order_flow.chart_trades(apply) else {
             return;
         };
-        let (Some(chart), Some(product), Some(tape)) = (
-            self.chart.as_ref(),
-            self.product.as_ref(),
-            self.order_flow.tape(),
-        ) else {
+        let (Some(product), Some(tape)) = (self.product.as_ref(), self.order_flow.tape()) else {
             return;
         };
         let price_divisor = 10_f64.powi(i32::from(tape.price_scale));
@@ -5580,7 +5532,7 @@ impl WorkspaceSurface {
                 &trades,
                 change,
             );
-            if result.is_ok() {
+            if result.is_ok() && chart.order_flow_presentation_requested() {
                 chart_cx.notify();
             }
             result
@@ -6900,212 +6852,12 @@ impl WorkspaceSurface {
         }
     }
 
-    pub(super) fn open_study_editor_dialog(
-        &mut self,
-        data_root: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.study_editor.is_none() {
-            let theme = self.theme;
-            self.study_editor = Some(StudyEditorDialogState::open(data_root, &theme, window, cx));
-        }
-        cx.notify();
-    }
-
-    pub(super) fn open_study_editor_for_project(
-        &mut self,
-        identifier: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Ok(root) = aeris_platform_runtime::active_data_root() else {
-            return;
-        };
-        let theme = self.theme;
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.select_project(identifier.to_string(), window, cx);
-        } else {
-            self.study_editor = Some(StudyEditorDialogState::open_for_project(
-                root.path(),
-                Some(identifier),
-                &theme,
-                window,
-                cx,
-            ));
-        }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_study_editor_panel(
-        &mut self,
-        data_root: &std::path::Path,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.study_editor.is_some() {
-            self.study_editor = None;
-        } else {
-            let theme = self.theme;
-            self.study_editor = Some(StudyEditorDialogState::open(data_root, &theme, window, cx));
-        }
-        cx.notify();
-    }
-
-    pub(super) fn close_study_editor_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.study_editor.take().is_some() {
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_dock(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.dock = match editor.dock {
-                StudyEditorDock::Right => StudyEditorDock::Bottom,
-                StudyEditorDock::Bottom => StudyEditorDock::Right,
-            };
-            editor.popover = StudyEditorPopover::None;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_expanded(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            match editor.dock {
-                StudyEditorDock::Right => {
-                    editor.maximized = !editor.maximized;
-                }
-                StudyEditorDock::Bottom => {
-                    editor.height = if editor.height >= 480.0 { 340.0 } else { 540.0 };
-                }
-            }
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_minimap(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.minimap = !editor.minimap;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn set_study_editor_width(&mut self, width: f32, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.maximized = false;
-            let clamped = width.clamp(380.0, 1400.0);
-            if (editor.width - clamped).abs() >= 1.0 {
-                editor.width = clamped;
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn set_study_editor_height(&mut self, height: f32, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            let clamped = height.clamp(220.0, 640.0);
-            if (editor.height - clamped).abs() >= 1.0 {
-                editor.height = clamped;
-                cx.notify();
-            }
-        }
-    }
-
-    pub(super) fn toggle_study_editor_popover(
-        &mut self,
-        target: StudyEditorPopover,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.popover = if editor.popover == target {
-                StudyEditorPopover::None
-            } else {
-                target
-            };
-            cx.notify();
-        }
-    }
-
     pub(super) fn set_indicator_menu_section(
         &mut self,
         section: super::pane_chrome_state::IndicatorMenuSection,
         cx: &mut Context<Self>,
     ) {
         if self.chrome.set_indicator_section(section) {
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_find(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.find_open = !editor.find_open;
-            editor.popover = StudyEditorPopover::None;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn close_study_editor_find(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.find_open = false;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_snippets(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.snippets_open = !editor.snippets_open;
-            editor.popover = StudyEditorPopover::None;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn close_study_editor_snippets(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.snippets_open = false;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_console(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            if editor.console_open
-                && editor.bottom_tab == super::study_editor_dialog::StudyEditorBottomTab::Console
-            {
-                editor.console_open = false;
-            } else {
-                editor.bottom_tab = super::study_editor_dialog::StudyEditorBottomTab::Console;
-                editor.console_open = true;
-            }
-            editor.popover = StudyEditorPopover::None;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_strategy_tester(&mut self, cx: &mut Context<Self>) {
-        self.sync_strategy_tester_charts(false, cx);
-        if let Some(editor) = self.study_editor.as_mut() {
-            if editor.console_open
-                && editor.bottom_tab
-                    == super::study_editor_dialog::StudyEditorBottomTab::StrategyTester
-            {
-                editor.console_open = false;
-            } else {
-                editor.bottom_tab =
-                    super::study_editor_dialog::StudyEditorBottomTab::StrategyTester;
-                editor.console_open = true;
-            }
-            editor.popover = StudyEditorPopover::None;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn set_strategy_tester_subtab(
-        &mut self,
-        subtab: super::strategy_tester_panel::StrategyTesterSubtab,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.strategy_subtab = subtab;
             cx.notify();
         }
     }
@@ -7124,294 +6876,6 @@ impl WorkspaceSurface {
         }
     }
 
-    pub(super) fn sync_strategy_tester_charts(
-        &mut self,
-        auto_open: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let theme = self.theme;
-        let (report, eq_chart, dd_chart, changed) = {
-            let Some(editor) = self.study_editor.as_mut() else {
-                return;
-            };
-            let report = editor
-                .telemetry_sink
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-                .or_else(|| editor.preview_telemetry.clone())
-                .and_then(|t| t.strategy_report);
-            let Some(report) = report else {
-                return;
-            };
-            let key = super::strategy_tester_panel::StrategyReportKey::of(&report);
-            let changed = editor.strategy_report_key != Some(key);
-            if changed {
-                editor.strategy_report_key = Some(key);
-            }
-            if auto_open && editor.diagnostics.is_empty() {
-                editor.bottom_tab =
-                    super::study_editor_dialog::StudyEditorBottomTab::StrategyTester;
-                editor.console_open = true;
-            }
-            (
-                report,
-                editor.strategy_equity_chart.clone(),
-                editor.strategy_drawdown_chart.clone(),
-                changed,
-            )
-        };
-        if changed {
-            let (eq_spec, dd_spec) =
-                super::strategy_tester_panel::build_equity_and_drawdown_specs(&report, &theme);
-            eq_chart.update(cx, |chart, chart_cx| {
-                chart.set_data(&eq_spec, theme);
-                chart_cx.notify();
-            });
-            dd_chart.update(cx, |chart, chart_cx| {
-                chart.set_data(&dd_spec, theme);
-                chart_cx.notify();
-            });
-        }
-    }
-
-    pub(super) fn close_study_editor_console(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.console_open = false;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn clear_study_editor_console(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.diagnostics.clear();
-            editor.preview_telemetry = None;
-            editor.status_message = None;
-            if let Ok(mut guard) = editor.telemetry_sink.lock() {
-                *guard = None;
-            }
-            cx.notify();
-        }
-    }
-
-    pub(super) fn copy_study_editor_console(&mut self, cx: &mut Context<Self>) {
-        let Some(editor) = self.study_editor.as_mut() else {
-            return;
-        };
-        let mut lines: Vec<String> = Vec::new();
-        if let Some(busy) = &editor.busy_label {
-            lines.push(busy.clone());
-        } else if let Some(status) = &editor.status_message {
-            lines.push(status.clone());
-        }
-        let active_telemetry = editor
-            .telemetry_sink
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .or_else(|| editor.preview_telemetry.clone());
-        if let Some(telemetry) = &active_telemetry {
-            #[allow(clippy::cast_precision_loss)]
-            let elapsed_ms = (telemetry.elapsed_micros as f64) / 1000.0;
-            lines.push(format!(
-                "Profile: {elapsed_ms:.2} ms · fuel {}/{} · {} bars · {} scene objs · {} alert(s)",
-                telemetry.fuel_consumed,
-                telemetry.fuel_limit,
-                telemetry.bar_count,
-                telemetry.scene_object_count,
-                telemetry.alert_count,
-            ));
-            for entry in &telemetry.logs {
-                let tag = match entry.level {
-                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Info => "INFO",
-                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Warn => "WARN",
-                    aeris_study_sdk::wasm_runtime::WasmStudyLogLevel::Error => "ERR",
-                };
-                lines.push(format!("[{tag}] {}", entry.message));
-            }
-        }
-        for diag in &editor.diagnostics {
-            let code = diag.code.as_deref().unwrap_or("STUDY");
-            lines.push(format!(
-                "{}:{} [{code}] {}",
-                diag.line, diag.column, diag.message
-            ));
-        }
-        if !lines.is_empty() {
-            let count = lines.len();
-            cx.write_to_clipboard(gpui::ClipboardItem::new_string(lines.join("\n")));
-            editor.status_message = Some(format!("Copied {count} console line(s) to clipboard"));
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_line_numbers(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.line_numbers = !editor.line_numbers;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_study_editor_word_wrap(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.word_wrap = !editor.word_wrap;
-            let wrap = editor.word_wrap;
-            editor.source_input.update(cx, |input, input_cx| {
-                input.set_soft_wrap(wrap, window, input_cx);
-            });
-            cx.notify();
-        }
-    }
-
-    pub(super) fn set_study_editor_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
-        if let Some(editor) = self.study_editor.as_mut() {
-            editor.font_size = size.clamp(11.0, 16.0);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn select_study_editor_project(
-        &mut self,
-        identifier: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.select_project(identifier, window, cx);
-            dialog.popover = StudyEditorPopover::None;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn create_study_editor_project(
-        &mut self,
-        template: aeris_study_sdk::project::StudyProjectTemplate,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.create_from_template(template, window, cx);
-            dialog.popover = StudyEditorPopover::None;
-            cx.notify();
-        }
-    }
-
-    pub(super) fn validate_and_save_study_editor_project(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.start_build_and_save(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn revert_study_editor_project(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.revert_to_last_good(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn delete_study_editor_project(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.delete_selected(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn duplicate_study_editor_project(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.duplicate_selected(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn export_study_editor_bundle(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.export_selected_bundle(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn import_study_editor_bundle(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.import_bundle_from_clipboard(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn run_study_editor_preview_test(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.start_preview_test(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn format_study_editor_source(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.format_current_source(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn save_study_editor_snapshot(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.save_current_snapshot(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn restore_study_editor_snapshot(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.restore_latest_snapshot(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn add_study_editor_project_to_chart(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.start_build_for_chart(cx);
-            cx.notify();
-        }
-    }
-
     #[allow(clippy::too_many_lines)]
     pub(super) fn attach_compiled_wasm_study_to_chart(
         &mut self,
@@ -7421,7 +6885,7 @@ impl WorkspaceSurface {
         compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
         telemetry_sink: Option<aeris_study_sdk::wasm_runtime::WasmStudyTelemetrySink>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> String {
         let status = match self.current_runtime_series() {
             Err(error) => format!("Chart not ready: {error}"),
             Ok(series) => {
@@ -7558,67 +7022,8 @@ impl WorkspaceSurface {
                 }
             }
         };
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.status_message = Some(status);
-        }
         cx.notify();
-    }
-
-    pub(super) fn insert_study_editor_snippet(
-        &mut self,
-        snippet: &'static str,
-        doc: &'static str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.insert_snippet(snippet, doc, window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn find_in_study_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.find_next_in_source(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn jump_to_study_editor_diagnostic(
-        &mut self,
-        line: u32,
-        column: u32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.jump_to_diagnostic(line, column, window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn install_study_editor_rust_dev_pack(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.start_install_rust_dev_pack(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn install_study_editor_dev_pack_target(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.start_install_dev_pack_target(cx);
-            cx.notify();
-        }
-    }
-
-    pub(super) fn clean_study_editor_cache(&mut self, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.study_editor.as_mut() {
-            dialog.popover = StudyEditorPopover::None;
-            dialog.start_clean_dev_pack_cache(cx);
-            cx.notify();
-        }
+        status
     }
 
     pub(super) fn close_study_settings_dialog(&mut self, cx: &mut Context<Self>) {

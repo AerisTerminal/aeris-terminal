@@ -22,6 +22,7 @@ pub(super) enum NoticeSeverity {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum NoticeTone {
+    Positive,
     Info,
     Warning,
     Loss,

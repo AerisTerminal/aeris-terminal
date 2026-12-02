@@ -298,6 +298,12 @@ impl WorkspaceSurface {
             .try_replace_price_alerts(runtime_price_alerts(&next))
             .is_err()
         {
+            replace_chart_price_alert_lines(
+                self.chart.as_ref(),
+                self.alerts.alerts(),
+                self.product.as_ref(),
+                cx,
+            );
             Self::post_price_alert_action_notice(tr!(drawing::ALERT_NOT_REMOVED), cx);
             return;
         }
