@@ -134,7 +134,9 @@ pub(in crate::desktop) fn restored_chart_axis(
     ChartAxisAppearance {
         border_color: restored_theme_color(&appearance.axis_border_color),
         text_color: restored_theme_color(&appearance.axis_text_color),
-        border_visible: appearance.axis_borders_visible.unwrap_or(true),
+        border_visible: appearance
+            .axis_borders_visible
+            .unwrap_or(ChartAxisAppearance::default().border_visible),
     }
 }
 

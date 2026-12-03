@@ -7305,10 +7305,10 @@ fn chart_appearance_persists_theme_provenance_and_migrates_flattened_defaults() 
     let axis = ChartAxisAppearance {
         border_color: ChartAppearanceColor::Custom("#475569".to_string()),
         text_color: ChartAppearanceColor::Theme,
-        border_visible: false,
+        border_visible: true,
     };
     let persisted = persisted_chart_appearance(&appearance, &axis);
-    assert_eq!(persisted.axis_borders_visible, Some(false));
+    assert_eq!(persisted.axis_borders_visible, Some(true));
     assert_eq!(
         (
             persisted.axis_border_color.as_str(),
@@ -7350,8 +7350,8 @@ fn chart_appearance_persists_theme_provenance_and_migrates_flattened_defaults() 
         ChartAppearanceColor::Custom("#abcdef".to_string())
     );
 
-    // Axis colors were never flattened; an empty stored axis color follows the theme, and a
-    // layout saved before the border choice existed keeps painting the borders.
+    // Axis colors were never flattened; an empty stored axis color follows the theme, and an
+    // unset border choice follows the current default (hidden).
     let mut cleared_axis = migrated.clone();
     cleared_axis.axis_border_color.clear();
     cleared_axis.axis_text_color.clear();

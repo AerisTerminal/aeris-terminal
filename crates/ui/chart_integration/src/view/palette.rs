@@ -91,7 +91,7 @@ impl Default for ChartAxisAppearance {
         Self {
             border_color: AppearanceColor::Theme,
             text_color: AppearanceColor::Theme,
-            border_visible: true,
+            border_visible: false,
         }
     }
 }

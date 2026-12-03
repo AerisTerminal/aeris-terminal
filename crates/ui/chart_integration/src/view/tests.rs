@@ -6975,10 +6975,12 @@ fn axis_colors_survive_theme_switches_and_canvas_edits_until_reset() {
         chart.engine.options.get().time_scale.border_color,
         defaults.axis_border
     );
+    assert!(!chart.engine.options.get().time_scale.border_visible);
+    assert!(!chart.engine.options.get().right_price_scale.border_visible);
     let axis = ChartAxisAppearance {
         border_color: custom_color("#112233"),
         text_color: custom_color("#445566"),
-        border_visible: false,
+        border_visible: true,
     };
     let revision = chart.user_state_revision();
     assert!(chart.set_axis_appearance(&axis));
@@ -6990,9 +6992,9 @@ fn axis_colors_survive_theme_switches_and_canvas_edits_until_reset() {
         assert_eq!(options.left_price_scale.border_color, "#112233");
         assert_eq!(options.right_price_scale.border_color, "#112233");
         assert_eq!(options.time_scale.border_color, "#112233");
-        assert!(!options.left_price_scale.border_visible);
-        assert!(!options.right_price_scale.border_visible);
-        assert!(!options.time_scale.border_visible);
+        assert!(options.left_price_scale.border_visible);
+        assert!(options.right_price_scale.border_visible);
+        assert!(options.time_scale.border_visible);
         assert_eq!(
             chart.engine.panes[0]
                 .price_scale
@@ -7031,8 +7033,8 @@ fn axis_colors_survive_theme_switches_and_canvas_edits_until_reset() {
         aeris_design_system::platform_font_stack()
     );
     assert_eq!(options.time_scale.border_color, defaults.axis_border);
-    assert!(options.time_scale.border_visible);
-    assert!(options.right_price_scale.border_visible);
+    assert!(!options.time_scale.border_visible);
+    assert!(!options.right_price_scale.border_visible);
     assert_eq!(
         chart.engine.panes[0]
             .price_scale

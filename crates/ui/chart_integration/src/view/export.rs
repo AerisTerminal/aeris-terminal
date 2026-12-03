@@ -565,6 +565,7 @@ mod tests {
                 &[10.5, 11.5, 12.5],
             )
             .expect("main series accepts candles");
+        chart.engine.fit_content();
         chart
             .engine
             .recompute_layout_with_measure(true, |_, _| 100.0, |_, _| 100.0);
