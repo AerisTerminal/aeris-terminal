@@ -293,7 +293,13 @@ impl AerisChartView {
                 trailing_series: &trailing,
             })
             .into_iter()
-            .filter_map(|row| legend_row(row, self.volume.as_ref().map(|volume| volume.columns)))
+            .filter_map(|row| {
+                legend_row(
+                    row,
+                    self.volume.as_ref().map(|volume| volume.columns),
+                    &self.study_update_badges,
+                )
+            })
             .collect::<Vec<_>>();
         if self.chart_type == ChartType::Footprint
             && !self.has_footprint_bars()
@@ -304,11 +310,15 @@ impl AerisChartView {
                 color: None,
             }];
         }
+        self.append_overlay_legend_rows(&mut rows);
+        rows
+    }
+
+    fn append_overlay_legend_rows(&self, rows: &mut Vec<LegendRow>) {
         if let Some(visible) = self.volume_profile_visible() {
-            let item = LegendItem::VolumeProfile;
             insert_price_pane_legend_row(
-                &mut rows,
-                item,
+                rows,
+                LegendItem::VolumeProfile,
                 tr!(chart_ui::LEGEND_VOLUME_PROFILE),
                 visible,
                 false,
@@ -317,49 +327,58 @@ impl AerisChartView {
         // The row follows the durable settings rather than the drawn indicator, so a chart whose
         // tape is unavailable can still edit or remove it.
         if let Some(big_trades) = self.order_flow_settings.big_trades {
-            let item = LegendItem::BigTrades;
             insert_price_pane_legend_row(
-                &mut rows,
-                item,
+                rows,
+                LegendItem::BigTrades,
                 tr!(chart_ui::LEGEND_BIG_TRADES),
                 big_trades.visible,
                 true,
             );
         }
         if let Some(book) = self.order_flow_settings.order_book_depth {
-            let item = LegendItem::OrderBookDepth;
             insert_price_pane_legend_row(
-                &mut rows,
-                item,
+                rows,
+                LegendItem::OrderBookDepth,
                 tr!(chart_ui::LEGEND_ORDER_BOOK),
                 book.visible,
                 true,
             );
         }
         if let Some(heatmap) = self.order_flow_settings.depth_heatmap {
-            let item = LegendItem::DepthHeatmap;
-            let title = tr!(chart_ui::LEGEND_DEPTH_HEATMAP);
-            insert_price_pane_legend_row(&mut rows, item, title, heatmap.visible, false);
+            insert_price_pane_legend_row(
+                rows,
+                LegendItem::DepthHeatmap,
+                tr!(chart_ui::LEGEND_DEPTH_HEATMAP),
+                heatmap.visible,
+                false,
+            );
         }
         if let Some(oi) = self.order_flow_settings.open_interest
             && !self.has_open_interest_series()
         {
-            let item = LegendItem::OpenInterest;
-            let title = tr!(chart_ui::LEGEND_OPEN_INTEREST);
-            insert_price_pane_legend_row(&mut rows, item, title, oi.visible, true);
+            insert_price_pane_legend_row(
+                rows,
+                LegendItem::OpenInterest,
+                tr!(chart_ui::LEGEND_OPEN_INTEREST),
+                oi.visible,
+                true,
+            );
         }
         if let Some(liq) = self.order_flow_settings.liquidations
             && !self.has_liquidations_series()
         {
-            let item = LegendItem::Liquidations;
-            let title = tr!(chart_ui::LEGEND_LIQUIDATIONS);
-            insert_price_pane_legend_row(&mut rows, item, title, liq.visible, true);
+            insert_price_pane_legend_row(
+                rows,
+                LegendItem::Liquidations,
+                tr!(chart_ui::LEGEND_LIQUIDATIONS),
+                liq.visible,
+                true,
+            );
         }
         let session_profiles = self.session_profile_legend_rows().collect::<Vec<_>>();
         for (item, title, visible) in session_profiles {
-            insert_price_pane_legend_row(&mut rows, item, title, visible, true);
+            insert_price_pane_legend_row(rows, item, title, visible, true);
         }
-        rows
     }
     fn volume_profile_visible(&self) -> Option<bool> {
         self.volume_profile
@@ -744,6 +763,7 @@ impl AerisChartView {
 fn legend_row(
     row: aeris_charts_engine::FinancialLegendRow,
     volume_binding: Option<u32>,
+    update_badges: &std::collections::BTreeMap<u64, super::ChartStudyUpdateBadge>,
 ) -> Option<LegendRow> {
     let item = match row.identity {
         FinancialLegendIdentity::Primary => LegendItem::Asset,
@@ -769,6 +789,10 @@ fn legend_row(
             series_id: row.first_series_id,
         },
     };
+    let update_badge = match item {
+        LegendItem::Study { study_id, .. } => update_badges.get(&study_id).cloned(),
+        _ => None,
+    };
     Some(LegendRow {
         item,
         pane: row.pane,
@@ -785,6 +809,7 @@ fn legend_row(
         // Native indicator bindings other than volume have no host settings dialog yet.
         settings_available: item == LegendItem::Volume
             || (row.settings_available && !matches!(item, LegendItem::Indicator(_))),
+        update_badge,
     })
 }
 
@@ -850,6 +875,7 @@ fn insert_price_pane_legend_row(
             values: Vec::new(),
             visible,
             settings_available,
+            update_badge: None,
         },
     );
 }

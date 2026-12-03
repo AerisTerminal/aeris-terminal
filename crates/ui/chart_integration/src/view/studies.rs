@@ -59,6 +59,15 @@ fn format_compact_usd(value: f64) -> Option<String> {
     Some(formatted)
 }
 
+/// Update availability badge displayed as a green action button in a study's chart legend row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChartStudyUpdateBadge {
+    pub installed_version: u32,
+    pub latest_version: u32,
+    pub publisher_name: String,
+    pub updating: bool,
+}
+
 /// Host-chosen presentation of one external study, kept for outputs installed later.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct StudyStyle {
@@ -315,9 +324,38 @@ impl AerisChartView {
             .unwrap_or(DEFAULT_STUDY_LINE_WIDTH)
     }
 
+    #[must_use]
+    pub fn study_update_badge(&self, study_id: u64) -> Option<&ChartStudyUpdateBadge> {
+        self.study_update_badges.get(&study_id)
+    }
+
+    /// Sets or clears the green update button badge shown in `study_id`'s indicator legend row.
+    pub fn set_study_update_badge(
+        &mut self,
+        study_id: u64,
+        badge: Option<ChartStudyUpdateBadge>,
+    ) -> bool {
+        let changed = match badge {
+            Some(next) => {
+                if self.study_update_badges.get(&study_id) == Some(&next) {
+                    false
+                } else {
+                    self.study_update_badges.insert(study_id, next);
+                    true
+                }
+            }
+            None => self.study_update_badges.remove(&study_id).is_some(),
+        };
+        if changed {
+            self.invalidate_series_frame();
+        }
+        changed
+    }
+
     pub fn remove_study_outputs(&mut self, study_ids: &[u64]) -> bool {
         for study_id in study_ids {
             self.study_styles.remove(study_id);
+            self.study_update_badges.remove(study_id);
         }
         self.study_default_colors
             .retain(|(study_id, _), _| !study_ids.contains(study_id));

@@ -99,6 +99,7 @@ pub(super) struct LegendRow {
     pub(super) values: Vec<LegendValue>,
     pub(super) visible: bool,
     pub(super) settings_available: bool,
+    pub(super) update_badge: Option<super::ChartStudyUpdateBadge>,
 }
 
 /// A readout without its own series color reads neutral. The symbol's OHLC never takes the bar
@@ -123,6 +124,8 @@ pub(super) struct LegendPalette {
     pub(super) muted: Rgba,
     pub(super) hover: Rgba,
     pub(super) danger: Rgba,
+    pub(super) bullish: Rgba,
+    pub(super) bullish_bg: Rgba,
     pub(super) surface: Rgba,
     pub(super) border: Rgba,
     pub(super) border_width: f32,
@@ -132,6 +135,7 @@ const LEGEND_VIEW_ICON: &str = "aeris/icons/ui/view.svg";
 const LEGEND_VIEW_OFF_ICON: &str = "aeris/icons/ui/view-off.svg";
 const LEGEND_SETTINGS_ICON: &str = "aeris/icons/ui/settings.svg";
 const LEGEND_REMOVE_ICON: &str = "aeris/icons/ui/close.svg";
+const LEGEND_UPDATE_ICON: &str = "aeris/icons/ui/refresh.svg";
 const LEGEND_LOADING_ICON: &str = "aeris/icons/ui/loader.svg";
 const LEGEND_COLLAPSE_DOWN_ICON: &str = "aeris/icons/ui/chevron-down.svg";
 const LEGEND_COLLAPSE_UP_ICON: &str = "aeris/icons/ui/chevron-up.svg";
@@ -152,6 +156,11 @@ pub(super) fn legend_palette(theme: &AerisTheme) -> LegendPalette {
         muted: gpui_theme_color(colors.text_secondary),
         hover: gpui_theme_color(colors.hover_bg),
         danger: gpui_theme_color(colors.danger),
+        bullish: gpui_theme_color(colors.bullish),
+        bullish_bg: Rgba {
+            a: 0.16,
+            ..gpui_theme_color(colors.bullish)
+        },
         surface: gpui_theme_color(colors.surface),
         border: gpui_theme_color(colors.border_secondary),
         border_width: theme.dimensions.border_width,
@@ -600,8 +609,11 @@ fn legend_row_controls(
         .h(px(LEGEND_ROW_HEIGHT))
         .flex()
         .items_center()
-        .gap_1()
-        .child(visibility);
+        .gap_1();
+    if let Some(badge) = row.update_badge.as_ref() {
+        controls = controls.child(legend_update_control(chart, row.item, badge, palette));
+    }
+    controls = controls.child(visibility);
     if row.settings_available && row.item.settings_request().is_some() {
         controls = controls.child(
             legend_control(chart, row.item, LegendControl::Settings, palette).when(
@@ -663,6 +675,85 @@ pub(super) enum LegendControl {
     Visibility(bool),
     Settings,
     Remove,
+    Update,
+}
+
+fn legend_update_control(
+    chart: &Entity<AerisChartView>,
+    item: LegendItem,
+    badge: &super::ChartStudyUpdateBadge,
+    palette: LegendPalette,
+) -> gpui::Stateful<gpui::Div> {
+    let action_chart = chart.clone();
+    let updating = badge.updating;
+    let label = if updating {
+        format!("Updating to v{}…", badge.latest_version)
+    } else {
+        format!(
+            "Update to v{} (by {})",
+            badge.latest_version, badge.publisher_name
+        )
+    };
+    let icon = svg()
+        .path(LEGEND_UPDATE_ICON)
+        .size(px(12.0))
+        .flex_none()
+        .text_color(palette.bullish);
+    let glyph: AnyElement = if updating {
+        icon.with_animation(
+            ("chart_legend_updating", item.key()),
+            Animation::new(LEGEND_LOADING_PERIOD).repeat(),
+            |glyph, delta| glyph.with_transformation(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+    } else {
+        icon.into_any_element()
+    };
+    let version_tag = if updating {
+        format!("v{}…", badge.latest_version)
+    } else {
+        format!("v{}", badge.latest_version)
+    };
+    div()
+        .id(legend_control_element_id(item, LegendControl::Update))
+        .h(px(18.0))
+        .px_1p5()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded(px(4.0))
+        .bg(palette.bullish_bg)
+        .border(px(1.0))
+        .border_color(palette.bullish)
+        .text_color(palette.bullish)
+        .text_size(px(10.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .role(Role::Button)
+        .aria_label(label)
+        .hover(|style| {
+            style.bg(Rgba {
+                a: 0.28,
+                ..palette.bullish
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            if updating {
+                cx.stop_propagation();
+                return;
+            }
+            if let LegendItem::Study { study_id, .. } = item {
+                action_chart.update(cx, |_, chart_cx| {
+                    chart_cx.emit(ChartHostEvent::UpdateStudy(study_id));
+                    chart_cx.notify();
+                });
+            }
+            cx.stop_propagation();
+        })
+        .child(glyph)
+        .child(version_tag)
 }
 
 fn legend_control(
@@ -692,6 +783,7 @@ fn legend_control(
             LEGEND_REMOVE_ICON,
             palette.danger,
         ),
+        LegendControl::Update => ("Update indicator", LEGEND_UPDATE_ICON, palette.bullish),
     };
     div()
         .id(legend_control_element_id(item, control))
@@ -767,6 +859,7 @@ pub(super) fn legend_control_element_id(
         LegendControl::Visibility(_) => "chart_legend_visibility_control",
         LegendControl::Settings => "chart_legend_settings_control",
         LegendControl::Remove => "chart_legend_remove_control",
+        LegendControl::Update => "chart_legend_update_control",
     };
     (namespace, item.key())
 }

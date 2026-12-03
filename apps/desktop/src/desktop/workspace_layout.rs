@@ -651,6 +651,22 @@ pub(super) fn workspace_price_alert_dialog(
     })
 }
 
+/// The Rust toolchain warning dialog of whichever pane needs it to compile a community/cloud
+/// indicator or update.
+pub(super) fn workspace_cloud_toolchain_dialog(
+    workspace: &WorkspaceTab,
+    theme: &AerisTheme,
+    cx: &App,
+) -> Option<AnyElement> {
+    workspace.panes.iter().find_map(|pane| {
+        let surface = pane.surface.read(cx);
+        surface
+            .cloud_toolchain_prompt
+            .as_ref()
+            .map(|prompt| cloud_toolchain_dialog_layer(&pane.surface, prompt, theme))
+    })
+}
+
 /// Chart grid plus the panels docked below it (bar replay, then market context). Its left
 /// side faces a gap only beside the drawing toolbar, which it is then inset past; without
 /// the toolbar it meets the window's left edge.

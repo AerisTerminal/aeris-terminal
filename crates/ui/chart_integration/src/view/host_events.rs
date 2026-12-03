@@ -31,6 +31,8 @@ pub enum ChartHostEvent {
     Settings(ChartSettingsRequest),
     /// The user removed a runtime-managed study, by its runtime study identity.
     RemoveStudy(u64),
+    /// The user clicked the green update button on a cloud/community study legend row.
+    UpdateStudy(u64),
     /// Undo (`undo: true`) or redo reached an edit the host recorded through
     /// [`AerisChartView::record_host_edit`]; read it through [`AerisChartView::host_edit`].
     HostEdit { edit: HostEditId, undo: bool },

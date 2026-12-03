@@ -4955,6 +4955,47 @@ fn selecting_one_runtime_study_output_selects_the_complete_indicator() {
 }
 
 #[test]
+fn study_update_badge_propagates_to_legend_row_and_clears_on_removal() {
+    let mut chart = AerisChartView::empty();
+    let timestamps = [60_i64 * 1_000_000_000];
+    let values = [Some(42.0)];
+    let descriptor = ChartStudyOutputDescriptor {
+        title: "Community SMA",
+        legend_label: None,
+        plot: ChartStudyPlotKind::Line,
+        pane: ChartStudyPaneTarget::Price,
+        scale: ChartStudyScaleTarget::Primary,
+        settings_available: true,
+        threshold_region: None,
+        point_style: ChartStudyPointStyle::Uniform,
+        input_requirements: ChartStudyInputRequirements::NONE,
+    };
+    assert_eq!(
+        chart.install_study_output(77, 0, descriptor, 1, &timestamps, &values),
+        Ok(true)
+    );
+    let badge = ChartStudyUpdateBadge {
+        installed_version: 1,
+        latest_version: 2,
+        publisher_name: "Alice Trader".to_string(),
+        updating: false,
+    };
+    assert!(chart.set_study_update_badge(77, Some(badge.clone())));
+    assert!(!chart.set_study_update_badge(77, Some(badge.clone())));
+    assert_eq!(chart.study_update_badge(77), Some(&badge));
+
+    let row = chart
+        .legend_rows()
+        .into_iter()
+        .find(|row| matches!(row.item, LegendItem::Study { study_id: 77, .. }))
+        .expect("study row present");
+    assert_eq!(row.update_badge, Some(badge));
+
+    assert!(chart.remove_study_outputs(&[77]));
+    assert_eq!(chart.study_update_badge(77), None);
+}
+
+#[test]
 fn multi_output_study_legend_visibility_toggles_the_whole_study() {
     let mut chart = AerisChartView::empty();
     let timestamps = [60_i64 * 1_000_000_000];

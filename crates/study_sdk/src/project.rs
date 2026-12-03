@@ -71,6 +71,63 @@ pub enum StudyProjectCapability {
     StudyAlerts,
 }
 
+/// Visibility of a cloud-published Aeris script.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum CloudStudyVisibility {
+    #[default]
+    Private,
+    Public,
+}
+
+impl CloudStudyVisibility {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+
+    #[must_use]
+    pub fn from_str_id(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "public" => Some(Self::Public),
+            "private" => Some(Self::Private),
+            _ => None,
+        }
+    }
+}
+
+/// Cloud publication and upstream update tracking metadata for a published or installed script.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CloudStudyOrigin {
+    /// Immutable server-assigned cloud identifier (e.g. `sc_...`).
+    pub cloud_id: String,
+    /// Immutable Cognito subject (`sub`) of the original publisher.
+    pub publisher_id: String,
+    /// Immutable publisher display name issued from the publisher's verified account profile.
+    pub publisher_name: String,
+    /// Whether the script is publicly listed in Community Indicators or private to its publisher.
+    pub visibility: CloudStudyVisibility,
+    /// Monotonic published version currently installed locally (`>= 1`).
+    pub installed_version: u32,
+    /// Newest version reported by the cloud update checker, when newer than `installed_version`.
+    pub latest_known_version: Option<u32>,
+    /// Release notes / changelog for the latest known version.
+    pub latest_changelog: Option<String>,
+    /// Optional author description shown in the Community catalog and Publish dialog.
+    pub description: Option<String>,
+}
+
+impl CloudStudyOrigin {
+    /// Whether the cloud update checker has reported a version newer than `installed_version`.
+    #[must_use]
+    pub fn has_update(&self) -> bool {
+        self.latest_known_version
+            .is_some_and(|latest| latest > self.installed_version)
+    }
+}
+
 /// Versioned durable manifest for one user-authored Rust study project.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StudyProjectManifest {
@@ -97,6 +154,8 @@ pub struct StudyProjectManifest {
     pub last_good_source_sha256: Option<String>,
     /// SHA-256 hex digest of the last successfully admitted sandbox artifact, if any.
     pub last_good_artifact_sha256: Option<String>,
+    /// Optional cloud publication / community upstream metadata (`None` for purely local drafts).
+    pub cloud: Option<CloudStudyOrigin>,
 }
 
 /// Validation error for a user-authored study project manifest or source.
@@ -132,6 +191,7 @@ impl StudyProjectManifest {
             capabilities: BTreeSet::from([StudyProjectCapability::MarketBars]),
             last_good_source_sha256: None,
             last_good_artifact_sha256: None,
+            cloud: None,
         }
     }
 
@@ -531,6 +591,29 @@ impl StudyProjectLibrary {
             validate_study_source(last_good)?;
         }
         let key = project.manifest.identifier.clone();
+        self.projects.insert(key, project);
+        Ok(())
+    }
+
+    /// Replaces an existing project in place (or inserts it if absent and within capacity).
+    ///
+    /// # Errors
+    /// Returns an error if validation fails or inserting a new project would exceed capacity.
+    pub fn replace_loaded(
+        &mut self,
+        project: StudyProject,
+    ) -> Result<(), StudyProjectLibraryError> {
+        project.manifest.validate()?;
+        validate_study_source(&project.source)?;
+        if let Some(last_good) = &project.last_good_source {
+            validate_study_source(last_good)?;
+        }
+        let key = project.manifest.identifier.clone();
+        if !self.projects.contains_key(&key) && self.projects.len() >= MAXIMUM_USER_STUDY_PROJECTS {
+            return Err(StudyProjectLibraryError::LibraryFull {
+                maximum: MAXIMUM_USER_STUDY_PROJECTS,
+            });
+        }
         self.projects.insert(key, project);
         Ok(())
     }

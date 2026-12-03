@@ -82,6 +82,21 @@ fn highlighter_theme_key(theme: &AerisTheme) -> HighlighterThemeKey {
     )
 }
 
+pub(super) struct StudyPublishDialogState {
+    pub(super) project_id: String,
+    pub(super) existing_cloud_id: Option<String>,
+    pub(super) next_version: u32,
+    pub(super) publisher_name: String,
+    pub(super) signed_in: bool,
+    pub(super) name_input: Entity<InputState>,
+    pub(super) short_title_input: Entity<InputState>,
+    pub(super) description_input: Entity<InputState>,
+    pub(super) changelog_input: Entity<InputState>,
+    pub(super) visibility: aeris_study_sdk::CloudStudyVisibility,
+    pub(super) publishing: bool,
+    pub(super) error: Option<String>,
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(super) struct StudyEditorDialogState {
     pub(super) store: StudyProjectStore,
@@ -125,6 +140,7 @@ pub(super) struct StudyEditorDialogState {
     pub(super) probe_task: Option<gpui::Task<()>>,
     pub(super) telemetry_sink: WasmStudyTelemetrySink,
     pub(super) preview_telemetry: Option<WasmStudyTelemetry>,
+    pub(super) publish_dialog: Option<StudyPublishDialogState>,
 }
 
 const TEMPLATES: [(StudyProjectTemplate, &str); 5] = [
@@ -341,6 +357,7 @@ impl StudyEditorDialogState {
             probe_task: Some(probe_task),
             telemetry_sink: Arc::new(Mutex::new(None)),
             preview_telemetry: None,
+            publish_dialog: None,
         }
     }
 
@@ -1560,8 +1577,16 @@ fn editor_action_bar(
     let dismiss_scripts = app.clone();
     let add_chart = app.clone();
     let save = app.clone();
+    let publish = app.clone();
     let toggle_more = app.clone();
     let dismiss_more = app.clone();
+    let publish_label = selected_project
+        .and_then(|p| p.manifest.cloud.as_ref())
+        .map_or_else(
+            || "Publish".to_string(),
+            |cloud| format!("Publish v{}", cloud.installed_version.saturating_add(1)),
+        );
+    let publish_open = editor.publish_dialog.is_some();
 
     let script_trigger = div()
         .id("study_editor_script_menu_btn")
@@ -1661,6 +1686,23 @@ fn editor_action_bar(
                 .disabled(!has_selection || is_busy)
                 .on_click(move |_, _, cx| {
                     save.update(cx, TerminalApp::validate_and_save_study_editor_project);
+                }),
+        )
+        .child(
+            Button::new("study_editor_publish", theme)
+                .variant(if publish_open {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .button_size(ButtonSize::Default)
+                .icon(header_icon(HugeIcon::ArrowUp))
+                .label(publish_label)
+                .disabled(!has_selection || is_busy)
+                .on_click(move |_, window, cx| {
+                    publish.update(cx, |surface, surface_cx| {
+                        surface.open_study_editor_publish_dialog(window, surface_cx);
+                    });
                 }),
         )
         .child(div().flex_1())
@@ -2093,6 +2135,221 @@ fn dev_pack_setup_banner(
             )
             .into_any_element(),
     )
+}
+
+#[allow(clippy::too_many_lines)]
+fn publish_dialog_strip(
+    app: &Entity<TerminalApp>,
+    publish: &StudyPublishDialogState,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let colors = theme.colors;
+    let close_app = app.clone();
+    let pub_vis_app = app.clone();
+    let priv_vis_app = app.clone();
+    let submit_app = app.clone();
+    let is_public = publish.visibility == aeris_study_sdk::CloudStudyVisibility::Public;
+    let is_update = publish.existing_cloud_id.is_some();
+    let title = if is_update {
+        format!("Publish Update (v{})", publish.next_version)
+    } else {
+        "Publish to Aeris Cloud (v1)".to_string()
+    };
+    let submit_label = if publish.publishing {
+        format!("Publishing v{}…", publish.next_version)
+    } else if is_update {
+        format!("Publish v{}", publish.next_version)
+    } else {
+        "Publish v1".to_string()
+    };
+
+    let open_source_warning = div()
+        .px_2p5()
+        .py_2()
+        .rounded_md()
+        .bg(gpui_color(colors.warning).opacity(0.12))
+        .border_1()
+        .border_color(gpui_color(colors.warning).opacity(0.45))
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(gpui_color(colors.warning))
+                .child("Open-Source Notice"),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(gpui_color(colors.text_secondary))
+                .child(
+                    "Aeris servers only store raw .rs source and never run scripts. Anyone with access compiles this script locally on their machine and can inspect the full source code.",
+                ),
+        );
+
+    div()
+        .px_4()
+        .py_3()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .bg(gpui_color(colors.surface_secondary))
+        .border_b(platform_border_width(theme))
+        .border_color(gpui_color(colors.border))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui_color(colors.text_default))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(gpui_color(colors.text_muted))
+                                .child(format!("Publisher: {}", publish.publisher_name)),
+                        )
+                        .child(
+                            Button::new("study_publish_close", theme)
+                                .variant(ButtonVariant::Ghost)
+                                .button_size(ButtonSize::Sm)
+                                .icon(header_icon(HugeIcon::Close))
+                                .aria_label("Close publish dialog")
+                                .on_click(move |_, _, cx| {
+                                    close_app
+                                        .update(cx, TerminalApp::close_study_editor_publish_dialog);
+                                }),
+                        ),
+                ),
+        )
+        .child(open_source_warning)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(gpui_color(colors.text_secondary))
+                        .child("Visibility:"),
+                )
+                .child(
+                    Button::new("study_publish_vis_public", theme)
+                        .variant(if is_public {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .button_size(ButtonSize::Sm)
+                        .label("Public (Community)")
+                        .disabled(publish.publishing)
+                        .on_click(move |_, _, cx| {
+                            pub_vis_app.update(cx, |surface, surface_cx| {
+                                surface.set_study_publish_visibility(
+                                    aeris_study_sdk::CloudStudyVisibility::Public,
+                                    surface_cx,
+                                );
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("study_publish_vis_private", theme)
+                        .variant(if is_public {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Primary
+                        })
+                        .button_size(ButtonSize::Sm)
+                        .label("Private (My Account)")
+                        .disabled(publish.publishing)
+                        .on_click(move |_, _, cx| {
+                            priv_vis_app.update(cx, |surface, surface_cx| {
+                                surface.set_study_publish_visibility(
+                                    aeris_study_sdk::CloudStudyVisibility::Private,
+                                    surface_cx,
+                                );
+                            });
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(30.0))
+                        .child(Input::new(&publish.name_input).platform(theme).flex_1()),
+                )
+                .child(
+                    div().w(px(140.0)).h(px(30.0)).child(
+                        Input::new(&publish.short_title_input)
+                            .platform(theme)
+                            .flex_1(),
+                    ),
+                ),
+        )
+        .child(
+            div().h(px(30.0)).child(
+                Input::new(&publish.description_input)
+                    .platform(theme)
+                    .flex_1(),
+            ),
+        )
+        .child(
+            div().h(px(30.0)).child(
+                Input::new(&publish.changelog_input)
+                    .platform(theme)
+                    .flex_1(),
+            ),
+        )
+        .when_some(publish.error.as_ref(), |el, err| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(gpui_color(colors.danger))
+                    .child(err.clone()),
+            )
+        })
+        .when(!publish.signed_in, |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(gpui_color(colors.warning))
+                    .child("Sign in to your Aeris account to publish scripts to the cloud."),
+            )
+        })
+        .child(
+            div().flex().items_center().justify_end().gap_2().child(
+                Button::new("study_publish_submit", theme)
+                    .variant(ButtonVariant::Primary)
+                    .button_size(ButtonSize::Default)
+                    .icon(header_icon(HugeIcon::ArrowUp))
+                    .label(submit_label)
+                    .disabled(!publish.signed_in || publish.publishing)
+                    .on_click(move |_, _, cx| {
+                        submit_app.update(cx, TerminalApp::submit_study_editor_publish);
+                    }),
+            ),
+        )
+        .into_any_element()
 }
 
 fn find_strip(
@@ -2943,12 +3200,17 @@ pub(super) fn study_editor_docked_panel(
     };
 
     let setup_banner = dev_pack_setup_banner(app, editor, theme);
+    let publish_strip = editor
+        .publish_dialog
+        .as_ref()
+        .map(|publish| publish_dialog_strip(app, publish, theme));
     let minimap_source =
         (has_selection && editor.minimap).then(|| editor.source_input.read(cx).value().to_string());
     panel
         .child(editor_top_bar(app, editor, theme))
         .child(editor_action_bar(app, editor, theme, cx))
         .children(setup_banner)
+        .children(publish_strip)
         .when(editor.find_open, |el| {
             el.child(find_strip(app, editor, theme))
         })
@@ -3076,6 +3338,300 @@ impl TerminalApp {
             self.study_editor = Some(StudyEditorDialogState::open(&data_root, &theme, window, cx));
         }
         cx.notify();
+    }
+
+    pub(super) fn open_study_editor_publish_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let account_view = self.lifecycle.account_service().account_status();
+        let signed_in = matches!(
+            account_view.state,
+            aeris_account_runtime::AccountSessionState::Active
+        );
+        let publisher_name = if account_view.display_name.trim().is_empty() {
+            "Aeris Trader".to_string()
+        } else {
+            account_view.display_name.clone()
+        };
+        let Some(dialog) = self.study_editor.as_ref() else {
+            return;
+        };
+        if dialog.publish_dialog.is_some() {
+            if let Some(dialog) = self.study_editor.as_mut() {
+                dialog.publish_dialog = None;
+            }
+            cx.notify();
+            return;
+        }
+        let Some(project_id) = dialog.selected_id.clone() else {
+            return;
+        };
+        let Some(project) = dialog.library.get(&project_id).cloned() else {
+            return;
+        };
+        let source = dialog.source_input.read(cx).value().to_string();
+        let parsed =
+            super::study_editor_store::parse_study_source_spec(&source, &project.manifest.name);
+        let owned_cloud = project
+            .manifest
+            .cloud
+            .as_ref()
+            .filter(|cloud| signed_in && cloud.publisher_id == account_view.account_id);
+        let existing_cloud_id = owned_cloud.map(|c| c.cloud_id.clone());
+        let next_version = owned_cloud.map_or(1, |c| c.installed_version.saturating_add(1));
+        let initial_name = parsed
+            .declared_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| project.manifest.name.clone());
+        let initial_short = parsed
+            .short_title
+            .or_else(|| project.manifest.short_title.clone())
+            .unwrap_or_default();
+        let initial_desc = owned_cloud
+            .and_then(|c| c.description.clone())
+            .unwrap_or_default();
+        let initial_vis = owned_cloud.map_or(aeris_study_sdk::CloudStudyVisibility::Public, |c| {
+            c.visibility
+        });
+
+        let name_input =
+            cx.new(|input_cx| InputState::new(window, input_cx).placeholder("Script name"));
+        name_input.update(cx, |input, input_cx| {
+            input.set_value(initial_name, window, input_cx);
+        });
+        let short_title_input = cx.new(|input_cx| {
+            InputState::new(window, input_cx).placeholder("Short title (optional)")
+        });
+        short_title_input.update(cx, |input, input_cx| {
+            input.set_value(initial_short, window, input_cx);
+        });
+        let description_input = cx.new(|input_cx| {
+            InputState::new(window, input_cx)
+                .placeholder("Description (shown in Community catalog)")
+        });
+        description_input.update(cx, |input, input_cx| {
+            input.set_value(initial_desc, window, input_cx);
+        });
+        let changelog_placeholder = if existing_cloud_id.is_some() {
+            format!("Release notes for v{next_version}")
+        } else {
+            "Initial release notes (optional)".to_string()
+        };
+        let changelog_input =
+            cx.new(|input_cx| InputState::new(window, input_cx).placeholder(changelog_placeholder));
+
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            dialog.publish_dialog = Some(StudyPublishDialogState {
+                project_id,
+                existing_cloud_id,
+                next_version,
+                publisher_name,
+                signed_in,
+                name_input,
+                short_title_input,
+                description_input,
+                changelog_input,
+                visibility: initial_vis,
+                publishing: false,
+                error: None,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_study_editor_publish_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.publish_dialog = None;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_study_publish_visibility(
+        &mut self,
+        visibility: aeris_study_sdk::CloudStudyVisibility,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(publish) = self
+            .study_editor
+            .as_mut()
+            .and_then(|d| d.publish_dialog.as_mut())
+        {
+            publish.visibility = visibility;
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn submit_study_editor_publish(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.study_editor.as_mut() else {
+            return;
+        };
+        let Some(publish) = dialog.publish_dialog.as_mut() else {
+            return;
+        };
+        if !publish.signed_in || publish.publishing {
+            return;
+        }
+        let name = publish.name_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            publish.error = Some("Script name is required.".to_string());
+            cx.notify();
+            return;
+        }
+        let short_raw = publish
+            .short_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let short_title = (!short_raw.is_empty()).then_some(short_raw);
+        let description = publish
+            .description_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let changelog = publish.changelog_input.read(cx).value().trim().to_string();
+        let visibility = publish.visibility;
+        let project_id = publish.project_id.clone();
+        let existing_cloud_id = publish.existing_cloud_id.clone();
+        let expected_version = publish.next_version.saturating_sub(1);
+        let source = dialog.source_input.read(cx).value().to_string();
+        let capabilities = dialog.library.get(&project_id).map_or_else(
+            || vec!["market_bars".to_string()],
+            |p| super::study_editor_store::capabilities_as_wire_strings(&p.manifest.capabilities),
+        );
+        let store = dialog.store.clone();
+        let client = self.lifecycle.community_scripts().clone();
+
+        publish.publishing = true;
+        publish.error = None;
+        dialog.busy_label = Some(format!("Building & publishing `{name}`…"));
+        cx.notify();
+
+        cx.spawn(async move |app, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (spec, header_diags) =
+                        super::study_editor_store::parse_study_source_spec_with_diagnostics(
+                            &source,
+                            &name,
+                        );
+                    if !header_diags.is_empty() {
+                        return Err(format!(
+                            "Fix {} header diagnostic(s) before publishing.",
+                            header_diags.len()
+                        ));
+                    }
+                    // Verify clean local WASM build before uploading raw source.
+                    let artifact = compile_study_source_to_wasm_superseding(&source, Some(&store))
+                        .map_err(|diags| {
+                            format!(
+                                "Local build failed ({} diagnostic(s)); fix errors before publishing.",
+                                diags.len()
+                            )
+                        })?;
+                    drop(store.save_last_good_wasm(
+                        &project_id,
+                        &artifact.source_sha256,
+                        &artifact.toolchain_identity,
+                        &artifact.wasm_bytes,
+                    ));
+                    let kind = spec.kind.as_str().to_string();
+                    let summary = if let Some(cloud_id) = existing_cloud_id {
+                        client.publish_version(
+                            &cloud_id,
+                            &aeris_account_runtime::PublishVersionRequest {
+                                expected_version,
+                                name: name.clone(),
+                                short_title: short_title.clone(),
+                                description,
+                                kind,
+                                visibility: visibility.as_str().to_string(),
+                                sdk_compatibility_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
+                                script_version: spec.script_version,
+                                capabilities,
+                                tags: Vec::new(),
+                                changelog,
+                                source: source.clone(),
+                            },
+                        )?
+                    } else {
+                        client.publish_new(&aeris_account_runtime::PublishScriptRequest {
+                            name: name.clone(),
+                            short_title: short_title.clone(),
+                            description,
+                            kind,
+                            visibility: visibility.as_str().to_string(),
+                            sdk_compatibility_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
+                            script_version: spec.script_version,
+                            capabilities,
+                            tags: Vec::new(),
+                            changelog,
+                            source: source.clone(),
+                        })?
+                    };
+                    let updated_project = store.record_cloud_publish(&project_id, &summary)?;
+                    Ok::<_, String>((summary, updated_project))
+                })
+                .await;
+
+            drop(app.update(cx, |surface, surface_cx| {
+                match result {
+                    Ok((summary, updated_project)) => {
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.busy_label = None;
+                            dialog.publish_dialog = None;
+                            dialog.status_message = Some(format!(
+                                "Published `{}` v{} ({}) as {}",
+                                summary.name,
+                                summary.latest_version,
+                                summary.visibility,
+                                summary.publisher_name
+                            ));
+                            drop(dialog.library.replace_loaded(updated_project));
+                        }
+                        surface.refresh_active_surface_user_scripts(surface_cx);
+                        surface.post_study_editor_notice(notification_center::UserNotice {
+                            key: notification_center::NoticeKey {
+                                scope: 0,
+                                kind: "study_publish",
+                            },
+                            severity: notification_center::NoticeSeverity::Info,
+                            tone: notification_center::NoticeTone::Positive,
+                            source: notification_center::NoticeSource::Workspace,
+                            title: "Script published",
+                            detail: format!(
+                                "{} v{} ({}) published by {}.",
+                                summary.name,
+                                summary.latest_version,
+                                summary.visibility,
+                                summary.publisher_name
+                            ),
+                            action: None,
+                            lifetime: notification_center::NoticeLifetime::Timed(
+                                Duration::from_secs(5),
+                            ),
+                        });
+                    }
+                    Err(err) => {
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.busy_label = None;
+                            if let Some(publish) = dialog.publish_dialog.as_mut() {
+                                publish.publishing = false;
+                                publish.error = Some(err);
+                            }
+                        }
+                    }
+                }
+                surface_cx.notify();
+            }));
+        })
+        .detach();
     }
 
     pub(super) fn close_study_editor_dialog(&mut self, cx: &mut Context<Self>) {

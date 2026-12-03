@@ -357,6 +357,7 @@ impl TerminalApp {
             chrome: AppChrome::new(init.chart_chrome),
             shortcut_editor: keyboard_shortcuts::ShortcutEditor::default(),
             study_editor: None,
+            community_update_task: None,
             assistant: assistant_panel::AssistantPanelState::new(),
             recording,
         };
@@ -899,6 +900,88 @@ impl TerminalApp {
             surface.update(cx, |surface, surface_cx| {
                 surface.remove_runtime_study(study_id, surface_cx);
             });
+        }
+    }
+
+    pub(super) fn absorb_study_update_requests(&mut self, cx: &mut Context<Self>) {
+        let mut requested = None;
+        for workspace in self.tabs.iter() {
+            for pane in &workspace.panes {
+                let study_id = pane
+                    .surface
+                    .update(cx, |surface, _| surface.pending_study_update_request.take());
+                if let Some(study_id) = study_id {
+                    requested = Some((workspace.id, pane.id, pane.surface.clone(), study_id));
+                }
+            }
+        }
+        if let Some((workspace_id, pane_id, surface, study_id)) = requested {
+            self.select_pane(workspace_id, pane_id, cx);
+            surface.update(cx, |surface, surface_cx| {
+                surface.upgrade_cloud_study(study_id, surface_cx);
+            });
+        }
+    }
+
+    /// Starts the single bounded background update poller for installed community/cloud scripts.
+    /// Polls once shortly after startup and then every 30 minutes, updating the green legend
+    /// update badge on every open chart pane when a publisher releases a newer version.
+    pub(super) fn start_community_script_update_checker(&mut self, cx: &mut Context<Self>) {
+        const INITIAL_DELAY: Duration = Duration::from_secs(8);
+        const POLL_INTERVAL: Duration = Duration::from_mins(30);
+        if self.community_update_task.is_some() {
+            return;
+        }
+        let Ok(root) = aeris_platform_runtime::active_data_root() else {
+            return;
+        };
+        let root_path = root.path().to_path_buf();
+        let client = self.lifecycle.community_scripts().clone();
+        self.community_update_task = Some(cx.spawn(async move |app, cx| {
+            cx.background_executor().timer(INITIAL_DELAY).await;
+            loop {
+                let check_root = root_path.clone();
+                let check_client = client.clone();
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let store = super::study_editor_store::StudyProjectStore::new(&check_root);
+                        let installed = store.list_installed_cloud_versions();
+                        if installed.is_empty() {
+                            return false;
+                        }
+                        let items: Vec<_> = installed.into_iter().map(|(_, item)| item).collect();
+                        match check_client.check_updates(&items) {
+                            Ok(updates) if !updates.is_empty() => {
+                                !store.record_available_updates(&updates).is_empty()
+                            }
+                            _ => false,
+                        }
+                    })
+                    .await;
+                let still_alive = app
+                    .update(cx, |terminal, terminal_cx| {
+                        if changed {
+                            terminal.sync_cloud_study_update_badges_all_panes(terminal_cx);
+                        }
+                    })
+                    .is_ok();
+                if !still_alive {
+                    break;
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        }));
+    }
+
+    pub(super) fn sync_cloud_study_update_badges_all_panes(&self, cx: &mut Context<Self>) {
+        for workspace in self.tabs.iter() {
+            for pane in &workspace.panes {
+                pane.surface.update(cx, |surface, surface_cx| {
+                    WorkspaceSurface::refresh_user_scripts_cache(surface_cx);
+                    surface.sync_cloud_study_update_badges(surface_cx);
+                });
+            }
         }
     }
 

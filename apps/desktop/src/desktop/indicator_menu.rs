@@ -58,11 +58,34 @@ pub(super) struct IndicatorDialogTemplates<'a> {
     pub(super) saved: &'a [WorkspaceIndicatorTemplateState],
 }
 
-fn entry_source_badge(entry: &IndicatorMenuEntry) -> &'static str {
+fn entry_source_badge(
+    entry: &IndicatorMenuEntry,
+    user_scripts: &[aeris_study_sdk::project::StudyProjectManifest],
+) -> String {
     match entry {
-        IndicatorMenuEntry::UserScript { .. } => "My script",
-        IndicatorMenuEntry::OrderFlow(_) => "Order flow",
-        IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_) => "Built-in",
+        IndicatorMenuEntry::UserScript { identifier, .. } => {
+            if let Some(cloud) = user_scripts
+                .iter()
+                .find(|m| m.identifier == *identifier)
+                .and_then(|m| m.cloud.as_ref())
+            {
+                if let Some(latest) = cloud
+                    .latest_known_version
+                    .filter(|&v| v > cloud.installed_version)
+                {
+                    format!(
+                        "by {} · v{} -> v{}",
+                        cloud.publisher_name, cloud.installed_version, latest
+                    )
+                } else {
+                    format!("by {} · v{}", cloud.publisher_name, cloud.installed_version)
+                }
+            } else {
+                "My script".to_string()
+            }
+        }
+        IndicatorMenuEntry::OrderFlow(_) => "Order flow".to_string(),
+        IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_) => "Built-in".to_string(),
     }
 }
 
@@ -71,6 +94,7 @@ fn indicator_menu_row(
     terminal: &Entity<TerminalApp>,
     index: usize,
     entry: &IndicatorMenuEntry,
+    user_scripts: &[aeris_study_sdk::project::StudyProjectManifest],
     state: (bool, bool),
     theme: &AerisTheme,
 ) -> AnyElement {
@@ -99,7 +123,7 @@ fn indicator_menu_row(
                 .px_1p5()
                 .text_size(px(11.0))
                 .text_color(gpui_color(colors.text_muted))
-                .child(entry_source_badge(entry)),
+                .child(entry_source_badge(entry, user_scripts)),
         )
         .child(
             favorite_star_button(("indicator_favorite_star", index), favorite, theme)
@@ -306,6 +330,428 @@ fn open_study_editor_action(
     });
 }
 
+fn cloud_script_matches_query(
+    summary: &aeris_account_runtime::CloudScriptSummary,
+    query_key: &str,
+) -> bool {
+    chart_chrome::indicator_search_key(&summary.name).contains(query_key)
+        || summary
+            .short_title
+            .as_deref()
+            .is_some_and(|s| chart_chrome::indicator_search_key(s).contains(query_key))
+        || chart_chrome::indicator_search_key(&summary.publisher_name).contains(query_key)
+        || chart_chrome::indicator_search_key(&summary.description).contains(query_key)
+}
+
+fn cloud_catalog_info_strip(
+    app: &Entity<WorkspaceSurface>,
+    loading: bool,
+    is_mine: bool,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let colors = theme.colors;
+    let refresh_app = app.clone();
+    let notice = if is_mine {
+        "Scripts you publish appear here. Public and private scripts are stored as raw Rust source and compiled locally on each machine."
+    } else {
+        "Community scripts are open-source Rust code stored in Aeris Cloud and compiled locally in a zero-network WASM sandbox."
+    };
+    div()
+        .mx_3()
+        .my_2()
+        .px_2p5()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(gpui_color(colors.border_subtle))
+        .bg(gpui_color(colors.primary).opacity(0.06))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.0))
+                .text_color(gpui_color(colors.text_secondary))
+                .child(notice),
+        )
+        .child(
+            Button::new(
+                if is_mine {
+                    "my_cloud_refresh"
+                } else {
+                    "community_cloud_refresh"
+                },
+                theme,
+            )
+            .variant(ButtonVariant::Ghost)
+            .button_size(ButtonSize::Sm)
+            .icon(header_icon(HugeIcon::Refresh))
+            .label(if loading { "Loading..." } else { "Refresh" })
+            .disabled(loading)
+            .on_click(move |_, _, cx| {
+                refresh_app.update(cx, |surface, surface_cx| {
+                    surface.refresh_community_scripts(surface_cx);
+                });
+            }),
+        )
+        .into_any_element()
+}
+
+fn cloud_script_action_button(
+    app: &Entity<WorkspaceSurface>,
+    id_prefix: &'static str,
+    index: usize,
+    summary: &aeris_account_runtime::CloudScriptSummary,
+    installed_version: Option<u32>,
+    installing_id: Option<&str>,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let colors = theme.colors;
+    let is_installing = installing_id == Some(summary.script_id.as_str());
+    let any_installing = installing_id.is_some();
+    let has_update = installed_version.is_some_and(|v| summary.latest_version > v);
+    let button_app = app.clone();
+    let button_summary = summary.clone();
+
+    if is_installing {
+        Button::new((id_prefix, index + 10_000), theme)
+            .variant(ButtonVariant::Secondary)
+            .button_size(ButtonSize::Sm)
+            .label("Compiling...")
+            .disabled(true)
+            .into_any_element()
+    } else if has_update {
+        div()
+            .id((id_prefix, index + 20_000))
+            .flex_none()
+            .px_2()
+            .h(px(24.0))
+            .rounded_md()
+            .border_1()
+            .border_color(gpui_color(colors.positive).opacity(0.5))
+            .bg(gpui_color(colors.positive).opacity(0.16))
+            .hover(|el| el.bg(gpui_color(colors.positive).opacity(0.28)))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_size(px(11.0))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_color(gpui_color(colors.positive))
+            .child(header_icon(HugeIcon::Refresh).with_size(px(12.0)))
+            .child(format!("Update v{}", summary.latest_version))
+            .on_click(move |_, _, cx| {
+                if !any_installing {
+                    button_app.update(cx, |surface, surface_cx| {
+                        surface.install_cloud_script(button_summary.clone(), surface_cx);
+                    });
+                }
+                cx.stop_propagation();
+            })
+            .into_any_element()
+    } else {
+        let mut group = div().flex_none().flex().items_center().gap_1p5();
+        if installed_version.is_some() {
+            group = group.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(gpui_color(colors.positive).opacity(0.12))
+                    .text_size(px(10.0))
+                    .text_color(gpui_color(colors.positive))
+                    .child("Installed"),
+            );
+        }
+        group
+            .child(
+                Button::new((id_prefix, index + 30_000), theme)
+                    .variant(ButtonVariant::Secondary)
+                    .button_size(ButtonSize::Sm)
+                    .icon(header_icon(HugeIcon::Add))
+                    .label("Add")
+                    .disabled(any_installing)
+                    .on_click(move |_, _, cx| {
+                        button_app.update(cx, |surface, surface_cx| {
+                            surface.install_cloud_script(button_summary.clone(), surface_cx);
+                        });
+                        cx.stop_propagation();
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+fn cloud_script_summary_column(
+    summary: &aeris_account_runtime::CloudScriptSummary,
+    show_visibility: bool,
+    theme: &AerisTheme,
+) -> Div {
+    let colors = theme.colors;
+    let is_private = summary.visibility.eq_ignore_ascii_case("private");
+    let mut meta_parts = vec![format!("by {}", summary.publisher_name)];
+    if summary.installs > 0 {
+        meta_parts.push(format!("{} installs", summary.installs));
+    }
+    if !summary.kind.is_empty() {
+        meta_parts.push(summary.kind.clone());
+    }
+    let meta_text = meta_parts.join(" · ");
+
+    let mut title_row = div()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .min_w_0()
+        .child(
+            div()
+                .truncate()
+                .text_size(px(13.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui_color(colors.text_default))
+                .child(summary.name.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(gpui_color(colors.active_bg))
+                .text_size(px(10.0))
+                .text_color(gpui_color(colors.text_secondary))
+                .child(format!("v{}", summary.latest_version.max(1))),
+        );
+
+    if show_visibility {
+        title_row = title_row.child(
+            div()
+                .flex_none()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(if is_private {
+                    gpui_color(colors.warning).opacity(0.14)
+                } else {
+                    gpui_color(colors.positive).opacity(0.14)
+                })
+                .text_size(px(10.0))
+                .text_color(if is_private {
+                    gpui_color(colors.warning)
+                } else {
+                    gpui_color(colors.positive)
+                })
+                .child(if is_private { "Private" } else { "Public" }),
+        );
+    }
+
+    let mut left = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(title_row)
+        .child(
+            div()
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(gpui_color(colors.text_muted))
+                .child(meta_text),
+        );
+
+    if !summary.description.trim().is_empty() {
+        left = left.child(
+            div()
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(gpui_color(colors.text_secondary))
+                .child(summary.description.clone()),
+        );
+    }
+    left
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cloud_script_row(
+    app: &Entity<WorkspaceSurface>,
+    id_prefix: &'static str,
+    index: usize,
+    summary: &aeris_account_runtime::CloudScriptSummary,
+    installed_version: Option<u32>,
+    installing_id: Option<&str>,
+    show_visibility: bool,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let colors = theme.colors;
+    let any_installing = installing_id.is_some();
+    let click_app = app.clone();
+    let click_summary = summary.clone();
+    let left = cloud_script_summary_column(summary, show_visibility, theme);
+    let action_btn = cloud_script_action_button(
+        app,
+        id_prefix,
+        index,
+        summary,
+        installed_version,
+        installing_id,
+        theme,
+    );
+
+    div()
+        .id((id_prefix, index))
+        .mx_2()
+        .px_2p5()
+        .py_2()
+        .rounded_md()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .hover(|el| el.bg(gpui_color(colors.hover_bg)))
+        .cursor_pointer()
+        .on_click(move |_, _, cx| {
+            if !any_installing {
+                click_app.update(cx, |surface, surface_cx| {
+                    surface.install_cloud_script(click_summary.clone(), surface_cx);
+                });
+            }
+        })
+        .child(left)
+        .child(action_btn)
+        .into_any_element()
+}
+
+fn cloud_toolchain_dialog_body(
+    prompt: &super::workspace_surface::CloudToolchainPrompt,
+    missing_rust: bool,
+    theme: &AerisTheme,
+) -> Div {
+    let colors = theme.colors;
+    let requirement_detail = if missing_rust {
+        "Rust (`rustc`) and the `wasm32-unknown-unknown` target were not found on this machine. Aeris never compiles or executes user scripts on remote servers—every community and private cloud script is downloaded as open-source Rust and compiled locally inside a zero-network WASM sandbox."
+    } else {
+        "Rust is installed, but the `wasm32-unknown-unknown` compilation target is missing. Aeris compiles community and private cloud scripts locally into a sandboxed WebAssembly module before attaching them to your chart."
+    };
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(gpui_color(colors.warning).opacity(0.45))
+                .bg(gpui_color(colors.warning).opacity(0.10))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui_color(colors.warning))
+                        .child("Local Rust compilation required"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(gpui_color(colors.text_secondary))
+                        .child(requirement_detail),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(gpui_color(colors.text_muted))
+                .child(format!(
+                    "Once installation completes, Aeris will automatically compile and load `{}`.",
+                    prompt.script_name
+                )),
+        );
+
+    if let Some(error) = &prompt.error {
+        body = body.child(
+            div()
+                .p_2p5()
+                .rounded_md()
+                .border_1()
+                .border_color(gpui_color(colors.danger).opacity(0.45))
+                .bg(gpui_color(colors.danger).opacity(0.10))
+                .text_size(px(11.0))
+                .text_color(gpui_color(colors.danger))
+                .child(error.clone()),
+        );
+    }
+    body
+}
+
+/// Modal warning surfaced whenever a user attempts to load or update a community/cloud script
+/// without the local Rust + `wasm32-unknown-unknown` toolchain installed.
+pub(super) fn cloud_toolchain_dialog_layer(
+    app: &Entity<WorkspaceSurface>,
+    prompt: &super::workspace_surface::CloudToolchainPrompt,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let dismiss = app.clone();
+    let cancel = app.clone();
+    let install = app.clone();
+    let missing_rust = matches!(
+        prompt.status,
+        aeris_study_sdk::toolchain::StudyDevPackStatus::Unavailable
+    );
+    let action_label = if prompt.installing {
+        "Installing toolchain..."
+    } else if missing_rust {
+        "Install Rust Toolchain"
+    } else {
+        "Install WASM Target"
+    };
+
+    Dialog::new(
+        "cloud_toolchain_dialog",
+        DialogSize::Md,
+        theme,
+        move |_, cx| {
+            dismiss.update(cx, WorkspaceSurface::dismiss_cloud_toolchain_prompt);
+        },
+    )
+    .title("Rust Toolchain Required")
+    .subtitle(format!(
+        "Needed to compile `{}` locally",
+        prompt.script_name
+    ))
+    .child(cloud_toolchain_dialog_body(prompt, missing_rust, theme))
+    .action(
+        Button::new("cloud_toolchain_cancel", theme)
+            .variant(ButtonVariant::Secondary)
+            .label(tr!(aeris_localization::common::CANCEL))
+            .disabled(prompt.installing)
+            .on_click(move |_, _, cx| {
+                cancel.update(cx, WorkspaceSurface::dismiss_cloud_toolchain_prompt);
+            }),
+    )
+    .action(
+        Button::new("cloud_toolchain_install", theme)
+            .variant(ButtonVariant::Primary)
+            .icon(header_icon(HugeIcon::Download))
+            .label(action_label)
+            .disabled(prompt.installing)
+            .on_click(move |_, _, cx| {
+                install.update(
+                    cx,
+                    WorkspaceSurface::install_rust_toolchain_for_cloud_script,
+                );
+            }),
+    )
+    .into_any_element()
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn indicator_dialog_content(
     app: &Entity<WorkspaceSurface>,
@@ -319,6 +765,15 @@ pub(super) fn indicator_dialog_content(
     let colors = theme.colors;
     let surface = app.read(cx);
     let entries = surface.indicator_menu_entries(cx);
+    let user_scripts = surface.cached_user_scripts.as_slice();
+    let installed_cloud_versions: std::collections::HashMap<&str, u32> = user_scripts
+        .iter()
+        .filter_map(|m| {
+            m.cloud
+                .as_ref()
+                .map(|c| (c.cloud_id.as_str(), c.installed_version))
+        })
+        .collect();
     let favorites = surface.chart_chrome.indicator_favorites;
     let query_key = chart_chrome::indicator_search_key(&state.input.read(cx).value());
     let is_searching = !query_key.is_empty();
@@ -333,6 +788,20 @@ pub(super) fn indicator_dialog_content(
             chart_chrome::indicator_search_key(&template.name).contains(&query_key)
         })
         .collect::<Vec<_>>();
+    let community_scripts = surface
+        .cached_community_scripts
+        .iter()
+        .filter(|s| !is_searching || cloud_script_matches_query(s, &query_key))
+        .collect::<Vec<_>>();
+    let my_cloud_scripts = surface
+        .cached_my_cloud_scripts
+        .iter()
+        .filter(|s| !is_searching || cloud_script_matches_query(s, &query_key))
+        .collect::<Vec<_>>();
+    let installing_id = surface.installing_cloud_script_id.as_deref();
+    let cloud_loading = surface.community_scripts_loading;
+    let cloud_error = surface.community_scripts_error.as_deref();
+    let signed_in = surface.lifecycle.account_service().is_authenticated();
 
     let fav_count = entries
         .iter()
@@ -344,12 +813,18 @@ pub(super) fn indicator_dialog_content(
         .filter(|e| matches!(e, IndicatorMenuEntry::UserScript { .. }))
         .count();
     let templates_count = templates.len();
+    let community_count = surface.cached_community_scripts.len();
+    let my_cloud_count = surface.cached_my_cloud_scripts.len();
 
     let highlighted = state.keyboard_active.then_some(state.keyboard_selection);
     let mut list = chrome_menu_scroll_body();
 
     if is_searching {
-        if entries.is_empty() && templates.is_empty() {
+        if entries.is_empty()
+            && templates.is_empty()
+            && community_scripts.is_empty()
+            && my_cloud_scripts.is_empty()
+        {
             list = list.child(chrome_menu_empty(
                 tr!(chart_menu::NO_MATCHING_INDICATORS),
                 tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
@@ -374,6 +849,7 @@ pub(super) fn indicator_dialog_content(
                     state.templates.terminal,
                     index,
                     entry,
+                    user_scripts,
                     (
                         highlighted == Some(index),
                         group == IndicatorMenuGroup::Favorites,
@@ -392,6 +868,42 @@ pub(super) fn indicator_dialog_content(
                         state.templates,
                         index,
                         template,
+                        theme,
+                    ));
+                }
+            }
+            if !community_scripts.is_empty() {
+                list = list.child(chrome_menu_group_heading("COMMUNITY", &colors));
+                for (index, summary) in community_scripts.iter().enumerate() {
+                    let installed_ver = installed_cloud_versions
+                        .get(summary.script_id.as_str())
+                        .copied();
+                    list = list.child(cloud_script_row(
+                        app,
+                        "search_community_script",
+                        index,
+                        summary,
+                        installed_ver,
+                        installing_id,
+                        false,
+                        theme,
+                    ));
+                }
+            }
+            if !my_cloud_scripts.is_empty() {
+                list = list.child(chrome_menu_group_heading("MY CLOUD", &colors));
+                for (index, summary) in my_cloud_scripts.iter().enumerate() {
+                    let installed_ver = installed_cloud_versions
+                        .get(summary.script_id.as_str())
+                        .copied();
+                    list = list.child(cloud_script_row(
+                        app,
+                        "search_my_cloud_script",
+                        index,
+                        summary,
+                        installed_ver,
+                        installing_id,
+                        true,
                         theme,
                     ));
                 }
@@ -420,6 +932,7 @@ pub(super) fn indicator_dialog_content(
                             state.templates.terminal,
                             index,
                             entry,
+                            user_scripts,
                             (highlighted == Some(index), true),
                             theme,
                         ));
@@ -475,6 +988,7 @@ pub(super) fn indicator_dialog_content(
                             state.templates.terminal,
                             index,
                             entry,
+                            user_scripts,
                             (highlighted == Some(index), is_fav),
                             theme,
                         ));
@@ -525,6 +1039,7 @@ pub(super) fn indicator_dialog_content(
                             state.templates.terminal,
                             index,
                             entry,
+                            user_scripts,
                             (highlighted == Some(index), is_fav),
                             theme,
                         ));
@@ -551,7 +1066,110 @@ pub(super) fn indicator_dialog_content(
                             state.templates.terminal,
                             index,
                             entry,
+                            user_scripts,
                             (highlighted == Some(index), is_fav),
+                            theme,
+                        ));
+                    }
+                }
+            }
+            IndicatorMenuSection::Community => {
+                list = list.child(cloud_catalog_info_strip(app, cloud_loading, false, theme));
+                if let Some(error) = cloud_error {
+                    list = list.child(chrome_menu_empty(
+                        "Could not load Community scripts",
+                        error,
+                        &colors,
+                    ));
+                } else if cloud_loading && community_scripts.is_empty() {
+                    list = list.child(chrome_menu_empty(
+                        "Loading Community scripts...",
+                        "Fetching the latest open-source scripts published by Aeris users.",
+                        &colors,
+                    ));
+                } else if community_scripts.is_empty() {
+                    list = list.child(chrome_menu_empty(
+                        "No Community scripts published yet",
+                        "Publish your first public indicator from the Study Editor to share it here.",
+                        &colors,
+                    ));
+                } else {
+                    for (index, summary) in community_scripts.iter().enumerate() {
+                        let installed_ver = installed_cloud_versions
+                            .get(summary.script_id.as_str())
+                            .copied();
+                        list = list.child(cloud_script_row(
+                            app,
+                            "community_script",
+                            index,
+                            summary,
+                            installed_ver,
+                            installing_id,
+                            false,
+                            theme,
+                        ));
+                    }
+                }
+            }
+            IndicatorMenuSection::MyCloud => {
+                list = list.child(cloud_catalog_info_strip(app, cloud_loading, true, theme));
+                if !signed_in {
+                    list = list.child(chrome_menu_empty(
+                        "Sign in to view your cloud scripts",
+                        "Your private and published public scripts sync to your Aeris account.",
+                        &colors,
+                    ));
+                } else if let Some(error) = cloud_error {
+                    list = list.child(chrome_menu_empty(
+                        "Could not load your cloud scripts",
+                        error,
+                        &colors,
+                    ));
+                } else if cloud_loading && my_cloud_scripts.is_empty() {
+                    list = list.child(chrome_menu_empty(
+                        "Loading your cloud scripts...",
+                        "Fetching your private and public scripts from Aeris Cloud.",
+                        &colors,
+                    ));
+                } else if my_cloud_scripts.is_empty() {
+                    let empty_app = app.clone();
+                    let empty_terminal = state.templates.terminal.clone();
+                    list = list
+                        .child(chrome_menu_empty(
+                            "No cloud scripts published yet",
+                            "Open the Study Editor and click Publish to save a private or public script to Aeris Cloud.",
+                            &colors,
+                        ))
+                        .child(
+                            div().flex().justify_center().pb_4().child(
+                                Button::new("my_cloud_empty_open_editor", theme)
+                                    .variant(ButtonVariant::Primary)
+                                    .button_size(ButtonSize::Default)
+                                    .icon(header_icon(HugeIcon::CodeSquare))
+                                    .label(tr!(aeris_localization::panels::STUDY_EDITOR))
+                                    .on_click(move |_, window, cx| {
+                                        open_study_editor_action(
+                                            &empty_app,
+                                            &empty_terminal,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            ),
+                        );
+                } else {
+                    for (index, summary) in my_cloud_scripts.iter().enumerate() {
+                        let installed_ver = installed_cloud_versions
+                            .get(summary.script_id.as_str())
+                            .copied();
+                        list = list.child(cloud_script_row(
+                            app,
+                            "my_cloud_script",
+                            index,
+                            summary,
+                            installed_ver,
+                            installing_id,
+                            true,
                             theme,
                         ));
                     }
@@ -648,6 +1266,35 @@ pub(super) fn indicator_dialog_content(
                 count: None,
                 section: IndicatorMenuSection::OrderFlow,
                 active: !is_searching && state.section == IndicatorMenuSection::OrderFlow,
+            },
+            app,
+            theme,
+        ))
+        .child(
+            div()
+                .pt_3()
+                .child(chrome_menu_group_heading("CLOUD", &colors)),
+        )
+        .child(sidebar_nav_item(
+            SidebarNavItem {
+                id: "ind_nav_community",
+                label: "Community",
+                icon: HugeIcon::Download,
+                count: Some(community_count),
+                section: IndicatorMenuSection::Community,
+                active: !is_searching && state.section == IndicatorMenuSection::Community,
+            },
+            app,
+            theme,
+        ))
+        .child(sidebar_nav_item(
+            SidebarNavItem {
+                id: "ind_nav_my_cloud",
+                label: "My Cloud",
+                icon: HugeIcon::User,
+                count: Some(my_cloud_count),
+                section: IndicatorMenuSection::MyCloud,
+                active: !is_searching && state.section == IndicatorMenuSection::MyCloud,
             },
             app,
             theme,

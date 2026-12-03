@@ -410,10 +410,12 @@ impl TerminalApp {
         self.absorb_chart_context_menu_requests(cx);
         self.absorb_settings_requests(window, cx);
         self.absorb_study_remove_requests(cx);
+        self.absorb_study_update_requests(cx);
     }
 
     fn prepare_terminal_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_market_wake_listener(window, cx);
+        self.start_community_script_update_checker(cx);
         self.reconcile_active_drags(cx);
         self.track_window_activation(window, cx);
         self.track_fullscreen_hint(window, cx);
@@ -937,6 +939,7 @@ impl TerminalApp {
             self.rendered_command_palette(terminal, cx),
             self.trading_confirmation_layer(terminal),
             workspace_price_alert_dialog(self.tabs.active(), &self.theme, cx),
+            workspace_cloud_toolchain_dialog(self.tabs.active(), &self.theme, cx),
             self.layouts_dialog_layer(terminal, cx),
             self.indicator_templates_dialog_layer(terminal),
             self.order_templates_dialog_layer(terminal),

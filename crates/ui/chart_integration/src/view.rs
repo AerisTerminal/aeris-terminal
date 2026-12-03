@@ -1175,6 +1175,7 @@ pub struct AerisChartView {
     fitted: bool,
     /// Host-selected presentation per external study, kept for outputs installed later.
     study_styles: std::collections::BTreeMap<u64, studies::StudyStyle>,
+    study_update_badges: std::collections::BTreeMap<u64, studies::ChartStudyUpdateBadge>,
     /// The color Aeris Charts gave each external study output when it was installed.
     study_default_colors: std::collections::BTreeMap<(u64, usize), Option<String>>,
     /// Separate-pane heights the user chose, restored onto panes as they appear.
@@ -1301,6 +1302,7 @@ impl AerisChartView {
             layout_dirty: true,
             fitted: false,
             study_styles: std::collections::BTreeMap::new(),
+            study_update_badges: std::collections::BTreeMap::new(),
             study_default_colors: std::collections::BTreeMap::new(),
             pane_heights: pane_heights::PaneHeights::default(),
             volume_profile: None,
@@ -1419,6 +1421,7 @@ impl AerisChartView {
             layout_dirty: true,
             fitted: false,
             study_styles: std::collections::BTreeMap::new(),
+            study_update_badges: std::collections::BTreeMap::new(),
             study_default_colors: std::collections::BTreeMap::new(),
             pane_heights: pane_heights::PaneHeights::default(),
             volume_profile: None,
@@ -3049,4 +3052,7 @@ pub use session_profiles::{
     TpoCells, TpoSettings, TradingSessionCalendar,
 };
 mod studies;
-pub use studies::{ChartStudyValueFormat, DEFAULT_STUDY_LINE_WIDTH, MAXIMUM_STUDY_LINE_WIDTH};
+pub use studies::{
+    ChartStudyUpdateBadge, ChartStudyValueFormat, DEFAULT_STUDY_LINE_WIDTH,
+    MAXIMUM_STUDY_LINE_WIDTH,
+};

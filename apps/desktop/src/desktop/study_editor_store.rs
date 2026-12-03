@@ -12,10 +12,10 @@
 use aeris_contracts::WorkspaceChartStudyState;
 use aeris_study_sdk::builders::{StudyDefinitionBuilder, StudyOutputBuilder, StudySettingBuilder};
 use aeris_study_sdk::project::{
-    CURRENT_AERIS_SCRIPT_VERSION, MAXIMUM_STUDY_DIAGNOSTICS, MAXIMUM_STUDY_SOURCE_BYTES,
-    MAXIMUM_USER_STUDY_PROJECTS, StudyDiagnostic, StudyDiagnosticSeverity, StudyProject,
-    StudyProjectCapability, StudyProjectLibrary, StudyProjectManifest, StudyScriptKind,
-    validate_study_source,
+    CURRENT_AERIS_SCRIPT_VERSION, CloudStudyOrigin, CloudStudyVisibility,
+    MAXIMUM_STUDY_DIAGNOSTICS, MAXIMUM_STUDY_SOURCE_BYTES, MAXIMUM_USER_STUDY_PROJECTS,
+    StudyDiagnostic, StudyDiagnosticSeverity, StudyProject, StudyProjectCapability,
+    StudyProjectLibrary, StudyProjectManifest, StudyScriptKind, validate_study_source,
 };
 use aeris_study_sdk::sandbox::{STUDY_SANDBOX_ABI_VERSION, StudySandboxLimits};
 use aeris_study_sdk::strategy::StrategyConfig;
@@ -150,6 +150,21 @@ fn resolve_toolchain_binary(name: &str) -> PathBuf {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
+struct StoredCloudStudyOrigin {
+    cloud_id: String,
+    publisher_id: String,
+    publisher_name: String,
+    visibility: String,
+    installed_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_known_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    latest_changelog: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
 struct StoredManifest {
     manifest_version: u32,
     identifier: String,
@@ -167,6 +182,8 @@ struct StoredManifest {
     capabilities: Vec<String>,
     last_good_source_sha256: Option<String>,
     last_good_artifact_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud: Option<StoredCloudStudyOrigin>,
 }
 
 fn default_legacy_script_version() -> u32 {
@@ -206,14 +223,38 @@ fn capability_to_str(cap: StudyProjectCapability) -> &'static str {
 
 fn capability_from_str(value: &str) -> Option<StudyProjectCapability> {
     match value {
-        "market_bars" => Some(StudyProjectCapability::MarketBars),
-        "market_microstructure" => Some(StudyProjectCapability::MarketMicrostructure),
-        "multi_context_requests" => Some(StudyProjectCapability::MultiContextRequests),
-        "semantic_scene" => Some(StudyProjectCapability::SemanticScene),
-        "chart_viewport_context" => Some(StudyProjectCapability::ChartViewportContext),
-        "study_alerts" => Some(StudyProjectCapability::StudyAlerts),
+        "market_bars" | "MarketBars" => Some(StudyProjectCapability::MarketBars),
+        "market_microstructure" | "MarketMicrostructure" => {
+            Some(StudyProjectCapability::MarketMicrostructure)
+        }
+        "multi_context_requests" | "MultiContextRequests" => {
+            Some(StudyProjectCapability::MultiContextRequests)
+        }
+        "semantic_scene" | "SemanticScene" => Some(StudyProjectCapability::SemanticScene),
+        "chart_viewport_context" | "ChartViewportContext" => {
+            Some(StudyProjectCapability::ChartViewportContext)
+        }
+        "study_alerts" | "StudyAlerts" => Some(StudyProjectCapability::StudyAlerts),
         _ => None,
     }
+}
+
+pub(crate) fn capabilities_as_wire_strings(
+    capabilities: &BTreeSet<StudyProjectCapability>,
+) -> Vec<String> {
+    if capabilities.is_empty() {
+        return vec!["market_bars".to_string()];
+    }
+    capabilities
+        .iter()
+        .map(|&cap| capability_to_str(cap).to_string())
+        .collect()
+}
+
+/// Canonical local project identifier for an installed community/cloud script.
+#[must_use]
+pub(crate) fn community_study_identifier(cloud_id: &str) -> String {
+    format!("community.{cloud_id}")
 }
 
 impl From<&StudyProjectManifest> for StoredManifest {
@@ -235,6 +276,16 @@ impl From<&StudyProjectManifest> for StoredManifest {
                 .collect(),
             last_good_source_sha256: manifest.last_good_source_sha256.clone(),
             last_good_artifact_sha256: manifest.last_good_artifact_sha256.clone(),
+            cloud: manifest.cloud.as_ref().map(|cloud| StoredCloudStudyOrigin {
+                cloud_id: cloud.cloud_id.clone(),
+                publisher_id: cloud.publisher_id.clone(),
+                publisher_name: cloud.publisher_name.clone(),
+                visibility: cloud.visibility.as_str().to_string(),
+                installed_version: cloud.installed_version,
+                latest_known_version: cloud.latest_known_version,
+                latest_changelog: cloud.latest_changelog.clone(),
+                description: cloud.description.clone(),
+            }),
         }
     }
 }
@@ -249,6 +300,17 @@ impl TryFrom<StoredManifest> for StudyProjectManifest {
                 .ok_or_else(|| format!("unknown study capability `{raw}`"))?;
             capabilities.insert(cap);
         }
+        let cloud = stored.cloud.map(|c| CloudStudyOrigin {
+            cloud_id: c.cloud_id,
+            publisher_id: c.publisher_id,
+            publisher_name: c.publisher_name,
+            visibility: CloudStudyVisibility::from_str_id(&c.visibility)
+                .unwrap_or(CloudStudyVisibility::Private),
+            installed_version: c.installed_version.max(1),
+            latest_known_version: c.latest_known_version,
+            latest_changelog: c.latest_changelog,
+            description: c.description,
+        });
         let manifest = Self {
             manifest_version: stored.manifest_version,
             identifier: stored.identifier,
@@ -262,6 +324,7 @@ impl TryFrom<StoredManifest> for StudyProjectManifest {
             capabilities,
             last_good_source_sha256: stored.last_good_source_sha256,
             last_good_artifact_sha256: stored.last_good_artifact_sha256,
+            cloud,
         };
         manifest
             .validate()
@@ -2066,6 +2129,7 @@ impl StudyProjectStore {
                 capabilities: BTreeSet::from([StudyProjectCapability::MarketBars]),
                 last_good_source_sha256: None,
                 last_good_artifact_sha256: None,
+                cloud: None,
             };
             StudyProject {
                 manifest,
@@ -2169,6 +2233,179 @@ impl StudyProjectStore {
             .as_deref()
             .unwrap_or(&project.source);
         Some(parse_study_source_spec(source_text, &project.manifest.name))
+    }
+
+    /// Loads one project's manifest from disk without scanning the entire library.
+    pub(crate) fn load_project_manifest(&self, identifier: &str) -> Option<StudyProjectManifest> {
+        let dir = self.project_dir(identifier).ok()?;
+        load_one_manifest(&dir).ok()
+    }
+
+    /// Records cloud publication metadata onto an existing local project's `manifest.json`.
+    pub(crate) fn record_cloud_publish(
+        &self,
+        identifier: &str,
+        summary: &aeris_account_runtime::CloudScriptSummary,
+    ) -> Result<StudyProject, String> {
+        let dir = self.project_dir(identifier)?;
+        let mut project = load_one_project(&dir)?;
+        project.manifest.name.clone_from(&summary.name);
+        project
+            .manifest
+            .short_title
+            .clone_from(&summary.short_title);
+        project.manifest.cloud = Some(CloudStudyOrigin {
+            cloud_id: summary.script_id.clone(),
+            publisher_id: summary.publisher_id.clone(),
+            publisher_name: summary.publisher_name.clone(),
+            visibility: CloudStudyVisibility::from_str_id(&summary.visibility)
+                .unwrap_or(CloudStudyVisibility::Private),
+            installed_version: summary.latest_version.max(1),
+            latest_known_version: None,
+            latest_changelog: (!summary.latest_changelog.is_empty())
+                .then(|| summary.latest_changelog.clone()),
+            description: (!summary.description.is_empty()).then(|| summary.description.clone()),
+        });
+        self.save_project(&project)?;
+        Ok(project)
+    }
+
+    /// Installs or upgrades a locally compiled cloud script bundle under `target_identifier`
+    /// (defaulting to `community.<script_id>`), preserving favorites and updating cloud metadata.
+    pub(crate) fn install_or_update_cloud_bundle(
+        &self,
+        target_identifier: Option<&str>,
+        bundle: &aeris_account_runtime::CloudScriptBundle,
+        artifact: &CompiledStudyArtifact,
+    ) -> Result<StudyProject, String> {
+        let identifier = target_identifier.map_or_else(
+            || community_study_identifier(&bundle.script_id),
+            str::to_owned,
+        );
+        let dir = self.project_dir(&identifier)?;
+        let existing = dir
+            .join(MANIFEST_FILE_NAME)
+            .exists()
+            .then(|| load_one_project(&dir).ok())
+            .flatten();
+
+        let mut capabilities: BTreeSet<StudyProjectCapability> = bundle
+            .capabilities
+            .iter()
+            .filter_map(|raw| capability_from_str(raw))
+            .collect();
+        if capabilities.is_empty() {
+            capabilities.insert(StudyProjectCapability::MarketBars);
+        }
+        let parsed = parse_study_source_spec(&bundle.source, &bundle.name);
+        let implementation_revision = existing.as_ref().map_or(bundle.version.max(1), |prev| {
+            prev.manifest
+                .implementation_revision
+                .saturating_add(1)
+                .max(bundle.version)
+        });
+
+        let manifest = StudyProjectManifest {
+            manifest_version: aeris_study_sdk::project::STUDY_PROJECT_MANIFEST_VERSION,
+            identifier: identifier.clone(),
+            name: bundle.name.clone(),
+            short_title: bundle.short_title.clone().or(parsed.short_title),
+            script_version: parsed.script_version,
+            kind: StudyScriptKind::from_str_id(&bundle.kind).unwrap_or(parsed.kind),
+            favorite: existing.as_ref().is_some_and(|prev| prev.manifest.favorite),
+            sdk_compatibility_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
+            implementation_revision,
+            capabilities,
+            last_good_source_sha256: Some(artifact.source_sha256.clone()),
+            last_good_artifact_sha256: Some(artifact.artifact_sha256.clone()),
+            cloud: Some(CloudStudyOrigin {
+                cloud_id: bundle.script_id.clone(),
+                publisher_id: bundle.publisher_id.clone(),
+                publisher_name: bundle.publisher_name.clone(),
+                visibility: CloudStudyVisibility::from_str_id(&bundle.visibility)
+                    .unwrap_or(CloudStudyVisibility::Public),
+                installed_version: bundle.version.max(1),
+                latest_known_version: None,
+                latest_changelog: (!bundle.changelog.is_empty()).then(|| bundle.changelog.clone()),
+                description: (!bundle.description.is_empty()).then(|| bundle.description.clone()),
+            }),
+        };
+
+        let project = StudyProject {
+            manifest,
+            source: bundle.source.clone(),
+            last_good_source: Some(bundle.source.clone()),
+            diagnostics: Vec::new(),
+        };
+        self.save_project(&project)?;
+        self.save_last_good_wasm(
+            &identifier,
+            &artifact.source_sha256,
+            &artifact.toolchain_identity,
+            &artifact.wasm_bytes,
+        )?;
+        Ok(project)
+    }
+
+    /// Collects all installed cloud-linked scripts for one batched update check.
+    #[must_use]
+    pub(crate) fn list_installed_cloud_versions(
+        &self,
+    ) -> Vec<(String, aeris_account_runtime::CheckUpdatesItem)> {
+        self.list_menu_scripts()
+            .into_iter()
+            .filter_map(|manifest| {
+                let cloud = manifest.cloud?;
+                Some((
+                    manifest.identifier,
+                    aeris_account_runtime::CheckUpdatesItem {
+                        script_id: cloud.cloud_id,
+                        installed_version: cloud.installed_version,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Persists server-reported newer versions onto matching installed manifests and returns
+    /// `(local_identifier, updated_origin)` pairs for active charts to refresh their legend badge.
+    pub(crate) fn record_available_updates(
+        &self,
+        updates: &[aeris_account_runtime::CloudScriptUpdate],
+    ) -> Vec<(String, CloudStudyOrigin)> {
+        if updates.is_empty() {
+            return Vec::new();
+        }
+        let by_cloud_id: std::collections::HashMap<
+            &str,
+            &aeris_account_runtime::CloudScriptUpdate,
+        > = updates.iter().map(|u| (u.script_id.as_str(), u)).collect();
+        let mut notified = Vec::new();
+        for manifest in self.list_menu_scripts() {
+            let Some(cloud) = manifest.cloud.as_ref() else {
+                continue;
+            };
+            let Some(update) = by_cloud_id.get(cloud.cloud_id.as_str()) else {
+                continue;
+            };
+            if update.latest_version <= cloud.installed_version {
+                continue;
+            }
+            if let Ok(dir) = self.project_dir(&manifest.identifier)
+                && let Ok(mut project) = load_one_project(&dir)
+                && let Some(origin) = project.manifest.cloud.as_mut()
+            {
+                origin.latest_known_version = Some(update.latest_version);
+                origin.latest_changelog =
+                    (!update.latest_changelog.is_empty()).then(|| update.latest_changelog.clone());
+                origin.publisher_name.clone_from(&update.publisher_name);
+                let updated_origin = origin.clone();
+                if self.save_project(&project).is_ok() {
+                    notified.push((manifest.identifier, updated_origin));
+                }
+            }
+        }
+        notified
     }
 
     /// Saves a bounded local version-history snapshot of `source` under `<project>/history/`.
@@ -6381,5 +6618,90 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             "expected visible price-level histogram boxes, got {}",
             p_tel.scene_object_count
         );
+    }
+
+    #[test]
+    fn cloud_origin_manifest_persists_and_tracks_available_updates() {
+        let root = std::env::temp_dir().join(format!(
+            "aeris_cloud_study_store_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&root).ok();
+        let store = StudyProjectStore::new(&root);
+
+        let mut library = StudyProjectLibrary::new();
+        library
+            .create_from_template(
+                "user.cloud_demo",
+                "Cloud Demo",
+                StudyProjectTemplate::StatelessOverlay,
+            )
+            .expect("create project");
+        let project = library.get("user.cloud_demo").expect("project").clone();
+        store.save_project(&project).expect("save project");
+
+        let summary = aeris_account_runtime::CloudScriptSummary {
+            script_id: "scr_01testcloud".to_string(),
+            name: "Cloud Demo".to_string(),
+            short_title: Some("CDEMO".to_string()),
+            description: "Open-source test indicator".to_string(),
+            kind: "indicator".to_string(),
+            visibility: "public".to_string(),
+            publisher_id: "sub_alice".to_string(),
+            publisher_name: "Alice Trader".to_string(),
+            latest_version: 1,
+            latest_sdk_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
+            latest_script_version: 2,
+            latest_source_sha256: source_sha256_hex(&project.source),
+            latest_changelog: "Initial release".to_string(),
+            capabilities: Vec::new(),
+            tags: Vec::new(),
+            installs: 0,
+            created_at: "2026-12-03T00:00:00Z".to_string(),
+            updated_at: "2026-12-03T00:00:00Z".to_string(),
+        };
+
+        let published = store
+            .record_cloud_publish(&project.manifest.identifier, &summary)
+            .expect("record cloud publish");
+        let cloud = published.manifest.cloud.as_ref().expect("cloud origin");
+        assert_eq!(cloud.cloud_id, "scr_01testcloud");
+        assert_eq!(cloud.publisher_name, "Alice Trader");
+        assert_eq!(cloud.installed_version, 1);
+        assert_eq!(cloud.latest_known_version, None);
+        assert!(!cloud.has_update());
+
+        let installed = store.list_installed_cloud_versions();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].0, "user.cloud_demo");
+        assert_eq!(installed[0].1.script_id, "scr_01testcloud");
+        assert_eq!(installed[0].1.installed_version, 1);
+
+        let updates = vec![aeris_account_runtime::CloudScriptUpdate {
+            script_id: "scr_01testcloud".to_string(),
+            installed_version: 1,
+            latest_version: 2,
+            publisher_name: "Alice Trader".to_string(),
+            name: "Cloud Demo".to_string(),
+            latest_sdk_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
+            latest_source_sha256: source_sha256_hex(&project.source),
+            latest_changelog: "Added adaptive band".to_string(),
+            updated_at: "2026-12-03T01:00:00Z".to_string(),
+        }];
+        let changed = store.record_available_updates(&updates);
+        assert_eq!(changed.len(), 1);
+
+        let reloaded = store
+            .load_project_manifest("user.cloud_demo")
+            .expect("reloaded manifest");
+        let reloaded_cloud = reloaded.cloud.expect("reloaded cloud origin");
+        assert_eq!(reloaded_cloud.installed_version, 1);
+        assert_eq!(reloaded_cloud.latest_known_version, Some(2));
+        assert!(reloaded_cloud.has_update());
+
+        let _ = fs::remove_dir_all(&root).ok();
     }
 }

@@ -1,6 +1,7 @@
 //! Workspace surface.
 
 mod chart_state_codecs;
+mod community_scripts;
 mod indicator_menu;
 mod study_codecs;
 
@@ -55,6 +56,20 @@ pub(super) struct CachedUserWasmStudy {
     compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
     spec: super::study_editor_store::ParsedStudySpec,
     telemetry_sink: Option<aeris_study_sdk::wasm_runtime::WasmStudyTelemetrySink>,
+}
+
+#[derive(Clone)]
+pub(super) enum PendingCloudScriptAction {
+    Install(Box<aeris_account_runtime::CloudScriptSummary>),
+    Upgrade(StudyInstanceId),
+}
+
+pub(super) struct CloudToolchainPrompt {
+    pub(super) script_name: String,
+    pub(super) status: aeris_study_sdk::toolchain::StudyDevPackStatus,
+    pub(super) action: PendingCloudScriptAction,
+    pub(super) installing: bool,
+    pub(super) error: Option<String>,
 }
 
 enum MenuBuildOutcome {
@@ -223,6 +238,12 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         cached_study_candle_panes: BTreeMap::new(),
         cached_study_candle_titles: BTreeMap::new(),
         cached_user_wasm_studies: BTreeMap::new(),
+        cached_community_scripts: Vec::new(),
+        cached_my_cloud_scripts: Vec::new(),
+        community_scripts_loading: false,
+        community_scripts_error: None,
+        installing_cloud_script_id: None,
+        cloud_toolchain_prompt: None,
         chrome_focus: init.chrome_focus,
         provider: init.startup.provider,
         product: init.startup.product,
@@ -242,6 +263,7 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         pending_pane_activate: PaneActivationRequest::None,
         pending_settings_request: None,
         pending_study_remove_request: None,
+        pending_study_update_request: None,
         pending_drawing_tool_default: None,
         resource_class: ConsumerResourceClass::Foreground,
         chart_chrome: init.chart_chrome,
@@ -1544,6 +1566,7 @@ impl WorkspaceSurface {
                 self.indicator_input
                     .update(cx, |input, input_cx| input.focus(window, input_cx));
                 Self::refresh_user_scripts_cache(cx);
+                self.refresh_community_scripts(cx);
             }
             ChromeOverlay::QuickTimeframe => {
                 self.timeframe_input
@@ -2035,6 +2058,7 @@ impl WorkspaceSurface {
         self.sync_liquidations(cx);
         self.synchronize_runtime_studies(cx);
         self.replay_retained_studies_to_chart(cx);
+        self.sync_cloud_study_update_badges(cx);
         self.resume_carried_bar_replay(carried_replay, cx);
     }
 
@@ -3377,6 +3401,7 @@ impl WorkspaceSurface {
         }
         Self::clear_indicator_failure("study", cx);
         self.synchronize_runtime_studies(cx);
+        self.sync_cloud_study_update_badges(cx);
         cx.notify();
     }
 
@@ -4930,6 +4955,7 @@ impl WorkspaceSurface {
                 .await;
             drop(surface.update(cx, |app, app_cx| {
                 app.cached_user_scripts = scripts;
+                app.sync_cloud_study_update_badges(app_cx);
                 app_cx.notify();
             }));
         })
@@ -4981,6 +5007,7 @@ impl WorkspaceSurface {
                 .await;
             drop(surface.update(cx, |app, app_cx| {
                 app.cached_user_scripts = scripts;
+                app.sync_cloud_study_update_badges(app_cx);
                 app_cx.notify();
             }));
         })
@@ -6997,7 +7024,19 @@ impl WorkspaceSurface {
         section: super::pane_chrome_state::IndicatorMenuSection,
         cx: &mut Context<Self>,
     ) {
-        if self.chrome.set_indicator_section(section) {
+        let changed = self.chrome.set_indicator_section(section);
+        let should_fetch = match section {
+            super::pane_chrome_state::IndicatorMenuSection::Community => {
+                self.cached_community_scripts.is_empty() || self.community_scripts_error.is_some()
+            }
+            super::pane_chrome_state::IndicatorMenuSection::MyCloud => {
+                self.cached_my_cloud_scripts.is_empty() || self.community_scripts_error.is_some()
+            }
+            _ => false,
+        };
+        if should_fetch && !self.community_scripts_loading {
+            self.refresh_community_scripts(cx);
+        } else if changed {
             cx.notify();
         }
     }
@@ -7078,23 +7117,57 @@ impl WorkspaceSurface {
                         telemetry_sink: telemetry_sink.clone(),
                     },
                 );
+                let existing_setting_values: std::collections::BTreeMap<
+                    String,
+                    aeris_study_sdk::StudySettingValue,
+                > = self
+                    .studies
+                    .active()
+                    .iter()
+                    .find(|active| active.persisted.identifier == identifier)
+                    .map_or_default(|active| {
+                        active
+                            .persisted
+                            .settings
+                            .iter()
+                            .filter_map(|setting| {
+                                let val = setting.value.as_ref()?;
+                                let parsed = runtime_study_setting_value(val).ok()?;
+                                Some((setting.identifier.clone(), parsed))
+                            })
+                            .collect()
+                    });
+                let mut merged_overrides = std::collections::BTreeMap::new();
+                let persisted_settings: Vec<WorkspaceStudySettingState> = spec
+                    .inputs
+                    .iter()
+                    .map(|input| {
+                        let chosen = existing_setting_values
+                            .get(&input.identifier)
+                            .filter(|val| {
+                                std::mem::discriminant(*val)
+                                    == std::mem::discriminant(&input.default)
+                            })
+                            .cloned()
+                            .unwrap_or_else(|| input.default.clone());
+                        if chosen != input.default {
+                            merged_overrides.insert(input.identifier.clone(), chosen.clone());
+                        }
+                        WorkspaceStudySettingState {
+                            identifier: input.identifier.clone(),
+                            value: Some(persisted_study_setting_value(&chosen)),
+                        }
+                    })
+                    .collect();
                 let registration =
                     super::study_editor_store::build_wasm_study_registration_with_telemetry(
                         identifier,
                         &series,
                         spec,
-                        std::collections::BTreeMap::new(),
+                        merged_overrides,
                         compiled,
                         telemetry_sink,
                     );
-                let persisted_settings: Vec<WorkspaceStudySettingState> = spec
-                    .inputs
-                    .iter()
-                    .map(|input| WorkspaceStudySettingState {
-                        identifier: input.identifier.clone(),
-                        value: Some(persisted_study_setting_value(&input.default)),
-                    })
-                    .collect();
                 let output_identifiers: Vec<String> = spec
                     .outputs
                     .iter()

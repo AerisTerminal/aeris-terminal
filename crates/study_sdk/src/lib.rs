@@ -56,7 +56,9 @@ pub mod strategy;
 pub mod toolchain;
 pub mod wasm_runtime;
 
-pub use project::{CURRENT_AERIS_SCRIPT_VERSION, StudyScriptKind};
+pub use project::{
+    CURRENT_AERIS_SCRIPT_VERSION, CloudStudyOrigin, CloudStudyVisibility, StudyScriptKind,
+};
 
 /// Convenient one-line import for Aeris Study SDK authors.
 pub mod prelude {

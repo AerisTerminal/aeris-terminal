@@ -256,8 +256,8 @@ use gpui::{
 };
 use gpui_platform::application;
 use indicator_menu::{
-    IndicatorDialogState, IndicatorDialogTemplates, indicator_dialog_content, indicator_selector,
-    native_indicator,
+    IndicatorDialogState, IndicatorDialogTemplates, cloud_toolchain_dialog_layer,
+    indicator_dialog_content, indicator_selector, native_indicator,
 };
 use native_ui::{
     button::{Button, ButtonSize, ButtonVariant, close_button},
@@ -349,8 +349,8 @@ use watchlist_panel::{WATCHLIST_ROW_HEIGHT, WatchlistPanelState};
 use workspace_layout::workspace_split_ratio;
 use workspace_layout::{
     WorkspaceMarketArea, WorkspaceMaximizeTransition, pane_chart_notice, toast_host,
-    workspace_market_area, workspace_maximize_transition, workspace_pane_grid,
-    workspace_price_alert_dialog,
+    workspace_cloud_toolchain_dialog, workspace_market_area, workspace_maximize_transition,
+    workspace_pane_grid, workspace_price_alert_dialog,
 };
 
 trait AccountRefreshExitClaim {
@@ -981,6 +981,12 @@ struct WorkspaceSurface {
     cached_study_candle_titles: std::collections::BTreeMap<String, String>,
     cached_user_wasm_studies:
         std::collections::BTreeMap<String, workspace_surface::CachedUserWasmStudy>,
+    cached_community_scripts: Vec<aeris_account_runtime::CloudScriptSummary>,
+    cached_my_cloud_scripts: Vec<aeris_account_runtime::CloudScriptSummary>,
+    community_scripts_loading: bool,
+    community_scripts_error: Option<String>,
+    installing_cloud_script_id: Option<String>,
+    cloud_toolchain_prompt: Option<workspace_surface::CloudToolchainPrompt>,
     chrome_focus: FocusHandle,
     provider: ProviderId,
     product: Option<InstallProviderInstrument>,
@@ -1000,6 +1006,7 @@ struct WorkspaceSurface {
     pending_pane_activate: PaneActivationRequest,
     pending_settings_request: Option<LegendSettingsRequest>,
     pending_study_remove_request: Option<StudyInstanceId>,
+    pending_study_update_request: Option<StudyInstanceId>,
     pending_drawing_tool_default: Option<(ChartDrawingKind, String)>,
     resource_class: ConsumerResourceClass,
     chart_chrome: chart_chrome::ChartChromePreferences,
@@ -2984,6 +2991,11 @@ fn follow_chart_host_event(
         ChartHostEvent::RemoveStudy(study_id) => {
             if let Some(study_id) = StudyInstanceId::try_from_u64(*study_id) {
                 app.pending_study_remove_request = Some(study_id);
+            }
+        }
+        ChartHostEvent::UpdateStudy(study_id) => {
+            if let Some(study_id) = StudyInstanceId::try_from_u64(*study_id) {
+                app.pending_study_update_request = Some(study_id);
             }
         }
         ChartHostEvent::HostEdit { edit, undo } => {
@@ -5228,6 +5240,7 @@ struct TerminalApp {
     chrome: AppChrome,
     shortcut_editor: keyboard_shortcuts::ShortcutEditor,
     study_editor: Option<StudyEditorDialogState>,
+    community_update_task: Option<gpui::Task<()>>,
     assistant: assistant_panel::AssistantPanelState,
     recording: market_recording::MarketRecordingUi,
 }

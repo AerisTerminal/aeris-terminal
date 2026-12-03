@@ -129,6 +129,10 @@ impl DesktopLifecycle {
         &self.services.assistant
     }
 
+    pub(super) fn community_scripts(&self) -> &aeris_account_runtime::CommunityScriptsClient {
+        &self.services.community_scripts
+    }
+
     pub(super) fn persistence(&self) -> &aeris_desktop::chart_chrome::DesktopPersistence {
         &self.services.persistence
     }
