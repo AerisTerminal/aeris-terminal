@@ -6017,6 +6017,86 @@ fn drawing_history_steps_back_and_forward_and_keeps_the_armed_tool() {
     assert!(!redo_chart(&mut chart));
 }
 
+#[test]
+fn drawing_tool_reuses_last_edited_style_and_strips_non_style_fields() {
+    let mut chart = interactive_chart();
+
+    // Draw a horizontal line with default width (2.0), then change its width to 1.0 and lock it.
+    chart.set_drawing_tool(Some(DrawingKind::HorizontalLine));
+    click(&mut chart, 300.0, 180.0);
+    let first = chart.selected_drawing_id().expect("first line selected");
+    assert_eq!(
+        chart
+            .drawing_settings(first)
+            .expect("settings")
+            .number("width"),
+        Some(2.0)
+    );
+    assert!(chart.apply_selected_drawings_options(&serde_json::json!({ "width": 1.0 })));
+    assert!(chart.set_drawing_locked(first, true));
+
+    let styles = chart.selected_drawing_style_options();
+    assert_eq!(styles.len(), 1);
+    assert_eq!(styles[0].0, DrawingKind::HorizontalLine);
+    let saved_width_one = styles[0].1.clone();
+
+    // Draw two more horizontal lines with the saved style: both draw at width 1.0 and unlocked.
+    for y in [210.0, 240.0] {
+        chart.set_drawing_tool_with_options(
+            Some(DrawingKind::HorizontalLine),
+            Some(&saved_width_one),
+        );
+        click(&mut chart, 300.0, y);
+        let id = chart.selected_drawing_id().expect("new line selected");
+        let settings = chart.drawing_settings(id).expect("settings");
+        assert_eq!(settings.number("width"), Some(1.0));
+        assert!(
+            !settings.flag("locked"),
+            "non-style locked state is stripped"
+        );
+    }
+
+    // Change the latest line back to width 2.0 and draw again: width returns to 2.0.
+    assert!(chart.apply_selected_drawings_options(&serde_json::json!({ "width": 2.0 })));
+    let (kind, saved_width_two) = chart
+        .drawing_style_options_json(chart.selected_drawing_id().expect("selected"))
+        .expect("style extracted");
+    assert_eq!(kind, DrawingKind::HorizontalLine);
+    chart.set_drawing_tool_with_options(Some(DrawingKind::HorizontalLine), Some(&saved_width_two));
+    click(&mut chart, 300.0, 270.0);
+    let fourth = chart.selected_drawing_id().expect("fourth line selected");
+    assert_eq!(
+        chart
+            .drawing_settings(fourth)
+            .expect("settings")
+            .number("width"),
+        Some(2.0)
+    );
+
+    // Icon stamps preserve their chosen stamp icon while applying saved style options.
+    chart.set_drawing_stamp(ChartDrawingStamp::Star);
+    click(&mut chart, 340.0, 200.0);
+    let star = chart.selected_drawing_id().expect("star stamp selected");
+    assert!(chart.apply_drawing_options(star, &serde_json::json!({ "icon_size": 36.0 })));
+    let (stamp_kind, stamp_style) = chart
+        .drawing_style_options_json(star)
+        .expect("stamp style extracted");
+    assert_eq!(stamp_kind, DrawingKind::IconStamp);
+    chart.set_drawing_stamp_with_options(ChartDrawingStamp::Bolt, Some(&stamp_style));
+    click(&mut chart, 380.0, 200.0);
+    let bolt = chart.selected_drawing_id().expect("bolt stamp selected");
+    let bolt_settings = chart.drawing_settings(bolt).expect("bolt settings");
+    assert_eq!(bolt_settings.number("icon_size"), Some(36.0));
+    assert_eq!(
+        bolt_settings.text("icon_name"),
+        ChartDrawingStamp::Bolt.icon_name()
+    );
+
+    // Damaged persisted JSON falls back cleanly so arming a tool never fails.
+    chart.set_drawing_tool_with_options(Some(DrawingKind::TrendLine), Some("{invalid json"));
+    assert_eq!(chart.drawing_tool(), Some(DrawingKind::TrendLine));
+}
+
 fn has_legend_row(chart: &AerisChartView, item: LegendItem) -> bool {
     chart.legend_rows().iter().any(|row| row.item == item)
 }

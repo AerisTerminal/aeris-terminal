@@ -1660,6 +1660,7 @@ pub(super) fn terminal_root(
             chart_settings_templates: Vec::new(),
             watchlist_entries: Vec::new(),
             drawing_templates: Vec::new(),
+            drawing_tool_defaults: Vec::new(),
             indicator_templates: Vec::new(),
             saved_layouts: Vec::new(),
             workspace_notice: None,
@@ -1683,6 +1684,7 @@ pub(super) struct TerminalShellInit {
     pub(super) chart_settings_templates: Vec<WorkspaceChartSettingsTemplateState>,
     pub(super) watchlist_entries: Vec<WorkspaceWatchlistEntryState>,
     pub(super) drawing_templates: Vec<WorkspaceDrawingTemplateState>,
+    pub(super) drawing_tool_defaults: Vec<WorkspaceDrawingToolDefaultState>,
     pub(super) indicator_templates: Vec<WorkspaceIndicatorTemplateState>,
     /// A tab showing no layout of this library is given a new one.
     pub(super) saved_layouts: Vec<WorkspaceSavedLayoutState>,
@@ -1867,6 +1869,7 @@ pub(super) fn workspace_tabs_root(
             chart_settings_templates: restored.state.chart_settings_templates.clone(),
             watchlist_entries: restored.state.watchlist_entries.clone(),
             drawing_templates: restored.state.drawing_templates.clone(),
+            drawing_tool_defaults: restored.state.drawing_tool_defaults.clone(),
             indicator_templates: restored.state.indicator_templates.clone(),
             saved_layouts: restored.state.saved_layouts.clone(),
             workspace_notice: restored.notice,

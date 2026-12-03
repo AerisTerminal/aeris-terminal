@@ -187,6 +187,11 @@ pub struct WorkspaceState {
     /// recording existed and whenever nothing is chosen, so recording stays off.
     #[prost(message, optional, tag = "25")]
     pub market_recording: Option<WorkspaceMarketRecordingState>,
+    /// Per-drawing-kind last-edited style options used when arming that drawing tool again,
+    /// at most one per drawing kind. Absent in older documents, which fall back to Aeris
+    /// Charts built-in tool defaults.
+    #[prost(message, repeated, tag = "26")]
+    pub drawing_tool_defaults: Vec<WorkspaceDrawingToolDefaultState>,
 }
 
 /// The instruments the user chose to record and the size cap of every recording together.
@@ -447,6 +452,18 @@ pub struct WorkspaceDrawingTemplateState {
     pub name: String,
     #[prost(string, tag = "3")]
     pub template_json: String,
+}
+
+/// The last-edited style options remembered for one Aeris Charts drawing tool kind, applied
+/// automatically when the user arms that tool again.
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct WorkspaceDrawingToolDefaultState {
+    /// The Aeris Charts drawing kind wire name, for example `trend_line`.
+    #[prost(string, tag = "1")]
+    pub kind: String,
+    /// Style-only options JSON object produced by Aeris Charts (non-style keys stripped).
+    #[prost(string, tag = "2")]
+    pub options_json: String,
 }
 
 /// One durable native watchlist row. Live prices remain runtime-owned and are

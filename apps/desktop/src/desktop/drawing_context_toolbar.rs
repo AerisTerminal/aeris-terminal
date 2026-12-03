@@ -226,6 +226,21 @@ impl TerminalApp {
         }
     }
 
+    /// Stores last-edited style defaults for each affected drawing kind and queues persistence.
+    pub(super) fn remember_drawing_tool_defaults(
+        &mut self,
+        styles: Vec<(ChartDrawingKind, String)>,
+        cx: &App,
+    ) {
+        let mut changed = false;
+        for (kind, options_json) in styles {
+            changed |= self.saved.store_drawing_tool_default(kind, options_json);
+        }
+        if changed {
+            self.record_layout_change(cx);
+        }
+    }
+
     /// One option change for every selected drawing. Outside the color picker's session it is
     /// its own undo step.
     fn apply_drawing_toolbar_option(&mut self, name: &str, value: Value, cx: &mut Context<Self>) {
@@ -233,11 +248,17 @@ impl TerminalApp {
             return;
         };
         let patch = single_option(name, value);
-        selected.chart.update(cx, |chart, chart_cx| {
+        let updated_styles = selected.chart.update(cx, |chart, chart_cx| {
             if chart.apply_selected_drawings_options(&patch) {
                 chart_cx.notify();
+                chart.selected_drawing_style_options()
+            } else {
+                Vec::new()
             }
         });
+        if !updated_styles.is_empty() {
+            self.remember_drawing_tool_defaults(updated_styles, cx);
+        }
         cx.notify();
     }
 
@@ -297,7 +318,7 @@ impl TerminalApp {
     }
 
     /// Ends the picker's session, keeping its edits as one undo step.
-    fn end_drawing_toolbar_color_edit(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn end_drawing_toolbar_color_edit(&mut self, cx: &mut Context<Self>) {
         let Some(picker) = self.chrome.context_toolbar_mut().color_picker.take() else {
             return;
         };
@@ -472,11 +493,17 @@ impl TerminalApp {
         let Some(selected) = self.toolbar_drawing(cx) else {
             return;
         };
-        let applied = selected.chart.update(cx, |chart, chart_cx| {
+        let (applied, updated_style) = selected.chart.update(cx, |chart, chart_cx| {
             let applied = chart.apply_drawing_template_json(selected.settings.id, &json);
             chart_cx.notify();
-            applied
+            let style = applied
+                .then(|| chart.drawing_style_options_json(selected.settings.id))
+                .flatten();
+            (applied, style)
         });
+        if let Some((kind, options_json)) = updated_style {
+            self.remember_drawing_tool_defaults(vec![(kind, options_json)], cx);
+        }
         let toolbar = self.chrome.context_toolbar_mut();
         if applied {
             toolbar.menu = None;

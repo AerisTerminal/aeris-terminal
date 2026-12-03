@@ -165,14 +165,33 @@ impl TerminalApp {
                     surface.set_market_resource_class(resource_class, surface_cx);
                 });
                 cx.observe(&pane.surface, |app, surface, cx| {
-                    if surface.update(cx, |surface, _| surface.take_chart_persistence_dirty()) {
-                        app.record_layout_change(cx);
-                    }
-                    cx.notify();
+                    app.absorb_surface_observation(&surface, cx);
                 })
                 .detach();
             }
         }
+    }
+
+    /// Absorbs pane-originated workspace durability changes (chart persistence and committed
+    /// drawing settings defaults) whenever a surface notifies.
+    fn absorb_surface_observation(
+        &mut self,
+        surface: &Entity<WorkspaceSurface>,
+        cx: &mut Context<Self>,
+    ) {
+        let (pending_default, dirty) = surface.update(cx, |surface, _| {
+            (
+                surface.take_pending_drawing_tool_default(),
+                surface.take_chart_persistence_dirty(),
+            )
+        });
+        if let Some((kind, options_json)) = pending_default {
+            self.remember_drawing_tool_defaults(vec![(kind, options_json)], cx);
+        }
+        if dirty {
+            self.record_layout_change(cx);
+        }
+        cx.notify();
     }
 
     /// Points a pane's market mailbox at that pane's own frame mark.
@@ -322,9 +341,12 @@ impl TerminalApp {
                 restored,
                 layout_library,
                 layout_drawings,
-                init.chart_settings_templates,
-                init.drawing_templates,
-                init.indicator_templates,
+                saved_workspace::SavedWorkspaceTemplates {
+                    chart_settings: init.chart_settings_templates,
+                    drawings: init.drawing_templates,
+                    drawing_tool_defaults: init.drawing_tool_defaults,
+                    indicators: init.indicator_templates,
+                },
             ),
             chart_menus: ChartMenus::default(),
             overlays: OverlayStack::new(command_palette_input),
@@ -753,13 +775,24 @@ impl TerminalApp {
         }
     }
 
+    fn drawing_tool_default_options(&self, tool: DrawingToolChoice) -> Option<String> {
+        let kind = match tool {
+            DrawingToolChoice::Cursor => return None,
+            DrawingToolChoice::Kind(kind) => kind,
+            DrawingToolChoice::Stamp(_) => ChartDrawingKind::IconStamp,
+        };
+        self.saved.drawing_tool_default(kind).map(str::to_string)
+    }
+
     pub(super) fn select_drawing_tool_on_active_workspace(
         &mut self,
         tool: DrawingToolChoice,
         cx: &mut Context<Self>,
     ) {
+        self.end_drawing_toolbar_color_edit(cx);
         self.chrome.tool_menu_mut().record(tool);
         cx.notify();
+        let default_options = self.drawing_tool_default_options(tool);
         let panes: Vec<_> = self
             .tabs
             .active()
@@ -769,7 +802,7 @@ impl TerminalApp {
             .collect();
         for surface in &panes {
             surface.update(cx, |surface, surface_cx| {
-                surface.select_drawing_tool(tool, surface_cx);
+                surface.select_drawing_tool(tool, default_options.as_deref(), surface_cx);
             });
         }
         if tool != DrawingToolChoice::Cursor
@@ -2902,10 +2935,7 @@ impl TerminalApp {
             return Err(error);
         }
         cx.observe(&surface, |app, surface, cx| {
-            if surface.update(cx, |surface, _| surface.take_chart_persistence_dirty()) {
-                app.record_layout_change(cx);
-            }
-            cx.notify();
+            app.absorb_surface_observation(&surface, cx);
         })
         .detach();
         self.remember_active_tab_page();
@@ -2990,18 +3020,16 @@ impl TerminalApp {
         );
         Self::wire_pane_notices(&surface, cx);
         Self::wire_pane_market_wake(&surface, self.frames.dirty(), cx);
+        let default_options = self.drawing_tool_default_options(drawing_tool);
         surface.update(cx, |surface, surface_cx| {
             surface.apply_theme(&self.theme, surface_cx);
             surface.set_market_resource_class(ConsumerResourceClass::Foreground, surface_cx);
-            surface.select_drawing_tool(drawing_tool, surface_cx);
+            surface.select_drawing_tool(drawing_tool, default_options.as_deref(), surface_cx);
             surface.chrome.set_side_panel_size(side_panel_size);
             surface.apply_side_panels(side_panels, surface_cx);
         });
         cx.observe(&surface, |app, surface, cx| {
-            if surface.update(cx, |surface, _| surface.take_chart_persistence_dirty()) {
-                app.record_layout_change(cx);
-            }
-            cx.notify();
+            app.absorb_surface_observation(&surface, cx);
         })
         .detach();
         let workspace = self.tabs.active_mut();

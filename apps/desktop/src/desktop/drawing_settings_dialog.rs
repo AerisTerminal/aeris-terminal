@@ -668,6 +668,12 @@ impl WorkspaceSurface {
             self.indicator_settings_dialog.take()
         {
             end_drawing_settings_session(&dialog, keep, cx);
+            if keep {
+                self.pending_drawing_tool_default = dialog
+                    .chart
+                    .read(cx)
+                    .drawing_style_options_json(dialog.drawing);
+            }
         }
         cx.notify();
     }

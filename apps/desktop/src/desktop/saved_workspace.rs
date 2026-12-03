@@ -9,12 +9,14 @@ use std::collections::BTreeMap;
 use super::chart_drawings::LayoutDrawings;
 use super::layout_library::LayoutLibrary;
 use super::local_state::{
-    MAXIMUM_CHART_SETTINGS_TEMPLATES, MAXIMUM_DRAWING_TEMPLATES, MAXIMUM_INDICATOR_TEMPLATES,
+    MAXIMUM_CHART_SETTINGS_TEMPLATES, MAXIMUM_DRAWING_TEMPLATES, MAXIMUM_DRAWING_TOOL_DEFAULTS,
+    MAXIMUM_INDICATOR_TEMPLATES,
 };
 use super::workspace_persistence::{WorkspaceLayoutPersistence, WorkspaceSaveContent};
 use super::{
-    WorkspaceChartSettingsTemplateState, WorkspaceChromeState, WorkspaceDrawingTemplateState,
-    WorkspaceTabState, WorkspaceWatchlistEntryState,
+    ChartDrawingKind, WorkspaceChartSettingsTemplateState, WorkspaceChromeState,
+    WorkspaceDrawingTemplateState, WorkspaceDrawingToolDefaultState, WorkspaceTabState,
+    WorkspaceWatchlistEntryState,
 };
 use aeris_contracts::{
     WorkspaceIndicatorTemplateState, WorkspaceMarketRecordingState, WorkspaceScreenerScanState,
@@ -27,6 +29,7 @@ pub(super) enum UnsavedEdit {
     DrawingTemplates,
     Watchlist,
     IndicatorTemplates,
+    DrawingToolDefaults,
 }
 
 impl UnsavedEdit {
@@ -36,6 +39,7 @@ impl UnsavedEdit {
             Self::DrawingTemplates => 2,
             Self::Watchlist => 4,
             Self::IndicatorTemplates => 8,
+            Self::DrawingToolDefaults => 16,
         }
     }
 }
@@ -66,6 +70,15 @@ pub(super) enum WorkspaceSave {
     Failed(String),
 }
 
+/// User-owned chart/drawing/indicator templates and per-kind sticky drawing tool defaults.
+#[derive(Default)]
+pub(super) struct SavedWorkspaceTemplates {
+    pub(super) chart_settings: Vec<WorkspaceChartSettingsTemplateState>,
+    pub(super) drawings: Vec<WorkspaceDrawingTemplateState>,
+    pub(super) drawing_tool_defaults: Vec<WorkspaceDrawingToolDefaultState>,
+    pub(super) indicators: Vec<WorkspaceIndicatorTemplateState>,
+}
+
 pub(super) struct SavedWorkspace {
     writer: Option<WorkspaceLayoutPersistence>,
     /// The snapshot and library revision of the last save the writer accepted.
@@ -78,6 +91,8 @@ pub(super) struct SavedWorkspace {
     chart_settings_templates: Vec<WorkspaceChartSettingsTemplateState>,
     /// User-named drawing style templates of every kind, shared by every chart.
     drawing_templates: Vec<WorkspaceDrawingTemplateState>,
+    /// Last-edited style options per drawing kind, applied when arming that tool again.
+    drawing_tool_defaults: Vec<WorkspaceDrawingToolDefaultState>,
     /// User-named indicator templates, shared by every chart.
     indicator_templates: Vec<WorkspaceIndicatorTemplateState>,
 }
@@ -85,14 +100,12 @@ pub(super) struct SavedWorkspace {
 impl SavedWorkspace {
     /// `restored` is the workspace as it opened. The library counts as unsaved until its
     /// first save, so a library the restore changed is written back.
-    pub(super) const fn new(
+    pub(super) fn new(
         writer: Option<WorkspaceLayoutPersistence>,
         restored: WorkspaceSnapshot,
         layouts: LayoutLibrary,
         layout_drawings: BTreeMap<u64, LayoutDrawings>,
-        chart_settings_templates: Vec<WorkspaceChartSettingsTemplateState>,
-        drawing_templates: Vec<WorkspaceDrawingTemplateState>,
-        indicator_templates: Vec<WorkspaceIndicatorTemplateState>,
+        templates: SavedWorkspaceTemplates,
     ) -> Self {
         Self {
             writer,
@@ -101,9 +114,10 @@ impl SavedWorkspace {
             unsaved: 0,
             layouts,
             layout_drawings,
-            chart_settings_templates,
-            drawing_templates,
-            indicator_templates,
+            chart_settings_templates: templates.chart_settings,
+            drawing_templates: templates.drawings,
+            drawing_tool_defaults: templates.drawing_tool_defaults,
+            indicator_templates: templates.indicators,
         }
     }
 
@@ -250,6 +264,50 @@ impl SavedWorkspace {
         true
     }
 
+    /// Returns the last-edited style options JSON for `kind`, if the user has customized it.
+    pub(super) fn drawing_tool_default(&self, kind: ChartDrawingKind) -> Option<&str> {
+        let name = kind.name();
+        self.drawing_tool_defaults
+            .iter()
+            .find(|entry| entry.kind == name)
+            .map(|entry| entry.options_json.as_str())
+    }
+
+    /// Remembers `options_json` as the style default for future drawings of `kind`. Returns
+    /// whether the stored default changed.
+    pub(super) fn store_drawing_tool_default(
+        &mut self,
+        kind: ChartDrawingKind,
+        options_json: String,
+    ) -> bool {
+        if options_json.is_empty()
+            || options_json.len() > aeris_chart_integration::MAX_DRAWING_TEMPLATE_BYTES
+        {
+            return false;
+        }
+        let name = kind.name();
+        if let Some(existing) = self
+            .drawing_tool_defaults
+            .iter_mut()
+            .find(|entry| entry.kind == name)
+        {
+            if existing.options_json == options_json {
+                return false;
+            }
+            existing.options_json = options_json;
+        } else if self.drawing_tool_defaults.len() < MAXIMUM_DRAWING_TOOL_DEFAULTS {
+            self.drawing_tool_defaults
+                .push(WorkspaceDrawingToolDefaultState {
+                    kind: name.to_string(),
+                    options_json,
+                });
+        } else {
+            return false;
+        }
+        self.mark_unsaved(UnsavedEdit::DrawingToolDefaults);
+        true
+    }
+
     pub(super) const fn mark_unsaved(&mut self, edit: UnsavedEdit) {
         self.unsaved |= edit.bit();
     }
@@ -270,6 +328,7 @@ impl SavedWorkspace {
             chart_settings_templates: self.chart_settings_templates.clone(),
             watchlist_entries: snapshot.watchlist.clone(),
             drawing_templates: self.drawing_templates.clone(),
+            drawing_tool_defaults: self.drawing_tool_defaults.clone(),
             saved_layouts: self.layouts.states(),
             chart_chrome: snapshot.chart_chrome.clone(),
             screener_scans: snapshot.screener_scans.clone(),
@@ -305,9 +364,7 @@ mod tests {
             restored,
             LayoutLibrary::new(Vec::new()),
             BTreeMap::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
+            SavedWorkspaceTemplates::default(),
         )
     }
 
@@ -363,6 +420,7 @@ mod tests {
             UnsavedEdit::DrawingTemplates,
             UnsavedEdit::Watchlist,
             UnsavedEdit::IndicatorTemplates,
+            UnsavedEdit::DrawingToolDefaults,
         ] {
             saved.mark_unsaved(edit);
             assert!(
@@ -404,6 +462,43 @@ mod tests {
         assert!(saved.store_chart_settings_template(chart_template("day")));
         assert!(saved.remove_chart_settings_template(0));
         assert!(!saved.remove_chart_settings_template(MAXIMUM_CHART_SETTINGS_TEMPLATES));
+    }
+
+    #[test]
+    fn drawing_tool_defaults_replace_per_kind_and_mark_unsaved_only_on_change() {
+        let mut saved = workspace(snapshot(1));
+        saved.record_saved(snapshot(1), saved.layouts().revision());
+        assert_eq!(
+            saved.drawing_tool_default(ChartDrawingKind::TrendLine),
+            None
+        );
+
+        assert!(saved.store_drawing_tool_default(
+            ChartDrawingKind::TrendLine,
+            r#"{"width":1.0}"#.to_string(),
+        ));
+        assert_eq!(
+            saved.drawing_tool_default(ChartDrawingKind::TrendLine),
+            Some(r#"{"width":1.0}"#)
+        );
+        assert!(!saved.is_saved(&snapshot(1), saved.layouts().revision()));
+
+        saved.record_saved(snapshot(1), saved.layouts().revision());
+        assert!(!saved.store_drawing_tool_default(
+            ChartDrawingKind::TrendLine,
+            r#"{"width":1.0}"#.to_string(),
+        ));
+        assert!(saved.is_saved(&snapshot(1), saved.layouts().revision()));
+
+        assert!(saved.store_drawing_tool_default(
+            ChartDrawingKind::TrendLine,
+            r#"{"width":2.0}"#.to_string(),
+        ));
+        assert_eq!(
+            saved.drawing_tool_default(ChartDrawingKind::TrendLine),
+            Some(r#"{"width":2.0}"#)
+        );
+        assert!(!saved.store_drawing_tool_default(ChartDrawingKind::TrendLine, String::new()));
     }
 
     #[test]

@@ -235,6 +235,7 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         pending_pane_activate: PaneActivationRequest::None,
         pending_settings_request: None,
         pending_study_remove_request: None,
+        pending_drawing_tool_default: None,
         resource_class: ConsumerResourceClass::Foreground,
         chart_chrome: init.chart_chrome,
         retained_chart_presentation: RetainedChartPresentation::default(),
@@ -550,6 +551,12 @@ impl PanePresentation {
 impl WorkspaceSurface {
     pub(super) const fn take_chart_persistence_dirty(&mut self) -> bool {
         self.persistence.take_dirty()
+    }
+
+    pub(super) fn take_pending_drawing_tool_default(
+        &mut self,
+    ) -> Option<(ChartDrawingKind, String)> {
+        self.pending_drawing_tool_default.take()
     }
 
     /// State to persist while no chart has data to read from (startup, or a symbol or timeframe
@@ -6480,13 +6487,22 @@ impl WorkspaceSurface {
         }
     }
 
-    pub(super) fn select_drawing_tool(&mut self, tool: DrawingToolChoice, cx: &mut Context<Self>) {
+    pub(super) fn select_drawing_tool(
+        &mut self,
+        tool: DrawingToolChoice,
+        default_options: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(chart) = &self.chart {
             chart.update(cx, |chart, chart_cx| {
                 match tool {
                     DrawingToolChoice::Cursor => chart.set_drawing_tool(None),
-                    DrawingToolChoice::Kind(kind) => chart.set_drawing_tool(Some(kind)),
-                    DrawingToolChoice::Stamp(stamp) => chart.set_drawing_stamp(stamp),
+                    DrawingToolChoice::Kind(kind) => {
+                        chart.set_drawing_tool_with_options(Some(kind), default_options);
+                    }
+                    DrawingToolChoice::Stamp(stamp) => {
+                        chart.set_drawing_stamp_with_options(stamp, default_options);
+                    }
                 }
                 chart_cx.notify();
             });

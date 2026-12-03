@@ -1,15 +1,16 @@
 use aeris_contracts::{
     InstallProviderInstrument, SeriesCadence, SeriesKey, WorkspaceChartIndicatorState,
     WorkspaceChartSettingsTemplateState, WorkspaceChartState, WorkspaceChartStudyState,
-    WorkspaceDrawingTemplateState, WorkspaceIndicatorTemplateState,
-    WorkspaceInstrumentDrawingsState, WorkspaceLayoutState, WorkspaceMarketRecordingState,
-    WorkspaceOrderBookState, WorkspaceOrderFlowSettingsState, WorkspacePaneKind,
-    WorkspacePaneState, WorkspaceRecordedInstrumentState, WorkspaceSavedLayoutState,
-    WorkspaceScanComparison, WorkspaceScanConditionState, WorkspaceScanMatchMode,
-    WorkspaceScanOperandKind, WorkspaceScanOperandState, WorkspaceScanStudyParameterState,
-    WorkspaceScreenerScanState, WorkspaceSplitAxis, WorkspaceState, WorkspaceStudyDependencyKind,
-    WorkspaceStudyDependencyState, WorkspaceStudyMarketStream, WorkspaceStudySettingState,
-    WorkspaceTabState, WorkspaceWatchlistEntryState, workspace_study_setting_state,
+    WorkspaceDrawingTemplateState, WorkspaceDrawingToolDefaultState,
+    WorkspaceIndicatorTemplateState, WorkspaceInstrumentDrawingsState, WorkspaceLayoutState,
+    WorkspaceMarketRecordingState, WorkspaceOrderBookState, WorkspaceOrderFlowSettingsState,
+    WorkspacePaneKind, WorkspacePaneState, WorkspaceRecordedInstrumentState,
+    WorkspaceSavedLayoutState, WorkspaceScanComparison, WorkspaceScanConditionState,
+    WorkspaceScanMatchMode, WorkspaceScanOperandKind, WorkspaceScanOperandState,
+    WorkspaceScanStudyParameterState, WorkspaceScreenerScanState, WorkspaceSplitAxis,
+    WorkspaceState, WorkspaceStudyDependencyKind, WorkspaceStudyDependencyState,
+    WorkspaceStudyMarketStream, WorkspaceStudySettingState, WorkspaceTabState,
+    WorkspaceWatchlistEntryState, workspace_study_setting_state,
 };
 use prost::Message as _;
 
@@ -278,6 +279,10 @@ fn workspace_contract_round_trips_directly_as_protobuf() {
             favorite: true,
         }],
         market_recording: None,
+        drawing_tool_defaults: vec![WorkspaceDrawingToolDefaultState {
+            kind: "trend_line".into(),
+            options_json: r#"{"width":1.0}"#.into(),
+        }],
     };
     let decoded =
         WorkspaceState::decode(workspace.encode_to_vec().as_slice()).expect("workspace decodes");

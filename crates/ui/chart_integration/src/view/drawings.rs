@@ -196,6 +196,32 @@ fn drawing_tool_template(kind: ChartDrawingKind, stamp: ChartDrawingStamp) -> Op
     Some(patch.to_string())
 }
 
+/// Merges saved per-kind style options with any host-provided template fields (such as the chosen
+/// icon stamp name).
+fn merge_drawing_tool_template(
+    kind: ChartDrawingKind,
+    stamp: ChartDrawingStamp,
+    options_json: Option<&str>,
+) -> Option<String> {
+    match kind {
+        ChartDrawingKind::IconStamp => {
+            let mut map = options_json
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+                .and_then(|value| match value {
+                    serde_json::Value::Object(map) => Some(map),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            map.insert(
+                "icon_name".to_string(),
+                serde_json::Value::String(stamp.icon_name().to_string()),
+            );
+            Some(serde_json::Value::Object(map).to_string())
+        }
+        _ => options_json.map(str::to_string),
+    }
+}
+
 impl AerisChartView {
     /// Returns the drawing tool currently armed on the chart surface, `None` for the cursor.
     #[must_use]
@@ -206,21 +232,53 @@ impl AerisChartView {
     /// Arms a drawing tool (or the cursor with `None`), replacing any unfinished gesture. The
     /// icon-stamp tool arms with the first built-in stamp.
     pub fn set_drawing_tool(&mut self, tool: Option<ChartDrawingKind>) {
-        let template = tool.and_then(|kind| drawing_tool_template(kind, ChartDrawingStamp::ALL[0]));
-        self.arm_drawing_tool(tool, template.as_deref());
+        self.set_drawing_tool_with_options(tool, None);
+    }
+
+    /// Arms a drawing tool (or the cursor with `None`) with optional saved per-kind style
+    /// options. If the options are rejected by Aeris Charts, falls back to built-in defaults so a
+    /// stale or damaged preference never blocks drawing.
+    pub fn set_drawing_tool_with_options(
+        &mut self,
+        tool: Option<ChartDrawingKind>,
+        options_json: Option<&str>,
+    ) {
+        let fallback = tool.and_then(|kind| drawing_tool_template(kind, ChartDrawingStamp::ALL[0]));
+        let template = tool.and_then(|kind| {
+            merge_drawing_tool_template(kind, ChartDrawingStamp::ALL[0], options_json)
+        });
+        self.arm_drawing_tool(tool, template.as_deref(), fallback.as_deref());
     }
 
     /// Arms the icon-stamp tool with one built-in stamp.
     pub fn set_drawing_stamp(&mut self, stamp: ChartDrawingStamp) {
-        let kind = ChartDrawingKind::IconStamp;
-        let template = drawing_tool_template(kind, stamp);
-        self.arm_drawing_tool(Some(kind), template.as_deref());
+        self.set_drawing_stamp_with_options(stamp, None);
     }
 
-    fn arm_drawing_tool(&mut self, tool: Option<ChartDrawingKind>, template: Option<&str>) {
+    /// Arms the icon-stamp tool with one built-in stamp and optional saved style options.
+    pub fn set_drawing_stamp_with_options(
+        &mut self,
+        stamp: ChartDrawingStamp,
+        options_json: Option<&str>,
+    ) {
+        let kind = ChartDrawingKind::IconStamp;
+        let fallback = drawing_tool_template(kind, stamp);
+        let template = merge_drawing_tool_template(kind, stamp, options_json);
+        self.arm_drawing_tool(Some(kind), template.as_deref(), fallback.as_deref());
+    }
+
+    fn arm_drawing_tool(
+        &mut self,
+        tool: Option<ChartDrawingKind>,
+        template: Option<&str>,
+        fallback: Option<&str>,
+    ) {
         self.engine.input_cancel();
         let _ = self.finish_text_edit();
-        let armed = self.engine.set_drawing_tool(tool, template, None);
+        let mut armed = self.engine.set_drawing_tool(tool, template, None);
+        if !armed && template != fallback {
+            armed = self.engine.set_drawing_tool(tool, fallback, None);
+        }
         debug_assert!(armed, "every built-in drawing tool has a valid template");
         self.invalidate_series_frame();
     }
@@ -532,6 +590,43 @@ impl AerisChartView {
     #[must_use]
     pub fn drawing_template_json(&self, id: DrawingId, name: &str) -> Option<String> {
         self.engine.drawing_template_json(id, name)
+    }
+
+    /// Extracts the drawing's kind and style-only options JSON object (non-style keys stripped
+    /// by Aeris Charts), ready to pass to [`Self::set_drawing_tool_with_options`].
+    #[must_use]
+    pub fn drawing_style_options_json(&self, id: DrawingId) -> Option<(ChartDrawingKind, String)> {
+        let kind = self.engine.drawing(id)?.kind;
+        let template_json = self.engine.drawing_template_json(id, "_")?;
+        let template: serde_json::Value = serde_json::from_str(&template_json).ok()?;
+        let options = template.get("options")?;
+        options.is_object().then(|| (kind, options.to_string()))
+    }
+
+    /// Extracts the style-only options for every drawing kind represented in the current
+    /// selection. When several selected drawings share a kind, the primary selection wins.
+    #[must_use]
+    pub fn selected_drawing_style_options(&self) -> Vec<(ChartDrawingKind, String)> {
+        let primary = self.engine.selected_drawing();
+        let ordered_ids = self
+            .engine
+            .selected_drawings()
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != primary)
+            .chain(primary);
+        let mut styles: Vec<(ChartDrawingKind, String)> = Vec::new();
+        for id in ordered_ids {
+            let Some((kind, options_json)) = self.drawing_style_options_json(id) else {
+                continue;
+            };
+            if let Some(existing) = styles.iter_mut().find(|(existing, _)| *existing == kind) {
+                existing.1 = options_json;
+            } else {
+                styles.push((kind, options_json));
+            }
+        }
+        styles
     }
 
     /// Restyles a drawing from a template of its own kind, as one undo step.

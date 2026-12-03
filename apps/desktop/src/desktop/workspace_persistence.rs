@@ -14,6 +14,7 @@ struct WorkspaceLayoutRequest {
     chart_settings_templates: Vec<WorkspaceChartSettingsTemplateState>,
     watchlist_entries: Vec<WorkspaceWatchlistEntryState>,
     drawing_templates: Vec<WorkspaceDrawingTemplateState>,
+    drawing_tool_defaults: Vec<WorkspaceDrawingToolDefaultState>,
     saved_layouts: Vec<Arc<WorkspaceSavedLayoutState>>,
     chart_chrome: aeris_contracts::WorkspaceChromeState,
     screener_scans: Vec<aeris_contracts::WorkspaceScreenerScanState>,
@@ -28,6 +29,7 @@ pub(super) struct WorkspaceSaveContent {
     pub(super) chart_settings_templates: Vec<WorkspaceChartSettingsTemplateState>,
     pub(super) watchlist_entries: Vec<WorkspaceWatchlistEntryState>,
     pub(super) drawing_templates: Vec<WorkspaceDrawingTemplateState>,
+    pub(super) drawing_tool_defaults: Vec<WorkspaceDrawingToolDefaultState>,
     pub(super) saved_layouts: Vec<Arc<WorkspaceSavedLayoutState>>,
     pub(super) chart_chrome: aeris_contracts::WorkspaceChromeState,
     pub(super) screener_scans: Vec<aeris_contracts::WorkspaceScreenerScanState>,
@@ -212,6 +214,7 @@ impl WorkspaceLayoutPersistence {
             chart_settings_templates: content.chart_settings_templates,
             watchlist_entries: content.watchlist_entries,
             drawing_templates: content.drawing_templates,
+            drawing_tool_defaults: content.drawing_tool_defaults,
             saved_layouts: content.saved_layouts,
             chart_chrome: content.chart_chrome,
             screener_scans: content.screener_scans,
@@ -255,6 +258,7 @@ impl WorkspaceLayoutPersistence {
             chart_settings_templates: Vec::new(),
             watchlist_entries: Vec::new(),
             drawing_templates: Vec::new(),
+            drawing_tool_defaults: Vec::new(),
             saved_layouts: Vec::new(),
             chart_chrome: aeris_contracts::WorkspaceChromeState::default(),
             screener_scans: Vec::new(),
@@ -351,6 +355,7 @@ fn apply_workspace_save(document: &mut WorkspaceState, request: WorkspaceLayoutR
         .collect();
     document.watchlist_entries = request.watchlist_entries;
     document.drawing_templates = request.drawing_templates;
+    document.drawing_tool_defaults = request.drawing_tool_defaults;
     document.saved_layouts = request
         .saved_layouts
         .iter()
@@ -509,6 +514,7 @@ mod tests {
                 chart_settings_templates: vec![template.clone()],
                 watchlist_entries: vec![watchlist_entry.clone()],
                 drawing_templates: vec![drawing_template.clone()],
+                drawing_tool_defaults: Vec::new(),
                 saved_layouts: local_state::default_workspace()
                     .saved_layouts
                     .into_iter()
@@ -742,6 +748,10 @@ mod tests {
             }],
             capacity_bytes: aeris_market_runtime::DEFAULT_RECORDING_CAPACITY_BYTES,
         };
+        let drawing_tool_default = WorkspaceDrawingToolDefaultState {
+            kind: "trend_line".to_string(),
+            options_json: r#"{"width":1.0}"#.to_string(),
+        };
         writer
             .request_with_chart_settings(WorkspaceSaveContent {
                 active_workspace_id: 1,
@@ -749,6 +759,7 @@ mod tests {
                 chart_settings_templates: Vec::new(),
                 watchlist_entries: Vec::new(),
                 drawing_templates: Vec::new(),
+                drawing_tool_defaults: vec![drawing_tool_default.clone()],
                 saved_layouts: Vec::new(),
                 chart_chrome: chrome.clone(),
                 screener_scans: vec![scan.clone()],
@@ -771,6 +782,7 @@ mod tests {
         assert_eq!(saved.screener_scans, vec![scan]);
         assert_eq!(saved.indicator_templates, vec![indicator_template]);
         assert_eq!(saved.market_recording, Some(market_recording));
+        assert_eq!(saved.drawing_tool_defaults, vec![drawing_tool_default]);
         std::fs::remove_dir_all(&root).expect("fixture root removed");
     }
 

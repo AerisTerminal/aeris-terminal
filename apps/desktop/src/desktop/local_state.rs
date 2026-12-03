@@ -12,10 +12,11 @@ use super::workspace_migrations::{
 use aeris_contracts::{
     InstallProviderInstrument, PriceAlertCondition, PriceAlertFrequency, PriceAlertStatus,
     SeriesKey, WorkspaceChartAppearanceState, WorkspaceChartSettingsTemplateState,
-    WorkspaceChartStudyState, WorkspaceDrawingTemplateState, WorkspaceIndicatorTemplateState,
-    WorkspaceLayoutState, WorkspacePaneKind, WorkspacePaneState, WorkspaceSavedLayoutState,
-    WorkspaceSplitAxis, WorkspaceState, WorkspaceStudyDependencyKind, WorkspaceStudyMarketStream,
-    WorkspaceTabState, WorkspaceWatchlistEntryState, workspace_study_setting_state,
+    WorkspaceChartStudyState, WorkspaceDrawingTemplateState, WorkspaceDrawingToolDefaultState,
+    WorkspaceIndicatorTemplateState, WorkspaceLayoutState, WorkspacePaneKind, WorkspacePaneState,
+    WorkspaceSavedLayoutState, WorkspaceSplitAxis, WorkspaceState, WorkspaceStudyDependencyKind,
+    WorkspaceStudyMarketStream, WorkspaceTabState, WorkspaceWatchlistEntryState,
+    workspace_study_setting_state,
 };
 use aeris_market_data::ChartInterval;
 use prost::Message as _;
@@ -416,6 +417,7 @@ pub(super) fn default_workspace() -> WorkspaceState {
         screener_scans: Vec::new(),
         indicator_templates: Vec::new(),
         market_recording: None,
+        drawing_tool_defaults: Vec::new(),
     }
 }
 
@@ -485,6 +487,13 @@ pub(super) fn sanitize_workspace(mut workspace: WorkspaceState) -> WorkspaceStat
     workspace
         .drawing_templates
         .truncate(MAXIMUM_DRAWING_TEMPLATES);
+    let mut drawing_default_kinds = std::collections::BTreeSet::new();
+    workspace.drawing_tool_defaults.retain(|entry| {
+        valid_drawing_tool_default(entry) && drawing_default_kinds.insert(entry.kind.clone())
+    });
+    workspace
+        .drawing_tool_defaults
+        .truncate(MAXIMUM_DRAWING_TOOL_DEFAULTS);
     sanitize_indicator_templates(&mut workspace.indicator_templates);
     // Aeris Charts owns the canonical style defaults. Retire the legacy host-side
     // default template so reset cannot be overwritten after the engine API runs.
@@ -682,6 +691,17 @@ fn valid_drawing_template(template: &WorkspaceDrawingTemplateState) -> bool {
         && aeris_chart_integration::ChartDrawingKind::from_name(&template.kind).is_some()
         && !template.template_json.is_empty()
         && template.template_json.len() <= aeris_chart_integration::MAX_DRAWING_TEMPLATE_BYTES
+}
+
+/// Bounded per-kind drawing tool defaults; Aeris Charts validates the options when arming.
+pub(super) const MAXIMUM_DRAWING_TOOL_DEFAULTS: usize = 128;
+
+fn valid_drawing_tool_default(entry: &WorkspaceDrawingToolDefaultState) -> bool {
+    aeris_chart_integration::ChartDrawingKind::from_name(&entry.kind).is_some()
+        && !entry.options_json.is_empty()
+        && entry.options_json.len() <= aeris_chart_integration::MAX_DRAWING_TEMPLATE_BYTES
+        && serde_json::from_str::<serde_json::Value>(&entry.options_json)
+            .is_ok_and(|value| value.is_object())
 }
 
 fn valid_chart_time_zone(time_zone: &str) -> bool {
@@ -2339,6 +2359,41 @@ mod tests {
             template("rectangle", "Orange")
         );
         assert_eq!(sanitized.drawing_templates[2].name, "Ray 0");
+    }
+
+    #[test]
+    fn sanitizer_keeps_unique_valid_drawing_tool_defaults_and_drops_invalid_ones() {
+        let entry = |kind: &str, options_json: &str| WorkspaceDrawingToolDefaultState {
+            kind: kind.to_string(),
+            options_json: options_json.to_string(),
+        };
+        let mut workspace = default_workspace();
+        workspace.drawing_tool_defaults = vec![
+            entry("trend_line", r#"{"width":1.0}"#),
+            entry("trend_line", r#"{"width":3.0}"#),
+            entry("horizontal_line", r#"{"width":4.0}"#),
+            entry("not_a_drawing", r#"{"width":1.0}"#),
+            entry("rectangle", "not json"),
+            entry("ray", "[1,2,3]"),
+            entry("arrow_line", ""),
+            entry(
+                "brush",
+                &format!(
+                    r#"{{"pad":"{}"}}"#,
+                    "x".repeat(aeris_chart_integration::MAX_DRAWING_TEMPLATE_BYTES)
+                ),
+            ),
+        ];
+
+        let sanitized = sanitize_workspace(workspace);
+
+        assert_eq!(
+            sanitized.drawing_tool_defaults,
+            vec![
+                entry("trend_line", r#"{"width":1.0}"#),
+                entry("horizontal_line", r#"{"width":4.0}"#),
+            ]
+        );
     }
 
     #[test]
