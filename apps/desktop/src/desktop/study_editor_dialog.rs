@@ -1421,16 +1421,38 @@ fn menu_section_heading(title: &'static str, theme: &AerisTheme) -> AnyElement {
 }
 
 #[allow(clippy::too_many_lines)]
-fn editor_top_bar(
+fn editor_action_bar(
     app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
+    cx: &App,
 ) -> AnyElement {
     let colors = theme.colors;
-    let dock_app = app.clone();
-    let expand_app = app.clone();
-    let close_app = app.clone();
-    let console_app = app.clone();
+    let has_selection = editor.selected_id.is_some();
+    let is_busy = editor.busy_label.is_some();
+    let selected_project = editor
+        .selected_id
+        .as_deref()
+        .and_then(|id| editor.library.get(id));
+    let script_title = selected_project
+        .map(|p| p.manifest.name.clone())
+        .or_else(|| editor.selected_id.clone())
+        .unwrap_or_else(|| "Untitled script".to_string());
+    let is_dirty = selected_project.is_some_and(|p| {
+        let current = editor.source_input.read(cx).value();
+        let sha = super::study_editor_store::source_sha256_hex(&current);
+        p.manifest.last_good_source_sha256.as_deref() != Some(sha.as_str()) || current != p.source
+    });
+    let scripts_open = editor.popover == StudyEditorPopover::Scripts;
+    let more_open = editor.popover == StudyEditorPopover::More;
+    let publish_open = editor.publish_dialog.is_some();
+    let publish_label = selected_project
+        .and_then(|p| p.manifest.cloud.as_ref())
+        .map_or_else(
+            || "Publish".to_string(),
+            |cloud| format!("Publish v{}", cloud.installed_version.saturating_add(1)),
+        );
+
     let (dot_color, toolchain_tip) = if let Some(busy) = &editor.busy_label {
         (gpui_color(colors.primary), busy.clone())
     } else {
@@ -1471,128 +1493,23 @@ fn editor_top_bar(
         HugeIcon::WindowMaximize
     };
 
-    div()
-        .h(px(34.0))
-        .px_4()
-        .pt_1p5()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_between()
-        .bg(gpui_color(colors.surface))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_xs()
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(gpui_color(colors.text_secondary))
-                .child(header_icon(HugeIcon::CodeSquare).with_size(px(14.0)))
-                .child(tr!(panels::STUDY_EDITOR))
-                .child(
-                    Button::new("study_editor_dev_dot", theme)
-                        .variant(ButtonVariant::Ghost)
-                        .button_size(ButtonSize::Sm)
-                        .round()
-                        .aria_label(toolchain_tip.clone())
-                        .tooltip(
-                            TooltipSpec::new(toolchain_tip, theme).show_delay(TOOLTIP_OPEN_DELAY),
-                        )
-                        .on_click(move |_, _, cx| {
-                            console_app.update(cx, TerminalApp::toggle_study_editor_console);
-                        })
-                        .leading(div().size(px(7.0)).rounded_full().bg(dot_color)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    Button::new("study_editor_dock_toggle", theme)
-                        .variant(ButtonVariant::Ghost)
-                        .button_size(ButtonSize::Sm)
-                        .icon(header_icon(dock_icon))
-                        .aria_label(dock_tip)
-                        .tooltip(TooltipSpec::new(dock_tip, theme).show_delay(TOOLTIP_OPEN_DELAY))
-                        .on_click(move |_, _, cx| {
-                            dock_app.update(cx, TerminalApp::toggle_study_editor_dock);
-                        }),
-                )
-                .child(
-                    Button::new("study_editor_expand_toggle", theme)
-                        .variant(ButtonVariant::Ghost)
-                        .button_size(ButtonSize::Sm)
-                        .icon(header_icon(expand_icon))
-                        .aria_label("Toggle editor size")
-                        .tooltip(
-                            TooltipSpec::new("Toggle editor size", theme)
-                                .show_delay(TOOLTIP_OPEN_DELAY),
-                        )
-                        .on_click(move |_, _, cx| {
-                            expand_app.update(cx, TerminalApp::toggle_study_editor_expanded);
-                        }),
-                )
-                .child(chrome_tooltip(
-                    "study_editor_close_btn",
-                    "Close",
-                    close_button("study_editor_close_btn", theme, move |_, cx| {
-                        close_app.update(cx, TerminalApp::close_study_editor_dialog);
-                    }),
-                    theme,
-                )),
-        )
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_lines)]
-fn editor_action_bar(
-    app: &Entity<TerminalApp>,
-    editor: &StudyEditorDialogState,
-    theme: &AerisTheme,
-    cx: &App,
-) -> AnyElement {
-    let colors = theme.colors;
-    let has_selection = editor.selected_id.is_some();
-    let is_busy = editor.busy_label.is_some();
-    let selected_project = editor
-        .selected_id
-        .as_deref()
-        .and_then(|id| editor.library.get(id));
-    let script_title = selected_project
-        .map(|p| p.manifest.name.clone())
-        .or_else(|| editor.selected_id.clone())
-        .unwrap_or_else(|| "Untitled script".to_string());
-    let is_dirty = selected_project.is_some_and(|p| {
-        let current = editor.source_input.read(cx).value();
-        let sha = super::study_editor_store::source_sha256_hex(&current);
-        p.manifest.last_good_source_sha256.as_deref() != Some(sha.as_str()) || current != p.source
-    });
-    let scripts_open = editor.popover == StudyEditorPopover::Scripts;
-    let more_open = editor.popover == StudyEditorPopover::More;
-
+    let console_app = app.clone();
     let toggle_scripts = app.clone();
     let dismiss_scripts = app.clone();
     let add_chart = app.clone();
-    let save = app.clone();
     let publish = app.clone();
+    let save = app.clone();
     let toggle_more = app.clone();
     let dismiss_more = app.clone();
-    let publish_label = selected_project
-        .and_then(|p| p.manifest.cloud.as_ref())
-        .map_or_else(
-            || "Publish".to_string(),
-            |cloud| format!("Publish v{}", cloud.installed_version.saturating_add(1)),
-        );
-    let publish_open = editor.publish_dialog.is_some();
+    let dock_app = app.clone();
+    let expand_app = app.clone();
+    let close_app = app.clone();
 
     let script_trigger = div()
         .id("study_editor_script_menu_btn")
-        .h(px(34.0))
+        .h(px(32.0))
         .px_2p5()
-        .max_w(px(280.0))
+        .max_w(px(260.0))
         .rounded_md()
         .flex()
         .items_center()
@@ -1651,16 +1568,27 @@ fn editor_action_bar(
         });
 
     div()
-        .h(px(46.0))
-        .px_4()
-        .pb_1p5()
+        .h(px(44.0))
+        .px_3()
         .flex_none()
         .flex()
         .items_center()
-        .gap_2p5()
+        .gap_2()
         .bg(gpui_color(colors.surface))
         .border_b(platform_border_width(theme))
         .border_color(gpui_color(colors.border))
+        .child(
+            Button::new("study_editor_dev_dot", theme)
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
+                .round()
+                .aria_label(toolchain_tip.clone())
+                .tooltip(TooltipSpec::new(toolchain_tip, theme).show_delay(TOOLTIP_OPEN_DELAY))
+                .on_click(move |_, _, cx| {
+                    console_app.update(cx, TerminalApp::toggle_study_editor_console);
+                })
+                .leading(div().size(px(7.0)).rounded_full().bg(dot_color)),
+        )
         .child(scripts_anchor)
         .child(
             Button::new("study_editor_add_chart", theme)
@@ -1671,21 +1599,6 @@ fn editor_action_bar(
                 .disabled(!has_selection || is_busy)
                 .on_click(move |_, _, cx| {
                     add_chart.update(cx, TerminalApp::add_study_editor_project_to_chart);
-                }),
-        )
-        .child(
-            Button::new("study_editor_save", theme)
-                .variant(if is_dirty {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .button_size(ButtonSize::Default)
-                .icon(header_icon(HugeIcon::CheckIcon))
-                .label("Save")
-                .disabled(!has_selection || is_busy)
-                .on_click(move |_, _, cx| {
-                    save.update(cx, TerminalApp::validate_and_save_study_editor_project);
                 }),
         )
         .child(
@@ -1706,7 +1619,50 @@ fn editor_action_bar(
                 }),
         )
         .child(div().flex_1())
+        .child(
+            Button::new("study_editor_save", theme)
+                .variant(ButtonVariant::Primary)
+                .button_size(ButtonSize::Default)
+                .icon(header_icon(HugeIcon::CheckIcon))
+                .label(if is_dirty { "Save*" } else { "Save" })
+                .disabled(!has_selection || is_busy)
+                .on_click(move |_, _, cx| {
+                    save.update(cx, TerminalApp::validate_and_save_study_editor_project);
+                }),
+        )
         .child(more_anchor)
+        .child(
+            Button::new("study_editor_dock_toggle", theme)
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
+                .icon(header_icon(dock_icon))
+                .aria_label(dock_tip)
+                .tooltip(TooltipSpec::new(dock_tip, theme).show_delay(TOOLTIP_OPEN_DELAY))
+                .on_click(move |_, _, cx| {
+                    dock_app.update(cx, TerminalApp::toggle_study_editor_dock);
+                }),
+        )
+        .child(
+            Button::new("study_editor_expand_toggle", theme)
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
+                .icon(header_icon(expand_icon))
+                .aria_label("Toggle editor size")
+                .tooltip(
+                    TooltipSpec::new("Toggle editor size", theme).show_delay(TOOLTIP_OPEN_DELAY),
+                )
+                .on_click(move |_, _, cx| {
+                    expand_app.update(cx, TerminalApp::toggle_study_editor_expanded);
+                }),
+        )
+        .child(chrome_tooltip(
+            "study_editor_close_btn",
+            "Close",
+            close_button("study_editor_close_btn", theme, move |_, cx| {
+                close_app.update(cx, TerminalApp::close_study_editor_dialog);
+            }),
+            theme,
+        ))
         .into_any_element()
 }
 
@@ -2225,6 +2181,8 @@ fn publish_dialog_strip(
                         .child(
                             Button::new("study_publish_close", theme)
                                 .variant(ButtonVariant::Ghost)
+                                .on_secondary_surface()
+                                .danger_on_hover()
                                 .button_size(ButtonSize::Sm)
                                 .icon(header_icon(HugeIcon::Close))
                                 .aria_label("Close publish dialog")
@@ -2425,6 +2383,7 @@ fn snippets_strip(app: &Entity<TerminalApp>, theme: &AerisTheme) -> AnyElement {
         api_row = api_row.child(
             Button::new(("study_editor_api", idx), theme)
                 .variant(ButtonVariant::Ghost)
+                .on_secondary_surface()
                 .button_size(ButtonSize::Sm)
                 .label(item.trigger)
                 .on_click(move |_, window, cx| {
@@ -2684,6 +2643,7 @@ fn diagnostics_drawer(
                             el.child(
                                 Button::new("study_editor_console_copy", theme)
                                     .variant(ButtonVariant::Ghost)
+                                    .on_secondary_surface()
                                     .button_size(ButtonSize::Sm)
                                     .icon(header_icon(HugeIcon::Copy))
                                     .label("Copy")
@@ -2698,6 +2658,7 @@ fn diagnostics_drawer(
                             .child(
                                 Button::new("study_editor_console_clear", theme)
                                     .variant(ButtonVariant::Ghost)
+                                    .on_secondary_surface()
                                     .button_size(ButtonSize::Sm)
                                     .label("Clear")
                                     .on_click(move |_, _, cx| {
@@ -3207,7 +3168,6 @@ pub(super) fn study_editor_docked_panel(
     let minimap_source =
         (has_selection && editor.minimap).then(|| editor.source_input.read(cx).value().to_string());
     panel
-        .child(editor_top_bar(app, editor, theme))
         .child(editor_action_bar(app, editor, theme, cx))
         .children(setup_banner)
         .children(publish_strip)

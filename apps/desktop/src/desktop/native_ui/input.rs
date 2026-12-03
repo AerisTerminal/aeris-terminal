@@ -267,7 +267,7 @@ impl RenderOnce for TextArea {
                     color
                 },
                 gutter_background: gpui_color(colors.surface),
-                gutter_border: gpui_color(colors.border),
+                gutter_border: gpui::transparent_black(),
                 gutter_foreground: gpui_color(colors.text_secondary),
                 active_line_background: gpui_color(colors.button_fill_subtle),
             });

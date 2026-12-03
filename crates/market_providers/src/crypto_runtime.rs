@@ -363,7 +363,31 @@ impl HistorySource for CryptoHistorySource {
             }
         };
         if native_ok {
-            return self.fetch_direct(request, &instrument, provider_gen);
+            return match self {
+                Self::Aggregated(agg) => {
+                    let (snap, venue) = crate::aggregated_crypto::fetch_aggregated_history(
+                        &agg.catalog,
+                        &mut agg.binance,
+                        &mut agg.bybit,
+                        &mut agg.okx,
+                        &mut agg.coinbase,
+                        &mut agg.hyperliquid,
+                        request,
+                        &instrument,
+                        provider_gen,
+                    )
+                    .map_err(CryptoError::into_message)?;
+                    crate::aggregated_crypto::record_forming_seed(
+                        &agg.forming_seeds,
+                        request,
+                        &instrument,
+                        &snap,
+                        venue,
+                    );
+                    Ok(snap)
+                }
+                _ => self.fetch_direct(request, &instrument, provider_gen),
+            };
         }
         let native_secs = match self {
             Self::Binance(_) | Self::Aggregated(_) => crate::binance::BINANCE_NATIVE_SECONDS,
@@ -375,8 +399,32 @@ impl HistorySource for CryptoHistorySource {
             return Err("Provider history is unavailable for this interval".to_string());
         };
         let base_req = crate::resample::derive_base_request(request, base_period, ratio);
-        let base_snap = self.fetch_direct(&base_req, &instrument, provider_gen)?;
-        crate::resample::resample_snapshot(target, base_snap)
+        if let Self::Aggregated(agg) = self {
+            let (base_snap, venue) = crate::aggregated_crypto::fetch_aggregated_history(
+                &agg.catalog,
+                &mut agg.binance,
+                &mut agg.bybit,
+                &mut agg.okx,
+                &mut agg.coinbase,
+                &mut agg.hyperliquid,
+                &base_req,
+                &instrument,
+                provider_gen,
+            )
+            .map_err(CryptoError::into_message)?;
+            let resampled = crate::resample::resample_snapshot(target, base_snap)?;
+            crate::aggregated_crypto::record_forming_seed(
+                &agg.forming_seeds,
+                request,
+                &instrument,
+                &resampled,
+                venue,
+            );
+            Ok(resampled)
+        } else {
+            let base_snap = self.fetch_direct(&base_req, &instrument, provider_gen)?;
+            crate::resample::resample_snapshot(target, base_snap)
+        }
     }
 }
 
@@ -424,19 +472,9 @@ impl CryptoHistorySource {
                 &request.stop,
             )
             .map_err(CryptoError::into_message),
-            Self::Aggregated(agg) => crate::aggregated_crypto::fetch_aggregated_history(
-                &agg.catalog,
-                &agg.forming_seeds,
-                &mut agg.binance,
-                &mut agg.bybit,
-                &mut agg.okx,
-                &mut agg.coinbase,
-                &mut agg.hyperliquid,
-                request,
-                instrument,
-                provider_gen,
-            )
-            .map_err(CryptoError::into_message),
+            Self::Aggregated(_) => {
+                unreachable!("aggregated history handled in HistorySource::fetch")
+            }
         }
     }
 }
