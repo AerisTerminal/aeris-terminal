@@ -7468,3 +7468,58 @@ fn separate_pane_and_overlay_external_studies_emit_name_chips_and_toggle_from_su
     assert!(restored.iter().any(|text| text == "My Overlay"));
     assert!(restored.iter().any(|text| text == "My Oscillator"));
 }
+
+#[test]
+fn chart_type_switches_reuse_installed_order_flow_window_and_ohlc_bars() {
+    let mut chart = AerisChartView::new();
+    let (initial_times, initial_values) = price_series_values(&chart);
+    assert!(!chart.needs_order_flow_tape_window());
+
+    // Switching across non-footprint types preserves primary OHLC data without needing a tape reset.
+    for next in [
+        ChartType::HollowCandles,
+        ChartType::Bars,
+        ChartType::Line,
+        ChartType::Area,
+        ChartType::Baseline,
+        ChartType::HeikinAshi,
+        ChartType::Candles,
+    ] {
+        chart.set_chart_type(next);
+        assert!(!chart.needs_order_flow_tape_window());
+        let (times, values) = price_series_values(&chart);
+        assert_eq!(times, initial_times);
+        assert_eq!(values, initial_values);
+    }
+
+    // Enabling Footprint before any tape window is installed requests one covering window.
+    chart.set_chart_type(ChartType::Footprint);
+    assert!(chart.needs_order_flow_tape_window());
+
+    apply_last_bar_tape(&mut chart);
+    assert!(!chart.needs_order_flow_tape_window());
+
+    // Subsequent chart-type and in-place order-flow changes keep the installed stream and never
+    // demand a full tape-window replay.
+    chart.set_chart_type(ChartType::Candles);
+    assert!(!chart.needs_order_flow_tape_window());
+    chart.set_chart_type(ChartType::Line);
+    assert!(!chart.needs_order_flow_tape_window());
+    chart.set_chart_type(ChartType::Footprint);
+    assert!(!chart.needs_order_flow_tape_window());
+    assert!(chart.has_footprint_bars());
+
+    let mut settings = chart.order_flow_settings();
+    settings.show_cumulative_delta = true;
+    settings.ticks_per_row = 4;
+    assert!(
+        chart
+            .set_order_flow_settings(settings)
+            .expect("valid settings")
+    );
+    assert!(!chart.needs_order_flow_tape_window());
+
+    // Clearing order-flow trades tears down the stream so a covering window is requested again.
+    chart.clear_order_flow_trades();
+    assert!(chart.needs_order_flow_tape_window());
+}

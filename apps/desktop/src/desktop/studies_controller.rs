@@ -138,6 +138,21 @@ impl StudiesController {
         !self.active.is_empty() || !self.pending.is_empty() || !self.deferred.is_empty()
     }
 
+    /// Whether any active, pending, or deferred study on this pane uses `identifier`.
+    pub(super) fn references_identifier(&self, identifier: &str) -> bool {
+        self.active
+            .iter()
+            .any(|state| state.persisted.identifier == identifier)
+            || self
+                .pending
+                .values()
+                .any(|state| state.persisted.identifier == identifier)
+            || self
+                .deferred
+                .iter()
+                .any(|state| state.persisted.identifier == identifier)
+    }
+
     /// The studies the trader still sees: removals and cancelled registrations do not count.
     pub(super) fn count(&self) -> usize {
         self.active

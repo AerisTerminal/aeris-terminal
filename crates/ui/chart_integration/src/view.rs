@@ -2,10 +2,10 @@
 
 use crate::bridge::{ChartBridgeMetrics, ChartDataBridge};
 use crate::engine_bridge::{
-    ProductPriceBars, ProductSeries, apply_merged_chart_data, apply_product_series_style,
-    chart_data_queue_capacity, install_product_price_series, install_product_series,
-    install_replay, price_display_precision, replay_display_precision, replay_legend_title,
-    replay_price_divisor, replay_quantity_divisor, sync_chart_language,
+    ProductPriceBars, ProductSeries, apply_merged_chart_data, apply_product_series_kind,
+    apply_product_series_style, chart_data_queue_capacity, install_product_price_series,
+    install_product_series, install_replay, price_display_precision, replay_display_precision,
+    replay_legend_title, replay_price_divisor, replay_quantity_divisor, sync_chart_language,
 };
 use crate::provenance::DisplayedProvenance;
 use aeris_application::ReplayRecoveryCommand;
@@ -2190,6 +2190,17 @@ impl AerisChartView {
         self.apply_platform_chart_colors();
     }
 
+    /// Repaints only the primary series colors without touching canvas or axis JSON options.
+    fn sync_painted_series_appearance(&mut self) {
+        let intent = self
+            .appearance_intent
+            .take()
+            .unwrap_or_else(|| self.appearance_settings());
+        let painted = self.painted_appearance(&intent);
+        self.engine.apply_financial_series_appearance(0, &painted);
+        self.appearance_intent = Some(intent);
+    }
+
     /// Paints the platform-owned chart colors the typed appearance does not carry: a preset's
     /// layout colors and the axis colors. Aeris Charts resets them on every theme switch and
     /// canvas edit, so each of those repaints them.
@@ -2248,9 +2259,10 @@ impl AerisChartView {
         if self.chart_type == chart_type {
             return;
         }
+        let previous = self.chart_type;
         self.chart_type = chart_type;
         self.reconfigure_order_flow();
-        self.apply_price_series_kind();
+        self.apply_price_series_kind_transition(previous);
         // An unfitted chart opens the footprint zoom on its first layout instead.
         if chart_type == ChartType::Footprint && self.fitted {
             self.engine.fit_footprint_viewport();
@@ -2614,6 +2626,24 @@ impl AerisChartView {
         self.install_session_plan_price_lines();
         self.sync_brushable_interaction();
         self.redraw_session_profiles();
+        self.invalidate_series_layout();
+    }
+
+    fn apply_price_series_kind_transition(&mut self, previous: ChartType) {
+        let data_changed =
+            previous == ChartType::Footprint || self.chart_type == ChartType::Footprint;
+        if data_changed {
+            self.remove_session_plan_price_lines();
+            install_product_price_series(&mut self.engine, self.chart_type, &self.product_bars);
+        } else {
+            apply_product_series_kind(&mut self.engine, self.chart_type);
+        }
+        self.sync_painted_series_appearance();
+        if data_changed {
+            self.install_session_plan_price_lines();
+        }
+        self.sync_brushable_interaction();
+        self.sync_session_profiles_for_chart_type(previous);
         self.invalidate_series_layout();
     }
 

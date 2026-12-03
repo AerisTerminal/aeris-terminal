@@ -979,6 +979,8 @@ struct WorkspaceSurface {
     cached_study_candle_panes:
         std::collections::BTreeMap<String, aeris_chart_integration::ChartStudyPaneTarget>,
     cached_study_candle_titles: std::collections::BTreeMap<String, String>,
+    cached_user_wasm_studies:
+        std::collections::BTreeMap<String, workspace_surface::CachedUserWasmStudy>,
     chrome_focus: FocusHandle,
     provider: ProviderId,
     product: Option<InstallProviderInstrument>,

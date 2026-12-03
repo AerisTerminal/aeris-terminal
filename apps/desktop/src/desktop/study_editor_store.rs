@@ -1621,6 +1621,34 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
     )
 }
 
+/// Builds a `NativeStudyRegistration` from persisted chart settings and an already-loaded
+/// compiled WASM module + parsed declarative spec, avoiding disk I/O and WASM re-instantiation.
+#[must_use]
+pub(crate) fn build_wasm_study_registration_from_state(
+    state: &WorkspaceChartStudyState,
+    current_series: &BarSeriesKey,
+    spec: &ParsedStudySpec,
+    compiled: CompiledWasmStudy,
+    telemetry_sink: Option<WasmStudyTelemetrySink>,
+) -> NativeStudyRegistration {
+    let mut overrides = BTreeMap::new();
+    for setting in &state.settings {
+        if let Some(val) = setting.value.as_ref()
+            && let Ok(parsed) = super::workspace_surface::runtime_study_setting_value(val)
+        {
+            overrides.insert(setting.identifier.clone(), parsed);
+        }
+    }
+    build_wasm_study_registration_with_telemetry(
+        &state.identifier,
+        current_series,
+        spec,
+        overrides,
+        compiled,
+        telemetry_sink,
+    )
+}
+
 /// Builds a `NativeStudyRegistration` for a compiled sandboxed WASM study with an optional
 /// bounded telemetry sink so the Study Editor Console displays live fuel, timing, and `log_*` output.
 #[must_use]
@@ -2103,52 +2131,44 @@ impl StudyProjectStore {
         out
     }
 
-    /// Restores a persisted user-authored WASM study into a `NativeStudyRegistration`
-    /// with an optional telemetry sink for live Study Editor Console diagnostics.
-    pub(crate) fn restore_wasm_study_registration_with_telemetry(
+    /// Loads a user study's compiled WASM artifact and parsed declarative spec from disk.
+    pub(crate) fn load_compiled_wasm_study(
         &self,
-        state: &WorkspaceChartStudyState,
-        current_series: &BarSeriesKey,
-        telemetry_sink: Option<WasmStudyTelemetrySink>,
-    ) -> Result<NativeStudyRegistration, String> {
-        if state.identifier.starts_with("builtin.") {
+        identifier: &str,
+    ) -> Result<(CompiledWasmStudy, ParsedStudySpec), String> {
+        if identifier.starts_with("builtin.") {
             return Err("reserved built-in identifier cannot restore from user wasm store".into());
         }
-        let Some(wasm_bytes) = self.load_last_good_wasm(&state.identifier)? else {
+        let Some(wasm_bytes) = self.load_last_good_wasm(identifier)? else {
             return Err(format!(
-                "no compiled wasm artifact found for user study `{}`",
-                state.identifier
+                "no compiled wasm artifact found for user study `{identifier}`",
             ));
         };
         let compiled = CompiledWasmStudy::from_bytes(&wasm_bytes, StudySandboxLimits::default())
             .map_err(|err| format!("sandbox wasm validation failed: {err}"))?;
         let loaded_project = self
-            .project_dir(&state.identifier)
+            .project_dir(identifier)
             .ok()
             .and_then(|dir| load_one_project(&dir).ok());
         let display_name = loaded_project
             .as_ref()
-            .map_or_else(|| state.identifier.clone(), |p| p.manifest.name.clone());
+            .map_or_else(|| identifier.to_owned(), |p| p.manifest.name.clone());
         let source_text = loaded_project
             .as_ref()
             .map_or("", |p| p.last_good_source.as_deref().unwrap_or(&p.source));
         let spec = parse_study_source_spec(source_text, &display_name);
-        let mut overrides = BTreeMap::new();
-        for setting in &state.settings {
-            if let Some(val) = setting.value.as_ref()
-                && let Ok(parsed) = super::workspace_surface::runtime_study_setting_value(val)
-            {
-                overrides.insert(setting.identifier.clone(), parsed);
-            }
-        }
-        Ok(build_wasm_study_registration_with_telemetry(
-            &state.identifier,
-            current_series,
-            &spec,
-            overrides,
-            compiled,
-            telemetry_sink,
-        ))
+        Ok((compiled, spec))
+    }
+
+    /// Loads only a single user project's parsed declarative spec without scanning the library.
+    pub(crate) fn load_project_spec(&self, identifier: &str) -> Option<ParsedStudySpec> {
+        let dir = self.project_dir(identifier).ok()?;
+        let project = load_one_project(&dir).ok()?;
+        let source_text = project
+            .last_good_source
+            .as_deref()
+            .unwrap_or(&project.source);
+        Some(parse_study_source_spec(source_text, &project.manifest.name))
     }
 
     /// Saves a bounded local version-history snapshot of `source` under `<project>/history/`.
@@ -4388,9 +4408,11 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
             period: aeris_study_sdk::BarPeriod::Time { seconds: 60 },
             definition_version: 1,
         };
-        let restored = restarted_store
-            .restore_wasm_study_registration_with_telemetry(&persisted, &series, None)
-            .expect("restores wasm study registration after restart");
+        let (compiled, spec) = restarted_store
+            .load_compiled_wasm_study(&persisted.identifier)
+            .expect("loads compiled wasm study after restart");
+        let restored =
+            build_wasm_study_registration_from_state(&persisted, &series, &spec, compiled, None);
         assert_eq!(restored.definition.identifier, "user.restart_ema");
         assert!(restored.program.dynamic_calculate.is_some());
 

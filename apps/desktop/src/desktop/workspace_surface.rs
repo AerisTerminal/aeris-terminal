@@ -51,6 +51,12 @@ use aeris_localization::{tr, tr_count, workspace};
 use aeris_observability::diagnostic;
 use std::rc::Rc;
 
+pub(super) struct CachedUserWasmStudy {
+    compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
+    spec: super::study_editor_store::ParsedStudySpec,
+    telemetry_sink: Option<aeris_study_sdk::wasm_runtime::WasmStudyTelemetrySink>,
+}
+
 enum MenuBuildOutcome {
     Ready {
         revision: u32,
@@ -216,6 +222,7 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         cached_study_value_formats: BTreeMap::new(),
         cached_study_candle_panes: BTreeMap::new(),
         cached_study_candle_titles: BTreeMap::new(),
+        cached_user_wasm_studies: BTreeMap::new(),
         chrome_focus: init.chrome_focus,
         provider: init.startup.provider,
         product: init.startup.product,
@@ -3101,20 +3108,48 @@ impl WorkspaceSurface {
     }
 
     fn resolve_runtime_study_registration(
-        &self,
+        &mut self,
         persisted: &WorkspaceChartStudyState,
         series: &BarSeriesKey,
     ) -> Result<NativeStudyRegistration, String> {
         match runtime_study_registration(persisted, series, self.studies.active()) {
             Ok(registration) => Ok(registration),
             Err(error) => {
-                if !persisted.identifier.starts_with("builtin.")
-                    && let Ok(root) = aeris_platform_runtime::active_data_root()
-                    && let Ok(registration) =
-                        super::study_editor_store::StudyProjectStore::new(root.path())
-                            .restore_wasm_study_registration_with_telemetry(persisted, series, None)
-                {
-                    return Ok(registration);
+                if !persisted.identifier.starts_with("builtin.") {
+                    if let Some(cached) = self.cached_user_wasm_studies.get(&persisted.identifier) {
+                        return Ok(
+                            super::study_editor_store::build_wasm_study_registration_from_state(
+                                persisted,
+                                series,
+                                &cached.spec,
+                                cached.compiled.clone(),
+                                cached.telemetry_sink.clone(),
+                            ),
+                        );
+                    }
+                    if let Ok(root) = aeris_platform_runtime::active_data_root()
+                        && let Ok((compiled, spec)) =
+                            super::study_editor_store::StudyProjectStore::new(root.path())
+                                .load_compiled_wasm_study(&persisted.identifier)
+                    {
+                        let registration =
+                            super::study_editor_store::build_wasm_study_registration_from_state(
+                                persisted,
+                                series,
+                                &spec,
+                                compiled.clone(),
+                                None,
+                            );
+                        self.cached_user_wasm_studies.insert(
+                            persisted.identifier.clone(),
+                            CachedUserWasmStudy {
+                                compiled,
+                                spec,
+                                telemetry_sink: None,
+                            },
+                        );
+                        return Ok(registration);
+                    }
                 }
                 Err(error)
             }
@@ -3805,6 +3840,8 @@ impl WorkspaceSurface {
             .collect::<Vec<_>>();
         let removed_runtime = self.studies.remove_runtime_subtree(&removed.study_ids);
         if removed_runtime {
+            self.cached_user_wasm_studies
+                .retain(|identifier, _| self.studies.references_identifier(identifier));
             self.persistence.mark_dirty();
             Self::clear_indicator_failure("study", cx);
         }
@@ -5130,7 +5167,12 @@ impl WorkspaceSurface {
         Self::clear_indicator_failure("order_flow", cx);
         self.retained_chart_presentation.rejected_saved.order_flow = false;
         self.persistence.mark_dirty();
-        if self.order_flow.tape().is_some() {
+        if self.order_flow.tape().is_some()
+            && self
+                .chart
+                .as_ref()
+                .is_some_and(|chart| chart.read(cx).needs_order_flow_tape_window())
+        {
             self.apply_trade_tape_to_chart(TapeApply::Reset, cx);
         }
         self.sync_order_book_demand(cx);
@@ -5145,25 +5187,22 @@ impl WorkspaceSurface {
     #[allow(clippy::too_many_lines)]
     pub(super) fn sync_open_interest(&mut self, cx: &mut Context<Self>) {
         const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-        let has_custom_study = self
-            .studies
-            .active()
-            .iter()
-            .any(|active| !active.persisted.identifier.starts_with("builtin."));
-        let active_study_needs_oi = has_custom_study
-            && aeris_platform_runtime::active_data_root().is_ok_and(|root| {
-                let store = super::study_editor_store::StudyProjectStore::new(root.path());
-                let (library, _) = store.load_library();
-                self.studies.active().iter().any(|active| {
-                    library.get(&active.persisted.identifier).is_some_and(|p| {
-                        super::study_editor_store::parse_study_source_spec(
-                            &p.source,
-                            &p.manifest.name,
-                        )
-                        .requires_open_interest
-                    })
-                })
-            });
+        let active_study_needs_oi = self.studies.active().iter().any(|active| {
+            if active.persisted.identifier.starts_with("builtin.") {
+                return false;
+            }
+            if let Some(cached) = self
+                .cached_user_wasm_studies
+                .get(&active.persisted.identifier)
+            {
+                return cached.spec.requires_open_interest;
+            }
+            aeris_platform_runtime::active_data_root().is_ok_and(|root| {
+                super::study_editor_store::StudyProjectStore::new(root.path())
+                    .load_project_spec(&active.persisted.identifier)
+                    .is_some_and(|spec| spec.requires_open_interest)
+            })
+        });
         let enabled = self
             .chart
             .as_ref()
@@ -5663,7 +5702,12 @@ impl WorkspaceSurface {
                 chart_cx.notify();
             });
         }
-        if self.order_flow.tape().is_some() {
+        if self.order_flow.tape().is_some()
+            && self
+                .chart
+                .as_ref()
+                .is_some_and(|chart| chart.read(cx).needs_order_flow_tape_window())
+        {
             self.apply_trade_tape_to_chart(TapeApply::Reset, cx);
         }
         self.sync_tpo_interval(cx);
@@ -7026,6 +7070,14 @@ impl WorkspaceSurface {
                     self.cached_study_candle_titles
                         .insert(identifier.to_owned(), title);
                 }
+                self.cached_user_wasm_studies.insert(
+                    identifier.to_owned(),
+                    CachedUserWasmStudy {
+                        compiled: compiled.clone(),
+                        spec: spec.clone(),
+                        telemetry_sink: telemetry_sink.clone(),
+                    },
+                );
                 let registration =
                     super::study_editor_store::build_wasm_study_registration_with_telemetry(
                         identifier,

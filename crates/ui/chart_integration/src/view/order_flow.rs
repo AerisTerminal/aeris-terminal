@@ -160,6 +160,17 @@ impl AerisChartView {
         self.order_flow_presentation_requested() || self.order_flow_state.is_some()
     }
 
+    /// Whether the chart requests an order-flow tape presentation but does not yet hold an
+    /// installed covering tape window (for example on first enable or after a teardown).
+    #[must_use]
+    pub fn needs_order_flow_tape_window(&self) -> bool {
+        self.order_flow_presentation_requested()
+            && self
+                .order_flow_state
+                .as_ref()
+                .is_none_or(|state| !state.window_installed)
+    }
+
     /// Applies one incremental tape publication to the chart-owned footprint
     /// cache. The pane's order-flow presenter owns tape continuity from the
     /// runtime's `Reset`/`Append` stream: a [`OrderFlowTapeChange::ReplaceWindow`]

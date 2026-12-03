@@ -453,6 +453,19 @@ impl AerisChartView {
         }
     }
 
+    /// Updates TPO and session profiles for a chart-type change, skipping rebuilds when
+    /// neither TPO nor OHLC-bar eligibility changed.
+    pub(super) fn sync_session_profiles_for_chart_type(&mut self, previous: ChartType) {
+        if previous == ChartType::Tpo || self.chart_type == ChartType::Tpo {
+            self.draw_tpo_series();
+        }
+        if previous.draws_ohlc_bars() != self.chart_type.draws_ohlc_bars() {
+            for kind in SESSION_PROFILE_KINDS {
+                self.draw_session_profile(kind);
+            }
+        }
+    }
+
     /// Redraws what the appended bars have carried into a session it does not have yet.
     pub(super) fn refresh_session_profiles_after_append(&mut self) {
         let Some(newest) = self.product_bars.last_time() else {
