@@ -379,6 +379,14 @@ pub struct WorkspaceChromeState {
     /// command without an entry keeps its default keys.
     #[prost(message, repeated, tag = "22")]
     pub shortcut_overrides: Vec<WorkspaceShortcutOverrideState>,
+    /// The platform theme preset identifier, such as `aeris` or `normal`. Empty or unknown
+    /// identifiers fall back to the default preset.
+    #[prost(string, tag = "23")]
+    pub theme_preset: String,
+    /// The platform color mode: `light` or `dark`. Empty or unknown identifiers fall back
+    /// to dark.
+    #[prost(string, tag = "24")]
+    pub theme_mode: String,
 }
 
 /// One command whose shortcut the user changed.

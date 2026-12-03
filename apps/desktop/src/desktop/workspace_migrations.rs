@@ -1131,6 +1131,8 @@ mod tests {
                 indicator_favorites: String::new(),
                 order_template: String::new(),
                 shortcut_overrides: Vec::new(),
+                theme_preset: "aeris".to_string(),
+                theme_mode: "dark".to_string(),
             },
             "the fold carries the legacy values verbatim"
         );

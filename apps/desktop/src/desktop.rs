@@ -5570,16 +5570,18 @@ fn dispatch_desktop_readiness(arguments: &mut Vec<std::ffi::OsString>) -> bool {
     true
 }
 
-/// Applies the saved display-language choice before the first window opens. The read is
-/// the workspace document's ordinary restore path; the sign-in gate opens before the
-/// signed-in restore, so it cannot share that result.
-fn restore_display_language(persistence: &chart_chrome::DesktopPersistence) {
+/// Applies the saved display-language choice and returns the saved platform theme before the
+/// first window opens. The read is the workspace document's ordinary restore path; the sign-in
+/// gate opens before the signed-in restore, so it cannot share that result.
+fn restore_startup_chrome_preferences(
+    persistence: &chart_chrome::DesktopPersistence,
+) -> AerisTheme {
     let restored = local_state::restore_workspace(&persistence.workspace_path());
-    chart_chrome::ChartChromePreferences::from_workspace_chrome(
+    let preferences = chart_chrome::ChartChromePreferences::from_workspace_chrome(
         restored.workspace.chart_chrome.as_ref(),
-    )
-    .language
-    .apply();
+    );
+    preferences.language.apply();
+    preferences.theme()
 }
 
 fn start_desktop_persistence(
@@ -5664,9 +5666,9 @@ pub(super) fn run(
         }
     };
     let persistence = start_desktop_persistence(&account_service);
-    // The display language resolves before any window opens so the sign-in gate and the
-    // workspace both render translated from their first frame.
-    restore_display_language(&persistence);
+    // The display language and platform theme resolve before any window opens so the sign-in
+    // gate and the workspace both render in the user's saved choices from their first frame.
+    let initial_theme = restore_startup_chrome_preferences(&persistence);
     let account = match aeris_desktop::services::install_account(&account_service) {
         Ok(account) => account,
         Err(error) => {
@@ -5688,13 +5690,17 @@ pub(super) fn run(
         persistence,
     };
     if let Some(account) = account {
-        run_sign_in(sign_in_gate::SignInGate::new(
-            account,
-            startup,
-            trading,
-            account_service,
-            instance_lock,
-        ));
+        run_sign_in(
+            sign_in_gate::SignInGate::new(
+                account,
+                startup,
+                trading,
+                account_service,
+                instance_lock,
+                &initial_theme,
+            ),
+            &initial_theme,
+        );
         return;
     }
     let SignedInRuntime {
@@ -5886,30 +5892,32 @@ pub(super) fn report_window_unavailable(error: &impl std::fmt::Display, cx: &App
 }
 
 fn run_desktop(configured: ConfiguredDesktop, lifecycle: DesktopLifecycle) {
+    let initial_theme = configured.chart_chrome.theme();
     application()
         .with_assets(assets::AerisAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
-            prepare_application(cx);
+            prepare_application(&initial_theme, cx);
             mount_desktop(configured, lifecycle, None, cx);
         });
 }
 
 /// Runs the sign-in window first; it mounts the workspace once the account
 /// owner reports a usable session.
-fn run_sign_in(gate: sign_in_gate::SignInGate) {
+fn run_sign_in(gate: sign_in_gate::SignInGate, initial_theme: &AerisTheme) {
+    let initial_theme = *initial_theme;
     application()
         .with_assets(assets::AerisAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
-            prepare_application(cx);
+            prepare_application(&initial_theme, cx);
             sign_in_gate::open_sign_in_window(gate, cx);
         });
 }
 
-fn prepare_application(cx: &mut App) {
+fn prepare_application(initial_theme: &AerisTheme, cx: &mut App) {
     gpui_base::init(cx);
-    cx.set_global(base_theme(&AerisTheme::initial()));
+    cx.set_global(base_theme(initial_theme));
     if aeris_platform_runtime::active_data_root().is_ok_and(|root| {
         root.allows_installed_app_side_effect(
             aeris_platform_runtime::InstalledAppSideEffect::NotificationIdentityRegistration,
@@ -5948,6 +5956,8 @@ fn mount_desktop(
     let chart_chrome = configured.chart_chrome;
     let workspace_notice = configured.workspace_notice;
     let restore_outcome = configured.restore_outcome;
+    let restored_theme = chart_chrome.theme();
+    cx.set_global(base_theme(&restored_theme));
     if let Err(error) = bind_desktop_keys(&chart_chrome.shortcut_overrides, cx) {
         diagnostic!("Aeris keyboard shortcuts are invalid: {error}");
         return None;

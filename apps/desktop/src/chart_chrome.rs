@@ -5,6 +5,7 @@ use aeris_chart_integration::{
     ChartType,
 };
 use aeris_contracts::{WorkspaceChromePoint, WorkspaceChromeState};
+use aeris_design_system::{AerisTheme, ThemeMode, ThemePreset};
 use aeris_market_data::ChartInterval;
 use aeris_market_runtime::InstrumentSearchCategories;
 use std::num::NonZeroU64;
@@ -393,6 +394,10 @@ pub struct ChartChromePreferences {
     pub order_template: Option<NonZeroU64>,
     /// The user's changes to the default desktop command shortcuts.
     pub shortcut_overrides: ShortcutOverrides,
+    /// The platform theme preset (`Aeris` / `Normal`).
+    pub theme_preset: ThemePreset,
+    /// The platform color mode (`Light` / `Dark`).
+    pub theme_mode: ThemeMode,
 }
 
 /// The timeframes the user starred, a bitset over [`ChartInterval::ALL`] so the preferences
@@ -712,6 +717,7 @@ impl TradingShortcutMode {
 impl Default for ChartChromePreferences {
     fn default() -> Self {
         let indicator_chrome = ChartIndicatorChrome::default();
+        let initial_theme = AerisTheme::initial();
         Self {
             indicator_name_labels_visible: indicator_chrome.name_labels_visible,
             indicator_value_labels_visible: indicator_chrome.value_labels_visible,
@@ -732,6 +738,8 @@ impl Default for ChartChromePreferences {
             indicator_favorites: IndicatorFavorites::default(),
             order_template: None,
             shortcut_overrides: ShortcutOverrides::default(),
+            theme_preset: initial_theme.preset,
+            theme_mode: initial_theme.mode,
         }
     }
 }
@@ -746,6 +754,12 @@ fn chrome_point_origin(point: Option<&WorkspaceChromePoint>) -> Option<(f32, f32
 }
 
 impl ChartChromePreferences {
+    /// Resolves the saved platform theme (preset and color mode).
+    #[must_use]
+    pub fn theme(&self) -> AerisTheme {
+        AerisTheme::resolve(self.theme_preset, self.theme_mode)
+    }
+
     /// The durable workspace-document form of the preferences.
     #[must_use]
     pub fn to_workspace_chrome(&self) -> WorkspaceChromeState {
@@ -776,6 +790,8 @@ impl ChartChromePreferences {
                 .order_template
                 .map_or_default(aeris_trading_runtime::order_template_id),
             shortcut_overrides: self.shortcut_overrides.to_workspace(),
+            theme_preset: self.theme_preset.id().to_string(),
+            theme_mode: self.theme_mode.label().to_string(),
         }
     }
 
@@ -832,6 +848,12 @@ impl ChartChromePreferences {
             &state.shortcut_overrides,
             &aeris_chart_integration::chart_keystrokes(),
         );
+        if let Some(preset) = ThemePreset::from_id(state.theme_preset.trim()) {
+            preferences.theme_preset = preset;
+        }
+        if let Some(mode) = ThemeMode::from_label(&state.theme_mode) {
+            preferences.theme_mode = mode;
+        }
         preferences
     }
 }
@@ -963,6 +985,7 @@ mod tests {
     use crate::command_registry::ShortcutOverrides;
     use aeris_chart_integration::{ChartDrawingKind, ChartDrawingStamp, ChartType};
     use aeris_contracts::{WorkspaceChromePoint, WorkspaceChromeState};
+    use aeris_design_system::{AerisTheme, ThemeMode, ThemePreset};
     use aeris_market_data::ChartInterval;
     use std::num::NonZeroU64;
     use std::path::PathBuf;
@@ -1203,6 +1226,8 @@ mod tests {
             indicator_favorites: IndicatorFavorites::default(),
             order_template: NonZeroU64::new(0x2a),
             shortcut_overrides: ShortcutOverrides::default(),
+            theme_preset: ThemePreset::Normal,
+            theme_mode: ThemeMode::Light,
         }
     }
 
@@ -1228,9 +1253,12 @@ mod tests {
         assert!(!mixed.indicator_value_labels_visible);
         assert!(!mixed.indicator_price_lines_visible);
         assert_eq!(mixed.chart_type, ChartType::Line);
-        // The legacy file predates order templates, so it never names one.
+        // The legacy file predates order templates and saved theme preferences.
+        let initial_theme = AerisTheme::initial();
         let hidden = ChartChromePreferences {
             order_template: None,
+            theme_preset: initial_theme.preset,
+            theme_mode: initial_theme.mode,
             ..hidden_chrome_preferences()
         };
         assert_eq!(
@@ -1398,6 +1426,8 @@ mod tests {
                 indicator_favorites: String::new(),
                 order_template: "user-2a".to_string(),
                 shortcut_overrides: Vec::new(),
+                theme_preset: "normal".to_string(),
+                theme_mode: "light".to_string(),
             },
             "the document form keeps the legacy identifiers"
         );
@@ -1442,6 +1472,33 @@ mod tests {
                 ChartChromePreferences::from_workspace_chrome(Some(&state)).language,
                 LanguagePreference::System
             );
+        }
+    }
+
+    #[test]
+    fn theme_preference_round_trips_and_unknown_identifiers_fall_back_to_initial() {
+        for preset in ThemePreset::ALL {
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                let preferences = ChartChromePreferences {
+                    theme_preset: preset,
+                    theme_mode: mode,
+                    ..ChartChromePreferences::default()
+                };
+                let restored = ChartChromePreferences::from_workspace_chrome(Some(
+                    &preferences.to_workspace_chrome(),
+                ));
+                assert_eq!(restored.theme_preset, preset);
+                assert_eq!(restored.theme_mode, mode);
+                assert_eq!(restored.theme(), AerisTheme::resolve(preset, mode));
+            }
+        }
+        let initial = AerisTheme::initial();
+        for (preset, mode) in [("", ""), ("unknown", "sepia")] {
+            let mut state = ChartChromePreferences::default().to_workspace_chrome();
+            state.theme_preset = preset.to_string();
+            state.theme_mode = mode.to_string();
+            let restored = ChartChromePreferences::from_workspace_chrome(Some(&state));
+            assert_eq!(restored.theme(), initial);
         }
     }
 

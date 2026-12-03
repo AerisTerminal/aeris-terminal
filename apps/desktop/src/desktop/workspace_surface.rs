@@ -629,7 +629,7 @@ impl WorkspaceSurface {
         chart_chrome: chart_chrome::ChartChromePreferences,
         restored_chart_state: Option<WorkspaceChartState>,
     ) -> Self {
-        let theme = AerisTheme::initial();
+        let theme = chart_chrome.theme();
         let MarketWorkerStartup::Loading(ref loading) = startup;
         let interval = loading.interval;
         let restored_viewport = loading.restored_viewport;

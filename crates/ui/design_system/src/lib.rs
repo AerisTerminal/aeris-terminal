@@ -196,6 +196,16 @@ impl ThemeMode {
             Self::Dark => "dark",
         }
     }
+
+    /// Parses a color mode from its stable label.
+    #[must_use]
+    pub fn from_label(value: &str) -> Option<Self> {
+        match value.trim() {
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
+        }
+    }
 }
 
 /// A named platform palette. High Contrast (`Aeris`) is the `:root`/`.dark` default; `Normal`
@@ -1026,6 +1036,10 @@ mod tests {
             }
         }
         assert_eq!(ThemePreset::from_id("missing"), None);
+        assert_eq!(ThemeMode::from_label("light"), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::from_label("dark"), Some(ThemeMode::Dark));
+        assert_eq!(ThemeMode::from_label(" light "), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::from_label("sepia"), None);
         let initial = AerisTheme::initial();
         assert_eq!(initial, AerisTheme::dark());
         assert_eq!(AerisTheme::default(), initial);

@@ -263,6 +263,7 @@ pub(super) struct SignInGate {
     trading: aeris_trading_runtime::TradingService,
     account_service: aeris_account_runtime::AccountService,
     instance_lock: Option<Arc<aeris_platform_runtime::InstanceLock>>,
+    theme: AerisTheme,
     phase: GatePhase,
 }
 
@@ -273,6 +274,7 @@ impl SignInGate {
         trading: aeris_trading_runtime::TradingService,
         account_service: aeris_account_runtime::AccountService,
         instance_lock: Arc<aeris_platform_runtime::InstanceLock>,
+        theme: &AerisTheme,
     ) -> Self {
         Self {
             account,
@@ -280,6 +282,7 @@ impl SignInGate {
             trading,
             account_service,
             instance_lock: Some(instance_lock),
+            theme: *theme,
             phase: GatePhase::SignedOut,
         }
     }
@@ -335,6 +338,7 @@ fn quit_after(shutdown: Task<()>, cx: &mut App) {
 
 pub(super) fn open_sign_in_window(gate: SignInGate, cx: &mut App) {
     let account = gate.account.clone();
+    let theme = gate.theme;
     let gate = Rc::new(RefCell::new(gate));
     let quit_gate = Rc::clone(&gate);
     cx.on_app_quit(move |cx| {
@@ -372,6 +376,7 @@ pub(super) fn open_sign_in_window(gate: SignInGate, cx: &mut App) {
         let view = cx.new(|_| SignInWindow {
             gate: Rc::clone(&gate),
             account,
+            theme,
         });
         view.update(cx, |view, cx| view.start_account_listener(window, cx));
         view
@@ -397,6 +402,7 @@ pub(super) fn open_sign_in_window(gate: SignInGate, cx: &mut App) {
 struct SignInWindow {
     gate: Rc<RefCell<SignInGate>>,
     account: DesktopAccount,
+    theme: AerisTheme,
 }
 
 impl SignInWindow {
@@ -501,7 +507,7 @@ fn finish_signed_in_start(
 
 impl Render for SignInWindow {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = AerisTheme::initial();
+        let theme = self.theme;
         let notice = match self.gate.borrow().phase {
             GatePhase::SignedOut => StartupNotice::None,
             GatePhase::Starting | GatePhase::Mounted | GatePhase::Closing => StartupNotice::Opening,

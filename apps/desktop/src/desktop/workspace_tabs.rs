@@ -305,7 +305,7 @@ impl TerminalApp {
         let (updater, download_offer) = start_update_clients();
         let mut terminal = Self {
             tabs,
-            theme: AerisTheme::initial(),
+            theme: init.chart_chrome.theme(),
             frames,
             window: WindowState::new(cx.focus_handle().tab_stop(true)),
             lifecycle,
@@ -3116,7 +3116,8 @@ impl TerminalApp {
         cx.notify();
     }
 
-    /// Switches the application theme (palette preset and color mode) everywhere at once.
+    /// Switches the application theme (palette preset and color mode) everywhere at once
+    /// and saves the choice in the workspace chrome preferences.
     pub(super) fn set_theme(
         &mut self,
         theme: &AerisTheme,
@@ -3127,11 +3128,15 @@ impl TerminalApp {
             return;
         }
         self.theme = *theme;
+        self.chrome.preferences_mut().theme_preset = theme.preset;
+        self.chrome.preferences_mut().theme_mode = theme.mode;
         cx.update_global::<gpui_base::Theme, _>(|base, _| *base = base_theme(&self.theme));
         window.refresh();
         for workspace in self.tabs.iter() {
             for pane in &workspace.panes {
                 pane.surface.update(cx, |workspace, workspace_cx| {
+                    workspace.chart_chrome.theme_preset = theme.preset;
+                    workspace.chart_chrome.theme_mode = theme.mode;
                     workspace.apply_theme(&self.theme, workspace_cx);
                 });
             }
@@ -3150,6 +3155,7 @@ impl TerminalApp {
             });
         }
         self.sync_strategy_tester_charts(false, cx);
+        self.save_chart_chrome_preferences(cx);
         cx.notify();
     }
 
