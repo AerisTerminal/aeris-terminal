@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           rm -rf rithmic_proto_kit
           # A missing kit falls back to a kitless build silently; fail instead.
-          ls target/release/build/aeris_rithmic_protocol_adapter-*/out/rithmic.protobuf.rs
+          ls target/release/build/aeris_rithmic_protocol_adapter/*/out/rithmic.protobuf.rs 2>/dev/null || ls target/release/build/aeris_rithmic_protocol_adapter-*/out/rithmic.protobuf.rs
       - name: Build installer
         shell: pwsh
         run: |
