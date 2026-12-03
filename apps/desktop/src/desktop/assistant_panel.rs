@@ -1,5 +1,9 @@
 //! Native GPUI right-side AI Assistant chat panel.
 //!
+//! **Status: Available in codebase, currently disabled & hidden in the desktop UI.**
+//! The sidebar rail entry and docked panel are gated off by [`ASSISTANT_FEATURE_ENABLED`]
+//! (`false`) until a stronger model backend replaces Cloudflare Workers AI.
+//!
 //! Styled strictly with `CSS.md` tokens and `native_ui` components. Owns only
 //! presentation state (transcript rows, input field, scroll handle, active
 //! toolchain-install future) while `aeris_assistant_runtime::AssistantService`
@@ -27,6 +31,14 @@ use gpui::{Animation, AnimationExt, Focusable, FontWeight, ScrollHandle, Subscri
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Master desktop UI gate for the native Aeris AI Assistant.
+///
+/// The assistant runtime (`aeris_assistant_runtime`), typed non-trading executor,
+/// WASM Study Script compile loop, and GPUI panel remain available in the codebase,
+/// but the sidebar toggle and docked panel are intentionally hidden and disabled
+/// while evaluating a higher-capability model provider to replace Cloudflare Workers AI.
+pub(super) const ASSISTANT_FEATURE_ENABLED: bool = false;
 
 pub(super) const ASSISTANT_PANEL_DEFAULT_WIDTH: f32 = 360.0;
 const ASSISTANT_PANEL_MIN_WIDTH: f32 = 280.0;
@@ -136,6 +148,10 @@ impl AssistantPanelState {
 
 impl TerminalApp {
     pub(super) fn toggle_assistant_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !ASSISTANT_FEATURE_ENABLED {
+            self.assistant.open = false;
+            return;
+        }
         self.assistant.open = !self.assistant.open;
         if self.assistant.open {
             let input = self.assistant.ensure_input(window, cx);
@@ -189,7 +205,7 @@ impl TerminalApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if prompt.trim().is_empty() {
+        if !ASSISTANT_FEATURE_ENABLED || prompt.trim().is_empty() {
             return;
         }
         self.assistant.messages.push(DisplayChatMessage {

@@ -532,8 +532,7 @@ pub(super) fn workspace_market_area(
         ),
         theme,
     );
-    let assistant_right = assistant
-        .open
+    let assistant_right = (super::assistant_panel::ASSISTANT_FEATURE_ENABLED && assistant.open)
         .then(|| super::assistant_panel::assistant_docked_panel(terminal, assistant, theme));
     let symbol_timeframe = surface.study_editor_symbol_timeframe();
     let study_editor_bottom = study_editor

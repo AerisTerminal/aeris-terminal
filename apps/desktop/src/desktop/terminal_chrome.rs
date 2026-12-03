@@ -823,7 +823,9 @@ pub(super) fn panel_sidebar(
         .child(side_panel(SidePanel::TimeSales))
         .child(context)
         .child(div().flex_1())
-        .child(assistant_toggle)
+        .when(super::assistant_panel::ASSISTANT_FEATURE_ENABLED, |rail| {
+            rail.child(assistant_toggle)
+        })
         .child(study_editor_toggle)
         .child(notifications_bell(
             terminal,

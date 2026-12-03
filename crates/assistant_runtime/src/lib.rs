@@ -1,9 +1,15 @@
 //! Bounded, provider-neutral AI Assistant runtime for Aeris Terminal.
 //!
-//! Owns the Cloudflare Workers AI gateway client, Cognito bearer-token
-//! authentication (via [`aeris_account_runtime::AccountService`]), bounded
-//! conversation turns, SSE streaming, tool-call loop orchestration, and the
-//! Aeris Study Script self-heal loop contract.
+//! **Status: Available in codebase, currently disabled & hidden in the desktop UI.**
+//! Desktop exposure is gated off via `ASSISTANT_FEATURE_ENABLED = false` in
+//! `apps/desktop/src/desktop/assistant_panel.rs` (sidebar entry removed, panel and
+//! prompt dispatch disabled) until a stronger model backend replaces Cloudflare
+//! Workers AI.
+//!
+//! Owns the AI gateway client, Cognito bearer-token authentication (via
+//! [`aeris_account_runtime::AccountService`]), bounded conversation turns, SSE
+//! streaming, tool-call loop orchestration, and the Aeris Study Script self-heal
+//! loop contract.
 //!
 //! This runtime never owns market, layout, or trading state and never exposes
 //! any trading execution tools.
