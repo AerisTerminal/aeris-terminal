@@ -1514,15 +1514,9 @@ fn price_spine_cell(
             .bottom(px(BAR_INSET_Y))
             .left(px(theme.dimensions.border_width))
             .w(px(2.0))
-            .rounded_r(bar_radius())
             .bg(gpui_color(color))
     }))
     .child(div().relative().truncate().child(price_text))
-}
-
-/// Depth, trade and volume bars round their open end with `--radius-small`.
-fn bar_radius() -> gpui::Pixels {
-    px(f32::from(RadiusToken::Sm.logical_pixels()))
 }
 
 /// The ready queue resting at `price` on `side`; a queue that is loading or
@@ -1860,7 +1854,6 @@ fn volume_cell(width: f32, row: TradedRow<'_>) -> AnyElement {
                 .bottom(px(BAR_INSET_Y))
                 .left_0()
                 .w(relative(bar_width))
-                .rounded_r(bar_radius())
                 .bg(gpui_color(fill))
         }))
         .child(div().relative().w_full().truncate().child(text));
@@ -1898,9 +1891,9 @@ fn trade_volume_cell(
         .text_color(gpui_color(appearance.text))
         .children((quantity > 0).then(|| {
             if align_right {
-                bar.right_0().rounded_l(bar_radius()).into_any_element()
+                bar.right_0().into_any_element()
             } else {
-                bar.left_0().rounded_r(bar_radius()).into_any_element()
+                bar.left_0().into_any_element()
             }
         }))
         .child(div().relative().w_full().truncate().child(text));
@@ -1931,9 +1924,9 @@ fn quantity_cell(
         .text_color(gpui_color(appearance.text))
         .children(level.map(|_| {
             if align_right {
-                bar.right_0().rounded_l(bar_radius()).into_any_element()
+                bar.right_0().into_any_element()
             } else {
-                bar.left_0().rounded_r(bar_radius()).into_any_element()
+                bar.left_0().into_any_element()
             }
         }))
         .child(
