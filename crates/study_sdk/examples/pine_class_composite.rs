@@ -176,6 +176,7 @@ fn update_dashboard_scene(
         width: 2,
         style: StudyLineStyle::Solid,
         extend: StudyLineExtend::Right,
+        x_anchor: StudyHorizontalAnchor::Time,
     })?;
     let table_id = ctx.scene_mut().create_table(
         StudyTablePosition::BottomRight,

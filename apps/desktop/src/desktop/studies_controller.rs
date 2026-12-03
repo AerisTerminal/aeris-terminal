@@ -1195,6 +1195,7 @@ mod tests {
             color: StudyColor::rgb(34, 197, 94),
             text_color: StudyColor::rgb(255, 255, 255),
             size: StudyTextSize::Normal,
+            x_anchor: aeris_market_runtime::study::StudyHorizontalAnchor::Time,
         });
         studies.record_scene_deltas(
             id,

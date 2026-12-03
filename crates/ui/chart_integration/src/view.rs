@@ -31,6 +31,7 @@ pub use aeris_charts_engine::{
 pub use aeris_charts_engine::{
     ExternalStudyCandleBar as ChartStudyCandleBar, ExternalStudyError as ChartStudyOutputError,
     ExternalStudyFill as ChartStudyFill,
+    ExternalStudyHorizontalAnchor as ChartStudyHorizontalAnchor,
     ExternalStudyInputRequirements as ChartStudyInputRequirements,
     ExternalStudyInputStream as ChartStudyInputStream,
     ExternalStudyLabelPlacement as ChartStudyLabelPlacement,

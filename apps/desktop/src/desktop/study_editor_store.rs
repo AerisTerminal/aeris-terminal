@@ -5879,4 +5879,57 @@ pub fn run(_ctx: &mut super::Ctx<'_>) {}
             "expected AERIS_HEADER_KEY diagnostic, got {bad_diags:?}"
         );
     }
+
+    #[test]
+    fn edge_anchored_study_scene_primitives_compile_and_execute_end_to_end() {
+        let src = r#"//@version=2
+indicator!(title = "Edge Clamped Profile", shorttitle = "ECP", overlay = true);
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let last = ctx.last_bar();
+    let mid = ctx.close()[last];
+    super::BoxZone::new(0.0, mid + 2.0, 48.0, mid - 2.0)
+        .anchor_right()
+        .fill(super::Color::rgba(0, 229, 255, 180))
+        .draw();
+    super::Polyline::new()
+        .anchor_left()
+        .point(0.0, mid - 5.0)
+        .point(75.0, mid)
+        .point(25.0, mid + 5.0)
+        .color(super::Color::rgb(255, 255, 255))
+        .width(2)
+        .draw();
+    super::Line::new(0.0, mid, 60.0, mid)
+        .anchor_right()
+        .extend(super::EXTEND_LEFT)
+        .color(super::Color::rgb(250, 204, 21))
+        .width(2)
+        .draw();
+    super::Label::at(6.0, mid, "POC")
+        .anchor_right()
+        .shape(super::LABEL_TEXT_ONLY)
+        .color(super::Color::rgba(0, 0, 0, 0), super::Color::rgb(250, 204, 21))
+        .draw();
+}
+"#;
+        let (diags, _summary, telemetry) =
+            run_offline_preview_check(src, PreviewFixturePreset::Uptrend);
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        let telemetry = telemetry.expect("telemetry present");
+        assert_eq!(telemetry.scene_object_count, 4);
+
+        let artifact = compile_study_source_to_wasm(src)
+            .expect("edge-anchored v2 script compiles cleanly to wasm");
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 60, 60);
+        let res = artifact
+            .compiled
+            .execute_columnar_outputs(&fixture.bars, 0, StudySandboxLimits::default())
+            .expect("edge-anchored v2 script executes in wasmi");
+        assert_eq!(res.scene_object_count, 4);
+        assert!(
+            res.scene_bytes.starts_with(&[30, 2, 18]),
+            "first object must emit OP_ANCHOR_PREFIX(RightEdgePx) + OP_BOX_V2"
+        );
+    }
 }

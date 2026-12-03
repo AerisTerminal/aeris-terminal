@@ -3938,6 +3938,7 @@ fn populate_phase_fgj_scene_and_overlays(
         width: 2,
         style: StudyLineStyle::Solid,
         extend: StudyLineExtend::Right,
+        x_anchor: StudyHorizontalAnchor::Time,
     })?;
     let line_b = context.scene_mut().create_line(StudyLineObject {
         start: StudyPoint::new(timestamps[0], 95.0),
@@ -3946,6 +3947,7 @@ fn populate_phase_fgj_scene_and_overlays(
         width: 1,
         style: StudyLineStyle::Dotted,
         extend: StudyLineExtend::None,
+        x_anchor: StudyHorizontalAnchor::Time,
     })?;
     let _fill = context.scene_mut().create_line_fill(StudyLineFillObject {
         first_line: line_a,

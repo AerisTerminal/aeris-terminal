@@ -55,12 +55,12 @@ pub use output::{
 };
 use output::{ResolvedStudyInput, StudyOutputTimeline};
 pub use scene::{
-    MAXIMUM_STUDY_POLYLINE_POINTS, MAXIMUM_STUDY_SCENE_OBJECTS, MAXIMUM_STUDY_SCENE_TABLES,
-    MAXIMUM_STUDY_SCENE_TEXT_BYTES, MAXIMUM_STUDY_TABLE_CELLS, StudyBoxObject, StudyLabelObject,
-    StudyLabelStyle, StudyLineExtend, StudyLineFillObject, StudyLineObject, StudyPoint,
-    StudyPolylineObject, StudySceneDelta, StudySceneObject, StudySceneObjectId, StudySceneState,
-    StudyTableCell, StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize,
-    StudyTextVAlign,
+    MAXIMUM_STUDY_EDGE_MILLIPX, MAXIMUM_STUDY_POLYLINE_POINTS, MAXIMUM_STUDY_SCENE_OBJECTS,
+    MAXIMUM_STUDY_SCENE_TABLES, MAXIMUM_STUDY_SCENE_TEXT_BYTES, MAXIMUM_STUDY_TABLE_CELLS,
+    STUDY_EDGE_PX_SCALE, StudyBoxObject, StudyHorizontalAnchor, StudyLabelObject, StudyLabelStyle,
+    StudyLineExtend, StudyLineFillObject, StudyLineObject, StudyPoint, StudyPolylineObject,
+    StudySceneDelta, StudySceneObject, StudySceneObjectId, StudySceneState, StudyTableCell,
+    StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize, StudyTextVAlign,
 };
 pub use settings::{
     StudyColor, StudyDecimal, StudySession, StudySettingChoiceOption, StudySettingCondition,

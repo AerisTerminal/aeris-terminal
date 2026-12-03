@@ -694,13 +694,20 @@ pub(super) fn chart_study_scene_deltas(
     deltas: &[aeris_market_runtime::study::StudySceneDelta],
 ) -> Vec<aeris_chart_integration::ChartStudySceneDelta> {
     use aeris_chart_integration::{
-        ChartStudyLabelPlacement, ChartStudyLabelShape, ChartStudySceneBox, ChartStudySceneDelta,
-        ChartStudySceneLabel, ChartStudySceneLine, ChartStudySceneLineFill, ChartStudySceneObject,
-        ChartStudyScenePolyline, ChartStudySceneTable, ChartStudySceneTableCell,
-        ChartStudyTablePosition,
+        ChartStudyHorizontalAnchor, ChartStudyLabelPlacement, ChartStudyLabelShape,
+        ChartStudySceneBox, ChartStudySceneDelta, ChartStudySceneLabel, ChartStudySceneLine,
+        ChartStudySceneLineFill, ChartStudySceneObject, ChartStudyScenePolyline,
+        ChartStudySceneTable, ChartStudySceneTableCell, ChartStudyTablePosition,
     };
     use aeris_market_runtime::study::{
-        StudyLabelStyle, StudyLineExtend, StudySceneDelta, StudySceneObject, StudyTablePosition,
+        StudyHorizontalAnchor, StudyLabelStyle, StudyLineExtend, StudySceneDelta, StudySceneObject,
+        StudyTablePosition,
+    };
+
+    let convert_anchor = |anchor: StudyHorizontalAnchor| match anchor {
+        StudyHorizontalAnchor::Time => ChartStudyHorizontalAnchor::Time,
+        StudyHorizontalAnchor::LeftEdgePx => ChartStudyHorizontalAnchor::LeftEdgePx,
+        StudyHorizontalAnchor::RightEdgePx => ChartStudyHorizontalAnchor::RightEdgePx,
     };
 
     let convert_object = |object: &StudySceneObject| -> Option<ChartStudySceneObject> {
@@ -722,6 +729,7 @@ pub(super) fn chart_study_scene_deltas(
                         line.extend,
                         StudyLineExtend::Right | StudyLineExtend::Both
                     ),
+                    x_anchor: convert_anchor(line.x_anchor),
                 }))
             }
             StudySceneObject::LineFill(fill) => {
@@ -751,6 +759,7 @@ pub(super) fn chart_study_scene_deltas(
                 text_halign: chart_study_text_align(rect.text_halign),
                 text_valign: chart_study_text_valign(rect.text_valign),
                 text_size: chart_study_text_size(rect.text_size),
+                x_anchor: convert_anchor(rect.x_anchor),
             })),
             StudySceneObject::Polyline(poly) => {
                 Some(ChartStudySceneObject::Polyline(ChartStudyScenePolyline {
@@ -766,6 +775,7 @@ pub(super) fn chart_study_scene_deltas(
                         .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
                     width: poly.width,
                     style: chart_study_line_style(poly.style),
+                    x_anchor: convert_anchor(poly.x_anchor),
                 }))
             }
             StudySceneObject::Label(label) => {
@@ -786,10 +796,14 @@ pub(super) fn chart_study_scene_deltas(
                         ChartStudyLabelPlacement::Left,
                         ChartStudyLabelShape::CalloutRight,
                     ),
-                    StudyLabelStyle::TextOnly => (
-                        ChartStudyLabelPlacement::Center,
-                        ChartStudyLabelShape::TextOnly,
-                    ),
+                    StudyLabelStyle::TextOnly => {
+                        let text_placement = match label.x_anchor {
+                            StudyHorizontalAnchor::RightEdgePx => ChartStudyLabelPlacement::Left,
+                            StudyHorizontalAnchor::LeftEdgePx => ChartStudyLabelPlacement::Right,
+                            StudyHorizontalAnchor::Time => ChartStudyLabelPlacement::Center,
+                        };
+                        (text_placement, ChartStudyLabelShape::TextOnly)
+                    }
                     StudyLabelStyle::Circle => (
                         ChartStudyLabelPlacement::Center,
                         ChartStudyLabelShape::Circle,
@@ -836,6 +850,7 @@ pub(super) fn chart_study_scene_deltas(
                     placement,
                     shape,
                     size: chart_study_text_size(label.size),
+                    x_anchor: convert_anchor(label.x_anchor),
                 }))
             }
             StudySceneObject::Table(table) => {

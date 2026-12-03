@@ -90,6 +90,7 @@ const OP_STRATEGY_ENTRY_EX: u8 = 26;
 const OP_STRATEGY_EXIT_TRAILING: u8 = 27;
 const OP_STRATEGY_CANCEL: u8 = 28;
 const OP_STRATEGY_CANCEL_ALL: u8 = 29;
+const OP_ANCHOR_PREFIX: u8 = 30;
 
 #[allow(dead_code)]
 pub const LABEL_UP: u8 = 0;
@@ -186,6 +187,13 @@ pub const EXTEND_RIGHT: u8 = 1;
 pub const EXTEND_LEFT: u8 = 2;
 #[allow(dead_code)]
 pub const EXTEND_BOTH: u8 = 3;
+
+#[allow(dead_code)]
+pub const ANCHOR_TIME: u8 = 0;
+#[allow(dead_code)]
+pub const ANCHOR_LEFT: u8 = 1;
+#[allow(dead_code)]
+pub const ANCHOR_RIGHT: u8 = 2;
 
 #[allow(dead_code)]
 pub const ALERT_ONCE_PER_BAR: u8 = 0;
@@ -2677,6 +2685,13 @@ fn push_keyed_prefix(buf: &mut Vec<u8>, key: Option<&str>) {
     }
 }
 
+fn push_anchor_prefix(buf: &mut Vec<u8>, anchor: u8) {
+    if anchor != ANCHOR_TIME {
+        buf.push(OP_ANCHOR_PREFIX);
+        buf.push(anchor);
+    }
+}
+
 #[allow(dead_code)]
 pub fn delete_object(key: &str) {
     if let Ok(mut buf) = SCENE_BUF.lock()
@@ -2773,6 +2788,7 @@ pub struct Line {
     width: u8,
     style: u8,
     extend: u8,
+    anchor: u8,
     key: Option<String>,
 }
 
@@ -2788,6 +2804,7 @@ impl Line {
             width: 1,
             style: LINE_SOLID,
             extend: EXTEND_NONE,
+            anchor: ANCHOR_TIME,
             key: None,
         }
     }
@@ -2817,14 +2834,33 @@ impl Line {
         self
     }
 
+    /// Sets horizontal coordinate space (`ANCHOR_TIME`, `ANCHOR_LEFT`, or `ANCHOR_RIGHT`).
+    pub fn anchor(mut self, anchor: u8) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    /// Clamps `x1`/`x2` to logical CSS pixel offsets inward from the pane's left edge.
+    pub fn anchor_left(mut self) -> Self {
+        self.anchor = ANCHOR_LEFT;
+        self
+    }
+
+    /// Clamps `x1`/`x2` to logical CSS pixel offsets inward from the pane's right price-axis edge.
+    pub fn anchor_right(mut self) -> Self {
+        self.anchor = ANCHOR_RIGHT;
+        self
+    }
+
     pub fn draw(self) -> u32 {
         if !self.x1.is_finite() || !self.y1.is_finite() || !self.x2.is_finite() || !self.y2.is_finite() {
             return u32::MAX;
         }
         if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 50 <= MAX_SCENE_BYTES
+            && buf.len() + 56 <= MAX_SCENE_BYTES
         {
             push_keyed_prefix(&mut buf, self.key.as_deref());
+            push_anchor_prefix(&mut buf, self.anchor);
             buf.push(OP_LINE);
             buf.extend_from_slice(&self.x1.to_le_bytes());
             buf.extend_from_slice(&self.y1.to_le_bytes());
@@ -2857,6 +2893,7 @@ pub struct BoxZone {
     valign: u8,
     text_size: u8,
     text: String,
+    anchor: u8,
     key: Option<String>,
 }
 
@@ -2878,6 +2915,7 @@ impl BoxZone {
             valign: VALIGN_CENTER,
             text_size: SIZE_NORMAL,
             text: String::new(),
+            anchor: ANCHOR_TIME,
             key: None,
         }
     }
@@ -2917,6 +2955,24 @@ impl BoxZone {
         self
     }
 
+    /// Sets horizontal coordinate space (`ANCHOR_TIME`, `ANCHOR_LEFT`, or `ANCHOR_RIGHT`).
+    pub fn anchor(mut self, anchor: u8) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    /// Clamps `x1`/`x2` to logical CSS pixel offsets inward from the pane's left edge.
+    pub fn anchor_left(mut self) -> Self {
+        self.anchor = ANCHOR_LEFT;
+        self
+    }
+
+    /// Clamps `x1`/`x2` to logical CSS pixel offsets inward from the pane's right price-axis edge.
+    pub fn anchor_right(mut self) -> Self {
+        self.anchor = ANCHOR_RIGHT;
+        self
+    }
+
     pub fn draw(self) {
         if !self.x1.is_finite() || !self.x2.is_finite() || !self.top.is_finite() || !self.bottom.is_finite() {
             return;
@@ -2924,9 +2980,10 @@ impl BoxZone {
         let bytes = self.text.as_bytes();
         let len = bytes.len().min(256);
         if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 64 + len <= MAX_SCENE_BYTES
+            && buf.len() + 72 + len <= MAX_SCENE_BYTES
         {
             push_keyed_prefix(&mut buf, self.key.as_deref());
+            push_anchor_prefix(&mut buf, self.anchor);
             buf.push(OP_BOX_V2);
             buf.extend_from_slice(&self.x1.to_le_bytes());
             buf.extend_from_slice(&self.top.to_le_bytes());
@@ -2947,6 +3004,112 @@ impl BoxZone {
     }
 }
 
+/// Fluent `Polyline` builder for `pub fn run(ctx: &mut Ctx<'_>)`.
+#[derive(Clone, Debug)]
+pub struct Polyline {
+    pts: Vec<(f64, f64)>,
+    color: Color,
+    width: u8,
+    closed: bool,
+    anchor: u8,
+    key: Option<String>,
+}
+
+#[allow(dead_code)]
+impl Polyline {
+    pub fn new() -> Self {
+        Self {
+            pts: Vec::new(),
+            color: Color::rgb(226, 232, 240),
+            width: 1,
+            closed: false,
+            anchor: ANCHOR_TIME,
+            key: None,
+        }
+    }
+
+    pub fn id(mut self, key: &str) -> Self {
+        self.key = Some(key.to_string());
+        self
+    }
+
+    pub fn point(mut self, x: f64, y: f64) -> Self {
+        if self.pts.len() < 512 && x.is_finite() && y.is_finite() {
+            self.pts.push((x, y));
+        }
+        self
+    }
+
+    pub fn points(mut self, pts: &[(f64, f64)]) -> Self {
+        for &(x, y) in pts {
+            if self.pts.len() >= 512 {
+                break;
+            }
+            if x.is_finite() && y.is_finite() {
+                self.pts.push((x, y));
+            }
+        }
+        self
+    }
+
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn width(mut self, width: u8) -> Self {
+        self.width = width.max(1);
+        self
+    }
+
+    pub fn closed(mut self, closed: bool) -> Self {
+        self.closed = closed;
+        self
+    }
+
+    /// Sets horizontal coordinate space (`ANCHOR_TIME`, `ANCHOR_LEFT`, or `ANCHOR_RIGHT`).
+    pub fn anchor(mut self, anchor: u8) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    /// Clamps vertex `x` values to logical CSS pixel offsets inward from the pane's left edge.
+    pub fn anchor_left(mut self) -> Self {
+        self.anchor = ANCHOR_LEFT;
+        self
+    }
+
+    /// Clamps vertex `x` values to logical CSS pixel offsets inward from the pane's right price-axis edge.
+    pub fn anchor_right(mut self) -> Self {
+        self.anchor = ANCHOR_RIGHT;
+        self
+    }
+
+    pub fn draw(self) {
+        let count = self.pts.len().min(512);
+        if count < 2 {
+            return;
+        }
+        if let Ok(mut buf) = SCENE_BUF.lock() {
+            let needed = 20 + count * 16;
+            if buf.len() + needed > MAX_SCENE_BYTES {
+                return;
+            }
+            push_keyed_prefix(&mut buf, self.key.as_deref());
+            push_anchor_prefix(&mut buf, self.anchor);
+            buf.push(OP_POLYLINE);
+            buf.extend_from_slice(&(count as u16).to_le_bytes());
+            buf.extend_from_slice(&self.color.0.to_le_bytes());
+            buf.push(self.width);
+            buf.push(u8::from(self.closed));
+            for &(x, y) in self.pts.iter().take(count) {
+                buf.extend_from_slice(&x.to_le_bytes());
+                buf.extend_from_slice(&y.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Fluent `Label` builder for `pub fn run(ctx: &mut Ctx<'_>)`.
 #[derive(Clone, Debug)]
 pub struct Label {
@@ -2959,6 +3122,7 @@ pub struct Label {
     fg: Color,
     shape: u8,
     size: u8,
+    anchor: u8,
     key: Option<String>,
 }
 
@@ -2975,6 +3139,7 @@ impl Label {
             fg: Color::rgb(248, 250, 252),
             shape: LABEL_UP,
             size: SIZE_NORMAL,
+            anchor: ANCHOR_TIME,
             key: None,
         }
     }
@@ -2990,6 +3155,7 @@ impl Label {
             fg: Color::rgb(255, 255, 255),
             shape: LABEL_DOWN,
             size: SIZE_NORMAL,
+            anchor: ANCHOR_TIME,
             key: None,
         }
     }
@@ -3005,6 +3171,7 @@ impl Label {
             fg: Color::rgb(255, 255, 255),
             shape: LABEL_UP,
             size: SIZE_NORMAL,
+            anchor: ANCHOR_TIME,
             key: None,
         }
     }
@@ -3030,11 +3197,34 @@ impl Label {
         self
     }
 
+    /// Sets horizontal coordinate space (`ANCHOR_TIME`, `ANCHOR_LEFT`, or `ANCHOR_RIGHT`).
+    pub fn anchor(mut self, anchor: u8) -> Self {
+        self.anchor = anchor;
+        if anchor != ANCHOR_TIME {
+            self.bar_idx = None;
+        }
+        self
+    }
+
+    /// Clamps `x` to a logical CSS pixel offset inward from the pane's left edge.
+    pub fn anchor_left(mut self) -> Self {
+        self.anchor = ANCHOR_LEFT;
+        self.bar_idx = None;
+        self
+    }
+
+    /// Clamps `x` to a logical CSS pixel offset inward from the pane's right price-axis edge.
+    pub fn anchor_right(mut self) -> Self {
+        self.anchor = ANCHOR_RIGHT;
+        self.bar_idx = None;
+        self
+    }
+
     pub fn draw(self) {
         let bytes = self.text.as_bytes();
         let len = bytes.len().min(256);
         if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 40 + len <= MAX_SCENE_BYTES
+            && buf.len() + 48 + len <= MAX_SCENE_BYTES
         {
             push_keyed_prefix(&mut buf, self.key.as_deref());
             if let Some(bar_idx) = self.bar_idx
@@ -3051,6 +3241,7 @@ impl Label {
                 buf.extend_from_slice(&(len as u16).to_le_bytes());
                 buf.extend_from_slice(&bytes[..len]);
             } else if self.x.is_finite() && self.y.is_finite() {
+                push_anchor_prefix(&mut buf, self.anchor);
                 buf.push(OP_LABEL_V2);
                 buf.extend_from_slice(&self.x.to_le_bytes());
                 buf.extend_from_slice(&self.y.to_le_bytes());
@@ -3658,22 +3849,35 @@ pub fn plot_shape(
 }
 
 pub fn draw_polyline(xs_bars: &[f64], ys_prices: &[f64], color_rgba: u32, width: u8, closed: bool) {
-    let count = xs_bars.len().min(ys_prices.len()).min(512);
+    draw_polyline_anchored(xs_bars, ys_prices, color_rgba, width, closed, ANCHOR_TIME);
+}
+
+#[allow(dead_code)]
+pub fn draw_polyline_anchored(
+    xs: &[f64],
+    ys_prices: &[f64],
+    color_rgba: u32,
+    width: u8,
+    closed: bool,
+    anchor: u8,
+) {
+    let count = xs.len().min(ys_prices.len()).min(512);
     if count < 2 {
         return;
     }
     if let Ok(mut buf) = SCENE_BUF.lock() {
-        let needed = 9 + count * 16;
+        let needed = 12 + count * 16;
         if buf.len() + needed > MAX_SCENE_BYTES {
             return;
         }
+        push_anchor_prefix(&mut buf, anchor);
         buf.push(OP_POLYLINE);
         buf.extend_from_slice(&(count as u16).to_le_bytes());
         buf.extend_from_slice(&color_rgba.to_le_bytes());
         buf.push(width);
         buf.push(u8::from(closed));
         for i in 0..count {
-            buf.extend_from_slice(&xs_bars[i].to_le_bytes());
+            buf.extend_from_slice(&xs[i].to_le_bytes());
             buf.extend_from_slice(&ys_prices[i].to_le_bytes());
         }
     }

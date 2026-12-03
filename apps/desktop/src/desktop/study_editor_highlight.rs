@@ -329,9 +329,27 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
     },
     StudyCompletion {
         trigger: "BoxZone::new",
-        insert: "let mut bx = super::BoxZone::new(x1, top, x2, bottom);",
+        insert: "super::BoxZone::new(x1, top, x2, bottom)",
         signature: "BoxZone::new(x1, top, x2, bottom) -> BoxZone",
-        doc: "Mutable keyed Box object (set_right, set_text, delete)",
+        doc: "Box zone builder (supports .anchor_left(), .anchor_right(), .fill(), .border(), .text())",
+    },
+    StudyCompletion {
+        trigger: "Polyline::new",
+        insert: "super::Polyline::new()",
+        signature: "Polyline::new() -> Polyline",
+        doc: "Multi-vertex polyline builder (supports .point(x, y), .anchor_left(), .anchor_right(), .draw())",
+    },
+    StudyCompletion {
+        trigger: "anchor_right",
+        insert: ".anchor_right()",
+        signature: ".anchor_right() -> Self",
+        doc: "Clamp horizontal x coordinates to CSS pixels inward from the right price axis",
+    },
+    StudyCompletion {
+        trigger: "anchor_left",
+        insert: ".anchor_left()",
+        signature: ".anchor_left() -> Self",
+        doc: "Clamp horizontal x coordinates to CSS pixels inward from the left chart edge",
     },
     StudyCompletion {
         trigger: "Table::new",
@@ -655,11 +673,15 @@ fn is_rust_type(word: &str) -> bool {
             | "NEG_INFINITY"
             | "Ctx"
             | "BoxZone"
+            | "Polyline"
             | "Line"
             | "LineFill"
             | "Label"
             | "Table"
             | "Color"
+            | "ANCHOR_TIME"
+            | "ANCHOR_LEFT"
+            | "ANCHOR_RIGHT"
             | "HtfSeries"
             | "IntrabarSlice"
             | "syminfo"

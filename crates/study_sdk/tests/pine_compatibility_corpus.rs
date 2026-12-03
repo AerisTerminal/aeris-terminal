@@ -46,6 +46,7 @@ fn calculate_ksr6(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String> {
             width: 2,
             style: StudyLineStyle::Dashed,
             extend: StudyLineExtend::Right,
+            x_anchor: StudyHorizontalAnchor::Time,
         })?;
         let table =
             ctx.scene_mut()
@@ -197,6 +198,7 @@ fn zigzag_mutable_scene_lifecycle_is_expressible_through_public_sdk_only() {
                     width: 2,
                     style: StudyLineStyle::Solid,
                     extend: StudyLineExtend::None,
+                    x_anchor: StudyHorizontalAnchor::Time,
                 };
                 let existing = ctx.state_mut::<ZigZagState>().and_then(|s| s.last_line);
                 if let Some(id) = existing {
@@ -214,6 +216,7 @@ fn zigzag_mutable_scene_lifecycle_is_expressible_through_public_sdk_only() {
                     color: StudyColor::rgb(0x22, 0xc5, 0x5e),
                     text_color: StudyColor::rgb(0xff, 0xff, 0xff),
                     size: StudyTextSize::Normal,
+                    x_anchor: StudyHorizontalAnchor::Time,
                 })?;
                 Ok(())
             },
@@ -275,6 +278,7 @@ fn fvg_and_session_opening_range_with_alerts_are_expressible_through_public_sdk_
                     text_halign: StudyTextAlign::Center,
                     text_valign: StudyTextVAlign::Middle,
                     text_size: StudyTextSize::Normal,
+                    x_anchor: StudyHorizontalAnchor::Time,
                 })?;
                 ctx.add_level(StudyLevelSpec {
                     value: StudyDecimal {
@@ -414,6 +418,7 @@ fn label_and_polyline_scene_deltas_remain_compact_under_churn() {
             style: StudyLineStyle::Solid,
             fill_color: None,
             closed: false,
+            x_anchor: StudyHorizontalAnchor::Time,
         })
         .expect("polyline creates");
     let label_id = prev
@@ -424,6 +429,7 @@ fn label_and_polyline_scene_deltas_remain_compact_under_churn() {
             color: StudyColor::rgb(0x22, 0xc5, 0x5e),
             text_color: StudyColor::rgb(0xff, 0xff, 0xff),
             size: StudyTextSize::Normal,
+            x_anchor: StudyHorizontalAnchor::Time,
         })
         .expect("label creates");
 
@@ -441,6 +447,7 @@ fn label_and_polyline_scene_deltas_remain_compact_under_churn() {
             style: StudyLineStyle::Solid,
             fill_color: None,
             closed: false,
+            x_anchor: StudyHorizontalAnchor::Time,
         }),
     )
     .expect("polyline updates");
@@ -506,6 +513,18 @@ fn historical_equivalence_semantic_codecs_sessions_and_event_timelines_match_ref
     assert_eq!(vals, vec![Some(101.5), Some(102.0)]);
 }
 
+fn soak_label(ts: i64, price: f64, text: String, color: StudyColor) -> StudyLabelObject {
+    StudyLabelObject {
+        point: StudyPoint::new(ts, price),
+        text,
+        style: StudyLabelStyle::TextOnly,
+        color,
+        text_color: StudyColor::rgb(0xff, 0xff, 0xff),
+        size: StudyTextSize::Normal,
+        x_anchor: StudyHorizontalAnchor::Time,
+    }
+}
+
 #[test]
 fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
     let mut scene = StudySceneState::default();
@@ -528,6 +547,7 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                 text_halign: StudyTextAlign::Center,
                 text_valign: StudyTextVAlign::Middle,
                 text_size: StudyTextSize::Normal,
+                x_anchor: StudyHorizontalAnchor::Time,
             })
             .expect("initial 400 boxes fit under bound");
         live_ids.push(id);
@@ -557,23 +577,20 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                     text_halign: StudyTextAlign::Center,
                     text_valign: StudyTextVAlign::Middle,
                     text_size: StudyTextSize::Normal,
+                    x_anchor: StudyHorizontalAnchor::Time,
                 })
                 .expect("steady-state create stays bounded");
             live_ids.push(id);
         }
         for &target_id in live_ids.iter().take(5) {
-            next.update(
-                target_id,
-                StudySceneObject::Label(StudyLabelObject {
-                    point: StudyPoint::new(i64::from(wave) * 1_000_000_000, 250.0),
-                    text: format!("W{wave}"),
-                    style: StudyLabelStyle::TextOnly,
-                    color: StudyColor::rgb(0xf5, 0x9e, 0x0b),
-                    text_color: StudyColor::rgb(0xff, 0xff, 0xff),
-                    size: StudyTextSize::Normal,
-                }),
-            )
-            .expect("steady-state update stays bounded");
+            let label = soak_label(
+                i64::from(wave) * 1_000_000_000,
+                250.0,
+                format!("W{wave}"),
+                StudyColor::rgb(0xf5, 0x9e, 0x0b),
+            );
+            next.update(target_id, StudySceneObject::Label(label))
+                .expect("steady-state update stays bounded");
         }
         let deltas = scene.diff(&next);
         assert_eq!(
@@ -588,26 +605,22 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
     // Fill to exact MAXIMUM_STUDY_SCENE_OBJECTS and confirm deterministic overflow rejection.
     while scene.len() < aeris_study_sdk::MAXIMUM_STUDY_SCENE_OBJECTS {
         scene
-            .create_label(StudyLabelObject {
-                point: StudyPoint::new(1_000_000_000, 1.0),
-                text: "cap".to_string(),
-                style: StudyLabelStyle::TextOnly,
-                color: StudyColor::rgb(0, 0, 0),
-                text_color: StudyColor::rgb(255, 255, 255),
-                size: StudyTextSize::Normal,
-            })
+            .create_label(soak_label(
+                1_000_000_000,
+                1.0,
+                "cap".to_string(),
+                StudyColor::rgb(0, 0, 0),
+            ))
             .expect("fits up to exact cap");
     }
     assert!(
         scene
-            .create_label(StudyLabelObject {
-                point: StudyPoint::new(2_000_000_000, 1.0),
-                text: "overflow".to_string(),
-                style: StudyLabelStyle::TextOnly,
-                color: StudyColor::rgb(0, 0, 0),
-                text_color: StudyColor::rgb(255, 255, 255),
-                size: StudyTextSize::Normal,
-            })
+            .create_label(soak_label(
+                2_000_000_000,
+                1.0,
+                "overflow".to_string(),
+                StudyColor::rgb(0, 0, 0),
+            ))
             .is_err()
     );
 }

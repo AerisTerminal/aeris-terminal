@@ -19,6 +19,28 @@ pub const MAXIMUM_STUDY_SCENE_TABLES: usize = 8;
 pub const MAXIMUM_STUDY_TABLE_CELLS: usize = 256;
 /// Maximum UTF-8 bytes in one label, box, or table-cell text payload.
 pub const MAXIMUM_STUDY_SCENE_TEXT_BYTES: usize = 256;
+/// Fixed-point sub-pixel scale for viewport-edge study scene coordinates
+/// (`1_000` units = `1.0` logical CSS pixel).
+pub const STUDY_EDGE_PX_SCALE: f64 = 1_000.0;
+/// Maximum absolute horizontal offset in millipixels (`±100_000.0` CSS pixels) accepted
+/// for viewport-edge anchored scene objects.
+pub const MAXIMUM_STUDY_EDGE_MILLIPX: i64 = 100_000_000;
+
+/// Horizontal coordinate space for semantic study scene objects.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum StudyHorizontalAnchor {
+    /// Horizontal values are canonical exchange timestamps in Unix nanoseconds (default).
+    #[default]
+    Time,
+    /// Horizontal values are logical CSS pixel offsets inward from the pane's left edge
+    /// (`0` = flush on left edge, positive extends right into the plot), scaled by
+    /// [`STUDY_EDGE_PX_SCALE`].
+    LeftEdgePx,
+    /// Horizontal values are logical CSS pixel offsets inward from the pane's right edge
+    /// (`0` = flush against the right price axis, positive extends left into the plot), scaled by
+    /// [`STUDY_EDGE_PX_SCALE`].
+    RightEdgePx,
+}
 
 /// Stable study-local identity for one semantic scene object.
 ///
@@ -43,9 +65,14 @@ impl StudyPoint {
         }
     }
 
-    fn validate(self) -> Result<(), String> {
+    fn validate_with_anchor(self, anchor: StudyHorizontalAnchor) -> Result<(), String> {
         if !self.price.is_finite() {
             return Err("study scene point price must be finite".to_string());
+        }
+        if !matches!(anchor, StudyHorizontalAnchor::Time)
+            && self.timestamp_unix_nanos.saturating_abs() > MAXIMUM_STUDY_EDGE_MILLIPX
+        {
+            return Err("study scene edge-anchored x offset out of bounds".to_string());
         }
         Ok(())
     }
@@ -134,6 +161,7 @@ pub struct StudyLineObject {
     pub width: u8,
     pub style: StudyLineStyle,
     pub extend: StudyLineExtend,
+    pub x_anchor: StudyHorizontalAnchor,
 }
 
 /// Semantic rectangular zone/box object (e.g. FVG, order block, opening range).
@@ -151,6 +179,7 @@ pub struct StudyBoxObject {
     pub text_halign: StudyTextAlign,
     pub text_valign: StudyTextVAlign,
     pub text_size: StudyTextSize,
+    pub x_anchor: StudyHorizontalAnchor,
 }
 
 /// Semantic multi-segment polyline or closed polygon object.
@@ -162,6 +191,7 @@ pub struct StudyPolylineObject {
     pub style: StudyLineStyle,
     pub fill_color: Option<StudyColor>,
     pub closed: bool,
+    pub x_anchor: StudyHorizontalAnchor,
 }
 
 /// Semantic shaded fill connecting two line objects in the same study scene.
@@ -172,7 +202,7 @@ pub struct StudyLineFillObject {
     pub color: StudyColor,
 }
 
-/// Semantic chart label or marker anchored at a time/price point.
+/// Semantic chart label or marker anchored at a time/price or edge/price point.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudyLabelObject {
     pub point: StudyPoint,
@@ -181,6 +211,7 @@ pub struct StudyLabelObject {
     pub color: StudyColor,
     pub text_color: StudyColor,
     pub size: StudyTextSize,
+    pub x_anchor: StudyHorizontalAnchor,
 }
 
 /// One cell inside a study dashboard table.
@@ -462,13 +493,13 @@ impl StudySceneState {
     fn validate_object(&self, object: &StudySceneObject) -> Result<(), String> {
         match object {
             StudySceneObject::Line(line) => {
-                line.start.validate()?;
-                line.end.validate()?;
+                line.start.validate_with_anchor(line.x_anchor)?;
+                line.end.validate_with_anchor(line.x_anchor)?;
                 Ok(())
             }
             StudySceneObject::Box(bx) => {
-                bx.top_left.validate()?;
-                bx.bottom_right.validate()?;
+                bx.top_left.validate_with_anchor(bx.x_anchor)?;
+                bx.bottom_right.validate_with_anchor(bx.x_anchor)?;
                 if bx
                     .text
                     .as_ref()
@@ -487,7 +518,7 @@ impl StudySceneState {
                     ));
                 }
                 for point in &poly.points {
-                    point.validate()?;
+                    point.validate_with_anchor(poly.x_anchor)?;
                 }
                 Ok(())
             }
@@ -509,7 +540,7 @@ impl StudySceneState {
                 Ok(())
             }
             StudySceneObject::Label(label) => {
-                label.point.validate()?;
+                label.point.validate_with_anchor(label.x_anchor)?;
                 if label.text.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES {
                     return Err(format!(
                         "study label text exceeds {MAXIMUM_STUDY_SCENE_TEXT_BYTES} bytes"

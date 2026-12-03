@@ -14,17 +14,18 @@ use crate::sandbox::{
 };
 use crate::{
     AggressorSide, BarPeriod, BarSeriesKey, MAXIMUM_STUDY_ALERT_MESSAGE_BYTES,
-    MAXIMUM_STUDY_ALERTS_PER_WAVE, MAXIMUM_STUDY_IDENTIFIER_BYTES, MAXIMUM_STUDY_POLYLINE_POINTS,
-    MAXIMUM_STUDY_SCENE_OBJECTS, MAXIMUM_STUDY_SCENE_TEXT_BYTES, MAXIMUM_STUDY_TABLE_CELLS,
-    NativeStudyProgram, StudyAlertEvent, StudyAlertFrequency, StudyBoxObject, StudyCandleBar,
-    StudyColor, StudyExecutionContext, StudyFillSpec, StudyInputSeries, StudyLabelObject,
-    StudyLabelStyle, StudyLevelSpec, StudyLineExtend, StudyLineFillObject, StudyLineObject,
-    StudyLineStyle, StudyMtfConfirmation, StudyMtfGapPolicy, StudyOpenInterestSample,
-    StudyOutputPresentation, StudyPoint, StudyPolylineObject, StudyRequestContext,
-    StudySceneObject, StudySceneObjectId, StudySceneState, StudySession, StudySettingValue,
-    StudySource, StudyTableCell, StudyTableObject, StudyTablePosition, StudyTextAlign,
-    StudyTextSize, StudyTextVAlign, StudyUpdateCadence, StudyVenueLiquidations,
-    align_higher_timeframe_bar, fixed_point_to_f64, intrabar_range,
+    MAXIMUM_STUDY_ALERTS_PER_WAVE, MAXIMUM_STUDY_EDGE_MILLIPX, MAXIMUM_STUDY_IDENTIFIER_BYTES,
+    MAXIMUM_STUDY_POLYLINE_POINTS, MAXIMUM_STUDY_SCENE_OBJECTS, MAXIMUM_STUDY_SCENE_TEXT_BYTES,
+    MAXIMUM_STUDY_TABLE_CELLS, NativeStudyProgram, STUDY_EDGE_PX_SCALE, StudyAlertEvent,
+    StudyAlertFrequency, StudyBoxObject, StudyCandleBar, StudyColor, StudyExecutionContext,
+    StudyFillSpec, StudyHorizontalAnchor, StudyInputSeries, StudyLabelObject, StudyLabelStyle,
+    StudyLevelSpec, StudyLineExtend, StudyLineFillObject, StudyLineObject, StudyLineStyle,
+    StudyMtfConfirmation, StudyMtfGapPolicy, StudyOpenInterestSample, StudyOutputPresentation,
+    StudyPoint, StudyPolylineObject, StudyRequestContext, StudySceneObject, StudySceneObjectId,
+    StudySceneState, StudySession, StudySettingValue, StudySource, StudyTableCell,
+    StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize, StudyTextVAlign,
+    StudyUpdateCadence, StudyVenueLiquidations, align_higher_timeframe_bar, fixed_point_to_f64,
+    intrabar_range,
 };
 use chrono::{Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -144,6 +145,7 @@ const OP_STRATEGY_ENTRY_EX: u8 = 26;
 const OP_STRATEGY_EXIT_TRAILING: u8 = 27;
 const OP_STRATEGY_CANCEL: u8 = 28;
 const OP_STRATEGY_CANCEL_ALL: u8 = 29;
+const OP_ANCHOR_PREFIX: u8 = 30;
 
 /// Maximum numeric/string input parameters passed across the WASM boundary.
 const MAX_WASM_PARAMS: usize = 32;
@@ -3434,6 +3436,36 @@ const fn unpack_study_color(rgba: u32) -> StudyColor {
     StudyColor::rgba(r, g, b, a)
 }
 
+const fn decode_horizontal_anchor(code: u8) -> StudyHorizontalAnchor {
+    match code {
+        1 => StudyHorizontalAnchor::LeftEdgePx,
+        2 => StudyHorizontalAnchor::RightEdgePx,
+        _ => StudyHorizontalAnchor::Time,
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn decode_scene_x_coord(
+    timestamps: &[i64],
+    step_ns: i64,
+    anchor: StudyHorizontalAnchor,
+    raw_x: f64,
+) -> Option<i64> {
+    if !raw_x.is_finite() {
+        return None;
+    }
+    match anchor {
+        StudyHorizontalAnchor::Time => bar_coord_to_unix_nanos(timestamps, step_ns, raw_x),
+        StudyHorizontalAnchor::LeftEdgePx | StudyHorizontalAnchor::RightEdgePx => {
+            let scaled = (raw_x * STUDY_EDGE_PX_SCALE).round();
+            if !scaled.is_finite() || scaled.abs() > (MAXIMUM_STUDY_EDGE_MILLIPX as f64) {
+                return None;
+            }
+            Some(scaled as i64)
+        }
+    }
+}
+
 const fn decode_line_style(code: u8) -> StudyLineStyle {
     match code {
         1 => StudyLineStyle::Dashed,
@@ -3595,7 +3627,9 @@ fn decode_box_ex_cmd(
     objects: &mut Vec<StudySceneObject>,
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
+    pending_anchor: &mut StudyHorizontalAnchor,
 ) -> bool {
+    let x_anchor = std::mem::take(pending_anchor);
     let (
         Some(x1),
         Some(top),
@@ -3626,8 +3660,8 @@ fn decode_box_ex_cmd(
     if top.is_finite()
         && bot.is_finite()
         && let (Some(t1), Some(t2)) = (
-            bar_coord_to_unix_nanos(timestamps, step_ns, x1),
-            bar_coord_to_unix_nanos(timestamps, step_ns, x2),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
         )
     {
         let has_text = !text.is_empty();
@@ -3649,6 +3683,7 @@ fn decode_box_ex_cmd(
                 text_halign: StudyTextAlign::Center,
                 text_valign: StudyTextVAlign::Middle,
                 text_size: StudyTextSize::Normal,
+                x_anchor,
             }),
         );
     } else {
@@ -3664,7 +3699,9 @@ fn decode_box_v2_cmd(
     objects: &mut Vec<StudySceneObject>,
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
+    pending_anchor: &mut StudyHorizontalAnchor,
 ) -> bool {
+    let x_anchor = std::mem::take(pending_anchor);
     let (
         Some(x1),
         Some(top),
@@ -3703,8 +3740,8 @@ fn decode_box_v2_cmd(
     if top.is_finite()
         && bot.is_finite()
         && let (Some(t1), Some(t2)) = (
-            bar_coord_to_unix_nanos(timestamps, step_ns, x1),
-            bar_coord_to_unix_nanos(timestamps, step_ns, x2),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
         )
     {
         let has_text = !text.is_empty();
@@ -3726,6 +3763,7 @@ fn decode_box_v2_cmd(
                 text_halign: decode_text_align(halign),
                 text_valign: decode_text_valign(valign),
                 text_size: decode_text_size(tsize),
+                x_anchor,
             }),
         );
     } else {
@@ -3787,6 +3825,7 @@ fn decode_plot_shape_cmd(
                     size,
                     color: unpack_study_color(color),
                     text_color: unpack_study_color(text_color),
+                    x_anchor: StudyHorizontalAnchor::Time,
                 }),
             );
             return true;
@@ -3873,7 +3912,9 @@ fn decode_box_cmd(
     objects: &mut Vec<StudySceneObject>,
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
+    pending_anchor: &mut StudyHorizontalAnchor,
 ) -> bool {
+    let x_anchor = std::mem::take(pending_anchor);
     let (Some(x1), Some(top), Some(x2), Some(bot), Some(border), Some(fill), Some(bw)) = (
         cursor.f64(),
         cursor.f64(),
@@ -3889,8 +3930,8 @@ fn decode_box_cmd(
     if top.is_finite()
         && bot.is_finite()
         && let (Some(t1), Some(t2)) = (
-            bar_coord_to_unix_nanos(timestamps, step_ns, x1),
-            bar_coord_to_unix_nanos(timestamps, step_ns, x2),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
         )
     {
         push_scene_object(
@@ -3910,6 +3951,7 @@ fn decode_box_cmd(
                 text_halign: StudyTextAlign::Center,
                 text_valign: StudyTextVAlign::Middle,
                 text_size: StudyTextSize::Normal,
+                x_anchor,
             }),
         );
     } else {
@@ -3925,7 +3967,9 @@ fn decode_line_cmd(
     objects: &mut Vec<StudySceneObject>,
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
+    pending_anchor: &mut StudyHorizontalAnchor,
 ) -> bool {
+    let x_anchor = std::mem::take(pending_anchor);
     let (
         Some(x1),
         Some(y1),
@@ -3952,8 +3996,8 @@ fn decode_line_cmd(
     if y1.is_finite()
         && y2.is_finite()
         && let (Some(t1), Some(t2)) = (
-            bar_coord_to_unix_nanos(timestamps, step_ns, x1),
-            bar_coord_to_unix_nanos(timestamps, step_ns, x2),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
+            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
         )
     {
         push_scene_object(
@@ -3967,6 +4011,7 @@ fn decode_line_cmd(
                 width: width.max(1),
                 style: decode_line_style(style),
                 extend: decode_line_extend(extend),
+                x_anchor,
             }),
         );
     } else {
@@ -3982,7 +4027,9 @@ fn decode_polyline_cmd(
     objects: &mut Vec<StudySceneObject>,
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
+    pending_anchor: &mut StudyHorizontalAnchor,
 ) -> bool {
+    let x_anchor = std::mem::take(pending_anchor);
     let (Some(count), Some(color), Some(width), Some(closed)) =
         (cursor.u16(), cursor.u32(), cursor.u8(), cursor.u8())
     else {
@@ -3997,7 +4044,7 @@ fn decode_polyline_cmd(
             return false;
         };
         if y.is_finite()
-            && let Some(t) = bar_coord_to_unix_nanos(timestamps, step_ns, x)
+            && let Some(t) = decode_scene_x_coord(timestamps, step_ns, x_anchor, x)
         {
             pts.push(StudyPoint::new(t, y));
         }
@@ -4014,6 +4061,7 @@ fn decode_polyline_cmd(
                 style: StudyLineStyle::Solid,
                 fill_color: None,
                 closed: closed != 0,
+                x_anchor,
             }),
         );
     } else {
@@ -4022,6 +4070,7 @@ fn decode_polyline_cmd(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_label_cmd(
     cursor: &mut SceneCursor<'_>,
     timestamps: &[i64],
@@ -4029,8 +4078,10 @@ fn decode_label_cmd(
     objects: &mut Vec<StudySceneObject>,
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
+    pending_anchor: &mut StudyHorizontalAnchor,
     v2: bool,
 ) -> bool {
+    let x_anchor = std::mem::take(pending_anchor);
     let (Some(x), Some(y), Some(bg), Some(fg), Some(style)) = (
         cursor.f64(),
         cursor.f64(),
@@ -4055,7 +4106,7 @@ fn decode_label_cmd(
         return false;
     };
     if y.is_finite()
-        && let Some(t) = bar_coord_to_unix_nanos(timestamps, step_ns, x)
+        && let Some(t) = decode_scene_x_coord(timestamps, step_ns, x_anchor, x)
     {
         push_scene_object(
             objects,
@@ -4068,6 +4119,7 @@ fn decode_label_cmd(
                 size,
                 color: unpack_study_color(bg),
                 text_color: unpack_study_color(fg),
+                x_anchor,
             }),
         );
     } else {
@@ -4148,6 +4200,7 @@ fn decode_wasm_scene_commands_with_config(
     let mut objects: Vec<StudySceneObject> = Vec::new();
     let mut object_keys: Vec<Option<u64>> = Vec::new();
     let mut pending_key: Option<u64> = None;
+    let mut pending_anchor = StudyHorizontalAnchor::Time;
     let mut deleted_keys: Vec<u64> = Vec::new();
     let mut line_obj_indices: Vec<usize> = Vec::new();
     let mut line_fills: Vec<(usize, usize, StudyColor)> = Vec::new();
@@ -4172,7 +4225,16 @@ fn decode_wasm_scene_commands_with_config(
                     false
                 }
             }
+            OP_ANCHOR_PREFIX => {
+                if let Some(code) = cursor.u8() {
+                    pending_anchor = decode_horizontal_anchor(code);
+                    true
+                } else {
+                    false
+                }
+            }
             OP_DELETE_KEYED => {
+                pending_anchor = StudyHorizontalAnchor::Time;
                 if let Some(k) = cursor.u64() {
                     deleted_keys.push(k);
                     true
@@ -4187,6 +4249,7 @@ fn decode_wasm_scene_commands_with_config(
                 &mut objects,
                 &mut object_keys,
                 &mut pending_key,
+                &mut pending_anchor,
             ),
             OP_BOX_EX => decode_box_ex_cmd(
                 &mut cursor,
@@ -4195,6 +4258,7 @@ fn decode_wasm_scene_commands_with_config(
                 &mut objects,
                 &mut object_keys,
                 &mut pending_key,
+                &mut pending_anchor,
             ),
             OP_BOX_V2 => decode_box_v2_cmd(
                 &mut cursor,
@@ -4203,6 +4267,7 @@ fn decode_wasm_scene_commands_with_config(
                 &mut objects,
                 &mut object_keys,
                 &mut pending_key,
+                &mut pending_anchor,
             ),
             OP_LINE => {
                 let prev_len = objects.len();
@@ -4213,25 +4278,29 @@ fn decode_wasm_scene_commands_with_config(
                     &mut objects,
                     &mut object_keys,
                     &mut pending_key,
+                    &mut pending_anchor,
                 );
                 if res && objects.len() > prev_len {
                     line_obj_indices.push(prev_len);
                 }
                 res
             }
-            OP_LINE_FILL => match (cursor.u32(), cursor.u32(), cursor.u32()) {
-                (Some(a), Some(b), Some(color)) => {
-                    if let (Some(&idx_a), Some(&idx_b)) = (
-                        line_obj_indices.get(a as usize),
-                        line_obj_indices.get(b as usize),
-                    ) && idx_a != idx_b
-                    {
-                        line_fills.push((idx_a, idx_b, unpack_study_color(color)));
+            OP_LINE_FILL => {
+                pending_anchor = StudyHorizontalAnchor::Time;
+                match (cursor.u32(), cursor.u32(), cursor.u32()) {
+                    (Some(a), Some(b), Some(color)) => {
+                        if let (Some(&idx_a), Some(&idx_b)) = (
+                            line_obj_indices.get(a as usize),
+                            line_obj_indices.get(b as usize),
+                        ) && idx_a != idx_b
+                        {
+                            line_fills.push((idx_a, idx_b, unpack_study_color(color)));
+                        }
+                        true
                     }
-                    true
+                    _ => false,
                 }
-                _ => false,
-            },
+            }
             OP_POLYLINE => decode_polyline_cmd(
                 &mut cursor,
                 timestamps,
@@ -4239,6 +4308,7 @@ fn decode_wasm_scene_commands_with_config(
                 &mut objects,
                 &mut object_keys,
                 &mut pending_key,
+                &mut pending_anchor,
             ),
             OP_LABEL => decode_label_cmd(
                 &mut cursor,
@@ -4247,6 +4317,7 @@ fn decode_wasm_scene_commands_with_config(
                 &mut objects,
                 &mut object_keys,
                 &mut pending_key,
+                &mut pending_anchor,
                 false,
             ),
             OP_LABEL_V2 => decode_label_cmd(
@@ -4256,6 +4327,7 @@ fn decode_wasm_scene_commands_with_config(
                 &mut objects,
                 &mut object_keys,
                 &mut pending_key,
+                &mut pending_anchor,
                 true,
             ),
             OP_PLOT_SHAPE => decode_plot_shape_cmd(
@@ -4546,6 +4618,9 @@ fn decode_wasm_scene_commands_with_config(
             },
             _ => false,
         };
+        if !matches!(op, OP_KEYED_PREFIX | OP_ANCHOR_PREFIX) {
+            pending_anchor = StudyHorizontalAnchor::Time;
+        }
         if !ok {
             break;
         }
@@ -4581,6 +4656,7 @@ fn decode_wasm_scene_commands_with_config(
                 size: StudyTextSize::Small,
                 color: entry_color,
                 text_color: StudyColor::rgb(255, 255, 255),
+                x_anchor: StudyHorizontalAnchor::Time,
             }));
             object_keys.push(None);
             let exit_color = if trade.net_pnl >= 0.0 {
@@ -4595,6 +4671,7 @@ fn decode_wasm_scene_commands_with_config(
                 size: StudyTextSize::Small,
                 color: exit_color,
                 text_color: StudyColor::rgb(255, 255, 255),
+                x_anchor: StudyHorizontalAnchor::Time,
             }));
             object_keys.push(None);
         }
@@ -5247,5 +5324,93 @@ mod tests {
             .step_bar(1, true, true, 10.0, 11.0, 9.0, 10.5, 1.0, 200, 1)
             .expect("step after rollback");
         assert_eq!(v3, vec![Some(2.0)]);
+    }
+
+    #[test]
+    fn wasm_scene_anchor_prefix_decodes_left_and_right_edge_px_without_leaking() {
+        let bars = StudySandboxColumnarBars {
+            price_scale: 2,
+            quantity_scale: 0,
+            timestamps_unix_nanos: vec![1_000_000_000, 2_000_000_000],
+            open: vec![10_000, 10_100],
+            high: vec![10_200, 10_300],
+            low: vec![9_900, 10_000],
+            close: vec![10_100, 10_200],
+            volume: vec![10, 20],
+        };
+        let mut buf = Vec::new();
+        // 1. Right-edge clamped BoxZone (0px .. 64.5px from right price axis)
+        buf.push(OP_ANCHOR_PREFIX);
+        buf.push(2); // RightEdgePx
+        buf.push(OP_BOX_V2);
+        buf.extend_from_slice(&0.0_f64.to_le_bytes());
+        buf.extend_from_slice(&102.0_f64.to_le_bytes());
+        buf.extend_from_slice(&64.5_f64.to_le_bytes());
+        buf.extend_from_slice(&100.0_f64.to_le_bytes());
+        buf.extend_from_slice(&0x00E5_FFFF_u32.to_le_bytes());
+        buf.extend_from_slice(&0x00E5_FF88_u32.to_le_bytes());
+        buf.push(1);
+        buf.push(0);
+        buf.push(0);
+        buf.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        buf.push(1);
+        buf.push(1);
+        buf.push(2);
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+
+        // 2. Left-edge clamped Polyline (0px .. 90px from left edge)
+        buf.push(OP_ANCHOR_PREFIX);
+        buf.push(1); // LeftEdgePx
+        buf.push(OP_POLYLINE);
+        buf.extend_from_slice(&2_u16.to_le_bytes());
+        buf.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        buf.push(2);
+        buf.push(0);
+        buf.extend_from_slice(&0.0_f64.to_le_bytes());
+        buf.extend_from_slice(&100.0_f64.to_le_bytes());
+        buf.extend_from_slice(&90.0_f64.to_le_bytes());
+        buf.extend_from_slice(&101.0_f64.to_le_bytes());
+
+        // 3. Subsequent unprefixed Line must revert to Time anchor (no prefix leak).
+        buf.push(OP_LINE);
+        buf.extend_from_slice(&0.0_f64.to_le_bytes());
+        buf.extend_from_slice(&100.0_f64.to_le_bytes());
+        buf.extend_from_slice(&1.0_f64.to_le_bytes());
+        buf.extend_from_slice(&102.0_f64.to_le_bytes());
+        buf.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        buf.push(1);
+        buf.push(0);
+        buf.push(0);
+
+        let decoded = decode_wasm_scene_commands_with_config(
+            &buf,
+            &bars,
+            crate::strategy::StrategyConfig::default(),
+        );
+        assert_eq!(decoded.objects.len(), 3);
+        match &decoded.objects[0] {
+            StudySceneObject::Box(bx) => {
+                assert_eq!(bx.x_anchor, StudyHorizontalAnchor::RightEdgePx);
+                assert_eq!(bx.top_left.timestamp_unix_nanos, 0);
+                assert_eq!(bx.bottom_right.timestamp_unix_nanos, 64_500);
+            }
+            other => panic!("expected right-anchored box, got {other:?}"),
+        }
+        match &decoded.objects[1] {
+            StudySceneObject::Polyline(poly) => {
+                assert_eq!(poly.x_anchor, StudyHorizontalAnchor::LeftEdgePx);
+                assert_eq!(poly.points[0].timestamp_unix_nanos, 0);
+                assert_eq!(poly.points[1].timestamp_unix_nanos, 90_000);
+            }
+            other => panic!("expected left-anchored polyline, got {other:?}"),
+        }
+        match &decoded.objects[2] {
+            StudySceneObject::Line(line) => {
+                assert_eq!(line.x_anchor, StudyHorizontalAnchor::Time);
+                assert_eq!(line.start.timestamp_unix_nanos, 1_000_000_000);
+                assert_eq!(line.end.timestamp_unix_nanos, 2_000_000_000);
+            }
+            other => panic!("expected time-anchored line, got {other:?}"),
+        }
     }
 }
