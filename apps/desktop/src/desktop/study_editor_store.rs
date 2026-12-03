@@ -3329,18 +3329,17 @@ pub(crate) fn run_offline_preview_check(
                 is_new_bar: false,
                 symbol: "PREVIEW".to_string(),
             };
-            let preview_recent_trades = spec.requires_order_flow.then(|| {
+            let (preview_recent_trades, preview_tape_profile) = if spec.requires_order_flow {
                 let n = fixture.bars.len();
                 let count = n.min(32);
                 let mut packed = Vec::with_capacity(count * 4);
+                let mut by_price: BTreeMap<i64, (f64, f64, f64, f64)> = BTreeMap::new();
                 for offset in 0..count {
                     let idx = n - 1 - offset;
                     let ts_ms = (fixture.bars.timestamps_unix_nanos[idx] / 1_000_000) as f64;
-                    let px = aeris_study_sdk::fixed_point_to_f64(
-                        fixture.bars.close[idx],
-                        fixture.bars.price_scale,
-                    )
-                    .unwrap_or(100.0);
+                    let raw_px = fixture.bars.close[idx];
+                    let px = aeris_study_sdk::fixed_point_to_f64(raw_px, fixture.bars.price_scale)
+                        .unwrap_or(100.0);
                     let qty = aeris_study_sdk::fixed_point_to_f64(
                         fixture.bars.volume[idx],
                         fixture.bars.quantity_scale,
@@ -3348,17 +3347,28 @@ pub(crate) fn run_offline_preview_check(
                     .unwrap_or(1.0)
                     .max(1.0)
                         / 10.0;
-                    let side = if fixture.bars.close[idx] >= fixture.bars.open[idx] {
-                        1.0
-                    } else {
-                        -1.0
-                    };
+                    let is_buy = raw_px >= fixture.bars.open[idx];
+                    let side = if is_buy { 1.0 } else { -1.0 };
                     packed.extend_from_slice(&[ts_ms, px, qty, side]);
+                    let entry = by_price.entry(raw_px).or_insert((px, 0.0, 0.0, 0.0));
+                    if is_buy {
+                        entry.1 += qty;
+                    } else {
+                        entry.2 += qty;
+                    }
+                    entry.3 += 1.0;
                 }
-                packed
-            });
+                let mut profile = Vec::with_capacity(by_price.len() * 4);
+                for (px, bv, sv, cnt) in by_price.into_values() {
+                    profile.extend_from_slice(&[px, bv, sv, cnt]);
+                }
+                (Some(packed), Some(profile))
+            } else {
+                (None, None)
+            };
             let preview_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
                 recent_trades: preview_recent_trades,
+                tape_profile: preview_tape_profile,
                 strategy_config: Some(spec.strategy_config),
                 ..Default::default()
             };
@@ -6075,5 +6085,279 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         );
         let telemetry = telemetry.expect("telemetry present");
         assert_eq!(telemetry.scene_object_count, 1); // 1 Time & Sales Table HUD
+    }
+
+    const LIVE_TAPE_PROFILE_SCRIPT: &str = r#"//@version=2
+// @require: trades
+// @input: side | choice | Right | Anchor Side | options=Right,Left | group=Layout
+// @input: mode | choice | Stacked | Bar Mode | options=Stacked,Delta,Split | group=Layout
+// @input: source | choice | Full Tape | Tape Scope | options=Full Tape,Rolling Window | group=Tape
+// @input: rows | int | 40 | Price Rows (Visible) | min=10 | max=100 | step=2 | group=Layout
+// @input: width_px | int | 140 | Max Bar Width (px) | min=40 | max=360 | step=10 | group=Layout
+// @input: offset_px | int | 0 | Edge Offset (px) | min=0 | max=300 | step=5 | group=Layout
+// @input: window_secs | int | 60 | Rolling Window (sec) | min=5 | max=600 | step=5 | group=Tape
+// @input: min_size | float | 0.0 | Min Print Size (Rolling) | min=0.0 | max=100000.0 | step=0.1 | group=Tape
+// @input: show_text | bool | true | Show Size Labels | group=Display
+// @input: qty_decimals | int | 2 | Size Decimals | min=0 | max=4 | step=1 | group=Display
+// @input: buy_color | color | #22c55ecc | Buy Prints | group=Style
+// @input: sell_color | color | #ef4444cc | Sell Prints | group=Style
+// @input: last_color | color | #facc15ff | Latest Print Border | group=Style
+indicator!(title = "Time & Sales Profile", shorttitle = "T&S Profile", overlay = true);
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let n = ctx.len();
+    if n == 0 {
+        return;
+    }
+
+    let side = ctx.str("side", "Right");
+    let is_left = side == "Left";
+    let anchor = if is_left {
+        super::ANCHOR_LEFT
+    } else {
+        super::ANCHOR_RIGHT
+    };
+    let mode = ctx.str("mode", "Stacked");
+    let source = ctx.str("source", "Full Tape");
+    let rows = ctx.int("rows", 40).clamp(10, 100) as f64;
+    let width_px = ctx.int("width_px", 140).clamp(40, 360) as f64;
+    let offset_px = ctx.int("offset_px", 0).clamp(0, 300) as f64;
+    let window_ms = ctx.int("window_secs", 60).clamp(5, 600) * 1_000;
+    let min_size = ctx.float("min_size", 0.0).max(0.0);
+    let show_text = ctx.bool("show_text", true);
+    let qty_dec = ctx.int("qty_decimals", 2).clamp(0, 4) as usize;
+    let buy_col = ctx.color("buy_color", super::Color::rgba(34, 197, 94, 204));
+    let sell_col = ctx.color("sell_color", super::Color::rgba(239, 68, 68, 204));
+    let last_col = ctx.color("last_color", super::Color::rgba(250, 204, 21, 255));
+    let text_col = super::Color::rgba(248, 250, 252, 235);
+    let transparent = super::Color::rgba(0, 0, 0, 0);
+
+    // Derive bar height from the currently visible chart price range so every row stays readable
+    // across all instruments (BTC, NQ, ES, FX, equities) and zoom levels.
+    let (vl, vr) = super::visible_range();
+    let s = vl.min(n - 1);
+    let e = vr.min(n - 1).max(s);
+    let (high, low, close) = (ctx.high(), ctx.low(), ctx.close());
+    let (mut vis_min, mut vis_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for i in s..=e {
+        if low[i].is_finite() {
+            vis_min = vis_min.min(low[i]);
+        }
+        if high[i].is_finite() {
+            vis_max = vis_max.max(high[i]);
+        }
+    }
+    if !vis_min.is_finite() || !vis_max.is_finite() || vis_max <= vis_min {
+        let last_c = close[n - 1];
+        vis_min = last_c * 0.99;
+        vis_max = last_c * 1.01;
+    }
+    let step = ((vis_max - vis_min) / rows).max(super::syminfo::mintick().max(1e-6));
+    let pad = step * 0.08;
+
+    let mut buckets: std::collections::BTreeMap<i64, (f64, f64)> =
+        std::collections::BTreeMap::new();
+    let last_px = if super::tape::len() > 0 {
+        super::tape::price(0)
+    } else {
+        f64::NAN
+    };
+    let last_bucket = if last_px.is_finite() {
+        Some((last_px / step).floor() as i64)
+    } else {
+        None
+    };
+
+    if source == "Rolling Window" {
+        let count = super::tape::len();
+        if count > 0 {
+            let newest_ms = super::tape::time_ms(0);
+            let cutoff_ms = newest_ms.saturating_sub(window_ms);
+            for i in 0..count {
+                let ts = super::tape::time_ms(i);
+                if ts < cutoff_ms {
+                    break;
+                }
+                let px = super::tape::price(i);
+                let qty = super::tape::qty(i);
+                if !px.is_finite() || !qty.is_finite() || qty < min_size || qty <= 0.0 {
+                    continue;
+                }
+                let key = (px / step).floor() as i64;
+                let entry = buckets.entry(key).or_insert((0.0, 0.0));
+                if super::tape::is_buy(i) {
+                    entry.0 += qty;
+                } else if super::tape::is_sell(i) {
+                    entry.1 += qty;
+                } else {
+                    entry.0 += qty * 0.5;
+                    entry.1 += qty * 0.5;
+                }
+            }
+        }
+    } else {
+        let levels = super::tape::level_count();
+        for i in 0..levels {
+            let px = super::tape::level_price(i);
+            let bv = super::tape::level_buy_vol(i);
+            let sv = super::tape::level_sell_vol(i);
+            if !px.is_finite() || (bv + sv) <= 0.0 {
+                continue;
+            }
+            let key = (px / step).floor() as i64;
+            let entry = buckets.entry(key).or_insert((0.0, 0.0));
+            entry.0 += bv;
+            entry.1 += sv;
+        }
+    }
+
+    if buckets.is_empty() {
+        super::Label::at(offset_px + 8.0, close[n - 1], "T&S: waiting for live trades")
+            .anchor(anchor)
+            .shape(super::LABEL_TEXT_ONLY)
+            .size(super::SIZE_TINY)
+            .color(super::Color::rgba(15, 23, 42, 200), text_col)
+            .draw();
+        return;
+    }
+
+    let max_metric = match mode.as_str() {
+        "Delta" => buckets
+            .values()
+            .fold(0.0_f64, |m, &(b, s)| m.max((b - s).abs())),
+        "Split" => buckets
+            .values()
+            .fold(0.0_f64, |m, &(b, s)| m.max(b).max(s)),
+        _ => buckets.values().fold(0.0_f64, |m, &(b, s)| m.max(b + s)),
+    };
+    if max_metric <= 0.0 {
+        return;
+    }
+
+    let h_align = if is_left {
+        super::ALIGN_LEFT
+    } else {
+        super::ALIGN_RIGHT
+    };
+
+    for (&key, &(bv, sv)) in &buckets {
+        let bot = (key as f64) * step + pad;
+        let top = ((key + 1) as f64) * step - pad;
+        if top <= bot {
+            continue;
+        }
+        let is_last = last_bucket == Some(key);
+        let bdr_col = if is_last { last_col } else { transparent };
+        let bdr_w = if is_last { 1 } else { 0 };
+
+        match mode.as_str() {
+            "Delta" => {
+                let delta = bv - sv;
+                let w = ((delta.abs() / max_metric) * width_px).max(3.0);
+                let fill = if delta >= 0.0 { buy_col } else { sell_col };
+                let mut bx = super::BoxZone::new(offset_px, top, offset_px + w, bot)
+                    .anchor(anchor)
+                    .fill(fill)
+                    .border(bdr_col, bdr_w, super::LINE_SOLID);
+                if show_text && w >= 26.0 {
+                    let sign = if delta >= 0.0 { "+" } else { "" };
+                    let txt = format!("{sign}{delta:.qty_dec$}");
+                    bx = bx
+                        .text(&txt, text_col)
+                        .text_align(h_align, super::VALIGN_CENTER, super::SIZE_TINY);
+                }
+                bx.draw();
+            }
+            "Split" => {
+                let mid = (bot + top) * 0.5;
+                if bv > 0.0 {
+                    let bw = ((bv / max_metric) * width_px).max(3.0);
+                    super::BoxZone::new(offset_px, top, offset_px + bw, mid)
+                        .anchor(anchor)
+                        .fill(buy_col)
+                        .border(bdr_col, bdr_w, super::LINE_SOLID)
+                        .draw();
+                }
+                if sv > 0.0 {
+                    let sw = ((sv / max_metric) * width_px).max(3.0);
+                    super::BoxZone::new(offset_px, mid, offset_px + sw, bot)
+                        .anchor(anchor)
+                        .fill(sell_col)
+                        .border(bdr_col, bdr_w, super::LINE_SOLID)
+                        .draw();
+                }
+                if show_text {
+                    let tot = bv + sv;
+                    let w = ((bv.max(sv) / max_metric) * width_px).max(3.0);
+                    if w >= 28.0 {
+                        let txt = format!("{tot:.qty_dec$}");
+                        super::BoxZone::new(offset_px, top, offset_px + w, bot)
+                            .anchor(anchor)
+                            .fill(transparent)
+                            .border(transparent, 0, super::LINE_SOLID)
+                            .text(&txt, text_col)
+                            .text_align(h_align, super::VALIGN_CENTER, super::SIZE_TINY)
+                            .draw();
+                    }
+                }
+            }
+            _ => {
+                let tot = bv + sv;
+                let tot_w = ((tot / max_metric) * width_px).max(3.0);
+                let buy_w = tot_w * (bv / tot);
+                if buy_w >= 0.5 {
+                    super::BoxZone::new(offset_px, top, offset_px + buy_w, bot)
+                        .anchor(anchor)
+                        .fill(buy_col)
+                        .border(transparent, 0, super::LINE_SOLID)
+                        .draw();
+                }
+                if tot_w - buy_w >= 0.5 {
+                    super::BoxZone::new(offset_px + buy_w, top, offset_px + tot_w, bot)
+                        .anchor(anchor)
+                        .fill(sell_col)
+                        .border(transparent, 0, super::LINE_SOLID)
+                        .draw();
+                }
+                if is_last || (show_text && tot_w >= 26.0) {
+                    let mut overlay = super::BoxZone::new(offset_px, top, offset_px + tot_w, bot)
+                        .anchor(anchor)
+                        .fill(transparent)
+                        .border(bdr_col, bdr_w, super::LINE_SOLID);
+                    if show_text && tot_w >= 26.0 {
+                        let txt = format!("{tot:.qty_dec$}");
+                        overlay = overlay
+                            .text(&txt, text_col)
+                            .text_align(h_align, super::VALIGN_CENTER, super::SIZE_TINY);
+                    }
+                    overlay.draw();
+                }
+            }
+        }
+    }
+}
+"#;
+
+    #[test]
+    fn live_tape_profile_on_chart_compiles_and_renders_visible_bars() {
+        let (p_spec, p_diags) =
+            parse_study_source_spec_with_diagnostics(LIVE_TAPE_PROFILE_SCRIPT, "T&SP");
+        assert!(p_diags.is_empty(), "unexpected diagnostics: {p_diags:?}");
+        assert!(p_spec.requires_order_flow);
+        assert!(p_spec.uses_viewport);
+        assert!(StudySettings::defaults(&p_spec.inputs).is_ok());
+
+        let (p_prev_diags, _p_summary, p_tel) =
+            run_offline_preview_check(LIVE_TAPE_PROFILE_SCRIPT, PreviewFixturePreset::Uptrend);
+        assert!(
+            p_prev_diags.is_empty(),
+            "unexpected preview diagnostics: {p_prev_diags:?}"
+        );
+        let p_tel = p_tel.expect("profile telemetry");
+        assert!(
+            p_tel.scene_object_count >= 5,
+            "expected visible price-level histogram boxes, got {}",
+            p_tel.scene_object_count
+        );
     }
 }

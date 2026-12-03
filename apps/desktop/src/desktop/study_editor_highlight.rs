@@ -324,8 +324,8 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
     StudyCompletion {
         trigger: "tape::",
         insert: "super::tape::price(0)",
-        signature: "tape::{len, time_hms, price, qty, side, is_buy, is_sell}",
-        doc: "Live recent trade prints newest-first (requires // @require: trades)",
+        signature: "tape::{len, time_hms, price, qty, side, level_count, level_price, level_buy_vol, level_sell_vol}",
+        doc: "Live recent trade prints & full-window tape volume profile (requires // @require: trades)",
     },
     StudyCompletion {
         trigger: "oi::",

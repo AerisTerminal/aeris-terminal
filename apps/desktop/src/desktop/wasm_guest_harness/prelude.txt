@@ -53,6 +53,7 @@ static ORDER_FLOW_EXT_LEN: AtomicU32 = AtomicU32::new(0);
 static BOOK_BBO: [AtomicU64; 4] = [const { AtomicU64::new(f64::NAN.to_bits()) }; 4];
 static BOOK_LEVELS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 static RECENT_TRADES: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static TAPE_PROFILE: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 static OI_DATA: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 static OI_LEN: AtomicU32 = AtomicU32::new(0);
 static LIQ_NAMES: Mutex<[String; 8]> = Mutex::new([const { String::new() }; 8]);
@@ -790,6 +791,47 @@ pub mod tape {
 
     pub fn is_sell(index: usize) -> bool {
         side(index) < 0.0
+    }
+
+    /// Number of price levels aggregated across the full retained live trade window (up to 65,536 trades).
+    pub fn level_count() -> usize {
+        TAPE_PROFILE.lock().ok().map_or(0, |v| v.len() / 4)
+    }
+
+    /// Ascending price of aggregated live tape level `index`.
+    pub fn level_price(index: usize) -> f64 {
+        TAPE_PROFILE
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4).copied())
+            .unwrap_or(f64::NAN)
+    }
+
+    /// Aggressive buy volume accumulated at live tape level `index`.
+    pub fn level_buy_vol(index: usize) -> f64 {
+        TAPE_PROFILE
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4 + 1).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Aggressive sell volume accumulated at live tape level `index`.
+    pub fn level_sell_vol(index: usize) -> f64 {
+        TAPE_PROFILE
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4 + 2).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Total trade print count accumulated at live tape level `index`.
+    pub fn level_trade_count(index: usize) -> f64 {
+        TAPE_PROFILE
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4 + 3).copied())
+            .unwrap_or(0.0)
     }
 }
 
@@ -4308,12 +4350,24 @@ pub extern "C" fn aeris_study_set_book_snapshot(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn aeris_study_set_recent_trades(ptr: u32, trade_count: u32) {
-    let cnt = (trade_count as usize).min(256);
+    let cnt = (trade_count as usize).min(2_048);
     if let Ok(mut trades) = RECENT_TRADES.lock() {
         trades.clear();
         if ptr != 0 && cnt > 0 {
             let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, cnt * 4) };
             trades.extend_from_slice(slice);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_tape_profile(ptr: u32, level_count: u32) {
+    let cnt = (level_count as usize).min(512);
+    if let Ok(mut levels) = TAPE_PROFILE.lock() {
+        levels.clear();
+        if ptr != 0 && cnt > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, cnt * 4) };
+            levels.extend_from_slice(slice);
         }
     }
 }

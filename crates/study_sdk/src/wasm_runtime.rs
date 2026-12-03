@@ -92,6 +92,10 @@ pub const WASM_EXPORT_SET_BOOK_SNAPSHOT: &str = "aeris_study_set_book_snapshot";
 /// trade: `time_ms`, `price`, `qty`, `side` where `+1.0` = Buy, `-1.0` = Sell, `0.0` = Unknown):
 /// `(ptr: u32, trade_count: u32)`.
 pub const WASM_EXPORT_SET_RECENT_TRADES: &str = "aeris_study_set_recent_trades";
+/// Optional guest export receiving price-level aggregated volume across the entire retained live
+/// trade window (up to 65,536 trades), packed 4 `f64`s per level (`price`, `buy_vol`, `sell_vol`,
+/// `trade_count`) sorted ascending by price: `(ptr: u32, level_count: u32)`.
+pub const WASM_EXPORT_SET_TAPE_PROFILE: &str = "aeris_study_set_tape_profile";
 /// Optional guest export receiving aligned per-bar Open Interest (`open`, `high`, `low`, `close`):
 /// `(ptr: u32, bar_count: u32)`.
 pub const WASM_EXPORT_SET_OPEN_INTEREST: &str = "aeris_study_set_open_interest";
@@ -164,7 +168,9 @@ pub const MAX_WASM_SESSIONS: usize = 8;
 /// Maximum order-book depth levels passed per side across the WASM boundary.
 pub const MAX_WASM_BOOK_LEVELS: usize = 32;
 /// Maximum recent live trade prints passed across the WASM boundary (newest first).
-pub const MAX_WASM_RECENT_TRADES: usize = 256;
+pub const MAX_WASM_RECENT_TRADES: usize = 2_048;
+/// Maximum price-aggregated live tape levels passed across the WASM boundary.
+pub const MAX_WASM_TAPE_LEVELS: usize = 512;
 
 const META_FLAG_REALTIME: u32 = 1 << 0;
 const META_FLAG_CONFIRMED_BAR: u32 = 1 << 1;
@@ -392,6 +398,8 @@ pub struct WasmExecutionExtras {
     pub book_snapshot: Option<WasmBookSnapshot>,
     /// Recent live trade prints packed newest-first (`[time_ms, price, qty, side]`, stride 4).
     pub recent_trades: Option<Vec<f64>>,
+    /// Full-window live tape volume aggregated by price level (`[price, buy_vol, sell_vol, count]`, stride 4).
+    pub tape_profile: Option<Vec<f64>>,
     pub open_interest: Option<WasmOpenInterestColumns>,
     pub strategy_config: Option<crate::strategy::StrategyConfig>,
 }
@@ -1848,6 +1856,9 @@ impl CompiledWasmStudy {
                 let recent_trades = spec
                     .include_order_flow
                     .then(|| build_recent_trades_snapshot(live_trades));
+                let tape_profile = spec
+                    .include_order_flow
+                    .then(|| build_tape_profile_snapshot(live_trades));
                 let book_snapshot = spec
                     .include_quotes_depth
                     .then(|| build_book_snapshot(live_primary.as_ref()));
@@ -1883,6 +1894,7 @@ impl CompiledWasmStudy {
                     sessions: spec.sessions.clone(),
                     book_snapshot,
                     recent_trades,
+                    tape_profile,
                     open_interest,
                     strategy_config: Some(spec.strategy_config),
                 };
@@ -2714,6 +2726,87 @@ pub fn build_recent_trades_snapshot(trades: Option<crate::StudyTradeWindow<'_>>)
     packed
 }
 
+/// Aggregates the entire retained live trade window (up to 65,536 trades) by exact price level
+/// into a bounded stride-4 `f64` buffer (`[price, buy_vol, sell_vol, trade_count]`, sorted by
+/// ascending price). When distinct prices exceed [`MAX_WASM_TAPE_LEVELS`], levels are merged into
+/// uniform price buckets covering `[min_price, max_price]` so no volume is ever dropped.
+#[must_use]
+pub fn build_tape_profile_snapshot(trades: Option<crate::StudyTradeWindow<'_>>) -> Vec<f64> {
+    let Some(window) = trades else {
+        return Vec::new();
+    };
+    if window.is_empty() {
+        return Vec::new();
+    }
+    let p_scale = window.price_scale();
+    let q_scale = window.quantity_scale();
+    let mut exact: BTreeMap<i64, (f64, f64, f64)> = BTreeMap::new();
+    let mut min_raw = i64::MAX;
+    let mut max_raw = i64::MIN;
+    for sample in window.iter() {
+        let Some(qty) = fixed_point_to_f64(sample.quantity, q_scale) else {
+            continue;
+        };
+        if !qty.is_finite() || qty <= 0.0 {
+            continue;
+        }
+        min_raw = min_raw.min(sample.price);
+        max_raw = max_raw.max(sample.price);
+        let entry = exact.entry(sample.price).or_insert((0.0, 0.0, 0.0));
+        match sample.aggressor {
+            AggressorSide::Buy => entry.0 += qty,
+            AggressorSide::Sell => entry.1 += qty,
+            AggressorSide::Unknown => {
+                entry.0 += qty * 0.5;
+                entry.1 += qty * 0.5;
+            }
+        }
+        entry.2 += 1.0;
+    }
+    if exact.is_empty() {
+        return Vec::new();
+    }
+    if exact.len() <= MAX_WASM_TAPE_LEVELS {
+        let mut packed = Vec::with_capacity(exact.len() * 4);
+        for (raw_price, (buy_v, sell_v, count)) in exact {
+            let Some(price) = fixed_point_to_f64(raw_price, p_scale) else {
+                continue;
+            };
+            packed.extend_from_slice(&[price, buy_v, sell_v, count]);
+        }
+        return packed;
+    }
+
+    // Coalesce into MAX_WASM_TAPE_LEVELS uniform buckets spanning [min_raw, max_raw].
+    let span = u128::from(max_raw.abs_diff(min_raw)).max(1);
+    let bucket_count = MAX_WASM_TAPE_LEVELS;
+    let last_bucket = u128::try_from(bucket_count - 1).unwrap_or(0);
+    let mut buckets = vec![(0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64); bucket_count];
+    for (raw_price, (buy_v, sell_v, count)) in exact {
+        let Some(price) = fixed_point_to_f64(raw_price, p_scale) else {
+            continue;
+        };
+        let offset = u128::from(raw_price.abs_diff(min_raw));
+        let scaled = (offset * last_bucket + span / 2) / span;
+        let idx = usize::try_from(scaled)
+            .unwrap_or(bucket_count - 1)
+            .min(bucket_count - 1);
+        let vol = buy_v + sell_v;
+        buckets[idx].0 += price * vol;
+        buckets[idx].1 += buy_v;
+        buckets[idx].2 += sell_v;
+        buckets[idx].3 += count;
+    }
+    let mut packed = Vec::with_capacity(bucket_count * 4);
+    for (weighted_px, buy_v, sell_v, count) in buckets {
+        let tot = buy_v + sell_v;
+        if tot > 0.0 {
+            packed.extend_from_slice(&[weighted_px / tot, buy_v, sell_v, count]);
+        }
+    }
+    packed
+}
+
 fn build_book_snapshot(live: Option<&crate::StudyLiveMarketData<'_>>) -> WasmBookSnapshot {
     let Some(live) = live else {
         return WasmBookSnapshot::default();
@@ -3236,6 +3329,35 @@ fn apply_wasm_extras(
         };
         set_trades_fn
             .call(&mut *store, (trades_ptr, trade_count_u32))
+            .map_err(|err| classify_wasmi_error(&err, false))?;
+    }
+
+    // 6c. Full-window price-aggregated Live Tape Profile
+    if let Some(levels) = &extras.tape_profile
+        && let Ok(set_profile_fn) =
+            instance.get_typed_func::<(u32, u32), ()>(&*store, WASM_EXPORT_SET_TAPE_PROFILE)
+    {
+        let level_count = (levels.len() / 4).min(MAX_WASM_TAPE_LEVELS);
+        let (levels_ptr, level_count_u32) = if level_count > 0 {
+            let mut raw = Vec::with_capacity(level_count * 4 * size_of::<f64>());
+            for &val in levels.iter().take(level_count * 4) {
+                raw.extend_from_slice(&val.to_le_bytes());
+            }
+            let ptr = alloc_guest(
+                store,
+                alloc_fn,
+                u32::try_from(raw.len()).unwrap_or(0),
+                raw.len(),
+            )?;
+            memory
+                .write(&mut *store, ptr as usize, &raw)
+                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+            (ptr, u32::try_from(level_count).unwrap_or(0))
+        } else {
+            (0, 0)
+        };
+        set_profile_fn
+            .call(&mut *store, (levels_ptr, level_count_u32))
             .map_err(|err| classify_wasmi_error(&err, false))?;
     }
 
