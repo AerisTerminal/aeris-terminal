@@ -413,11 +413,7 @@ impl BybitSegmentSocket {
             if let Ok(sym) = parse_provider_symbol(&inst.provider_symbol)
                 && sym.kind == self.kind
             {
-                let depth = match self.kind {
-                    BybitMarketKind::Linear => 500,
-                    BybitMarketKind::Spot => 200,
-                };
-                topics.insert(format!("orderbook.{depth}.{}", sym.wire_symbol));
+                topics.insert(format!("orderbook.200.{}", sym.wire_symbol));
             }
         }
         if self.kind == BybitMarketKind::Linear {
@@ -560,6 +556,36 @@ fn run_realtime(
                     failed = true;
                     break 'session;
                 }
+                // Immediately publish already-synced books when a consumer opens
+                // depth on a symbol whose `orderbook.200` stream was already live for quotes.
+                let now_nanos = now_unix_nanos();
+                let now_ms = now_nanos / 1_000_000;
+                for seg in [&linear, &spot] {
+                    for inst in &demand.books {
+                        if let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol)
+                            && sym_ref.kind == seg.kind
+                            && let Some(state) = seg.books.get(&sym_ref.wire_symbol)
+                            && state.is_synced()
+                        {
+                            seq = seq.saturating_add(1).max(1);
+                            if let Ok(snapshot) = state.to_depth_snapshot(
+                                &inst.instrument_id,
+                                &inst.entitlement_id,
+                                generation,
+                                seq,
+                                now_ms,
+                                now_nanos,
+                            ) {
+                                emit_data(
+                                    sink,
+                                    events,
+                                    CryptoRealtimeEvent::Depth(generation, snapshot),
+                                    wake,
+                                );
+                            }
+                        }
+                    }
+                }
                 demand_dirty = false;
                 if !connected && (linear.socket.is_some() || spot.socket.is_some()) {
                     if !emit_lifecycle(
@@ -596,38 +622,45 @@ fn run_realtime(
                     }
                     seg.last_ping = Instant::now();
                 }
-                let read = match seg.socket.as_mut() {
-                    Some(sock) => sock.read_event(Instant::now() + READ_TIMEOUT),
-                    None => continue,
-                };
-                match read {
-                    Ok(MarketSocketEvent::Text(text)) => {
-                        seg.last_activity = Instant::now();
-                        handle_bybit_frame(
-                            seg,
-                            &text,
-                            &demand,
-                            liquidation_ledger,
-                            sink,
-                            events,
-                            wake,
-                            generation,
-                            &mut seq,
-                        );
-                    }
-                    Ok(MarketSocketEvent::Pong) => {
-                        seg.last_activity = Instant::now();
-                        emit_data(
-                            sink,
-                            events,
-                            CryptoRealtimeEvent::Heartbeat(generation, None),
-                            wake,
-                        );
-                    }
-                    Err(err) if err.is_read_timeout() => {}
-                    Err(_) => {
-                        failed = true;
-                        break 'session;
+                for frame_idx in 0..32 {
+                    let timeout = if frame_idx == 0 {
+                        READ_TIMEOUT
+                    } else {
+                        Duration::from_millis(1)
+                    };
+                    let read = match seg.socket.as_mut() {
+                        Some(sock) => sock.read_event(Instant::now() + timeout),
+                        None => break,
+                    };
+                    match read {
+                        Ok(MarketSocketEvent::Text(text)) => {
+                            seg.last_activity = Instant::now();
+                            handle_bybit_frame(
+                                seg,
+                                &text,
+                                &demand,
+                                liquidation_ledger,
+                                sink,
+                                events,
+                                wake,
+                                generation,
+                                &mut seq,
+                            );
+                        }
+                        Ok(MarketSocketEvent::Pong) => {
+                            seg.last_activity = Instant::now();
+                            emit_data(
+                                sink,
+                                events,
+                                CryptoRealtimeEvent::Heartbeat(generation, None),
+                                wake,
+                            );
+                        }
+                        Err(err) if err.is_read_timeout() => break,
+                        Err(_) => {
+                            failed = true;
+                            break 'session;
+                        }
                     }
                 }
             }

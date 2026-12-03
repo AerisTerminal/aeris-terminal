@@ -7,8 +7,8 @@ use aeris_crypto_common::{
 use aeris_market_data::{DepthSnapshot, EventMetadata, QualifiedTimestamp, TopOfBookQuote};
 use serde::Deserialize;
 
-/// Maximum depth levels subscribed per side (`orderbook.500` on Linear, `orderbook.200` on Spot).
-pub const MAXIMUM_BYBIT_BOOK_LEVELS: usize = 500;
+/// Maximum depth levels subscribed per side (`orderbook.200` on Linear and Spot).
+pub const MAXIMUM_BYBIT_BOOK_LEVELS: usize = 200;
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
 /// Decoded Bybit V5 orderbook frame (`snapshot` or `delta`).

@@ -2362,12 +2362,12 @@ fn connect_constituent_venues(
             }
         }
         if let Some((kind, sym)) = &state.meta.bybit {
-            let (target, depth) = match kind {
-                BybitMarketKind::Linear => (&mut byb_lin_topics, 500),
-                BybitMarketKind::Spot => (&mut byb_spot_topics, 200),
+            let target = match kind {
+                BybitMarketKind::Linear => &mut byb_lin_topics,
+                BybitMarketKind::Spot => &mut byb_spot_topics,
             };
             target.push(format!("publicTrade.{sym}"));
-            target.push(format!("orderbook.{depth}.{sym}"));
+            target.push(format!("orderbook.200.{sym}"));
             if *kind == BybitMarketKind::Linear {
                 target.push(format!("allLiquidation.{sym}"));
             }

@@ -652,6 +652,36 @@ fn run_realtime(
                     generation,
                     &mut seq,
                 );
+                // Immediately republish any already-synced order book when a new
+                // consumer demands depth on an already-active symbol.
+                let now_nanos = now_unix_nanos();
+                let now_ms = now_nanos / 1_000_000;
+                for seg in [&futures_public, &spot] {
+                    for inst in &demand.books {
+                        if let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol)
+                            && sym_ref.kind == seg.kind
+                            && let Some(sync) = seg.books.get(&sym_ref.wire_symbol)
+                            && sync.is_synced()
+                        {
+                            seq = seq.saturating_add(1).max(1);
+                            if let Ok(snapshot) = sync.to_depth_snapshot(
+                                &inst.instrument_id,
+                                &inst.entitlement_id,
+                                generation,
+                                seq,
+                                now_ms,
+                                now_nanos,
+                            ) {
+                                emit_data(
+                                    sink,
+                                    events,
+                                    CryptoRealtimeEvent::Depth(generation, snapshot),
+                                    wake,
+                                );
+                            }
+                        }
+                    }
+                }
                 demand_dirty = false;
                 if !connected
                     && (futures_market.socket.is_some()
@@ -684,40 +714,47 @@ fn run_realtime(
                     failed = true;
                     break 'session;
                 }
-                let read = match seg.socket.as_mut() {
-                    Some(sock) => sock.read_event(Instant::now() + READ_TIMEOUT),
-                    None => continue,
-                };
-                match read {
-                    Ok(MarketSocketEvent::Text(text)) => {
-                        seg.last_activity = Instant::now();
-                        handle_binance_frame(
-                            seg,
-                            &text,
-                            &demand,
-                            &mut http,
-                            liquidation_ledger,
-                            sink,
-                            events,
-                            wake,
-                            stop,
-                            generation,
-                            &mut seq,
-                        );
-                    }
-                    Ok(MarketSocketEvent::Pong) => {
-                        seg.last_activity = Instant::now();
-                        emit_data(
-                            sink,
-                            events,
-                            CryptoRealtimeEvent::Heartbeat(generation, None),
-                            wake,
-                        );
-                    }
-                    Err(err) if err.is_read_timeout() => {}
-                    Err(_) => {
-                        failed = true;
-                        break 'session;
+                for frame_idx in 0..32 {
+                    let timeout = if frame_idx == 0 {
+                        READ_TIMEOUT
+                    } else {
+                        Duration::from_millis(1)
+                    };
+                    let read = match seg.socket.as_mut() {
+                        Some(sock) => sock.read_event(Instant::now() + timeout),
+                        None => break,
+                    };
+                    match read {
+                        Ok(MarketSocketEvent::Text(text)) => {
+                            seg.last_activity = Instant::now();
+                            handle_binance_frame(
+                                seg,
+                                &text,
+                                &demand,
+                                &mut http,
+                                liquidation_ledger,
+                                sink,
+                                events,
+                                wake,
+                                stop,
+                                generation,
+                                &mut seq,
+                            );
+                        }
+                        Ok(MarketSocketEvent::Pong) => {
+                            seg.last_activity = Instant::now();
+                            emit_data(
+                                sink,
+                                events,
+                                CryptoRealtimeEvent::Heartbeat(generation, None),
+                                wake,
+                            );
+                        }
+                        Err(err) if err.is_read_timeout() => break,
+                        Err(_) => {
+                            failed = true;
+                            break 'session;
+                        }
                     }
                 }
             }
@@ -981,23 +1018,28 @@ fn handle_binance_frame(
                             1_000,
                             BinanceHttpConfig::default(),
                             stop,
-                        ) && sync.apply_rest_snapshot(&rest_snap).is_ok()
-                        {
-                            *seq = seq.saturating_add(1).max(1);
-                            if let Ok(snapshot) = sync.to_depth_snapshot(
-                                &inst.instrument_id,
-                                &inst.entitlement_id,
-                                generation,
-                                *seq,
-                                event_time_ms,
-                                received_nanos,
-                            ) {
-                                emit_data(
-                                    sink,
-                                    events,
-                                    CryptoRealtimeEvent::Depth(generation, snapshot),
-                                    wake,
-                                );
+                        ) {
+                            if sync.apply_rest_snapshot(&rest_snap).is_ok() {
+                                *seq = seq.saturating_add(1).max(1);
+                                if let Ok(snapshot) = sync.to_depth_snapshot(
+                                    &inst.instrument_id,
+                                    &inst.entitlement_id,
+                                    generation,
+                                    *seq,
+                                    event_time_ms,
+                                    received_nanos,
+                                ) {
+                                    emit_data(
+                                        sink,
+                                        events,
+                                        CryptoRealtimeEvent::Depth(generation, snapshot),
+                                        wake,
+                                    );
+                                }
+                            } else if let Some(fast_retry) =
+                                Instant::now().checked_sub(Duration::from_millis(1_750))
+                            {
+                                seg.last_resync.insert(sym.clone(), fast_retry);
                             }
                         }
                     }

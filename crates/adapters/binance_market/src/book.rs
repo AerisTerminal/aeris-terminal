@@ -57,6 +57,11 @@ pub struct BinanceOrderBookSync {
     kind: BinanceMarketKind,
     book: LocalOrderBook,
     last_update_id: Option<u64>,
+    /// True after a REST snapshot is installed before the first covering WS
+    /// delta has bridged `last_update_id`. On Binance Futures, the first
+    /// post-snapshot WS event satisfies `U <= lastUpdateId <= u` (with
+    /// `pu < lastUpdateId`); `pu == prev_u` applies only to subsequent events.
+    awaiting_first_bridge: bool,
     buffered: VecDeque<BinanceDepthUpdate>,
 }
 
@@ -68,6 +73,7 @@ impl BinanceOrderBookSync {
             kind,
             book: LocalOrderBook::new(MAXIMUM_BINANCE_BOOK_LEVELS),
             last_update_id: None,
+            awaiting_first_bridge: false,
             buffered: VecDeque::new(),
         }
     }
@@ -82,6 +88,7 @@ impl BinanceOrderBookSync {
     pub fn reset(&mut self) {
         self.book.clear();
         self.last_update_id = None;
+        self.awaiting_first_bridge = false;
         self.buffered.clear();
     }
 
@@ -94,6 +101,43 @@ impl BinanceOrderBookSync {
             self.buffered.push_back(delta);
             return BookSyncOutcome::BufferedAwaitingSnapshot;
         };
+
+        if self.awaiting_first_bridge {
+            match self.kind {
+                BinanceMarketKind::UsdmPerp => {
+                    if delta.final_update_id < prev_u {
+                        return BookSyncOutcome::Updated;
+                    }
+                    let bridges = (delta.first_update_id <= prev_u
+                        && delta.final_update_id >= prev_u)
+                        || delta.prev_final_update_id == Some(prev_u);
+                    if !bridges {
+                        self.reset();
+                        self.buffered.push_back(delta);
+                        return BookSyncOutcome::NeedsResync;
+                    }
+                }
+                BinanceMarketKind::Spot => {
+                    if delta.final_update_id <= prev_u {
+                        return BookSyncOutcome::Updated;
+                    }
+                    let next = prev_u.saturating_add(1);
+                    let bridges = delta.first_update_id <= next && delta.final_update_id >= next;
+                    if !bridges {
+                        self.reset();
+                        self.buffered.push_back(delta);
+                        return BookSyncOutcome::NeedsResync;
+                    }
+                }
+            }
+            if self.book.apply_delta(&delta.bids, &delta.asks).is_err() {
+                self.reset();
+                return BookSyncOutcome::NeedsResync;
+            }
+            self.last_update_id = Some(delta.final_update_id);
+            self.awaiting_first_bridge = false;
+            return BookSyncOutcome::Updated;
+        }
 
         if delta.final_update_id <= prev_u {
             return BookSyncOutcome::Updated;
@@ -122,35 +166,66 @@ impl BinanceOrderBookSync {
     /// Applies a REST `/depth` snapshot and replays any covering buffered deltas.
     ///
     /// # Errors
-    /// Returns an error if the snapshot itself is invalid or crossed.
+    /// Returns an error if the snapshot itself is invalid, crossed, or older
+    /// than already-buffered WebSocket deltas.
     pub fn apply_rest_snapshot(&mut self, snapshot: &BinanceDepthSnapshot) -> CryptoResult<()> {
+        let mut cursor = snapshot.last_update_id;
+        // Drop buffered deltas strictly older than the snapshot before validating bridge.
+        while let Some(front) = self.buffered.front() {
+            let stale = match self.kind {
+                BinanceMarketKind::UsdmPerp => front.final_update_id < cursor,
+                BinanceMarketKind::Spot => front.final_update_id <= cursor,
+            };
+            if stale {
+                self.buffered.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        // If a newer buffered delta exists that already starts past the snapshot,
+        // the REST snapshot is stale — fail without discarding buffered deltas so
+        // the next snapshot fetch can bridge cleanly.
+        if let Some(front) = self.buffered.front() {
+            let bridges = match self.kind {
+                BinanceMarketKind::UsdmPerp => {
+                    (front.first_update_id <= cursor && front.final_update_id >= cursor)
+                        || front.prev_final_update_id == Some(cursor)
+                }
+                BinanceMarketKind::Spot => {
+                    let next = cursor.saturating_add(1);
+                    front.first_update_id <= next && front.final_update_id >= next
+                }
+            };
+            if !bridges {
+                return Err(CryptoError::OrderBook(
+                    "binance rest snapshot is older than buffered deltas".to_string(),
+                ));
+            }
+        }
+
         self.book
             .apply_snapshot(&snapshot.bids, &snapshot.asks)
             .map_err(|error| CryptoError::OrderBook(error.to_string()))?;
-        let mut cursor = snapshot.last_update_id;
-        let mut first_applied = false;
 
+        let mut bridged = false;
         while let Some(delta) = self.buffered.pop_front() {
-            if delta.final_update_id <= cursor {
-                continue;
-            }
-            if !first_applied {
-                let bridges = match self.kind {
+            if !bridged {
+                bridged = true;
+            } else {
+                let contiguous = match self.kind {
                     BinanceMarketKind::UsdmPerp => {
-                        delta.first_update_id <= cursor && delta.final_update_id >= cursor
+                        delta.prev_final_update_id.is_some_and(|pu| pu == cursor)
                     }
-                    BinanceMarketKind::Spot => {
-                        let next = cursor.saturating_add(1);
-                        delta.first_update_id <= next && delta.final_update_id >= next
-                    }
+                    BinanceMarketKind::Spot => delta.first_update_id <= cursor.saturating_add(1),
                 };
-                if !bridges {
-                    // Snapshot is older than buffered deltas; keep the snapshot as baseline
-                    // only if no newer deltas exist, otherwise resync on next delta.
-                    self.buffered.clear();
-                    break;
+                if !contiguous {
+                    self.reset();
+                    self.buffered.push_back(delta);
+                    return Err(CryptoError::OrderBook(
+                        "binance buffered delta sequence gap".to_string(),
+                    ));
                 }
-                first_applied = true;
             }
             if self.book.apply_delta(&delta.bids, &delta.asks).is_err() {
                 self.reset();
@@ -162,6 +237,7 @@ impl BinanceOrderBookSync {
         }
 
         self.last_update_id = Some(cursor);
+        self.awaiting_first_bridge = !bridged;
         Ok(())
     }
 
@@ -437,5 +513,93 @@ mod tests {
         };
         assert_eq!(sync.on_ws_delta(gap), BookSyncOutcome::NeedsResync);
         assert!(!sync.is_synced());
+    }
+
+    #[test]
+    fn futures_sync_bridges_first_live_delta_when_rest_snapshot_leads_buffer() {
+        let mut sync = BinanceOrderBookSync::new(BinanceMarketKind::UsdmPerp);
+        // First WS delta arrived before REST snapshot completed.
+        let pre = BinanceDepthUpdate {
+            symbol: "BTCUSDT".to_string(),
+            event_time_ms: 1_700_000_000_000,
+            first_update_id: 100,
+            final_update_id: 110,
+            prev_final_update_id: Some(95),
+            bids: vec![],
+            asks: vec![],
+        };
+        assert_eq!(
+            sync.on_ws_delta(pre),
+            BookSyncOutcome::BufferedAwaitingSnapshot
+        );
+
+        // REST snapshot returns a newer lastUpdateId (125) that falls inside the next WS batch.
+        let snap = BinanceDepthSnapshot {
+            last_update_id: 125,
+            bids: vec![BookLevelUpdate {
+                price: 5_000_000_000_000,
+                quantity: 100_000_000,
+                order_count: None,
+            }],
+            asks: vec![BookLevelUpdate {
+                price: 5_001_000_000_000,
+                quantity: 100_000_000,
+                order_count: None,
+            }],
+        };
+        sync.apply_rest_snapshot(&snap).unwrap();
+        assert!(sync.is_synced());
+
+        // Still-older in-flight WS frame (u=120 < 125) is dropped cleanly.
+        let older = BinanceDepthUpdate {
+            symbol: "BTCUSDT".to_string(),
+            event_time_ms: 1_700_000_000_050,
+            first_update_id: 111,
+            final_update_id: 120,
+            prev_final_update_id: Some(110),
+            bids: vec![],
+            asks: vec![],
+        };
+        assert_eq!(sync.on_ws_delta(older), BookSyncOutcome::Updated);
+
+        // Bridging WS batch has U=121 <= 125 <= u=130 with pu=120 (< 125).
+        let bridge = BinanceDepthUpdate {
+            symbol: "BTCUSDT".to_string(),
+            event_time_ms: 1_700_000_000_100,
+            first_update_id: 121,
+            final_update_id: 130,
+            prev_final_update_id: Some(120),
+            bids: vec![BookLevelUpdate {
+                price: 5_000_000_000_000,
+                quantity: 350_000_000,
+                order_count: None,
+            }],
+            asks: vec![],
+        };
+        assert_eq!(sync.on_ws_delta(bridge), BookSyncOutcome::Updated);
+        assert_eq!(
+            sync.local_book().best_bid(),
+            Some((5_000_000_000_000, 350_000_000))
+        );
+
+        // Following delta must now chain strictly via pu == 130.
+        let next = BinanceDepthUpdate {
+            symbol: "BTCUSDT".to_string(),
+            event_time_ms: 1_700_000_000_200,
+            first_update_id: 131,
+            final_update_id: 140,
+            prev_final_update_id: Some(130),
+            bids: vec![BookLevelUpdate {
+                price: 5_000_000_000_000,
+                quantity: 450_000_000,
+                order_count: None,
+            }],
+            asks: vec![],
+        };
+        assert_eq!(sync.on_ws_delta(next), BookSyncOutcome::Updated);
+        assert_eq!(
+            sync.local_book().best_bid(),
+            Some((5_000_000_000_000, 450_000_000))
+        );
     }
 }

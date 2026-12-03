@@ -357,7 +357,10 @@ impl ReadOnlyOrderBookView {
     fn install_frame(&mut self, frame: Arc<OrderBookFrame>, cx: &mut Context<Self>) {
         let recenter = should_recenter_ladder(self.frame.as_deref(), frame.as_ref());
         if recenter {
-            self.ladder_scroll = UniformListScrollHandle::new();
+            // Keep the existing `UniformListScrollHandle` alive so GPUI preserves
+            // its measured item size and viewport offset; replacing the handle
+            // forces a 1-frame jump to index 0 (thousands of empty ticks away),
+            // causing visible ladder flashing whenever outer depth fluctuates.
             self.follow_center = true;
         }
         let recenter_index = self
@@ -2646,6 +2649,15 @@ mod tests {
                 .deferred_scroll_to_item
                 .take();
             assert_eq!(queued.map(|scroll| scroll.item_index), Some(center));
+
+            // A recenter transition (such as a wider outer ask runway or selection
+            // change) must preserve the existing UniformListScrollHandle so GPUI
+            // keeps its measured item size instead of flashing frame 0.
+            let handle_before = view.ladder_scroll.clone();
+            let mut wider = next;
+            wider.selection_generation += 1;
+            view.install_frame(Arc::new(wider), view_cx);
+            assert!(std::rc::Rc::ptr_eq(&handle_before.0, &view.ladder_scroll.0));
         });
     }
 
