@@ -160,13 +160,8 @@ impl Render for ChartLegendSymbolMark {
             .and_then(|_| super::provider_presentation(state.provider))
             .and_then(|descriptor| ExchangeLogo::for_logo_key(descriptor.logo_key));
         match logo {
-            Some(logo) => exchange_mark(
-                logo,
-                px(LEGEND_SYMBOL_MARK_SIZE),
-                false,
-                &theme.colors,
-            )
-            .into_any_element(),
+            Some(logo) => exchange_mark(logo, px(LEGEND_SYMBOL_MARK_SIZE), false, &theme.colors)
+                .into_any_element(),
             None => div().into_any_element(),
         }
     }

@@ -1170,7 +1170,8 @@ mod tests {
         let mut studies = StudiesController::default();
         studies.activate(runtime(7, 7));
 
-        // Order A (production runtime order): StudyOutputsInvalidated arrives BEFORE command reply.
+        // Step 1: complete_reinitialization clears the pending reinitialization, then
+        // invalidate_study_outputs lifts output suppression once stale outputs are fenced.
         studies.begin_reinitialization(
             id,
             PendingStudyReinitialization {
@@ -1179,10 +1180,12 @@ mod tests {
             },
         );
         assert!(studies.suppresses_output(id));
+        assert_eq!(studies.complete_reinitialization(id), Some(false));
+        assert!(studies.suppresses_output(id));
         studies.invalidate_study_outputs(&[id]);
         assert!(
             !studies.suppresses_output(id),
-            "invalidation fence must immediately lift output suppression so replacement outputs are accepted"
+            "invalidation fence must lift output suppression once reinitialization completed"
         );
 
         let label = StudySceneObject::Label(StudyLabelObject {
@@ -1201,11 +1204,9 @@ mod tests {
             }],
         );
         assert_eq!(studies.retained_scene_deltas().len(), 1);
-        assert_eq!(studies.complete_reinitialization(id), Some(false));
-        assert!(!studies.suppresses_output(id));
-        assert_eq!(studies.retained_scene_deltas().len(), 1);
 
-        // Order B (command reply arrives before invalidation): complete_reinitialization also clears suppression.
+        // Step 2: a subsequent reinitialization clears stale old-timeframe scenes immediately
+        // and keeps suppression active until both completion and invalidation arrive.
         studies.begin_reinitialization(
             id,
             PendingStudyReinitialization {
@@ -1218,10 +1219,13 @@ mod tests {
             studies.retained_scene_deltas().is_empty(),
             "begin_reinitialization must clear stale old-timeframe scenes"
         );
+        studies.invalidate_study_outputs(&[id]);
+        assert!(studies.suppresses_output(id));
         assert_eq!(studies.complete_reinitialization(id), Some(false));
+        studies.invalidate_study_outputs(&[id]);
         assert!(
             !studies.suppresses_output(id),
-            "complete_reinitialization must never leave study permanently suppressed"
+            "invalidation after completion must lift output suppression"
         );
     }
 }

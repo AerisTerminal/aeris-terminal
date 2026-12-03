@@ -44,7 +44,7 @@ edition = "2024"
 license = "Proprietary"
 publish = false
 rust-version = "1.100.1"
-version = "1.15.1"
+version = "1.15.2"
 
 [workspace.dependencies]
 arboard = { version = "=3.7.0", default-features = false, features = ["image-data"] }

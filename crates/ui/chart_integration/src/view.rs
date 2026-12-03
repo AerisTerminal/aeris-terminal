@@ -2105,10 +2105,12 @@ impl AerisChartView {
     /// the surrounding terminal chrome on the platform theme.
     #[must_use]
     pub fn canvas_overlay_theme(&self) -> AerisTheme {
-        let background = self.appearance_intent.as_ref().map_or(
-            &aeris_charts_engine::AppearanceColor::Theme,
-            |intent| &intent.background_color,
-        );
+        let background = self
+            .appearance_intent
+            .as_ref()
+            .map_or(&aeris_charts_engine::AppearanceColor::Theme, |intent| {
+                &intent.background_color
+            });
         canvas_overlay_theme(&self.platform, background)
     }
 

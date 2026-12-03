@@ -15,7 +15,7 @@ use super::workspace_surface::{IndicatorMenuEntry, OrderFlowMenuStudy};
 use super::*;
 use aeris_assistant_runtime::{
     ActionCard, ActionCardKind, AssistantCommand, AssistantService, AssistantStatus,
-    ChartSyncSnapshot, ChatMessage, ChartTypeChoice, CreateCustomStudyArgs, DeleteCustomStudyArgs,
+    ChartSyncSnapshot, ChartTypeChoice, ChatMessage, CreateCustomStudyArgs, DeleteCustomStudyArgs,
     DrawingAction, InspectDiagnosticsArgs, PaneContextSnapshot, ReviewTradingHistoryArgs,
     STUDY_CODER_SYSTEM_PROMPT, SidePanelChoice, SplitOrientation, TabDirection, ToolCall,
     ToolExecutionResult, WorkspaceContextSnapshot, parse_and_validate_tool_call,
@@ -41,6 +41,7 @@ const MAX_SELF_HEAL_ATTEMPTS: u8 = 3;
 const MAX_DIAGNOSTIC_TAIL_BYTES: u64 = 128 * 1024;
 
 /// A validated tool request that must execute on the GPUI UI thread against `TerminalApp`.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum UiToolRequest {
     Command(AssistantCommand),
     AttachWasmStudy {
@@ -157,18 +158,14 @@ pub(super) fn build_workspace_context_snapshot(
     let mut panes = Vec::with_capacity(active_ws.panes.len());
     for (idx, pane) in active_ws.panes.iter().enumerate() {
         let surface = pane.surface.read(cx);
-        let mut p_studies: Vec<String> = surface
-            .chart
-            .as_ref()
-            .map(|chart| {
-                chart
-                    .read(cx)
-                    .indicator_states()
-                    .iter()
-                    .map(|s| s.indicator.label().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut p_studies: Vec<String> = surface.chart.as_ref().map_or_default(|chart| {
+            chart
+                .read(cx)
+                .indicator_states()
+                .iter()
+                .map(|s| s.indicator.label().to_string())
+                .collect()
+        });
         for study in surface.studies.active() {
             p_studies.push(study.persisted.identifier.clone());
         }
@@ -191,9 +188,7 @@ pub(super) fn build_workspace_context_snapshot(
     let active_provider = active_pane_snap.and_then(|p| p.provider.clone());
     let active_interval = active_pane_snap.and_then(|p| p.interval.clone());
     let active_chart_type = active_pane_snap.and_then(|p| p.chart_type.clone());
-    let active_studies = active_pane_snap
-        .map(|p| p.studies.clone())
-        .unwrap_or_default();
+    let active_studies = active_pane_snap.map_or_default(|p| p.studies.clone());
 
     let chart_sync = ChartSyncSnapshot {
         symbol: active_ws.chart_sync.contains(ChartSyncKind::Symbol),
@@ -202,11 +197,7 @@ pub(super) fn build_workspace_context_snapshot(
         time: active_ws.chart_sync.contains(ChartSyncKind::Time),
     };
 
-    let tab_titles = terminal
-        .tabs
-        .iter()
-        .map(|tab| tab.label.clone())
-        .collect();
+    let tab_titles = terminal.tabs.iter().map(|tab| tab.label.clone()).collect();
     let saved_layouts = terminal
         .saved
         .layouts()
@@ -217,9 +208,9 @@ pub(super) fn build_workspace_context_snapshot(
 
     let (study_toolchain_ready, study_toolchain_detail) = match probe_study_dev_pack() {
         StudyDevPackStatus::Ready { rustc_version, .. } => (true, rustc_version),
-        StudyDevPackStatus::MissingSandboxTarget { required_target, .. } => {
-            (false, format!("missing target {required_target}"))
-        }
+        StudyDevPackStatus::MissingSandboxTarget {
+            required_target, ..
+        } => (false, format!("missing target {required_target}")),
         StudyDevPackStatus::Unavailable => (false, "rustc not installed".to_string()),
     };
 
@@ -259,7 +250,7 @@ fn execute_inspect_diagnostics(
         }
     };
 
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = file.metadata().map_or(0, |m| m.len());
     if len > MAX_DIAGNOSTIC_TAIL_BYTES
         && let Err(err) = file.seek(SeekFrom::Start(len - MAX_DIAGNOSTIC_TAIL_BYTES))
     {
@@ -297,6 +288,7 @@ fn execute_inspect_diagnostics(
 }
 
 /// Deterministically aggregates closed round-trip trades from `TradingService::trade_history`.
+#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 fn execute_review_trading_history(
     trading: &TradingService,
     account_ids: &[TradingAccountId],
@@ -342,9 +334,9 @@ fn execute_review_trading_history(
                 continue;
             }
 
-            let pnl = trade
-                .final_pnl
-                .map_or(0.0, |fp| (fp.units() as f64) / 10_f64.powi(i32::from(fp.scale())));
+            let pnl = trade.final_pnl.map_or(0.0, |fp| {
+                (fp.units() as f64) / 10_f64.powi(i32::from(fp.scale()))
+            });
             closed_trades += 1;
             total_realized_pnl += pnl;
             if pnl > 0.0 {
@@ -419,8 +411,7 @@ fn execute_review_trading_history(
 
     ToolExecutionResult::ok_with_payload(
         format!(
-            "Computed local stats over {closed_trades} closed trade(s): win rate {:.1}%, net PnL {:.2}.",
-            win_rate_pct, total_realized_pnl
+            "Computed local stats over {closed_trades} closed trade(s): win rate {win_rate_pct:.1}%, net PnL {total_realized_pnl:.2}."
         ),
         serde_json::json!({
             "closed_trades": closed_trades,
@@ -442,6 +433,7 @@ fn execute_review_trading_history(
 
 /// Checks the local Aeris Study Toolchain, runs the silent self-heal WASM compile
 /// loop (up to 3 attempts), saves the project, and attaches it to the active chart.
+#[allow(clippy::too_many_lines)]
 fn execute_create_custom_study(
     assistant: &AssistantService,
     data_root: &Path,
@@ -453,7 +445,9 @@ fn execute_create_custom_study(
 ) -> ToolExecutionResult {
     match probe_study_dev_pack() {
         StudyDevPackStatus::Ready { .. } => {}
-        StudyDevPackStatus::MissingSandboxTarget { required_target, .. } => {
+        StudyDevPackStatus::MissingSandboxTarget {
+            required_target, ..
+        } => {
             return ToolExecutionResult::err(format!(
                 "The Aeris Study Toolchain is missing the `{required_target}` WebAssembly target. Click the button below to install and verify it — I will automatically resume creating `{}` right after.",
                 args.name
@@ -537,7 +531,7 @@ fn execute_create_custom_study(
                     })
                     .collect::<Vec<_>>()
                     .join("\n");
-                last_errors = formatted.clone();
+                last_errors.clone_from(&formatted);
                 coder_messages.push(ChatMessage::assistant(
                     format!("```rust\n{source}\n```"),
                     Vec::new(),
@@ -725,10 +719,15 @@ fn parse_order_flow_study(raw: &str) -> Option<OrderFlowMenuStudy> {
     if key.contains("heatmap") || key.contains("heat map") || key.contains("liquidity map") {
         return Some(OrderFlowMenuStudy::DepthHeatmap);
     }
-    if key.contains("big trade") || key.contains("large trade") || key.contains("whale") || key.contains("bubble") {
+    if key.contains("big trade")
+        || key.contains("large trade")
+        || key.contains("whale")
+        || key.contains("bubble")
+    {
         return Some(OrderFlowMenuStudy::BigTrades);
     }
-    if key.contains("cumulative") || key == "cvd" || key.contains(" cvd") || key.starts_with("cvd ") {
+    if key.contains("cumulative") || key == "cvd" || key.contains(" cvd") || key.starts_with("cvd ")
+    {
         return Some(OrderFlowMenuStudy::CumulativeDelta);
     }
     if key.contains("delta") {
@@ -753,13 +752,12 @@ fn resolve_indicator_entry(
             of_study.label().to_string(),
         ));
     }
-    if let Some(native) = parse_builtin_indicator(raw) {
-        if let Some(spec) = aeris_desktop::chart_chrome::filter_indicator_specs(native.label())
+    if let Some(native) = parse_builtin_indicator(raw)
+        && let Some(spec) = aeris_desktop::chart_chrome::filter_indicator_specs(native.label())
             .into_iter()
             .next()
-        {
-            return Some((IndicatorMenuEntry::Indicator(spec), spec.label.to_string()));
-        }
+    {
+        return Some((IndicatorMenuEntry::Indicator(spec), spec.label.to_string()));
     }
     let query_key = aeris_desktop::chart_chrome::indicator_search_key(raw);
     if !query_key.is_empty() {
@@ -770,9 +768,13 @@ fn resolve_indicator_entry(
             return Some((IndicatorMenuEntry::Indicator(spec), spec.label.to_string()));
         }
         if let Some(builtin) = BuiltinIndicator::ALL.into_iter().find(|indicator| {
-            [indicator.identifier(), indicator.label(), indicator.parameters()]
-                .into_iter()
-                .any(|v| aeris_desktop::chart_chrome::indicator_search_key(v).contains(&query_key))
+            [
+                indicator.identifier(),
+                indicator.label(),
+                indicator.parameters(),
+            ]
+            .into_iter()
+            .any(|v| aeris_desktop::chart_chrome::indicator_search_key(v).contains(&query_key))
         }) {
             return Some((
                 IndicatorMenuEntry::Builtin(builtin),
@@ -921,6 +923,7 @@ impl TerminalApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn execute_assistant_command(
         &mut self,
         command: AssistantCommand,
@@ -984,7 +987,9 @@ impl TerminalApp {
                             self.tabs.active().label
                         ));
                     }
-                    return ToolExecutionResult::err(format!("No workspace tab matching `{title}`."));
+                    return ToolExecutionResult::err(format!(
+                        "No workspace tab matching `{title}`."
+                    ));
                 }
                 match args.direction.unwrap_or(TabDirection::Next) {
                     TabDirection::Next => {
@@ -1076,7 +1081,11 @@ impl TerminalApp {
                         matched_symbol = Some(sym);
                     }
                 }
-                let sym_sync = self.tabs.active().chart_sync.contains(ChartSyncKind::Symbol);
+                let sym_sync = self
+                    .tabs
+                    .active()
+                    .chart_sync
+                    .contains(ChartSyncKind::Symbol);
                 let pane_count = self.tabs.active().panes.len();
                 match matched_symbol {
                     Some(sym) => {
@@ -1112,7 +1121,11 @@ impl TerminalApp {
                         surface.select_interval(interval, surface_cx);
                     });
                 }
-                let tf_sync = self.tabs.active().chart_sync.contains(ChartSyncKind::Timeframe);
+                let tf_sync = self
+                    .tabs
+                    .active()
+                    .chart_sync
+                    .contains(ChartSyncKind::Timeframe);
                 let pane_count = self.tabs.active().panes.len();
                 let note = if tf_sync && pane_count > 1 && args.all_panes != Some(true) {
                     " (note: timeframe sync is ON, so all panes synced to this timeframe; disable it via set_chart_sync(timeframe=false) to set independent timeframes)"
@@ -1163,7 +1176,7 @@ impl TerminalApp {
                 };
                 let target = AerisTheme::resolve(preset, mode);
                 self.set_theme(&target, window, cx);
-                ToolExecutionResult::ok(format!("Applied {:?} {:?} theme.", preset, mode))
+                ToolExecutionResult::ok(format!("Applied {preset:?} {mode:?} theme."))
             }
             AssistantCommand::SetChartSync(args) => {
                 let ws = self.tabs.active_mut();
@@ -1219,7 +1232,8 @@ impl TerminalApp {
                 let mut resolved_label = None;
                 for (pane_idx, surface) in targets {
                     let result = surface.update(cx, |surface, surface_cx| {
-                        let Some((entry, label)) = resolve_indicator_entry(surface, &args.study_name)
+                        let Some((entry, label)) =
+                            resolve_indicator_entry(surface, &args.study_name)
                         else {
                             return (false, None);
                         };
@@ -1235,9 +1249,7 @@ impl TerminalApp {
                 }
                 if !added_panes.is_empty() {
                     let label = resolved_label.unwrap_or_else(|| args.study_name.clone());
-                    ToolExecutionResult::ok(format!(
-                        "Added `{label}` to pane(s) {added_panes:?}."
-                    ))
+                    ToolExecutionResult::ok(format!("Added `{label}` to pane(s) {added_panes:?}."))
                 } else if let Some(label) = resolved_label {
                     ToolExecutionResult::err(format!(
                         "Matched `{label}`, but could not attach it (ensure chart market data is loaded and supported by this provider)."
@@ -1259,7 +1271,8 @@ impl TerminalApp {
                 for (pane_idx, surface) in targets {
                     let removed = surface.update(cx, |surface, surface_cx| {
                         if let Some(of_study) = parse_order_flow_study(&args.study_name)
-                            && let Some(mut settings) = surface.chart_order_flow_settings(surface_cx)
+                            && let Some(mut settings) =
+                                surface.chart_order_flow_settings(surface_cx)
                         {
                             match of_study {
                                 OrderFlowMenuStudy::CumulativeDelta => {
@@ -1300,14 +1313,14 @@ impl TerminalApp {
                         removed_panes.push(pane_idx);
                     }
                 }
-                if !removed_panes.is_empty() {
-                    ToolExecutionResult::ok(format!(
-                        "Removed `{}` from pane(s) {removed_panes:?}.",
+                if removed_panes.is_empty() {
+                    ToolExecutionResult::err(format!(
+                        "No active study matching `{}` found.",
                         args.study_name
                     ))
                 } else {
-                    ToolExecutionResult::err(format!(
-                        "No active study matching `{}` found.",
+                    ToolExecutionResult::ok(format!(
+                        "Removed `{}` from pane(s) {removed_panes:?}.",
                         args.study_name
                     ))
                 }
@@ -1374,7 +1387,11 @@ mod tests {
             .filter(|code| code.contains("// @title:"))
             .map(ToString::to_string)
             .collect();
-        assert_eq!(blocks.len(), 2, "expected multi-EMA and single-RSI examples");
+        assert_eq!(
+            blocks.len(),
+            2,
+            "expected multi-EMA and single-RSI examples"
+        );
 
         // Verify metadata spec parsing on both examples unconditionally (includes built-in Update mode setting).
         let multi_spec = parse_study_source_spec(&blocks[0], "Triple EMA");
@@ -1391,7 +1408,7 @@ mod tests {
             for (idx, code) in blocks.iter().enumerate() {
                 let artifact = compile_study_source_to_wasm(code)
                     .unwrap_or_else(|diags| panic!("example {idx} failed to compile: {diags:?}"));
-                assert!(!artifact.wasm_bytes.is_empty());
+                assert_ne!(artifact.wasm_bytes.len(), 0);
             }
         }
     }

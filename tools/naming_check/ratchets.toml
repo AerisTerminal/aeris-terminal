@@ -5,34 +5,40 @@
 
 [result_string]
 aeris_account_runtime = 37
+aeris_binance_market_adapter = 5
+aeris_bybit_market_adapter = 4
 aeris_chart_integration = 28
 aeris_context_runtime = 22
-aeris_desktop = 230
-aeris_hyperliquid_market_adapter = 57
+aeris_desktop = 250
+aeris_hyperliquid_market_adapter = 59
 aeris_market_data = 3
-aeris_market_providers = 27
-aeris_market_runtime = 157
+aeris_market_providers = 34
+aeris_market_runtime = 183
+aeris_okx_market_adapter = 6
 aeris_platform_runtime = 17
-aeris_probes = 1
+aeris_probes = 3
 aeris_provider_history = 1
+aeris_provider_spi = 2
 aeris_release_lifecycle = 95
 aeris_release_packager = 25
 aeris_rithmic_protocol_adapter = 74
-aeris_study_sdk = 18
+aeris_study_sdk = 25
 aeris_trading_runtime = 493
 
 [let_underscore]
 aeris_account_runtime = 7
-aeris_chart_integration = 27
+aeris_chart_integration = 36
 aeris_context_runtime = 4
+aeris_desktop = 47
 aeris_hyperliquid_market_adapter = 1
 aeris_market_providers = 26
-aeris_market_runtime = 61
+aeris_market_runtime = 65
 aeris_observability = 12
 aeris_platform_runtime = 10
 aeris_platform_sys = 20
-aeris_probes = 4
+aeris_probes = 8
 aeris_release_lifecycle = 18
 aeris_rithmic_protocol_adapter = 15
+aeris_study_sdk = 6
 aeris_terminal_ui = 3
 aeris_trading_runtime = 11

@@ -2928,7 +2928,7 @@ fn compile_study_source_to_wasm_impl(
         let mod_name = sanitize_library_module_name(&lib_id);
         let _ = std::fmt::Write::write_fmt(
             &mut lib_decls,
-            format_args!("#[forbid(unsafe_code)]\n#[allow(dead_code)]\npub mod {mod_name};\n"),
+            format_args!("#[forbid(unsafe_code)]\n#[allow(unused)]\npub mod {mod_name};\n"),
         )
         .ok();
         lib_sources.push((lib_id, mod_name, lib_src));
@@ -3020,9 +3020,14 @@ fn compile_study_source_to_wasm_impl(
     let user_path = build_dir.join("user_study.rs");
     let out_wasm_path = build_dir.join("study.wasm");
 
+    let write_scratch = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+        use std::io::Write;
+        fs::File::create(path)?.write_all(bytes)
+    };
+
     for (lib_id, mod_name, lib_src) in &lib_sources {
         let lib_file = build_dir.join(format!("{mod_name}.rs"));
-        if let Err(err) = fs::write(&lib_file, lib_src) {
+        if let Err(err) = write_scratch(&lib_file, lib_src.as_bytes()) {
             cleanup(&build_dir);
             return Err(vec![StudyDiagnostic {
                 severity: StudyDiagnosticSeverity::Error,
@@ -3034,8 +3039,8 @@ fn compile_study_source_to_wasm_impl(
         }
     }
 
-    if let Err(err) =
-        fs::write(&harness_path, &harness_src).and_then(|()| fs::write(&user_path, source))
+    if let Err(err) = write_scratch(&harness_path, harness_src.as_bytes())
+        .and_then(|()| write_scratch(&user_path, source.as_bytes()))
     {
         cleanup(&build_dir);
         return Err(vec![StudyDiagnostic {

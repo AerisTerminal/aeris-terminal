@@ -317,12 +317,17 @@ impl BarPeriod {
             Self::Tick { trades } if trades > 0 => Ok(()),
             Self::Time {
                 seconds:
-                    1 | 5 | 10 | 15 | 30 | 60 | 180 | 300 | 900 | 1_800 | 3_600 | 7_200 | 14_400
-                    | 28_800 | 43_200 | 86_400 | 259_200,
+                    1 | 5 | 10 | 15 | 30 | 45 | 60 | 120 | 180 | 300 | 600 | 900 | 1_800 | 2_700 | 3_600
+                    | 7_200 | 10_800 | 14_400 | 21_600 | 28_800 | 43_200 | 86_400 | 172_800 | 259_200
+                    | 432_000,
             }
-            | Self::Session { days: 1 | 3 }
-            | Self::Week { weeks: 1 }
-            | Self::Month { months: 1 } => Ok(()),
+            | Self::Session {
+                days: 1 | 2 | 3 | 5,
+            }
+            | Self::Week { weeks: 1 | 2 }
+            | Self::Month {
+                months: 1 | 3 | 6 | 12,
+            } => Ok(()),
             Self::Tick { .. }
             | Self::Time { .. }
             | Self::Session { .. }
@@ -680,8 +685,10 @@ mod tests {
         assert_eq!(BarPeriod::session(3), Ok(BarPeriod::Session { days: 3 }));
         assert_eq!(BarPeriod::week(1), Ok(BarPeriod::Week { weeks: 1 }));
         assert_eq!(BarPeriod::month(1), Ok(BarPeriod::Month { months: 1 }));
+        assert_eq!(BarPeriod::time(45), Ok(BarPeriod::Time { seconds: 45 }));
+        assert_eq!(BarPeriod::session(2), Ok(BarPeriod::Session { days: 2 }));
         assert_eq!(
-            BarPeriod::time(45),
+            BarPeriod::time(42),
             Err(MarketDataValidationError::InvalidPeriod)
         );
         assert_eq!(
@@ -689,7 +696,7 @@ mod tests {
             Err(MarketDataValidationError::InvalidPeriod)
         );
         assert_eq!(
-            BarPeriod::session(2),
+            BarPeriod::session(4),
             Err(MarketDataValidationError::InvalidPeriod)
         );
         assert_eq!(BarPeriod::month(1).expect("month").duration_nanos(), None);
@@ -697,7 +704,7 @@ mod tests {
             provider_id: "fixture".to_string(),
             instrument_id: "instrument:fixture:es".to_string(),
             entitlement_id: "test".to_string(),
-            period: BarPeriod::Time { seconds: 45 },
+            period: BarPeriod::Time { seconds: 42 },
             definition_version: 1,
         };
         assert_eq!(

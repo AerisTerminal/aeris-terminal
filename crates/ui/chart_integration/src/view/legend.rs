@@ -488,7 +488,7 @@ fn chart_legend_row(
         .overflow_hidden()
         .text_ellipsis()
         .when(!stack_values, gpui::Styled::flex_none)
-        .when(stack_values, |el| el.flex_initial())
+        .when(stack_values, gpui::Styled::flex_initial)
         .h(px(LEGEND_ROW_HEIGHT))
         .flex()
         .items_center()

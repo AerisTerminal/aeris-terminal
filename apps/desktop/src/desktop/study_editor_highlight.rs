@@ -588,12 +588,6 @@ pub(super) fn doc_at_byte_offset(
         .find(|c| c.trigger == normalized || c.trigger.trim_end_matches(':') == normalized)
 }
 
-#[cfg(test)]
-#[allow(dead_code)]
-pub(super) fn rust_syntax_highlighter(theme: &AerisTheme) -> SyntaxHighlighterFn {
-    rust_syntax_highlighter_with_diagnostics(theme, Arc::new(Mutex::new(Vec::new())))
-}
-
 fn is_rust_keyword(word: &str) -> bool {
     matches!(
         word,

@@ -708,6 +708,7 @@ pub(super) const PANEL_SIDEBAR_WIDTH: f32 = 36.0;
 
 /// What the panel sidebar shows for the active workspace surface.
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct PanelSidebarState {
     pub(super) side_panels: SidePanelVisibility,
     pub(super) context_visible: bool,

@@ -124,18 +124,28 @@ impl AssistantPanelState {
         self.active_request_id.is_some() || self.toolchain_installing
     }
 
-    fn ensure_input(&mut self, window: &mut Window, cx: &mut Context<TerminalApp>) -> Entity<InputState> {
+    #[allow(clippy::used_underscore_binding)]
+    fn ensure_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<TerminalApp>,
+    ) -> Entity<InputState> {
         if let Some(input) = self.input.as_ref() {
             return input.clone();
         }
-        let input = cx.new(|input_cx| {
-            InputState::new(window, input_cx).placeholder("Ask Aeris AI...")
-        });
+        let input =
+            cx.new(|input_cx| InputState::new(window, input_cx).placeholder("Ask Aeris AI..."));
         let subscription = cx.subscribe_in(
             &input,
             window,
             |terminal, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { secondary: false, .. }) {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: false,
+                        ..
+                    }
+                ) {
                     terminal.submit_assistant_input(window, cx);
                 }
             },
@@ -235,8 +245,7 @@ impl TerminalApp {
             .trading_store()
             .read(cx)
             .current()
-            .map(|ws| ws.accounts.iter().map(|a| a.id.clone()).collect())
-            .unwrap_or_default();
+            .map_or_default(|ws| ws.accounts.iter().map(|a| a.id.clone()).collect());
         let data_root = self.lifecycle.persistence().data_root().to_path_buf();
         let bridge = self.assistant.ui_bridge.clone();
         let bridge_for_context = bridge.clone();
@@ -284,6 +293,7 @@ impl TerminalApp {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn trigger_assistant_action_card(
         &mut self,
         kind: ActionCardKind,
@@ -438,6 +448,7 @@ impl TerminalApp {
         .detach();
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn drain_assistant_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
 
@@ -592,7 +603,7 @@ fn thinking_bubble(label: String, theme: &AerisTheme) -> impl IntoElement + use<
                 Animation::new(Duration::from_millis(1050)).repeat(),
                 move |el, delta| {
                     let wave = ((delta + phase) % 1.0 * std::f32::consts::TAU).sin();
-                    let opacity = 0.3 + 0.7 * ((wave + 1.0) * 0.5);
+                    let opacity = 0.3 + 0.7 * f32::midpoint(wave, 1.0);
                     el.opacity(opacity)
                 },
             )
@@ -626,6 +637,7 @@ fn thinking_bubble(label: String, theme: &AerisTheme) -> impl IntoElement + use<
 }
 
 /// Renders the docked right-side AI Assistant chat panel using `CSS.md` tokens.
+#[allow(clippy::too_many_lines)]
 pub(super) fn assistant_docked_panel(
     terminal: &Entity<TerminalApp>,
     state: &AssistantPanelState,
@@ -716,8 +728,8 @@ pub(super) fn assistant_docked_panel(
             .flex()
             .flex_col()
             .gap_1()
-            .when(msg.is_user, |el| el.items_end())
-            .when(!msg.is_user, |el| el.items_start());
+            .when(msg.is_user, gpui::Styled::items_end)
+            .when(!msg.is_user, gpui::Styled::items_start);
 
         if !msg.text.is_empty() {
             let (bg, border, text_color) = if msg.is_user {
@@ -887,12 +899,11 @@ pub(super) fn assistant_docked_panel(
         })
         .when_some(state.input.as_ref(), |row, input| {
             row.child(
-                div().flex_1().min_w_0().h(px(36.0)).child(
-                    Input::new(input)
-                        .platform(theme)
-                        .rounded_full()
-                        .flex_1(),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(36.0))
+                    .child(Input::new(input).platform(theme).rounded_full().flex_1()),
             )
         })
         .child(action_button);

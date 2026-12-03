@@ -244,7 +244,6 @@ fn sidebar_nav_item(
         .items_center()
         .justify_between()
         .gap_2()
-        .cursor_pointer()
         .bg(if active {
             gpui_color(colors.active_bg)
         } else {

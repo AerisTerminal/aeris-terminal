@@ -210,9 +210,7 @@ impl BinanceOrderBookSync {
 
         let mut bridged = false;
         while let Some(delta) = self.buffered.pop_front() {
-            if !bridged {
-                bridged = true;
-            } else {
+            if bridged {
                 let contiguous = match self.kind {
                     BinanceMarketKind::UsdmPerp => {
                         delta.prev_final_update_id.is_some_and(|pu| pu == cursor)
@@ -226,6 +224,8 @@ impl BinanceOrderBookSync {
                         "binance buffered delta sequence gap".to_string(),
                     ));
                 }
+            } else {
+                bridged = true;
             }
             if self.book.apply_delta(&delta.bids, &delta.asks).is_err() {
                 self.reset();

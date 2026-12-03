@@ -107,6 +107,7 @@ impl GatewayClient {
     /// # Errors
     /// Returns an actionable, token-redacted error string on missing configuration,
     /// transport, auth, rate-limit, or protocol failure.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn stream_chat<F>(
         &self,
         bearer_token: &str,
@@ -174,7 +175,8 @@ impl GatewayClient {
         let status = response.status().as_u16();
         if status == 401 {
             return Err(AssistantError::Auth(
-                "Authentication failed with the Aeris AI gateway. Please sign in again.".to_string(),
+                "Authentication failed with the Aeris AI gateway. Please sign in again."
+                    .to_string(),
             ));
         }
         if status == 429 {
@@ -286,7 +288,9 @@ fn apply_sse_chunk<F: FnMut(&str)>(
                 }
                 if let Some(tc_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                     for tc in tc_deltas {
-                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let idx =
+                            usize::try_from(tc.get("index").and_then(Value::as_u64).unwrap_or(0))
+                                .unwrap_or(usize::MAX);
                         if idx >= 16 {
                             continue;
                         }
@@ -351,8 +355,7 @@ fn parse_direct_tool_call(call: &Value, idx: usize) -> Option<ToolCall> {
     let id = call
         .get("id")
         .and_then(Value::as_str)
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("call_{idx}"));
+        .map_or_else(|| format!("call_{idx}"), ToString::to_string);
 
     if let Some(func) = call.get("function") {
         let name = func.get("name").and_then(Value::as_str)?.to_string();
@@ -515,12 +518,11 @@ mod tests {
         let mut streamed = String::new();
         let outcome = parse_non_streaming_json(with_tool, &mut |d| streamed.push_str(d)).unwrap();
         assert_eq!(outcome.tool_calls.len(), 1);
-        assert!(outcome.text.is_empty());
-        assert!(streamed.is_empty());
+        assert_eq!(outcome.text, "");
+        assert_eq!(streamed, "");
 
         let final_turn = r#"{"result":{"choices":[{"message":{"role":"assistant","content":"<think>done</think>Added Triple EMA to your chart."}}]}}"#;
-        let outcome2 =
-            parse_non_streaming_json(final_turn, &mut |d| streamed.push_str(d)).unwrap();
+        let outcome2 = parse_non_streaming_json(final_turn, &mut |d| streamed.push_str(d)).unwrap();
         assert_eq!(outcome2.text, "Added Triple EMA to your chart.");
         assert_eq!(streamed, "Added Triple EMA to your chart.");
     }

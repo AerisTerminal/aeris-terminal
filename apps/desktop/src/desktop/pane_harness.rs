@@ -5351,23 +5351,37 @@ fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut Te
     cx.update(|window, cx| {
         harness.pane.update(cx, |pane, cx| {
             pane.choose_symbol_scope(SymbolSearchScope::All, window, cx);
+        });
+    });
+    while commands.try_recv().is_ok() {}
+    cx.update(|_window, cx| {
+        harness.pane.update(cx, |pane, cx| {
             pane.search_symbol_query("BT", cx);
         });
     });
     let sent = searches();
     let latest: Vec<_> = sent.iter().filter(|search| search.query == "BT").collect();
+    let expected_providers: Vec<&str> = aeris_market_providers::published_provider_descriptors()
+        .iter()
+        .filter(|descriptor| descriptor.symbol_browser)
+        .map(|descriptor| descriptor.id)
+        .collect();
     assert_eq!(
         latest
             .iter()
             .map(|search| search.provider.as_str())
             .collect::<Vec<_>>(),
-        ["rithmic", "hyperliquid"],
+        expected_providers,
         "one query reaches every provider at once"
     );
     assert!(latest.iter().all(|search| search.exchange.is_none()));
+    let hl_search = latest
+        .iter()
+        .find(|search| search.provider == "hyperliquid")
+        .expect("hyperliquid search");
     complete_fixture_search(
         &harness,
-        latest[1],
+        hl_search,
         ProviderInstrumentSummary {
             symbol: "BTC".into(),
             display_symbol: "BTC-USDC".into(),

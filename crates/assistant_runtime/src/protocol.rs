@@ -122,7 +122,11 @@ pub struct ToolDefinition {
 
 impl ToolDefinition {
     #[must_use]
-    pub fn function(name: impl Into<String>, description: impl Into<String>, parameters: Value) -> Self {
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: Value,
+    ) -> Self {
         Self {
             kind: "function".to_string(),
             function: ToolFunctionDefinition {
@@ -234,6 +238,7 @@ pub struct PaneContextSnapshot {
 
 /// Active tab chart-sync flags inside [`WorkspaceContextSnapshot`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ChartSyncSnapshot {
     pub symbol: bool,
     pub timeframe: bool,

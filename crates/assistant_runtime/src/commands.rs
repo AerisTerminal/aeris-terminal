@@ -269,7 +269,10 @@ pub struct CreateCustomStudyArgs {
     /// Detailed specification of the indicator calculation, inputs, and visuals.
     pub description: String,
     /// Whether the indicator overlays on the main price pane (`true`) or sits in a subpane (`false`).
-    #[serde(default = "default_true", deserialize_with = "deserialize_bool_lenient")]
+    #[serde(
+        default = "default_true",
+        deserialize_with = "deserialize_bool_lenient"
+    )]
     pub overlay: bool,
     /// Optional 0-based target pane index (defaults to the active pane).
     #[serde(default, deserialize_with = "deserialize_opt_usize_lenient")]
@@ -604,6 +607,27 @@ pub fn assistant_tool_definitions() -> Vec<ToolDefinition> {
 }
 
 /// Validates and parses one model [`ToolCall`] into a typed [`AssistantCommand`].
+fn parse_non_empty_study_args(tool: &str, args: Value) -> Result<StudyNameArgs, AssistantError> {
+    let parsed: StudyNameArgs = serde_json::from_value(args)
+        .map_err(|err| AssistantError::Validation(format!("invalid {tool} arguments: {err}")))?;
+    if parsed.study_name.trim().is_empty() {
+        return Err(AssistantError::Validation(
+            "study_name must not be empty".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_json_arg<T: serde::de::DeserializeOwned>(
+    tool: &str,
+    args: Value,
+    wrap: impl FnOnce(T) -> AssistantCommand,
+) -> Result<AssistantCommand, AssistantError> {
+    serde_json::from_value(args)
+        .map(wrap)
+        .map_err(|err| AssistantError::Validation(format!("invalid {tool} arguments: {err}")))
+}
+
 ///
 /// # Errors
 /// Rejects forbidden trade tools, unknown tool names, and invalid JSON arguments.
@@ -616,100 +640,94 @@ pub fn parse_and_validate_tool_call(call: &ToolCall) -> Result<AssistantCommand,
 
     let args = call.arguments.clone();
     match call.name.as_str() {
-        "split_pane" => serde_json::from_value(args)
-            .map(AssistantCommand::SplitPane)
-            .map_err(|err| AssistantError::Validation(format!("invalid split_pane arguments: {err}"))),
-        "focus_pane" => serde_json::from_value(args)
-            .map(AssistantCommand::FocusPane)
-            .map_err(|err| AssistantError::Validation(format!("invalid focus_pane arguments: {err}"))),
+        "split_pane" => parse_json_arg("split_pane", args, AssistantCommand::SplitPane),
+        "focus_pane" => parse_json_arg("focus_pane", args, AssistantCommand::FocusPane),
         "close_active_pane" => Ok(AssistantCommand::CloseActivePane),
-        "new_tab" => serde_json::from_value(args)
-            .map(AssistantCommand::NewTab)
-            .map_err(|err| AssistantError::Validation(format!("invalid new_tab arguments: {err}"))),
-        "switch_tab" => serde_json::from_value(args)
-            .map(AssistantCommand::SwitchTab)
-            .map_err(|err| AssistantError::Validation(format!("invalid switch_tab arguments: {err}"))),
+        "new_tab" => parse_json_arg("new_tab", args, AssistantCommand::NewTab),
+        "switch_tab" => parse_json_arg("switch_tab", args, AssistantCommand::SwitchTab),
         "close_active_tab" => Ok(AssistantCommand::CloseActiveTab),
         "save_layout" => Ok(AssistantCommand::SaveLayout),
-        "load_layout" => serde_json::from_value(args)
-            .map(AssistantCommand::LoadLayout)
-            .map_err(|err| AssistantError::Validation(format!("invalid load_layout arguments: {err}"))),
+        "load_layout" => parse_json_arg("load_layout", args, AssistantCommand::LoadLayout),
         "toggle_layout_autosave" => Ok(AssistantCommand::ToggleLayoutAutosave),
         "set_instrument" => {
-            let parsed: SetInstrumentArgs = serde_json::from_value(args)
-                .map_err(|err| AssistantError::Validation(format!("invalid set_instrument arguments: {err}")))?;
+            let parsed: SetInstrumentArgs = serde_json::from_value(args).map_err(|err| {
+                AssistantError::Validation(format!("invalid set_instrument arguments: {err}"))
+            })?;
             if parsed.symbol.trim().is_empty() {
-                return Err(AssistantError::Validation("symbol must not be empty".to_string()));
+                return Err(AssistantError::Validation(
+                    "symbol must not be empty".to_string(),
+                ));
             }
             Ok(AssistantCommand::SetInstrument(parsed))
         }
         "set_timeframe" => {
-            let parsed: SetTimeframeArgs = serde_json::from_value(args)
-                .map_err(|err| AssistantError::Validation(format!("invalid set_timeframe arguments: {err}")))?;
+            let parsed: SetTimeframeArgs = serde_json::from_value(args).map_err(|err| {
+                AssistantError::Validation(format!("invalid set_timeframe arguments: {err}"))
+            })?;
             if parsed.interval.trim().is_empty() {
-                return Err(AssistantError::Validation("interval must not be empty".to_string()));
+                return Err(AssistantError::Validation(
+                    "interval must not be empty".to_string(),
+                ));
             }
             Ok(AssistantCommand::SetTimeframe(parsed))
         }
-        "set_chart_type" => serde_json::from_value(args)
-            .map(AssistantCommand::SetChartType)
-            .map_err(|err| AssistantError::Validation(format!("invalid set_chart_type arguments: {err}"))),
+        "set_chart_type" => parse_json_arg("set_chart_type", args, AssistantCommand::SetChartType),
         "set_theme" => {
-            let parsed: SetThemeArgs = serde_json::from_value(args)
-                .map_err(|err| AssistantError::Validation(format!("invalid set_theme arguments: {err}")))?;
+            let parsed: SetThemeArgs = serde_json::from_value(args).map_err(|err| {
+                AssistantError::Validation(format!("invalid set_theme arguments: {err}"))
+            })?;
             if parsed.theme_name.trim().is_empty() {
-                return Err(AssistantError::Validation("theme_name must not be empty".to_string()));
+                return Err(AssistantError::Validation(
+                    "theme_name must not be empty".to_string(),
+                ));
             }
             Ok(AssistantCommand::SetTheme(parsed))
         }
-        "set_chart_sync" => serde_json::from_value(args)
-            .map(AssistantCommand::SetChartSync)
-            .map_err(|err| AssistantError::Validation(format!("invalid set_chart_sync arguments: {err}"))),
-        "toggle_panel" => serde_json::from_value(args)
-            .map(AssistantCommand::TogglePanel)
-            .map_err(|err| AssistantError::Validation(format!("invalid toggle_panel arguments: {err}"))),
-        "add_builtin_study" => {
-            let parsed: StudyNameArgs = serde_json::from_value(args)
-                .map_err(|err| AssistantError::Validation(format!("invalid add_builtin_study arguments: {err}")))?;
-            if parsed.study_name.trim().is_empty() {
-                return Err(AssistantError::Validation("study_name must not be empty".to_string()));
-            }
-            Ok(AssistantCommand::AddBuiltinStudy(parsed))
-        }
+        "set_chart_sync" => parse_json_arg("set_chart_sync", args, AssistantCommand::SetChartSync),
+        "toggle_panel" => parse_json_arg("toggle_panel", args, AssistantCommand::TogglePanel),
+        "add_builtin_study" => parse_non_empty_study_args("add_builtin_study", args)
+            .map(AssistantCommand::AddBuiltinStudy),
         "remove_study" => {
-            let parsed: StudyNameArgs = serde_json::from_value(args)
-                .map_err(|err| AssistantError::Validation(format!("invalid remove_study arguments: {err}")))?;
-            if parsed.study_name.trim().is_empty() {
-                return Err(AssistantError::Validation("study_name must not be empty".to_string()));
-            }
-            Ok(AssistantCommand::RemoveStudy(parsed))
+            parse_non_empty_study_args("remove_study", args).map(AssistantCommand::RemoveStudy)
         }
-        "manage_drawings" => serde_json::from_value(args)
-            .map(AssistantCommand::ManageDrawings)
-            .map_err(|err| AssistantError::Validation(format!("invalid manage_drawings arguments: {err}"))),
+        "manage_drawings" => {
+            parse_json_arg("manage_drawings", args, AssistantCommand::ManageDrawings)
+        }
         "create_custom_study" => {
-            let parsed: CreateCustomStudyArgs = serde_json::from_value(args)
-                .map_err(|err| AssistantError::Validation(format!("invalid create_custom_study arguments: {err}")))?;
+            let parsed: CreateCustomStudyArgs = serde_json::from_value(args).map_err(|err| {
+                AssistantError::Validation(format!("invalid create_custom_study arguments: {err}"))
+            })?;
             if parsed.name.trim().is_empty() || parsed.description.trim().is_empty() {
-                return Err(AssistantError::Validation("name and description must not be empty".to_string()));
+                return Err(AssistantError::Validation(
+                    "name and description must not be empty".to_string(),
+                ));
             }
             Ok(AssistantCommand::CreateCustomStudy(parsed))
         }
         "delete_custom_study" => {
-            let parsed: DeleteCustomStudyArgs = serde_json::from_value(args)
-                .map_err(|err| AssistantError::Validation(format!("invalid delete_custom_study arguments: {err}")))?;
+            let parsed: DeleteCustomStudyArgs = serde_json::from_value(args).map_err(|err| {
+                AssistantError::Validation(format!("invalid delete_custom_study arguments: {err}"))
+            })?;
             if parsed.project_id.trim().is_empty() {
-                return Err(AssistantError::Validation("project_id must not be empty".to_string()));
+                return Err(AssistantError::Validation(
+                    "project_id must not be empty".to_string(),
+                ));
             }
             Ok(AssistantCommand::DeleteCustomStudy(parsed))
         }
-        "inspect_diagnostics" => serde_json::from_value(args)
-            .map(AssistantCommand::InspectDiagnostics)
-            .map_err(|err| AssistantError::Validation(format!("invalid inspect_diagnostics arguments: {err}"))),
-        "review_trading_history" => serde_json::from_value(args)
-            .map(AssistantCommand::ReviewTradingHistory)
-            .map_err(|err| AssistantError::Validation(format!("invalid review_trading_history arguments: {err}"))),
-        unknown => Err(AssistantError::Validation(format!("unknown assistant tool: {unknown}"))),
+        "inspect_diagnostics" => parse_json_arg(
+            "inspect_diagnostics",
+            args,
+            AssistantCommand::InspectDiagnostics,
+        ),
+        "review_trading_history" => parse_json_arg(
+            "review_trading_history",
+            args,
+            AssistantCommand::ReviewTradingHistory,
+        ),
+        unknown => Err(AssistantError::Validation(format!(
+            "unknown assistant tool: {unknown}"
+        ))),
     }
 }
 
@@ -720,7 +738,7 @@ mod tests {
     #[test]
     fn tool_catalog_contains_zero_trading_tools_and_uses_flat_schemas() {
         let tools = assistant_tool_definitions();
-        assert!(!tools.is_empty());
+        assert_ne!(tools.len(), 0);
         for tool in &tools {
             assert!(
                 !is_forbidden_trade_tool(&tool.function.name),

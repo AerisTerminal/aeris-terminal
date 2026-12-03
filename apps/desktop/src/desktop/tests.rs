@@ -267,6 +267,10 @@ fn timeframe_menu_groups_every_catalog_interval() {
             TimeframeMenuGroup::Seconds,
             TimeframeMenuGroup::Seconds,
             TimeframeMenuGroup::Seconds,
+            TimeframeMenuGroup::Seconds,
+            TimeframeMenuGroup::Minutes,
+            TimeframeMenuGroup::Minutes,
+            TimeframeMenuGroup::Minutes,
             TimeframeMenuGroup::Minutes,
             TimeframeMenuGroup::Minutes,
             TimeframeMenuGroup::Minutes,
@@ -277,9 +281,17 @@ fn timeframe_menu_groups_every_catalog_interval() {
             TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Hours,
+            TimeframeMenuGroup::Hours,
+            TimeframeMenuGroup::Hours,
+            TimeframeMenuGroup::Days,
+            TimeframeMenuGroup::Days,
             TimeframeMenuGroup::Days,
             TimeframeMenuGroup::Days,
             TimeframeMenuGroup::Weeks,
+            TimeframeMenuGroup::Weeks,
+            TimeframeMenuGroup::Months,
+            TimeframeMenuGroup::Months,
+            TimeframeMenuGroup::Months,
             TimeframeMenuGroup::Months,
         ]
     );
@@ -296,18 +308,31 @@ fn timeframe_menu_groups_every_catalog_interval() {
             TimeframeMenuGroup::Seconds,
             TimeframeMenuGroup::Seconds,
             TimeframeMenuGroup::Seconds,
+            TimeframeMenuGroup::Seconds,
             TimeframeMenuGroup::Minutes,
             TimeframeMenuGroup::Minutes,
             TimeframeMenuGroup::Minutes,
             TimeframeMenuGroup::Minutes,
             TimeframeMenuGroup::Minutes,
+            TimeframeMenuGroup::Minutes,
+            TimeframeMenuGroup::Minutes,
+            TimeframeMenuGroup::Minutes,
+            TimeframeMenuGroup::Hours,
+            TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Hours,
             TimeframeMenuGroup::Days,
+            TimeframeMenuGroup::Days,
+            TimeframeMenuGroup::Days,
+            TimeframeMenuGroup::Days,
             TimeframeMenuGroup::Weeks,
+            TimeframeMenuGroup::Weeks,
+            TimeframeMenuGroup::Months,
+            TimeframeMenuGroup::Months,
+            TimeframeMenuGroup::Months,
             TimeframeMenuGroup::Months,
         ]
     );
@@ -331,6 +356,7 @@ fn seconds_timeframes_are_offered_only_by_second_bar_providers() {
             ChartInterval::Second10,
             ChartInterval::Second15,
             ChartInterval::Second30,
+            ChartInterval::Second45,
         ]
     );
     assert_eq!(timeframe_menu_row_label(ChartInterval::Second1), "1 Second");
@@ -370,10 +396,13 @@ fn timeframe_menu_uses_dual_group_and_interval_containers() {
         timeframe_group_intervals(TimeframeMenuGroup::Minutes, &ChartInterval::ALL),
         [
             ChartInterval::Minute1,
+            ChartInterval::Minute2,
             ChartInterval::Minute3,
             ChartInterval::Minute5,
+            ChartInterval::Minute10,
             ChartInterval::Minute15,
             ChartInterval::Minute30,
+            ChartInterval::Minute45,
         ]
     );
     assert_eq!(timeframe_menu_row_label(ChartInterval::Minute1), "1 Minute");
@@ -3273,7 +3302,7 @@ mod timeframe_input {
             let OrderFlowDialogDraft::OrderBook(draft) = &dialog.draft else {
                 panic!("the order book draft");
             };
-            assert_eq!(draft.levels_per_side.read(cx).value(), "40");
+            assert_eq!(draft.levels_per_side.read(cx).value(), "200");
             assert_eq!(draft.max_width.read(cx).value(), "120");
             assert_eq!(draft.opacity_percent.read(cx).value(), "100");
             [
@@ -3296,7 +3325,7 @@ mod timeframe_input {
                 dialog
                     .message
                     .as_deref()
-                    .is_some_and(|message| message.contains("1 to 200")),
+                    .is_some_and(|message| message.contains("1 to 1024")),
                 "{:?}",
                 dialog.message
             );
@@ -3391,7 +3420,7 @@ mod timeframe_input {
                 },
                 "reset keeps the legend's visibility"
             );
-            assert_eq!(draft.levels_per_side.read(cx).value(), "40");
+            assert_eq!(draft.levels_per_side.read(cx).value(), "200");
             assert_eq!(draft.max_width.read(cx).value(), "120");
             assert_eq!(draft.opacity_percent.read(cx).value(), "100");
         });

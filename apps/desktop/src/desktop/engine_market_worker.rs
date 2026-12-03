@@ -3623,8 +3623,8 @@ mod tests {
         );
         // Tick candles exist on neither public path.
         assert!(series_key(&product, ChartInterval::Tick100).is_err());
-        // Rithmic intervals stay Rithmic-only.
-        assert!(series_key(&fixture_futures_contract("MNQ"), ChartInterval::Day3).is_err());
+        // Rithmic also supports resampled multi-day intervals.
+        assert!(series_key(&fixture_futures_contract("MNQ"), ChartInterval::Day3).is_ok());
     }
 
     #[test]

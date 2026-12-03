@@ -75,10 +75,10 @@ impl AssistantService {
     pub fn submit(&self, request: AssistantRequest) -> u64 {
         let request_id = self.inner.next_request_id.fetch_add(1, Ordering::Relaxed);
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut active) = self.inner.active_cancel.lock() {
-            if let Some((_, prev)) = active.replace((request_id, Arc::clone(&cancel_flag))) {
-                prev.store(true, Ordering::Relaxed);
-            }
+        if let Ok(mut active) = self.inner.active_cancel.lock()
+            && let Some((_, prev)) = active.replace((request_id, Arc::clone(&cancel_flag)))
+        {
+            prev.store(true, Ordering::Relaxed);
         }
 
         let inner = Arc::clone(&self.inner);
@@ -172,6 +172,7 @@ fn push_event(inner: &ServiceInner, wake: &Arc<dyn Fn() + Send + Sync>, event: A
     (wake)();
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_turn(
     inner: &ServiceInner,
     request_id: u64,

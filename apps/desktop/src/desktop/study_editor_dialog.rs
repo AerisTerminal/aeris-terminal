@@ -1572,7 +1572,6 @@ fn editor_action_bar(
         .flex()
         .items_center()
         .gap_2()
-        .cursor_pointer()
         .bg(if scripts_open {
             gpui_color(colors.active_bg)
         } else {
@@ -2723,7 +2722,6 @@ pub(super) fn study_editor_docked_panel(
                         .px_2()
                         .py_1()
                         .rounded_sm()
-                        .cursor_pointer()
                         .when(selected, |el| {
                             el.bg(gpui_color(colors.primary).opacity(0.16))
                         })

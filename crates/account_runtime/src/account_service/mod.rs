@@ -225,9 +225,7 @@ impl std::fmt::Display for SessionAuthError {
                 "Unable to refresh your Aeris account session; check your internet connection.",
             ),
             Self::Expired => f.write_str("Your Aeris session expired; please sign in again."),
-            Self::Unavailable => {
-                f.write_str("Session token unavailable; please sign in again.")
-            }
+            Self::Unavailable => f.write_str("Session token unavailable; please sign in again."),
         }
     }
 }
@@ -1028,7 +1026,10 @@ impl AccountService {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let generation = {
-            let state = self.state.lock().map_err(|_| SessionAuthError::Unavailable)?;
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| SessionAuthError::Unavailable)?;
             if !is_signed_in(state.view.state) {
                 return Err(SessionAuthError::SignedOut);
             }
@@ -1042,7 +1043,10 @@ impl AccountService {
 
         match self.session_round(generation) {
             SessionRefresh::Verified => {
-                let state = self.state.lock().map_err(|_| SessionAuthError::Unavailable)?;
+                let state = self
+                    .state
+                    .lock()
+                    .map_err(|_| SessionAuthError::Unavailable)?;
                 if state.last_generation == generation
                     && is_signed_in(state.view.state)
                     && let Some(cached) = state.id_token.as_ref()
@@ -1051,7 +1055,9 @@ impl AccountService {
                 }
                 Err(SessionAuthError::Unavailable)
             }
-            SessionRefresh::Deferred | SessionRefresh::Unavailable => Err(SessionAuthError::Offline),
+            SessionRefresh::Deferred | SessionRefresh::Unavailable => {
+                Err(SessionAuthError::Offline)
+            }
             SessionRefresh::Retired => Err(SessionAuthError::Expired),
         }
     }

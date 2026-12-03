@@ -1849,7 +1849,8 @@ fn run_realtime(
                 if sockets.okx.is_some() {
                     for state in states.values() {
                         if let Some((OkxMarketKind::Swap, inst_id, ct)) = &state.meta.okx {
-                            let ct_scale = aeris_okx_market_adapter::liquidations::ct_val_scale(*ct);
+                            let ct_scale =
+                                aeris_okx_market_adapter::liquidations::ct_val_scale(*ct);
                             if let Ok(rest_events) =
                                 aeris_okx_market_adapter::liquidations::fetch_swap_liquidations_rest(
                                     inst_id, ct_scale, stop,
@@ -2509,8 +2510,7 @@ fn connect_constituent_venues(
                     {
                         return None;
                     }
-                    if let Ok(frame) =
-                        aeris_hyperliquid_market_adapter::build_l2_subscription(coin)
+                    if let Ok(frame) = aeris_hyperliquid_market_adapter::build_l2_subscription(coin)
                         && sock.send_text(&frame).is_err()
                     {
                         return None;

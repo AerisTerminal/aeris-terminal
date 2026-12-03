@@ -7077,9 +7077,9 @@ impl WorkspaceSurface {
                         .market_worker
                         .try_reinitialize_study(study_id, registration)
                     {
-                        Ok(()) => {
-                            Ok(format!("Reloaded sandboxed WASM study `{identifier}` on chart"))
-                        }
+                        Ok(()) => Ok(format!(
+                            "Reloaded sandboxed WASM study `{identifier}` on chart"
+                        )),
                         Err(TrySendError::Full(_)) => {
                             Err("Study request queue is busy; try again".to_string())
                         }
@@ -7131,7 +7131,9 @@ impl WorkspaceSurface {
                                         },
                                     );
                                     self.persistence.mark_dirty();
-                                    Ok(format!("Added sandboxed WASM study `{identifier}` to chart"))
+                                    Ok(format!(
+                                        "Added sandboxed WASM study `{identifier}` to chart"
+                                    ))
                                 }
                                 Err(TrySendError::Full(_)) => {
                                     Err("Study request queue is busy; try again".to_string())
