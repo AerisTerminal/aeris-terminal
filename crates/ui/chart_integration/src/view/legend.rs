@@ -217,8 +217,11 @@ pub(super) fn chart_legend_layers(
             }
             for row in pane_rows {
                 row_count += 1;
-                let stack_values =
-                    row.item == LegendItem::Asset && available_width < ASSET_INLINE_OHLC_MIN_WIDTH;
+                let asset_layout = if row.item == LegendItem::Asset {
+                    asset_legend_layout(available_width)
+                } else {
+                    AssetLegendLayout::Inline
+                };
                 layer = layer.child(chart_legend_row(
                     chart,
                     row,
@@ -226,7 +229,7 @@ pub(super) fn chart_legend_layers(
                     palette,
                     loading,
                     host.symbol_mark,
-                    stack_values,
+                    asset_layout,
                 ));
                 if row.item == LegendItem::Asset
                     && let Some(accessory) = accessory.take()
@@ -322,6 +325,48 @@ fn indicator_legend_toggle(
 /// stacks its OHLC readout cleanly underneath the title and controls instead of letting individual
 /// values and the eye toggle wrap awkwardly across three lines.
 const ASSET_INLINE_OHLC_MIN_WIDTH: f32 = 520.0;
+/// Below this available legend width (e.g. narrow split panes or when a side chat/panel is open),
+/// the venue/provider metadata tail (`· Aggregated`, etc.) also breaks onto its own line underneath
+/// `SYMBOL · INTERVAL` so it stays readable and never collides with the visibility eye control.
+const ASSET_INLINE_META_MIN_WIDTH: f32 = 340.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AssetLegendLayout {
+    Inline,
+    StackedOhlc,
+    StackedMetaAndOhlc,
+}
+
+const fn asset_legend_layout(available_width: f32) -> AssetLegendLayout {
+    if available_width >= ASSET_INLINE_OHLC_MIN_WIDTH {
+        AssetLegendLayout::Inline
+    } else if available_width >= ASSET_INLINE_META_MIN_WIDTH {
+        AssetLegendLayout::StackedOhlc
+    } else {
+        AssetLegendLayout::StackedMetaAndOhlc
+    }
+}
+
+/// Splits an asset title like `"BTCUSDT.P · 1m · Aggregated"` into its primary
+/// `"BTCUSDT.P · 1m"` header and optional trailing venue/provider segment (`"Aggregated"`).
+fn split_asset_legend_title(title: &str) -> (&str, Option<&str>) {
+    const SEP: &str = " · ";
+    let Some(first) = title.find(SEP) else {
+        return (title, None);
+    };
+    let rest_start = first + SEP.len();
+    let Some(second_rel) = title[rest_start..].find(SEP) else {
+        return (title, None);
+    };
+    let split_at = rest_start + second_rel;
+    let primary = title[..split_at].trim();
+    let secondary = title[split_at + SEP.len()..].trim();
+    if secondary.is_empty() {
+        (title, None)
+    } else {
+        (primary, Some(secondary))
+    }
+}
 
 fn legend_value_elements(row: &LegendRow, palette: LegendPalette) -> Vec<AnyElement> {
     if !row.visible {
@@ -368,6 +413,7 @@ fn legend_row_container(
         .group(group)
         .min_h(px(LEGEND_ROW_HEIGHT))
         .max_w_full()
+        .overflow_hidden()
         .px_1()
         .rounded(px(f32::from(
             aeris_design_system::RadiusToken::Sm.logical_pixels(),
@@ -413,7 +459,7 @@ fn chart_legend_row(
     palette: LegendPalette,
     loading: bool,
     symbol_mark: Option<&AnyView>,
-    stack_values: bool,
+    asset_layout: AssetLegendLayout,
 ) -> AnyElement {
     let values = legend_value_elements(row, palette);
     let group: SharedString = format!("chart-legend-row-{}", row.item.key()).into();
@@ -430,9 +476,19 @@ fn chart_legend_row(
                 .items_center()
                 .child(mark.clone())
         });
+    let stack_values = asset_layout != AssetLegendLayout::Inline;
+    let (primary_title, secondary_meta) = if asset_layout == AssetLegendLayout::StackedMetaAndOhlc {
+        let (head, tail) = split_asset_legend_title(&row.title);
+        (head.to_string(), tail.map(ToString::to_string))
+    } else {
+        (row.title.clone(), None)
+    };
     let title = div()
+        .min_w_0()
+        .overflow_hidden()
+        .text_ellipsis()
         .when(!stack_values, gpui::Styled::flex_none)
-        .when(stack_values, |el| el.min_w_0().text_ellipsis())
+        .when(stack_values, |el| el.flex_initial())
         .h(px(LEGEND_ROW_HEIGHT))
         .flex()
         .items_center()
@@ -440,7 +496,7 @@ fn chart_legend_row(
         // The asset title (symbol, venue and interval) leads the legend one step up the
         // type scale, at the surface's regular weight like every other legend row.
         .when(row.item == LegendItem::Asset, gpui::Styled::text_sm)
-        .child(row.title.clone());
+        .child(primary_title);
     let base = legend_row_container(chart, row, active, palette, group);
     if stack_values {
         base.flex()
@@ -448,7 +504,9 @@ fn chart_legend_row(
             .items_start()
             .child(
                 div()
+                    .w_full()
                     .max_w_full()
+                    .min_w_0()
                     .h(px(LEGEND_ROW_HEIGHT))
                     .flex()
                     .items_center()
@@ -458,6 +516,22 @@ fn chart_legend_row(
                     .child(title)
                     .child(controls),
             )
+            .when_some(secondary_meta, |el, meta| {
+                el.child(
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .h(px(18.0))
+                        .flex()
+                        .items_center()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(meta),
+                )
+            })
             .when(!values.is_empty(), |el| {
                 el.child(
                     div()
@@ -695,4 +769,35 @@ pub(super) fn legend_control_element_id(
         LegendControl::Remove => "chart_legend_remove_control",
     };
     (namespace, item.key())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_asset_title_metadata_for_narrow_breakpoints() {
+        assert_eq!(
+            split_asset_legend_title("BTCUSDT.P · 1m · Aggregated"),
+            ("BTCUSDT.P · 1m", Some("Aggregated"))
+        );
+        assert_eq!(
+            split_asset_legend_title("ES · 5m · CME · Primary"),
+            ("ES · 5m", Some("CME · Primary"))
+        );
+        assert_eq!(
+            split_asset_legend_title("BTCUSDT.P · 1m"),
+            ("BTCUSDT.P · 1m", None)
+        );
+    }
+
+    #[test]
+    fn asset_legend_breakpoints_progress_cleanly() {
+        assert_eq!(asset_legend_layout(600.0), AssetLegendLayout::Inline);
+        assert_eq!(asset_legend_layout(420.0), AssetLegendLayout::StackedOhlc);
+        assert_eq!(
+            asset_legend_layout(260.0),
+            AssetLegendLayout::StackedMetaAndOhlc
+        );
+    }
 }

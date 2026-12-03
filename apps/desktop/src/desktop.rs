@@ -13,6 +13,8 @@ use app_notices::AppNotices;
 mod app_services;
 use app_services::AppServices;
 mod assets;
+mod assistant_executor;
+mod assistant_panel;
 mod bar_replay;
 mod bar_replay_trading;
 mod big_trades_dialog;
@@ -5222,6 +5224,7 @@ struct TerminalApp {
     chrome: AppChrome,
     shortcut_editor: keyboard_shortcuts::ShortcutEditor,
     study_editor: Option<StudyEditorDialogState>,
+    assistant: assistant_panel::AssistantPanelState,
     recording: market_recording::MarketRecordingUi,
 }
 

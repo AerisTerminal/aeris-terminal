@@ -16,6 +16,7 @@ diagnostics = [
 [dependencies]
 aeris_application = { path = "../../crates/application" }
 aeris_account_runtime = { path = "../../crates/account_runtime" }
+aeris_assistant_runtime = { path = "../../crates/assistant_runtime" }
 aeris_chart_integration = { path = "../../crates/ui/chart_integration" }
 aeris_design_system = { path = "../../crates/ui/design_system" }
 aeris_instruments = { path = "../../crates/domain/instruments" }

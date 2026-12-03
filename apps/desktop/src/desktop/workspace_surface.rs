@@ -6965,8 +6965,30 @@ impl WorkspaceSurface {
         telemetry_sink: Option<aeris_study_sdk::wasm_runtime::WasmStudyTelemetrySink>,
         cx: &mut Context<Self>,
     ) -> String {
-        let status = match self.current_runtime_series() {
-            Err(error) => format!("Chart not ready: {error}"),
+        match self.try_attach_compiled_wasm_study_to_chart(
+            identifier,
+            revision,
+            spec,
+            compiled,
+            telemetry_sink,
+            cx,
+        ) {
+            Ok(msg) | Err(msg) => msg,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn try_attach_compiled_wasm_study_to_chart(
+        &mut self,
+        identifier: &str,
+        revision: u32,
+        spec: &super::study_editor_store::ParsedStudySpec,
+        compiled: aeris_study_sdk::wasm_runtime::CompiledWasmStudy,
+        telemetry_sink: Option<aeris_study_sdk::wasm_runtime::WasmStudyTelemetrySink>,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let result = match self.current_runtime_series() {
+            Err(error) => Err(format!("Chart not ready: {error}")),
             Ok(series) => {
                 self.cached_study_value_formats
                     .insert(identifier.to_owned(), spec.value_format);
@@ -7055,12 +7077,14 @@ impl WorkspaceSurface {
                         .market_worker
                         .try_reinitialize_study(study_id, registration)
                     {
-                        Ok(()) => format!("Reloaded sandboxed WASM study `{identifier}` on chart"),
+                        Ok(()) => {
+                            Ok(format!("Reloaded sandboxed WASM study `{identifier}` on chart"))
+                        }
                         Err(TrySendError::Full(_)) => {
-                            "Study request queue is busy; try again".to_string()
+                            Err("Study request queue is busy; try again".to_string())
                         }
                         Err(TrySendError::Disconnected(_)) => {
-                            "Study runtime is unavailable".to_string()
+                            Err("Study runtime is unavailable".to_string())
                         }
                     }
                 } else {
@@ -7068,7 +7092,7 @@ impl WorkspaceSurface {
                         let _ = self.market_worker.try_remove_study(old_study_id).ok();
                     }
                     match self.studies.allocate_local_id() {
-                        None => "Study identity limit reached".to_string(),
+                        None => Err("Study identity limit reached".to_string()),
                         Some(local_id) => {
                             let persisted = WorkspaceChartStudyState {
                                 line_width: spec.line_width,
@@ -7107,13 +7131,13 @@ impl WorkspaceSurface {
                                         },
                                     );
                                     self.persistence.mark_dirty();
-                                    format!("Added sandboxed WASM study `{identifier}` to chart")
+                                    Ok(format!("Added sandboxed WASM study `{identifier}` to chart"))
                                 }
                                 Err(TrySendError::Full(_)) => {
-                                    "Study request queue is busy; try again".to_string()
+                                    Err("Study request queue is busy; try again".to_string())
                                 }
                                 Err(TrySendError::Disconnected(_)) => {
-                                    "Study runtime is unavailable".to_string()
+                                    Err("Study runtime is unavailable".to_string())
                                 }
                             }
                         }
@@ -7122,7 +7146,7 @@ impl WorkspaceSurface {
             }
         };
         cx.notify();
-        status
+        result
     }
 
     pub(super) fn close_study_settings_dialog(&mut self, cx: &mut Context<Self>) {

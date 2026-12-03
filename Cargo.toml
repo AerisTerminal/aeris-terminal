@@ -9,6 +9,7 @@ members = [
     "crates/adapters/rithmic_protocol",
     "crates/application",
     "crates/account_runtime",
+    "crates/assistant_runtime",
     "crates/market_engine",
     "crates/market_providers",
     "crates/market_runtime",

@@ -335,6 +335,7 @@ impl TerminalApp {
             chrome: AppChrome::new(init.chart_chrome),
             shortcut_editor: keyboard_shortcuts::ShortcutEditor::default(),
             study_editor: None,
+            assistant: assistant_panel::AssistantPanelState::new(),
             recording,
         };
         if records_market {

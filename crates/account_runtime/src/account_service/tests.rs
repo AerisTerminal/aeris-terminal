@@ -330,6 +330,8 @@ fn verified(subject: &str, name: &str, refresh: Option<&str>) -> VerifiedTokens 
         subject: subject.to_string(),
         profile: profile(name, &format!("{name}@example.test")),
         refresh: refresh.map(|token| SecretToken::new(token.to_string())),
+        id_token: Some(SecretToken::new(format!("test-jwt-{subject}"))),
+        id_token_exp: u64::MAX,
     }
 }
 

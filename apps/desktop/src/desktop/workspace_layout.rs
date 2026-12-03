@@ -438,6 +438,7 @@ pub(super) struct WorkspaceMarketArea<'a> {
     pub(super) active_surface: &'a Entity<WorkspaceSurface>,
     pub(super) expanded_drawing_toolbar: Option<DrawingSidebar<'a>>,
     pub(super) study_editor: Option<&'a StudyEditorDialogState>,
+    pub(super) assistant: &'a super::assistant_panel::AssistantPanelState,
     pub(super) watchlist: WatchlistPanelState,
     pub(super) toaster: &'a Toaster,
     pub(super) unread_notifications: usize,
@@ -457,6 +458,7 @@ pub(super) fn workspace_market_area(
         active_surface,
         expanded_drawing_toolbar,
         study_editor,
+        assistant,
         watchlist,
         toaster,
         unread_notifications,
@@ -525,10 +527,14 @@ pub(super) fn workspace_market_area(
         super::terminal_chrome::PanelSidebarState::of(
             surface,
             study_editor.is_some(),
+            assistant.open,
             unread_notifications,
         ),
         theme,
     );
+    let assistant_right = assistant
+        .open
+        .then(|| super::assistant_panel::assistant_docked_panel(terminal, assistant, theme));
     let symbol_timeframe = surface.study_editor_symbol_timeframe();
     let study_editor_bottom = study_editor
         .filter(|editor| editor.dock == StudyEditorDock::Bottom)
@@ -587,6 +593,7 @@ pub(super) fn workspace_market_area(
     let center =
         workspace_center_column(grid, below, center_edges, terminal, active_surface, theme);
     let editor_width_drag_terminal = terminal.clone();
+    let assistant_width_drag_terminal = terminal.clone();
     div()
         .relative()
         .flex()
@@ -603,10 +610,20 @@ pub(super) fn workspace_market_area(
                 terminal.set_study_editor_width(width, terminal_cx);
             });
         })
+        .on_drag_move::<super::assistant_panel::AssistantWidthDrag>(move |event, _, cx| {
+            let right = f32::from(event.bounds.right())
+                - super::terminal_chrome::PANEL_SIDEBAR_WIDTH
+                - PANEL_GAP;
+            let width = right - f32::from(event.event.position.x);
+            assistant_width_drag_terminal.update(cx, |terminal, terminal_cx| {
+                terminal.set_assistant_width(width, terminal_cx);
+            });
+        })
         .when(!study_editor_maximized, |el| {
             el.child(center).children(side_panel)
         })
         .children(study_editor_right)
+        .children(assistant_right)
         .child(panel_sidebar)
         .when_some(expanded_drawing_toolbar, |market, sidebar| {
             market.child(drawing_toolbar(

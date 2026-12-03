@@ -153,12 +153,31 @@ struct PendingLogin {
     code_received: bool,
 }
 
+struct CachedIdToken {
+    token: oidc::SecretToken,
+    expires_at_unix: u64,
+}
+
+impl CachedIdToken {
+    fn from_verified(tokens: &oidc::VerifiedTokens) -> Option<Self> {
+        tokens.id_token.as_ref().map(|token| Self {
+            token: oidc::SecretToken::new(token.expose().to_string()),
+            expires_at_unix: tokens.id_token_exp,
+        })
+    }
+
+    fn is_fresh(&self, now_unix: u64) -> bool {
+        self.expires_at_unix > now_unix.saturating_add(60)
+    }
+}
+
 struct ServiceState {
     view: AccountView,
     pending: Option<PendingLogin>,
     last_generation: u64,
     restore_allowed: bool,
     photo: PhotoSlot,
+    id_token: Option<CachedIdToken>,
 }
 
 /// The profile photo for one fetchable address of the signed-in profile.
@@ -186,6 +205,34 @@ enum RejectedRestoreMarker {
     Unavailable,
     Path(PathBuf),
 }
+
+/// Typed error returned by [`AccountService::bearer_token`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionAuthError {
+    SignedOut,
+    Offline,
+    Expired,
+    Unavailable,
+}
+
+impl std::fmt::Display for SessionAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SignedOut => {
+                f.write_str("Sign in to your Aeris account to use the AI Assistant.")
+            }
+            Self::Offline => f.write_str(
+                "Unable to refresh your Aeris account session; check your internet connection.",
+            ),
+            Self::Expired => f.write_str("Your Aeris session expired; please sign in again."),
+            Self::Unavailable => {
+                f.write_str("Session token unavailable; please sign in again.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SessionAuthError {}
 
 /// Runtime-owned account session shared by all desktop windows.
 #[derive(Clone)]
@@ -358,6 +405,7 @@ impl AccountService {
                 last_generation: 0,
                 restore_allowed: true,
                 photo: PhotoSlot::default(),
+                id_token: None,
             })),
             vault_commit: Arc::new(Mutex::new(())),
             endpoints: Arc::new(Mutex::new(None)),
@@ -793,6 +841,7 @@ impl AccountService {
             return false;
         }
         state.restore_allowed = false;
+        state.id_token = CachedIdToken::from_verified(tokens);
         state.view = signed_in_view(
             AccountSessionState::Active,
             &account_id,
@@ -961,6 +1010,50 @@ impl AccountService {
     #[must_use]
     pub fn is_authenticated(&self) -> bool {
         self.try_is_authenticated().unwrap_or(false)
+    }
+
+    /// Returns a fresh verified Cognito ID token JWT for authenticated Aeris
+    /// services (such as the AI gateway).
+    ///
+    /// If the cached in-memory token is absent or within 60 seconds of expiry
+    /// while the user is signed in, performs one synchronous session refresh
+    /// round on the calling background thread before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns an actionable error when the user is signed out, offline, or
+    /// the session cannot be refreshed.
+    pub fn bearer_token(&self) -> Result<Zeroizing<String>, SessionAuthError> {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let generation = {
+            let state = self.state.lock().map_err(|_| SessionAuthError::Unavailable)?;
+            if !is_signed_in(state.view.state) {
+                return Err(SessionAuthError::SignedOut);
+            }
+            if let Some(cached) = state.id_token.as_ref()
+                && cached.is_fresh(now_unix)
+            {
+                return Ok(Zeroizing::new(cached.token.expose().to_string()));
+            }
+            state.last_generation
+        };
+
+        match self.session_round(generation) {
+            SessionRefresh::Verified => {
+                let state = self.state.lock().map_err(|_| SessionAuthError::Unavailable)?;
+                if state.last_generation == generation
+                    && is_signed_in(state.view.state)
+                    && let Some(cached) = state.id_token.as_ref()
+                {
+                    return Ok(Zeroizing::new(cached.token.expose().to_string()));
+                }
+                Err(SessionAuthError::Unavailable)
+            }
+            SessionRefresh::Deferred | SessionRefresh::Unavailable => Err(SessionAuthError::Offline),
+            SessionRefresh::Retired => Err(SessionAuthError::Expired),
+        }
     }
 
     /// Resolves cached OIDC endpoints, refreshing them from discovery once.
@@ -1217,6 +1310,7 @@ impl AccountService {
             let generation = state.last_generation;
             state.restore_allowed = false;
             state.pending = None;
+            state.id_token = None;
             state.view = cleared_view(
                 AccountSessionState::SignedOut,
                 generation,
@@ -1406,11 +1500,12 @@ impl AccountService {
             );
             return Ok(false);
         };
-        Ok(self.complete_with_tokens(
+        Ok(self.complete_with_tokens_and_id_token(
             generation,
             &account_id,
             &tokens.profile,
             refresh.expose(),
+            CachedIdToken::from_verified(&tokens),
             &vault,
         ))
     }
@@ -1420,12 +1515,36 @@ impl AccountService {
     /// success the desktop can render. A retired generation assigns nothing,
     /// so a late callback can never restore another user's profile. Returns
     /// whether the Active session published.
+    #[cfg(test)]
     fn complete_with_tokens<V>(
         &self,
         generation: u64,
         account_id: &AccountId,
         profile: &AccountProfile,
         refresh_token: &str,
+        vault: &V,
+    ) -> bool
+    where
+        V: CredentialVault,
+        V::Error: std::fmt::Display,
+    {
+        self.complete_with_tokens_and_id_token(
+            generation,
+            account_id,
+            profile,
+            refresh_token,
+            None,
+            vault,
+        )
+    }
+
+    fn complete_with_tokens_and_id_token<V>(
+        &self,
+        generation: u64,
+        account_id: &AccountId,
+        profile: &AccountProfile,
+        refresh_token: &str,
+        id_token: Option<CachedIdToken>,
         vault: &V,
     ) -> bool
     where
@@ -1473,6 +1592,7 @@ impl AccountService {
             );
             return false;
         }
+        state.id_token = id_token;
         state.view = signed_in_view(
             AccountSessionState::Active,
             account_id,
@@ -1614,6 +1734,9 @@ impl AccountService {
             .clone_from(&tokens.profile.display_name);
         state.view.email.clone_from(&tokens.profile.email);
         state.view.photo_url.clone_from(&tokens.profile.photo_url);
+        if let Some(fresh_id_token) = CachedIdToken::from_verified(tokens) {
+            state.id_token = Some(fresh_id_token);
+        }
         true
     }
 
@@ -1865,6 +1988,7 @@ fn fail_current_storage(service: &AccountService, generation: u64) {
         return;
     }
     state.restore_allowed = false;
+    state.id_token = None;
     state.view = cleared_view(
         AccountSessionState::TerminalError,
         generation,

@@ -78,10 +78,13 @@ pub enum UiIcon {
     JumpToEnd,
     Notification,
     CodeSquare,
+    Assistant,
+    ArrowUp,
+    StopSquare,
 }
 
 impl UiIcon {
-    pub const ALL: [Self; 64] = [
+    pub const ALL: [Self; 67] = [
         Self::Add,
         Self::ArrowLeft,
         Self::ArrowRightDouble,
@@ -146,6 +149,9 @@ impl UiIcon {
         Self::JumpToEnd,
         Self::Notification,
         Self::CodeSquare,
+        Self::Assistant,
+        Self::ArrowUp,
+        Self::StopSquare,
     ];
 
     #[must_use]
@@ -215,6 +221,9 @@ impl UiIcon {
             Self::JumpToEnd => "jump-to-end.svg",
             Self::Notification => "notification.svg",
             Self::CodeSquare => "code-square.svg",
+            Self::Assistant => "assistant.svg",
+            Self::ArrowUp => "arrow-up.svg",
+            Self::StopSquare => "stop-square.svg",
         };
         format!("{UI_ASSET_PREFIX}{name}").into()
     }
@@ -699,6 +708,9 @@ fn ui_asset(path: &str) -> Option<&'static [u8]> {
         "jump-to-end.svg" => include_bytes!("../../assets/icons/ui/jump-to-end.svg"),
         "notification.svg" => include_bytes!("../../assets/icons/ui/notification.svg"),
         "code-square.svg" => include_bytes!("../../assets/icons/ui/code-square.svg"),
+        "assistant.svg" => include_bytes!("../../assets/icons/ui/assistant.svg"),
+        "arrow-up.svg" => include_bytes!("../../assets/icons/ui/arrow-up.svg"),
+        "stop-square.svg" => include_bytes!("../../assets/icons/ui/stop-square.svg"),
         _ => return None,
     })
 }

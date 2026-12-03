@@ -574,6 +574,7 @@ impl TerminalApp {
                         drawings: self.chrome.preferences().drawings,
                     }),
                 study_editor: self.study_editor.as_ref(),
+                assistant: &self.assistant,
                 watchlist,
                 toaster: self.notices.toaster(),
                 unread_notifications: self.unread_notifications(),

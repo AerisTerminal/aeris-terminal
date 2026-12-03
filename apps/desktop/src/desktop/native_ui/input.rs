@@ -39,6 +39,7 @@ impl Input {
     const FOCUS_BORDERED: u8 = 1 << 2;
     const GROW: u8 = 1 << 3;
     const INVALID: u8 = 1 << 4;
+    const ROUNDED_FULL: u8 = 1 << 5;
 
     pub(crate) fn new(state: &Entity<InputState>) -> Self {
         Self {
@@ -96,6 +97,12 @@ impl Input {
         self
     }
 
+    /// Uses the full pill corner radius (`RadiusToken::Full`).
+    pub(crate) fn rounded_full(mut self) -> Self {
+        self.set_presentation(Self::ROUNDED_FULL, true);
+        self
+    }
+
     fn set_presentation(&mut self, flag: u8, enabled: bool) {
         if enabled {
             self.presentation |= flag;
@@ -144,6 +151,13 @@ impl RenderOnce for Input {
             });
         });
 
+        let radius_token = if self.has_presentation(Self::ROUNDED_FULL) {
+            RadiusToken::Full
+        } else {
+            RadiusToken::Default
+        };
+        let rounded_full = self.has_presentation(Self::ROUNDED_FULL);
+
         div()
             .h_full()
             .min_w(px(0.0))
@@ -152,7 +166,14 @@ impl RenderOnce for Input {
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
             .when(self.has_presentation(Self::GROW), gpui::Styled::flex_1)
-            .when(self.has_presentation(Self::APPEARANCE), gpui::Styled::px_2)
+            .when(
+                self.has_presentation(Self::APPEARANCE) && !rounded_full,
+                gpui::Styled::px_2,
+            )
+            .when(
+                self.has_presentation(Self::APPEARANCE) && rounded_full,
+                gpui::Styled::px_3,
+            )
             .when_some(fill, gpui::Styled::bg)
             .when_some(hover_fill, |element, hover_fill| {
                 element.hover(move |style| style.bg(hover_fill))
@@ -160,7 +181,7 @@ impl RenderOnce for Input {
             .when(self.has_presentation(Self::BORDERED), |element| {
                 element
                     .border(self.border_width.unwrap_or(px(1.0)))
-                    .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+                    .rounded(px(f32::from(radius_token.logical_pixels())))
                     .border_color(border_color)
             })
             .when_some(ring, |element, (ring_color, width)| {

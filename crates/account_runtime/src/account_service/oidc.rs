@@ -254,9 +254,8 @@ pub struct AccountProfile {
     pub photo_url: String,
 }
 
-/// Verified token outcome for one grant. Only the refresh token is kept as
-/// secret material; the ID token is consumed by verification and the access
-/// token is not needed by the desktop.
+/// Verified token outcome for one grant. Both the refresh token and verified
+/// ID token are kept as zeroized secret material (redacted from debug output).
 #[derive(Debug, Eq, PartialEq)]
 pub struct VerifiedTokens {
     /// Verified OIDC subject: the canonical account identity.
@@ -265,6 +264,10 @@ pub struct VerifiedTokens {
     pub profile: AccountProfile,
     /// Refresh material for vault storage (opaque to logs).
     pub refresh: Option<SecretToken>,
+    /// Verified Cognito ID token JWT for authenticated Aeris services (in-memory only).
+    pub id_token: Option<SecretToken>,
+    /// Verified ID token expiration timestamp (Unix seconds).
+    pub id_token_exp: u64,
 }
 
 /// Exchanges one authorization code and validates the ID token.
@@ -315,7 +318,11 @@ pub fn exchange_code(
     )?;
     let refresh = bounded_refresh(token.refresh)
         .ok_or_else(|| "sign-in did not return a saved session; retry sign-in".to_string())?;
-    Ok(verified_tokens(claims, Some(refresh)))
+    Ok(verified_tokens(
+        claims,
+        Some(refresh),
+        Some(SecretToken::new(token.identity)),
+    ))
 }
 
 /// Sanitized refresh failure: only an explicit rejected grant proves expiry.
@@ -388,7 +395,11 @@ pub fn refresh_grant(
         &token.identity,
     )
     .map_err(|_| RefreshGrantError::Unavailable)?;
-    Ok(verified_tokens(claims, bounded_refresh(token.refresh)))
+    Ok(verified_tokens(
+        claims,
+        bounded_refresh(token.refresh),
+        Some(SecretToken::new(token.identity)),
+    ))
 }
 
 fn bounded_refresh(refresh: Option<String>) -> Option<SecretToken> {
@@ -398,7 +409,12 @@ fn bounded_refresh(refresh: Option<String>) -> Option<SecretToken> {
         .map(|token| SecretToken::new(token.to_string()))
 }
 
-fn verified_tokens(claims: IdClaims, refresh: Option<SecretToken>) -> VerifiedTokens {
+fn verified_tokens(
+    claims: IdClaims,
+    refresh: Option<SecretToken>,
+    id_token: Option<SecretToken>,
+) -> VerifiedTokens {
+    let id_token_exp = claims.exp;
     let display_name = if claims.nickname.trim().is_empty() {
         claims.name
     } else {
@@ -421,6 +437,8 @@ fn verified_tokens(claims: IdClaims, refresh: Option<SecretToken>) -> VerifiedTo
             ),
         },
         refresh,
+        id_token,
+        id_token_exp,
     }
 }
 
@@ -708,12 +726,15 @@ mod tests {
             subject: "subject-1".to_string(),
             profile: AccountProfile::default(),
             refresh: Some(SecretToken::new("refresh-secret".to_string())),
+            id_token: Some(SecretToken::new("id-jwt-secret".to_string())),
+            id_token_exp: 9_999_999_999,
         };
 
         let debug = format!("{tokens:?}");
         assert!(debug.contains("subject-1"));
-        assert_eq!(debug.matches("[REDACTED]").count(), 1);
+        assert_eq!(debug.matches("[REDACTED]").count(), 2);
         assert!(!debug.contains("refresh-secret"));
+        assert!(!debug.contains("id-jwt-secret"));
     }
 
     #[test]
@@ -808,7 +829,7 @@ mod tests {
 
     #[test]
     fn profile_prefers_nickname_and_reads_verified_claims() {
-        let tokens = verified_tokens(claims(), None);
+        let tokens = verified_tokens(claims(), None, None);
         assert_eq!(tokens.subject, "8f0c2b2e-0000-4000-8000-000000000001");
         assert_eq!(tokens.profile.display_name, "Ada Lovelace");
         assert_eq!(tokens.profile.email, "ada@example.test");
@@ -818,6 +839,7 @@ mod tests {
                 nickname: "Ada".to_string(),
                 ..claims()
             },
+            None,
             None,
         );
         assert_eq!(nicknamed.profile.display_name, "Ada");

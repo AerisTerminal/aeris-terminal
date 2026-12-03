@@ -2621,6 +2621,7 @@ mod tests {
             // `aeris_study_sdk` is the accepted published-API facade above the in-process
             // study runtime, so it sits with the runtimes and may depend on `market_runtime`.
             "aeris_account_runtime"
+            | "aeris_assistant_runtime"
             | "aeris_context_runtime"
             | "aeris_market_engine"
             | "aeris_market_runtime"
