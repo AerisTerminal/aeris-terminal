@@ -88,6 +88,10 @@ pub const WASM_EXPORT_SET_ORDER_FLOW_EXT: &str = "aeris_study_set_order_flow_ext
 /// Optional guest export receiving live BBO quote + up to 32 L2 depth levels:
 /// `(bid_px: f64, bid_qty: f64, ask_px: f64, ask_qty: f64, levels_ptr: u32, level_count: u32)`.
 pub const WASM_EXPORT_SET_BOOK_SNAPSHOT: &str = "aeris_study_set_book_snapshot";
+/// Optional guest export receiving recent live trade prints (newest first, packed 4 `f64`s per
+/// trade: `time_ms`, `price`, `qty`, `side` where `+1.0` = Buy, `-1.0` = Sell, `0.0` = Unknown):
+/// `(ptr: u32, trade_count: u32)`.
+pub const WASM_EXPORT_SET_RECENT_TRADES: &str = "aeris_study_set_recent_trades";
 /// Optional guest export receiving aligned per-bar Open Interest (`open`, `high`, `low`, `close`):
 /// `(ptr: u32, bar_count: u32)`.
 pub const WASM_EXPORT_SET_OPEN_INTEREST: &str = "aeris_study_set_open_interest";
@@ -159,6 +163,8 @@ pub const MAX_WASM_LTF_SERIES: usize = 2;
 pub const MAX_WASM_SESSIONS: usize = 8;
 /// Maximum order-book depth levels passed per side across the WASM boundary.
 pub const MAX_WASM_BOOK_LEVELS: usize = 32;
+/// Maximum recent live trade prints passed across the WASM boundary (newest first).
+pub const MAX_WASM_RECENT_TRADES: usize = 256;
 
 const META_FLAG_REALTIME: u32 = 1 << 0;
 const META_FLAG_CONFIRMED_BAR: u32 = 1 << 1;
@@ -384,6 +390,8 @@ pub struct WasmExecutionExtras {
     pub syminfo_ext: Option<WasmExtendedSyminfo>,
     pub sessions: Vec<StudySession>,
     pub book_snapshot: Option<WasmBookSnapshot>,
+    /// Recent live trade prints packed newest-first (`[time_ms, price, qty, side]`, stride 4).
+    pub recent_trades: Option<Vec<f64>>,
     pub open_interest: Option<WasmOpenInterestColumns>,
     pub strategy_config: Option<crate::strategy::StrategyConfig>,
 }
@@ -1832,13 +1840,14 @@ impl CompiledWasmStudy {
                     columnar.price_scale,
                     spec.timezone_override.as_deref(),
                 );
-                let order_flow = spec.include_order_flow.then(|| {
-                    aggregate_order_flow_columns(
-                        &columnar,
-                        live_primary
-                            .and_then(aeris_market_runtime::study::StudyLiveMarketData::trades),
-                    )
-                });
+                let live_trades =
+                    live_primary.and_then(aeris_market_runtime::study::StudyLiveMarketData::trades);
+                let order_flow = spec
+                    .include_order_flow
+                    .then(|| aggregate_order_flow_columns(&columnar, live_trades));
+                let recent_trades = spec
+                    .include_order_flow
+                    .then(|| build_recent_trades_snapshot(live_trades));
                 let book_snapshot = spec
                     .include_quotes_depth
                     .then(|| build_book_snapshot(live_primary.as_ref()));
@@ -1873,6 +1882,7 @@ impl CompiledWasmStudy {
                     syminfo_ext: Some(syminfo_ext),
                     sessions: spec.sessions.clone(),
                     book_snapshot,
+                    recent_trades,
                     open_interest,
                     strategy_config: Some(spec.strategy_config),
                 };
@@ -2665,6 +2675,45 @@ fn build_extended_syminfo(
     }
 }
 
+/// Packs up to [`MAX_WASM_RECENT_TRADES`] newest live trade prints into a flat stride-4 `f64`
+/// buffer (`[time_ms, price, qty, side]`, newest print at index `0`) for `super::tape::*`.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn build_recent_trades_snapshot(trades: Option<crate::StudyTradeWindow<'_>>) -> Vec<f64> {
+    let Some(window) = trades else {
+        return Vec::new();
+    };
+    let p_scale = window.price_scale();
+    let q_scale = window.quantity_scale();
+    let total = window.len();
+    let skip = total.saturating_sub(MAX_WASM_RECENT_TRADES);
+    let mut collected: Vec<(f64, f64, f64, f64)> =
+        Vec::with_capacity(total.saturating_sub(skip).min(MAX_WASM_RECENT_TRADES));
+    for sample in window.iter().skip(skip) {
+        let (Some(price), Some(qty)) = (
+            fixed_point_to_f64(sample.price, p_scale),
+            fixed_point_to_f64(sample.quantity, q_scale),
+        ) else {
+            continue;
+        };
+        let time_ms = (sample.observed_unix_nanos / 1_000_000) as f64;
+        let side = match sample.aggressor {
+            AggressorSide::Buy => 1.0,
+            AggressorSide::Sell => -1.0,
+            AggressorSide::Unknown => 0.0,
+        };
+        collected.push((time_ms, price, qty, side));
+    }
+    let mut packed = Vec::with_capacity(collected.len() * 4);
+    for (time_ms, price, qty, side) in collected.into_iter().rev() {
+        packed.push(time_ms);
+        packed.push(price);
+        packed.push(qty);
+        packed.push(side);
+    }
+    packed
+}
+
 fn build_book_snapshot(live: Option<&crate::StudyLiveMarketData<'_>>) -> WasmBookSnapshot {
     let Some(live) = live else {
         return WasmBookSnapshot::default();
@@ -3158,6 +3207,35 @@ fn apply_wasm_extras(
                     level_count_u32,
                 ),
             )
+            .map_err(|err| classify_wasmi_error(&err, false))?;
+    }
+
+    // 6b. Live Recent Trade Prints (Time & Sales tape)
+    if let Some(trades) = &extras.recent_trades
+        && let Ok(set_trades_fn) =
+            instance.get_typed_func::<(u32, u32), ()>(&*store, WASM_EXPORT_SET_RECENT_TRADES)
+    {
+        let trade_count = (trades.len() / 4).min(MAX_WASM_RECENT_TRADES);
+        let (trades_ptr, trade_count_u32) = if trade_count > 0 {
+            let mut raw = Vec::with_capacity(trade_count * 4 * size_of::<f64>());
+            for &val in trades.iter().take(trade_count * 4) {
+                raw.extend_from_slice(&val.to_le_bytes());
+            }
+            let ptr = alloc_guest(
+                store,
+                alloc_fn,
+                u32::try_from(raw.len()).unwrap_or(0),
+                raw.len(),
+            )?;
+            memory
+                .write(&mut *store, ptr as usize, &raw)
+                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+            (ptr, u32::try_from(trade_count).unwrap_or(0))
+        } else {
+            (0, 0)
+        };
+        set_trades_fn
+            .call(&mut *store, (trades_ptr, trade_count_u32))
             .map_err(|err| classify_wasmi_error(&err, false))?;
     }
 

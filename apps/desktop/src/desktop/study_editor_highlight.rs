@@ -322,6 +322,12 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
         doc: "Live L2 order-book depth metrics (requires // @require: depth)",
     },
     StudyCompletion {
+        trigger: "tape::",
+        insert: "super::tape::price(0)",
+        signature: "tape::{len, time_hms, price, qty, side, is_buy, is_sell}",
+        doc: "Live recent trade prints newest-first (requires // @require: trades)",
+    },
+    StudyCompletion {
         trigger: "oi::",
         insert: "super::oi::open_interest(i)",
         signature: "oi::{open_interest, change}",
@@ -689,6 +695,7 @@ fn is_rust_type(word: &str) -> bool {
             | "time_ctx"
             | "quote"
             | "book"
+            | "tape"
             | "oi"
     )
 }

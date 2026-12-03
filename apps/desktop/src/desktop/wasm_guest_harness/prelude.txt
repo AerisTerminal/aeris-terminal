@@ -52,6 +52,7 @@ static ORDER_FLOW_EXT_DATA: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 static ORDER_FLOW_EXT_LEN: AtomicU32 = AtomicU32::new(0);
 static BOOK_BBO: [AtomicU64; 4] = [const { AtomicU64::new(f64::NAN.to_bits()) }; 4];
 static BOOK_LEVELS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static RECENT_TRADES: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 static OI_DATA: Mutex<Vec<f64>> = Mutex::new(Vec::new());
 static OI_LEN: AtomicU32 = AtomicU32::new(0);
 static LIQ_NAMES: Mutex<[String; 8]> = Mutex::new([const { String::new() }; 8]);
@@ -711,6 +712,84 @@ pub mod of {
             out.push(acc);
         }
         out
+    }
+}
+
+/// Live recent trade prints (`super::tape::*`, requires `// @require: trades` or `// @require: order_flow`).
+///
+/// Index `0` is the newest trade print (up to 256 recent trades).
+#[allow(dead_code)]
+pub mod tape {
+    use super::*;
+
+    pub fn len() -> usize {
+        RECENT_TRADES.lock().ok().map_or(0, |v| v.len() / 4)
+    }
+
+    pub fn is_empty() -> bool {
+        len() == 0
+    }
+
+    pub fn time_ms(index: usize) -> i64 {
+        RECENT_TRADES
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4).copied())
+            .filter(|t| t.is_finite())
+            .map_or(0, |t| t as i64)
+    }
+
+    /// Returns UTC `(hour, minute, second)` for trade `index`.
+    pub fn time_hms(index: usize) -> (u8, u8, u8) {
+        let secs = time_ms(index).div_euclid(1_000).rem_euclid(86_400);
+        let h = (secs / 3_600) as u8;
+        let m = ((secs % 3_600) / 60) as u8;
+        let s = (secs % 60) as u8;
+        (h, m, s)
+    }
+
+    /// Returns UTC `(hour, minute, second, millisecond)` for trade `index`.
+    pub fn time_hms_ms(index: usize) -> (u8, u8, u8, u16) {
+        let ms_total = time_ms(index);
+        let ms = ms_total.rem_euclid(1_000) as u16;
+        let secs = ms_total.div_euclid(1_000).rem_euclid(86_400);
+        let h = (secs / 3_600) as u8;
+        let m = ((secs % 3_600) / 60) as u8;
+        let s = (secs % 60) as u8;
+        (h, m, s, ms)
+    }
+
+    pub fn price(index: usize) -> f64 {
+        RECENT_TRADES
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4 + 1).copied())
+            .unwrap_or(f64::NAN)
+    }
+
+    pub fn qty(index: usize) -> f64 {
+        RECENT_TRADES
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4 + 2).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Aggressor direction: `+1.0` = aggressive buy, `-1.0` = aggressive sell, `0.0` = unknown.
+    pub fn side(index: usize) -> f64 {
+        RECENT_TRADES
+            .lock()
+            .ok()
+            .and_then(|v| v.get(index * 4 + 3).copied())
+            .unwrap_or(0.0)
+    }
+
+    pub fn is_buy(index: usize) -> bool {
+        side(index) > 0.0
+    }
+
+    pub fn is_sell(index: usize) -> bool {
+        side(index) < 0.0
     }
 }
 
@@ -4223,6 +4302,18 @@ pub extern "C" fn aeris_study_set_book_snapshot(
         if levels_ptr != 0 && cnt > 0 {
             let slice = unsafe { std::slice::from_raw_parts(levels_ptr as usize as *const f64, cnt * 4) };
             lvls.extend_from_slice(slice);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_recent_trades(ptr: u32, trade_count: u32) {
+    let cnt = (trade_count as usize).min(256);
+    if let Ok(mut trades) = RECENT_TRADES.lock() {
+        trades.clear();
+        if ptr != 0 && cnt > 0 {
+            let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const f64, cnt * 4) };
+            trades.extend_from_slice(slice);
         }
     }
 }

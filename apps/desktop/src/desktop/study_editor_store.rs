@@ -1258,7 +1258,19 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
                     if let Some(tooltip) = tooltip_raw.filter(|t| !t.is_empty()) {
                         b = b.description(tooltip);
                     }
-                    inputs.push(b.build());
+                    let built = b.build();
+                    if let Err(err) = StudySettings::defaults(std::slice::from_ref(&built)) {
+                        diagnostics.push(StudyDiagnostic {
+                            severity: StudyDiagnosticSeverity::Error,
+                            line: line_no,
+                            column: 1,
+                            code: Some("AERIS_INPUT_DEFAULT".to_string()),
+                            message: format!(
+                                "invalid default `{default_raw}` for `@input: {id}` ({err}; check min/max/step or options)"
+                            ),
+                        });
+                    }
+                    inputs.push(built);
                 }
             }
         } else if lower.starts_with("@output:") && outputs.len() < 32 {
@@ -3317,7 +3329,36 @@ pub(crate) fn run_offline_preview_check(
                 is_new_bar: false,
                 symbol: "PREVIEW".to_string(),
             };
+            let preview_recent_trades = spec.requires_order_flow.then(|| {
+                let n = fixture.bars.len();
+                let count = n.min(32);
+                let mut packed = Vec::with_capacity(count * 4);
+                for offset in 0..count {
+                    let idx = n - 1 - offset;
+                    let ts_ms = (fixture.bars.timestamps_unix_nanos[idx] / 1_000_000) as f64;
+                    let px = aeris_study_sdk::fixed_point_to_f64(
+                        fixture.bars.close[idx],
+                        fixture.bars.price_scale,
+                    )
+                    .unwrap_or(100.0);
+                    let qty = aeris_study_sdk::fixed_point_to_f64(
+                        fixture.bars.volume[idx],
+                        fixture.bars.quantity_scale,
+                    )
+                    .unwrap_or(1.0)
+                    .max(1.0)
+                        / 10.0;
+                    let side = if fixture.bars.close[idx] >= fixture.bars.open[idx] {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    packed.extend_from_slice(&[ts_ms, px, qty, side]);
+                }
+                packed
+            });
             let preview_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+                recent_trades: preview_recent_trades,
                 strategy_config: Some(spec.strategy_config),
                 ..Default::default()
             };
@@ -5931,5 +5972,108 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             res.scene_bytes.starts_with(&[30, 2, 18]),
             "first object must emit OP_ANCHOR_PREFIX(RightEdgePx) + OP_BOX_V2"
         );
+    }
+
+    #[test]
+    fn live_tape_time_and_sales_script_and_input_step_validation_work_end_to_end() {
+        // 1. Unaligned default/min/step must be caught immediately by editor diagnostics.
+        let bad_input_src = r#"//@version=2
+// @input: w | int | 58 | Width | min=20 | max=220 | step=4
+indicator!(title = "Bad Step", overlay = true);
+pub fn run(_ctx: &mut super::Ctx<'_>) {}
+"#;
+        let (_, bad_diags) = parse_study_source_spec_with_diagnostics(bad_input_src, "Bad");
+        assert!(
+            bad_diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("AERIS_INPUT_DEFAULT")),
+            "expected AERIS_INPUT_DEFAULT diagnostic, got {bad_diags:?}"
+        );
+
+        // 2. Time & Sales on Chart v2 script using `super::tape::*` compiles, validates, and renders.
+        let tns_src = r#"//@version=2
+// @require: trades
+// @input: position | choice | Top Right | Position | options=Top Right,Middle Right,Bottom Right,Top Left,Middle Left,Bottom Left | group=Layout
+// @input: rows | int | 16 | Rows | min=5 | max=45 | step=1 | group=Layout
+// @input: min_size | float | 0.0 | Min Size Filter | min=0.0 | max=100000.0 | step=0.1 | group=Filters
+// @input: big_size | float | 5.0 | Large Print Threshold | min=0.1 | max=100000.0 | step=0.1 | group=Filters
+// @input: decimals | int | 2 | Price Decimals | min=0 | max=6 | step=1 | group=Display
+indicator!(title = "Time & Sales", shorttitle = "T&S", overlay = true);
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let pos_name = ctx.str("position", "Top Right");
+    let pos = match pos_name.as_str() {
+        "Middle Right" => super::TABLE_MIDDLE_RIGHT,
+        "Bottom Right" => super::TABLE_BOTTOM_RIGHT,
+        "Top Left" => super::TABLE_TOP_LEFT,
+        "Middle Left" => super::TABLE_MIDDLE_LEFT,
+        "Bottom Left" => super::TABLE_BOTTOM_LEFT,
+        _ => super::TABLE_TOP_RIGHT,
+    };
+    let max_rows = ctx.int("rows", 16).clamp(5, 45) as usize;
+    let min_size = ctx.float("min_size", 0.0).max(0.0);
+    let big_size = ctx.float("big_size", 5.0).max(0.0);
+    let decimals = ctx.int("decimals", 2).clamp(0, 6) as usize;
+
+    let total_prints = super::tape::len();
+    let mut shown: Vec<usize> = Vec::with_capacity(max_rows);
+    for i in 0..total_prints {
+        if super::tape::qty(i) >= min_size {
+            shown.push(i);
+            if shown.len() >= max_rows {
+                break;
+            }
+        }
+    }
+
+    let table_rows = (shown.len().max(1) + 2) as u16;
+    let mut tbl = super::Table::new(pos, 3, table_rows);
+    tbl.header(0, "TIME");
+    tbl.header(1, "PRICE");
+    tbl.header(2, "SIZE");
+
+    for (r, &idx) in shown.iter().enumerate() {
+        let (h, m, s) = super::tape::time_hms(idx);
+        let px = super::tape::price(idx);
+        let qty = super::tape::qty(idx);
+        let is_buy = super::tape::is_buy(idx);
+        let is_big = qty >= big_size;
+        let fg = if is_buy {
+            super::Color::rgb(34, 197, 94)
+        } else {
+            super::Color::rgb(248, 113, 113)
+        };
+        let bg = if is_big {
+            if is_buy {
+                super::Color::rgba(34, 197, 94, 70)
+            } else {
+                super::Color::rgba(239, 68, 68, 70)
+            }
+        } else {
+            super::Color::rgba(15, 23, 42, 215)
+        };
+        let row = (r + 1) as u16;
+        let time_txt = format!("{h:02}:{m:02}:{s:02}");
+        let px_txt = format!("{px:.decimals$}");
+        let qty_txt = format!("{qty:.2}");
+        tbl.cell_styled(0, row, &time_txt, super::Color::rgb(148, 163, 184), bg, super::ALIGN_LEFT, super::SIZE_TINY, is_big, 1, 1);
+        tbl.cell_styled(1, row, &px_txt, fg, bg, super::ALIGN_RIGHT, super::SIZE_TINY, is_big, 1, 1);
+        tbl.cell_styled(2, row, &qty_txt, fg, bg, super::ALIGN_RIGHT, super::SIZE_TINY, is_big, 1, 1);
+    }
+}
+"#;
+        let (spec, diags) = parse_study_source_spec_with_diagnostics(tns_src, "T&S");
+        assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
+        assert!(spec.requires_order_flow);
+        assert!(StudySettings::defaults(&spec.inputs).is_ok());
+
+        let (preview_diags, _summary, telemetry) =
+            run_offline_preview_check(tns_src, PreviewFixturePreset::Uptrend);
+        assert!(
+            preview_diags.is_empty(),
+            "unexpected preview diagnostics: {preview_diags:?}"
+        );
+        let telemetry = telemetry.expect("telemetry present");
+        assert_eq!(telemetry.scene_object_count, 1); // 1 Time & Sales Table HUD
     }
 }
