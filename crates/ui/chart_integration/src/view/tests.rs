@@ -3791,6 +3791,59 @@ fn custom_market_and_crosshair_colors_stay_pinned_across_theme_switches() {
 }
 
 #[test]
+fn custom_canvas_background_adapts_overlay_theme_and_theme_following_chart_colors() {
+    let dark = AerisTheme::dark();
+    let light = AerisTheme::light();
+    let light_defaults = PresetPalette::for_platform(&light).defaults().clone();
+    let dark_defaults = PresetPalette::for_platform(&dark).defaults().clone();
+
+    // Dark platform with a light custom chart canvas: legends, toggle, trade bar, and
+    // theme-following canvas text/grid/crosshair adapt to Light contrast.
+    let mut chart = AerisChartView::empty_with_theme(dark);
+    assert_eq!(chart.canvas_overlay_theme(), dark);
+
+    let mut white_canvas = chart.appearance_settings();
+    white_canvas.background_color = custom_color("#FFFFFF");
+    assert!(chart.set_canvas_appearance_settings(&white_canvas));
+    assert_eq!(chart.canvas_overlay_theme(), light);
+    let options = chart.engine.options.get();
+    assert_eq!(options.layout.background.color, "#FFFFFF");
+    assert_eq!(options.layout.text_color, light_defaults.text);
+    assert_eq!(options.crosshair.vert_line.color, light_defaults.crosshair);
+    assert_eq!(
+        legend::legend_palette(&chart.canvas_overlay_theme()).text,
+        gpui_theme_color(light.colors.text_default)
+    );
+    assert_eq!(
+        legend::legend_palette(&chart.canvas_overlay_theme()).surface,
+        gpui_theme_color(light.colors.surface)
+    );
+
+    // Resetting appearance returns on-canvas chrome to the dark platform theme.
+    chart.reset_appearance_settings();
+    assert_eq!(chart.canvas_overlay_theme(), dark);
+    assert_eq!(
+        chart.engine.options.get().layout.text_color,
+        dark_defaults.text
+    );
+
+    // Light platform with a dark custom chart canvas adapts on-canvas overlays to Dark.
+    let mut light_chart = AerisChartView::empty_with_theme(light);
+    let mut dark_canvas = light_chart.appearance_settings();
+    dark_canvas.background_color = custom_color("#0B1220");
+    assert!(light_chart.set_canvas_appearance_settings(&dark_canvas));
+    assert_eq!(light_chart.canvas_overlay_theme(), dark);
+    assert_eq!(
+        light_chart.engine.options.get().layout.background.color,
+        "#0B1220"
+    );
+    assert_eq!(
+        light_chart.engine.options.get().layout.text_color,
+        dark_defaults.text
+    );
+}
+
+#[test]
 fn canonical_crosshair_color_tracks_aeris_theme() {
     let mut chart = AerisChartView::empty_with_theme(AerisTheme::light());
     let light = chart.theme_defaults().crosshair;
@@ -4117,6 +4170,7 @@ fn volume_binding(chart: &AerisChartView) -> aeris_charts_engine::IndicatorBindi
 #[test]
 fn volume_settings_rebuild_the_engine_indicator_and_keep_its_legend_state() {
     let mut chart = interactive_chart();
+    let price_panes = chart.engine.panes.len();
     assert!(!chart.set_volume_settings(VolumeSettings::default()));
     let defaults = chart
         .add_indicator(ChartIndicator::Volume)
@@ -4128,9 +4182,9 @@ fn volume_settings_rebuild_the_engine_indicator_and_keep_its_legend_state() {
     );
     assert_eq!(
         chart.engine.indicator_binding_pane(defaults[0]),
-        Some(IndicatorPane::Source)
+        Some(IndicatorPane::Separate)
     );
-    let price_panes = chart.engine.panes.len();
+    assert_eq!(chart.engine.panes.len(), price_panes + 1);
 
     let settings = custom_volume_settings();
     assert!(chart.set_legend_item_visible(LegendItem::Volume, false));
@@ -4185,10 +4239,10 @@ fn volume_settings_rebuild_the_engine_indicator_and_keep_its_legend_state() {
 #[test]
 fn volume_settings_restore_with_the_chart_and_release_their_own_pane() {
     let mut chart = interactive_chart();
+    let price_panes = chart.engine.panes.len();
     chart
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is created");
-    let price_panes = chart.engine.panes.len();
     let settings = custom_volume_settings();
     assert!(chart.set_volume_settings(settings.clone()));
 
@@ -4251,11 +4305,8 @@ fn volume_in_its_own_pane_keeps_its_height_when_settings_change_after_a_resize()
     chart
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is created");
-    let mut settings = VolumeSettings {
-        placement: VolumePlacement::OwnPane,
-        ..VolumeSettings::default()
-    };
-    assert!(chart.set_volume_settings(settings.clone()));
+    let mut settings = VolumeSettings::default();
+    assert_eq!(settings.placement, VolumePlacement::OwnPane);
     let layout = |chart: &mut AerisChartView| {
         chart
             .engine
@@ -4286,15 +4337,10 @@ fn a_resized_volume_pane_keeps_its_height_on_a_rebuilt_chart() {
             .engine
             .recompute_layout_with_measure(true, |_, _| 48.0, |_, _| 48.0);
     };
-    let own_pane = VolumeSettings {
-        placement: VolumePlacement::OwnPane,
-        ..VolumeSettings::default()
-    };
     let mut chart = interactive_chart();
     chart
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is created");
-    assert!(chart.set_volume_settings(own_pane.clone()));
     layout(&mut chart);
     assert_eq!(chart.engine.panes.len(), 2);
     let default_height = chart.engine.panes[1].height;
@@ -4325,7 +4371,6 @@ fn a_resized_volume_pane_keeps_its_height_on_a_rebuilt_chart() {
     rebuilt
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is created");
-    assert!(rebuilt.set_volume_settings(own_pane));
     rebuilt.restore_pane_heights(&heights);
     layout(&mut rebuilt);
     let restored = rebuilt.engine.panes[1].height / rebuilt.engine.panes[0].height;
@@ -4562,7 +4607,13 @@ fn resetting_chart_settings_preserves_mixed_volume_column_colors() {
     chart.engine.fit_content();
 
     let volume_colors = |chart: &mut AerisChartView| {
-        chart.engine.build_frame().panes[0]
+        let frame = chart.engine.build_frame();
+        assert_eq!(
+            frame.panes.len(),
+            2,
+            "volume defaults to its own separate pane"
+        );
+        frame.panes[1]
             .main
             .iter()
             .filter_map(|primitive| match primitive {

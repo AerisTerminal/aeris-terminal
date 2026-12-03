@@ -4391,9 +4391,7 @@ fn assert_chart_presentation(
 
 #[gpui::test]
 fn pane_harness_interval_switch_keeps_the_chosen_separate_pane_height(cx: &mut TestAppContext) {
-    use aeris_chart_integration::{
-        ChartPaneContent, ChartPaneHeight, VolumePlacement, VolumeSettings,
-    };
+    use aeris_chart_integration::{ChartPaneContent, ChartPaneHeight};
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
@@ -4405,10 +4403,6 @@ fn pane_harness_interval_switch_keeps_the_chosen_separate_pane_height(cx: &mut T
         assert!(pane.add_indicator(ChartIndicator::Volume, cx));
         let chart = pane.chart.as_ref().expect("original chart").clone();
         chart.update(cx, |chart, _| {
-            assert!(chart.set_volume_settings(VolumeSettings {
-                placement: VolumePlacement::OwnPane,
-                ..VolumeSettings::default()
-            }));
             chart.restore_pane_heights(&chosen);
         });
         assert!(pane.select_interval(ChartInterval::Minute5, cx));

@@ -748,9 +748,9 @@ pub enum VolumeAverageKind {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum VolumePlacement {
     /// Along the bottom of the price pane, without a scale of their own.
-    #[default]
     PricePane,
     /// In a pane of their own below the price pane.
+    #[default]
     OwnPane,
 }
 
@@ -1549,13 +1549,15 @@ impl AerisChartView {
     /// parsing.
     pub fn set_theme(&mut self, theme: AerisTheme) {
         let time_labels = TimeAxisLabels::of(&self.engine);
-        if (self.platform.preset, self.platform.mode) != (theme.preset, theme.mode) {
-            // Re-registering issues fresh raster keys, so it happens only on a real change.
-            register_drawing_stamps(&mut self.engine, &theme);
-        }
+        let prev_canvas = self.canvas_overlay_theme();
         self.platform = theme;
         self.palette = PresetPalette::for_platform(&theme);
-        self.engine.set_theme(chart_theme(theme.mode));
+        let next_canvas = self.canvas_overlay_theme();
+        if (prev_canvas.preset, prev_canvas.mode) != (next_canvas.preset, next_canvas.mode) {
+            // Re-registering issues fresh raster keys, so it happens only on a real change.
+            register_drawing_stamps(&mut self.engine, &next_canvas);
+        }
+        self.engine.set_theme(chart_theme(next_canvas.mode));
         // Preset colors are pinned to the theme, so they follow a switch.
         self.sync_painted_appearance();
         apply_platform_chrome_contract(&mut self.engine, time_labels);
@@ -2097,16 +2099,55 @@ impl AerisChartView {
         }
     }
 
+    /// The [`AerisTheme`] for overlays painted directly on this chart's canvas
+    /// (legends, collapse toggle, trade bar, symbol mark). Adapts Light/Dark mode
+    /// to custom chart canvas backgrounds by RGBA relative luminance while keeping
+    /// the surrounding terminal chrome on the platform theme.
+    #[must_use]
+    pub fn canvas_overlay_theme(&self) -> AerisTheme {
+        let background = self.appearance_intent.as_ref().map_or(
+            &aeris_charts_engine::AppearanceColor::Theme,
+            |intent| &intent.background_color,
+        );
+        canvas_overlay_theme(&self.platform, background)
+    }
+
+    fn canvas_palette(&self, intent: &ChartAppearanceSettings) -> PresetPalette {
+        let canvas_theme = canvas_overlay_theme(&self.platform, &intent.background_color);
+        if (canvas_theme.preset, canvas_theme.mode) == (self.platform.preset, self.platform.mode) {
+            self.palette.clone()
+        } else {
+            PresetPalette::for_platform(&canvas_theme)
+        }
+    }
+
     fn apply_canvas_appearance_settings(&mut self, appearance: &ChartAppearanceSettings) -> bool {
         let before = self.appearance_settings();
+        let prev_canvas = self.canvas_overlay_theme();
         let intent = with_canvas_of(before.clone(), appearance);
-        self.engine
-            .apply_financial_canvas_appearance(&self.painted_appearance(&intent));
-        self.appearance_intent = Some(intent);
-        // A canvas edit rewrites the price-axis text, so the axis colors follow it.
-        self.apply_platform_chart_colors();
+        let next_canvas = canvas_overlay_theme(&self.platform, &intent.background_color);
+        let canvas_mode_changed =
+            (prev_canvas.preset, prev_canvas.mode) != (next_canvas.preset, next_canvas.mode);
+        let painted = self.painted_appearance(&intent);
+        if canvas_mode_changed {
+            let time_labels = TimeAxisLabels::of(&self.engine);
+            register_drawing_stamps(&mut self.engine, &next_canvas);
+            self.engine.set_theme(chart_theme(next_canvas.mode));
+            self.engine.apply_financial_canvas_appearance(&painted);
+            self.engine.apply_financial_series_appearance(0, &painted);
+            self.appearance_intent = Some(intent);
+            self.apply_platform_chart_colors();
+            apply_platform_chrome_contract(&mut self.engine, time_labels);
+            self.sync_big_trades_options();
+            self.redraw_session_profiles();
+        } else {
+            self.engine.apply_financial_canvas_appearance(&painted);
+            self.appearance_intent = Some(intent);
+            // A canvas edit rewrites the price-axis text, so the axis colors follow it.
+            self.apply_platform_chart_colors();
+        }
         let changed = before != self.appearance_settings();
-        if changed {
+        if changed || canvas_mode_changed {
             self.invalidate_series_frame();
         }
         changed
@@ -2126,10 +2167,10 @@ impl AerisChartView {
     }
 
     /// What Aeris Charts paints for the user's `intent`: theme-following colors pinned to
-    /// the preset palette. A hollow chart type is engine-owned (`CandleBody`) and derives
-    /// nothing here.
+    /// the canvas-adaptive preset palette. A hollow chart type is engine-owned (`CandleBody`)
+    /// and derives nothing here.
     fn painted_appearance(&self, intent: &ChartAppearanceSettings) -> ChartAppearanceSettings {
-        self.palette.pin(intent)
+        self.canvas_palette(intent).pin(intent)
     }
 
     /// Paints the user's appearance with its theme-following colors pinned to the current
@@ -2150,8 +2191,10 @@ impl AerisChartView {
     /// layout colors and the axis colors. Aeris Charts resets them on every theme switch and
     /// canvas edit, so each of those repaints them.
     fn apply_platform_chart_colors(&mut self) {
-        let defaults = self.theme_defaults();
-        let text = effective_color(&self.appearance_settings().text_color, &defaults.text);
+        let intent = self.appearance_settings();
+        let palette = self.canvas_palette(&intent);
+        let defaults = palette.defaults();
+        let text = effective_color(&intent.text_color, &defaults.text);
         let border = effective_color(&self.axis_appearance.border_color, &defaults.axis_border);
         let axis_text = effective_color(&self.axis_appearance.text_color, &text);
         let border_visible = self.axis_appearance.border_visible;
@@ -2165,7 +2208,7 @@ impl AerisChartView {
             "rightPriceScale": price_scale,
             "timeScale": { "borderColor": border, "borderVisible": border_visible },
         });
-        patch["layout"] = self.palette.layout_patch();
+        patch["layout"] = palette.layout_patch();
         if let Err(error) = self.engine.apply_options(&patch.to_string()) {
             diagnostic!("Aeris Charts rejected the platform chart colors: {error}");
         }
@@ -2177,9 +2220,14 @@ impl AerisChartView {
     pub fn reset_appearance_settings(&mut self) {
         let volume_visible = self.volume_visible();
         let time_labels = TimeAxisLabels::of(&self.engine);
+        let prev_canvas = self.canvas_overlay_theme();
         self.engine.reset_style_to_defaults();
         self.appearance_intent = None;
         self.axis_appearance = ChartAxisAppearance::default();
+        if (prev_canvas.preset, prev_canvas.mode) != (self.platform.preset, self.platform.mode) {
+            register_drawing_stamps(&mut self.engine, &self.platform);
+            self.engine.set_theme(chart_theme(self.platform.mode));
+        }
         self.sync_painted_appearance();
         apply_platform_chrome_contract(&mut self.engine, time_labels);
         self.engine
@@ -2838,12 +2886,13 @@ impl Render for AerisChartView {
             .focus_handle
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
+        let canvas_theme = self.canvas_overlay_theme();
         let legends = chart_legend_layers(
             &entity,
             &self.legend_presentation(),
             &self.legend_panes,
             self.active_legend_item,
-            &self.platform,
+            &canvas_theme,
             self.asset_loading.is_present(),
             LegendHostContent {
                 accessory: self.legend_accessory.as_ref(),
@@ -2957,7 +3006,7 @@ mod palette;
 pub use palette::{ChartAxisAppearance, ChartThemeDefaults};
 mod pane_heights;
 mod price_axis_menu;
-use palette::{PresetPalette, chart_theme, effective_color};
+use palette::{PresetPalette, canvas_overlay_theme, chart_theme, effective_color};
 pub use pane_heights::{ChartPaneContent, ChartPaneHeight};
 use price_axis_menu::price_format_min_move;
 pub use price_axis_menu::{PriceAxisMenuAction, PriceAxisMenuState};

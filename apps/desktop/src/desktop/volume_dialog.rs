@@ -6,11 +6,11 @@ use super::*;
 use aeris_localization::{Text, common, panels, tr};
 
 const PLACEMENT_CHOICES: [(Text, VolumePlacement); 2] = [
+    (panels::VOLUME_PLACEMENT_OWN_PANE, VolumePlacement::OwnPane),
     (
         panels::VOLUME_PLACEMENT_PRICE_PANE,
         VolumePlacement::PricePane,
     ),
-    (panels::VOLUME_PLACEMENT_OWN_PANE, VolumePlacement::OwnPane),
 ];
 
 const AVERAGE_KIND_CHOICES: [(Text, VolumeAverageKind); 2] = [

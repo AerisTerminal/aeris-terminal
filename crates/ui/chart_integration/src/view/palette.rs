@@ -5,7 +5,58 @@
 use super::export::chart_color;
 use super::{ChartAppearanceSettings, chart_color_hex};
 use aeris_charts_engine::{AppearanceColor, ChartTheme};
+use aeris_charts_render::color::Color;
 use aeris_design_system::{AerisTheme, ThemeColor, ThemeMode};
+
+/// WCAG 2.1 relative-luminance crossover (`sqrt(1.05 * 0.05) - 0.05 ~= 0.179`)
+/// where dark ink (`#000000`) and light ink (`#FFFFFF`) achieve equal contrast.
+const LIGHT_CANVAS_LUMINANCE_THRESHOLD: f32 = 0.179;
+
+/// Resolves the [`AerisTheme`] for elements painted directly on the chart canvas
+/// (symbol and indicator legends, collapse toggle, on-chart trade bar, symbol mark,
+/// exported legend text, and theme-following axis/grid/crosshair colors).
+///
+/// When the chart canvas background is customized (for example a white canvas inside
+/// a Dark terminal), its effective RGBA composited over the platform surface picks
+/// [`ThemeMode::Light`] or [`ThemeMode::Dark`] under the active platform preset so
+/// on-canvas chrome keeps full legibility. When the background follows the theme,
+/// the platform theme is returned unchanged.
+pub(super) fn canvas_overlay_theme(
+    platform: &AerisTheme,
+    background: &AppearanceColor,
+) -> AerisTheme {
+    let AppearanceColor::Custom(css_color) = background else {
+        return *platform;
+    };
+    let Some(parsed) = Color::parse_css(css_color) else {
+        return *platform;
+    };
+    let alpha = f32::from(parsed.a()) / 255.0;
+    let backdrop = platform.colors.surface;
+    let composite = |fg: u8, bg: f32| (f32::from(fg) / 255.0) * alpha + bg * (1.0 - alpha);
+    let r = composite(parsed.r(), backdrop.red());
+    let g = composite(parsed.g(), backdrop.green());
+    let b = composite(parsed.b(), backdrop.blue());
+    let mode = if relative_luminance(r, g, b) > LIGHT_CANVAS_LUMINANCE_THRESHOLD {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    AerisTheme::resolve(platform.preset, mode)
+}
+
+fn srgb_to_linear(channel: f32) -> f32 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * srgb_to_linear(r) + 0.7152 * srgb_to_linear(g) + 0.0722 * srgb_to_linear(b)
+}
 
 /// The Aeris Charts theme for a platform color mode.
 pub(super) const fn chart_theme(mode: ThemeMode) -> ChartTheme {
@@ -167,5 +218,50 @@ mod tests {
             AppearanceColor::Custom(palette.defaults().bearish.clone())
         );
         assert_eq!(pinned.wick_up_color, AppearanceColor::Theme);
+    }
+
+    #[test]
+    fn canvas_overlay_theme_adapts_to_custom_background_rgba_luminance() {
+        let dark = AerisTheme::dark();
+        let light = AerisTheme::light();
+        let normal_dark = AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Dark);
+
+        assert_eq!(
+            canvas_overlay_theme(&dark, &AppearanceColor::Theme),
+            dark,
+            "theme-following canvas keeps the platform theme unchanged"
+        );
+        assert_eq!(
+            canvas_overlay_theme(&dark, &AppearanceColor::Custom("#FFFFFF".into())),
+            light,
+            "white canvas inside a dark platform switches on-canvas overlays to light mode"
+        );
+        assert_eq!(
+            canvas_overlay_theme(&normal_dark, &AppearanceColor::Custom("#F8FAFC".into())),
+            AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Light),
+            "light custom canvas preserves the active platform preset"
+        );
+        assert_eq!(
+            canvas_overlay_theme(&light, &AppearanceColor::Custom("#0B1220".into())),
+            dark,
+            "dark custom canvas inside a light platform switches on-canvas overlays to dark mode"
+        );
+        // Translucent RGBA composites over the platform surface before luminance check.
+        assert_eq!(
+            canvas_overlay_theme(
+                &dark,
+                &AppearanceColor::Custom("rgba(255, 255, 255, 0.2)".into())
+            )
+            .mode,
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            canvas_overlay_theme(
+                &dark,
+                &AppearanceColor::Custom("rgba(255, 255, 255, 0.85)".into())
+            )
+            .mode,
+            ThemeMode::Light
+        );
     }
 }

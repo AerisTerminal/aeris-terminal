@@ -150,6 +150,10 @@ impl Render for ChartLegendSymbolMark {
             return div().into_any_element();
         };
         let state = surface.read(cx);
+        let theme = state
+            .chart
+            .as_ref()
+            .map_or(state.theme, |chart| chart.read(cx).canvas_overlay_theme());
         let logo = state
             .product
             .as_ref()
@@ -160,7 +164,7 @@ impl Render for ChartLegendSymbolMark {
                 logo,
                 px(LEGEND_SYMBOL_MARK_SIZE),
                 false,
-                &state.theme.colors,
+                &theme.colors,
             )
             .into_any_element(),
             None => div().into_any_element(),

@@ -299,7 +299,10 @@ impl Render for ChartTradeBar {
             return div().into_any_element();
         };
         let state = surface.read(cx);
-        let theme = state.theme;
+        let theme = state
+            .chart
+            .as_ref()
+            .map_or(state.theme, |chart| chart.read(cx).canvas_overlay_theme());
         let trading = &state.trading_pnl;
         let product = state.product.clone();
         let account = trading

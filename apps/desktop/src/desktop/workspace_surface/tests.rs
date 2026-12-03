@@ -1644,9 +1644,24 @@ fn volume_settings_round_trip_through_the_layout_and_reject_damaged_values() {
         "a default color stays theme-neutral"
     );
     assert_eq!(restored_volume_settings(&persisted), Some(settings));
+    let persisted_default = persisted_volume_settings(&VolumeSettings::default());
     assert_eq!(
-        restored_volume_settings(&persisted_volume_settings(&VolumeSettings::default())),
+        persisted_default.placement, 1,
+        "default volume persists explicitly as separate pane on the wire"
+    );
+    assert_eq!(
+        restored_volume_settings(&persisted_default),
         Some(VolumeSettings::default())
+    );
+    assert_eq!(
+        restored_volume_settings(&WorkspaceVolumeSettingsState {
+            placement: 0,
+            average_length: 20,
+            ..WorkspaceVolumeSettingsState::default()
+        })
+        .map(|volume| volume.placement),
+        Some(VolumePlacement::PricePane),
+        "saved layouts with wire placement 0 keep their price-pane placement"
     );
 
     for damaged in [

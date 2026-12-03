@@ -3022,7 +3022,7 @@ mod timeframe_input {
             surface.update(cx, |surface, cx| {
                 surface.set_volume_dialog_average_enabled(true, cx);
                 surface.set_volume_dialog_average_kind(VolumeAverageKind::Exponential, cx);
-                surface.set_volume_dialog_placement(VolumePlacement::OwnPane, cx);
+                surface.set_volume_dialog_placement(VolumePlacement::PricePane, cx);
                 surface.set_volume_dialog_color(VolumeColorTarget::Up, "#123456", cx);
                 surface.set_volume_dialog_color(VolumeColorTarget::Average, "#ff9800", cx);
                 surface.persistence.discard_dirty();
@@ -3038,7 +3038,7 @@ mod timeframe_input {
                 length: 50,
                 color: Some("#FF9800".to_string()),
             },
-            placement: VolumePlacement::OwnPane,
+            placement: VolumePlacement::PricePane,
         };
         assert_eq!(
             chart_volume(&surface, cx),
