@@ -2,5 +2,3 @@
 /.cache/
 /rithmic_proto_kit/
 /.cursor/
-.wrangler/
-workers/*/node_modules/

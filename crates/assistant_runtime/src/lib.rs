@@ -3,8 +3,7 @@
 //! **Status: Available in codebase, currently disabled & hidden in the desktop UI.**
 //! Desktop exposure is gated off via `ASSISTANT_FEATURE_ENABLED = false` in
 //! `apps/desktop/src/desktop/assistant_panel.rs` (sidebar entry removed, panel and
-//! prompt dispatch disabled) until a stronger model backend replaces Cloudflare
-//! Workers AI.
+//! prompt dispatch disabled) until a model backend is configured.
 //!
 //! Owns the AI gateway client, Cognito bearer-token authentication (via
 //! [`aeris_account_runtime::AccountService`]), bounded conversation turns, SSE

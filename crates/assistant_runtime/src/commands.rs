@@ -346,7 +346,7 @@ fn empty_object_schema() -> Value {
 /// Returns the complete, strictly non-trading tool catalog exposed to the model.
 ///
 /// Uses flat OpenAI-style JSON schemas (zero `$schema`, `$defs`, `$ref`, or `anyOf`)
-/// so Cloudflare Workers AI compiles tool grammars in milliseconds.
+/// for fast, portable structured tool calling across model providers.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn assistant_tool_definitions() -> Vec<ToolDefinition> {

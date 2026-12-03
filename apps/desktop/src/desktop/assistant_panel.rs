@@ -2,7 +2,7 @@
 //!
 //! **Status: Available in codebase, currently disabled & hidden in the desktop UI.**
 //! The sidebar rail entry and docked panel are gated off by [`ASSISTANT_FEATURE_ENABLED`]
-//! (`false`) until a stronger model backend replaces Cloudflare Workers AI.
+//! (`false`) until a model backend is configured.
 //!
 //! Styled strictly with `CSS.md` tokens and `native_ui` components. Owns only
 //! presentation state (transcript rows, input field, scroll handle, active
@@ -37,7 +37,7 @@ use std::time::Duration;
 /// The assistant runtime (`aeris_assistant_runtime`), typed non-trading executor,
 /// WASM Study Script compile loop, and GPUI panel remain available in the codebase,
 /// but the sidebar toggle and docked panel are intentionally hidden and disabled
-/// while evaluating a higher-capability model provider to replace Cloudflare Workers AI.
+/// until a model backend is configured.
 pub(super) const ASSISTANT_FEATURE_ENABLED: bool = false;
 
 pub(super) const ASSISTANT_PANEL_DEFAULT_WIDTH: f32 = 360.0;

@@ -1,4 +1,4 @@
-//! HTTPS SSE client for the Cloudflare Workers AI gateway.
+//! HTTPS SSE client for the Aeris AI gateway.
 
 use crate::protocol::{AssistantError, AssistantProfile, ChatMessage, ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
@@ -7,8 +7,8 @@ use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-/// Default deployed Cloudflare Workers AI gateway endpoint.
-pub const DEFAULT_GATEWAY_URL: &str = "https://aeris-ai-gateway.axiusflow.workers.dev";
+/// Default AI gateway endpoint (empty while the assistant backend is unconfigured).
+pub const DEFAULT_GATEWAY_URL: &str = "";
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_SSE_LINE_BYTES: usize = 64 * 1024;
@@ -78,7 +78,7 @@ struct WireMessage<'a> {
     name: Option<&'a str>,
 }
 
-/// Stateless HTTPS client targeting the Aeris Cloudflare AI gateway.
+/// Stateless HTTPS client targeting a configured Aeris AI gateway.
 #[derive(Clone)]
 pub struct GatewayClient {
     config: GatewayConfig,
@@ -102,11 +102,11 @@ impl GatewayClient {
         }
     }
 
-    /// Streams one chat/tool-calling turn from the Cloudflare Worker gateway.
+    /// Streams one chat/tool-calling turn from the configured AI gateway.
     ///
     /// # Errors
-    /// Returns an actionable, token-redacted error string on transport, auth,
-    /// rate-limit, or protocol failure.
+    /// Returns an actionable, token-redacted error string on missing configuration,
+    /// transport, auth, rate-limit, or protocol failure.
     pub fn stream_chat<F>(
         &self,
         bearer_token: &str,
@@ -120,7 +120,13 @@ impl GatewayClient {
     where
         F: FnMut(&str),
     {
-        let endpoint = format!("{}/v1/chat", self.config.base_url.trim_end_matches('/'));
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.is_empty() {
+            return Err(AssistantError::Gateway(
+                "AI Assistant backend is not configured.".to_string(),
+            ));
+        }
+        let endpoint = format!("{base}/v1/chat");
         let wire_messages = messages
             .iter()
             .map(|msg| WireMessage {
