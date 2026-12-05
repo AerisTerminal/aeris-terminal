@@ -60,6 +60,43 @@ static LIQ_NAMES: Mutex<[String; 8]> = Mutex::new([const { String::new() }; 8]);
 static LIQ_DATA: Mutex<[Vec<f64>; 8]> = Mutex::new([const { Vec::new() }; 8]);
 static LIQ_LEN: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 static LIQ_VENUE_COUNT: AtomicU32 = AtomicU32::new(0);
+static TIME_MS_BUF: Mutex<Vec<i64>> = Mutex::new(Vec::new());
+static EXEC_UPDATE_REASON: AtomicU32 = AtomicU32::new(0);
+static EXEC_DIRTY_FROM: AtomicU32 = AtomicU32::new(0);
+static THEME_IS_DARK: AtomicU32 = AtomicU32::new(1);
+static THEME_COLORS: [AtomicU32; 8] = [
+    AtomicU32::new(0x1317_22FF),
+    AtomicU32::new(0x1E22_2DFF),
+    AtomicU32::new(0xD1D4_DCFF),
+    AtomicU32::new(0x787B_86FF),
+    AtomicU32::new(0x2A2E_39FF),
+    AtomicU32::new(0x0899_81FF),
+    AtomicU32::new(0xF236_45FF),
+    AtomicU32::new(0x2962_FFFF),
+];
+static VP_GEOM_F64: [AtomicU64; 8] = [
+    AtomicU64::new(0.0_f64.to_bits()),
+    AtomicU64::new(0.0_f64.to_bits()),
+    AtomicU64::new(1.0_f64.to_bits()),
+    AtomicU64::new(0.0_f64.to_bits()),
+    AtomicU64::new(0.0_f64.to_bits()),
+    AtomicU64::new(0.0_f64.to_bits()),
+    AtomicU64::new(0.0001_f64.to_bits()),
+    AtomicU64::new(0.0_f64.to_bits()),
+];
+static VP_IS_LOG: AtomicU32 = AtomicU32::new(0);
+static VP_LOG_OFFSET: AtomicU32 = AtomicU32::new(4_i32.cast_unsigned());
+static FOOTPRINT_OFFSETS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static FOOTPRINT_HAS_DATA: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static FOOTPRINT_STEPS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static FOOTPRINT_PRICES: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static FOOTPRINT_BUY_VOLS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static FOOTPRINT_SELL_VOLS: Mutex<Vec<f64>> = Mutex::new(Vec::new());
+static WAVE_SCRATCH: Mutex<(Vec<Vec<u64>>, usize)> = Mutex::new((Vec::new(), 0));
+thread_local! {
+    static CTX_STATE: std::cell::RefCell<Option<Box<dyn std::any::Any>>> =
+        const { std::cell::RefCell::new(None) };
+}
 static SCENE_BUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 const MAX_SCENE_BYTES: usize = 512 * 1024;
@@ -93,6 +130,9 @@ const OP_STRATEGY_EXIT_TRAILING: u8 = 27;
 const OP_STRATEGY_CANCEL: u8 = 28;
 const OP_STRATEGY_CANCEL_ALL: u8 = 29;
 const OP_ANCHOR_PREFIX: u8 = 30;
+const OP_BOX_TEXT_CTRL_PREFIX: u8 = 31;
+const OP_POLYLINE_FILL_PREFIX: u8 = 32;
+const OP_CIRCLE_V1: u8 = 33;
 
 #[allow(dead_code)]
 pub const LABEL_UP: u8 = 0;
@@ -147,6 +187,24 @@ pub const VALIGN_TOP: u8 = 0;
 pub const VALIGN_CENTER: u8 = 1;
 #[allow(dead_code)]
 pub const VALIGN_BOTTOM: u8 = 2;
+
+#[allow(dead_code)]
+pub const OVERFLOW_VISIBLE: u8 = 0;
+#[allow(dead_code)]
+pub const OVERFLOW_CLIP: u8 = 1;
+#[allow(dead_code)]
+pub const OVERFLOW_HIDE: u8 = 2;
+
+#[allow(dead_code)]
+pub const UPDATE_FULL: u8 = 0;
+#[allow(dead_code)]
+pub const UPDATE_INPUT: u8 = 1;
+#[allow(dead_code)]
+pub const UPDATE_BAR_CLOSE: u8 = 2;
+#[allow(dead_code)]
+pub const UPDATE_TICK: u8 = 3;
+#[allow(dead_code)]
+pub const UPDATE_VIEWPORT: u8 = 4;
 
 #[allow(dead_code)]
 pub const TABLE_TOP_LEFT: u8 = 0;
@@ -584,6 +642,208 @@ pub mod chart {
     }
 }
 
+/// Active chart theme colors (`super::theme::*`).
+#[allow(dead_code)]
+pub mod theme {
+    use super::*;
+
+    pub fn is_dark() -> bool {
+        THEME_IS_DARK.load(Ordering::Relaxed) != 0
+    }
+    pub fn bg() -> super::Color {
+        super::Color(THEME_COLORS[0].load(Ordering::Relaxed))
+    }
+    pub fn surface() -> super::Color {
+        super::Color(THEME_COLORS[1].load(Ordering::Relaxed))
+    }
+    pub fn fg() -> super::Color {
+        super::Color(THEME_COLORS[2].load(Ordering::Relaxed))
+    }
+    pub fn muted_fg() -> super::Color {
+        super::Color(THEME_COLORS[3].load(Ordering::Relaxed))
+    }
+    pub fn grid() -> super::Color {
+        super::Color(THEME_COLORS[4].load(Ordering::Relaxed))
+    }
+    pub fn bull() -> super::Color {
+        super::Color(THEME_COLORS[5].load(Ordering::Relaxed))
+    }
+    pub fn bear() -> super::Color {
+        super::Color(THEME_COLORS[6].load(Ordering::Relaxed))
+    }
+    pub fn accent() -> super::Color {
+        super::Color(THEME_COLORS[7].load(Ordering::Relaxed))
+    }
+}
+
+/// Visible pane pixel geometry & fast local Y-axis coordinate transforms (`super::viewport::*`).
+#[allow(dead_code)]
+pub mod viewport {
+    use super::*;
+
+    pub fn pane_width_px() -> f64 {
+        f64::from_bits(VP_GEOM_F64[0].load(Ordering::Relaxed))
+    }
+    pub fn pane_height_px() -> f64 {
+        f64::from_bits(VP_GEOM_F64[1].load(Ordering::Relaxed))
+    }
+    pub fn dpr() -> f64 {
+        f64::from_bits(VP_GEOM_F64[2].load(Ordering::Relaxed))
+    }
+    pub fn price_min() -> f64 {
+        f64::from_bits(VP_GEOM_F64[3].load(Ordering::Relaxed))
+    }
+    pub fn price_max() -> f64 {
+        f64::from_bits(VP_GEOM_F64[4].load(Ordering::Relaxed))
+    }
+    pub fn is_log_scale() -> bool {
+        VP_IS_LOG.load(Ordering::Relaxed) != 0
+    }
+    pub fn bar_spacing_px() -> f64 {
+        f64::from_bits(VP_GEOM_F64[5].load(Ordering::Relaxed))
+    }
+
+    fn map_price(price: f64, is_log: bool, logical_offset: f64, coord_offset: f64) -> f64 {
+        if !is_log {
+            return price;
+        }
+        let m = price.abs();
+        if m < 1e-15 {
+            return 0.0;
+        }
+        let res = (m + coord_offset).log10() + logical_offset;
+        if price < 0.0 { -res } else { res }
+    }
+
+    fn unmap_price(logical: f64, is_log: bool, logical_offset: f64, coord_offset: f64) -> f64 {
+        if !is_log {
+            return logical;
+        }
+        let m = logical.abs();
+        if m < 1e-15 {
+            return 0.0;
+        }
+        let res = 10.0_f64.powf(m - logical_offset) - coord_offset;
+        if logical < 0.0 { -res } else { res }
+    }
+
+    pub fn price_to_y(price: f64) -> f64 {
+        let h = pane_height_px();
+        let pmin = price_min();
+        let pmax = price_max();
+        if !price.is_finite() || !h.is_finite() || h <= 0.0 || !pmin.is_finite() || !pmax.is_finite() {
+            return f64::NAN;
+        }
+        let span = if h > 1.0 { h - 1.0 } else { h };
+        let is_log = is_log_scale();
+        let loff = f64::from(VP_LOG_OFFSET.load(Ordering::Relaxed).cast_signed());
+        let coff = f64::from_bits(VP_GEOM_F64[6].load(Ordering::Relaxed));
+        let lo = map_price(pmin, is_log, loff, coff);
+        let hi = map_price(pmax, is_log, loff, coff);
+        let denom = hi - lo;
+        if !denom.is_finite() || denom.abs() <= 1e-15 {
+            return f64::NAN;
+        }
+        let v = map_price(price, is_log, loff, coff);
+        ((hi - v) / denom) * span
+    }
+
+    pub fn y_to_price(y: f64) -> f64 {
+        let h = pane_height_px();
+        let pmin = price_min();
+        let pmax = price_max();
+        if !y.is_finite() || !h.is_finite() || h <= 0.0 || !pmin.is_finite() || !pmax.is_finite() {
+            return f64::NAN;
+        }
+        let span = if h > 1.0 { h - 1.0 } else { h };
+        let is_log = is_log_scale();
+        let loff = f64::from(VP_LOG_OFFSET.load(Ordering::Relaxed).cast_signed());
+        let coff = f64::from_bits(VP_GEOM_F64[6].load(Ordering::Relaxed));
+        let lo = map_price(pmin, is_log, loff, coff);
+        let hi = map_price(pmax, is_log, loff, coff);
+        let denom = hi - lo;
+        if !denom.is_finite() || denom.abs() <= 1e-15 {
+            return f64::NAN;
+        }
+        let t = y / span;
+        let logical = hi - t * denom;
+        unmap_price(logical, is_log, loff, coff)
+    }
+
+    pub fn bar_to_x(bar_x: f64) -> f64 {
+        let spacing = bar_spacing_px();
+        let x0 = f64::from_bits(VP_GEOM_F64[7].load(Ordering::Relaxed));
+        if !bar_x.is_finite() || !spacing.is_finite() || !x0.is_finite() {
+            return f64::NAN;
+        }
+        x0 + bar_x * spacing
+    }
+
+    pub fn x_to_bar(x: f64) -> f64 {
+        let spacing = bar_spacing_px();
+        let x0 = f64::from_bits(VP_GEOM_F64[7].load(Ordering::Relaxed));
+        if !x.is_finite() || !spacing.is_finite() || spacing <= 0.0 || !x0.is_finite() {
+            return f64::NAN;
+        }
+        (x - x0) / spacing
+    }
+}
+
+/// Fast calibrated chart-font text metrics (`super::text::measure`).
+#[allow(dead_code)]
+pub mod text {
+    use super::*;
+
+    fn font_px_for_size(size: u8) -> f64 {
+        let base: f64 = 12.0;
+        let scale: f64 = match size {
+            SIZE_TINY => 0.75,
+            SIZE_SMALL => 0.875,
+            SIZE_LARGE => 1.15,
+            SIZE_HUGE => 1.35,
+            _ => 1.0,
+        };
+        (base * scale).max(8.5)
+    }
+
+    fn glyph_advance_em(ch: char) -> f64 {
+        match ch {
+            '0'..='9' => 0.62,
+            '.' | ',' | ':' | ';' | '!' | '|' | 'i' | 'l' | '\'' => 0.28,
+            ' ' | 'j' | 'r' | 't' | 'f' | '(' | ')' | '[' | ']' | '-' => 0.36,
+            '+' | '=' | '/' | '\\' | '*' | '%' | '$' | '_' | '?' => 0.56,
+            'm' | 'w' => 0.78,
+            'M' | 'W' | 'Q' | '@' | 'G' | 'O' => 0.82,
+            'A'..='Z' => 0.66,
+            'a'..='z' => 0.54,
+            c if c.is_ascii() => 0.55,
+            _ => 0.90,
+        }
+    }
+
+    /// Returns `(width_px, height_px)` calibrated to Aeris's chart typography.
+    pub fn measure(s: &str, size: u8) -> (f64, f64) {
+        if s.is_empty() {
+            return (0.0, 0.0);
+        }
+        let px = font_px_for_size(size);
+        let mut max_w = 0.0_f64;
+        let mut line_count = 0usize;
+        for line in s.split('\n') {
+            line_count += 1;
+            let mut w = 0.0_f64;
+            for ch in line.chars() {
+                w += glyph_advance_em(ch) * px;
+            }
+            if w > max_w {
+                max_w = w;
+            }
+        }
+        let line_h = px * 1.35;
+        (max_w, line_h * (line_count.max(1) as f64))
+    }
+}
+
 fn read_secondary_col(slot: usize, col: usize, bar_index: usize) -> f64 {
     if slot >= 8 {
         return f64::NAN;
@@ -713,6 +973,91 @@ pub mod of {
             out.push(acc);
         }
         out
+    }
+
+    fn level_range(bar_idx: usize) -> (usize, usize) {
+        let Ok(offsets) = FOOTPRINT_OFFSETS.lock() else {
+            return (0, 0);
+        };
+        if bar_idx + 1 >= offsets.len() {
+            return (0, 0);
+        }
+        let start = offsets[bar_idx] as usize;
+        let end = offsets[bar_idx + 1] as usize;
+        if end >= start {
+            (start, end)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// True if real tick/order-flow data exists for `bar_idx` (false if unavailable/not backfilled).
+    pub fn has_data(bar_idx: usize) -> bool {
+        FOOTPRINT_HAS_DATA
+            .lock()
+            .ok()
+            .and_then(|v| v.get(bar_idx).copied())
+            .is_some_and(|flag| flag != 0)
+    }
+
+    /// Number of aggregated price levels inside `bar_idx` (0 if none or no footprint data).
+    pub fn level_count(bar_idx: usize) -> usize {
+        if !has_data(bar_idx) {
+            return 0;
+        }
+        let (start, end) = level_range(bar_idx);
+        end.saturating_sub(start)
+    }
+
+    /// Aggregated price for `level_idx` inside `bar_idx` (`f64::NAN` if out of range).
+    pub fn level_price(bar_idx: usize, level_idx: usize) -> f64 {
+        let (start, end) = level_range(bar_idx);
+        let idx = start.saturating_add(level_idx);
+        if idx >= end {
+            return f64::NAN;
+        }
+        FOOTPRINT_PRICES
+            .lock()
+            .ok()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(f64::NAN)
+    }
+
+    /// Aggressive buy volume for `level_idx` inside `bar_idx` (`0.0` if out of range).
+    pub fn level_buy_vol(bar_idx: usize, level_idx: usize) -> f64 {
+        let (start, end) = level_range(bar_idx);
+        let idx = start.saturating_add(level_idx);
+        if idx >= end {
+            return 0.0;
+        }
+        FOOTPRINT_BUY_VOLS
+            .lock()
+            .ok()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Aggressive sell volume for `level_idx` inside `bar_idx` (`0.0` if out of range).
+    pub fn level_sell_vol(bar_idx: usize, level_idx: usize) -> f64 {
+        let (start, end) = level_range(bar_idx);
+        let idx = start.saturating_add(level_idx);
+        if idx >= end {
+            return 0.0;
+        }
+        FOOTPRINT_SELL_VOLS
+            .lock()
+            .ok()
+            .and_then(|v| v.get(idx).copied())
+            .unwrap_or(0.0)
+    }
+
+    /// Price tick/step used when aggregating `bar_idx`'s footprint levels (`0.0` if unavailable).
+    pub fn level_step(bar_idx: usize) -> f64 {
+        FOOTPRINT_STEPS
+            .lock()
+            .ok()
+            .and_then(|v| v.get(bar_idx).copied())
+            .unwrap_or(0.0)
     }
 }
 
@@ -2788,6 +3133,49 @@ impl Color {
     pub const fn to_u32(self) -> u32 {
         self.0
     }
+
+    /// Returns high-contrast dark or light text `Color` using WCAG relative luminance
+    /// (composites alpha against `theme::bg()` first if `a < 255`).
+    pub fn contrast_text(self) -> Self {
+        let mut r = f64::from((self.0 >> 24) & 0xFF) / 255.0;
+        let mut g = f64::from((self.0 >> 16) & 0xFF) / 255.0;
+        let mut b = f64::from((self.0 >> 8) & 0xFF) / 255.0;
+        let a_u8 = (self.0 & 0xFF) as u8;
+        if a_u8 < 255 {
+            let bg = theme::bg().0;
+            let br = f64::from((bg >> 24) & 0xFF) / 255.0;
+            let bgc = f64::from((bg >> 16) & 0xFF) / 255.0;
+            let bb = f64::from((bg >> 8) & 0xFF) / 255.0;
+            let a = f64::from(a_u8) / 255.0;
+            r = r * a + br * (1.0 - a);
+            g = g * a + bgc * (1.0 - a);
+            b = b * a + bb * (1.0 - a);
+        }
+        let lum = wcag_rel_luminance(r, g, b);
+        let dark_lum = wcag_rel_luminance(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0);
+        let light_lum = wcag_rel_luminance(248.0 / 255.0, 250.0 / 255.0, 252.0 / 255.0);
+        let cr_light = (light_lum + 0.05) / (lum + 0.05);
+        let cr_dark = (lum + 0.05) / (dark_lum + 0.05);
+        if cr_light >= cr_dark {
+            Self::rgb(248, 250, 252)
+        } else {
+            Self::rgb(15, 23, 42)
+        }
+    }
+}
+
+fn srgb_to_linear_wcag(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn wcag_rel_luminance(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * srgb_to_linear_wcag(r)
+        + 0.7152 * srgb_to_linear_wcag(g)
+        + 0.0722 * srgb_to_linear_wcag(b)
 }
 
 fn fnv1a_hash(key: &str) -> u64 {
@@ -3013,6 +3401,9 @@ pub struct BoxZone {
     halign: u8,
     valign: u8,
     text_size: u8,
+    text_overflow: u8,
+    text_padding_px: f64,
+    text_auto_contrast: bool,
     text: String,
     anchor: u8,
     key: Option<String>,
@@ -3035,6 +3426,9 @@ impl BoxZone {
             halign: ALIGN_CENTER,
             valign: VALIGN_CENTER,
             text_size: SIZE_NORMAL,
+            text_overflow: OVERFLOW_VISIBLE,
+            text_padding_px: 4.0,
+            text_auto_contrast: false,
             text: String::new(),
             anchor: ANCHOR_TIME,
             key: None,
@@ -3076,6 +3470,21 @@ impl BoxZone {
         self
     }
 
+    pub fn text_overflow(mut self, mode: u8) -> Self {
+        self.text_overflow = mode;
+        self
+    }
+
+    pub fn text_padding(mut self, px: f64) -> Self {
+        self.text_padding_px = if px.is_finite() && px >= 0.0 { px } else { 0.0 };
+        self
+    }
+
+    pub fn text_auto_contrast(mut self, enabled: bool) -> Self {
+        self.text_auto_contrast = enabled;
+        self
+    }
+
     /// Sets horizontal coordinate space (`ANCHOR_TIME`, `ANCHOR_LEFT`, or `ANCHOR_RIGHT`).
     pub fn anchor(mut self, anchor: u8) -> Self {
         self.anchor = anchor;
@@ -3101,10 +3510,20 @@ impl BoxZone {
         let bytes = self.text.as_bytes();
         let len = bytes.len().min(256);
         if let Ok(mut buf) = SCENE_BUF.lock()
-            && buf.len() + 72 + len <= MAX_SCENE_BYTES
+            && buf.len() + 78 + len <= MAX_SCENE_BYTES
         {
             push_keyed_prefix(&mut buf, self.key.as_deref());
             push_anchor_prefix(&mut buf, self.anchor);
+            if self.text_overflow != OVERFLOW_VISIBLE
+                || (self.text_padding_px - 4.0).abs() > 1e-6
+                || self.text_auto_contrast
+            {
+                let padding_millipx = (self.text_padding_px.max(0.0) * 1_000.0).round() as i32;
+                buf.push(OP_BOX_TEXT_CTRL_PREFIX);
+                buf.push(self.text_overflow);
+                buf.extend_from_slice(&padding_millipx.to_le_bytes());
+                buf.push(if self.text_auto_contrast { 1 } else { 0 });
+            }
             buf.push(OP_BOX_V2);
             buf.extend_from_slice(&self.x1.to_le_bytes());
             buf.extend_from_slice(&self.top.to_le_bytes());
@@ -3130,6 +3549,7 @@ impl BoxZone {
 pub struct Polyline {
     pts: Vec<(f64, f64)>,
     color: Color,
+    fill_color: Option<Color>,
     width: u8,
     closed: bool,
     anchor: u8,
@@ -3142,6 +3562,7 @@ impl Polyline {
         Self {
             pts: Vec::new(),
             color: Color::rgb(226, 232, 240),
+            fill_color: None,
             width: 1,
             closed: false,
             anchor: ANCHOR_TIME,
@@ -3188,6 +3609,11 @@ impl Polyline {
         self
     }
 
+    pub fn fill(mut self, color: Color) -> Self {
+        self.fill_color = Some(color);
+        self
+    }
+
     /// Sets horizontal coordinate space (`ANCHOR_TIME`, `ANCHOR_LEFT`, or `ANCHOR_RIGHT`).
     pub fn anchor(mut self, anchor: u8) -> Self {
         self.anchor = anchor;
@@ -3212,12 +3638,16 @@ impl Polyline {
             return;
         }
         if let Ok(mut buf) = SCENE_BUF.lock() {
-            let needed = 20 + count * 16;
+            let needed = 25 + count * 16;
             if buf.len() + needed > MAX_SCENE_BYTES {
                 return;
             }
             push_keyed_prefix(&mut buf, self.key.as_deref());
             push_anchor_prefix(&mut buf, self.anchor);
+            if let Some(fill_color) = self.fill_color {
+                buf.push(OP_POLYLINE_FILL_PREFIX);
+                buf.extend_from_slice(&fill_color.0.to_le_bytes());
+            }
             buf.push(OP_POLYLINE);
             buf.extend_from_slice(&(count as u16).to_le_bytes());
             buf.extend_from_slice(&self.color.0.to_le_bytes());
@@ -3227,6 +3657,179 @@ impl Polyline {
                 buf.extend_from_slice(&x.to_le_bytes());
                 buf.extend_from_slice(&y.to_le_bytes());
             }
+        }
+    }
+}
+
+/// Fluent `Circle` / circular sector builder for `pub fn run(ctx: &mut Ctx<'_>)`.
+#[derive(Clone, Debug)]
+pub struct Circle {
+    x: f64,
+    y: f64,
+    radius_px: f64,
+    dx_px: f64,
+    dy_px: f64,
+    start_angle_rad: f64,
+    sweep_angle_rad: f64,
+    fill_color: Option<Color>,
+    border_color: Option<Color>,
+    border_width: u8,
+    text: String,
+    text_color: Option<Color>,
+    text_size: u8,
+    anchor: u8,
+    text_overflow: u8,
+    text_auto_contrast: bool,
+    key: Option<String>,
+}
+
+#[allow(dead_code)]
+impl Circle {
+    pub fn at(x: f64, y: f64, radius_px: f64) -> Self {
+        Self {
+            x,
+            y,
+            radius_px,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            start_angle_rad: 0.0,
+            sweep_angle_rad: core::f64::consts::TAU,
+            fill_color: None,
+            border_color: None,
+            border_width: 1,
+            text: String::new(),
+            text_color: None,
+            text_size: SIZE_SMALL,
+            anchor: ANCHOR_TIME,
+            text_overflow: OVERFLOW_VISIBLE,
+            text_auto_contrast: false,
+            key: None,
+        }
+    }
+
+    pub fn id(mut self, key: &str) -> Self {
+        self.key = Some(key.to_string());
+        self
+    }
+
+    pub fn anchor(mut self, anchor: u8) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    pub fn anchor_left(mut self) -> Self {
+        self.anchor = ANCHOR_LEFT;
+        self
+    }
+
+    pub fn anchor_right(mut self) -> Self {
+        self.anchor = ANCHOR_RIGHT;
+        self
+    }
+
+    pub fn offset_px(mut self, dx: f64, dy: f64) -> Self {
+        self.dx_px = dx;
+        self.dy_px = dy;
+        self
+    }
+
+    pub fn sector(mut self, start_rad: f64, sweep_rad: f64) -> Self {
+        self.start_angle_rad = start_rad;
+        self.sweep_angle_rad = sweep_rad;
+        self
+    }
+
+    pub fn fill(mut self, color: Color) -> Self {
+        self.fill_color = Some(color);
+        self
+    }
+
+    pub fn stroke(mut self, color: Color, width: u8) -> Self {
+        self.border_color = Some(color);
+        self.border_width = width;
+        self
+    }
+
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
+
+    pub fn text_color(mut self, color: Color) -> Self {
+        self.text_color = Some(color);
+        self
+    }
+
+    pub fn text_size(mut self, size: u8) -> Self {
+        self.text_size = size;
+        self
+    }
+
+    pub fn text_overflow(mut self, mode: u8) -> Self {
+        self.text_overflow = mode;
+        self
+    }
+
+    pub fn text_auto_contrast(mut self, enabled: bool) -> Self {
+        self.text_auto_contrast = enabled;
+        self
+    }
+
+    pub fn draw(self) {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.radius_px.is_finite()
+            || self.radius_px <= 0.0
+            || !self.dx_px.is_finite()
+            || !self.dy_px.is_finite()
+            || !self.start_angle_rad.is_finite()
+            || !self.sweep_angle_rad.is_finite()
+        {
+            return;
+        }
+        let bytes = self.text.as_bytes();
+        let len = bytes.len().min(2048);
+        if let Ok(mut buf) = SCENE_BUF.lock() {
+            if buf.len() + 96 + len > MAX_SCENE_BYTES {
+                return;
+            }
+            push_keyed_prefix(&mut buf, self.key.as_deref());
+            push_anchor_prefix(&mut buf, self.anchor);
+            buf.push(OP_CIRCLE_V1);
+            buf.extend_from_slice(&self.x.to_le_bytes());
+            buf.extend_from_slice(&self.y.to_le_bytes());
+            buf.extend_from_slice(&self.radius_px.to_le_bytes());
+            buf.extend_from_slice(&self.dx_px.to_le_bytes());
+            buf.extend_from_slice(&self.dy_px.to_le_bytes());
+            buf.extend_from_slice(&self.start_angle_rad.to_le_bytes());
+            buf.extend_from_slice(&self.sweep_angle_rad.to_le_bytes());
+            if let Some(fill) = self.fill_color {
+                buf.push(1);
+                buf.extend_from_slice(&fill.0.to_le_bytes());
+            } else {
+                buf.push(0);
+                buf.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            if let Some(border) = self.border_color {
+                buf.push(1);
+                buf.extend_from_slice(&border.0.to_le_bytes());
+            } else {
+                buf.push(0);
+                buf.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            buf.push(self.border_width);
+            buf.extend_from_slice(&(len as u16).to_le_bytes());
+            buf.extend_from_slice(&bytes[..len]);
+            buf.push(self.text_size);
+            if let Some(tc) = self.text_color {
+                buf.push(1);
+                buf.extend_from_slice(&tc.0.to_le_bytes());
+            } else {
+                buf.push(0);
+                buf.extend_from_slice(&0_u32.to_le_bytes());
+            }
+            buf.push(self.text_overflow);
+            buf.push(u8::from(self.text_auto_contrast));
         }
     }
 }
@@ -3549,18 +4152,27 @@ pub struct Ctx<'a> {
     low: &'a [f64],
     close: &'a [f64],
     volume: &'a [f64],
+    time_ms: &'a [i64],
     outputs: &'a mut [&'a mut [f64]],
+    update_reason: u8,
+    dirty_from: usize,
+    state_slot: &'a mut Option<Box<dyn std::any::Any>>,
 }
 
 #[allow(dead_code)]
 impl<'a> Ctx<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         open: &'a [f64],
         high: &'a [f64],
         low: &'a [f64],
         close: &'a [f64],
         volume: &'a [f64],
+        time_ms: &'a [i64],
         outputs: &'a mut [&'a mut [f64]],
+        update_reason: u8,
+        dirty_from: usize,
+        state_slot: &'a mut Option<Box<dyn std::any::Any>>,
     ) -> Self {
         Self {
             open,
@@ -3568,7 +4180,11 @@ impl<'a> Ctx<'a> {
             low,
             close,
             volume,
+            time_ms,
             outputs,
+            update_reason,
+            dirty_from,
+            state_slot,
         }
     }
 
@@ -3595,6 +4211,32 @@ impl<'a> Ctx<'a> {
     }
     pub fn volume(&self) -> &'a [f64] {
         self.volume
+    }
+    /// Bar open timestamps in Unix milliseconds aligned 1:1 with OHLCV slices.
+    pub fn time(&self) -> &'a [i64] {
+        self.time_ms
+    }
+    /// Execution reason (`UPDATE_FULL`, `UPDATE_INPUT`, `UPDATE_BAR_CLOSE`, `UPDATE_TICK`, `UPDATE_VIEWPORT`).
+    pub fn update_reason(&self) -> u8 {
+        self.update_reason
+    }
+    /// First bar index whose OHLCV/orderflow data changed (`0` on `UPDATE_FULL`, `len()` on `UPDATE_VIEWPORT`).
+    pub fn dirty_from(&self) -> usize {
+        self.dirty_from
+    }
+    /// Typed persistent state kept alive across `run()` calls for this indicator instance.
+    pub fn state<T: 'static + Default>(&mut self) -> &mut T {
+        let matches = self
+            .state_slot
+            .as_ref()
+            .is_some_and(|boxed| (**boxed).is::<T>());
+        if !matches {
+            *self.state_slot = Some(Box::new(T::default()));
+        }
+        self.state_slot
+            .as_mut()
+            .and_then(|boxed| boxed.downcast_mut::<T>())
+            .expect("ctx state slot type matches")
     }
     pub fn hl2(&self) -> Vec<f64> {
         (0..self.len())
@@ -4123,12 +4765,176 @@ pub extern "C" fn aeris_study_set_timestamps(ptr: u32, count: u32) {
         if let Ok(mut ts) = TIMESTAMPS.lock() {
             ts.clear();
         }
+        if let Ok(mut ms) = TIME_MS_BUF.lock() {
+            ms.clear();
+        }
         return;
     }
     let slice = unsafe { std::slice::from_raw_parts(ptr as usize as *const i64, count as usize) };
     if let Ok(mut ts) = TIMESTAMPS.lock() {
         ts.clear();
         ts.extend_from_slice(slice);
+    }
+    if let Ok(mut ms) = TIME_MS_BUF.lock() {
+        ms.clear();
+        ms.extend(slice.iter().map(|&ns| ns / 1_000_000));
+    }
+}
+
+#[allow(dead_code)]
+fn clone_time_ms_vec() -> Vec<i64> {
+    TIME_MS_BUF.lock().map_or_else(|_| Vec::new(), |v| v.clone())
+}
+
+#[allow(dead_code)]
+fn take_ctx_state() -> Option<Box<dyn std::any::Any>> {
+    CTX_STATE.with(|s| s.borrow_mut().take())
+}
+
+#[allow(dead_code)]
+fn restore_ctx_state(slot: Option<Box<dyn std::any::Any>>) {
+    CTX_STATE.with(|s| *s.borrow_mut() = slot);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_begin_wave() {
+    if let Ok(mut scratch) = WAVE_SCRATCH.lock() {
+        scratch.1 = 0;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_alloc_scratch(byte_len: u32) -> u32 {
+    let words = (byte_len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+    if let Ok(mut scratch) = WAVE_SCRATCH.lock() {
+        let slot_idx = scratch.1;
+        scratch.1 += 1;
+        if slot_idx == scratch.0.len() {
+            scratch.0.push(Vec::new());
+        }
+        let buf = &mut scratch.0[slot_idx];
+        if buf.len() < words {
+            buf.resize(words, 0);
+        }
+        return buf.as_mut_ptr() as u32;
+    }
+    aeris_study_alloc(byte_len)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn aeris_study_set_exec_context(update_reason: u32, dirty_from: u32) {
+    EXEC_UPDATE_REASON.store(update_reason, Ordering::Relaxed);
+    EXEC_DIRTY_FROM.store(dirty_from, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn aeris_study_set_theme(
+    is_dark: u32,
+    bg: u32,
+    surface: u32,
+    fg: u32,
+    muted_fg: u32,
+    grid: u32,
+    bull: u32,
+    bear: u32,
+    accent: u32,
+) {
+    THEME_IS_DARK.store(u32::from(is_dark != 0), Ordering::Relaxed);
+    THEME_COLORS[0].store(bg, Ordering::Relaxed);
+    THEME_COLORS[1].store(surface, Ordering::Relaxed);
+    THEME_COLORS[2].store(fg, Ordering::Relaxed);
+    THEME_COLORS[3].store(muted_fg, Ordering::Relaxed);
+    THEME_COLORS[4].store(grid, Ordering::Relaxed);
+    THEME_COLORS[5].store(bull, Ordering::Relaxed);
+    THEME_COLORS[6].store(bear, Ordering::Relaxed);
+    THEME_COLORS[7].store(accent, Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn aeris_study_set_viewport_geometry(
+    pane_width_px: f64,
+    pane_height_px: f64,
+    dpr: f64,
+    price_min: f64,
+    price_max: f64,
+    is_log_scale: u32,
+    bar_spacing_px: f64,
+    log_logical_offset: i32,
+    log_coord_offset: f64,
+    x_bar0_px: f64,
+) {
+    VP_GEOM_F64[0].store(pane_width_px.to_bits(), Ordering::Relaxed);
+    VP_GEOM_F64[1].store(pane_height_px.to_bits(), Ordering::Relaxed);
+    VP_GEOM_F64[2].store(dpr.to_bits(), Ordering::Relaxed);
+    VP_GEOM_F64[3].store(price_min.to_bits(), Ordering::Relaxed);
+    VP_GEOM_F64[4].store(price_max.to_bits(), Ordering::Relaxed);
+    VP_GEOM_F64[5].store(bar_spacing_px.to_bits(), Ordering::Relaxed);
+    VP_GEOM_F64[6].store(log_coord_offset.to_bits(), Ordering::Relaxed);
+    VP_GEOM_F64[7].store(x_bar0_px.to_bits(), Ordering::Relaxed);
+    VP_IS_LOG.store(u32::from(is_log_scale != 0), Ordering::Relaxed);
+    VP_LOG_OFFSET.store(log_logical_offset.cast_unsigned(), Ordering::Relaxed);
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn aeris_study_set_footprint(
+    offsets_ptr: u32,
+    has_data_ptr: u32,
+    steps_ptr: u32,
+    prices_ptr: u32,
+    buy_vols_ptr: u32,
+    sell_vols_ptr: u32,
+    bar_count: u32,
+    total_levels: u32,
+) {
+    let n = bar_count as usize;
+    let m = total_levels as usize;
+    if n == 0 || offsets_ptr == 0 || has_data_ptr == 0 || steps_ptr == 0 {
+        if let Ok(mut v) = FOOTPRINT_OFFSETS.lock() { v.clear(); }
+        if let Ok(mut v) = FOOTPRINT_HAS_DATA.lock() { v.clear(); }
+        if let Ok(mut v) = FOOTPRINT_STEPS.lock() { v.clear(); }
+        if let Ok(mut v) = FOOTPRINT_PRICES.lock() { v.clear(); }
+        if let Ok(mut v) = FOOTPRINT_BUY_VOLS.lock() { v.clear(); }
+        if let Ok(mut v) = FOOTPRINT_SELL_VOLS.lock() { v.clear(); }
+        return;
+    }
+    let offsets = unsafe { std::slice::from_raw_parts(offsets_ptr as usize as *const u32, n + 1) };
+    let has_data = unsafe { std::slice::from_raw_parts(has_data_ptr as usize as *const u8, n) };
+    let steps = unsafe { std::slice::from_raw_parts(steps_ptr as usize as *const f64, n) };
+    if let Ok(mut v) = FOOTPRINT_OFFSETS.lock() {
+        v.clear();
+        v.extend_from_slice(offsets);
+    }
+    if let Ok(mut v) = FOOTPRINT_HAS_DATA.lock() {
+        v.clear();
+        v.extend_from_slice(has_data);
+    }
+    if let Ok(mut v) = FOOTPRINT_STEPS.lock() {
+        v.clear();
+        v.extend_from_slice(steps);
+    }
+    if m > 0 && prices_ptr != 0 && buy_vols_ptr != 0 && sell_vols_ptr != 0 {
+        let prices = unsafe { std::slice::from_raw_parts(prices_ptr as usize as *const f64, m) };
+        let buys = unsafe { std::slice::from_raw_parts(buy_vols_ptr as usize as *const f64, m) };
+        let sells = unsafe { std::slice::from_raw_parts(sell_vols_ptr as usize as *const f64, m) };
+        if let Ok(mut v) = FOOTPRINT_PRICES.lock() {
+            v.clear();
+            v.extend_from_slice(prices);
+        }
+        if let Ok(mut v) = FOOTPRINT_BUY_VOLS.lock() {
+            v.clear();
+            v.extend_from_slice(buys);
+        }
+        if let Ok(mut v) = FOOTPRINT_SELL_VOLS.lock() {
+            v.clear();
+            v.extend_from_slice(sells);
+        }
+    } else {
+        if let Ok(mut v) = FOOTPRINT_PRICES.lock() { v.clear(); }
+        if let Ok(mut v) = FOOTPRINT_BUY_VOLS.lock() { v.clear(); }
+        if let Ok(mut v) = FOOTPRINT_SELL_VOLS.lock() { v.clear(); }
     }
 }
 

@@ -3,9 +3,15 @@
 //! reported to the market worker and whether unsaved pane changes are pending.
 
 use super::WorkspaceChartState;
+use aeris_market_runtime::study::{StudyThemePalette, StudyViewportGeometry};
 
 /// A visible chart time range in Unix nanoseconds, start then end.
 type Viewport = (i64, i64);
+type StudyChartContextKey = (
+    Viewport,
+    Option<StudyViewportGeometry>,
+    Option<StudyThemePalette>,
+);
 
 #[derive(Default)]
 pub(super) struct PanePersistence {
@@ -13,7 +19,8 @@ pub(super) struct PanePersistence {
     saved_chart: Option<WorkspaceChartState>,
     /// The restored time range, kept for saves until the pane switches selection.
     restored_viewport: Option<Viewport>,
-    reported_viewport: Option<Viewport>,
+    /// The viewport, pane geometry and theme the worker last accepted.
+    reported_study_context: Option<StudyChartContextKey>,
     /// The viewport a save stores for this pane, as last observed.
     durable_viewport: Option<Viewport>,
     chart_user_state_revision: u64,
@@ -28,7 +35,7 @@ impl PanePersistence {
         Self {
             saved_chart,
             restored_viewport,
-            reported_viewport: None,
+            reported_study_context: None,
             durable_viewport: restored_viewport,
             chart_user_state_revision: 0,
             dirty: false,
@@ -93,24 +100,28 @@ impl PanePersistence {
         true
     }
 
-    /// Reports a viewport not yet reported through `report`, which returns whether the
-    /// worker accepted it; only an accepted viewport is remembered. Returns whether it was.
-    pub(super) fn report_viewport(
+    /// Reports a viewport, pane geometry and theme not yet reported through `report`, which
+    /// returns whether the worker accepted them; only an accepted context is remembered.
+    /// Returns whether it was.
+    pub(super) fn report_study_context(
         &mut self,
         viewport: Viewport,
-        report: impl FnOnce(Viewport) -> bool,
+        geometry: Option<StudyViewportGeometry>,
+        theme: Option<StudyThemePalette>,
+        report: impl FnOnce(Viewport, Option<StudyViewportGeometry>, Option<StudyThemePalette>) -> bool,
     ) -> bool {
-        if self.reported_viewport == Some(viewport) || !report(viewport) {
+        let key = (viewport, geometry, theme);
+        if self.reported_study_context == Some(key) || !report(viewport, geometry, theme) {
             return false;
         }
-        self.reported_viewport = Some(viewport);
+        self.reported_study_context = Some(key);
         true
     }
 
     /// Drops both viewports when the pane switches selection: they describe the old series.
-    pub(super) const fn forget_viewports(&mut self) {
+    pub(super) fn forget_viewports(&mut self) {
         self.restored_viewport = None;
-        self.reported_viewport = None;
+        self.reported_study_context = None;
     }
 }
 
@@ -154,23 +165,39 @@ mod tests {
     }
 
     #[test]
-    fn a_viewport_is_reported_until_the_worker_accepts_it() {
+    fn a_study_context_is_reported_until_the_worker_accepts_it() {
         let mut persistence = PanePersistence::default();
         let mut reports = 0;
-        assert!(!persistence.report_viewport((1, 2), |_| {
-            reports += 1;
-            false
-        }));
-        assert!(persistence.report_viewport((1, 2), |_| {
-            reports += 1;
-            true
-        }));
-        assert!(!persistence.report_viewport((1, 2), |_| {
-            reports += 1;
-            true
-        }));
+        assert!(
+            !persistence.report_study_context((1, 2), None, None, |_, _, _| {
+                reports += 1;
+                false
+            })
+        );
+        assert!(
+            persistence.report_study_context((1, 2), None, None, |_, _, _| {
+                reports += 1;
+                true
+            })
+        );
+        assert!(
+            !persistence.report_study_context((1, 2), None, None, |_, _, _| {
+                reports += 1;
+                true
+            })
+        );
         assert_eq!(reports, 2);
-        assert!(persistence.report_viewport((1, 3), |viewport| viewport == (1, 3)));
+        assert!(
+            persistence
+                .report_study_context((1, 3), None, None, |viewport, _, _| viewport == (1, 3))
+        );
+        let theme = StudyThemePalette::default();
+        assert!(
+            persistence.report_study_context((1, 3), None, Some(theme), |_, _, reported| {
+                reported == Some(theme)
+            }),
+            "a theme change on the same viewport is reported again"
+        );
     }
 
     #[test]
@@ -188,9 +215,9 @@ mod tests {
     #[test]
     fn a_selection_switch_forgets_both_viewports() {
         let mut persistence = PanePersistence::restore(None, Some((10, 20)));
-        assert!(persistence.report_viewport((10, 20), |_| true));
+        assert!(persistence.report_study_context((10, 20), None, None, |_, _, _| true));
         persistence.forget_viewports();
         assert_eq!(persistence.restored_viewport(), None);
-        assert!(persistence.report_viewport((10, 20), |_| true));
+        assert!(persistence.report_study_context((10, 20), None, None, |_, _, _| true));
     }
 }

@@ -759,6 +759,19 @@ pub(super) fn chart_study_scene_deltas(
                 text_halign: chart_study_text_align(rect.text_halign),
                 text_valign: chart_study_text_valign(rect.text_valign),
                 text_size: chart_study_text_size(rect.text_size),
+                text_overflow: match rect.text_overflow {
+                    aeris_market_runtime::study::StudyTextOverflow::Visible => {
+                        aeris_chart_integration::ChartStudyTextOverflow::Visible
+                    }
+                    aeris_market_runtime::study::StudyTextOverflow::Clip => {
+                        aeris_chart_integration::ChartStudyTextOverflow::Clip
+                    }
+                    aeris_market_runtime::study::StudyTextOverflow::Hide => {
+                        aeris_chart_integration::ChartStudyTextOverflow::Hide
+                    }
+                },
+                text_padding: Some(f64::from(rect.text_padding_millipx.max(0)) / 1000.0),
+                text_auto_contrast: rect.text_auto_contrast,
                 x_anchor: convert_anchor(rect.x_anchor),
             })),
             StudySceneObject::Polyline(poly) => {
@@ -778,6 +791,42 @@ pub(super) fn chart_study_scene_deltas(
                     x_anchor: convert_anchor(poly.x_anchor),
                 }))
             }
+            StudySceneObject::Circle(circle) => Some(ChartStudySceneObject::Circle(
+                aeris_chart_integration::ChartStudySceneCircle {
+                    x_unix_nanos: circle.center.timestamp_unix_nanos,
+                    y: circle.center.price,
+                    radius_px: circle.radius_px,
+                    dx_px: circle.dx_px,
+                    dy_px: circle.dy_px,
+                    start_angle_rad: circle.start_angle_rad,
+                    sweep_angle_rad: circle.sweep_angle_rad,
+                    fill_color_rgba: circle
+                        .fill_color
+                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+                    border_color_rgba: circle
+                        .border_color
+                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+                    border_width: circle.border_width,
+                    text: circle.text.clone(),
+                    text_color_rgba: circle
+                        .text_color
+                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
+                    text_size: chart_study_text_size(circle.text_size),
+                    x_anchor: convert_anchor(circle.x_anchor),
+                    text_overflow: match circle.text_overflow {
+                        aeris_market_runtime::study::StudyTextOverflow::Visible => {
+                            aeris_chart_integration::ChartStudyTextOverflow::Visible
+                        }
+                        aeris_market_runtime::study::StudyTextOverflow::Clip => {
+                            aeris_chart_integration::ChartStudyTextOverflow::Clip
+                        }
+                        aeris_market_runtime::study::StudyTextOverflow::Hide => {
+                            aeris_chart_integration::ChartStudyTextOverflow::Hide
+                        }
+                    },
+                    text_auto_contrast: circle.text_auto_contrast,
+                },
+            )),
             StudySceneObject::Label(label) => {
                 let (placement, shape) = match label.style {
                     StudyLabelStyle::LabelDown => (

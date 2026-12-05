@@ -982,7 +982,6 @@ struct WorkspaceSurface {
     cached_user_wasm_studies:
         std::collections::BTreeMap<String, workspace_surface::CachedUserWasmStudy>,
     cached_community_scripts: Vec<aeris_account_runtime::CloudScriptSummary>,
-    cached_my_cloud_scripts: Vec<aeris_account_runtime::CloudScriptSummary>,
     community_scripts_loading: bool,
     community_scripts_error: Option<String>,
     installing_cloud_script_id: Option<String>,
@@ -2881,6 +2880,46 @@ fn legend_settings_request(request: ChartSettingsRequest) -> Option<LegendSettin
     }
 }
 
+/// The chart's pane geometry and theme palette as the study runtime reads them.
+fn chart_study_context(
+    chart: &AerisChartView,
+) -> (
+    Option<aeris_market_runtime::study::StudyViewportGeometry>,
+    aeris_market_runtime::study::StudyThemePalette,
+) {
+    let geometry =
+        chart
+            .viewport_geometry()
+            .map(|g| aeris_market_runtime::study::StudyViewportGeometry {
+                pane_width_px: g.pane_width_px,
+                pane_height_px: g.pane_height_px,
+                dpr: g.dpr,
+                price_min: g.price_min,
+                price_max: g.price_max,
+                is_log_scale: g.is_log_scale,
+                bar_spacing_px: g.bar_spacing_px,
+                x_bar0_px: g.x_bar0_px,
+                ..Default::default()
+            });
+    let palette = chart.theme_palette();
+    let rgba = |packed: u32| {
+        let [r, g, b, a] = packed.to_be_bytes();
+        aeris_market_runtime::study::StudyColor::rgba(r, g, b, a)
+    };
+    let theme = aeris_market_runtime::study::StudyThemePalette {
+        is_dark: palette.is_dark,
+        bg: rgba(palette.bg_rgba),
+        surface: rgba(palette.surface_rgba),
+        fg: rgba(palette.fg_rgba),
+        muted_fg: rgba(palette.muted_fg_rgba),
+        grid: rgba(palette.grid_rgba),
+        bull: rgba(palette.bull_rgba),
+        bear: rgba(palette.bear_rgba),
+        accent: rgba(palette.accent_rgba),
+    };
+    (geometry, theme)
+}
+
 fn observe_chart(chart: Option<&Entity<AerisChartView>>, cx: &mut Context<WorkspaceSurface>) {
     if let Some(chart) = chart {
         order_quantity::attach_chart_trade_bar(chart, cx);
@@ -2957,10 +2996,18 @@ fn observe_chart(chart: Option<&Entity<AerisChartView>>, cx: &mut Context<Worksp
                     .bar_replay_history_viewport(cx)
                     .or_else(|| chart.read(cx).visible_time_range_unix_nanos())
             {
+                let (geom, theme_pal) = chart_study_context(chart.read(cx));
                 let market_worker = &app.market_worker;
-                app.persistence.report_viewport(viewport, |(start, end)| {
-                    market_worker.try_set_chart_viewport(start, end).is_ok()
-                });
+                app.persistence.report_study_context(
+                    viewport,
+                    geom,
+                    Some(theme_pal),
+                    |(start, end), g, t| {
+                        market_worker
+                            .try_set_chart_viewport_with_context(start, end, g, t)
+                            .is_ok()
+                    },
+                );
             }
         })
         .detach();

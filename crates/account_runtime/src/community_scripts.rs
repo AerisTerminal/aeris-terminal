@@ -5,10 +5,77 @@
 //! source + metadata; compilation and execution remain strictly local.
 
 use crate::AccountService;
+use crate::account_service::SessionAuthError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::Duration;
+
+/// Why a community scripts request failed; its `Display` text is what the user is shown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CommunityScriptsError {
+    /// No service URL is configured.
+    NotConfigured,
+    /// The request needs a signed-in account and none is usable.
+    SignedOut(SessionAuthError),
+    TimedOut,
+    Unreachable,
+    /// Any other transport failure, with the transport's description.
+    Network(String),
+    /// The response body could not be read, with the reader's description.
+    ResponseRead(String),
+    ResponseTooLarge,
+    ResponseNotUtf8,
+    /// The service answered with a non-2xx status and, when present, its error message.
+    Service {
+        status: u16,
+        message: Option<String>,
+    },
+    /// A 2xx response did not decode, with the decoder's description.
+    Decode(String),
+    /// A downloaded bundle declares a digest that is not 64 hex characters.
+    InvalidDigest,
+    /// A downloaded bundle's source does not hash to its declared digest.
+    IntegrityMismatch,
+}
+
+impl std::fmt::Display for CommunityScriptsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotConfigured => f.write_str("Community scripts service is not configured"),
+            Self::SignedOut(error) => {
+                write!(f, "Sign in to your Aeris account to continue ({error})")
+            }
+            Self::TimedOut => f.write_str("Community scripts request timed out"),
+            Self::Unreachable => f.write_str(
+                "Could not reach Aeris community scripts service; check your connection",
+            ),
+            Self::Network(detail) => write!(f, "Community scripts network error: {detail}"),
+            Self::ResponseRead(detail) => {
+                write!(f, "Failed reading scripts API response: {detail}")
+            }
+            Self::ResponseTooLarge => f.write_str("Scripts API response exceeded size limit"),
+            Self::ResponseNotUtf8 => f.write_str("Scripts API returned non-UTF-8 response"),
+            Self::Service {
+                status,
+                message: Some(message),
+            } => write!(f, "Scripts service error (HTTP {status}): {message}"),
+            Self::Service {
+                status,
+                message: None,
+            } => write!(f, "Scripts service request failed (HTTP {status})"),
+            Self::Decode(detail) => write!(f, "Failed to decode scripts API response: {detail}"),
+            Self::InvalidDigest => {
+                f.write_str("Downloaded script bundle has an invalid SHA-256 digest")
+            }
+            Self::IntegrityMismatch => {
+                f.write_str("Downloaded script source failed SHA-256 integrity verification")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommunityScriptsError {}
 
 /// Default production API endpoint for Aeris Community & Private Scripts.
 pub const DEFAULT_COMMUNITY_SCRIPTS_API_URL: &str = "https://scripts-api.aeristerminal.com";
@@ -52,6 +119,9 @@ pub struct CloudScriptSummary {
     pub visibility: String,
     pub publisher_id: String,
     pub publisher_name: String,
+    /// Whether the Scripts API marks the publisher as Aeris; absent in older responses.
+    #[serde(default)]
+    pub official: bool,
     pub latest_version: u32,
     #[serde(default = "default_one")]
     pub latest_sdk_epoch: u32,
@@ -90,6 +160,9 @@ pub struct CloudScriptBundle {
     pub visibility: String,
     pub publisher_id: String,
     pub publisher_name: String,
+    /// Whether the Scripts API marks the publisher as Aeris; absent in older responses.
+    #[serde(default)]
+    pub official: bool,
     #[serde(default = "default_one")]
     pub sdk_compatibility_epoch: u32,
     #[serde(default = "default_two")]
@@ -115,6 +188,9 @@ pub struct CloudScriptUpdate {
     pub installed_version: u32,
     pub latest_version: u32,
     pub publisher_name: String,
+    /// Whether the Scripts API marks the publisher as Aeris; absent in older responses.
+    #[serde(default)]
+    pub official: bool,
     pub name: String,
     #[serde(default = "default_one")]
     pub latest_sdk_epoch: u32,
@@ -236,19 +312,19 @@ impl CommunityScriptsClient {
         }
     }
 
-    fn endpoint(&self, path: &str) -> Result<String, String> {
+    fn endpoint(&self, path: &str) -> Result<String, CommunityScriptsError> {
         let base = self.config.base_url.trim_end_matches('/');
         if base.is_empty() {
-            return Err("Community scripts service is not configured".to_string());
+            return Err(CommunityScriptsError::NotConfigured);
         }
         Ok(format!("{base}{path}"))
     }
 
-    fn require_bearer(&self) -> Result<String, String> {
+    fn require_bearer(&self) -> Result<String, CommunityScriptsError> {
         self.account
             .bearer_token()
             .map(|token| format!("Bearer {}", token.as_str()))
-            .map_err(|err| format!("Sign in to your Aeris account to continue ({err})"))
+            .map_err(CommunityScriptsError::SignedOut)
     }
 
     fn optional_bearer(&self) -> Option<String> {
@@ -267,7 +343,7 @@ impl CommunityScriptsClient {
         query: &str,
         kind: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<CloudScriptSummary>, String> {
+    ) -> Result<Vec<CloudScriptSummary>, CommunityScriptsError> {
         let mut qs = vec![format!("limit={}", limit.clamp(1, 50))];
         if !query.trim().is_empty() {
             qs.push(format!("q={}", percent_encode(query.trim())));
@@ -285,7 +361,7 @@ impl CommunityScriptsClient {
     ///
     /// # Errors
     /// Returns an error if signed out, offline, or the API rejects the request.
-    pub fn list_mine(&self) -> Result<Vec<CloudScriptSummary>, String> {
+    pub fn list_mine(&self) -> Result<Vec<CloudScriptSummary>, CommunityScriptsError> {
         let bearer = self.require_bearer()?;
         let url = self.endpoint("/v1/scripts/mine?limit=50")?;
         let response = self
@@ -305,7 +381,7 @@ impl CommunityScriptsClient {
     pub fn publish_new(
         &self,
         request: &PublishScriptRequest,
-    ) -> Result<CloudScriptSummary, String> {
+    ) -> Result<CloudScriptSummary, CommunityScriptsError> {
         let bearer = self.require_bearer()?;
         let url = self.endpoint("/v1/scripts")?;
         let response = self
@@ -326,7 +402,7 @@ impl CommunityScriptsClient {
         &self,
         script_id: &str,
         request: &PublishVersionRequest,
-    ) -> Result<CloudScriptSummary, String> {
+    ) -> Result<CloudScriptSummary, CommunityScriptsError> {
         let bearer = self.require_bearer()?;
         let url = self.endpoint(&format!(
             "/v1/scripts/{}/versions",
@@ -351,7 +427,7 @@ impl CommunityScriptsClient {
         script_id: &str,
         version: u32,
         include_private_auth: bool,
-    ) -> Result<CloudScriptBundle, String> {
+    ) -> Result<CloudScriptBundle, CommunityScriptsError> {
         let encoded_id = percent_encode(script_id);
         let response = if include_private_auth {
             let bearer = self.require_bearer()?;
@@ -381,7 +457,7 @@ impl CommunityScriptsClient {
     pub fn check_updates(
         &self,
         items: &[CheckUpdatesItem],
-    ) -> Result<Vec<CloudScriptUpdate>, String> {
+    ) -> Result<Vec<CloudScriptUpdate>, CommunityScriptsError> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
@@ -404,30 +480,55 @@ impl CommunityScriptsClient {
         let parsed: CheckUpdatesResponse = parse_json_response(response)?;
         Ok(parsed.updates)
     }
+
+    /// Permanently deletes a script owned by the signed-in user from Aeris Cloud
+    /// (delists it from the catalog and removes all stored versions and bundles).
+    ///
+    /// # Errors
+    /// Returns an error if signed out, unauthorized, not found, or the network fails.
+    pub fn delete_script(&self, script_id: &str) -> Result<(), CommunityScriptsError> {
+        let bearer = self.require_bearer()?;
+        let url = self.endpoint(&format!("/v1/scripts/{}", percent_encode(script_id)))?;
+        let response = self
+            .agent
+            .delete(&url)
+            .header("Authorization", &bearer)
+            .call()
+            .map_err(transport_error)?;
+        let _parsed: serde_json::Value = parse_json_response(response)?;
+        Ok(())
+    }
 }
 
 /// Verifies that the downloaded bundle's raw `.rs` source matches its declared `SHA-256` digest.
 ///
 /// # Errors
 /// Returns an error if the digest is malformed or does not match the source bytes.
-pub fn verify_bundle_integrity(bundle: &CloudScriptBundle) -> Result<(), String> {
+pub fn verify_bundle_integrity(bundle: &CloudScriptBundle) -> Result<(), CommunityScriptsError> {
     if bundle.source_sha256.len() != 64 {
-        return Err("Downloaded script bundle has an invalid SHA-256 digest".to_string());
+        return Err(CommunityScriptsError::InvalidDigest);
     }
     let mut hasher = Sha256::new();
     hasher.update(bundle.source.as_bytes());
     let actual = hex_lower(&hasher.finalize());
     if !actual.eq_ignore_ascii_case(&bundle.source_sha256) {
-        return Err("Downloaded script source failed SHA-256 integrity verification".to_string());
+        return Err(CommunityScriptsError::IntegrityMismatch);
     }
     Ok(())
 }
 
+const LOWER_HEX: &[u8; 16] = b"0123456789abcdef";
+const UPPER_HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+fn push_hex_byte(out: &mut String, byte: u8, digits: &[u8; 16]) {
+    out.push(char::from(digits[usize::from(byte >> 4)]));
+    out.push(char::from(digits[usize::from(byte & 0x0f)]));
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
+    for &byte in bytes {
+        push_hex_byte(&mut out, byte, LOWER_HEX);
     }
     out
 }
@@ -438,8 +539,8 @@ fn percent_encode(raw: &str) -> String {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(char::from(byte));
         } else {
-            use std::fmt::Write;
-            let _ = write!(&mut out, "%{byte:02X}");
+            out.push('%');
+            push_hex_byte(&mut out, byte, UPPER_HEX);
         }
     }
     out
@@ -447,7 +548,7 @@ fn percent_encode(raw: &str) -> String {
 
 fn read_bounded_body(
     mut response: ureq::http::Response<ureq::Body>,
-) -> Result<(u16, String), String> {
+) -> Result<(u16, String), CommunityScriptsError> {
     let status = response.status().as_u16();
     let mut buf = Vec::new();
     response
@@ -455,40 +556,35 @@ fn read_bounded_body(
         .as_reader()
         .take(MAX_RESPONSE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|err| format!("Failed reading scripts API response: {err}"))?;
+        .map_err(|err| CommunityScriptsError::ResponseRead(err.to_string()))?;
     if buf.len() as u64 > MAX_RESPONSE_BYTES {
-        return Err("Scripts API response exceeded size limit".to_string());
+        return Err(CommunityScriptsError::ResponseTooLarge);
     }
-    let text = String::from_utf8(buf)
-        .map_err(|_| "Scripts API returned non-UTF-8 response".to_string())?;
+    let text = String::from_utf8(buf).map_err(|_| CommunityScriptsError::ResponseNotUtf8)?;
     Ok((status, text))
 }
 
 fn parse_json_response<T: for<'de> Deserialize<'de>>(
     response: ureq::http::Response<ureq::Body>,
-) -> Result<T, String> {
+) -> Result<T, CommunityScriptsError> {
     let (status, text) = read_bounded_body(response)?;
     if !(200..300).contains(&status) {
-        let server_msg = serde_json::from_str::<ApiErrorBody>(&text)
+        let message = serde_json::from_str::<ApiErrorBody>(&text)
             .ok()
             .and_then(|body| body.error)
             .filter(|msg| !msg.trim().is_empty());
-        return Err(match server_msg {
-            Some(msg) => format!("Scripts service error (HTTP {status}): {msg}"),
-            None => format!("Scripts service request failed (HTTP {status})"),
-        });
+        return Err(CommunityScriptsError::Service { status, message });
     }
-    serde_json::from_str(&text)
-        .map_err(|err| format!("Failed to decode scripts API response: {err}"))
+    serde_json::from_str(&text).map_err(|err| CommunityScriptsError::Decode(err.to_string()))
 }
 
-fn transport_error(error: ureq::Error) -> String {
+fn transport_error(error: ureq::Error) -> CommunityScriptsError {
     match error {
-        ureq::Error::Timeout(_) => "Community scripts request timed out".to_string(),
+        ureq::Error::Timeout(_) => CommunityScriptsError::TimedOut,
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
-            "Could not reach Aeris community scripts service; check your connection".to_string()
+            CommunityScriptsError::Unreachable
         }
-        other => format!("Community scripts network error: {other}"),
+        other => CommunityScriptsError::Network(other.to_string()),
     }
 }
 
@@ -514,6 +610,7 @@ mod tests {
             visibility: "public".to_string(),
             publisher_id: "sub-1".to_string(),
             publisher_name: "Alice".to_string(),
+            official: false,
             sdk_compatibility_epoch: 1,
             script_version: 2,
             capabilities: vec!["MarketBars".to_string()],

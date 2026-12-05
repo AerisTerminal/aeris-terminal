@@ -42,6 +42,7 @@ pub use aeris_charts_engine::{
     ExternalStudyPaneTarget as ChartStudyPaneTarget, ExternalStudyPlotKind as ChartStudyPlotKind,
     ExternalStudyPointStyle as ChartStudyPointStyle,
     ExternalStudyScaleTarget as ChartStudyScaleTarget, ExternalStudySceneBox as ChartStudySceneBox,
+    ExternalStudySceneCircle as ChartStudySceneCircle,
     ExternalStudySceneDelta as ChartStudySceneDelta,
     ExternalStudySceneLabel as ChartStudySceneLabel, ExternalStudySceneLine as ChartStudySceneLine,
     ExternalStudySceneLineFill as ChartStudySceneLineFill,
@@ -50,8 +51,9 @@ pub use aeris_charts_engine::{
     ExternalStudySceneTable as ChartStudySceneTable,
     ExternalStudySceneTableCell as ChartStudySceneTableCell,
     ExternalStudyTablePosition as ChartStudyTablePosition,
-    ExternalStudyTextAlign as ChartStudyTextAlign, ExternalStudyTextSize as ChartStudyTextSize,
-    ExternalStudyTextVAlign as ChartStudyTextVAlign,
+    ExternalStudyTextAlign as ChartStudyTextAlign,
+    ExternalStudyTextOverflow as ChartStudyTextOverflow,
+    ExternalStudyTextSize as ChartStudyTextSize, ExternalStudyTextVAlign as ChartStudyTextVAlign,
     ExternalStudyThresholdRegion as ChartStudyThresholdRegion,
 };
 use aeris_charts_render::color::Color;
@@ -1603,6 +1605,92 @@ impl AerisChartView {
         (start < end).then_some((start, end))
     }
 
+    /// Returns active main-pane pixel geometry and Y-scale parameters for viewport-aware studies.
+    #[must_use]
+    pub fn viewport_geometry(&self) -> Option<ChartViewportGeometry> {
+        let pane_w = self.engine.pane_w;
+        let pane_h = self.engine.pane_h;
+        if !pane_w.is_finite() || !pane_h.is_finite() || pane_w <= 0.0 || pane_h <= 0.0 {
+            return None;
+        }
+        let series_id = self
+            .primary_series_id_on_scale(0, PriceScaleTarget::Right)
+            .unwrap_or(0);
+        let bottom_coord = if pane_h > 1.0 { pane_h - 1.0 } else { pane_h };
+        let fallback_range = self
+            .engine
+            .price_scale_visible_range_for(0, PriceScaleTarget::Right);
+        let price_min = self
+            .engine
+            .series_coordinate_to_price(series_id, bottom_coord)
+            .or_else(|| fallback_range.map(|(lo, _)| lo))
+            .filter(|p| p.is_finite())?;
+        let price_max = self
+            .engine
+            .series_coordinate_to_price(series_id, 0.0)
+            .or_else(|| fallback_range.map(|(_, hi)| hi))
+            .filter(|p| p.is_finite())?;
+        let is_log_scale = self.engine.price_scale_mode_for(0, PriceScaleTarget::Right)
+            == Some(aeris_charts_engine::PriceScaleMode::Logarithmic);
+        let dpr = if self.engine.dpr.is_finite() && self.engine.dpr > 0.0 {
+            self.engine.dpr
+        } else {
+            1.0
+        };
+        let bar_spacing_px = self.engine.bar_spacing();
+        let x_bar0_px = if self.engine.time_scale.points_len() > 0 {
+            let coord = self.engine.time_scale.index_to_coordinate(0);
+            if coord.is_finite() { coord } else { 0.0 }
+        } else {
+            0.0
+        };
+        Some(ChartViewportGeometry {
+            pane_width_px: pane_w,
+            pane_height_px: pane_h,
+            dpr,
+            price_min,
+            price_max,
+            is_log_scale,
+            bar_spacing_px: if bar_spacing_px.is_finite() && bar_spacing_px >= 0.0 {
+                bar_spacing_px
+            } else {
+                0.0
+            },
+            x_bar0_px,
+        })
+    }
+
+    /// Returns the active chart theme palette mapped for theme-aware studies.
+    #[must_use]
+    pub fn theme_palette(&self) -> ChartThemePalette {
+        let overlay = self.canvas_overlay_theme();
+        let c = overlay.colors;
+        let bg_color = match self
+            .appearance_intent
+            .as_ref()
+            .map_or(&aeris_charts_engine::AppearanceColor::Theme, |intent| {
+                &intent.background_color
+            }) {
+            aeris_charts_engine::AppearanceColor::Custom(css_color) => Color::parse_css(css_color)
+                .map_or(c.surface, |parsed| {
+                    ThemeColor::from_rgba8(parsed.r(), parsed.g(), parsed.b(), parsed.a())
+                        .over(c.surface)
+                }),
+            aeris_charts_engine::AppearanceColor::Theme => c.surface,
+        };
+        ChartThemePalette {
+            is_dark: overlay.mode == aeris_design_system::ThemeMode::Dark,
+            bg_rgba: theme_color_rgba_u32(bg_color),
+            surface_rgba: theme_color_rgba_u32(c.surface_secondary.over(bg_color)),
+            fg_rgba: theme_color_rgba_u32(c.text_default),
+            muted_fg_rgba: theme_color_rgba_u32(c.text_secondary.over(bg_color)),
+            grid_rgba: theme_color_rgba_u32(c.border.over(bg_color)),
+            bull_rgba: theme_color_rgba_u32(c.bullish),
+            bear_rgba: theme_color_rgba_u32(c.bearish),
+            accent_rgba: theme_color_rgba_u32(c.primary),
+        }
+    }
+
     /// Restores a persisted visible time range without replacing chart data.
     pub fn set_visible_time_range_unix_nanos(&mut self, start: i64, end: i64) -> bool {
         if start >= end {
@@ -3056,3 +3144,39 @@ pub use studies::{
     ChartStudyUpdateBadge, ChartStudyValueFormat, DEFAULT_STUDY_LINE_WIDTH,
     MAXIMUM_STUDY_LINE_WIDTH,
 };
+
+/// Active main-pane pixel geometry and Y-scale parameters for `super::viewport::*` studies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChartViewportGeometry {
+    pub pane_width_px: f64,
+    pub pane_height_px: f64,
+    pub dpr: f64,
+    pub price_min: f64,
+    pub price_max: f64,
+    pub is_log_scale: bool,
+    pub bar_spacing_px: f64,
+    pub x_bar0_px: f64,
+}
+
+/// Active chart theme palette (packed `0xRRGGBBAA` `u32` channels) for `super::theme::*` studies.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChartThemePalette {
+    pub is_dark: bool,
+    pub bg_rgba: u32,
+    pub surface_rgba: u32,
+    pub fg_rgba: u32,
+    pub muted_fg_rgba: u32,
+    pub grid_rgba: u32,
+    pub bull_rgba: u32,
+    pub bear_rgba: u32,
+    pub accent_rgba: u32,
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn theme_color_rgba_u32(color: ThemeColor) -> u32 {
+    let r = (color.red().clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (color.green().clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (color.blue().clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (color.alpha().clamp(0.0, 1.0) * 255.0).round() as u8;
+    u32::from_be_bytes([r, g, b, a])
+}

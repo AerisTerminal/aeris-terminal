@@ -23,8 +23,9 @@ use crate::{
     StudyMtfConfirmation, StudyMtfGapPolicy, StudyOpenInterestSample, StudyOutputPresentation,
     StudyPoint, StudyPolylineObject, StudyRequestContext, StudySceneObject, StudySceneObjectId,
     StudySceneState, StudySession, StudySettingValue, StudySource, StudyTableCell,
-    StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize, StudyTextVAlign,
-    StudyUpdateCadence, StudyVenueLiquidations, align_higher_timeframe_bar, fixed_point_to_f64,
+    StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextOverflow, StudyTextSize,
+    StudyTextVAlign, StudyThemePalette, StudyUpdateCadence, StudyUpdateReason,
+    StudyVenueLiquidations, StudyViewportGeometry, align_higher_timeframe_bar, fixed_point_to_f64,
     intrabar_range,
 };
 use chrono::{Datelike, TimeZone, Timelike, Utc};
@@ -112,6 +113,21 @@ pub const WASM_EXPORT_SCENE_LEN: &str = "aeris_study_scene_len";
 /// Optional guest export computing one incremental bar step inside a persistent bounded store:
 /// `(bar_index: u32, flags: u32, open: f64, high: f64, low: f64, close: f64, volume: f64, timestamp_ns: i64, out_ptr: u32, output_count: u32) -> i32`.
 pub const WASM_EXPORT_ON_BAR: &str = "aeris_study_on_bar";
+/// Optional guest export resetting temporary host-transfer scratch arena at wave start (`() -> ()`).
+pub const WASM_EXPORT_BEGIN_WAVE: &str = "aeris_study_begin_wave";
+/// Optional guest export allocating `byte_len` bytes from the reusable wave scratch arena (`u32 -> u32`).
+pub const WASM_EXPORT_ALLOC_SCRATCH: &str = "aeris_study_alloc_scratch";
+/// Optional guest export receiving wave execution context `(update_reason: u32, dirty_from: u32)`.
+pub const WASM_EXPORT_SET_EXEC_CONTEXT: &str = "aeris_study_set_exec_context";
+/// Optional guest export receiving active chart theme palette
+/// `(is_dark, bg, surface, fg, muted_fg, grid, bull, bear, accent)`.
+pub const WASM_EXPORT_SET_THEME: &str = "aeris_study_set_theme";
+/// Optional guest export receiving pane pixel geometry and Y-axis transform params
+/// `(pane_w, pane_h, dpr, price_min, price_max, is_log, bar_spacing, log_logical_offset, log_coord_offset)`.
+pub const WASM_EXPORT_SET_VIEWPORT_GEOMETRY: &str = "aeris_study_set_viewport_geometry";
+/// Optional guest export receiving packed structure-of-arrays historical price-level footprint buffers:
+/// `(offsets_ptr, has_data_ptr, steps_ptr, prices_ptr, buy_vols_ptr, sell_vols_ptr, bar_count, total_levels)`.
+pub const WASM_EXPORT_SET_FOOTPRINT: &str = "aeris_study_set_footprint";
 /// Required guest linear memory export name.
 pub const WASM_EXPORT_MEMORY: &str = "memory";
 
@@ -154,6 +170,9 @@ const OP_STRATEGY_EXIT_TRAILING: u8 = 27;
 const OP_STRATEGY_CANCEL: u8 = 28;
 const OP_STRATEGY_CANCEL_ALL: u8 = 29;
 const OP_ANCHOR_PREFIX: u8 = 30;
+const OP_BOX_TEXT_CTRL_PREFIX: u8 = 31;
+const OP_POLYLINE_FILL_PREFIX: u8 = 32;
+const OP_CIRCLE_V1: u8 = 33;
 
 /// Maximum numeric/string input parameters passed across the WASM boundary.
 const MAX_WASM_PARAMS: usize = 32;
@@ -402,6 +421,20 @@ pub struct WasmExecutionExtras {
     pub tape_profile: Option<Vec<f64>>,
     pub open_interest: Option<WasmOpenInterestColumns>,
     pub strategy_config: Option<crate::strategy::StrategyConfig>,
+    pub theme: Option<StudyThemePalette>,
+    pub viewport_geometry: Option<StudyViewportGeometry>,
+    pub footprint: Option<WasmFootprintSoa>,
+}
+
+/// Flat packed Structure-of-Arrays price-level footprint buffers aligned per bar (`bar_offsets.len() == bar_count + 1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WasmFootprintSoa {
+    pub bar_offsets: Vec<u32>,
+    pub has_data: Vec<u8>,
+    pub level_steps: Vec<f64>,
+    pub prices: Vec<f64>,
+    pub buy_vols: Vec<f64>,
+    pub sell_vols: Vec<f64>,
 }
 
 /// Complete host runtime bridge configuration for wrapping a [`CompiledWasmStudy`] into a
@@ -418,10 +451,12 @@ pub struct WasmStudyRuntimeSpec {
     pub sessions: Vec<StudySession>,
     pub timezone_override: Option<String>,
     pub include_order_flow: bool,
+    pub include_footprint: bool,
     pub include_quotes_depth: bool,
     pub include_open_interest: bool,
     pub include_liquidations: bool,
     pub uses_viewport: bool,
+    pub program_digest: Option<[u8; 32]>,
     pub update_cadence: StudyUpdateCadence,
     pub optional_secondary_inputs: bool,
     pub fills: Vec<(StudyFillSpec, Option<StudyColor>)>,
@@ -443,10 +478,12 @@ impl Default for WasmStudyRuntimeSpec {
             sessions: Vec::new(),
             timezone_override: None,
             include_order_flow: false,
+            include_footprint: false,
             include_quotes_depth: false,
             include_open_interest: false,
             include_liquidations: false,
             uses_viewport: false,
+            program_digest: None,
             update_cadence: StudyUpdateCadence::EveryTick,
             optional_secondary_inputs: true,
             fills: Vec::new(),
@@ -480,6 +517,8 @@ pub struct WasmStudyMeta {
     pub is_confirmed_bar: bool,
     pub is_new_bar: bool,
     pub symbol: String,
+    pub update_reason: StudyUpdateReason,
+    pub dirty_from: usize,
 }
 
 /// Bounded execution telemetry captured from the most recent sandboxed WASM study wave.
@@ -667,10 +706,7 @@ impl WasmIncrementalInstance {
     }
 
     fn snapshot_memory_trimmed(&self) -> (usize, Vec<u8>) {
-        let data = self.memory.data(&self.store);
-        let total = data.len();
-        let used = data.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
-        (total, data[..used].to_vec())
+        snapshot_memory_trimmed(self.memory, &self.store)
     }
 
     fn restore_memory_trimmed(
@@ -678,22 +714,115 @@ impl WasmIncrementalInstance {
         total_bytes: usize,
         prefix: &[u8],
     ) -> Result<(), WasmSandboxError> {
-        let current_bytes = self.memory.data_size(&self.store);
-        if total_bytes > current_bytes {
-            let page_bytes = 65_536_usize;
-            let extra_pages = (total_bytes - current_bytes).div_ceil(page_bytes);
-            self.memory
-                .grow(&mut self.store, extra_pages as u64)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-        }
-        let data = self.memory.data_mut(&mut self.store);
-        if prefix.len() > data.len() {
-            return Err(WasmSandboxError::MemoryAccessOutOfBounds);
-        }
-        data[..prefix.len()].copy_from_slice(prefix);
-        data[prefix.len()..].fill(0);
-        Ok(())
+        restore_memory_trimmed(self.memory, &mut self.store, total_bytes, prefix)
     }
+}
+
+fn wasm_bytes_fingerprint(bytes: &[u8]) -> [u8; 32] {
+    use std::hash::{Hash, Hasher};
+
+    let mut out = [0_u8; 32];
+    let (slots, _) = out.as_chunks_mut::<8>();
+    for (chunk_idx, slot) in slots.iter_mut().enumerate() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (chunk_idx as u64).hash(&mut h);
+        bytes.len().hash(&mut h);
+        bytes.hash(&mut h);
+        *slot = h.finish().to_le_bytes();
+    }
+    out
+}
+
+fn snapshot_memory_trimmed(
+    memory: wasmi::Memory,
+    store: &Store<SandboxStoreState>,
+) -> (usize, Vec<u8>) {
+    let data = memory.data(store);
+    let total = data.len();
+    let used = data.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+    (total, data[..used].to_vec())
+}
+
+fn restore_memory_trimmed(
+    memory: wasmi::Memory,
+    store: &mut Store<SandboxStoreState>,
+    total_bytes: usize,
+    prefix: &[u8],
+) -> Result<(), WasmSandboxError> {
+    let current_bytes = memory.data_size(&*store);
+    if total_bytes > current_bytes {
+        let page_bytes = 65_536_usize;
+        let extra_pages = (total_bytes - current_bytes).div_ceil(page_bytes);
+        memory
+            .grow(&mut *store, extra_pages as u64)
+            .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+    }
+    let data = memory.data_mut(store);
+    if prefix.len() > data.len() {
+        return Err(WasmSandboxError::MemoryAccessOutOfBounds);
+    }
+    data[..prefix.len()].copy_from_slice(prefix);
+    data[prefix.len()..].fill(0);
+    Ok(())
+}
+
+/// Persistent sandboxed WebAssembly instance for `run(ctx)` indicators (`aeris_study_calculate*`),
+/// keeping guest linear memory (`ctx.state::<T>()`) alive across ticks/pans while resetting only
+/// host-transfer scratch allocations at the start of each wave.
+pub struct WasmRunInstance {
+    store: Store<SandboxStoreState>,
+    instance: wasmi::Instance,
+    memory: wasmi::Memory,
+    alloc_fn: wasmi::TypedFunc<u32, u32>,
+    alloc_scratch_fn: Option<wasmi::TypedFunc<u32, u32>>,
+    begin_wave_fn: Option<wasmi::TypedFunc<(), ()>>,
+    single_fn: wasmi::TypedFunc<(u32, u32, u32), i32>,
+    multi_fn: Option<wasmi::TypedFunc<(u32, u32, u32, u32), i32>>,
+    limits: StudySandboxLimits,
+    transaction_generation: u64,
+}
+
+#[derive(Clone, Default)]
+struct WasmRunTransactionState {
+    generation: u64,
+    series_key: Option<BarSeriesKey>,
+    memory_total_bytes: usize,
+    memory_prefix: Vec<u8>,
+    footprint_cache: FootprintCache,
+}
+
+/// Live footprint levels per bar open: the price step they were binned at and each level's
+/// `(price, buy quantity, sell quantity)`, bounded to the newest bars.
+type FootprintCache = BTreeMap<i64, (f64, Vec<(i64, i64, i64)>)>;
+
+fn wasm_run_state_runtime_bytes(state: &WasmRunTransactionState) -> usize {
+    let fp_bytes = state
+        .footprint_cache
+        .values()
+        .map(|(_, levels)| {
+            size_of::<i64>() + size_of::<f64>() + levels.capacity() * size_of::<(i64, i64, i64)>()
+        })
+        .sum::<usize>();
+    size_of::<WasmRunTransactionState>()
+        .saturating_add(state.memory_prefix.capacity())
+        .saturating_add(fp_bytes)
+}
+
+fn wasm_run_state_clone(state: &WasmRunTransactionState) -> WasmRunTransactionState {
+    state.clone()
+}
+
+#[allow(clippy::unnecessary_wraps)]
+fn wasm_run_state_factory(
+    _settings: &crate::StudySettings,
+) -> Result<aeris_market_runtime::study::NativeStudyState, String> {
+    Ok(
+        aeris_market_runtime::study::NativeStudyState::new_transactional(
+            WasmRunTransactionState::default(),
+            wasm_run_state_runtime_bytes,
+            wasm_run_state_clone,
+        ),
+    )
 }
 
 /// Pre-compiled, zero-authority WebAssembly study module validated against
@@ -702,6 +831,7 @@ impl WasmIncrementalInstance {
 pub struct CompiledWasmStudy {
     engine: Engine,
     module: Arc<Module>,
+    program_digest: [u8; 32],
 }
 
 impl fmt::Debug for CompiledWasmStudy {
@@ -748,9 +878,16 @@ impl CompiledWasmStudy {
         let compiled = Self {
             engine,
             module: Arc::new(module),
+            program_digest: wasm_bytes_fingerprint(wasm_bytes),
         };
         compiled.verify_abi_and_exports(limits)?;
         Ok(compiled)
+    }
+
+    /// Deterministic content fingerprint of the compiled WebAssembly module.
+    #[must_use]
+    pub const fn program_digest(&self) -> [u8; 32] {
+        self.program_digest
     }
 
     fn create_store(
@@ -924,6 +1061,8 @@ impl CompiledWasmStudy {
             is_confirmed_bar: true,
             is_new_bar: false,
             symbol: String::new(),
+            update_reason: StudyUpdateReason::Full,
+            dirty_from: 0,
         };
         self.execute_columnar_with_meta(bars, output_count, params, viewport, &meta, limits)
     }
@@ -1053,13 +1192,57 @@ impl CompiledWasmStudy {
         )
     }
 
+    /// Instantiates a persistent `run(ctx)` instance bounded by `limits` for multi-wave execution.
+    ///
+    /// # Errors
+    /// Returns [`WasmSandboxError`] on instantiation trap or missing required exports.
+    pub fn instantiate_run(
+        &self,
+        limits: StudySandboxLimits,
+    ) -> Result<WasmRunInstance, WasmSandboxError> {
+        let mut store = self.create_store(limits)?;
+        let linker = Linker::<SandboxStoreState>::new(&self.engine);
+        let instance = linker
+            .instantiate_and_start(&mut store, &self.module)
+            .map_err(|err| classify_wasmi_error(&err, true))?;
+        let memory = instance
+            .get_memory(&store, WASM_EXPORT_MEMORY)
+            .ok_or(WasmSandboxError::MissingExport(WASM_EXPORT_MEMORY))?;
+        let alloc_fn = instance
+            .get_typed_func::<u32, u32>(&store, WASM_EXPORT_ALLOC)
+            .map_err(|_| WasmSandboxError::MissingExport(WASM_EXPORT_ALLOC))?;
+        let alloc_scratch_fn = instance
+            .get_typed_func::<u32, u32>(&store, WASM_EXPORT_ALLOC_SCRATCH)
+            .ok();
+        let begin_wave_fn = instance
+            .get_typed_func::<(), ()>(&store, WASM_EXPORT_BEGIN_WAVE)
+            .ok();
+        let multi_fn = instance
+            .get_typed_func::<(u32, u32, u32, u32), i32>(&store, WASM_EXPORT_CALCULATE_MULTI)
+            .ok();
+        let single_fn = instance
+            .get_typed_func::<(u32, u32, u32), i32>(&store, WASM_EXPORT_CALCULATE)
+            .map_err(|_| WasmSandboxError::MissingExport(WASM_EXPORT_CALCULATE))?;
+        Ok(WasmRunInstance {
+            store,
+            instance,
+            memory,
+            alloc_fn,
+            alloc_scratch_fn,
+            begin_wave_fn,
+            single_fn,
+            multi_fn,
+            limits,
+            transaction_generation: 0,
+        })
+    }
+
     /// Executes a sandboxed study with the complete canonical Aeris data context (`WasmExecutionExtras`).
     ///
     /// # Errors
     /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
     /// violation, guest trap, guest error code, or non-finite infinite output.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
     pub fn execute_columnar_complete(
         &self,
         bars: &StudySandboxColumnarBars,
@@ -1074,7 +1257,6 @@ impl CompiledWasmStudy {
         extras: Option<&WasmExecutionExtras>,
         limits: StudySandboxLimits,
     ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
-        let started_at = Instant::now();
         let count = output_count.clamp(1, 32);
         if !bars.is_consistent() {
             return Err(WasmSandboxError::InconsistentInputBars);
@@ -1098,57 +1280,140 @@ impl CompiledWasmStudy {
                 actual: bar_count,
             });
         }
+        let mut run_instance = self.instantiate_run(limits)?;
+        run_instance.execute_wave(
+            bars,
+            count,
+            params,
+            str_params,
+            secondaries,
+            order_flow,
+            liquidations,
+            viewport,
+            meta,
+            extras,
+        )
+    }
+}
 
-        let mut store = self.create_store(limits)?;
-        let initial_fuel = limits.max_instruction_fuel;
-        let linker = Linker::<SandboxStoreState>::new(&self.engine);
-        let instance = linker
-            .instantiate_and_start(&mut store, &self.module)
-            .map_err(|err| classify_wasmi_error(&err, true))?;
+impl WasmRunInstance {
+    /// Returns the current allocated WebAssembly linear memory size in bytes.
+    #[must_use]
+    pub fn memory_byte_len(&self) -> usize {
+        self.memory.data_size(&self.store)
+    }
 
-        let memory = instance
-            .get_memory(&store, WASM_EXPORT_MEMORY)
-            .ok_or(WasmSandboxError::MissingExport(WASM_EXPORT_MEMORY))?;
-        let alloc_fn = instance
-            .get_typed_func::<u32, u32>(&store, WASM_EXPORT_ALLOC)
-            .map_err(|_| WasmSandboxError::MissingExport(WASM_EXPORT_ALLOC))?;
-        let multi_fn = instance
-            .get_typed_func::<(u32, u32, u32, u32), i32>(&store, WASM_EXPORT_CALCULATE_MULTI)
-            .ok();
-        let single_fn = instance
-            .get_typed_func::<(u32, u32, u32), i32>(&store, WASM_EXPORT_CALCULATE)
-            .map_err(|_| WasmSandboxError::MissingExport(WASM_EXPORT_CALCULATE))?;
-        apply_wasm_params(instance, &mut store, params)?;
-        if let Some(ext) = extras {
-            apply_wasm_param_names(instance, &mut store, memory, alloc_fn, &ext.param_names)?;
+    /// Executes one data or viewport wave inside this persistent instance, preserving guest
+    /// `ctx.state::<T>()` while resetting only the temporary host-transfer scratch arena.
+    ///
+    /// # Errors
+    /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
+    /// violation, guest trap, guest error code, or non-finite output.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_wave(
+        &mut self,
+        bars: &StudySandboxColumnarBars,
+        output_count: usize,
+        params: &[f64],
+        str_params: &[(usize, String)],
+        secondaries: &[WasmAlignedSecondary],
+        order_flow: Option<&WasmOrderFlowColumns>,
+        liquidations: &[WasmVenueLiquidationColumns],
+        viewport: Option<(usize, usize)>,
+        meta: &WasmStudyMeta,
+        extras: Option<&WasmExecutionExtras>,
+    ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
+        let started_at = Instant::now();
+        let count = output_count.clamp(1, 32);
+        if !bars.is_consistent() {
+            return Err(WasmSandboxError::InconsistentInputBars);
         }
-        apply_wasm_str_params(instance, &mut store, memory, alloc_fn, str_params)?;
-        apply_wasm_viewport(instance, &mut store, viewport, bar_count)?;
+        let bar_count = bars.len();
+        if bar_count == 0 {
+            return Ok(WasmMultiExecutionResult {
+                outputs: vec![Vec::new(); count],
+                scene_bytes: Vec::new(),
+                fuel_consumed: 0,
+                elapsed_micros: 0,
+                alerts: Vec::new(),
+                logs: Vec::new(),
+                scene_object_count: 0,
+                strategy_report: None,
+            });
+        }
+        if bar_count > self.limits.max_output_points {
+            return Err(WasmSandboxError::InputTooLarge {
+                maximum: self.limits.max_output_points,
+                actual: bar_count,
+            });
+        }
+        self.store
+            .set_fuel(self.limits.max_instruction_fuel)
+            .map_err(|err| classify_wasmi_error(&err, true))?;
+        let initial_fuel = self.limits.max_instruction_fuel;
+        if let Some(begin_wave) = self.begin_wave_fn {
+            begin_wave
+                .call(&mut self.store, ())
+                .map_err(|err| classify_wasmi_error(&err, false))?;
+        }
+        let xfer_alloc = self.alloc_scratch_fn.unwrap_or(self.alloc_fn);
+        let instance = self.instance;
+        let memory = self.memory;
+        apply_wasm_params(instance, &mut self.store, params)?;
+        if let Some(ext) = extras {
+            apply_wasm_param_names(
+                instance,
+                &mut self.store,
+                memory,
+                xfer_alloc,
+                &ext.param_names,
+            )?;
+        }
+        apply_wasm_str_params(instance, &mut self.store, memory, xfer_alloc, str_params)?;
+        apply_wasm_viewport(instance, &mut self.store, viewport, bar_count)?;
         apply_wasm_timestamps(
             instance,
-            &mut store,
+            &mut self.store,
             memory,
-            alloc_fn,
+            xfer_alloc,
             &bars.timestamps_unix_nanos,
         )?;
-        apply_wasm_meta(instance, &mut store, memory, alloc_fn, meta)?;
+        apply_wasm_meta(instance, &mut self.store, memory, xfer_alloc, meta)?;
+        apply_wasm_exec_context(instance, &mut self.store, meta)?;
+        apply_wasm_theme(instance, &mut self.store, extras.and_then(|ext| ext.theme))?;
+        apply_wasm_viewport_geometry(
+            instance,
+            &mut self.store,
+            extras.and_then(|ext| ext.viewport_geometry),
+        )?;
         apply_wasm_secondaries(
             instance,
-            &mut store,
+            &mut self.store,
             memory,
-            alloc_fn,
+            xfer_alloc,
             secondaries,
             bar_count,
         )?;
         if let Some(of) = order_flow {
-            apply_wasm_order_flow(instance, &mut store, memory, alloc_fn, of, bar_count)?;
+            apply_wasm_order_flow(instance, &mut self.store, memory, xfer_alloc, of, bar_count)?;
+        }
+        if let Some(footprint) = extras.and_then(|ext| ext.footprint.as_ref()) {
+            apply_wasm_footprint(
+                instance,
+                &mut self.store,
+                memory,
+                xfer_alloc,
+                footprint,
+                bar_count,
+            )?;
         }
         if !liquidations.is_empty() {
             apply_wasm_liquidations(
                 instance,
-                &mut store,
+                &mut self.store,
                 memory,
-                alloc_fn,
+                xfer_alloc,
                 liquidations,
                 bar_count,
             )?;
@@ -1156,9 +1421,9 @@ impl CompiledWasmStudy {
         if let Some(ext) = extras {
             apply_wasm_extras(
                 instance,
-                &mut store,
+                &mut self.store,
                 memory,
-                alloc_fn,
+                xfer_alloc,
                 &bars.timestamps_unix_nanos,
                 ext,
             )?;
@@ -1176,14 +1441,24 @@ impl CompiledWasmStudy {
                 requested_bytes: usize::MAX,
             },
         )?;
-        let (input_len_u32, out_len_u32, bar_count_u32, out_count_u32) =
-            checked_wasm_sizes(input_bytes.len(), out_byte_len, bar_count, count, limits)?;
+        let (input_len_u32, out_len_u32, bar_count_u32, out_count_u32) = checked_wasm_sizes(
+            input_bytes.len(),
+            out_byte_len,
+            bar_count,
+            count,
+            self.limits,
+        )?;
 
-        let bars_ptr = alloc_guest(&mut store, alloc_fn, input_len_u32, input_bytes.len())?;
-        let out_ptr = alloc_guest(&mut store, alloc_fn, out_len_u32, out_byte_len)?;
+        let bars_ptr = alloc_guest(
+            &mut self.store,
+            xfer_alloc,
+            input_len_u32,
+            input_bytes.len(),
+        )?;
+        let out_ptr = alloc_guest(&mut self.store, xfer_alloc, out_len_u32, out_byte_len)?;
 
         memory
-            .write(&mut store, bars_ptr as usize, &input_bytes)
+            .write(&mut self.store, bars_ptr as usize, &input_bytes)
             .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
         let nan_fill: Vec<u8> = f64::NAN
             .to_le_bytes()
@@ -1192,19 +1467,19 @@ impl CompiledWasmStudy {
             .take(out_byte_len)
             .collect();
         memory
-            .write(&mut store, out_ptr as usize, &nan_fill)
+            .write(&mut self.store, out_ptr as usize, &nan_fill)
             .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
 
-        let status = if let Some(multi) = multi_fn {
+        let status = if let Some(multi) = self.multi_fn {
             multi
                 .call(
-                    &mut store,
+                    &mut self.store,
                     (bars_ptr, bar_count_u32, out_ptr, out_count_u32),
                 )
                 .map_err(|err| classify_wasmi_error(&err, false))?
         } else {
-            single_fn
-                .call(&mut store, (bars_ptr, bar_count_u32, out_ptr))
+            self.single_fn
+                .call(&mut self.store, (bars_ptr, bar_count_u32, out_ptr))
                 .map_err(|err| classify_wasmi_error(&err, false))?
         };
         if status != 0 {
@@ -1213,14 +1488,14 @@ impl CompiledWasmStudy {
 
         let mut raw_output = vec![0_u8; out_byte_len];
         memory
-            .read(&store, out_ptr as usize, &mut raw_output)
+            .read(&self.store, out_ptr as usize, &mut raw_output)
             .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
         let flat = decode_output_f64_values(&raw_output, total_out_values)?;
         let outputs: Vec<Vec<Option<f64>>> = flat
             .chunks_exact(bar_count)
             .map(<[Option<f64>]>::to_vec)
             .collect();
-        let scene_bytes = read_wasm_scene_buffer(instance, &mut store, memory)?;
+        let scene_bytes = read_wasm_scene_buffer(instance, &mut self.store, memory)?;
         let base_strategy_cfg = extras
             .and_then(|ext| ext.strategy_config)
             .unwrap_or_default();
@@ -1246,7 +1521,7 @@ impl CompiledWasmStudy {
             )
         };
 
-        let remaining_fuel = store.get_fuel().unwrap_or(0);
+        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
         let fuel_consumed = initial_fuel.saturating_sub(remaining_fuel);
         let elapsed_micros = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok(WasmMultiExecutionResult {
@@ -1260,7 +1535,9 @@ impl CompiledWasmStudy {
             strategy_report,
         })
     }
+}
 
+impl CompiledWasmStudy {
     /// Executes a single-output sandboxed study over one columnized OHLCV bar batch.
     ///
     /// # Errors
@@ -1410,11 +1687,20 @@ impl CompiledWasmStudy {
         // `WasmHostTransactionState` owned by `StudyRuntime` (via `wasm_host_state_factory`).
         let persistent_instance: Arc<Mutex<Option<WasmIncrementalInstance>>> =
             Arc::new(Mutex::new(None));
+        // Persistent sandbox instance for `run(ctx)` indicators (`aeris_study_calculate*`),
+        // synchronized by `WasmRunTransactionState` in `intrabar_state`.
+        let persistent_run_instance: Arc<Mutex<Option<WasmRunInstance>>> =
+            Arc::new(Mutex::new(None));
+        let program_digest = Some(spec.program_digest.unwrap_or(compiled.program_digest));
 
         let mut program = NativeStudyProgram::dynamic(Arc::new(
             move |context: &mut StudyExecutionContext<'_>| {
                 let mut tx_state = context
                     .state_mut::<WasmHostTransactionState>()
+                    .cloned()
+                    .unwrap_or_default();
+                let mut tx_run = context
+                    .intrabar_state_mut::<WasmRunTransactionState>()
                     .cloned()
                     .unwrap_or_default();
                 let Some(StudyInputSeries::Market(market)) = context.input(0) else {
@@ -1564,6 +1850,8 @@ impl CompiledWasmStudy {
                     is_confirmed_bar: exec_meta.is_confirmed_bar,
                     is_new_bar: exec_meta.is_new_bar,
                     symbol: symbol.clone(),
+                    update_reason: exec_meta.update_reason,
+                    dirty_from: exec_meta.dirty_from.saturating_sub(start),
                 };
                 let prev_oi_total = tx_state.last_oi_bucket_total;
                 let prev_liq_total = tx_state.last_liq_bucket_total;
@@ -1885,6 +2173,30 @@ impl CompiledWasmStudy {
                 };
                 tx_state.last_liq_bucket_total = liq_bucket_total;
 
+                let is_full_reset = exec_meta.update_reason
+                    == aeris_market_runtime::study::StudyUpdateReason::Full
+                    || tx_run.generation == 0
+                    || tx_run.series_key.as_ref() != Some(series_key);
+                if is_full_reset {
+                    if tx_run.series_key.as_ref() != Some(series_key)
+                        || exec_meta.update_reason
+                            == aeris_market_runtime::study::StudyUpdateReason::Full
+                    {
+                        tx_run.footprint_cache.clear();
+                    }
+                    tx_run.series_key = Some(series_key.clone());
+                }
+                let footprint = spec.include_footprint.then(|| {
+                    aggregate_footprint_soa(
+                        &columnar,
+                        live_trades,
+                        &mut tx_run.footprint_cache,
+                        syminfo_ext.mintick,
+                        limits.max_output_points,
+                    )
+                });
+                let chart_ctx = context.chart_context();
+
                 let extras = WasmExecutionExtras {
                     param_names: spec.param_identifiers.clone(),
                     raw_secondaries,
@@ -1897,9 +2209,43 @@ impl CompiledWasmStudy {
                     tape_profile,
                     open_interest,
                     strategy_config: Some(spec.strategy_config),
+                    theme: chart_ctx.theme,
+                    viewport_geometry: chart_ctx.viewport,
+                    footprint,
                 };
                 let exec_started = Instant::now();
-                let result = match compiled.execute_columnar_complete(
+                let mut run_guard = persistent_run_instance
+                    .lock()
+                    .map_err(|_| "wasm study run store lock poisoned".to_string())?;
+                if is_full_reset {
+                    *run_guard = Some(
+                        compiled
+                            .instantiate_run(limits)
+                            .map_err(|e| e.to_string())?,
+                    );
+                } else if run_guard
+                    .as_ref()
+                    .is_none_or(|inst| inst.transaction_generation != tx_run.generation)
+                {
+                    let mut restored = compiled
+                        .instantiate_run(limits)
+                        .map_err(|e| e.to_string())?;
+                    if tx_run.memory_total_bytes > 0 {
+                        restore_memory_trimmed(
+                            restored.memory,
+                            &mut restored.store,
+                            tx_run.memory_total_bytes,
+                            &tx_run.memory_prefix,
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    restored.transaction_generation = tx_run.generation;
+                    *run_guard = Some(restored);
+                }
+                let Some(run_inst) = run_guard.as_mut() else {
+                    return Err("wasm study run instance unavailable".to_string());
+                };
+                let result = match run_inst.execute_wave(
                     &columnar,
                     count,
                     &params,
@@ -1910,10 +2256,21 @@ impl CompiledWasmStudy {
                     viewport,
                     &wasm_meta,
                     Some(&extras),
-                    limits,
                 ) {
-                    Ok(res) => res,
+                    Ok(res) => {
+                        let (mem_total, mem_prefix) =
+                            snapshot_memory_trimmed(run_inst.memory, &run_inst.store);
+                        let next_gen = tx_run.generation.wrapping_add(1).max(1);
+                        run_inst.transaction_generation = next_gen;
+                        tx_run.generation = next_gen;
+                        tx_run.memory_total_bytes = mem_total;
+                        tx_run.memory_prefix = mem_prefix;
+                        drop(run_guard);
+                        res
+                    }
                     Err(err) => {
+                        *run_guard = None;
+                        drop(run_guard);
                         let detail = err.to_string();
                         if let Some(sink) = &spec.telemetry_sink
                             && let Ok(mut guard) = sink.lock()
@@ -1980,6 +2337,9 @@ impl CompiledWasmStudy {
                 if let Some(state_slot) = context.state_mut::<WasmHostTransactionState>() {
                     *state_slot = tx_state;
                 }
+                if let Some(run_slot) = context.intrabar_state_mut::<WasmRunTransactionState>() {
+                    *run_slot = tx_run;
+                }
                 if let Some(sink) = &spec.telemetry_sink
                     && let Ok(mut guard) = sink.lock()
                 {
@@ -1998,7 +2358,11 @@ impl CompiledWasmStudy {
             },
         ))
         .with_state(wasm_host_state_factory)
+        .with_intrabar_state(wasm_run_state_factory)
         .with_update_cadence(update_cadence);
+        if let Some(digest) = program_digest {
+            program = program.with_program_digest(digest);
+        }
         if optional_secondary_inputs {
             program = program.with_optional_secondary_inputs();
         }
@@ -2187,6 +2551,319 @@ fn apply_wasm_meta(
                 flags,
                 sym_ptr,
                 sym_len_u32,
+            ),
+        )
+        .map_err(|err| classify_wasmi_error(&err, false))
+}
+
+fn write_guest_slice(
+    store: &mut Store<SandboxStoreState>,
+    memory: wasmi::Memory,
+    alloc_fn: wasmi::TypedFunc<u32, u32>,
+    bytes: &[u8],
+) -> Result<u32, WasmSandboxError> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
+    let len_u32 = u32::try_from(bytes.len()).map_err(|_| WasmSandboxError::AllocationFailed {
+        requested_bytes: bytes.len(),
+    })?;
+    let ptr = alloc_guest(store, alloc_fn, len_u32, bytes.len())?;
+    memory
+        .write(&mut *store, ptr as usize, bytes)
+        .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+    Ok(ptr)
+}
+
+fn pack_study_color_u32(c: StudyColor) -> u32 {
+    u32::from_be_bytes([c.r, c.g, c.b, c.a])
+}
+
+fn apply_wasm_exec_context(
+    instance: wasmi::Instance,
+    store: &mut Store<SandboxStoreState>,
+    meta: &WasmStudyMeta,
+) -> Result<(), WasmSandboxError> {
+    let Ok(set_ctx_fn) =
+        instance.get_typed_func::<(u32, u32), ()>(&*store, WASM_EXPORT_SET_EXEC_CONTEXT)
+    else {
+        return Ok(());
+    };
+    let dirty_u32 = u32::try_from(meta.dirty_from).unwrap_or(u32::MAX);
+    set_ctx_fn
+        .call(
+            &mut *store,
+            (u32::from(meta.update_reason as u8), dirty_u32),
+        )
+        .map_err(|err| classify_wasmi_error(&err, false))
+}
+
+fn apply_wasm_theme(
+    instance: wasmi::Instance,
+    store: &mut Store<SandboxStoreState>,
+    theme: Option<StudyThemePalette>,
+) -> Result<(), WasmSandboxError> {
+    let Ok(set_theme_fn) = instance
+        .get_typed_func::<(u32, u32, u32, u32, u32, u32, u32, u32, u32), ()>(
+            &*store,
+            WASM_EXPORT_SET_THEME,
+        )
+    else {
+        return Ok(());
+    };
+    let t = theme.unwrap_or_default();
+    set_theme_fn
+        .call(
+            &mut *store,
+            (
+                u32::from(t.is_dark),
+                pack_study_color_u32(t.bg),
+                pack_study_color_u32(t.surface),
+                pack_study_color_u32(t.fg),
+                pack_study_color_u32(t.muted_fg),
+                pack_study_color_u32(t.grid),
+                pack_study_color_u32(t.bull),
+                pack_study_color_u32(t.bear),
+                pack_study_color_u32(t.accent),
+            ),
+        )
+        .map_err(|err| classify_wasmi_error(&err, false))
+}
+
+fn apply_wasm_viewport_geometry(
+    instance: wasmi::Instance,
+    store: &mut Store<SandboxStoreState>,
+    geometry: Option<StudyViewportGeometry>,
+) -> Result<(), WasmSandboxError> {
+    let g = geometry.unwrap_or_default();
+    if let Ok(set_geom_fn) = instance
+        .get_typed_func::<(f64, f64, f64, f64, f64, u32, f64, i32, f64, f64), ()>(
+            &*store,
+            WASM_EXPORT_SET_VIEWPORT_GEOMETRY,
+        )
+    {
+        return set_geom_fn
+            .call(
+                &mut *store,
+                (
+                    g.pane_width_px,
+                    g.pane_height_px,
+                    g.dpr,
+                    g.price_min,
+                    g.price_max,
+                    u32::from(g.is_log_scale),
+                    g.bar_spacing_px,
+                    g.log_logical_offset,
+                    g.log_coord_offset,
+                    g.x_bar0_px,
+                ),
+            )
+            .map_err(|err| classify_wasmi_error(&err, false));
+    }
+    let Ok(set_geom_fn) = instance
+        .get_typed_func::<(f64, f64, f64, f64, f64, u32, f64, i32, f64), ()>(
+            &*store,
+            WASM_EXPORT_SET_VIEWPORT_GEOMETRY,
+        )
+    else {
+        return Ok(());
+    };
+    set_geom_fn
+        .call(
+            &mut *store,
+            (
+                g.pane_width_px,
+                g.pane_height_px,
+                g.dpr,
+                g.price_min,
+                g.price_max,
+                u32::from(g.is_log_scale),
+                g.bar_spacing_px,
+                g.log_logical_offset,
+                g.log_coord_offset,
+            ),
+        )
+        .map_err(|err| classify_wasmi_error(&err, false))
+}
+
+const MAX_FOOTPRINT_LEVELS_PER_BAR: usize = 512;
+
+fn aggregate_footprint_soa(
+    bars: &StudySandboxColumnarBars,
+    trades: Option<crate::StudyTradeWindow<'_>>,
+    cache: &mut FootprintCache,
+    mintick: f64,
+    max_bars: usize,
+) -> WasmFootprintSoa {
+    let timestamps = &bars.timestamps_unix_nanos;
+    let n = timestamps.len();
+    if n == 0 {
+        return WasmFootprintSoa::default();
+    }
+    let p_scale = trades.map_or(bars.price_scale, crate::StudyTradeWindow::price_scale);
+    let q_scale = trades.map_or(bars.quantity_scale, crate::StudyTradeWindow::quantity_scale);
+    let default_step = if mintick.is_finite() && mintick > 0.0 {
+        mintick
+    } else {
+        10_f64.powi(-i32::from(p_scale))
+    };
+
+    if let Some(window) = trades {
+        let mut live_bars: BTreeMap<usize, BTreeMap<i64, (i64, i64)>> = BTreeMap::new();
+        let first_ts = timestamps[0];
+        for sample in window.iter() {
+            let sample_ts = sample.exchange_timestamp_unix_nanos;
+            if sample_ts < first_ts {
+                continue;
+            }
+            let Some(bar_idx) = timestamps
+                .partition_point(|&t| t <= sample_ts)
+                .checked_sub(1)
+            else {
+                continue;
+            };
+            if bar_idx >= n {
+                continue;
+            }
+            let bins = live_bars.entry(bar_idx).or_default();
+            let entry =
+                if bins.len() < MAX_FOOTPRINT_LEVELS_PER_BAR || bins.contains_key(&sample.price) {
+                    Some(bins.entry(sample.price).or_insert((0, 0)))
+                } else {
+                    None
+                };
+            if let Some(e) = entry {
+                match sample.aggressor {
+                    AggressorSide::Buy => e.0 = e.0.saturating_add(sample.quantity.max(0)),
+                    AggressorSide::Sell => e.1 = e.1.saturating_add(sample.quantity.max(0)),
+                    AggressorSide::Unknown => {}
+                }
+            }
+        }
+        for (bar_idx, bins) in live_bars {
+            if bins.is_empty() {
+                continue;
+            }
+            let levels = bins
+                .into_iter()
+                .map(|(px, (b, s))| (px, b, s))
+                .collect::<Vec<_>>();
+            cache.insert(timestamps[bar_idx], (default_step, levels));
+        }
+        let max_cached = max_bars.max(1);
+        while cache.len() > max_cached {
+            if let Some(oldest_ts) = cache.keys().next().copied() {
+                cache.remove(&oldest_ts);
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut bar_offsets = Vec::with_capacity(n + 1);
+    let mut has_data = Vec::with_capacity(n);
+    let mut level_steps = Vec::with_capacity(n);
+    let mut prices = Vec::new();
+    let mut buy_vols = Vec::new();
+    let mut sell_vols = Vec::new();
+    bar_offsets.push(0_u32);
+    for &ts in timestamps {
+        if let Some((bar_step, levels)) = cache.get(&ts)
+            && !levels.is_empty()
+        {
+            has_data.push(1);
+            level_steps.push(*bar_step);
+            for &(px_raw, b_raw, s_raw) in levels {
+                prices.push(fixed_point_to_f64(px_raw, p_scale).unwrap_or(0.0));
+                buy_vols.push(fixed_point_to_f64(b_raw, q_scale).unwrap_or(0.0));
+                sell_vols.push(fixed_point_to_f64(s_raw, q_scale).unwrap_or(0.0));
+            }
+        } else {
+            has_data.push(0);
+            level_steps.push(0.0);
+        }
+        bar_offsets.push(u32::try_from(prices.len()).unwrap_or(u32::MAX));
+    }
+
+    WasmFootprintSoa {
+        bar_offsets,
+        has_data,
+        level_steps,
+        prices,
+        buy_vols,
+        sell_vols,
+    }
+}
+
+fn pack_f64_slice_le(vals: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(size_of_val(vals));
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn apply_wasm_footprint(
+    instance: wasmi::Instance,
+    store: &mut Store<SandboxStoreState>,
+    memory: wasmi::Memory,
+    alloc_fn: wasmi::TypedFunc<u32, u32>,
+    footprint: &WasmFootprintSoa,
+    bar_count: usize,
+) -> Result<(), WasmSandboxError> {
+    if bar_count == 0 {
+        return Ok(());
+    }
+    let Ok(set_fp_fn) = instance.get_typed_func::<(u32, u32, u32, u32, u32, u32, u32, u32), ()>(
+        &*store,
+        WASM_EXPORT_SET_FOOTPRINT,
+    ) else {
+        return Ok(());
+    };
+    let mut offsets_bytes = Vec::with_capacity(footprint.bar_offsets.len() * size_of::<u32>());
+    for &off in &footprint.bar_offsets {
+        offsets_bytes.extend_from_slice(&off.to_le_bytes());
+    }
+    let offsets_ptr = write_guest_slice(store, memory, alloc_fn, &offsets_bytes)?;
+    let has_data_ptr = write_guest_slice(store, memory, alloc_fn, &footprint.has_data)?;
+    let steps_ptr = write_guest_slice(
+        store,
+        memory,
+        alloc_fn,
+        &pack_f64_slice_le(&footprint.level_steps),
+    )?;
+    let prices_ptr = write_guest_slice(
+        store,
+        memory,
+        alloc_fn,
+        &pack_f64_slice_le(&footprint.prices),
+    )?;
+    let buy_ptr = write_guest_slice(
+        store,
+        memory,
+        alloc_fn,
+        &pack_f64_slice_le(&footprint.buy_vols),
+    )?;
+    let sell_ptr = write_guest_slice(
+        store,
+        memory,
+        alloc_fn,
+        &pack_f64_slice_le(&footprint.sell_vols),
+    )?;
+    let bar_count_u32 = u32::try_from(bar_count).unwrap_or(0);
+    let total_levels_u32 = u32::try_from(footprint.prices.len()).unwrap_or(0);
+    set_fp_fn
+        .call(
+            &mut *store,
+            (
+                offsets_ptr,
+                has_data_ptr,
+                steps_ptr,
+                prices_ptr,
+                buy_ptr,
+                sell_ptr,
+                bar_count_u32,
+                total_levels_u32,
             ),
         )
         .map_err(|err| classify_wasmi_error(&err, false))
@@ -3742,6 +4419,14 @@ const fn decode_text_size(code: u8) -> StudyTextSize {
     }
 }
 
+fn decode_text_overflow(code: u8) -> StudyTextOverflow {
+    match code {
+        1 => StudyTextOverflow::Clip,
+        2 => StudyTextOverflow::Hide,
+        _ => StudyTextOverflow::Visible,
+    }
+}
+
 struct SceneCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -3883,6 +4568,9 @@ fn decode_box_ex_cmd(
                 text_halign: StudyTextAlign::Center,
                 text_valign: StudyTextVAlign::Middle,
                 text_size: StudyTextSize::Normal,
+                text_overflow: StudyTextOverflow::Visible,
+                text_padding_millipx: 4_000,
+                text_auto_contrast: false,
                 x_anchor,
             }),
         );
@@ -3892,6 +4580,7 @@ fn decode_box_ex_cmd(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_box_v2_cmd(
     cursor: &mut SceneCursor<'_>,
     timestamps: &[i64],
@@ -3900,8 +4589,12 @@ fn decode_box_v2_cmd(
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
     pending_anchor: &mut StudyHorizontalAnchor,
+    pending_text_ctrl: &mut Option<(StudyTextOverflow, i32, bool)>,
 ) -> bool {
     let x_anchor = std::mem::take(pending_anchor);
+    let (text_overflow, text_padding_millipx, text_auto_contrast) = pending_text_ctrl
+        .take()
+        .unwrap_or((StudyTextOverflow::Visible, 4_000, false));
     let (
         Some(x1),
         Some(top),
@@ -3963,6 +4656,9 @@ fn decode_box_v2_cmd(
                 text_halign: decode_text_align(halign),
                 text_valign: decode_text_valign(valign),
                 text_size: decode_text_size(tsize),
+                text_overflow,
+                text_padding_millipx,
+                text_auto_contrast,
                 x_anchor,
             }),
         );
@@ -4151,6 +4847,9 @@ fn decode_box_cmd(
                 text_halign: StudyTextAlign::Center,
                 text_valign: StudyTextVAlign::Middle,
                 text_size: StudyTextSize::Normal,
+                text_overflow: StudyTextOverflow::Visible,
+                text_padding_millipx: 4_000,
+                text_auto_contrast: false,
                 x_anchor,
             }),
         );
@@ -4220,6 +4919,7 @@ fn decode_line_cmd(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_polyline_cmd(
     cursor: &mut SceneCursor<'_>,
     timestamps: &[i64],
@@ -4228,8 +4928,10 @@ fn decode_polyline_cmd(
     object_keys: &mut Vec<Option<u64>>,
     pending_key: &mut Option<u64>,
     pending_anchor: &mut StudyHorizontalAnchor,
+    pending_poly_fill: &mut Option<StudyColor>,
 ) -> bool {
     let x_anchor = std::mem::take(pending_anchor);
+    let fill_color = pending_poly_fill.take();
     let (Some(count), Some(color), Some(width), Some(closed)) =
         (cursor.u16(), cursor.u32(), cursor.u8(), cursor.u8())
     else {
@@ -4259,7 +4961,7 @@ fn decode_polyline_cmd(
                 color: unpack_study_color(color),
                 width: width.max(1),
                 style: StudyLineStyle::Solid,
-                fill_color: None,
+                fill_color,
                 closed: closed != 0,
                 x_anchor,
             }),
@@ -4267,6 +4969,112 @@ fn decode_polyline_cmd(
     } else {
         *pending_key = None;
     }
+    true
+}
+
+fn decode_circle_cmd(
+    cursor: &mut SceneCursor<'_>,
+    timestamps: &[i64],
+    step_ns: i64,
+    objects: &mut Vec<StudySceneObject>,
+    object_keys: &mut Vec<Option<u64>>,
+    pending_key: &mut Option<u64>,
+    pending_anchor: &mut StudyHorizontalAnchor,
+) -> bool {
+    let x_anchor = std::mem::take(pending_anchor);
+    let (
+        Some(x),
+        Some(y),
+        Some(radius_px),
+        Some(horizontal_offset_px),
+        Some(vertical_offset_px),
+        Some(start_angle_rad),
+        Some(sweep_angle_rad),
+        Some(has_fill),
+        Some(fill_rgba),
+        Some(has_border),
+        Some(border_rgba),
+        Some(border_width),
+        Some(text),
+        Some(text_size_code),
+        Some(has_text_color),
+        Some(text_rgba),
+        Some(text_overflow_code),
+        Some(text_auto_contrast),
+    ) = (
+        cursor.f64(),
+        cursor.f64(),
+        cursor.f64(),
+        cursor.f64(),
+        cursor.f64(),
+        cursor.f64(),
+        cursor.f64(),
+        cursor.u8(),
+        cursor.u32(),
+        cursor.u8(),
+        cursor.u32(),
+        cursor.u8(),
+        cursor.text(),
+        cursor.u8(),
+        cursor.u8(),
+        cursor.u32(),
+        cursor.u8(),
+        cursor.u8(),
+    )
+    else {
+        *pending_key = None;
+        return false;
+    };
+    let Some(x_coord) = decode_scene_x_coord(timestamps, step_ns, x_anchor, x) else {
+        *pending_key = None;
+        return true;
+    };
+    if !y.is_finite()
+        || !radius_px.is_finite()
+        || radius_px < 0.0
+        || !horizontal_offset_px.is_finite()
+        || !vertical_offset_px.is_finite()
+        || !start_angle_rad.is_finite()
+        || !sweep_angle_rad.is_finite()
+    {
+        *pending_key = None;
+        return true;
+    }
+    let trimmed_text = if text.is_empty() {
+        None
+    } else {
+        let mut t = text;
+        if t.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES {
+            let mut end = MAXIMUM_STUDY_SCENE_TEXT_BYTES;
+            while end > 0 && !t.is_char_boundary(end) {
+                end -= 1;
+            }
+            t.truncate(end);
+        }
+        Some(t)
+    };
+    push_scene_object(
+        objects,
+        object_keys,
+        pending_key,
+        StudySceneObject::Circle(crate::StudyCircleObject {
+            center: StudyPoint::new(x_coord, y),
+            radius_px: radius_px.min(256.0),
+            dx_px: horizontal_offset_px,
+            dy_px: vertical_offset_px,
+            start_angle_rad,
+            sweep_angle_rad,
+            fill_color: (has_fill != 0).then(|| unpack_study_color(fill_rgba)),
+            border_color: (has_border != 0).then(|| unpack_study_color(border_rgba)),
+            border_width,
+            text: trimmed_text,
+            text_color: (has_text_color != 0).then(|| unpack_study_color(text_rgba)),
+            text_size: decode_text_size(text_size_code),
+            x_anchor,
+            text_overflow: decode_text_overflow(text_overflow_code),
+            text_auto_contrast: text_auto_contrast != 0,
+        }),
+    );
     true
 }
 
@@ -4388,6 +5196,29 @@ fn decode_table_cell_cmd(
     true
 }
 
+/// Decodes semantic `StudyBoxObject` entries from a raw WASM scene command buffer.
+#[must_use]
+pub fn decode_scene_boxes(bytes: &[u8], bars: &StudySandboxColumnarBars) -> Vec<StudyBoxObject> {
+    decode_wasm_scene_commands_with_config(bytes, bars, crate::strategy::StrategyConfig::default())
+        .objects
+        .into_iter()
+        .filter_map(|obj| match obj {
+            StudySceneObject::Box(bx) => Some(bx),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Decodes all semantic `StudySceneObject` entries from a raw WASM scene command buffer.
+#[must_use]
+pub fn decode_scene_objects(
+    bytes: &[u8],
+    bars: &StudySandboxColumnarBars,
+) -> Vec<StudySceneObject> {
+    decode_wasm_scene_commands_with_config(bytes, bars, crate::strategy::StrategyConfig::default())
+        .objects
+}
+
 #[allow(clippy::too_many_lines)]
 fn decode_wasm_scene_commands_with_config(
     bytes: &[u8],
@@ -4401,6 +5232,8 @@ fn decode_wasm_scene_commands_with_config(
     let mut object_keys: Vec<Option<u64>> = Vec::new();
     let mut pending_key: Option<u64> = None;
     let mut pending_anchor = StudyHorizontalAnchor::Time;
+    let mut pending_box_text_ctrl: Option<(StudyTextOverflow, i32, bool)> = None;
+    let mut pending_poly_fill: Option<StudyColor> = None;
     let mut deleted_keys: Vec<u64> = Vec::new();
     let mut line_obj_indices: Vec<usize> = Vec::new();
     let mut line_fills: Vec<(usize, usize, StudyColor)> = Vec::new();
@@ -4433,8 +5266,32 @@ fn decode_wasm_scene_commands_with_config(
                     false
                 }
             }
+            OP_BOX_TEXT_CTRL_PREFIX => {
+                if let (Some(overflow), Some(padding), Some(auto_contrast)) =
+                    (cursor.u8(), cursor.u32(), cursor.u8())
+                {
+                    pending_box_text_ctrl = Some((
+                        decode_text_overflow(overflow),
+                        padding.cast_signed().max(0),
+                        auto_contrast != 0,
+                    ));
+                    true
+                } else {
+                    false
+                }
+            }
+            OP_POLYLINE_FILL_PREFIX => {
+                if let Some(rgba) = cursor.u32() {
+                    pending_poly_fill = Some(unpack_study_color(rgba));
+                    true
+                } else {
+                    false
+                }
+            }
             OP_DELETE_KEYED => {
                 pending_anchor = StudyHorizontalAnchor::Time;
+                pending_box_text_ctrl = None;
+                pending_poly_fill = None;
                 if let Some(k) = cursor.u64() {
                     deleted_keys.push(k);
                     true
@@ -4442,24 +5299,30 @@ fn decode_wasm_scene_commands_with_config(
                     false
                 }
             }
-            OP_BOX => decode_box_cmd(
-                &mut cursor,
-                timestamps,
-                step_ns,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                &mut pending_anchor,
-            ),
-            OP_BOX_EX => decode_box_ex_cmd(
-                &mut cursor,
-                timestamps,
-                step_ns,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                &mut pending_anchor,
-            ),
+            OP_BOX => {
+                pending_box_text_ctrl = None;
+                decode_box_cmd(
+                    &mut cursor,
+                    timestamps,
+                    step_ns,
+                    &mut objects,
+                    &mut object_keys,
+                    &mut pending_key,
+                    &mut pending_anchor,
+                )
+            }
+            OP_BOX_EX => {
+                pending_box_text_ctrl = None;
+                decode_box_ex_cmd(
+                    &mut cursor,
+                    timestamps,
+                    step_ns,
+                    &mut objects,
+                    &mut object_keys,
+                    &mut pending_key,
+                    &mut pending_anchor,
+                )
+            }
             OP_BOX_V2 => decode_box_v2_cmd(
                 &mut cursor,
                 timestamps,
@@ -4468,6 +5331,7 @@ fn decode_wasm_scene_commands_with_config(
                 &mut object_keys,
                 &mut pending_key,
                 &mut pending_anchor,
+                &mut pending_box_text_ctrl,
             ),
             OP_LINE => {
                 let prev_len = objects.len();
@@ -4502,6 +5366,16 @@ fn decode_wasm_scene_commands_with_config(
                 }
             }
             OP_POLYLINE => decode_polyline_cmd(
+                &mut cursor,
+                timestamps,
+                step_ns,
+                &mut objects,
+                &mut object_keys,
+                &mut pending_key,
+                &mut pending_anchor,
+                &mut pending_poly_fill,
+            ),
+            OP_CIRCLE_V1 => decode_circle_cmd(
                 &mut cursor,
                 timestamps,
                 step_ns,
@@ -4910,7 +5784,7 @@ fn reconcile_wasm_scene(
 ) -> Result<(), String> {
     for key in deleted_keys {
         if let Some(id) = keyed_map.remove(key) {
-            let _ = scene.delete(id);
+            scene.delete(id);
         }
     }
     let reserved_ids: std::collections::BTreeSet<StudySceneObjectId> =
@@ -4964,12 +5838,12 @@ fn reconcile_wasm_scene(
                 }
                 unkeyed_cursor += 1;
             } else if scene.len() < MAXIMUM_STUDY_SCENE_OBJECTS {
-                let _ = scene.insert(fill_obj)?;
+                scene.insert(fill_obj)?;
             }
         }
     }
     for &stale_id in &existing_unkeyed[unkeyed_cursor..] {
-        let _ = scene.delete(stale_id);
+        scene.delete(stale_id);
     }
     Ok(())
 }

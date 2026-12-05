@@ -17,8 +17,8 @@ pub use aeris_market_runtime::{
         MAXIMUM_STUDY_TABLE_CELLS, NativeStudyCalculate, NativeStudyProgram,
         NativeStudyRegistration, NativeStudyState, NativeStudyStateFactory, STUDY_EDGE_PX_SCALE,
         STUDY_UPDATE_MODE_SETTING_ID, StudyAlertEvent, StudyAlertFrequency, StudyBarField,
-        StudyBoxObject, StudyCandleBar, StudyChartContext, StudyColor, StudyDecimal,
-        StudyDefinition, StudyDependency, StudyDepthView, StudyDirtyRange,
+        StudyBoxObject, StudyCandleBar, StudyChartContext, StudyCircleObject, StudyColor,
+        StudyDecimal, StudyDefinition, StudyDependency, StudyDepthView, StudyDirtyRange,
         StudyEventCoalescePolicy, StudyEventKind, StudyEventPoint, StudyEventTimeline,
         StudyExecutionContext, StudyExecutionInputs, StudyExecutionMeta, StudyFillSpec,
         StudyHorizontalAnchor, StudyInputSeries, StudyInstanceId, StudyInstrumentMeta,
@@ -28,14 +28,15 @@ pub use aeris_market_runtime::{
         StudyMtfConfirmation, StudyMtfGapPolicy, StudyOpenInterestSample, StudyOutputBuffer,
         StudyOutputId, StudyOutputPresentation, StudyOutputSpec, StudyPaneTarget, StudyPlotKind,
         StudyPoint, StudyPointStyle, StudyPolylineObject, StudyQuoteView, StudyRequestContext,
-        StudyRuntimeError, StudyScaleTarget, StudySceneDelta, StudySceneObject, StudySceneObjectId,
-        StudySceneState, StudySession, StudySettingChoiceOption, StudySettingCondition,
-        StudySettingControl, StudySettingPresentation, StudySettingSpec, StudySettingValue,
-        StudySettings, StudySource, StudyStyleOverlay, StudySymbolRef, StudyTableCell,
-        StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize, StudyTextVAlign,
+        StudyRuntimeError, StudyScaleTarget, StudySceneDelta, StudySceneError, StudySceneObject,
+        StudySceneObjectId, StudySceneState, StudySceneText, StudySession,
+        StudySettingChoiceOption, StudySettingCondition, StudySettingControl,
+        StudySettingPresentation, StudySettingSpec, StudySettingValue, StudySettings, StudySource,
+        StudyStyleOverlay, StudySymbolRef, StudyTableCell, StudyTableObject, StudyTablePosition,
+        StudyTextAlign, StudyTextOverflow, StudyTextSize, StudyTextVAlign, StudyThemePalette,
         StudyThresholdRegion, StudyTimeframe, StudyTradeSample, StudyTradeWindow,
-        StudyUpdateCadence, StudyVenueLiquidations, align_higher_timeframe_bar, intrabar_range,
-        resolve_market_input,
+        StudyUpdateCadence, StudyUpdateReason, StudyVenueLiquidations, StudyViewportGeometry,
+        align_higher_timeframe_bar, intrabar_range, resolve_market_input,
     },
 };
 use num_traits::ToPrimitive;
@@ -48,6 +49,7 @@ use std::{
 };
 
 pub mod builders;
+pub mod large_trades;
 pub mod order_flow;
 pub mod project;
 pub mod sandbox;
@@ -78,9 +80,10 @@ pub mod prelude {
         StudySceneDelta, StudySceneObject, StudySceneObjectId, StudySceneState, StudySession,
         StudySettingChoiceOption, StudySettingControl, StudySettingPresentation, StudySettingSpec,
         StudySettingValue, StudySettings, StudySource, StudyStyleOverlay, StudySymbolRef,
-        StudyTableCell, StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize,
-        StudyTextVAlign, StudyTimeframe, StudyUpdateCadence, align_higher_timeframe_bar,
-        fixed_point_to_f64, intrabar_range, resolve_market_input,
+        StudyTableCell, StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextOverflow,
+        StudyTextSize, StudyTextVAlign, StudyThemePalette, StudyTimeframe, StudyUpdateCadence,
+        StudyUpdateReason, StudyViewportGeometry, align_higher_timeframe_bar, fixed_point_to_f64,
+        intrabar_range, resolve_market_input,
     };
 }
 
@@ -197,6 +200,10 @@ pub const BUILTIN_STOCHASTIC_DEFAULT_K_PERIOD: i64 = 14;
 pub const BUILTIN_STOCHASTIC_DEFAULT_D_PERIOD: i64 = 3;
 pub const BUILTIN_STOCHASTIC_K_OUTPUT_IDENTIFIER: &str = "k";
 pub const BUILTIN_STOCHASTIC_D_OUTPUT_IDENTIFIER: &str = "d";
+
+pub const BUILTIN_LARGE_TRADES_IMPLEMENTATION_REVISION: u32 = 1;
+pub const BUILTIN_LARGE_TRADES_IDENTIFIER: &str = "builtin.large_trades";
+pub const BUILTIN_LARGE_TRADES_OUTPUT_IDENTIFIER: &str = "volume";
 /// Built-in period ceiling aligned with the production study runtime's per-series point bound.
 /// Periods larger than the retained source window cannot produce additional useful warm-up state
 /// and would otherwise make windowed formulas perform needlessly large bounded scans.
@@ -213,7 +220,7 @@ pub const STUDY_SDK_API_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const MAXIMUM_TRUSTED_STUDY_PACKAGES: usize = 128;
 const RESERVED_BUILTIN_STUDY_PREFIX: &str = "builtin.";
 /// Every built-in implementation identifier `restore_native_registration` resolves.
-const BUILTIN_STUDY_IDENTIFIERS: [&str; 9] = [
+const BUILTIN_STUDY_IDENTIFIERS: [&str; 10] = [
     BUILTIN_SMA_IDENTIFIER,
     BUILTIN_EMA_IDENTIFIER,
     BUILTIN_WMA_IDENTIFIER,
@@ -223,6 +230,7 @@ const BUILTIN_STUDY_IDENTIFIERS: [&str; 9] = [
     BUILTIN_RSI_IDENTIFIER,
     BUILTIN_MACD_IDENTIFIER,
     BUILTIN_STOCHASTIC_IDENTIFIER,
+    BUILTIN_LARGE_TRADES_IDENTIFIER,
 ];
 
 /// Whether `identifier` lies in the reserved built-in namespace but names no built-in this SDK
@@ -686,6 +694,15 @@ pub fn restore_native_registration(
                 });
             }
             builtins::stochastic_registration(dependencies, settings)
+        }
+        BUILTIN_LARGE_TRADES_IDENTIFIER => {
+            if implementation_revision != BUILTIN_LARGE_TRADES_IMPLEMENTATION_REVISION {
+                return Err(StudySdkError::UnsupportedImplementationRevision {
+                    identifier: identifier.to_string(),
+                    revision: implementation_revision,
+                });
+            }
+            crate::large_trades::large_trades_registration(dependencies, settings)
         }
         _ => Err(StudySdkError::UnknownStudyIdentifier(
             identifier.to_string(),

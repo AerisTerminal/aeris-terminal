@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender},
+        mpsc::{Receiver, RecvTimeoutError},
     },
     time::{Duration, Instant},
 };
@@ -22,7 +22,6 @@ use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDed
 use aeris_market_data::BarPeriod;
 use aeris_market_engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
-    fence::{Fenced, ProviderTag},
 };
 use aeris_market_runtime::{
     ProviderCatalogRejectionReason, ProviderCatalogSymbol, ProviderConnectionKind,
@@ -39,9 +38,9 @@ use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
 
 use crate::crypto_runtime::{
     CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCatalogControl,
-    CryptoCatalogEvent, CryptoDemand, CryptoHistorySource, CryptoInstrumentDemand,
-    CryptoRealtimeControl, CryptoRealtimeEvent, IDLE_CONTROL_POLL, READ_TIMEOUT,
-    SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
+    CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
+    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, IDLE_CONTROL_POLL,
+    READ_TIMEOUT, SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
     emit_lifecycle, now_unix_nanos, publish_catalog_event, reject_catalog,
 };
 
@@ -547,7 +546,7 @@ fn find_instrument<'a>(
 #[allow(clippy::too_many_lines)]
 fn run_realtime(
     controls: &Receiver<CryptoRealtimeControl>,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     stop: &Arc<AtomicBool>,
     ws_generation: &Arc<AtomicU64>,
     wake: &ProviderCoordinatorWake,
@@ -798,7 +797,7 @@ fn backfill_binance_trades(
     futures_dedup: &mut BTreeMap<String, TradeDedupRing<u64>>,
     spot_dedup: &mut BTreeMap<String, TradeDedupRing<u64>>,
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
     stop: &Arc<AtomicBool>,
     generation: u64,
@@ -871,7 +870,7 @@ fn handle_binance_frame(
     http: &mut BinanceHttpClient,
     liquidation_ledger: &LiquidationLedger,
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
     stop: &Arc<AtomicBool>,
     generation: u64,

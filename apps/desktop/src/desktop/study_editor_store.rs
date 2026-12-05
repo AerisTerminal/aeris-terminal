@@ -154,6 +154,9 @@ struct StoredCloudStudyOrigin {
     cloud_id: String,
     publisher_id: String,
     publisher_name: String,
+    /// Omitted when false so manifests of non-official scripts keep their bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    official: bool,
     visibility: String,
     installed_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,6 +283,7 @@ impl From<&StudyProjectManifest> for StoredManifest {
                 cloud_id: cloud.cloud_id.clone(),
                 publisher_id: cloud.publisher_id.clone(),
                 publisher_name: cloud.publisher_name.clone(),
+                official: cloud.official,
                 visibility: cloud.visibility.as_str().to_string(),
                 installed_version: cloud.installed_version,
                 latest_known_version: cloud.latest_known_version,
@@ -304,6 +308,7 @@ impl TryFrom<StoredManifest> for StudyProjectManifest {
             cloud_id: c.cloud_id,
             publisher_id: c.publisher_id,
             publisher_name: c.publisher_name,
+            official: c.official,
             visibility: CloudStudyVisibility::from_str_id(&c.visibility)
                 .unwrap_or(CloudStudyVisibility::Private),
             installed_version: c.installed_version.max(1),
@@ -380,6 +385,7 @@ pub(crate) struct ParsedStudySpec {
     pub(crate) sessions: Vec<StudySession>,
     pub(crate) timezone_override: Option<String>,
     pub(crate) requires_order_flow: bool,
+    pub(crate) requires_footprint: bool,
     pub(crate) requires_quotes_depth: bool,
     pub(crate) requires_open_interest: bool,
     pub(crate) requires_liquidations: bool,
@@ -1155,6 +1161,7 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
     let mut sessions = Vec::new();
     let mut timezone_override: Option<String> = None;
     let mut requires_order_flow = false;
+    let mut requires_footprint = false;
     let mut requires_quotes_depth = false;
     let mut requires_open_interest = false;
     let mut requires_liquidations = false;
@@ -1572,6 +1579,7 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
             for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                 match token {
                     "order_flow" | "orderflow" | "trades" => requires_order_flow = true,
+                    "footprint" | "footprints" => requires_footprint = true,
                     "quotes" | "depth" | "book" => requires_quotes_depth = true,
                     "open_interest" | "openinterest" | "oi" => requires_open_interest = true,
                     "liquidations" | "liquidation" | "liq" => requires_liquidations = true,
@@ -1651,6 +1659,9 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
     let uses_viewport = source.lines().any(|line| {
         let code = line.split("//").next().unwrap_or("");
         code.contains("visible_range")
+            || code.contains("theme::")
+            || code.contains("contrast_text(")
+            || code.contains("viewport::")
     });
 
     (
@@ -1674,6 +1685,7 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
             sessions,
             timezone_override,
             requires_order_flow,
+            requires_footprint,
             requires_quotes_depth,
             requires_open_interest,
             requires_liquidations,
@@ -1725,7 +1737,7 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
     telemetry_sink: Option<WasmStudyTelemetrySink>,
 ) -> NativeStudyRegistration {
     let mut primary_streams = StreamRequirements::BARS;
-    if spec.requires_order_flow || spec.requires_liquidations {
+    if spec.requires_order_flow || spec.requires_footprint || spec.requires_liquidations {
         primary_streams = primary_streams.with(MarketStream::Trades);
     }
     if spec.requires_quotes_depth {
@@ -1828,6 +1840,7 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
         _ => spec.update_cadence,
     };
     let param_identifiers: Vec<String> = spec.inputs.iter().map(|s| s.identifier.clone()).collect();
+    let program_digest = Some(compiled.program_digest());
     NativeStudyRegistration {
         settings,
         definition,
@@ -1840,10 +1853,12 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
             sessions: spec.sessions.clone(),
             timezone_override: spec.timezone_override.clone(),
             include_order_flow: spec.requires_order_flow,
+            include_footprint: spec.requires_footprint,
             include_quotes_depth: spec.requires_quotes_depth,
             include_open_interest: spec.requires_open_interest,
             include_liquidations: spec.requires_liquidations,
             uses_viewport: spec.uses_viewport,
+            program_digest,
             update_cadence,
             optional_secondary_inputs: true,
             fills: spec.fills.clone(),
@@ -2224,17 +2239,6 @@ impl StudyProjectStore {
         Ok((compiled, spec))
     }
 
-    /// Loads only a single user project's parsed declarative spec without scanning the library.
-    pub(crate) fn load_project_spec(&self, identifier: &str) -> Option<ParsedStudySpec> {
-        let dir = self.project_dir(identifier).ok()?;
-        let project = load_one_project(&dir).ok()?;
-        let source_text = project
-            .last_good_source
-            .as_deref()
-            .unwrap_or(&project.source);
-        Some(parse_study_source_spec(source_text, &project.manifest.name))
-    }
-
     /// Loads one project's manifest from disk without scanning the entire library.
     pub(crate) fn load_project_manifest(&self, identifier: &str) -> Option<StudyProjectManifest> {
         let dir = self.project_dir(identifier).ok()?;
@@ -2258,6 +2262,7 @@ impl StudyProjectStore {
             cloud_id: summary.script_id.clone(),
             publisher_id: summary.publisher_id.clone(),
             publisher_name: summary.publisher_name.clone(),
+            official: summary.official,
             visibility: CloudStudyVisibility::from_str_id(&summary.visibility)
                 .unwrap_or(CloudStudyVisibility::Private),
             installed_version: summary.latest_version.max(1),
@@ -2270,13 +2275,15 @@ impl StudyProjectStore {
         Ok(project)
     }
 
-    /// Installs or upgrades a locally compiled cloud script bundle under `target_identifier`
-    /// (defaulting to `community.<script_id>`), preserving favorites and updating cloud metadata.
-    pub(crate) fn install_or_update_cloud_bundle(
+    /// Saves a cloud script bundle under `target_identifier` (defaulting to
+    /// `community.<script_id>`), preserving favorites and updating cloud metadata. With a
+    /// locally compiled `artifact` it installs or upgrades the runnable study; without one it
+    /// keeps only the source for editing.
+    pub(crate) fn save_cloud_bundle(
         &self,
         target_identifier: Option<&str>,
         bundle: &aeris_account_runtime::CloudScriptBundle,
-        artifact: &CompiledStudyArtifact,
+        artifact: Option<&CompiledStudyArtifact>,
     ) -> Result<StudyProject, String> {
         let identifier = target_identifier.map_or_else(
             || community_study_identifier(&bundle.script_id),
@@ -2316,12 +2323,13 @@ impl StudyProjectStore {
             sdk_compatibility_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
             implementation_revision,
             capabilities,
-            last_good_source_sha256: Some(artifact.source_sha256.clone()),
-            last_good_artifact_sha256: Some(artifact.artifact_sha256.clone()),
+            last_good_source_sha256: artifact.map(|a| a.source_sha256.clone()),
+            last_good_artifact_sha256: artifact.map(|a| a.artifact_sha256.clone()),
             cloud: Some(CloudStudyOrigin {
                 cloud_id: bundle.script_id.clone(),
                 publisher_id: bundle.publisher_id.clone(),
                 publisher_name: bundle.publisher_name.clone(),
+                official: bundle.official,
                 visibility: CloudStudyVisibility::from_str_id(&bundle.visibility)
                     .unwrap_or(CloudStudyVisibility::Public),
                 installed_version: bundle.version.max(1),
@@ -2338,12 +2346,14 @@ impl StudyProjectStore {
             diagnostics: Vec::new(),
         };
         self.save_project(&project)?;
-        self.save_last_good_wasm(
-            &identifier,
-            &artifact.source_sha256,
-            &artifact.toolchain_identity,
-            &artifact.wasm_bytes,
-        )?;
+        if let Some(artifact) = artifact {
+            self.save_last_good_wasm(
+                &identifier,
+                &artifact.source_sha256,
+                &artifact.toolchain_identity,
+                &artifact.wasm_bytes,
+            )?;
+        }
         Ok(project)
     }
 
@@ -2399,6 +2409,7 @@ impl StudyProjectStore {
                 origin.latest_changelog =
                     (!update.latest_changelog.is_empty()).then(|| update.latest_changelog.clone());
                 origin.publisher_name.clone_from(&update.publisher_name);
+                origin.official = update.official;
                 let updated_origin = origin.clone();
                 if self.save_project(&project).is_ok() {
                     notified.push((manifest.identifier, updated_origin));
@@ -3585,7 +3596,48 @@ pub(crate) fn run_offline_preview_check(
                 is_confirmed_bar: true,
                 is_new_bar: false,
                 symbol: "PREVIEW".to_string(),
+                ..Default::default()
             };
+            let preview_footprint = spec.requires_footprint.then(|| {
+                let n = fixture.bars.len();
+                let mut bar_offsets = Vec::with_capacity(n + 1);
+                let mut has_data = vec![0_u8; n];
+                let mut level_steps = vec![0.0_f64; n];
+                let mut prices = Vec::new();
+                let mut buy_vols = Vec::new();
+                let mut sell_vols = Vec::new();
+                let step = 10_f64.powi(-i32::from(fixture.bars.price_scale));
+                bar_offsets.push(0_u32);
+                for i in 0..n {
+                    if i + 32 >= n {
+                        let px = aeris_study_sdk::fixed_point_to_f64(
+                            fixture.bars.close[i],
+                            fixture.bars.price_scale,
+                        )
+                        .unwrap_or(100.0);
+                        let vol = aeris_study_sdk::fixed_point_to_f64(
+                            fixture.bars.volume[i],
+                            fixture.bars.quantity_scale,
+                        )
+                        .unwrap_or(10.0)
+                        .max(1.0);
+                        has_data[i] = 1;
+                        level_steps[i] = step;
+                        prices.push(px);
+                        buy_vols.push(vol * 0.55);
+                        sell_vols.push(vol * 0.45);
+                    }
+                    bar_offsets.push(u32::try_from(prices.len()).unwrap_or(u32::MAX));
+                }
+                aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
+                    bar_offsets,
+                    has_data,
+                    level_steps,
+                    prices,
+                    buy_vols,
+                    sell_vols,
+                }
+            });
             let (preview_recent_trades, preview_tape_profile) = if spec.requires_order_flow {
                 let n = fixture.bars.len();
                 let count = n.min(32);
@@ -3627,6 +3679,7 @@ pub(crate) fn run_offline_preview_check(
                 recent_trades: preview_recent_trades,
                 tape_profile: preview_tape_profile,
                 strategy_config: Some(spec.strategy_config),
+                footprint: preview_footprint,
                 ..Default::default()
             };
             match artifact.compiled.execute_columnar_complete(
@@ -3881,6 +3934,39 @@ impl StudyBuildCoordinator {
 mod tests {
     use super::*;
     use aeris_study_sdk::project::StudyProjectTemplate;
+    use aeris_study_sdk::sandbox::StudySandboxColumnarBars;
+    use aeris_study_sdk::wasm_runtime::{
+        WasmExecutionExtras, WasmMultiExecutionResult, WasmRunInstance, WasmSandboxError,
+        WasmStudyMeta,
+    };
+
+    /// One wave over `bars` with only numeric parameters and no secondary inputs.
+    fn plain_wave(
+        run: &mut WasmRunInstance,
+        bars: &StudySandboxColumnarBars,
+        output_count: usize,
+        params: &[f64],
+        meta: &WasmStudyMeta,
+        extras: &WasmExecutionExtras,
+    ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
+        run.execute_wave(
+            bars,
+            output_count,
+            params,
+            &[],
+            &[],
+            None,
+            &[],
+            None,
+            meta,
+            Some(extras),
+        )
+    }
+
+    /// Exact `f64` for a test row index or count, which stays far below 2^53.
+    fn row_f64(row: usize) -> f64 {
+        f64::from(u32::try_from(row).expect("test row index fits u32"))
+    }
 
     #[test]
     fn study_project_store_round_trips_projects_and_isolates_corrupt_directories() {
@@ -5085,6 +5171,7 @@ pub fn calculate_multi(
             is_confirmed_bar: true,
             is_new_bar: false,
             symbol: "BTC".to_string(),
+            ..Default::default()
         };
         let res = artifact
             .compiled
@@ -6652,6 +6739,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             visibility: "public".to_string(),
             publisher_id: "sub_alice".to_string(),
             publisher_name: "Alice Trader".to_string(),
+            official: false,
             latest_version: 1,
             latest_sdk_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
             latest_script_version: 2,
@@ -6673,6 +6761,18 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         assert_eq!(cloud.installed_version, 1);
         assert_eq!(cloud.latest_known_version, None);
         assert!(!cloud.has_update());
+        assert!(!cloud.official);
+        let manifest_json = fs::read_to_string(
+            store
+                .project_dir(&project.manifest.identifier)
+                .expect("project dir")
+                .join(MANIFEST_FILE_NAME),
+        )
+        .expect("manifest json");
+        assert!(
+            !manifest_json.contains("\"official\""),
+            "a non-official origin keeps the manifest bytes released versions wrote"
+        );
 
         let installed = store.list_installed_cloud_versions();
         assert_eq!(installed.len(), 1);
@@ -6685,6 +6785,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             installed_version: 1,
             latest_version: 2,
             publisher_name: "Alice Trader".to_string(),
+            official: true,
             name: "Cloud Demo".to_string(),
             latest_sdk_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
             latest_source_sha256: source_sha256_hex(&project.source),
@@ -6701,7 +6802,812 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         assert_eq!(reloaded_cloud.installed_version, 1);
         assert_eq!(reloaded_cloud.latest_known_version, Some(2));
         assert!(reloaded_cloud.has_update());
+        assert!(reloaded_cloud.official);
 
         let _ = fs::remove_dir_all(&root).ok();
+    }
+
+    /// Guest probe for theme contrast, the viewport transform and box text controls.
+    const SDK_V2_THEME_VIEWPORT_PROBE_SOURCE: &str = r#"//@version=2
+// @output: contrast_ok | Contrast Check | line | #22c55e
+// @output: lin_err | Linear Roundtrip Error | line | #38bdf8
+// @output: log_err | Log Roundtrip Error | line | #a855f7
+// @output: text_w | Measured Text Width | line | #f59e0b
+indicator!(title = "SDK v2 Probe", overlay = true);
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let n = ctx.len();
+    if n == 0 {
+        return;
+    }
+
+    // 1. Theme & Contrast verification
+    let dark_fill = super::Color::rgb(12, 16, 24);
+    let light_fill = super::Color::rgb(245, 248, 252);
+    let faint_white_on_bg = super::Color::rgba(255, 255, 255, 25);
+    let c_dark = dark_fill.contrast_text();
+    let c_light = light_fill.contrast_text();
+    let c_semi = faint_white_on_bg.contrast_text();
+    let is_dark = super::theme::is_dark();
+    let theme_ok = c_dark != c_light
+        && (c_dark.to_u32() >> 24) > 200
+        && (c_light.to_u32() >> 24) < 64
+        && (c_semi == super::Color::rgb(248, 250, 252)) == is_dark
+        && super::theme::bg() != super::theme::fg()
+        && super::theme::bull() != super::theme::bear()
+        && super::theme::surface().to_u32() != 0
+        && super::theme::muted_fg().to_u32() != 0
+        && super::theme::grid().to_u32() != 0
+        && super::theme::accent().to_u32() != 0;
+
+    // 2. Viewport coordinate transform round-trip
+    let p_mid = 0.5 * (super::viewport::price_min() + super::viewport::price_max());
+    let y_mid = super::viewport::price_to_y(p_mid);
+    let p_rt = super::viewport::y_to_price(y_mid);
+    let rt_err = (p_rt - p_mid).abs();
+    let y_top = super::viewport::price_to_y(super::viewport::price_max());
+    let y_bot = super::viewport::price_to_y(super::viewport::price_min());
+    let expected_bot = super::viewport::pane_height_px() - 1.0;
+    let vp_ok = y_top.abs() < 1e-6 && (y_bot - expected_bot).abs() < 1e-6;
+
+    // 3. Calibrated text::measure & BoxZone overflow/padding/auto_contrast
+    let (w_empty, h_empty) = super::text::measure("", super::SIZE_NORMAL);
+    let (w_small, h_small) = super::text::measure("123.45", super::SIZE_TINY);
+    let (w_wide, h_wide) = super::text::measure("WIDE PROFILE LABEL", super::SIZE_LARGE);
+    let measure_ok = w_empty == 0.0 && h_empty == 0.0 && w_wide > w_small && h_wide > h_small;
+
+    super::BoxZone::new(0.0, 110.0, 24.0, 100.0)
+        .anchor_right()
+        .fill(super::theme::bull().with_alpha(180))
+        .text("HIDDEN_OVERFLOW", super::theme::fg())
+        .text_overflow(super::OVERFLOW_HIDE)
+        .text_padding(6.5)
+        .text_auto_contrast(true)
+        .draw();
+
+    super::BoxZone::new(0.0, 100.0, 40.0, 90.0)
+        .anchor_right()
+        .fill(super::theme::bear())
+        .text("CLIPPED", super::theme::fg())
+        .text_overflow(super::OVERFLOW_CLIP)
+        .text_padding(3.0)
+        .text_auto_contrast(false)
+        .draw();
+
+    let last = n - 1;
+    let ok_val = if theme_ok && vp_ok && measure_ok && super::viewport::pane_width_px() > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    ctx.plot(0, last, ok_val);
+    if !super::viewport::is_log_scale() {
+        ctx.plot(1, last, rt_err);
+    } else {
+        ctx.plot(2, last, rt_err);
+    }
+    ctx.plot(3, last, w_wide);
+}
+"#;
+
+    #[test]
+    fn sdk_v2_theme_contrast_viewport_roundtrip_and_box_text_controls_work() {
+        let source = SDK_V2_THEME_VIEWPORT_PROBE_SOURCE;
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 64, 60);
+        let parsed = parse_study_source_spec_with_diagnostics(source, "SDKv2Probe");
+        assert!(parsed.1.is_empty(), "diagnostics: {:?}", parsed.1);
+        assert!(parsed.0.uses_viewport);
+
+        let artifact = compile_study_source_to_wasm(source).expect("sdk v2 probe compiles to wasm");
+        let limits = StudySandboxLimits::default();
+        let dark_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+            theme: Some(aeris_study_sdk::StudyThemePalette::default()),
+            viewport_geometry: Some(aeris_study_sdk::StudyViewportGeometry {
+                pane_width_px: 1000.0,
+                pane_height_px: 500.0,
+                dpr: 2.0,
+                price_min: 80.0,
+                price_max: 160.0,
+                is_log_scale: false,
+                bar_spacing_px: 10.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            timeframe_seconds: 60,
+            price_scale: fixture.bars.price_scale,
+            quantity_scale: fixture.bars.quantity_scale,
+            ..Default::default()
+        };
+        let res_dark_lin = artifact
+            .compiled
+            .execute_columnar_complete(
+                &fixture.bars,
+                4,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                None,
+                &meta,
+                Some(&dark_extras),
+                limits,
+            )
+            .expect("dark linear executes");
+        let last = fixture.bars.len() - 1;
+        assert_eq!(res_dark_lin.outputs[0][last], Some(1.0));
+        assert!(res_dark_lin.outputs[1][last].expect("lin_err") < 1e-9);
+        assert!(res_dark_lin.outputs[3][last].expect("text_w") > 50.0);
+
+        let boxes = aeris_study_sdk::wasm_runtime::decode_scene_boxes(
+            &res_dark_lin.scene_bytes,
+            &fixture.bars,
+        );
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(
+            boxes[0].text_overflow,
+            aeris_study_sdk::StudyTextOverflow::Hide
+        );
+        assert_eq!(boxes[0].text_padding_millipx, 6_500);
+        assert!(boxes[0].text_auto_contrast);
+        assert_eq!(
+            boxes[1].text_overflow,
+            aeris_study_sdk::StudyTextOverflow::Clip
+        );
+        assert_eq!(boxes[1].text_padding_millipx, 3_000);
+        assert!(!boxes[1].text_auto_contrast);
+
+        // Now flip to Light theme & Log scale: semi-transparent white contrast flips from light to dark!
+        let mut light_log_extras = dark_extras;
+        light_log_extras.theme = Some(aeris_study_sdk::StudyThemePalette {
+            is_dark: false,
+            bg: aeris_study_sdk::StudyColor::rgb(255, 255, 255),
+            fg: aeris_study_sdk::StudyColor::rgb(15, 23, 42),
+            ..Default::default()
+        });
+        light_log_extras.viewport_geometry = Some(aeris_study_sdk::StudyViewportGeometry {
+            is_log_scale: true,
+            ..light_log_extras.viewport_geometry.unwrap()
+        });
+        let res_light_log = artifact
+            .compiled
+            .execute_columnar_complete(
+                &fixture.bars,
+                4,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                None,
+                &meta,
+                Some(&light_log_extras),
+                limits,
+            )
+            .expect("light log executes");
+        assert_eq!(res_light_log.outputs[0][last], Some(1.0));
+        assert!(res_light_log.outputs[2][last].expect("log_err") < 1e-6);
+    }
+
+    /// Guest probe for persistent state, the time slice and trap isolation.
+    const SDK_V2_STATEFUL_PROBE_SOURCE: &str = r#"//@version=2
+// @input: mult | int | 1 | Multiplier | min=1 | max=100
+// @input: trigger_trap | bool | false | Force Trap
+// @output: reason_out | Reason | line | #22c55e
+// @output: dirty_out | Dirty From | line | #38bdf8
+// @output: state_calls | Persistent Calls | line | #a855f7
+// @output: time_ok | Time Ms Match | line | #f59e0b
+indicator!(title = "Stateful v2 Probe", overlay = false);
+
+#[derive(Default)]
+struct CounterState {
+    calls: u32,
+    ticks: u32,
+}
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let n = ctx.len();
+    if n == 0 {
+        return;
+    }
+    if ctx.bool("trigger_trap", false) {
+        panic!("intentional guest trap for isolation test");
+    }
+    let mult = ctx.int("mult", 1) as f64;
+    let reason = ctx.update_reason();
+    let dirty = ctx.dirty_from();
+    let time_ms = ctx.time();
+    let time_valid = time_ms.len() == n && n >= 2 && time_ms[1] > time_ms[0];
+
+    let st = ctx.state::<CounterState>();
+    if reason == super::UPDATE_FULL {
+        *st = CounterState::default();
+    }
+    st.calls += 1;
+    if reason == super::UPDATE_TICK {
+        st.ticks += 1;
+    }
+    let val = f64::from(st.calls) * mult + f64::from(st.ticks) * 0.01;
+    let last = n - 1;
+    ctx.plot(0, last, f64::from(reason));
+    ctx.plot(1, last, dirty as f64);
+    ctx.plot(2, last, val);
+    ctx.plot(3, last, if time_valid { 1.0 } else { 0.0 });
+}
+"#;
+
+    #[test]
+    fn sdk_v2_persistent_state_time_slice_and_fault_recovery_work_in_wasm() {
+        let source = SDK_V2_STATEFUL_PROBE_SOURCE;
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 32, 60);
+        let artifact = compile_study_source_to_wasm(source).expect("stateful v2 script compiles");
+        let limits = StudySandboxLimits::default();
+        let mut run = artifact
+            .compiled
+            .instantiate_run(limits)
+            .expect("instantiate run");
+        let last = fixture.bars.len() - 1;
+
+        let base_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            timeframe_seconds: 60,
+            price_scale: fixture.bars.price_scale,
+            quantity_scale: fixture.bars.quantity_scale,
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Full,
+            dirty_from: 0,
+            ..Default::default()
+        };
+
+        let names = &aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+            param_names: vec!["mult".to_string(), "trigger_trap".to_string()],
+            ..Default::default()
+        };
+        let bars = &fixture.bars;
+
+        // 1. UPDATE_FULL
+        let r0 = plain_wave(&mut run, bars, 4, &[1.0, 0.0], &base_meta, names).expect("full");
+        assert_eq!(r0.outputs[0][last], Some(0.0));
+        assert_eq!(r0.outputs[1][last], Some(0.0));
+        assert_eq!(r0.outputs[2][last], Some(1.0));
+        assert_eq!(r0.outputs[3][last], Some(1.0));
+        let mem_after_full = run.memory_byte_len();
+
+        // 2. 50 repeated UPDATE_TICK waves: state increments and guest memory never leaks!
+        let tick_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            is_realtime: true,
+            is_confirmed_bar: false,
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Tick,
+            dirty_from: last,
+            ..base_meta.clone()
+        };
+        let mut last_tick_val = 0.0_f64;
+        for _ in 0..50 {
+            let r = plain_wave(&mut run, bars, 4, &[1.0, 0.0], &tick_meta, names).expect("tick");
+            assert_eq!(r.outputs[0][last], Some(3.0));
+            assert_eq!(r.outputs[1][last], Some(row_f64(last)));
+            last_tick_val = r.outputs[2][last].expect("val");
+        }
+        assert!((last_tick_val - 51.50).abs() < 1e-6, "got {last_tick_val}");
+        assert_eq!(
+            run.memory_byte_len(),
+            mem_after_full,
+            "reusable wave scratch arena must prevent linear memory growth across ticks"
+        );
+
+        // 3. UPDATE_VIEWPORT & UPDATE_INPUT preserve state!
+        let vp_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Viewport,
+            dirty_from: fixture.bars.len(),
+            ..base_meta.clone()
+        };
+        let r_vp = plain_wave(&mut run, bars, 4, &[1.0, 0.0], &vp_meta, names).expect("viewport");
+        assert_eq!(r_vp.outputs[0][last], Some(4.0));
+        assert_eq!(r_vp.outputs[1][last], Some(row_f64(fixture.bars.len())));
+        assert!((r_vp.outputs[2][last].unwrap() - 52.50).abs() < 1e-6);
+
+        let input_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Input,
+            dirty_from: 0,
+            ..base_meta.clone()
+        };
+        let r_in = plain_wave(&mut run, bars, 4, &[2.0, 0.0], &input_meta, names).expect("input");
+        assert_eq!(r_in.outputs[0][last], Some(1.0));
+        assert!((r_in.outputs[2][last].unwrap() - (53.0 * 2.0 + 0.50)).abs() < 1e-6);
+
+        // 4. Guest panic traps safely without crashing host and fresh re-instantiation starts clean.
+        let trap_err = plain_wave(&mut run, bars, 4, &[1.0, 1.0], &tick_meta, names)
+            .expect_err("panic inside script must return WasmSandboxError");
+        assert!(format!("{trap_err}").contains("trap") || !format!("{trap_err}").is_empty());
+        let mut clean_run = artifact
+            .compiled
+            .instantiate_run(limits)
+            .expect("re-instantiate");
+        let r_clean = clean_run
+            .execute_wave(
+                &fixture.bars,
+                4,
+                &[1.0, 0.0],
+                &[],
+                &[],
+                None,
+                &[],
+                None,
+                &base_meta,
+                None,
+            )
+            .expect("clean wave after trap");
+        assert_eq!(r_clean.outputs[2][last], Some(1.0));
+    }
+
+    const FOOTPRINT_VOLUME_PROFILE_V2_SCRIPT: &str = r#"//@version=2
+// @require: footprint
+// @input: width_px | int | 120 | Profile Width (px) | min=40 | max=320
+// @input: show_labels | bool | true | Show Level Labels
+// @output: poc_price | POC Price | line | #facc15
+indicator!(title = "Footprint Volume/Delta Profile v2", shorttitle = "FP Profile", overlay = true);
+
+#[derive(Default)]
+struct ProfileCache {
+    cached_bar_count: usize,
+    levels: Vec<(f64, f64, f64)>, // (price, buy_vol, sell_vol)
+    max_vol: f64,
+    poc_px: f64,
+}
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let n = ctx.len();
+    if n == 0 {
+        return;
+    }
+    let width_px = ctx.int("width_px", 120).clamp(40, 320) as f64;
+    let show_labels = ctx.bool("show_labels", true);
+    let reason = ctx.update_reason();
+    let dirty = ctx.dirty_from();
+    let close_slice = ctx.close();
+    let fallback_close = close_slice[n - 1];
+    let times_ms = ctx.time();
+    let _last_bar_ms = times_ms[n - 1];
+
+    // Update cached profile levels ONLY on data waves (never rescan footprint SoA on UPDATE_VIEWPORT!).
+    let poc_px = {
+        let st = ctx.state::<ProfileCache>();
+        if reason != super::UPDATE_VIEWPORT {
+            let mut by_level: Vec<(f64, f64, f64)> = Vec::new();
+            let scan_start = if reason == super::UPDATE_FULL || reason == super::UPDATE_INPUT || dirty == 0 {
+                st.levels.clear();
+                0
+            } else {
+                dirty.min(n)
+            };
+            if scan_start == 0 {
+                for bar_idx in 0..n {
+                    if !super::of::has_data(bar_idx) {
+                        continue;
+                    }
+                    let lvl_cnt = super::of::level_count(bar_idx);
+                    for li in 0..lvl_cnt {
+                        let px = super::of::level_price(bar_idx, li);
+                        let bv = super::of::level_buy_vol(bar_idx, li);
+                        let sv = super::of::level_sell_vol(bar_idx, li);
+                        if let Some(existing) = by_level.iter_mut().find(|e| (e.0 - px).abs() < 1e-9) {
+                            existing.1 += bv;
+                            existing.2 += sv;
+                        } else {
+                            by_level.push((px, bv, sv));
+                        }
+                    }
+                }
+                st.levels = by_level;
+            } else {
+                for li in 0..super::of::level_count(n - 1) {
+                    let px = super::of::level_price(n - 1, li);
+                    let bv = super::of::level_buy_vol(n - 1, li);
+                    let sv = super::of::level_sell_vol(n - 1, li);
+                    if let Some(existing) = st.levels.iter_mut().find(|e| (e.0 - px).abs() < 1e-9) {
+                        existing.1 = existing.1.max(bv);
+                        existing.2 = existing.2.max(sv);
+                    } else {
+                        st.levels.push((px, bv, sv));
+                    }
+                }
+            }
+            st.cached_bar_count = n;
+            let mut best_v = 0.0_f64;
+            let mut best_p = fallback_close;
+            for &(px, bv, sv) in &st.levels {
+                let tot = bv + sv;
+                if tot > best_v {
+                    best_v = tot;
+                    best_p = px;
+                }
+            }
+            st.max_vol = best_v.max(1.0);
+            st.poc_px = best_p;
+        }
+        st.poc_px
+    };
+
+    if reason != super::UPDATE_VIEWPORT {
+        let plot_from = if reason == super::UPDATE_FULL || reason == super::UPDATE_INPUT { 0 } else { dirty.min(n) };
+        for i in plot_from..n {
+            ctx.plot(0, i, poc_px);
+        }
+    }
+
+    // Draw viewport/theme-adapted boxes (works purely from cached profile levels on pan/zoom!).
+    let row_step = super::of::level_step(n - 1).max(0.25);
+    let bull = super::theme::bull().with_alpha(190);
+    let bear = super::theme::bear().with_alpha(190);
+    let label_fg = super::theme::fg();
+    let st = ctx.state::<ProfileCache>();
+    let levels_len = st.levels.len();
+    let max_vol = st.max_vol;
+    for idx in 0..levels_len {
+        let (px, bv, sv) = st.levels[idx];
+        let tot = bv + sv;
+        if tot <= 0.0 {
+            continue;
+        }
+        let y_top = super::viewport::price_to_y(px + row_step * 0.5);
+        let y_bot = super::viewport::price_to_y(px - row_step * 0.5);
+        let _row_h_px = (y_bot - y_top).abs();
+        let w = ((tot / max_vol) * width_px).max(4.0);
+        let delta = bv - sv;
+        let fill = if delta >= 0.0 { bull } else { bear };
+        let txt = format!("{tot:.0}");
+        let (tw, _th) = super::text::measure(&txt, super::SIZE_TINY);
+        let border = if (px - poc_px).abs() < 1e-9 {
+            super::theme::accent()
+        } else {
+            super::theme::grid()
+        };
+        let mut bx = super::BoxZone::new(0.0, px + row_step * 0.45, w, px - row_step * 0.45)
+            .anchor_right()
+            .fill(fill)
+            .border(border, 1, super::LINE_SOLID);
+        if show_labels && tw + 6.0 <= w {
+            bx = bx
+                .text(&txt, label_fg.contrast_text())
+                .text_align(super::ALIGN_RIGHT, super::VALIGN_CENTER, super::SIZE_TINY)
+                .text_overflow(super::OVERFLOW_HIDE)
+                .text_auto_contrast(true);
+        } else {
+            bx = bx.text_overflow(super::OVERFLOW_HIDE);
+        }
+        bx.draw();
+    }
+}
+"#;
+
+    /// 500 uptrend bars whose footprint covers only the newest 20, five levels each, so the
+    /// first 480 bars must report `has_data == false` and `level_count == 0`.
+    fn partial_footprint_fixture() -> (
+        StudyPreviewFixture,
+        aeris_study_sdk::wasm_runtime::WasmFootprintSoa,
+    ) {
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 500, 60);
+        let n = fixture.bars.len();
+        let mut bar_offsets = Vec::with_capacity(n + 1);
+        let mut has_data = vec![0_u8; n];
+        let mut level_steps = vec![0.0_f64; n];
+        let mut prices = Vec::new();
+        let mut buy_vols = Vec::new();
+        let mut sell_vols = Vec::new();
+        bar_offsets.push(0_u32);
+        for i in 0..n {
+            if i >= 480 {
+                has_data[i] = 1;
+                level_steps[i] = 0.5;
+                for lvl in 0..5 {
+                    prices.push(100.0 + f64::from(lvl) * 0.5);
+                    buy_vols.push(20.0 + f64::from(lvl) * 5.0);
+                    sell_vols.push(12.0 + f64::from(lvl) * 2.0);
+                }
+            }
+            bar_offsets.push(u32::try_from(prices.len()).unwrap());
+        }
+        let fp_soa = aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
+            bar_offsets,
+            has_data,
+            level_steps,
+            prices,
+            buy_vols,
+            sell_vols,
+        };
+        (fixture, fp_soa)
+    }
+
+    #[test]
+    fn sdk_v2_footprint_soa_reports_uncovered_bars_in_the_guest() {
+        let (fixture, fp_soa) = partial_footprint_fixture();
+        let cov_src = r#"//@version=2
+// @require: footprint
+// @output: cov | Coverage | line | #22c55e
+indicator!(title = "FP Cov", overlay = false);
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    for i in 0..ctx.len() {
+        let ok = if super::of::has_data(i) {
+            f64::from(super::of::level_count(i) as u32)
+        } else {
+            assert_eq!(super::of::level_count(i), 0);
+            0.0
+        };
+        ctx.plot(0, i, ok);
+    }
+}
+"#;
+        let cov_wasm = compile_study_source_to_wasm(cov_src).expect("fp cov compiles");
+        let cov_res = cov_wasm
+            .compiled
+            .execute_columnar_complete(
+                &fixture.bars,
+                1,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                None,
+                &aeris_study_sdk::wasm_runtime::WasmStudyMeta::default(),
+                Some(&aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+                    footprint: Some(fp_soa),
+                    ..Default::default()
+                }),
+                StudySandboxLimits::default(),
+            )
+            .expect("fp cov executes");
+        assert_eq!(cov_res.outputs[0][0], Some(0.0));
+        assert_eq!(cov_res.outputs[0][479], Some(0.0));
+        assert_eq!(cov_res.outputs[0][480], Some(5.0));
+    }
+
+    /// Benchmarks the Volume/Delta Profile v2 across Full + 100 Viewport + 100 Tick waves.
+    #[test]
+    fn sdk_v2_footprint_soa_and_refactored_profile_benchmark() {
+        let (spec, diags) =
+            parse_study_source_spec_with_diagnostics(FOOTPRINT_VOLUME_PROFILE_V2_SCRIPT, "FPProf");
+        assert!(diags.is_empty(), "diagnostics: {diags:?}");
+        assert!(spec.requires_footprint);
+        assert!(spec.uses_viewport);
+        let (fixture, fp_soa) = partial_footprint_fixture();
+        let n = fixture.bars.len();
+        let artifact = compile_study_source_to_wasm(FOOTPRINT_VOLUME_PROFILE_V2_SCRIPT)
+            .expect("refactored profile compiles");
+        let mut run = artifact
+            .compiled
+            .instantiate_run(StudySandboxLimits::default())
+            .expect("instantiate profile");
+        let full_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            timeframe_seconds: 60,
+            price_scale: fixture.bars.price_scale,
+            quantity_scale: fixture.bars.quantity_scale,
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Full,
+            dirty_from: 0,
+            ..Default::default()
+        };
+        let mut extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+            theme: Some(aeris_study_sdk::StudyThemePalette::default()),
+            viewport_geometry: Some(aeris_study_sdk::StudyViewportGeometry {
+                pane_width_px: 1200.0,
+                pane_height_px: 600.0,
+                dpr: 2.0,
+                price_min: 98.0,
+                price_max: 105.0,
+                is_log_scale: false,
+                bar_spacing_px: 10.0,
+                ..Default::default()
+            }),
+            footprint: Some(fp_soa),
+            ..Default::default()
+        };
+        let full_res = plain_wave(&mut run, &fixture.bars, 1, &[], &full_meta, &extras)
+            .expect("profile full wave");
+        assert!(full_res.scene_object_count >= 5);
+        assert_eq!(full_res.outputs[0][n - 1], Some(102.0));
+
+        let vp_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Viewport,
+            dirty_from: n,
+            ..full_meta.clone()
+        };
+        let vp_started = std::time::Instant::now();
+        let mut vp_fuel_total = 0_u64;
+        for step in 0..100 {
+            if let Some(geom) = extras.viewport_geometry.as_mut() {
+                geom.price_min = 98.0 + f64::from(step) * 0.01;
+                geom.price_max = 105.0 + f64::from(step) * 0.01;
+            }
+            let r = plain_wave(&mut run, &fixture.bars, 1, &[], &vp_meta, &extras)
+                .expect("viewport wave");
+            vp_fuel_total = vp_fuel_total.saturating_add(r.fuel_consumed);
+        }
+        let vp_avg_us = vp_started.elapsed().as_micros() / 100;
+
+        let tick_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            is_realtime: true,
+            is_confirmed_bar: false,
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Tick,
+            dirty_from: n - 1,
+            ..full_meta
+        };
+        let tick_started = std::time::Instant::now();
+        let mut tick_fuel_total = 0_u64;
+        for _ in 0..100 {
+            let r = plain_wave(&mut run, &fixture.bars, 1, &[], &tick_meta, &extras)
+                .expect("tick wave");
+            tick_fuel_total = tick_fuel_total.saturating_add(r.fuel_consumed);
+        }
+        let tick_avg_us = tick_started.elapsed().as_micros() / 100;
+
+        println!(
+            "[BENCH] Profile v2 (500 bars): full_fuel={} full={}us | viewport_avg_fuel={} avg={}us | tick_avg_fuel={} avg={}us",
+            full_res.fuel_consumed,
+            full_res.elapsed_micros,
+            vp_fuel_total / 100,
+            vp_avg_us,
+            tick_fuel_total / 100,
+            tick_avg_us
+        );
+        assert!(
+            vp_fuel_total / 100 < full_res.fuel_consumed,
+            "viewport pan/zoom must consume less fuel than full rebuild"
+        );
+        assert!(
+            tick_fuel_total / 100 < full_res.fuel_consumed,
+            "incremental tick must consume less fuel than full rebuild"
+        );
+    }
+
+    #[test]
+    fn wasm_v2_circle_polygon_fill_and_viewport_bar_x_round_trip() {
+        let source = r#"//@version=2
+// @output: v | Test | line | linewidth=1
+indicator!("CirclePolyViewport", overlay = true);
+
+pub fn run(ctx: &mut super::Ctx<'_>) {
+    let n = ctx.len();
+    for i in 0..n {
+        ctx.plot(0, i, ctx.close()[i]);
+    }
+    let px = super::viewport::bar_to_x(2.5);
+    let back = super::viewport::x_to_bar(px);
+    if (back - 2.5).abs() < 1e-6 {
+        super::Circle::at(2.0, ctx.close()[0], 24.0)
+            .sector(0.0, core::f64::consts::PI)
+            .fill(super::theme::bull().with_alpha(200))
+            .stroke(super::theme::bull(), 2)
+            .text("500")
+            .text_overflow(super::OVERFLOW_HIDE)
+            .text_auto_contrast(true)
+            .draw();
+    }
+    super::Polyline::new()
+        .point(0.0, 100.0)
+        .point(2.0, 105.0)
+        .point(2.0, 102.0)
+        .point(1.0, 102.0)
+        .point(1.0, 98.0)
+        .point(0.0, 98.0)
+        .closed(true)
+        .color(super::theme::accent())
+        .fill(super::theme::accent().with_alpha(90))
+        .draw();
+}
+"#;
+        let artifact = compile_study_source_to_wasm(source).expect("circle/poly/viewport compiles");
+        let mut run = artifact
+            .compiled
+            .instantiate_run(StudySandboxLimits::default())
+            .expect("instantiate circle/poly/viewport wasm");
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 20, 60);
+        let meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            price_scale: fixture.bars.price_scale,
+            quantity_scale: fixture.bars.quantity_scale,
+            timeframe_seconds: 60,
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Full,
+            dirty_from: 0,
+            ..Default::default()
+        };
+        let extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+            theme: Some(aeris_study_sdk::StudyThemePalette::default()),
+            viewport_geometry: Some(aeris_study_sdk::StudyViewportGeometry {
+                pane_width_px: 1000.0,
+                pane_height_px: 500.0,
+                dpr: 1.0,
+                price_min: 95.0,
+                price_max: 115.0,
+                is_log_scale: false,
+                bar_spacing_px: 12.0,
+                x_bar0_px: 120.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let res = run
+            .execute_wave(
+                &fixture.bars,
+                1,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                None,
+                &meta,
+                Some(&extras),
+            )
+            .expect("execute circle/poly/viewport");
+        let objects =
+            aeris_study_sdk::wasm_runtime::decode_scene_objects(&res.scene_bytes, &fixture.bars);
+        assert!(objects.iter().any(|o| matches!(
+            o,
+            aeris_market_runtime::study::StudySceneObject::Circle(c)
+                if c.text.as_deref() == Some("500")
+                    && c.text_auto_contrast
+                    && (c.sweep_angle_rad - core::f64::consts::PI).abs() < 1e-6
+        )));
+        assert!(objects.iter().any(|o| matches!(
+            o,
+            aeris_market_runtime::study::StudySceneObject::Polyline(p)
+                if p.closed && p.fill_color.is_some() && p.points.len() == 6
+        )));
+    }
+
+    #[test]
+    fn large_trades_template_compiles_and_runs_within_budget() {
+        let (_, source) = aeris_study_sdk::project::StudyProjectTemplate::LargeTrades
+            .scaffold("user.large_trades_bench", "Large Trades Template");
+        let artifact =
+            compile_study_source_to_wasm(&source).expect("large trades template compiles");
+        let mut run = artifact
+            .compiled
+            .instantiate_run(StudySandboxLimits::default())
+            .expect("instantiate large trades template");
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 200, 60);
+        let meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            price_scale: fixture.bars.price_scale,
+            quantity_scale: fixture.bars.quantity_scale,
+            timeframe_seconds: 60,
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Full,
+            dirty_from: 0,
+            ..Default::default()
+        };
+        let mut packed_trades = Vec::with_capacity(20 * 4);
+        for i in 0_u8..20 {
+            let t_ms = num_traits::ToPrimitive::to_f64(
+                &(fixture.bars.timestamps_unix_nanos[190 + usize::from(i % 10)] / 1_000_000),
+            )
+            .expect("millisecond timestamp converts");
+            let price = 102.0 + f64::from(i) * 0.1;
+            let qty = if i % 2 == 0 { 60.0 } else { 15.0 };
+            packed_trades.extend_from_slice(&[t_ms, price, qty, 1.0]);
+        }
+        let extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+            theme: Some(aeris_study_sdk::StudyThemePalette::default()),
+            recent_trades: Some(packed_trades),
+            ..Default::default()
+        };
+        let res = run
+            .execute_wave(
+                &fixture.bars,
+                1,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                None,
+                &meta,
+                Some(&extras),
+            )
+            .expect("execute large trades template");
+        let objects =
+            aeris_study_sdk::wasm_runtime::decode_scene_objects(&res.scene_bytes, &fixture.bars);
+        let circle_count = objects
+            .iter()
+            .filter(|o| matches!(o, aeris_market_runtime::study::StudySceneObject::Circle(_)))
+            .count();
+        assert_eq!(circle_count, 10);
     }
 }

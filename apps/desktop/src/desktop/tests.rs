@@ -2441,19 +2441,23 @@ mod timeframe_input {
             surface.update(cx, |surface, cx| {
                 surface.open_big_trades_dialog(window, cx);
                 assert!(surface.big_trades_dialog().is_none());
+                assert!(surface.study_settings_dialog().is_none());
                 assert!(
                     surface
                         .add_order_flow_study(workspace_surface::OrderFlowMenuStudy::BigTrades, cx)
                 );
+                assert_eq!(surface.studies.count(), 1);
+                let persisted = workspace_surface::default_large_trades_runtime_study(1, true);
+                surface.studies.activate(RuntimeStudyState {
+                    study_id: aeris_market_runtime::study::StudyInstanceId::try_from_u64(1)
+                        .expect("id"),
+                    persisted,
+                    resolved_chart_series: None,
+                });
                 surface.open_big_trades_dialog(window, cx);
-                assert!(surface.big_trades_dialog().is_some());
+                assert!(surface.study_settings_dialog().is_some());
             });
         });
-        assert_eq!(
-            chart_big_trades(&surface, cx),
-            Some(BigTradesSettings::default()),
-            "the indicator menu adds the default indicator"
-        );
     }
 
     #[gpui::test]
@@ -2510,6 +2514,30 @@ mod timeframe_input {
         );
     }
 
+    /// Stands in for the runtime's first publication of a registered study's output.
+    fn install_registered_study_output(chart: &mut AerisChartView, study_id: u64) {
+        chart
+            .install_study_output(
+                study_id,
+                0,
+                ChartStudyOutputDescriptor {
+                    title: "Big Trades",
+                    legend_label: None,
+                    plot: ChartStudyPlotKind::Line,
+                    pane: ChartStudyPaneTarget::Price,
+                    scale: ChartStudyScaleTarget::Primary,
+                    settings_available: true,
+                    threshold_region: None,
+                    point_style: ChartStudyPointStyle::Uniform,
+                    input_requirements: ChartStudyInputRequirements::BARS,
+                },
+                1,
+                &[60_i64 * 1_000_000_000],
+                &[None],
+            )
+            .expect("study presentation installs");
+    }
+
     #[gpui::test]
     fn order_flow_indicators_on_the_chart_stay_in_the_indicator_menu(cx: &mut TestAppContext) {
         use workspace_surface::{IndicatorMenuEntry, OrderFlowMenuStudy};
@@ -2528,11 +2556,32 @@ mod timeframe_input {
             OrderFlowMenuStudy::OrderBookDepth,
             OrderFlowMenuStudy::BigTrades,
         ];
+        // Big Trades is a runtime study: once registered, the chart owns whether it is shown.
+        let big_trades_id =
+            aeris_market_runtime::study::StudyInstanceId::try_from_u64(1).expect("id");
+        let big_trades_visible = |cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                surface
+                    .read(cx)
+                    .chart
+                    .as_ref()
+                    .and_then(|chart| chart.read(cx).study_visible(big_trades_id.get()))
+            })
+        };
         cx.update(|_, cx| {
             surface.update(cx, |surface, cx| {
                 for study in studies {
                     assert!(surface.add_order_flow_study(study, cx));
                 }
+                surface.studies.activate(RuntimeStudyState {
+                    study_id: big_trades_id,
+                    persisted: workspace_surface::default_large_trades_runtime_study(1, true),
+                    resolved_chart_series: None,
+                });
+                let chart = surface.chart.clone().expect("chart");
+                chart.update(cx, |chart, _| {
+                    install_registered_study_output(chart, big_trades_id.get());
+                });
             });
         });
         for study in studies {
@@ -2541,6 +2590,7 @@ mod timeframe_input {
                 "{study:?} stays listed once on the chart"
             );
         }
+        assert_eq!(big_trades_visible(cx), Some(true));
 
         cx.update(|_, cx| {
             surface.update(cx, |surface, cx| {
@@ -2553,16 +2603,17 @@ mod timeframe_input {
                                 ..book
                             }
                         }),
-                        big_trades: settings.big_trades.map(|big_trades| BigTradesSettings {
-                            visible: false,
-                            ..big_trades
-                        }),
                         ..settings
                     },
                     cx,
                 );
+                let chart = surface.chart.clone().expect("chart");
+                chart.update(cx, |chart, _| {
+                    assert!(chart.set_study_visible(big_trades_id.get(), false));
+                });
             });
         });
+        assert_eq!(big_trades_visible(cx), Some(false));
         for study in studies {
             assert!(listed(study, cx), "{study:?} stays listed while hidden");
         }
@@ -2581,10 +2632,9 @@ mod timeframe_input {
             settings.order_book_depth.is_some_and(|book| book.visible),
             "choosing the hidden order book shows it again"
         );
-        assert!(
-            settings
-                .big_trades
-                .is_some_and(|big_trades| big_trades.visible),
+        assert_eq!(
+            big_trades_visible(cx),
+            Some(true),
             "choosing the hidden big trades shows them again"
         );
     }

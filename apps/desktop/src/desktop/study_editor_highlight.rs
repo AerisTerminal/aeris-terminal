@@ -118,6 +118,60 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
         doc: "Per-bar aggressor delta (buy_vol - sell_vol)",
     },
     StudyCompletion {
+        trigger: "of::has_data",
+        insert: "super::of::has_data(i)",
+        signature: "of::has_data(bar_idx: usize) -> bool",
+        doc: "True when real price-level footprint data exists for bar `bar_idx` (// @require: footprint)",
+    },
+    StudyCompletion {
+        trigger: "of::level_count",
+        insert: "super::of::level_count(i)",
+        signature: "of::level_count(bar_idx: usize) -> usize",
+        doc: "Number of footprint price levels at `bar_idx` (// @require: footprint)",
+    },
+    StudyCompletion {
+        trigger: "theme::bg",
+        insert: "super::theme::bg()",
+        signature: "theme::bg() -> Color",
+        doc: "Active chart canvas background Color (`theme::is_dark()`, `fg()`, `bull()`, `bear()`, `accent()`)",
+    },
+    StudyCompletion {
+        trigger: "viewport::price_to_y",
+        insert: "super::viewport::price_to_y(price)",
+        signature: "viewport::price_to_y(price: f64) -> f64",
+        doc: "Convert price to pane-relative pixel Y (supports linear + log scale)",
+    },
+    StudyCompletion {
+        trigger: "viewport::bar_to_x",
+        insert: "super::viewport::bar_to_x(bar_x)",
+        signature: "viewport::bar_to_x(bar_x: f64) -> f64",
+        doc: "Convert fractional bar index to pane-relative pixel X",
+    },
+    StudyCompletion {
+        trigger: "viewport::x_to_bar",
+        insert: "super::viewport::x_to_bar(x)",
+        signature: "viewport::x_to_bar(x: f64) -> f64",
+        doc: "Convert pane-relative pixel X to fractional bar index",
+    },
+    StudyCompletion {
+        trigger: "text::measure",
+        insert: "super::text::measure(\"label\", super::SIZE_NORMAL)",
+        signature: "text::measure(s: &str, size: u8) -> (f64, f64)",
+        doc: "Measure chart-font text `(width_px, height_px)` on guest",
+    },
+    StudyCompletion {
+        trigger: "ctx.state",
+        insert: "ctx.state::<MyState>()",
+        signature: "ctx.state::<T: 'static + Default>(&mut self) -> &mut T",
+        doc: "Persistent instance state preserved across ticks, viewport pans, and input edits",
+    },
+    StudyCompletion {
+        trigger: "ctx.time",
+        insert: "ctx.time()",
+        signature: "ctx.time(&self) -> &[i64]",
+        doc: "Bar open timestamps in Unix milliseconds",
+    },
+    StudyCompletion {
         trigger: "liq::venue_short_usd",
         insert: "super::liq::venue_short_usd(0, i)",
         signature: "liq::venue_short_usd(slot: usize, bar_index: usize) -> f64",
@@ -343,7 +397,13 @@ pub(super) const STUDY_COMPLETIONS: &[StudyCompletion] = &[
         trigger: "Polyline::new",
         insert: "super::Polyline::new()",
         signature: "Polyline::new() -> Polyline",
-        doc: "Multi-vertex polyline builder (supports .point(x, y), .anchor_left(), .anchor_right(), .draw())",
+        doc: "Multi-vertex polyline builder (supports .point(x, y), .closed(true), .fill(color), .anchor_left(), .anchor_right(), .draw())",
+    },
+    StudyCompletion {
+        trigger: "Circle::at",
+        insert: "super::Circle::at(x, y, radius_px)",
+        signature: "Circle::at(x: f64, y: f64, radius_px: f64) -> Circle",
+        doc: "Circle or circular sector builder (supports .sector(), .offset_px(), .fill(), .stroke(), .text(), .text_overflow(), .text_auto_contrast(), .draw())",
     },
     StudyCompletion {
         trigger: "anchor_right",
@@ -680,6 +740,7 @@ fn is_rust_type(word: &str) -> bool {
             | "Ctx"
             | "BoxZone"
             | "Polyline"
+            | "Circle"
             | "Line"
             | "LineFill"
             | "Label"

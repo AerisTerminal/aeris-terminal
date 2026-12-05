@@ -27,9 +27,9 @@ pub(super) use indicator_menu::{
     IndicatorMenuEntry, IndicatorMenuGroup, OrderFlowMenuStudy, indicator_menu_scroll_item,
 };
 pub(super) use study_codecs::{
-    default_runtime_study, persisted_output_colors, persisted_study_output_colors,
-    runtime_study_setting_value, study_decimal_text, study_display_name,
-    study_setting_condition_matches,
+    default_large_trades_runtime_study, default_runtime_study, persisted_output_colors,
+    persisted_study_output_colors, runtime_study_setting_value, study_decimal_text,
+    study_display_name, study_setting_condition_matches,
 };
 use study_codecs::{
     default_study_line_width, persisted_runtime_studies, persisted_study_line_width,
@@ -239,7 +239,6 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         cached_study_candle_titles: BTreeMap::new(),
         cached_user_wasm_studies: BTreeMap::new(),
         cached_community_scripts: Vec::new(),
-        cached_my_cloud_scripts: Vec::new(),
         community_scripts_loading: false,
         community_scripts_error: None,
         installing_cloud_script_id: None,
@@ -3401,6 +3400,7 @@ impl WorkspaceSurface {
         }
         Self::clear_indicator_failure("study", cx);
         self.synchronize_runtime_studies(cx);
+        self.sync_open_interest(cx);
         self.sync_cloud_study_update_badges(cx);
         cx.notify();
     }
@@ -3869,6 +3869,7 @@ impl WorkspaceSurface {
                 .retain(|identifier, _| self.studies.references_identifier(identifier));
             self.persistence.mark_dirty();
             Self::clear_indicator_failure("study", cx);
+            self.sync_open_interest(cx);
         }
         if self
             .study_settings_dialog()
@@ -5150,18 +5151,16 @@ impl WorkspaceSurface {
         if study.needs_trades() && !super::provider_trades_available(self.provider) {
             return false;
         }
+        if study == OrderFlowMenuStudy::BigTrades {
+            return self.add_large_trades_runtime_study(cx);
+        }
         let Some(mut settings) = self.chart_order_flow_settings(cx) else {
             return false;
         };
         match study {
             OrderFlowMenuStudy::CumulativeDelta => settings.show_cumulative_delta = true,
             OrderFlowMenuStudy::Delta => settings.show_delta_histogram = true,
-            OrderFlowMenuStudy::BigTrades => {
-                settings.big_trades = Some(BigTradesSettings {
-                    visible: true,
-                    ..settings.big_trades.unwrap_or_default()
-                });
-            }
+            OrderFlowMenuStudy::BigTrades => unreachable!(),
             OrderFlowMenuStudy::OrderBookDepth => {
                 settings.order_book_depth = Some(OrderBookDepthSettings {
                     visible: true,
@@ -5214,21 +5213,13 @@ impl WorkspaceSurface {
     #[allow(clippy::too_many_lines)]
     pub(super) fn sync_open_interest(&mut self, cx: &mut Context<Self>) {
         const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+        // A user script's registration fills its cached spec before it becomes active, and
+        // registration and removal both re-run this sync, so the UI thread never reads a
+        // project from disk here.
         let active_study_needs_oi = self.studies.active().iter().any(|active| {
-            if active.persisted.identifier.starts_with("builtin.") {
-                return false;
-            }
-            if let Some(cached) = self
-                .cached_user_wasm_studies
+            self.cached_user_wasm_studies
                 .get(&active.persisted.identifier)
-            {
-                return cached.spec.requires_open_interest;
-            }
-            aeris_platform_runtime::active_data_root().is_ok_and(|root| {
-                super::study_editor_store::StudyProjectStore::new(root.path())
-                    .load_project_spec(&active.persisted.identifier)
-                    .is_some_and(|spec| spec.requires_open_interest)
-            })
+                .is_some_and(|cached| cached.spec.requires_open_interest)
         });
         let enabled = self
             .chart
@@ -7025,15 +7016,8 @@ impl WorkspaceSurface {
         cx: &mut Context<Self>,
     ) {
         let changed = self.chrome.set_indicator_section(section);
-        let should_fetch = match section {
-            super::pane_chrome_state::IndicatorMenuSection::Community => {
-                self.cached_community_scripts.is_empty() || self.community_scripts_error.is_some()
-            }
-            super::pane_chrome_state::IndicatorMenuSection::MyCloud => {
-                self.cached_my_cloud_scripts.is_empty() || self.community_scripts_error.is_some()
-            }
-            _ => false,
-        };
+        let should_fetch = section == super::pane_chrome_state::IndicatorMenuSection::Community
+            && (self.cached_community_scripts.is_empty() || self.community_scripts_error.is_some());
         if should_fetch && !self.community_scripts_loading {
             self.refresh_community_scripts(cx);
         } else if changed {
@@ -7245,6 +7229,7 @@ impl WorkspaceSurface {
                                 dependencies: vec![WorkspaceStudyDependencyState {
                                     kind: WorkspaceStudyDependencyKind::CurrentChartSeries as i32,
                                     streams: if spec.requires_order_flow
+                                        || spec.requires_footprint
                                         || spec.requires_liquidations
                                     {
                                         vec![
@@ -7596,6 +7581,12 @@ impl WorkspaceSurface {
     /// automatic filter seeds the fixed minimum with the volume it currently applies, so
     /// switching to a fixed filter starts there.
     pub(super) fn open_big_trades_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active) = self.studies.active().iter().find(|active| {
+            active.persisted.identifier == aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER
+        }) {
+            self.open_study_settings_dialog(active.study_id, window, cx);
+            return;
+        }
         let Some((settings, threshold)) = self.chart.as_ref().map(|chart| {
             let chart = chart.read(cx);
             (
@@ -8149,6 +8140,64 @@ impl WorkspaceSurface {
             Self::clear_indicator_failure("volume_settings", cx);
         }
         self.retain_chart_presentation(cx);
+        true
+    }
+
+    fn add_large_trades_runtime_study(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(existing) = self.studies.active().iter().find(|active| {
+            active.persisted.identifier == aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER
+        }) {
+            // The chart owns a study's shown state (the legend hides it there), so choosing a
+            // hidden Big Trades shows it again on the chart rather than in the registration.
+            let study_id = existing.study_id.get();
+            if let Some(chart) = &self.chart
+                && chart.update(cx, |chart, chart_cx| {
+                    let shown = chart.set_study_visible(study_id, true);
+                    if shown {
+                        chart_cx.notify();
+                    }
+                    shown
+                })
+            {
+                self.persistence.mark_dirty();
+                cx.notify();
+            }
+            return true;
+        }
+        let Some(chart) = self.chart.clone() else {
+            Self::post_study_failure(tr!(workspace::CHART_DATA_UNAVAILABLE_YET), cx);
+            return false;
+        };
+        if let Some(maximum) = aeris_desktop::account::plan_policy().studies_per_chart
+            && chart.read(cx).indicator_states().len() + self.studies.count() >= maximum
+        {
+            Self::post_study_failure(tr!(workspace::INDICATOR_LIMIT_REACHED), cx);
+            return false;
+        }
+        if self.current_runtime_series().is_err() {
+            Self::post_study_failure(tr!(workspace::CHART_DATA_UNAVAILABLE_FOR_STUDY), cx);
+            return false;
+        }
+        let Some(local_id) = self.studies.allocate_local_id() else {
+            Self::post_study_failure(tr!(workspace::STUDY_IDENTITY_EXHAUSTED), cx);
+            return false;
+        };
+        let persisted = default_large_trades_runtime_study(local_id, true);
+        let state = PendingRuntimeStudyState {
+            persisted: persisted.clone(),
+            resolved_chart_series: None,
+            remove_on_registration: false,
+            persist_on_registration: true,
+            blocked: false,
+        };
+        if self.dispatch_runtime_study(state, cx).is_err() {
+            Self::post_study_failure(tr!(workspace::STUDY_QUEUE_FAILED), cx);
+            return false;
+        }
+        self.record_runtime_study_edit(true, vec![persisted], cx);
+        Self::clear_indicator_failure("study", cx);
+        self.persistence.mark_dirty();
+        cx.notify();
         true
     }
 

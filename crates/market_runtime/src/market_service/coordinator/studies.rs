@@ -267,7 +267,7 @@ impl Coordinator<'_> {
         let notified = self.studies.set_chart_context(consumer_id, context);
         let mut executed = Vec::new();
         for study_id in notified {
-            if let Ok(batch) = self.execute_study_change(StudyChange::ReadySubtree(study_id)) {
+            if let Ok(batch) = self.execute_study_change(StudyChange::ViewportSubtree(study_id)) {
                 executed.extend(batch.executed);
             }
         }
@@ -545,6 +545,14 @@ impl Coordinator<'_> {
             }
             StudyChange::ReadySubtree(study_id) => Ok(StudyExecutionBatch {
                 executed: studies.execute_ready_subtree_with_live(
+                    engine,
+                    study_id,
+                    &mut live_market,
+                )?,
+                errors: Vec::new(),
+            }),
+            StudyChange::ViewportSubtree(study_id) => Ok(StudyExecutionBatch {
+                executed: studies.execute_viewport_change_subtree_with_live(
                     engine,
                     study_id,
                     &mut live_market,

@@ -5,7 +5,7 @@ use aeris_design_system::{
 use gpui::{Div, FontWeight, Hsla, Pixels, Styled, div, px};
 use gpui_base::{ColorTokens, RadiusTokens, Theme, ThemeAppearance};
 
-/// Text-field tokens, matching Theme Studio (`themes.md`): a `border` (`border-secondary` in
+/// Text-field tokens, matching Theme Studio: a `border` (`border-secondary` in
 /// dark) field on `surface-secondary` in every theme, placed on `surface` panels and dialogs,
 /// taking `hover-bg-secondary` on hover, the shared 1px `ring-primary` focus outline, and a
 /// `danger` border with a 3px `danger-ring` halo while invalid.

@@ -240,6 +240,8 @@ struct MarketRuntime {
     shutdown: Arc<AtomicBool>,
     shutdown_wake: SyncSender<Command>,
     provider_presentations: Vec<ProviderPresentationDescriptor>,
+    /// Stamp each provider gives its calendar bars, used to fold secondary series onto them.
+    calendar_bar_stamps: BTreeMap<&'static str, calendar::CalendarBarStamp>,
     open_interest_sources: BTreeMap<&'static str, Arc<aeris_provider_spi::OpenInterestSource>>,
     open_interest_cache: Arc<Mutex<OpenInterestCache>>,
     liquidation_sources: BTreeMap<&'static str, Arc<aeris_provider_spi::LiquidationSource>>,
@@ -317,6 +319,7 @@ impl OpenInterestCache {
 
 struct MarketServiceProviders {
     presentations: Vec<ProviderPresentationDescriptor>,
+    calendar_bar_stamps: BTreeMap<&'static str, calendar::CalendarBarStamp>,
     open_interest_sources: BTreeMap<&'static str, Arc<aeris_provider_spi::OpenInterestSource>>,
     liquidation_sources: BTreeMap<&'static str, Arc<aeris_provider_spi::LiquidationSource>>,
 }
@@ -515,8 +518,15 @@ impl ProviderCoordinatorWake {
     /// Constructs a detached coordinator wake for unit tests outside `market_runtime`.
     #[must_use]
     pub fn for_tests() -> Self {
+        Self::for_test_providers(["rithmic", "hyperliquid"])
+    }
+
+    /// Constructs a detached coordinator wake with one overflow slot per named provider, for
+    /// unit tests outside `market_runtime` that observe a provider's reported overflow.
+    #[must_use]
+    pub fn for_test_providers(provider_ids: impl IntoIterator<Item = &'static str>) -> Self {
         let (commands, _receiver) = mpsc::sync_channel(1);
-        Self::new(commands, ["rithmic", "hyperliquid"])
+        Self::new(commands, provider_ids)
     }
 
     pub fn report_overflow(&self, provider: &str, generation: u64) {
@@ -833,6 +843,7 @@ struct TapeStreamCursor {
     through_ordinal: u64,
 }
 
+mod bar_alignment;
 mod lifecycle;
 mod order_book;
 mod trade_sweeps;

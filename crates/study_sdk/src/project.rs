@@ -107,6 +107,9 @@ pub struct CloudStudyOrigin {
     pub publisher_id: String,
     /// Immutable publisher display name issued from the publisher's verified account profile.
     pub publisher_name: String,
+    /// Whether the Scripts API reported the publisher as Aeris when this version was published,
+    /// installed or last checked for updates.
+    pub official: bool,
     /// Whether the script is publicly listed in Community Indicators or private to its publisher.
     pub visibility: CloudStudyVisibility,
     /// Monotonic published version currently installed locally (`>= 1`).
@@ -297,6 +300,7 @@ pub enum StudyProjectTemplate {
     MultiTimeframe,
     DrawingTableDashboard,
     AlertStudy,
+    LargeTrades,
 }
 
 fn stateless_overlay_source(identifier: &str, name: &str) -> String {
@@ -442,6 +446,54 @@ pub fn run(ctx: &mut super::Ctx<'_>) {{
     )
 }
 
+fn large_trades_source(identifier: &str, name: &str) -> String {
+    format!(
+        r#"//@version=2
+// Study: {name} ({identifier})
+// @require: tape
+// @input: min_vol | float | 25.0 | Min Volume | min=0.1 | max=1000000.0 | group=Filter
+// @input: show_text | bool | true | Show Volume | group=Display
+// @output: volume | {name} | line | linewidth=1
+indicator!("{name}", shorttitle = "LT", overlay = true, calc_mode = "every_tick");
+
+pub fn run(ctx: &mut super::Ctx<'_>) {{
+    let min_vol = ctx.float("min_vol", 25.0).max(0.1);
+    let show_text = ctx.bool("show_text", true);
+    let n = ctx.len();
+    for i in 0..n {{
+        ctx.plot(0, i, f64::NAN);
+    }}
+    let times = ctx.time();
+    let count = super::tape::len();
+    let bull = super::theme::bull().with_alpha(170);
+    let bear = super::theme::bear().with_alpha(170);
+    for idx in 0..count {{
+        let qty = super::tape::qty(idx);
+        if !qty.is_finite() || qty < min_vol {{
+            continue;
+        }}
+        let price = super::tape::price(idx);
+        let t_ms = super::tape::time_ms(idx);
+        let bar_idx = times
+            .partition_point(|&bar_ms| bar_ms <= t_ms)
+            .saturating_sub(1);
+        let radius = (8.0_f64 + (qty / min_vol).sqrt() * 4.0).clamp(8.0, 32.0);
+        let color = if super::tape::side(idx) >= 0.0 {{ bull }} else {{ bear }};
+        let mut circle = super::Circle::at(bar_idx as f64, price, radius)
+            .fill(color)
+            .stroke(color.with_alpha(235), 2)
+            .text_overflow(super::OVERFLOW_HIDE)
+            .text_auto_contrast(true);
+        if show_text {{
+            circle = circle.text(format!("{{qty:.0}}"));
+        }}
+        circle.draw();
+    }}
+}}
+"#
+    )
+}
+
 impl StudyProjectTemplate {
     /// Returns the required capabilities and starter Rust source for this template.
     #[must_use]
@@ -467,6 +519,12 @@ impl StudyProjectTemplate {
                     .capabilities
                     .insert(StudyProjectCapability::StudyAlerts);
                 breakout_alert_source(identifier, name)
+            }
+            Self::LargeTrades => {
+                manifest
+                    .capabilities
+                    .insert(StudyProjectCapability::SemanticScene);
+                large_trades_source(identifier, name)
             }
         };
         (manifest, source)
@@ -826,6 +884,7 @@ mod tests {
             StudyProjectTemplate::MultiTimeframe,
             StudyProjectTemplate::DrawingTableDashboard,
             StudyProjectTemplate::AlertStudy,
+            StudyProjectTemplate::LargeTrades,
         ] {
             let (manifest, source) = template.scaffold("user.sample_study", "Sample Study");
             manifest.validate().expect("template manifest validates");

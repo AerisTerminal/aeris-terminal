@@ -217,6 +217,7 @@ impl StudyPreviewFixture {
 
             trades.push(StudyTradeSample {
                 observed_unix_nanos: ts.saturating_add(step_ns / 4),
+                exchange_timestamp_unix_nanos: ts.saturating_add(step_ns / 4),
                 price: bar_open,
                 quantity: bar_vol / 2,
                 aggressor: if delta >= 0 {
@@ -227,6 +228,7 @@ impl StudyPreviewFixture {
             });
             trades.push(StudyTradeSample {
                 observed_unix_nanos: ts.saturating_add((step_ns * 3) / 4),
+                exchange_timestamp_unix_nanos: ts.saturating_add((step_ns * 3) / 4),
                 price: bar_close,
                 quantity: bar_vol - (bar_vol / 2),
                 aggressor: if delta >= 0 {

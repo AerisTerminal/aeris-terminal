@@ -82,6 +82,7 @@ pub fn evaluate_wasm_scan(
             is_new_bar: false,
             symbol: entry.symbol.to_string(),
             timeframe_seconds: 60,
+            ..WasmStudyMeta::default()
         };
         let Ok(result) = compiled.execute_columnar_with_typed_params(
             entry.bars,

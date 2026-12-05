@@ -236,6 +236,7 @@ pub fn unavailable_presentation() -> AccountPresentation {
         plan: tr!(trading::PLAN_NONE),
         session: None,
         detail: String::new(),
+        account_id: String::new(),
         display_name: String::new(),
         email: String::new(),
         avatar: None,
@@ -328,6 +329,12 @@ impl AccountMenuState {
             self.presentation.session,
             Some(AccountSessionState::Active | AccountSessionState::Offline)
         )
+    }
+
+    /// Returns whether the session is signed in and online, which network actions need.
+    #[must_use]
+    pub fn online(&self) -> bool {
+        matches!(self.presentation.session, Some(AccountSessionState::Active))
     }
 
     /// Returns whether the session is waiting on the browser.
@@ -450,6 +457,9 @@ pub struct AccountPresentation {
     pub session: Option<AccountSessionState>,
     /// Redacted engine detail for the settings row.
     pub detail: String,
+    /// Verified account subject that cloud scripts name as their publisher; empty unless
+    /// signed in.
+    pub account_id: String,
     /// Verified display name; empty unless signed in.
     pub display_name: String,
     /// Verified email; empty unless signed in.
@@ -717,6 +727,7 @@ impl DesktopAccount {
             plan: sanitized_plan_label(&view.plan_id),
             session: Some(view.state),
             detail: account_detail_text(&view.detail),
+            account_id: view.account_id.clone(),
             display_name: view.display_name.clone(),
             email: view.email.clone(),
             avatar,
@@ -1734,6 +1745,7 @@ mod tests {
             plan: "No plan",
             session: Some(session),
             detail: String::new(),
+            account_id: String::new(),
             display_name: String::new(),
             email: String::new(),
             avatar: None,

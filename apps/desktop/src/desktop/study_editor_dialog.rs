@@ -141,15 +141,9 @@ pub(super) struct StudyEditorDialogState {
     pub(super) telemetry_sink: WasmStudyTelemetrySink,
     pub(super) preview_telemetry: Option<WasmStudyTelemetry>,
     pub(super) publish_dialog: Option<StudyPublishDialogState>,
+    pub(super) published_scripts: Vec<aeris_account_runtime::CloudScriptSummary>,
+    pub(super) loading_published: bool,
 }
-
-const TEMPLATES: [(StudyProjectTemplate, &str); 5] = [
-    (StudyProjectTemplate::StatelessOverlay, "Overlay"),
-    (StudyProjectTemplate::StatefulRecursive, "Recursive"),
-    (StudyProjectTemplate::MultiTimeframe, "MTF"),
-    (StudyProjectTemplate::DrawingTableDashboard, "Scene"),
-    (StudyProjectTemplate::AlertStudy, "Alerts"),
-];
 
 impl StudyEditorDialogState {
     pub(super) fn open(
@@ -194,51 +188,43 @@ impl StudyEditorDialogState {
                     created_default = true;
                 }
             }
-            if surface
-                .update_in(cx, |surface, window, surface_cx| {
-                    let selected_id = requested_id
-                        .as_deref()
-                        .filter(|id| library.get(id).is_some())
-                        .map(str::to_string)
-                        .or_else(|| {
-                            library
-                                .iter()
-                                .next()
-                                .map(|project| project.manifest.identifier.clone())
-                        });
-                    let initial_source = selected_id
-                        .as_deref()
-                        .and_then(|id| library.get(id))
-                        .map_or_default(|project| project.source.clone());
-                    let source_input_opt = surface
-                        .study_editor
-                        .as_ref()
-                        .map(|d| d.source_input.clone());
-                    if let Some(dialog) = surface.study_editor.as_mut() {
-                        dialog.library = library;
-                        dialog.selected_id = selected_id;
-                        dialog.status_message = if warnings.is_empty() {
-                            Some("Ready".to_string())
-                        } else {
-                            Some(warnings.join(" · "))
-                        };
-                        dialog.refresh_live_diagnostics(&initial_source);
-                    }
-                    if let Some(src_ent) = source_input_opt
-                        && !initial_source.is_empty()
-                    {
-                        src_ent.update(surface_cx, |input, input_cx| {
-                            input.set_value(initial_source, window, input_cx);
-                        });
-                    }
-                    if created_default {
-                        surface.refresh_active_surface_user_scripts(surface_cx);
-                    }
-                    surface_cx.notify();
-                })
-                .is_err()
-            {
+            let Ok(cloud_fetch) = surface.update_in(cx, |surface, window, surface_cx| {
+                Self::adopt_loaded_library(
+                    surface,
+                    library,
+                    &warnings,
+                    requested_id.as_deref(),
+                    created_default,
+                    window,
+                    surface_cx,
+                )
+            }) else {
                 return;
+            };
+            if let Some(client) = cloud_fetch {
+                let bg = cx.background_executor().clone();
+                let surface_pub = surface.clone();
+                cx.spawn(async move |cx| {
+                    let mine = bg
+                        .spawn(async move {
+                            client.list_mine().unwrap_or_else(|error| {
+                                diagnostic!("Published scripts could not be listed: {error}");
+                                Vec::new()
+                            })
+                        })
+                        .await;
+                    if let Err(error) = surface_pub.update(cx, |surface, surface_cx| {
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.published_scripts = mine;
+                            dialog.loading_published = false;
+                            surface_cx.notify();
+                        }
+                    }) && surface_pub.upgrade().is_some()
+                    {
+                        diagnostic!("Study editor could not receive published scripts: {error}");
+                    }
+                })
+                .detach();
             }
 
             let status = cx
@@ -248,22 +234,80 @@ impl StudyEditorDialogState {
                     if let StudyDevPackStatus::Ready { rustc_version, .. }
                     | StudyDevPackStatus::MissingSandboxTarget { rustc_version, .. } = &status
                     {
-                        let _ = probe_store.prune_stale_artifact_cache(rustc_version);
+                        probe_store.prune_stale_artifact_cache(rustc_version);
                     }
                     status
                 })
                 .await;
-            if surface
-                .update(cx, |surface, surface_cx| {
-                    if let Some(dialog) = surface.study_editor.as_mut() {
-                        dialog.dev_pack_status = Some(status);
-                        dialog.probe_task = None;
-                        surface_cx.notify();
-                    }
-                })
-                .is_err()
-            {}
+            if let Err(error) = surface.update(cx, |surface, surface_cx| {
+                if let Some(dialog) = surface.study_editor.as_mut() {
+                    dialog.dev_pack_status = Some(status);
+                    dialog.probe_task = None;
+                    surface_cx.notify();
+                }
+            }) && surface.upgrade().is_some()
+            {
+                diagnostic!("Study editor could not receive the toolchain status: {error}");
+            }
         })
+    }
+
+    /// Installs the loaded library into the open editor, selecting `requested_id` when it
+    /// exists, and returns the cloud client when the published-script listing should load.
+    fn adopt_loaded_library(
+        surface: &mut TerminalApp,
+        library: StudyProjectLibrary,
+        warnings: &[String],
+        requested_id: Option<&str>,
+        created_default: bool,
+        window: &mut Window,
+        cx: &mut Context<TerminalApp>,
+    ) -> Option<aeris_account_runtime::CommunityScriptsClient> {
+        let selected_id = requested_id
+            .filter(|id| library.get(id).is_some())
+            .map(str::to_string)
+            .or_else(|| {
+                library
+                    .iter()
+                    .next()
+                    .map(|project| project.manifest.identifier.clone())
+            });
+        let initial_source = selected_id
+            .as_deref()
+            .and_then(|id| library.get(id))
+            .map_or_default(|project| project.source.clone());
+        let cloud_fetch = surface
+            .lifecycle
+            .account_service()
+            .is_authenticated()
+            .then(|| surface.lifecycle.community_scripts().clone());
+        let mut source_input = None;
+        if let Some(dialog) = surface.study_editor.as_mut() {
+            dialog.library = library;
+            dialog.selected_id = selected_id;
+            if cloud_fetch.is_some() {
+                dialog.loading_published = true;
+            }
+            dialog.status_message = Some(if warnings.is_empty() {
+                "Ready".to_string()
+            } else {
+                warnings.join(" · ")
+            });
+            dialog.refresh_live_diagnostics(&initial_source);
+            source_input = Some(dialog.source_input.clone());
+        }
+        if let Some(source_input) = source_input
+            && !initial_source.is_empty()
+        {
+            source_input.update(cx, |input, input_cx| {
+                input.set_value(initial_source, window, input_cx);
+            });
+        }
+        if created_default {
+            surface.refresh_active_surface_user_scripts(cx);
+        }
+        cx.notify();
+        cloud_fetch
     }
 
     pub(super) fn open_for_project(
@@ -358,6 +402,8 @@ impl StudyEditorDialogState {
             telemetry_sink: Arc::new(Mutex::new(None)),
             preview_telemetry: None,
             publish_dialog: None,
+            published_scripts: Vec::new(),
+            loading_published: false,
         }
     }
 
@@ -1682,44 +1728,7 @@ fn scripts_menu_panel(
     let copy_app = app.clone();
     let import_app = app.clone();
     let del_app = app.clone();
-
-    let mut templates = div().flex().flex_wrap().gap_1();
-    for (idx, (template, label)) in TEMPLATES.iter().enumerate() {
-        let create_app = app.clone();
-        let template = *template;
-        templates = templates.child(
-            Button::new(("study_editor_tpl", idx), theme)
-                .variant(ButtonVariant::Secondary)
-                .button_size(ButtonSize::Sm)
-                .label(*label)
-                .on_click(move |_, window, cx| {
-                    create_app.update(cx, |surface, surface_cx| {
-                        surface.create_study_editor_project(template, window, surface_cx);
-                    });
-                }),
-        );
-    }
-
-    let create_header = div()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1p5()
-        .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary))
-        .child(
-            div()
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_muted))
-                .child("CREATE NEW"),
-        )
-        .child(
-            div()
-                .h(px(28.0))
-                .child(Input::new(&editor.new_id_input).platform(theme)),
-        )
-        .child(templates);
+    let new_app = app.clone();
 
     let mut menu = MenuPanel::new(
         "study_editor_scripts_popover",
@@ -1729,8 +1738,22 @@ fn scripts_menu_panel(
         },
         theme,
     )
-    .width(px(300.0))
-    .header(create_header)
+    .width(px(280.0))
+    .child(
+        MenuRow::compact("se_menu_new_fresh", "New indicator", theme)
+            .leading_icon(header_icon(HugeIcon::Add))
+            .accent(true)
+            .on_click(move |_, window, cx| {
+                new_app.update(cx, |surface, surface_cx| {
+                    surface.create_study_editor_project(
+                        StudyProjectTemplate::StatelessOverlay,
+                        window,
+                        surface_cx,
+                    );
+                });
+            }),
+    )
+    .separator()
     .child(menu_section_heading("RECENTLY USED", theme));
 
     for (idx, project) in editor.library.iter().enumerate() {
@@ -1749,6 +1772,87 @@ fn scripts_menu_panel(
                     });
                 }),
         );
+    }
+
+    if !editor.published_scripts.is_empty() || editor.loading_published {
+        let selected_cloud_id = editor
+            .selected_id
+            .as_deref()
+            .and_then(|id| editor.library.get(id))
+            .and_then(|p| p.manifest.cloud.as_ref())
+            .map(|c| c.cloud_id.as_str());
+        menu = menu
+            .separator()
+            .child(menu_section_heading("PUBLISHED", theme));
+        if editor.published_scripts.is_empty() {
+            menu = menu.child(
+                MenuRow::compact(
+                    "se_menu_published_loading",
+                    "Loading published scripts...",
+                    theme,
+                )
+                .disabled(true),
+            );
+        } else {
+            for (idx, summary) in editor.published_scripts.iter().enumerate() {
+                let is_selected = selected_cloud_id == Some(summary.script_id.as_str());
+                let pub_app = app.clone();
+                let del_pub_app = app.clone();
+                let pub_summary = summary.clone();
+                let del_summary = summary.clone();
+                let ver_text = format!("v{}", summary.latest_version.max(1));
+                let trailing = div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(gpui_color(colors.active_bg))
+                            .text_size(px(10.0))
+                            .text_color(gpui_color(colors.text_secondary))
+                            .child(ver_text),
+                    )
+                    .child(
+                        Button::new(("se_menu_published_del", idx), theme)
+                            .variant(ButtonVariant::Ghost)
+                            .button_size(ButtonSize::Sm)
+                            .icon(header_icon(HugeIcon::Trash))
+                            .aria_label(format!("Delete `{}` from Aeris Cloud", summary.name))
+                            .danger_on_hover()
+                            .disabled(is_busy)
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                del_pub_app.update(cx, |surface, surface_cx| {
+                                    surface.delete_published_study_permanently(
+                                        &del_summary,
+                                        window,
+                                        surface_cx,
+                                    );
+                                });
+                            }),
+                    );
+                menu = menu.child(
+                    MenuRow::compact(("se_menu_published_item", idx), summary.name.clone(), theme)
+                        .checked(is_selected)
+                        .highlighted(is_selected)
+                        .disabled(is_busy)
+                        .trailing(trailing)
+                        .on_click(move |_, window, cx| {
+                            pub_app.update(cx, |surface, surface_cx| {
+                                surface.open_published_study_in_editor(
+                                    &pub_summary,
+                                    window,
+                                    surface_cx,
+                                );
+                            });
+                        }),
+                );
+            }
+        }
     }
 
     menu.separator()
@@ -3305,15 +3409,18 @@ impl TerminalApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let account_view = self.lifecycle.account_service().account_status();
-        let signed_in = matches!(
-            account_view.state,
-            aeris_account_runtime::AccountSessionState::Active
-        );
-        let publisher_name = if account_view.display_name.trim().is_empty() {
+        // Account state comes from the desktop account owner; a validation root has none.
+        let menu = self
+            .lifecycle
+            .account()
+            .map_or_else(aeris_desktop::account::unavailable_menu_state, |account| {
+                account.menu_state()
+            });
+        let signed_in = menu.online();
+        let publisher_name = if menu.presentation.display_name.trim().is_empty() {
             "Aeris Trader".to_string()
         } else {
-            account_view.display_name.clone()
+            menu.presentation.display_name.clone()
         };
         let Some(dialog) = self.study_editor.as_ref() else {
             return;
@@ -3338,7 +3445,7 @@ impl TerminalApp {
             .manifest
             .cloud
             .as_ref()
-            .filter(|cloud| signed_in && cloud.publisher_id == account_view.account_id);
+            .filter(|cloud| signed_in && cloud.publisher_id == menu.presentation.account_id);
         let existing_cloud_id = owned_cloud.map(|c| c.cloud_id.clone());
         let next_version = owned_cloud.map_or(1, |c| c.installed_version.saturating_add(1));
         let initial_name = parsed
@@ -3519,7 +3626,8 @@ impl TerminalApp {
                                 changelog,
                                 source: source.clone(),
                             },
-                        )?
+                        )
+                        .map_err(|error| error.to_string())?
                     } else {
                         client.publish_new(&aeris_account_runtime::PublishScriptRequest {
                             name: name.clone(),
@@ -3533,7 +3641,8 @@ impl TerminalApp {
                             tags: Vec::new(),
                             changelog,
                             source: source.clone(),
-                        })?
+                        })
+                        .map_err(|error| error.to_string())?
                     };
                     let updated_project = store.record_cloud_publish(&project_id, &summary)?;
                     Ok::<_, String>((summary, updated_project))
@@ -3553,6 +3662,15 @@ impl TerminalApp {
                                 summary.visibility,
                                 summary.publisher_name
                             ));
+                            if let Some(existing) = dialog
+                                .published_scripts
+                                .iter_mut()
+                                .find(|s| s.script_id == summary.script_id)
+                            {
+                                *existing = summary.clone();
+                            } else {
+                                dialog.published_scripts.insert(0, summary.clone());
+                            }
                             drop(dialog.library.replace_loaded(updated_project));
                         }
                         surface.refresh_active_surface_user_scripts(surface_cx);
@@ -3906,6 +4024,233 @@ impl TerminalApp {
             dialog.popover = StudyEditorPopover::None;
             cx.notify();
         }
+    }
+
+    pub(super) fn open_published_study_in_editor(
+        &mut self,
+        summary: &aeris_account_runtime::CloudScriptSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.popover = StudyEditorPopover::None;
+            let existing_id = dialog
+                .library
+                .iter()
+                .find(|p| {
+                    p.manifest
+                        .cloud
+                        .as_ref()
+                        .is_some_and(|c| c.cloud_id == summary.script_id)
+                })
+                .map(|p| p.manifest.identifier.clone());
+            if let Some(existing_id) = existing_id {
+                dialog.select_project(existing_id, window, cx);
+                cx.notify();
+                return;
+            }
+            dialog.busy_label = Some(format!("Loading `{}`...", summary.name));
+            dialog.status_message = Some(format!(
+                "Fetching `{}` v{}...",
+                summary.name,
+                summary.latest_version.max(1)
+            ));
+        } else {
+            return;
+        }
+        let client = self.lifecycle.community_scripts().clone();
+        let Some(store) = self.study_editor.as_ref().map(|d| d.store.clone()) else {
+            return;
+        };
+        let is_private = summary.visibility.eq_ignore_ascii_case("private");
+        let version = summary.latest_version.max(1);
+        let script_id = summary.script_id.clone();
+        let script_name = summary.name.clone();
+        cx.notify();
+
+        cx.spawn_in(window, async move |app, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bundle = client
+                        .fetch_version(&script_id, version, is_private)
+                        .map_err(|error| error.to_string())?;
+                    store.save_cloud_bundle(None, &bundle, None)
+                })
+                .await;
+
+            if let Err(error) = app.update_in(cx, |surface, window, surface_cx| {
+                if let Some(dialog) = surface.study_editor.as_mut() {
+                    dialog.busy_label = None;
+                    match result {
+                        Ok(project) => {
+                            let id = project.manifest.identifier.clone();
+                            match dialog.library.replace_loaded(project) {
+                                Ok(()) => {
+                                    dialog.select_project(id, window, surface_cx);
+                                    dialog.status_message = Some(format!(
+                                        "Loaded `{script_name}` v{version} for editing"
+                                    ));
+                                }
+                                Err(error) => {
+                                    dialog.status_message =
+                                        Some(format!("Failed to open `{script_name}`: {error:?}"));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            dialog.status_message =
+                                Some(format!("Failed to load `{script_name}`: {err}"));
+                        }
+                    }
+                }
+                surface.refresh_active_surface_user_scripts(surface_cx);
+                surface_cx.notify();
+            }) && app.upgrade().is_some()
+            {
+                diagnostic!("Study editor could not receive the loaded script: {error}");
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn delete_published_study_permanently(
+        &mut self,
+        summary: &aeris_account_runtime::CloudScriptSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self.study_editor.as_mut() else {
+            return;
+        };
+        dialog.popover = StudyEditorPopover::None;
+        dialog.busy_label = Some(format!("Removing `{}`...", summary.name));
+        dialog.status_message = Some(format!(
+            "Deleting `{}` permanently from Aeris Cloud...",
+            summary.name
+        ));
+        let store = dialog.store.clone();
+        // Local copies linked to the cloud script, named now so the background task removes
+        // exactly the projects the user saw when they chose to delete.
+        let local_ids: Vec<String> = dialog
+            .library
+            .iter()
+            .filter(|project| {
+                project
+                    .manifest
+                    .cloud
+                    .as_ref()
+                    .is_some_and(|cloud| cloud.cloud_id == summary.script_id)
+            })
+            .map(|project| project.manifest.identifier.clone())
+            .collect();
+        let client = self.lifecycle.community_scripts().clone();
+        let script_id = summary.script_id.clone();
+        let script_name = summary.name.clone();
+        cx.notify();
+
+        cx.spawn_in(window, async move |app, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    client.delete_script(&script_id)?;
+                    for local_id in &local_ids {
+                        if let Err(error) = store.delete_project(local_id) {
+                            diagnostic!("Local copy {local_id} could not be removed: {error}");
+                        }
+                    }
+                    Ok::<_, aeris_account_runtime::CommunityScriptsError>((script_id, local_ids))
+                })
+                .await;
+
+            if let Err(error) = app.update_in(cx, |surface, window, surface_cx| {
+                match result {
+                    Ok((deleted_id, local_ids)) => surface.finish_published_study_deletion(
+                        &deleted_id,
+                        &local_ids,
+                        &script_name,
+                        window,
+                        surface_cx,
+                    ),
+                    Err(err) => {
+                        if let Some(dialog) = surface.study_editor.as_mut() {
+                            dialog.busy_label = None;
+                            dialog.status_message =
+                                Some(format!("Failed to delete `{script_name}`: {err}"));
+                        }
+                    }
+                }
+                surface_cx.notify();
+            }) && app.upgrade().is_some()
+            {
+                diagnostic!("Study editor could not receive the script deletion: {error}");
+            }
+        })
+        .detach();
+    }
+
+    /// Drops a deleted cloud script and its removed local copies from the editor and caches.
+    fn finish_published_study_deletion(
+        &mut self,
+        deleted_id: &str,
+        local_ids: &[String],
+        script_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.busy_label = None;
+            dialog
+                .published_scripts
+                .retain(|script| script.script_id != deleted_id);
+            let active_was_removed = dialog
+                .selected_id
+                .as_ref()
+                .is_some_and(|id| local_ids.contains(id));
+            for local_id in local_ids {
+                dialog.library.delete(local_id);
+            }
+            dialog.status_message = Some(format!(
+                "Permanently deleted `{script_name}` from Aeris Cloud"
+            ));
+            if active_was_removed {
+                let next_selected = dialog
+                    .library
+                    .iter()
+                    .next()
+                    .map(|project| project.manifest.identifier.clone());
+                if let Some(next_id) = next_selected {
+                    dialog.select_project(next_id, window, cx);
+                } else {
+                    dialog.selected_id = None;
+                    dialog.diagnostics.clear();
+                    dialog.live_diagnostics.clear();
+                    dialog.source_input.update(cx, |input, input_cx| {
+                        input.set_value(String::new(), window, input_cx);
+                    });
+                }
+            }
+        }
+        self.active_surface().clone().update(cx, |ws, ws_cx| {
+            ws.cached_community_scripts
+                .retain(|script| script.script_id != deleted_id);
+            WorkspaceSurface::refresh_user_scripts_cache(ws_cx);
+        });
+        self.post_study_editor_notice(notification_center::UserNotice {
+            key: notification_center::NoticeKey {
+                scope: 0,
+                kind: "study_delete",
+            },
+            severity: notification_center::NoticeSeverity::Info,
+            tone: notification_center::NoticeTone::Positive,
+            source: notification_center::NoticeSource::Workspace,
+            title: "Script deleted from cloud",
+            detail: format!(
+                "`{script_name}` was delisted and permanently removed from Aeris Cloud."
+            ),
+            action: None,
+            lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(5)),
+        });
     }
 
     pub(super) fn validate_and_save_study_editor_project(&mut self, cx: &mut Context<Self>) {

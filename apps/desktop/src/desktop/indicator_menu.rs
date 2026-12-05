@@ -58,10 +58,27 @@ pub(super) struct IndicatorDialogTemplates<'a> {
     pub(super) saved: &'a [WorkspaceIndicatorTemplateState],
 }
 
+/// The chip marking a script the Scripts API reports as published by Aeris.
+fn official_script_chip(theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    div()
+        .flex_none()
+        .px_1p5()
+        .py_0p5()
+        .rounded_sm()
+        .bg(gpui_color(colors.primary_subtle))
+        .text_size(px(10.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(gpui_color(colors.primary))
+        .child("Aeris")
+}
+
+/// The source text after an entry's name, and whether the entry is an official Aeris script.
+/// An official script's chip names its publisher, so the text then carries only the version.
 fn entry_source_badge(
     entry: &IndicatorMenuEntry,
     user_scripts: &[aeris_study_sdk::project::StudyProjectManifest],
-) -> String {
+) -> (String, bool) {
     match entry {
         IndicatorMenuEntry::UserScript { identifier, .. } => {
             if let Some(cloud) = user_scripts
@@ -69,23 +86,26 @@ fn entry_source_badge(
                 .find(|m| m.identifier == *identifier)
                 .and_then(|m| m.cloud.as_ref())
             {
-                if let Some(latest) = cloud
+                let version = cloud
                     .latest_known_version
                     .filter(|&v| v > cloud.installed_version)
-                {
-                    format!(
-                        "by {} · v{} -> v{}",
-                        cloud.publisher_name, cloud.installed_version, latest
-                    )
+                    .map_or_else(
+                        || format!("v{}", cloud.installed_version),
+                        |latest| format!("v{} -> v{latest}", cloud.installed_version),
+                    );
+                if cloud.official {
+                    (version, true)
                 } else {
-                    format!("by {} · v{}", cloud.publisher_name, cloud.installed_version)
+                    (format!("by {} · {version}", cloud.publisher_name), false)
                 }
             } else {
-                "My script".to_string()
+                ("My script".to_string(), false)
             }
         }
-        IndicatorMenuEntry::OrderFlow(_) => "Order flow".to_string(),
-        IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_) => "Built-in".to_string(),
+        IndicatorMenuEntry::OrderFlow(_) => ("Order flow".to_string(), false),
+        IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_) => {
+            ("Built-in".to_string(), false)
+        }
     }
 }
 
@@ -113,17 +133,19 @@ fn indicator_menu_row(
     };
     let script_id_for_star = script_id_for_edit.clone();
     let static_identifier = entry.static_favorite_identifier();
+    let (source, official) = entry_source_badge(entry, user_scripts);
 
     let mut trailing = div()
         .flex()
         .items_center()
         .gap_1p5()
+        .when(official, |el| el.child(official_script_chip(theme)))
         .child(
             div()
                 .px_1p5()
                 .text_size(px(11.0))
                 .text_color(gpui_color(colors.text_muted))
-                .child(entry_source_badge(entry, user_scripts)),
+                .child(source),
         )
         .child(
             favorite_star_button(("indicator_favorite_star", index), favorite, theme)
@@ -346,16 +368,11 @@ fn cloud_script_matches_query(
 fn cloud_catalog_info_strip(
     app: &Entity<WorkspaceSurface>,
     loading: bool,
-    is_mine: bool,
     theme: &AerisTheme,
 ) -> AnyElement {
     let colors = theme.colors;
     let refresh_app = app.clone();
-    let notice = if is_mine {
-        "Scripts you publish appear here. Public and private scripts are stored as raw Rust source and compiled locally on each machine."
-    } else {
-        "Community scripts are open-source Rust code stored in Aeris Cloud and compiled locally in a zero-network WASM sandbox."
-    };
+    let notice = "Community scripts are open-source Rust code stored in Aeris Cloud and compiled locally in a zero-network WASM sandbox.";
     div()
         .mx_3()
         .my_2()
@@ -378,24 +395,17 @@ fn cloud_catalog_info_strip(
                 .child(notice),
         )
         .child(
-            Button::new(
-                if is_mine {
-                    "my_cloud_refresh"
-                } else {
-                    "community_cloud_refresh"
-                },
-                theme,
-            )
-            .variant(ButtonVariant::Ghost)
-            .button_size(ButtonSize::Sm)
-            .icon(header_icon(HugeIcon::Refresh))
-            .label(if loading { "Loading..." } else { "Refresh" })
-            .disabled(loading)
-            .on_click(move |_, _, cx| {
-                refresh_app.update(cx, |surface, surface_cx| {
-                    surface.refresh_community_scripts(surface_cx);
-                });
-            }),
+            Button::new("community_cloud_refresh", theme)
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
+                .icon(header_icon(HugeIcon::Refresh))
+                .label(if loading { "Loading..." } else { "Refresh" })
+                .disabled(loading)
+                .on_click(move |_, _, cx| {
+                    refresh_app.update(cx, |surface, surface_cx| {
+                        surface.refresh_community_scripts(surface_cx);
+                    });
+                }),
         )
         .into_any_element()
 }
@@ -424,31 +434,16 @@ fn cloud_script_action_button(
             .disabled(true)
             .into_any_element()
     } else if has_update {
-        div()
-            .id((id_prefix, index + 20_000))
-            .flex_none()
-            .px_2()
-            .h(px(24.0))
-            .rounded_md()
-            .border_1()
-            .border_color(gpui_color(colors.positive).opacity(0.5))
-            .bg(gpui_color(colors.positive).opacity(0.16))
-            .hover(|el| el.bg(gpui_color(colors.positive).opacity(0.28)))
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .gap_1()
-            .text_size(px(11.0))
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(gpui_color(colors.positive))
-            .child(header_icon(HugeIcon::Refresh).with_size(px(12.0)))
-            .child(format!("Update v{}", summary.latest_version))
+        Button::new((id_prefix, index + 20_000), theme)
+            .variant(ButtonVariant::Primary)
+            .button_size(ButtonSize::Sm)
+            .icon(header_icon(HugeIcon::Refresh))
+            .label(format!("Update v{}", summary.latest_version))
+            .disabled(any_installing)
             .on_click(move |_, _, cx| {
-                if !any_installing {
-                    button_app.update(cx, |surface, surface_cx| {
-                        surface.install_cloud_script(button_summary.clone(), surface_cx);
-                    });
-                }
+                button_app.update(cx, |surface, surface_cx| {
+                    surface.install_cloud_script(button_summary.clone(), surface_cx);
+                });
                 cx.stop_propagation();
             })
             .into_any_element()
@@ -460,7 +455,7 @@ fn cloud_script_action_button(
                     .px_1p5()
                     .py_0p5()
                     .rounded_sm()
-                    .bg(gpui_color(colors.positive).opacity(0.12))
+                    .bg(gpui_color(colors.positive_subtle))
                     .text_size(px(10.0))
                     .text_color(gpui_color(colors.positive))
                     .child("Installed"),
@@ -485,35 +480,18 @@ fn cloud_script_action_button(
     }
 }
 
-fn cloud_script_summary_column(
+/// The version tag and the publisher shown after a cloud script's name; an official script
+/// shows the Aeris chip in place of its publisher name.
+fn cloud_script_tags(
     summary: &aeris_account_runtime::CloudScriptSummary,
-    show_visibility: bool,
     theme: &AerisTheme,
 ) -> Div {
     let colors = theme.colors;
-    let is_private = summary.visibility.eq_ignore_ascii_case("private");
-    let mut meta_parts = vec![format!("by {}", summary.publisher_name)];
-    if summary.installs > 0 {
-        meta_parts.push(format!("{} installs", summary.installs));
-    }
-    if !summary.kind.is_empty() {
-        meta_parts.push(summary.kind.clone());
-    }
-    let meta_text = meta_parts.join(" · ");
-
-    let mut title_row = div()
+    div()
+        .flex_none()
         .flex()
         .items_center()
         .gap_1p5()
-        .min_w_0()
-        .child(
-            div()
-                .truncate()
-                .text_size(px(13.0))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(gpui_color(colors.text_default))
-                .child(summary.name.clone()),
-        )
         .child(
             div()
                 .flex_none()
@@ -524,58 +502,24 @@ fn cloud_script_summary_column(
                 .text_size(px(10.0))
                 .text_color(gpui_color(colors.text_secondary))
                 .child(format!("v{}", summary.latest_version.max(1))),
-        );
-
-    if show_visibility {
-        title_row = title_row.child(
-            div()
-                .flex_none()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(if is_private {
-                    gpui_color(colors.warning).opacity(0.14)
-                } else {
-                    gpui_color(colors.positive).opacity(0.14)
-                })
-                .text_size(px(10.0))
-                .text_color(if is_private {
-                    gpui_color(colors.warning)
-                } else {
-                    gpui_color(colors.positive)
-                })
-                .child(if is_private { "Private" } else { "Public" }),
-        );
-    }
-
-    let mut left = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .child(title_row)
-        .child(
-            div()
-                .truncate()
-                .text_size(px(11.0))
-                .text_color(gpui_color(colors.text_muted))
-                .child(meta_text),
-        );
-
-    if !summary.description.trim().is_empty() {
-        left = left.child(
-            div()
-                .truncate()
-                .text_size(px(11.0))
-                .text_color(gpui_color(colors.text_secondary))
-                .child(summary.description.clone()),
-        );
-    }
-    left
+        )
+        .when(summary.official, |el| el.child(official_script_chip(theme)))
+        .when(
+            !summary.official && !summary.publisher_name.is_empty(),
+            |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .max_w(px(110.0))
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(gpui_color(colors.text_muted))
+                        .child(summary.publisher_name.clone()),
+                )
+            },
+        )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn cloud_script_row(
     app: &Entity<WorkspaceSurface>,
     id_prefix: &'static str,
@@ -583,14 +527,11 @@ fn cloud_script_row(
     summary: &aeris_account_runtime::CloudScriptSummary,
     installed_version: Option<u32>,
     installing_id: Option<&str>,
-    show_visibility: bool,
     theme: &AerisTheme,
 ) -> AnyElement {
-    let colors = theme.colors;
     let any_installing = installing_id.is_some();
     let click_app = app.clone();
     let click_summary = summary.clone();
-    let left = cloud_script_summary_column(summary, show_visibility, theme);
     let action_btn = cloud_script_action_button(
         app,
         id_prefix,
@@ -601,18 +542,7 @@ fn cloud_script_row(
         theme,
     );
 
-    div()
-        .id((id_prefix, index))
-        .mx_2()
-        .px_2p5()
-        .py_2()
-        .rounded_md()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_3()
-        .hover(|el| el.bg(gpui_color(colors.hover_bg)))
-        .cursor_pointer()
+    MenuRow::search_result((id_prefix, index), summary.name.clone(), theme)
         .on_click(move |_, _, cx| {
             if !any_installing {
                 click_app.update(cx, |surface, surface_cx| {
@@ -620,8 +550,14 @@ fn cloud_script_row(
                 });
             }
         })
-        .child(left)
-        .child(action_btn)
+        .trailing(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(cloud_script_tags(summary, theme))
+                .child(action_btn),
+        )
         .into_any_element()
 }
 
@@ -759,7 +695,6 @@ pub(super) fn indicator_dialog_content(
     theme: &AerisTheme,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    const COLUMN_HEADER_HEIGHT: f32 = 30.0;
     const SIDEBAR_WIDTH: f32 = 204.0;
 
     let colors = theme.colors;
@@ -793,15 +728,9 @@ pub(super) fn indicator_dialog_content(
         .iter()
         .filter(|s| !is_searching || cloud_script_matches_query(s, &query_key))
         .collect::<Vec<_>>();
-    let my_cloud_scripts = surface
-        .cached_my_cloud_scripts
-        .iter()
-        .filter(|s| !is_searching || cloud_script_matches_query(s, &query_key))
-        .collect::<Vec<_>>();
     let installing_id = surface.installing_cloud_script_id.as_deref();
     let cloud_loading = surface.community_scripts_loading;
     let cloud_error = surface.community_scripts_error.as_deref();
-    let signed_in = surface.lifecycle.account_service().is_authenticated();
 
     let fav_count = entries
         .iter()
@@ -814,17 +743,12 @@ pub(super) fn indicator_dialog_content(
         .count();
     let templates_count = templates.len();
     let community_count = surface.cached_community_scripts.len();
-    let my_cloud_count = surface.cached_my_cloud_scripts.len();
 
     let highlighted = state.keyboard_active.then_some(state.keyboard_selection);
     let mut list = chrome_menu_scroll_body();
 
     if is_searching {
-        if entries.is_empty()
-            && templates.is_empty()
-            && community_scripts.is_empty()
-            && my_cloud_scripts.is_empty()
-        {
+        if entries.is_empty() && templates.is_empty() && community_scripts.is_empty() {
             list = list.child(chrome_menu_empty(
                 tr!(chart_menu::NO_MATCHING_INDICATORS),
                 tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
@@ -885,25 +809,6 @@ pub(super) fn indicator_dialog_content(
                         summary,
                         installed_ver,
                         installing_id,
-                        false,
-                        theme,
-                    ));
-                }
-            }
-            if !my_cloud_scripts.is_empty() {
-                list = list.child(chrome_menu_group_heading("MY CLOUD", &colors));
-                for (index, summary) in my_cloud_scripts.iter().enumerate() {
-                    let installed_ver = installed_cloud_versions
-                        .get(summary.script_id.as_str())
-                        .copied();
-                    list = list.child(cloud_script_row(
-                        app,
-                        "search_my_cloud_script",
-                        index,
-                        summary,
-                        installed_ver,
-                        installing_id,
-                        true,
                         theme,
                     ));
                 }
@@ -1074,7 +979,7 @@ pub(super) fn indicator_dialog_content(
                 }
             }
             IndicatorMenuSection::Community => {
-                list = list.child(cloud_catalog_info_strip(app, cloud_loading, false, theme));
+                list = list.child(cloud_catalog_info_strip(app, cloud_loading, theme));
                 if let Some(error) = cloud_error {
                     list = list.child(chrome_menu_empty(
                         "Could not load Community scripts",
@@ -1105,71 +1010,6 @@ pub(super) fn indicator_dialog_content(
                             summary,
                             installed_ver,
                             installing_id,
-                            false,
-                            theme,
-                        ));
-                    }
-                }
-            }
-            IndicatorMenuSection::MyCloud => {
-                list = list.child(cloud_catalog_info_strip(app, cloud_loading, true, theme));
-                if !signed_in {
-                    list = list.child(chrome_menu_empty(
-                        "Sign in to view your cloud scripts",
-                        "Your private and published public scripts sync to your Aeris account.",
-                        &colors,
-                    ));
-                } else if let Some(error) = cloud_error {
-                    list = list.child(chrome_menu_empty(
-                        "Could not load your cloud scripts",
-                        error,
-                        &colors,
-                    ));
-                } else if cloud_loading && my_cloud_scripts.is_empty() {
-                    list = list.child(chrome_menu_empty(
-                        "Loading your cloud scripts...",
-                        "Fetching your private and public scripts from Aeris Cloud.",
-                        &colors,
-                    ));
-                } else if my_cloud_scripts.is_empty() {
-                    let empty_app = app.clone();
-                    let empty_terminal = state.templates.terminal.clone();
-                    list = list
-                        .child(chrome_menu_empty(
-                            "No cloud scripts published yet",
-                            "Open the Study Editor and click Publish to save a private or public script to Aeris Cloud.",
-                            &colors,
-                        ))
-                        .child(
-                            div().flex().justify_center().pb_4().child(
-                                Button::new("my_cloud_empty_open_editor", theme)
-                                    .variant(ButtonVariant::Primary)
-                                    .button_size(ButtonSize::Default)
-                                    .icon(header_icon(HugeIcon::CodeSquare))
-                                    .label(tr!(aeris_localization::panels::STUDY_EDITOR))
-                                    .on_click(move |_, window, cx| {
-                                        open_study_editor_action(
-                                            &empty_app,
-                                            &empty_terminal,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            ),
-                        );
-                } else {
-                    for (index, summary) in my_cloud_scripts.iter().enumerate() {
-                        let installed_ver = installed_cloud_versions
-                            .get(summary.script_id.as_str())
-                            .copied();
-                        list = list.child(cloud_script_row(
-                            app,
-                            "my_cloud_script",
-                            index,
-                            summary,
-                            installed_ver,
-                            installing_id,
-                            true,
                             theme,
                         ));
                     }
@@ -1187,7 +1027,7 @@ pub(super) fn indicator_dialog_content(
     let body_height = state.extent.list_height;
     let scroll_extent = ChromeMenuExtent {
         width: list_width,
-        list_height: (body_height - COLUMN_HEADER_HEIGHT).max(0.0),
+        list_height: body_height,
     };
 
     let editor_app = app.clone();
@@ -1204,7 +1044,24 @@ pub(super) fn indicator_dialog_content(
         .gap_0p5()
         .border_r_1()
         .border_color(gpui_color(colors.border_subtle))
-        .child(chrome_menu_group_heading("PERSONAL", &colors))
+        .child(chrome_menu_group_heading("CLOUD", &colors))
+        .child(sidebar_nav_item(
+            SidebarNavItem {
+                id: "ind_nav_community",
+                label: "Community",
+                icon: HugeIcon::Download,
+                count: Some(community_count),
+                section: IndicatorMenuSection::Community,
+                active: !is_searching && state.section == IndicatorMenuSection::Community,
+            },
+            app,
+            theme,
+        ))
+        .child(
+            div()
+                .pt_3()
+                .child(chrome_menu_group_heading("PERSONAL", &colors)),
+        )
         .child(sidebar_nav_item(
             SidebarNavItem {
                 id: "ind_nav_favorites",
@@ -1270,35 +1127,6 @@ pub(super) fn indicator_dialog_content(
             app,
             theme,
         ))
-        .child(
-            div()
-                .pt_3()
-                .child(chrome_menu_group_heading("CLOUD", &colors)),
-        )
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_community",
-                label: "Community",
-                icon: HugeIcon::Download,
-                count: Some(community_count),
-                section: IndicatorMenuSection::Community,
-                active: !is_searching && state.section == IndicatorMenuSection::Community,
-            },
-            app,
-            theme,
-        ))
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_my_cloud",
-                label: "My Cloud",
-                icon: HugeIcon::User,
-                count: Some(my_cloud_count),
-                section: IndicatorMenuSection::MyCloud,
-                active: !is_searching && state.section == IndicatorMenuSection::MyCloud,
-            },
-            app,
-            theme,
-        ))
         .child(div().flex_1())
         .child(
             div().pt_2().child(
@@ -1314,32 +1142,12 @@ pub(super) fn indicator_dialog_content(
             ),
         );
 
-    let column_header = div()
-        .flex_none()
-        .h(px(COLUMN_HEADER_HEIGHT))
-        .px_4()
-        .flex()
-        .items_center()
-        .justify_between()
-        .border_b_1()
-        .border_color(gpui_color(colors.border_subtle))
-        .text_size(px(10.0))
-        .font_weight(platform_font_weight(TypographyRole::Normal))
-        .text_color(gpui_color(colors.text_muted))
-        .child(if is_searching {
-            "SEARCH RESULTS"
-        } else {
-            "SCRIPT NAME"
-        })
-        .child("SOURCE");
-
     let right_pane = div()
         .flex_1()
         .min_w_0()
         .h(px(body_height))
         .flex()
         .flex_col()
-        .child(column_header)
         .child(scrollable_menu_body(
             list,
             state.scroll,

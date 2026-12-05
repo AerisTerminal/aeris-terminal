@@ -426,6 +426,27 @@ impl MarketService {
             .collect()
     }
 
+    /// Runs `fold` over the bar opens of `instrument`'s chart series at `period`, so a provider's
+    /// secondary series lands exactly on the bars it accompanies.
+    fn fold_onto_chart_bars<T>(
+        &self,
+        instrument: &InstallProviderInstrument,
+        period: super::BarPeriod,
+        fold: impl FnOnce(&super::bar_alignment::BarOpens<'_>) -> T,
+    ) -> Result<T, super::bar_alignment::ChartBarAlignmentError> {
+        use super::bar_alignment::{BarOpens, ChartBarAlignmentError};
+        let stamp = self
+            .runtime
+            .calendar_bar_stamps
+            .get(instrument.provider.as_str())
+            .copied()
+            .ok_or_else(|| ChartBarAlignmentError::UnknownProvider(instrument.provider.clone()))?;
+        let calendar = Self::calendar_for(instrument);
+        let bars = BarOpens::new(&calendar, &instrument.instrument_id, period, stamp)
+            .map_err(ChartBarAlignmentError::UnalignablePeriod)?;
+        Ok(fold(&bars))
+    }
+
     fn calendar_for(
         instrument: &aeris_contracts::InstallProviderInstrument,
     ) -> super::calendar::MarketCalendarService {
@@ -518,31 +539,23 @@ impl MarketService {
         if stop.load(Ordering::Acquire) || self.runtime.shutdown.load(Ordering::Acquire) {
             return Err("open interest request cancelled".to_string());
         }
-        let mut by_timestamp = BTreeMap::new();
-        for sample in raw {
-            if sample.contracts.is_finite() && sample.contracts >= 0.0 {
-                let high_contracts = sample
-                    .high_contracts
-                    .filter(|value| value.is_finite() && *value >= 0.0);
-                let low_contracts = sample
-                    .low_contracts
-                    .filter(|value| value.is_finite() && *value >= 0.0);
-                let notional_usd = sample
-                    .notional_usd
-                    .filter(|value| value.is_finite() && *value >= 0.0);
-                by_timestamp.insert(
-                    sample.timestamp_unix_nanos,
-                    aeris_provider_spi::OpenInterestSample {
-                        timestamp_unix_nanos: sample.timestamp_unix_nanos,
-                        contracts: sample.contracts,
-                        high_contracts,
-                        low_contracts,
-                        notional_usd,
-                    },
-                );
-            }
-        }
-        let samples = by_timestamp.into_values().collect::<Vec<_>>();
+        let valid = raw
+            .into_iter()
+            .filter(|sample| sample.contracts.is_finite() && sample.contracts >= 0.0)
+            .map(|sample| {
+                let valid = |value: &f64| value.is_finite() && *value >= 0.0;
+                aeris_provider_spi::OpenInterestSample {
+                    high_contracts: sample.high_contracts.filter(valid),
+                    low_contracts: sample.low_contracts.filter(valid),
+                    notional_usd: sample.notional_usd.filter(valid),
+                    ..sample
+                }
+            });
+        let samples = self
+            .fold_onto_chart_bars(instrument, series_key.period, |bars| {
+                bars.fold_open_interest(valid)
+            })
+            .map_err(|error| error.to_string())?;
         self.runtime
             .open_interest_cache
             .lock()
@@ -613,21 +626,21 @@ impl MarketService {
         if stop.load(Ordering::Acquire) || self.runtime.shutdown.load(Ordering::Acquire) {
             return Err("liquidation request cancelled".to_string());
         }
-        let mut by_timestamp = BTreeMap::new();
-        for sample in raw {
-            if sample.long_usd.is_finite()
-                && sample.long_usd >= 0.0
-                && sample.short_usd.is_finite()
-                && sample.short_usd >= 0.0
-                && sample.long_contracts.is_finite()
-                && sample.long_contracts >= 0.0
-                && sample.short_contracts.is_finite()
-                && sample.short_contracts >= 0.0
-            {
-                by_timestamp.insert(sample.timestamp_unix_nanos, sample);
-            }
-        }
-        let samples = by_timestamp.into_values().collect::<Vec<_>>();
+        let valid = raw.into_iter().filter(|sample| {
+            [
+                sample.long_usd,
+                sample.short_usd,
+                sample.long_contracts,
+                sample.short_contracts,
+            ]
+            .into_iter()
+            .all(|value| value.is_finite() && value >= 0.0)
+        });
+        let samples = self
+            .fold_onto_chart_bars(instrument, series_key.period, |bars| {
+                bars.fold_liquidations(valid)
+            })
+            .map_err(|error| error.to_string())?;
         self.runtime
             .liquidation_cache
             .lock()
@@ -731,6 +744,15 @@ impl MarketService {
             .iter()
             .map(|provider| *provider.descriptor.presentation)
             .collect();
+        let calendar_bar_stamps = providers
+            .iter()
+            .map(|provider| {
+                (
+                    provider.descriptor.id,
+                    provider.descriptor.capabilities.calendar_bar_stamp,
+                )
+            })
+            .collect();
         let open_interest_sources = providers
             .iter()
             .filter_map(|provider| {
@@ -819,6 +841,7 @@ impl MarketService {
             broker_venue_runners,
             MarketServiceProviders {
                 presentations: provider_presentations,
+                calendar_bar_stamps,
                 open_interest_sources,
                 liquidation_sources,
             },
@@ -884,6 +907,7 @@ impl MarketService {
         let shutdown_wake = commands.clone();
         let MarketServiceProviders {
             presentations: provider_presentations,
+            calendar_bar_stamps,
             open_interest_sources,
             liquidation_sources,
         } = providers;
@@ -893,6 +917,7 @@ impl MarketService {
                 shutdown,
                 shutdown_wake,
                 provider_presentations,
+                calendar_bar_stamps,
                 open_interest_sources,
                 open_interest_cache,
                 liquidation_sources,
@@ -1855,6 +1880,7 @@ mod tests {
             super::super::broker_venue::BrokerVenueRunnerRegistry::default(),
             MarketServiceProviders {
                 presentations: vec![*super::super::RITHMIC_DESCRIPTOR.presentation],
+                calendar_bar_stamps: BTreeMap::new(),
                 open_interest_sources: BTreeMap::new(),
                 liquidation_sources: BTreeMap::new(),
             },
@@ -1905,6 +1931,7 @@ mod tests {
             super::super::broker_venue::BrokerVenueRunnerRegistry::default(),
             MarketServiceProviders {
                 presentations: vec![],
+                calendar_bar_stamps: BTreeMap::new(),
                 open_interest_sources: BTreeMap::new(),
                 liquidation_sources: BTreeMap::new(),
             },

@@ -278,6 +278,9 @@ fn fvg_and_session_opening_range_with_alerts_are_expressible_through_public_sdk_
                     text_halign: StudyTextAlign::Center,
                     text_valign: StudyTextVAlign::Middle,
                     text_size: StudyTextSize::Normal,
+                    text_overflow: aeris_study_sdk::StudyTextOverflow::Visible,
+                    text_padding_millipx: 4_000,
+                    text_auto_contrast: false,
                     x_anchor: StudyHorizontalAnchor::Time,
                 })?;
                 ctx.add_level(StudyLevelSpec {
@@ -547,6 +550,9 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                 text_halign: StudyTextAlign::Center,
                 text_valign: StudyTextVAlign::Middle,
                 text_size: StudyTextSize::Normal,
+                text_overflow: aeris_study_sdk::StudyTextOverflow::Visible,
+                text_padding_millipx: 4_000,
+                text_auto_contrast: false,
                 x_anchor: StudyHorizontalAnchor::Time,
             })
             .expect("initial 400 boxes fit under bound");
@@ -577,6 +583,9 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
                     text_halign: StudyTextAlign::Center,
                     text_valign: StudyTextVAlign::Middle,
                     text_size: StudyTextSize::Normal,
+                    text_overflow: aeris_study_sdk::StudyTextOverflow::Visible,
+                    text_padding_millipx: 4_000,
+                    text_auto_contrast: false,
                     x_anchor: StudyHorizontalAnchor::Time,
                 })
                 .expect("steady-state create stays bounded");

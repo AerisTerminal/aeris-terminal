@@ -149,6 +149,45 @@ pub(crate) enum CryptoRealtimeEvent {
     Disconnected(u64),
 }
 
+impl CryptoRealtimeEvent {
+    const fn generation(&self) -> u64 {
+        match self {
+            Self::Connecting(generation)
+            | Self::Connected(generation)
+            | Self::Candle(generation, ..)
+            | Self::Trades(generation, _)
+            | Self::Quote(generation, _)
+            | Self::Depth(generation, _)
+            | Self::Heartbeat(generation, _)
+            | Self::Recovering(generation)
+            | Self::Disconnected(generation) => *generation,
+        }
+    }
+
+    /// Trades and candles are increments of a sequence: losing one leaves a hole that no later
+    /// event covers. Quotes, depth images and heartbeats are latest values the next one replaces.
+    const fn is_sequenced(&self) -> bool {
+        matches!(self, Self::Candle(..) | Self::Trades(..))
+    }
+}
+
+/// One crypto provider's bounded realtime event queue, tagged with the provider identity so a
+/// lost sequenced event is reported to the coordinator as an overflow of that provider.
+#[derive(Clone)]
+pub(crate) struct CryptoEventSender {
+    events: SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    provider: &'static str,
+}
+
+impl CryptoEventSender {
+    pub(crate) const fn new(
+        events: SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+        provider: &'static str,
+    ) -> Self {
+        Self { events, provider }
+    }
+}
+
 /// Projects a [`ProviderDemand`] into a [`CryptoDemand`] using the provider's interval mapper.
 pub(crate) fn crypto_demand_from_provider(
     demand: &ProviderDemand,
@@ -365,7 +404,7 @@ impl HistorySource for CryptoHistorySource {
         if native_ok {
             return match self {
                 Self::Aggregated(agg) => {
-                    let (snap, venue) = crate::aggregated_crypto::fetch_aggregated_history(
+                    let snap = crate::aggregated_crypto::fetch_aggregated_history(
                         &agg.catalog,
                         &mut agg.binance,
                         &mut agg.bybit,
@@ -382,7 +421,6 @@ impl HistorySource for CryptoHistorySource {
                         request,
                         &instrument,
                         &snap,
-                        venue,
                     );
                     Ok(snap)
                 }
@@ -400,7 +438,7 @@ impl HistorySource for CryptoHistorySource {
         };
         let base_req = crate::resample::derive_base_request(request, base_period, ratio);
         if let Self::Aggregated(agg) = self {
-            let (base_snap, venue) = crate::aggregated_crypto::fetch_aggregated_history(
+            let base_snap = crate::aggregated_crypto::fetch_aggregated_history(
                 &agg.catalog,
                 &mut agg.binance,
                 &mut agg.bybit,
@@ -418,7 +456,6 @@ impl HistorySource for CryptoHistorySource {
                 request,
                 &instrument,
                 &resampled,
-                venue,
             );
             Ok(resampled)
         } else {
@@ -502,7 +539,7 @@ where
         + 'static,
     FRt: FnOnce(
             &Receiver<CryptoRealtimeControl>,
-            &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+            &CryptoEventSender,
             &Arc<AtomicBool>,
             &Arc<AtomicU64>,
             &ProviderCoordinatorWake,
@@ -553,7 +590,7 @@ where
         + 'static,
     FRt: FnOnce(
             &Receiver<CryptoRealtimeControl>,
-            &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+            &CryptoEventSender,
             &Arc<AtomicBool>,
             &Arc<AtomicU64>,
             &ProviderCoordinatorWake,
@@ -569,6 +606,7 @@ where
     let catalog_events_tx = CatalogPublisher::new(catalog_events_tx, descriptor.id, wake.clone());
     let (catalog_controls, catalog_controls_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
     let (realtime_events_tx, realtime_events) = mpsc::sync_channel(REALTIME_CAPACITY);
+    let realtime_events_tx = CryptoEventSender::new(realtime_events_tx, descriptor.id);
     let (realtime_controls, realtime_controls_rx) = mpsc::sync_channel(REALTIME_CONTROL_CAPACITY);
     let ws_generation = Arc::new(AtomicU64::new(1));
 
@@ -932,11 +970,12 @@ pub(crate) fn reject_catalog(
 /// Emits a lifecycle event with bounded backpressure retry; returns `false` if disconnected/stopped.
 pub(crate) fn emit_lifecycle(
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     event: CryptoRealtimeEvent,
     wake: &ProviderCoordinatorWake,
     stop: &Arc<AtomicBool>,
 ) -> bool {
+    let generation = event.generation();
     let deadline = Instant::now() + LIFECYCLE_EMIT_BACKPRESSURE;
     let mut pending = Fenced {
         epoch: sink.epoch,
@@ -946,7 +985,7 @@ pub(crate) fn emit_lifecycle(
         if stop.load(Ordering::Acquire) {
             return false;
         }
-        match events.try_send(pending) {
+        match events.events.try_send(pending) {
             Ok(()) => {
                 wake.notify();
                 return true;
@@ -954,6 +993,8 @@ pub(crate) fn emit_lifecycle(
             Err(TrySendError::Disconnected(_)) => return false,
             Err(TrySendError::Full(returned)) => {
                 if Instant::now() >= deadline {
+                    // The coordinator never saw this transition; it recovers the session.
+                    wake.report_overflow(events.provider, generation);
                     return true;
                 }
                 pending = returned;
@@ -963,21 +1004,27 @@ pub(crate) fn emit_lifecycle(
     }
 }
 
-/// Emits a best-effort market-data event (drops if the bounded queue is full).
+/// Emits one market-data event without blocking the socket thread. A full queue drops a
+/// latest-value event (the next one replaces it) but reports a lost trade or candle as an
+/// overflow, so the coordinator recovers the session and reseeds history over the hole.
+/// Nothing more is queued for a generation that already overflowed: the coordinator discards it.
 pub(crate) fn emit_data(
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     event: CryptoRealtimeEvent,
     wake: &ProviderCoordinatorWake,
 ) {
-    if events
-        .try_send(Fenced {
-            epoch: sink.epoch,
-            value: event,
-        })
-        .is_ok()
-    {
-        wake.notify();
+    let generation = event.generation();
+    if wake.overflowed(events.provider, generation) {
+        return;
+    }
+    let sequenced = event.is_sequenced();
+    match events.events.try_send(sink.stamp(event)) {
+        Ok(()) => wake.notify(),
+        Err(TrySendError::Full(_)) if sequenced => {
+            wake.report_overflow(events.provider, generation);
+        }
+        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {}
     }
 }
 
@@ -995,6 +1042,88 @@ mod tests {
     use super::*;
     use aeris_instruments::{InstrumentClass, InstrumentDecimal, PriceGrid};
     use aeris_market_runtime::market_service::instrument_terms_from_install;
+
+    #[test]
+    fn a_burst_that_fills_the_queue_reports_lost_prints_instead_of_dropping_them_silently() {
+        let (sender, received) = mpsc::sync_channel(1);
+        let events = CryptoEventSender::new(sender, "binance");
+        let wake = ProviderCoordinatorWake::for_test_providers(["binance"]);
+        let sink = ProviderEventSink {
+            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+        };
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Heartbeat(3, None),
+            &wake,
+        );
+        // A latest-value event the next one replaces is dropped without forcing recovery.
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Heartbeat(3, None),
+            &wake,
+        );
+        assert!(!wake.overflowed("binance", 3));
+        // A lost trade batch leaves a hole: the provider is marked overflowed so the coordinator
+        // recovers the session and reseeds history over it.
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Trades(3, Vec::new()),
+            &wake,
+        );
+        assert!(wake.overflowed("binance", 3));
+        assert!(received.try_recv().is_ok());
+        // Nothing more is queued for the overflowed generation; the next session's data flows.
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Heartbeat(3, None),
+            &wake,
+        );
+        assert!(received.try_recv().is_err());
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Heartbeat(4, None),
+            &wake,
+        );
+        assert!(received.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_lost_candle_is_reported_like_a_lost_trade() {
+        let (sender, _received) = mpsc::sync_channel(1);
+        let events = CryptoEventSender::new(sender, "bybit");
+        let wake = ProviderCoordinatorWake::for_test_providers(["bybit"]);
+        let sink = ProviderEventSink {
+            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+        };
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Heartbeat(5, None),
+            &wake,
+        );
+        let bar = MarketBar {
+            source_sequence: 1,
+            exchange_timestamp_seconds: 60,
+            exchange_timestamp_unix_nanos: 60_000_000_000,
+            open: 10,
+            high: 11,
+            low: 9,
+            close: 10,
+            volume: 1,
+        };
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Candle(5, "BTCUSDT".into(), "1m".into(), bar),
+            &wake,
+        );
+        assert!(wake.overflowed("bybit", 5));
+    }
 
     #[test]
     fn fixed_tick_crypto_providers_produce_valid_practice_trading_terms() {

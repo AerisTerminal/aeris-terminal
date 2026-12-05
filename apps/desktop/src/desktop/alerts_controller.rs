@@ -8,7 +8,6 @@ use super::{
 use aeris_localization::{panels, tr};
 use num_traits::ToPrimitive;
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 
 const PRICE_SCALE_RIGHT: u32 = 0;
 const PRICE_SCALE_LEFT: u32 = 1;
@@ -119,7 +118,8 @@ impl AlertsController {
         let instrument = &dialog.instrument;
         let price = scaled_price(dialog.request.price, instrument.price_scale)
             .ok_or(tr!(panels::ALERT_PRICE_INVALID))?;
-        let id = new_alert_id(&self.alerts).map_err(|_| tr!(panels::ALERT_IDENTITY_ALLOCATION))?;
+        let id =
+            new_alert_id(&self.alerts).ok_or_else(|| tr!(panels::ALERT_IDENTITY_ALLOCATION))?;
         let pane_index = u32::try_from(dialog.request.pane_index)
             .map_err(|_| tr!(panels::ALERT_PANE_INVALID))?;
         let mut next = self.alerts.clone();
@@ -216,25 +216,28 @@ pub(super) fn scaled_price(price: f64, scale: u32) -> Option<i64> {
         .to_i64()
 }
 
-fn random_alert_id() -> Result<String, String> {
+/// A random 32-digit hexadecimal identity, or `None` when the system CSPRNG is unavailable.
+fn random_alert_id() -> Option<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut random = [0_u8; 16];
-    getrandom::fill(&mut random).map_err(|_| "system CSPRNG is unavailable".to_string())?;
+    getrandom::fill(&mut random).ok()?;
     let mut id = String::with_capacity(32);
     for byte in random {
-        write!(&mut id, "{byte:02x}")
-            .map_err(|_| "alert identity could not be built".to_string())?;
+        id.push(char::from(HEX[usize::from(byte >> 4)]));
+        id.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
-    Ok(id)
+    Some(id)
 }
 
-fn new_alert_id(alerts: &[WorkspacePriceAlertState]) -> Result<String, String> {
+/// An identity no existing alert carries, or `None` when none could be allocated.
+fn new_alert_id(alerts: &[WorkspacePriceAlertState]) -> Option<String> {
     for _ in 0..4 {
         let id = random_alert_id()?;
         if alerts.iter().all(|alert| alert.id != id) {
-            return Ok(id);
+            return Some(id);
         }
     }
-    Err("a unique alert identity could not be allocated".to_string())
+    None
 }
 
 #[cfg(test)]

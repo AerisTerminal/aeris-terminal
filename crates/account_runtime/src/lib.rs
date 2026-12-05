@@ -10,11 +10,13 @@ mod view;
 
 pub use account_service::{
     AccountRefreshQuiesce, AccountRestoreReadiness, AccountService, AccountServiceConfig,
+    SessionAuthError,
 };
 pub use community_scripts::{
     CheckUpdatesItem, CloudScriptBundle, CloudScriptSummary, CloudScriptUpdate,
-    CommunityScriptsClient, CommunityScriptsConfig, DEFAULT_COMMUNITY_SCRIPTS_API_URL,
-    PublishScriptRequest, PublishVersionRequest, verify_bundle_integrity,
+    CommunityScriptsClient, CommunityScriptsConfig, CommunityScriptsError,
+    DEFAULT_COMMUNITY_SCRIPTS_API_URL, PublishScriptRequest, PublishVersionRequest,
+    verify_bundle_integrity,
 };
 pub use view::{
     AccountDetail, AccountSessionState, AccountView, LoginAuthorization, ProfilePhoto,

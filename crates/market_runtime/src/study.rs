@@ -34,7 +34,8 @@ pub use alerts::{
 };
 pub use context::{
     StudyChartContext, StudyExecutionMeta, StudyMtfConfirmation, StudyMtfGapPolicy,
-    StudyRequestContext, align_higher_timeframe_bar, intrabar_range,
+    StudyRequestContext, StudyThemePalette, StudyUpdateReason, StudyViewportGeometry,
+    align_higher_timeframe_bar, intrabar_range,
 };
 pub use error::StudyRuntimeError;
 pub(crate) use market_views::StudyNonBarChange;
@@ -57,10 +58,11 @@ use output::{ResolvedStudyInput, StudyOutputTimeline};
 pub use scene::{
     MAXIMUM_STUDY_EDGE_MILLIPX, MAXIMUM_STUDY_POLYLINE_POINTS, MAXIMUM_STUDY_SCENE_OBJECTS,
     MAXIMUM_STUDY_SCENE_TABLES, MAXIMUM_STUDY_SCENE_TEXT_BYTES, MAXIMUM_STUDY_TABLE_CELLS,
-    STUDY_EDGE_PX_SCALE, StudyBoxObject, StudyHorizontalAnchor, StudyLabelObject, StudyLabelStyle,
-    StudyLineExtend, StudyLineFillObject, StudyLineObject, StudyPoint, StudyPolylineObject,
-    StudySceneDelta, StudySceneObject, StudySceneObjectId, StudySceneState, StudyTableCell,
-    StudyTableObject, StudyTablePosition, StudyTextAlign, StudyTextSize, StudyTextVAlign,
+    STUDY_EDGE_PX_SCALE, StudyBoxObject, StudyCircleObject, StudyHorizontalAnchor,
+    StudyLabelObject, StudyLabelStyle, StudyLineExtend, StudyLineFillObject, StudyLineObject,
+    StudyPoint, StudyPolylineObject, StudySceneDelta, StudySceneError, StudySceneObject,
+    StudySceneObjectId, StudySceneState, StudySceneText, StudyTableCell, StudyTableObject,
+    StudyTablePosition, StudyTextAlign, StudyTextOverflow, StudyTextSize, StudyTextVAlign,
 };
 pub use settings::{
     StudyColor, StudyDecimal, StudySession, StudySettingChoiceOption, StudySettingCondition,
@@ -116,6 +118,9 @@ struct StudyNode {
     /// elapses so quiet markets never stay stale after a throttled burst.
     deferred_throttle_range: Option<StudyDirtyRange>,
     deferred_throttle_due_at: Option<std::time::Instant>,
+    /// Set by `@input` reinitialization on unchanged code/series so the subsequent full wave
+    /// reports `StudyUpdateReason::Input` and preserves persistent guest state.
+    pending_input_update: bool,
 }
 
 impl StudyNode {
@@ -540,7 +545,8 @@ impl StudyRuntime {
     /// downstream dependencies and presentation references do not need a second
     /// remapping layer.
     ///
-    /// The output identifier sequence is the stable interface contract. Titles,
+    /// The output identifier sequence is the stable interface contract (checked by
+    /// `checked_reinitialization`). Titles,
     /// plot kinds, pane placement, scales, settings, and market dependencies may
     /// change; removing/reordering an output requires a new study instance.
     pub(crate) fn reinitialize_native_for_consumer(
@@ -549,6 +555,112 @@ impl StudyRuntime {
         study_id: StudyInstanceId,
         registration: NativeStudyRegistration,
     ) -> Result<Vec<StudyInstanceId>, StudyRuntimeError> {
+        let (current, is_input_only_reinit) =
+            self.checked_reinitialization(owner, study_id, &registration)?;
+        let affected = self.dependent_subtree(study_id)?;
+        let PreparedStudyStates {
+            states: mut fresh_states,
+            total_bytes: fresh_total_bytes,
+        } = self.fresh_states_for_reinitialization(
+            study_id,
+            &affected,
+            &registration.program,
+            &registration.settings,
+        )?;
+        let (fresh_root_state, fresh_root_bytes, fresh_root_intrabar, fresh_root_intrabar_bytes) =
+            fresh_states
+                .remove(&study_id)
+                .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+        let (
+            root_state,
+            root_state_bytes,
+            root_pending_forming,
+            root_intrabar_state,
+            root_intrabar_state_bytes,
+            replacement_state_bytes,
+        ) = if is_input_only_reinit {
+            let preserved_total = current.total_state_bytes();
+            let fresh_root_total = fresh_root_bytes.saturating_add(fresh_root_intrabar_bytes);
+            let total_bytes = fresh_total_bytes
+                .checked_sub(fresh_root_total)
+                .and_then(|bytes| bytes.checked_add(preserved_total))
+                .ok_or(StudyRuntimeError::RangeOverflow)?;
+            if total_bytes > self.config.maximum_total_state_bytes.get() {
+                return Err(StudyRuntimeError::TotalStateMemoryLimitExceeded {
+                    maximum: self.config.maximum_total_state_bytes.get(),
+                    requested: total_bytes,
+                });
+            }
+            (
+                current.state.clone(),
+                current.state_bytes,
+                current.pending_forming_state.clone(),
+                current.intrabar_state.clone(),
+                current.intrabar_state_bytes,
+                total_bytes,
+            )
+        } else {
+            (
+                fresh_root_state,
+                fresh_root_bytes,
+                None,
+                fresh_root_intrabar,
+                fresh_root_intrabar_bytes,
+                fresh_total_bytes,
+            )
+        };
+        self.studies.insert(
+            study_id,
+            StudyNode {
+                owner: Some(owner),
+                definition: registration.definition,
+                settings: registration.settings,
+                program: Some(registration.program),
+                state: root_state,
+                state_bytes: root_state_bytes,
+                pending_forming_state: root_pending_forming,
+                intrabar_state: root_intrabar_state,
+                intrabar_state_bytes: root_intrabar_state_bytes,
+                last_live_bar_marker: None,
+                last_live_exec_at: None,
+                deferred_throttle_range: None,
+                deferred_throttle_due_at: None,
+                pending_input_update: is_input_only_reinit,
+            },
+        );
+        for (affected_id, (state, state_bytes, intrabar_state, intrabar_state_bytes)) in
+            fresh_states
+        {
+            if let Some(node) = self.studies.get_mut(&affected_id) {
+                node.state = state;
+                node.state_bytes = state_bytes;
+                node.pending_forming_state = None;
+                node.intrabar_state = intrabar_state;
+                node.intrabar_state_bytes = intrabar_state_bytes;
+                node.last_live_bar_marker = None;
+                node.last_live_exec_at = None;
+                node.deferred_throttle_range = None;
+                node.deferred_throttle_due_at = None;
+            }
+        }
+        self.state_bytes = replacement_state_bytes;
+        self.rebuild_dependency_indexes();
+        for affected_id in &affected {
+            self.remove_outputs_for_study(*affected_id);
+            self.remove_study_artifacts(*affected_id);
+        }
+        Ok(affected.into_iter().collect())
+    }
+
+    /// Checks that `owner` may reinitialize `study_id` with `registration` and keeps its
+    /// output interface; returns the current node and whether only inputs changed (the
+    /// same program digest and dependencies, so calculation state is preserved).
+    fn checked_reinitialization(
+        &self,
+        owner: ConsumerId,
+        study_id: StudyInstanceId,
+        registration: &NativeStudyRegistration,
+    ) -> Result<(&StudyNode, bool), StudyRuntimeError> {
         let current = self
             .studies
             .get(&study_id)
@@ -579,61 +691,13 @@ impl StudyRuntime {
         if !same_output_interface {
             return Err(StudyRuntimeError::OutputInterfaceChanged(study_id));
         }
-
-        let affected = self.dependent_subtree(study_id)?;
-        let PreparedStudyStates {
-            states: mut fresh_states,
-            total_bytes: replacement_state_bytes,
-        } = self.fresh_states_for_reinitialization(
-            study_id,
-            &affected,
-            &registration.program,
-            &registration.settings,
-        )?;
-        let (root_state, root_state_bytes, root_intrabar_state, root_intrabar_state_bytes) =
-            fresh_states
-                .remove(&study_id)
-                .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
-        self.studies.insert(
-            study_id,
-            StudyNode {
-                owner: Some(owner),
-                definition: registration.definition,
-                settings: registration.settings,
-                program: Some(registration.program),
-                state: root_state,
-                state_bytes: root_state_bytes,
-                pending_forming_state: None,
-                intrabar_state: root_intrabar_state,
-                intrabar_state_bytes: root_intrabar_state_bytes,
-                last_live_bar_marker: None,
-                last_live_exec_at: None,
-                deferred_throttle_range: None,
-                deferred_throttle_due_at: None,
-            },
-        );
-        for (affected_id, (state, state_bytes, intrabar_state, intrabar_state_bytes)) in
-            fresh_states
-        {
-            if let Some(node) = self.studies.get_mut(&affected_id) {
-                node.state = state;
-                node.state_bytes = state_bytes;
-                node.pending_forming_state = None;
-                node.intrabar_state = intrabar_state;
-                node.intrabar_state_bytes = intrabar_state_bytes;
-                node.last_live_bar_marker = None;
-                node.last_live_exec_at = None;
-                node.deferred_throttle_range = None;
-                node.deferred_throttle_due_at = None;
-            }
-        }
-        self.state_bytes = replacement_state_bytes;
-        self.rebuild_dependency_indexes();
-        for affected_id in &affected {
-            self.remove_outputs_for_study(*affected_id);
-            self.remove_study_artifacts(*affected_id);
-        }
-        Ok(affected.into_iter().collect())
+        let is_input_only_reinit = current
+            .program
+            .as_ref()
+            .and_then(|program| program.program_digest)
+            .is_some_and(|digest| registration.program.program_digest == Some(digest))
+            && current.definition.dependencies == registration.definition.dependencies;
+        Ok((current, is_input_only_reinit))
     }
 
     #[cfg(test)]
@@ -718,6 +782,7 @@ impl StudyRuntime {
                 last_live_exec_at: None,
                 deferred_throttle_range: None,
                 deferred_throttle_due_at: None,
+                pending_input_update: false,
             },
         );
         self.state_bytes = next_state_bytes;
@@ -1076,6 +1141,32 @@ impl StudyRuntime {
         Ok(executed)
     }
 
+    pub(crate) fn execute_viewport_change_subtree_with_live<'a, F>(
+        &mut self,
+        engine: &MarketEngine,
+        study_id: StudyInstanceId,
+        live_market: &mut F,
+    ) -> Result<Vec<StudyInstanceId>, StudyRuntimeError>
+    where
+        F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
+    {
+        let affected = self.dependent_subtree(study_id)?;
+        let mut executed = Vec::new();
+        for (idx, candidate) in affected.into_iter().enumerate() {
+            let outcome = if idx == 0 {
+                self.execute_ready_range_with_live_mode(engine, candidate, None, true, live_market)
+            } else {
+                self.execute_ready_with_live(engine, candidate, live_market)
+            };
+            match outcome {
+                Ok(true) => executed.push(candidate),
+                Ok(false) | Err(StudyRuntimeError::StudyNotExecutable(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(executed)
+    }
+
     #[cfg(test)]
     fn execute_ready_range(
         &mut self,
@@ -1087,7 +1178,6 @@ impl StudyRuntime {
         self.execute_ready_range_with_live(engine, study_id, requested_dirty, &mut no_live_market)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn execute_ready_range_with_live<'a, F>(
         &mut self,
         engine: &MarketEngine,
@@ -1098,8 +1188,29 @@ impl StudyRuntime {
     where
         F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
     {
+        self.execute_ready_range_with_live_mode(
+            engine,
+            study_id,
+            requested_dirty,
+            false,
+            live_market,
+        )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_ready_range_with_live_mode<'a, F>(
+        &mut self,
+        engine: &MarketEngine,
+        study_id: StudyInstanceId,
+        requested_dirty: Option<StudyDirtyRange>,
+        viewport_update: bool,
+        live_market: &mut F,
+    ) -> Result<bool, StudyRuntimeError>
+    where
+        F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
+    {
         self.ensure_execution_available(study_id)?;
-        let (owner, definition, settings, program, previous_state_bytes) = {
+        let (owner, definition, settings, program, previous_state_bytes, pending_input_update) = {
             let node = self
                 .studies
                 .get(&study_id)
@@ -1112,6 +1223,7 @@ impl StudyRuntime {
                     .clone()
                     .ok_or(StudyRuntimeError::StudyNotExecutable(study_id))?,
                 node.total_state_bytes(),
+                node.pending_input_update,
             )
         };
         let Some(inputs) =
@@ -1143,7 +1255,23 @@ impl StudyRuntime {
             .checked_add(1)
             .ok_or(StudyRuntimeError::OutputGenerationExhausted)?;
         let generation = self.next_output_generation;
-        let dirty = if let Some(requested) = requested_dirty {
+        let previous_len = self
+            .outputs
+            .get(&StudyOutputId {
+                study_id,
+                output_index: 0,
+            })
+            .map_or(0, StudyOutputSeries::len);
+        let is_viewport_wave = viewport_update
+            && requested_dirty.is_none()
+            && !pending_input_update
+            && previous_len == timeline.len();
+        let dirty = if is_viewport_wave {
+            StudyDirtyRange {
+                start: timeline.len(),
+                end_exclusive: Some(timeline.len()),
+            }
+        } else if let Some(requested) = requested_dirty {
             let Some(clamped) = clamp_dirty_range(requested, timeline.len()) else {
                 return Ok(false);
             };
@@ -1154,8 +1282,18 @@ impl StudyRuntime {
                 end_exclusive: Some(timeline.len()),
             }
         };
-        let covering_execution = dirty.start == 0 && dirty.end_exclusive == Some(timeline.len());
-        let meta = self.build_execution_meta(study_id, &inputs, &timeline, covering_execution);
+        let covering_execution =
+            dirty.start == 0 && dirty.end_exclusive == Some(timeline.len()) && !is_viewport_wave;
+        let preserve_state = !covering_execution || pending_input_update;
+        let meta = self.build_execution_meta(
+            study_id,
+            &inputs,
+            &timeline,
+            dirty,
+            covering_execution,
+            pending_input_update,
+            is_viewport_wave,
+        );
         let forming_bar_timestamp_unix_nanos = match inputs.first() {
             Some(ResolvedStudyInput::Market(market)) if market.forming() => {
                 let bars = market.bars();
@@ -1174,7 +1312,7 @@ impl StudyRuntime {
                 study_id,
                 &program,
                 &settings,
-                covering_execution,
+                !preserve_state,
                 timeline.timestamp(dirty.start),
             )?;
         let calculated = self.calculate_outputs(
@@ -1199,6 +1337,16 @@ impl StudyRuntime {
         let (next_confirmed_state, next_confirmed_bytes, next_pending_forming) =
             if covering_execution || meta.is_confirmed_bar {
                 (candidate_state, candidate_state_bytes, None)
+            } else if is_viewport_wave {
+                let node = self
+                    .studies
+                    .get(&study_id)
+                    .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+                (
+                    node.state.clone(),
+                    node.state_bytes,
+                    node.pending_forming_state.clone(),
+                )
             } else if let Some(forming_ts) = forming_bar_timestamp_unix_nanos {
                 let (confirmed_state, confirmed_bytes) =
                     if let Some((promoted, bytes)) = promoted_confirmed_state {
@@ -1237,6 +1385,7 @@ impl StudyRuntime {
             live.last_live_exec_at = Some(std::time::Instant::now());
             live.deferred_throttle_range = None;
             live.deferred_throttle_due_at = None;
+            live.pending_input_update = false;
         }
         self.state_bytes = next_state_bytes;
         self.commit_wave_artifacts(
@@ -1251,12 +1400,16 @@ impl StudyRuntime {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_execution_meta(
         &self,
         study_id: StudyInstanceId,
         inputs: &[ResolvedStudyInput],
         timeline: &StudyOutputTimeline,
+        dirty: StudyDirtyRange,
         covering_execution: bool,
+        pending_input_update: bool,
+        is_viewport_wave: bool,
     ) -> StudyExecutionMeta {
         let previous_len = self
             .outputs
@@ -1271,16 +1424,30 @@ impl StudyRuntime {
             }
             _ => (true, None),
         };
+        let is_new_bar = timeline.len() > previous_len;
+        let (update_reason, dirty_from) = if pending_input_update {
+            (StudyUpdateReason::Input, 0)
+        } else if is_viewport_wave {
+            (StudyUpdateReason::Viewport, timeline.len())
+        } else if covering_execution {
+            (StudyUpdateReason::Full, 0)
+        } else if is_new_bar || is_confirmed_bar {
+            (StudyUpdateReason::BarClose, dirty.start)
+        } else {
+            (StudyUpdateReason::Tick, dirty.start)
+        };
         let evaluation_time_unix_nanos = timeline
             .timestamp(timeline.len().saturating_sub(1))
             .unwrap_or(0);
         StudyExecutionMeta {
             is_historical: covering_execution,
-            is_new_bar: timeline.len() > previous_len,
+            is_new_bar,
             is_confirmed_bar,
             evaluation_time_unix_nanos,
             bar_count: timeline.len(),
             bar_period,
+            update_reason,
+            dirty_from,
         }
     }
 

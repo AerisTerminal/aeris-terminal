@@ -1281,7 +1281,22 @@ impl TerminalApp {
                                 OrderFlowMenuStudy::Delta => {
                                     settings.show_delta_histogram = false;
                                 }
-                                OrderFlowMenuStudy::BigTrades => settings.big_trades = None,
+                                OrderFlowMenuStudy::BigTrades => {
+                                    settings.big_trades = None;
+                                    let ids: Vec<_> = surface
+                                        .studies
+                                        .active()
+                                        .iter()
+                                        .filter(|s| {
+                                            s.persisted.identifier
+                                                == aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER
+                                        })
+                                        .map(|s| s.study_id)
+                                        .collect();
+                                    for id in ids {
+                                        surface.remove_runtime_study(id, surface_cx);
+                                    }
+                                }
                                 OrderFlowMenuStudy::OrderBookDepth => {
                                     settings.order_book_depth = None;
                                 }

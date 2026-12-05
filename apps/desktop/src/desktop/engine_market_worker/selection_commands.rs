@@ -249,6 +249,8 @@ pub(super) fn process_command(
                         visible_start_unix_nanos: Some(viewport.start_unix_nanos),
                         visible_end_unix_nanos: Some(viewport.end_unix_nanos),
                         visible_bar_count: None,
+                        viewport: viewport.viewport,
+                        theme: viewport.theme,
                     },
                 ));
             }

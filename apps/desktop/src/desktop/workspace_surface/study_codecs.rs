@@ -828,6 +828,33 @@ pub(in crate::desktop) fn default_runtime_study(
     })
 }
 
+/// Default durable study state for `builtin.large_trades` (Order Flow -> Big Trades).
+pub(in crate::desktop) fn default_large_trades_runtime_study(
+    local_id: u64,
+    visible: bool,
+) -> WorkspaceChartStudyState {
+    WorkspaceChartStudyState {
+        line_width: 0,
+        output_colors: Vec::new(),
+        local_id,
+        identifier: aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER.to_string(),
+        implementation_revision: aeris_study_sdk::BUILTIN_LARGE_TRADES_IMPLEMENTATION_REVISION,
+        settings: Vec::new(),
+        dependencies: vec![WorkspaceStudyDependencyState {
+            kind: WorkspaceStudyDependencyKind::CurrentChartSeries as i32,
+            streams: vec![
+                WorkspaceStudyMarketStream::Bars as i32,
+                WorkspaceStudyMarketStream::Trades as i32,
+            ],
+            ..WorkspaceStudyDependencyState::default()
+        }],
+        visible,
+        output_identifiers: vec![
+            aeris_study_sdk::BUILTIN_LARGE_TRADES_OUTPUT_IDENTIFIER.to_string(),
+        ],
+    }
+}
+
 /// The pane's durable studies. The migration chain has already materialized runtime-managed
 /// legacy indicator entries into the study graph, so restore reads it without re-deriving.
 pub(super) fn persisted_runtime_studies(

@@ -12,6 +12,46 @@ pub const MAXIMUM_FOOTPRINT_LEVELS: usize = 256;
 /// Hard bound on distinct price bins retained in one volume profile.
 pub const MAXIMUM_PROFILE_BINS: usize = 512;
 
+/// Why an order-flow aggregation was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OrderFlowError {
+    /// The footprint tick size was zero or negative.
+    FootprintTickSize,
+    /// The footprint would hold more than [`MAXIMUM_FOOTPRINT_LEVELS`] price levels.
+    FootprintLevelLimit,
+    /// The volume profile tick size was zero or negative.
+    ProfileTickSize,
+    /// The volume profile would hold more than [`MAXIMUM_PROFILE_BINS`] bins.
+    ProfileBinLimit,
+}
+
+impl std::fmt::Display for OrderFlowError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FootprintTickSize => formatter.write_str("footprint tick_size must be positive"),
+            Self::FootprintLevelLimit => write!(
+                formatter,
+                "footprint exceeded maximum of {MAXIMUM_FOOTPRINT_LEVELS} price levels"
+            ),
+            Self::ProfileTickSize => {
+                formatter.write_str("volume profile tick_size must be positive")
+            }
+            Self::ProfileBinLimit => write!(
+                formatter,
+                "volume profile exceeded maximum of {MAXIMUM_PROFILE_BINS} bins"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OrderFlowError {}
+
+impl From<OrderFlowError> for String {
+    fn from(error: OrderFlowError) -> Self {
+        error.to_string()
+    }
+}
+
 /// One fixed-point price level inside a [`StudyFootprintBar`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct StudyFootprintLevel {
@@ -103,7 +143,7 @@ pub fn build_footprint_from_window(
     tick_size: i64,
     start_unix_nanos: i64,
     end_unix_nanos_exclusive: i64,
-) -> Result<StudyFootprintBar, String> {
+) -> Result<StudyFootprintBar, OrderFlowError> {
     build_footprint_from_samples(
         trades.iter().filter(|t| {
             t.observed_unix_nanos >= start_unix_nanos
@@ -121,9 +161,9 @@ pub fn build_footprint_from_window(
 pub fn build_footprint_from_samples(
     samples: impl IntoIterator<Item = StudyTradeSample>,
     tick_size: i64,
-) -> Result<StudyFootprintBar, String> {
+) -> Result<StudyFootprintBar, OrderFlowError> {
     if tick_size <= 0 {
-        return Err("footprint tick_size must be positive".to_string());
+        return Err(OrderFlowError::FootprintTickSize);
     }
     let mut bar = StudyFootprintBar::default();
     for trade in samples {
@@ -132,9 +172,7 @@ pub fn build_footprint_from_samples(
         }
         let price_ticks = trade.price.div_euclid(tick_size);
         if !bar.levels.contains_key(&price_ticks) && bar.levels.len() >= MAXIMUM_FOOTPRINT_LEVELS {
-            return Err(format!(
-                "footprint exceeded maximum of {MAXIMUM_FOOTPRINT_LEVELS} price levels"
-            ));
+            return Err(OrderFlowError::FootprintLevelLimit);
         }
         let entry = bar
             .levels
@@ -182,9 +220,9 @@ pub fn build_volume_profile_from_samples(
     samples: impl IntoIterator<Item = StudyTradeSample>,
     tick_size: i64,
     value_area_percent: u8,
-) -> Result<StudyVolumeProfile, String> {
+) -> Result<StudyVolumeProfile, OrderFlowError> {
     if tick_size <= 0 {
-        return Err("volume profile tick_size must be positive".to_string());
+        return Err(OrderFlowError::ProfileTickSize);
     }
     let mut profile = StudyVolumeProfile::default();
     for trade in samples {
@@ -193,9 +231,7 @@ pub fn build_volume_profile_from_samples(
         }
         let price_ticks = trade.price.div_euclid(tick_size);
         if !profile.bins.contains_key(&price_ticks) && profile.bins.len() >= MAXIMUM_PROFILE_BINS {
-            return Err(format!(
-                "volume profile exceeded maximum of {MAXIMUM_PROFILE_BINS} bins"
-            ));
+            return Err(OrderFlowError::ProfileBinLimit);
         }
         let vol = profile.bins.entry(price_ticks).or_insert(0);
         *vol = vol.saturating_add(trade.quantity);
@@ -252,6 +288,7 @@ mod tests {
     fn trade(ts: i64, price: i64, qty: i64, side: AggressorSide) -> StudyTradeSample {
         StudyTradeSample {
             observed_unix_nanos: ts,
+            exchange_timestamp_unix_nanos: ts,
             price,
             quantity: qty,
             aggressor: side,

@@ -48,7 +48,6 @@ use aeris_hyperliquid_market_adapter::{
 use aeris_market_data::{BarPeriod, EventMetadata, MarketBar, MarketTrade, QualifiedTimestamp};
 use aeris_market_engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
-    fence::{Fenced, ProviderTag},
 };
 use aeris_market_runtime::{
     ProviderCatalogRejectionReason, ProviderCatalogSymbol, ProviderConnectionKind,
@@ -62,6 +61,7 @@ use aeris_market_runtime::{
         ProviderRuntimeSpec, QuoteCapability, ReconnectPolicy, TradeDemandPolicy,
     },
 };
+use aeris_observability::diagnostic;
 use aeris_okx_market_adapter::{
     OKX_PUBLIC_WS_URL, OkxBookApplyOutcome, OkxBookState, OkxHttpClient, OkxMarketKind, OkxWsEvent,
 };
@@ -70,10 +70,10 @@ use aeris_provider_spi::HistoryInstrument;
 
 use crate::crypto_runtime::{
     CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CryptoCatalogControl, CryptoCatalogEvent,
-    CryptoDemand, CryptoHistorySource, CryptoRealtimeControl, CryptoRealtimeEvent,
-    IDLE_CONTROL_POLL, SharedCryptoCatalogs, SharedLiquidationLedgers, build_install_instrument,
-    crypto_provider_spec, emit_data, emit_lifecycle, now_unix_nanos, publish_catalog_event,
-    reject_catalog,
+    CryptoDemand, CryptoEventSender, CryptoHistorySource, CryptoRealtimeControl,
+    CryptoRealtimeEvent, IDLE_CONTROL_POLL, SharedCryptoCatalogs, SharedLiquidationLedgers,
+    build_install_instrument, crypto_provider_spec, emit_data, emit_lifecycle, now_unix_nanos,
+    publish_catalog_event, reject_catalog,
 };
 
 pub(crate) const AGGREGATED_ACCOUNT_ID: &str = "crypto-agg-public";
@@ -99,18 +99,9 @@ const MAXIMUM_AGGREGATED_BOOK_LEVELS: usize = 2_000;
 const MAX_FRAMES_PER_POLL: usize = 256;
 const SOCKET_POLL_TIMEOUT: Duration = Duration::from_millis(1);
 const IDLE_POLL_SLEEP: Duration = Duration::from_millis(2);
-const CANDLE_EMIT_BACKPRESSURE: Duration = Duration::from_millis(250);
-const CANDLE_EMIT_POLL: Duration = Duration::from_millis(5);
-/// Maximum exchange-clock lag allowed for a trade to mutate live OHLC candlesticks.
-const MAX_LIVE_TRADE_LAG_NANOS: i64 = 3_000_000_000;
 /// Small grace window before socket subscribe time so only real-time trades (never initial WS
 /// snapshots) build live candlesticks.
 const SNAPSHOT_GRACE_NANOS: i64 = 1_500_000_000;
-/// Secondary venue ticks more than 1.5s behind the primary venue's latest exchange timestamp or
-/// diverging by more than 0.30% from a fresh primary price do not pull candle OHLC off-market.
-const PRIMARY_CLOCK_LAG_GUARD_NANOS: i64 = 1_500_000_000;
-const PRIMARY_PRICE_FRESHNESS: Duration = Duration::from_secs(5);
-const PRIMARY_OUTLIER_BPS: u128 = 30;
 const DEPTH_SNAPSHOT_CAP: usize = 1_000;
 const DEPTH_RESYNC_CHANNEL_CAP: usize = 32;
 
@@ -343,27 +334,11 @@ impl AggregatedCatalog {
     }
 }
 
-/// Venue that supplied the canonical history/forming bar seed for an aggregated symbol.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AggregatedHistoryVenue {
-    Binance,
-    Bybit,
-    Okx,
-    Coinbase,
-    Hyperliquid,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct FormingSeedEntry {
-    pub bar: MarketBar,
-    pub venue: AggregatedHistoryVenue,
-}
-
 /// Shared catalog state accessible by both history and realtime workers.
 pub(crate) type SharedAggregatedCatalog = Arc<RwLock<AggregatedCatalog>>;
 /// Shared forming-bar seeds written by covering history fetches so live trade-built
 /// candles preserve the full open/high/low/volume of a bar opened mid-period.
-pub(crate) type SharedFormingSeeds = Arc<RwLock<BTreeMap<(String, String), FormingSeedEntry>>>;
+pub(crate) type SharedFormingSeeds = Arc<RwLock<BTreeMap<(String, String), MarketBar>>>;
 const MAXIMUM_FORMING_SEEDS: usize = 128;
 
 pub(crate) fn provider_spec(
@@ -881,7 +856,6 @@ pub(crate) fn record_forming_seed(
     request: &HistoryRequest,
     installed: &HistoryInstrument,
     snapshot: &HistorySnapshot,
-    venue: AggregatedHistoryVenue,
 ) {
     if request.range.is_some() {
         return;
@@ -900,10 +874,7 @@ pub(crate) fn record_forming_seed(
         }
         guard.insert(
             (installed.provider_symbol.clone(), wire_iv.to_string()),
-            FormingSeedEntry {
-                bar: forming.bar,
-                venue,
-            },
+            forming.bar,
         );
     }
 }
@@ -919,7 +890,7 @@ pub(crate) fn fetch_aggregated_history(
     request: &HistoryRequest,
     installed: &HistoryInstrument,
     provider_gen: u64,
-) -> CryptoResult<(HistorySnapshot, AggregatedHistoryVenue)> {
+) -> CryptoResult<HistorySnapshot> {
     let agg_inst = {
         let guard = catalog
             .read()
@@ -945,7 +916,7 @@ pub(crate) fn fetch_aggregated_history(
             request.req_window(),
             &request.stop,
         ) {
-            return Ok((snap, AggregatedHistoryVenue::Binance));
+            return Ok(snap);
         }
     }
     if let Some((kind, sym)) = &agg.bybit {
@@ -959,7 +930,7 @@ pub(crate) fn fetch_aggregated_history(
             request.req_window(),
             &request.stop,
         ) {
-            return Ok((snap, AggregatedHistoryVenue::Bybit));
+            return Ok(snap);
         }
     }
     if let Some((kind, inst_id, _)) = &agg.okx {
@@ -973,7 +944,7 @@ pub(crate) fn fetch_aggregated_history(
             request.req_window(),
             &request.stop,
         ) {
-            return Ok((snap, AggregatedHistoryVenue::Okx));
+            return Ok(snap);
         }
     }
     if let Some(product_id) = &agg.coinbase {
@@ -987,7 +958,7 @@ pub(crate) fn fetch_aggregated_history(
             request.req_window(),
             &request.stop,
         ) {
-            return Ok((snap, AggregatedHistoryVenue::Coinbase));
+            return Ok(snap);
         }
     }
     if let Some(coin) = &agg.hyperliquid {
@@ -1001,7 +972,7 @@ pub(crate) fn fetch_aggregated_history(
             request.req_window(),
             &request.stop,
         ) {
-            return Ok((snap, AggregatedHistoryVenue::Hyperliquid));
+            return Ok(snap);
         }
     }
     Err(CryptoError::History(
@@ -1389,41 +1360,6 @@ fn run_catalog(
     }
 }
 
-/// Emits a candle update with short bounded backpressure so bar rollovers are never silently
-/// dropped by transient `Trades`/`Depth` bursts.
-fn emit_candle(
-    sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
-    event: CryptoRealtimeEvent,
-    wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
-) {
-    let deadline = Instant::now() + CANDLE_EMIT_BACKPRESSURE;
-    let mut pending = Fenced {
-        epoch: sink.epoch,
-        value: event,
-    };
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        match events.try_send(pending) {
-            Ok(()) => {
-                wake.notify();
-                return;
-            }
-            Err(mpsc::TrySendError::Disconnected(_)) => return,
-            Err(mpsc::TrySendError::Full(returned)) => {
-                if Instant::now() >= deadline {
-                    return;
-                }
-                pending = returned;
-                thread::sleep(CANDLE_EMIT_POLL);
-            }
-        }
-    }
-}
-
 /// Live OHLCV accumulator built directly from the aggregated trade stream so
 /// candlestick and footprint charts stay in exact sync.
 struct AggregatedLiveBar {
@@ -1622,8 +1558,6 @@ const fn days_from_civil_first_of_month(year: i64, month: i64) -> i64 {
 /// and trade-built live candles.
 struct AggregatedInstrumentState {
     meta: AggregatedInstrument,
-    primary_venue: AggregatedHistoryVenue,
-    primary_price: Option<(i64, i64, Instant)>,
     binance_book: BinanceOrderBookSync,
     binance_updated_at: Option<Instant>,
     bybit_book: BybitBookState,
@@ -1646,21 +1580,8 @@ impl AggregatedInstrumentState {
             .binance
             .as_ref()
             .map_or(BinanceMarketKind::UsdmPerp, |(k, _)| *k);
-        let primary_venue = if meta.binance.is_some() {
-            AggregatedHistoryVenue::Binance
-        } else if meta.bybit.is_some() {
-            AggregatedHistoryVenue::Bybit
-        } else if meta.okx.is_some() {
-            AggregatedHistoryVenue::Okx
-        } else if meta.coinbase.is_some() {
-            AggregatedHistoryVenue::Coinbase
-        } else {
-            AggregatedHistoryVenue::Hyperliquid
-        };
         Self {
             meta,
-            primary_venue,
-            primary_price: None,
             binance_book: BinanceOrderBookSync::new(bin_kind),
             binance_updated_at: None,
             bybit_book: BybitBookState::new(),
@@ -1704,91 +1625,35 @@ impl AggregatedInstrumentState {
             return;
         };
         for (interval, bar_state) in &mut self.live_bars {
-            if let Some(entry) = guard.get(&(self.meta.provider_symbol.clone(), interval.clone())) {
-                self.primary_venue = entry.venue;
-                bar_state.merge_seed(entry.bar);
+            if let Some(seed) = guard.get(&(self.meta.provider_symbol.clone(), interval.clone())) {
+                bar_state.merge_seed(*seed);
             }
         }
     }
 
-    fn should_accept_live_bar_trade(
-        &mut self,
-        venue: AggregatedHistoryVenue,
-        venue_connected_nanos: i64,
-        ts_nanos: i64,
-        received_nanos: i64,
-        price: i64,
-    ) -> bool {
-        // Drop initial WS subscription snapshots and stalled backlog trades (> 3s old).
-        if venue_connected_nanos > 0
-            && ts_nanos.saturating_add(SNAPSHOT_GRACE_NANOS) < venue_connected_nanos
-        {
-            return false;
-        }
-        if received_nanos.saturating_sub(ts_nanos) > MAX_LIVE_TRADE_LAG_NANOS {
-            return false;
-        }
-        let now = Instant::now();
-        if venue == self.primary_venue {
-            let should_update = self
-                .primary_price
-                .is_none_or(|(_, last_ts, _)| ts_nanos >= last_ts);
-            if should_update {
-                self.primary_price = Some((price, ts_nanos, now));
-            }
-            return true;
-        }
-        if let Some((primary_px, primary_ts, observed_at)) = self.primary_price
-            && now.saturating_duration_since(observed_at) <= PRIMARY_PRICE_FRESHNESS
-            && primary_px > 0
-        {
-            if ts_nanos.saturating_add(PRIMARY_CLOCK_LAG_GUARD_NANOS) < primary_ts {
-                return false;
-            }
-            let diff = i128::from(price).abs_diff(i128::from(primary_px));
-            let outlier_limit = u128::try_from(primary_px)
-                .unwrap_or(0)
-                .saturating_mul(PRIMARY_OUTLIER_BPS);
-            if diff.saturating_mul(10_000) > outlier_limit {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn record_trade(
         &mut self,
-        venue: AggregatedHistoryVenue,
         venue_connected_nanos: i64,
         trade: &MarketTrade,
         sink: ProviderEventSink,
-        events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+        events: &CryptoEventSender,
         wake: &ProviderCoordinatorWake,
-        stop: &Arc<AtomicBool>,
         generation: u64,
     ) {
         if self.live_bars.is_empty() {
             return;
         }
-        let received_nanos = trade.metadata.timestamps.received_unix_nanos;
         let ts_nanos = trade
             .metadata
             .timestamps
             .exchange_unix_nanos
-            .unwrap_or(received_nanos);
-        if !self.should_accept_live_bar_trade(
-            venue,
-            venue_connected_nanos,
-            ts_nanos,
-            received_nanos,
-            trade.price,
-        ) {
+            .unwrap_or(trade.metadata.timestamps.received_unix_nanos);
+        if !is_live_bar_trade(venue_connected_nanos, ts_nanos) {
             return;
         }
         for (interval, bar_state) in &mut self.live_bars {
             for bar in bar_state.on_trade(ts_nanos, trade.price, trade.quantity) {
-                emit_candle(
+                emit_data(
                     sink,
                     events,
                     CryptoRealtimeEvent::Candle(
@@ -1798,7 +1663,6 @@ impl AggregatedInstrumentState {
                         bar,
                     ),
                     wake,
-                    stop,
                 );
             }
         }
@@ -1808,9 +1672,8 @@ impl AggregatedInstrumentState {
         &mut self,
         now: Instant,
         sink: ProviderEventSink,
-        events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+        events: &CryptoEventSender,
         wake: &ProviderCoordinatorWake,
-        stop: &Arc<AtomicBool>,
         generation: u64,
     ) {
         for (interval, bar_state) in &mut self.live_bars {
@@ -1818,7 +1681,7 @@ impl AggregatedInstrumentState {
                 && now.saturating_duration_since(bar_state.last_emit) >= CANDLE_PUBLISH_INTERVAL
                 && let Some(bar) = bar_state.current
             {
-                emit_candle(
+                emit_data(
                     sink,
                     events,
                     CryptoRealtimeEvent::Candle(
@@ -1828,7 +1691,6 @@ impl AggregatedInstrumentState {
                         bar,
                     ),
                     wake,
-                    stop,
                 );
                 bar_state.dirty = false;
                 bar_state.last_emit = now;
@@ -1877,6 +1739,15 @@ impl AggregatedInstrumentState {
     }
 }
 
+/// Whether a venue trade belongs in the live candles. Only the replayed snapshot a venue sends
+/// on subscribe is excluded: covering history already holds those prints. Every other trade
+/// is a real fill on the same market kind, however late our processing or far its price moved,
+/// so neither arrival lag nor its distance from another venue's price rejects it.
+fn is_live_bar_trade(venue_connected_nanos: i64, exchange_nanos: i64) -> bool {
+    venue_connected_nanos <= 0
+        || exchange_nanos.saturating_add(SNAPSHOT_GRACE_NANOS) >= venue_connected_nanos
+}
+
 fn restamp_trade(
     mut trade: MarketTrade,
     venue_prefix: &str,
@@ -1896,7 +1767,7 @@ fn restamp_trade(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn run_realtime(
     controls: &Receiver<CryptoRealtimeControl>,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     stop: &Arc<AtomicBool>,
     ws_generation: &Arc<AtomicU64>,
     wake: &ProviderCoordinatorWake,
@@ -2033,8 +1904,26 @@ fn run_realtime(
                 && last_reconnect_attempt.elapsed() >= VENUE_RECONNECT_INTERVAL
                 && sockets.has_missing_needed(&states)
             {
+                let open_before = sockets.open_socket_count();
                 reconcile_venue_sockets(&states, stop, &mut sockets);
                 last_reconnect_attempt = Instant::now();
+                if connected && sockets.open_socket_count() > open_before {
+                    // A venue that dropped mid-session is back, but every print it made
+                    // while down is missing from the live candles and tape. Recovering then
+                    // Connected makes the runtime reseed the series from covering history,
+                    // and re-running the REST trade backfill refills the tape.
+                    backfilled_trades.clear();
+                    demand_dirty = true;
+                    for event in [
+                        CryptoRealtimeEvent::Recovering(generation),
+                        CryptoRealtimeEvent::Connected(generation),
+                    ] {
+                        if !emit_lifecycle(sink, events, event, wake, stop) {
+                            sockets.close_all();
+                            return;
+                        }
+                    }
+                }
             }
 
             if last_ping.elapsed() >= PING_INTERVAL {
@@ -2160,7 +2049,6 @@ fn run_realtime(
                             sink,
                             events,
                             wake,
-                            stop,
                             generation,
                             &mut seq,
                         );
@@ -2184,7 +2072,6 @@ fn run_realtime(
                         sink,
                         events,
                         wake,
-                        stop,
                         generation,
                         &mut seq,
                     );
@@ -2206,7 +2093,6 @@ fn run_realtime(
                         sink,
                         events,
                         wake,
-                        stop,
                         generation,
                         &mut seq,
                     );
@@ -2228,7 +2114,6 @@ fn run_realtime(
                         sink,
                         events,
                         wake,
-                        stop,
                         generation,
                         &mut seq,
                     );
@@ -2243,7 +2128,7 @@ fn run_realtime(
             let received_nanos = now_unix_nanos();
             for state in states.values_mut() {
                 state.apply_forming_seeds(shared_seeds);
-                state.flush_dirty_candles(now, sink, events, wake, stop, generation);
+                state.flush_dirty_candles(now, sink, events, wake, generation);
                 if !state.book_dirty
                     || now.saturating_duration_since(state.last_book_publish)
                         < BOOK_PUBLISH_INTERVAL
@@ -2435,6 +2320,22 @@ struct VenueSockets {
 }
 
 impl VenueSockets {
+    fn open_socket_count(&self) -> usize {
+        [
+            self.bin_fut_market.is_some(),
+            self.bin_fut_public.is_some(),
+            self.bin_spot.is_some(),
+            self.byb_lin.is_some(),
+            self.byb_spot.is_some(),
+            self.okx.is_some(),
+            self.coinbase.is_some(),
+            self.hl.is_some(),
+        ]
+        .into_iter()
+        .filter(|open| *open)
+        .count()
+    }
+
     const fn has_any_socket(&self) -> bool {
         self.bin_fut_market.is_some()
             || self.bin_fut_public.is_some()
@@ -2553,10 +2454,14 @@ fn schedule_background_rest_sync(
     let mut trade_jobs = Vec::new();
     let binance_connected = sockets.bin_fut_market.is_some() || sockets.bin_spot.is_some();
     let coinbase_connected = sockets.coinbase.is_some();
+    // Marks made by this pass, cleared again if its worker cannot start.
+    let mut marked_trades = Vec::new();
+    let mut marked_okx_liqs = Vec::new();
     for inst in &demand.trades {
         if !backfilled_trades.insert(inst.provider_symbol.clone()) {
             continue;
         }
+        marked_trades.push(inst.provider_symbol.clone());
         if let Some(state) = states.get(&inst.provider_symbol) {
             trade_jobs.push(TradeBackfillJob {
                 provider_symbol: inst.provider_symbol.clone(),
@@ -2570,9 +2475,11 @@ fn schedule_background_rest_sync(
     let mut okx_liq_jobs = Vec::new();
     if sockets.okx.is_some() {
         for (key, state) in states {
-            if backfilled_okx_liqs.insert(key.clone())
-                && let Some((OkxMarketKind::Swap, inst_id, ct)) = &state.meta.okx
-            {
+            if !backfilled_okx_liqs.insert(key.clone()) {
+                continue;
+            }
+            marked_okx_liqs.push(key.clone());
+            if let Some((OkxMarketKind::Swap, inst_id, ct)) = &state.meta.okx {
                 okx_liq_jobs.push((
                     inst_id.clone(),
                     aeris_okx_market_adapter::liquidations::ct_val_scale(*ct),
@@ -2588,7 +2495,7 @@ fn schedule_background_rest_sync(
     let tx = backfill_tx.clone();
     let liq_ledgers = Arc::clone(shared_liquidations);
     let stop_flag = Arc::clone(stop);
-    let _ = thread::Builder::new()
+    let spawned = thread::Builder::new()
         .name("aeris-crypto-agg-backfill".to_string())
         .spawn(move || {
             run_background_rest_sync(
@@ -2602,6 +2509,16 @@ fn schedule_background_rest_sync(
                 &stop_flag,
             );
         });
+    if let Err(error) = spawned {
+        // Unmark this pass so the next demand pass schedules the backfill again.
+        diagnostic!("Aeris aggregated history backfill could not start: {error}");
+        for symbol in &marked_trades {
+            backfilled_trades.remove(symbol);
+        }
+        for key in &marked_okx_liqs {
+            backfilled_okx_liqs.remove(key);
+        }
+    }
 }
 
 struct TradeBackfillJob {
@@ -3257,7 +3174,8 @@ fn spawn_binance_depth_resync(
     }
     let tx = depth_tx.clone();
     let stop_flag = Arc::clone(stop);
-    let _ = thread::Builder::new()
+    let inflight_key = (kind, sym.clone());
+    let spawned = thread::Builder::new()
         .name("aeris-crypto-agg-depth".to_string())
         .spawn(move || {
             let mut http = BinanceHttpClient::default();
@@ -3273,8 +3191,15 @@ fn spawn_binance_depth_resync(
                     &stop_flag,
                 )
                 .ok();
-            let _ = tx.send((kind, sym, snap));
+            if tx.send((kind, sym, snap)).is_err() {
+                diagnostic!("Aeris aggregated depth snapshot arrived after its feed stopped");
+            }
         });
+    if let Err(error) = spawned {
+        // Clear the in-flight mark so the next depth gap retries the snapshot.
+        diagnostic!("Aeris aggregated depth resync could not start: {error}");
+        inflight.remove(&inflight_key);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3292,7 +3217,7 @@ fn poll_binance_agg(
     liquidation_ledger: &LiquidationLedger,
     dedup: &mut TradeDedupRing<String>,
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
     stop: &Arc<AtomicBool>,
     generation: u64,
@@ -3325,13 +3250,11 @@ fn poll_binance_agg(
                                 *seq,
                             );
                             state.record_trade(
-                                AggregatedHistoryVenue::Binance,
                                 connected_nanos,
                                 &stamped,
                                 sink,
                                 events,
                                 wake,
-                                stop,
                                 generation,
                             );
                             emit_data(
@@ -3391,9 +3314,8 @@ fn poll_bybit_agg(
     liquidation_ledger: &LiquidationLedger,
     dedup: &mut TradeDedupRing<String>,
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
     generation: u64,
     seq: &mut u64,
 ) {
@@ -3428,16 +3350,7 @@ fn poll_bybit_agg(
                     .collect();
                 if !fresh.is_empty() {
                     for trade in &fresh {
-                        state.record_trade(
-                            AggregatedHistoryVenue::Bybit,
-                            connected_nanos,
-                            trade,
-                            sink,
-                            events,
-                            wake,
-                            stop,
-                            generation,
-                        );
+                        state.record_trade(connected_nanos, trade, sink, events, wake, generation);
                     }
                     emit_data(
                         sink,
@@ -3486,9 +3399,8 @@ fn poll_okx_agg(
     liquidation_ledger: &LiquidationLedger,
     dedup: &mut TradeDedupRing<String>,
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
     generation: u64,
     seq: &mut u64,
 ) {
@@ -3525,16 +3437,7 @@ fn poll_okx_agg(
                     .collect();
                 if !fresh.is_empty() {
                     for trade in &fresh {
-                        state.record_trade(
-                            AggregatedHistoryVenue::Okx,
-                            connected_nanos,
-                            trade,
-                            sink,
-                            events,
-                            wake,
-                            stop,
-                            generation,
-                        );
+                        state.record_trade(connected_nanos, trade, sink, events, wake, generation);
                     }
                     emit_data(
                         sink,
@@ -3599,9 +3502,8 @@ fn poll_coinbase_agg(
     states: &mut BTreeMap<String, AggregatedInstrumentState>,
     dedup: &mut TradeDedupRing<String>,
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
     generation: u64,
     seq: &mut u64,
 ) {
@@ -3647,16 +3549,7 @@ fn poll_coinbase_agg(
                     .find(|s| s.meta.coinbase.as_deref() == Some(product_id.as_str()))
                 {
                     for trade in &fresh {
-                        state.record_trade(
-                            AggregatedHistoryVenue::Coinbase,
-                            connected_nanos,
-                            trade,
-                            sink,
-                            events,
-                            wake,
-                            stop,
-                            generation,
-                        );
+                        state.record_trade(connected_nanos, trade, sink, events, wake, generation);
                     }
                     emit_data(
                         sink,
@@ -3706,9 +3599,8 @@ fn poll_hl_agg(
     states: &mut BTreeMap<String, AggregatedInstrumentState>,
     dedup: &mut TradeDedupRing<String>,
     sink: ProviderEventSink,
-    events: &SyncSender<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+    events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
     generation: u64,
     seq: &mut u64,
 ) {
@@ -3748,13 +3640,11 @@ fn poll_hl_agg(
                     if !fresh.is_empty() {
                         for trade in &fresh {
                             state.record_trade(
-                                AggregatedHistoryVenue::Hyperliquid,
                                 connected_nanos,
                                 trade,
                                 sink,
                                 events,
                                 wake,
-                                stop,
                                 generation,
                             );
                         }
@@ -3899,7 +3789,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregated_live_bar_keeps_monotonic_close_and_filters_snapshots_and_outliers() {
+    fn aggregated_live_bar_keeps_monotonic_close_and_every_real_venue_trade() {
         let period = BarPeriod::time(60).unwrap();
         let mut live = AggregatedLiveBar::new(period);
         let t0 = 60_000_000_000_i64;
@@ -3911,64 +3801,30 @@ mod tests {
         assert_eq!(cur.close, 120);
         assert_eq!(cur.volume, 9);
 
-        let key = CanonicalCryptoKey::new("BTC", "USDC", CryptoMarketKind::Spot);
-        let mut state = AggregatedInstrumentState::new(AggregatedInstrument {
-            provider_symbol: key.to_string(),
-            instrument_id: key.aggregated_instrument_id(),
-            display_symbol: key.display_symbol(),
-            key,
-            price_decimals: 2,
-            quantity_decimals: 8,
-            tick_size_fixed: 1_000_000,
-            combined_volume_24h: 1_000_000,
-            binance: Some((BinanceMarketKind::Spot, "BTCUSDC".to_string())),
-            bybit: None,
-            okx: None,
-            coinbase: Some("BTC-USD".to_string()),
-            hyperliquid: None,
-        });
         let connected = 1_000_000_000_000_i64;
-        let now_ts = connected + 5_000_000_000;
-        // Primary trade establishes fresh anchor price.
-        assert!(state.should_accept_live_bar_trade(
-            AggregatedHistoryVenue::Binance,
-            connected,
-            now_ts,
-            now_ts + 20_000_000,
-            100_000,
-        ));
-        // Initial WS snapshot from before connection is rejected.
-        assert!(!state.should_accept_live_bar_trade(
-            AggregatedHistoryVenue::Coinbase,
-            connected,
-            connected - 5_000_000_000,
-            now_ts + 30_000_000,
-            99_000,
-        ));
-        // Delayed backlog trade (>3s lag) is rejected.
-        assert!(!state.should_accept_live_bar_trade(
-            AggregatedHistoryVenue::Coinbase,
-            connected,
-            now_ts - 4_000_000_000,
-            now_ts + 40_000_000,
-            100_000,
-        ));
-        // Secondary venue price >0.30% off fresh primary price is rejected.
-        assert!(!state.should_accept_live_bar_trade(
-            AggregatedHistoryVenue::Coinbase,
-            connected,
-            now_ts,
-            now_ts + 40_000_000,
-            99_500,
-        ));
-        // Normal aligned secondary venue trade passes.
-        assert!(state.should_accept_live_bar_trade(
-            AggregatedHistoryVenue::Coinbase,
-            connected,
-            now_ts,
-            now_ts + 40_000_000,
-            100_100,
-        ));
+        // The replayed subscribe snapshot from before the connection stays out of the candles.
+        assert!(!is_live_bar_trade(connected, connected - 5_000_000_000));
+        assert!(is_live_bar_trade(connected, connected - 1_000_000_000));
+        assert!(is_live_bar_trade(0, 1));
+
+        // A volatility burst: prints our socket thread reads seconds late, on a venue moving
+        // 1.5% away from another, are real fills and all of them shape the candle.
+        let burst_open = connected + 60_000_000_000;
+        let mut burst = AggregatedLiveBar::new(period);
+        let prints = [
+            (burst_open + 1_000_000_000, 100_000, 5),
+            (burst_open + 2_000_000_000, 101_500, 7),
+            (burst_open + 3_000_000_000, 99_000, 11),
+        ];
+        for (exchange_nanos, price, quantity) in prints {
+            assert!(is_live_bar_trade(connected, exchange_nanos));
+            burst.on_trade(exchange_nanos, price, quantity);
+        }
+        let bar = burst.current.expect("burst bar");
+        assert_eq!(
+            (bar.open, bar.high, bar.low, bar.close, bar.volume),
+            (100_000, 101_500, 99_000, 99_000, 23)
+        );
     }
 
     #[test]

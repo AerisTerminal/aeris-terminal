@@ -535,6 +535,7 @@ mod tests {
                 plan: "No plan",
                 session: Some(session),
                 detail: String::new(),
+                account_id: String::new(),
                 display_name: String::new(),
                 email: String::new(),
                 avatar: None,

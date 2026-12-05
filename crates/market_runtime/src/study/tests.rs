@@ -3751,6 +3751,7 @@ fn execution_meta_chart_context_and_intrabar_state_track_live_updates() {
             visible_start_unix_nanos: Some(1_700_000_000_000_000_000),
             visible_end_unix_nanos: Some(1_700_000_120_000_000_000),
             visible_bar_count: Some(10),
+            ..Default::default()
         },
     );
     assert_eq!(notified, vec![study_id]);
@@ -4744,5 +4745,315 @@ fn throttled_cadence_schedules_and_flushes_trailing_update() {
     assert_eq!(
         runtime.output_series(study_id.output(0)).unwrap().values()[2],
         Some(10_999.0)
+    );
+}
+
+fn reason_value(reason: StudyUpdateReason) -> f64 {
+    f64::from(reason as u8)
+}
+
+/// A probe that writes its update reason, its dirty start and a counter of its intrabar
+/// state (scaled by `mult`) to three outputs, so a test can see which state survived.
+fn state_probe_registration(
+    key: BarSeriesKey,
+    digest: [u8; 32],
+    mult: f64,
+) -> NativeStudyRegistration {
+    NativeStudyRegistration {
+        definition: definition(
+            "sdk_v2_state_probe",
+            vec![market(key, StreamRequirements::BARS)],
+            3,
+            StudyInvalidationPolicy::FromFirstChanged,
+        ),
+        settings: StudySettings::default(),
+        program: NativeStudyProgram::dynamic(Arc::new(move |ctx| {
+            let meta = ctx.meta();
+            let reason = reason_value(meta.update_reason);
+            let dirty = f64::from(u32::try_from(meta.dirty_from).expect("small test range"));
+            let n = ctx.timestamps().len();
+            let dirty_start = ctx.dirty_range().start;
+            let st = ctx.intrabar_state_mut::<u32>().expect("intrabar state");
+            if meta.update_reason == StudyUpdateReason::Full {
+                *st = 0;
+            }
+            *st = st.saturating_add(1);
+            let acc = f64::from(*st) * mult;
+            if meta.update_reason == StudyUpdateReason::Viewport {
+                let last = n - 1;
+                ctx.output(2).expect("o2").set(last, Some(acc))?;
+            } else {
+                for row in dirty_start..n {
+                    ctx.output(0).expect("o0").set(row, Some(reason))?;
+                    ctx.output(1).expect("o1").set(row, Some(dirty))?;
+                    ctx.output(2).expect("o2").set(row, Some(acc))?;
+                }
+            }
+            Ok(())
+        }))
+        .with_intrabar_state(|_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>())))
+        .with_chart_context()
+        .with_program_digest(digest),
+    }
+}
+
+const STATE_PROBE_DIGEST_V1: [u8; 32] = [7_u8; 32];
+const STATE_PROBE_DIGEST_V2: [u8; 32] = [9_u8; 32];
+
+/// A state probe on two BTCUSDT bars after its initial full run (state counter 1).
+struct StateProbeFixture {
+    runtime: StudyRuntime,
+    engine: MarketEngine,
+    owner: ConsumerId,
+    source: BarSeriesKey,
+    generation: ProviderGeneration,
+    study_id: StudyInstanceId,
+}
+
+fn state_probe_after_full_run() -> StateProbeFixture {
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(4);
+    let owner = ConsumerId(NonZeroU64::MIN);
+    let source = series("BTCUSDT");
+    let generation = ProviderGeneration(NonZeroU64::MIN);
+    engine
+        .install_history(
+            generation,
+            &source,
+            1,
+            3,
+            vec![bar(1, 0, 10_000), bar(2, 60, 10_100)],
+        )
+        .expect("history installs");
+    let study_id = runtime
+        .register_native_for_consumer(
+            owner,
+            state_probe_registration(source.clone(), STATE_PROBE_DIGEST_V1, 1.0),
+        )
+        .expect("register");
+    runtime
+        .reconcile_market_leases(&mut engine)
+        .expect("leases");
+
+    // Initial load => Full, dirty_from = 0, acc = 1.
+    assert!(runtime.execute_ready(&engine, study_id).expect("full run"));
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values(),
+        &[Some(0.0), Some(0.0)]
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values(),
+        &[Some(0.0), Some(0.0)]
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(2)).unwrap().values(),
+        &[Some(1.0), Some(1.0)]
+    );
+    StateProbeFixture {
+        runtime,
+        engine,
+        owner,
+        source,
+        generation,
+        study_id,
+    }
+}
+
+#[test]
+fn update_reason_dirty_from_and_viewport_state_preservation_work() {
+    let StateProbeFixture {
+        mut runtime,
+        mut engine,
+        owner,
+        source,
+        generation: gen1,
+        study_id,
+    } = state_probe_after_full_run();
+
+    // 2. Live tick on new forming bar 3 => BarClose (new bar opened), state increments -> acc = 2.
+    let b3 = bar(3, 120, 10_200);
+    let ts3 = b3.exchange_timestamp_unix_nanos;
+    engine
+        .install_realtime_tail(gen1, &source, 1, 3, b3, true)
+        .expect("bar 3");
+    assert_eq!(
+        runtime
+            .execute_live_market_change(&engine, &source, ts3)
+            .unwrap(),
+        vec![study_id]
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        Some(reason_value(StudyUpdateReason::BarClose))
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values()[2],
+        Some(2.0)
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(2)).unwrap().values()[2],
+        Some(2.0)
+    );
+
+    // 3. Subsequent tick on same forming bar 3 => Tick, state increments -> acc = 3.
+    let b3_tick = MarketBar {
+        close: 10_250,
+        high: 10_250,
+        ..b3
+    };
+    engine
+        .install_realtime_tail(gen1, &source, 1, 3, b3_tick, true)
+        .expect("bar 3 tick");
+    assert_eq!(
+        runtime
+            .execute_live_market_change(&engine, &source, ts3)
+            .unwrap(),
+        vec![study_id]
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        Some(reason_value(StudyUpdateReason::Tick))
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values()[2],
+        Some(2.0)
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(2)).unwrap().values()[2],
+        Some(3.0)
+    );
+
+    // 4. Viewport/Theme change => Viewport, dirty_from = 3 (len), state persists -> acc = 4, historical outputs preserved!
+    let notified = runtime.set_chart_context(
+        owner,
+        StudyChartContext {
+            visible_start_unix_nanos: Some(0),
+            visible_end_unix_nanos: Some(1_000_000_000_000_000_000),
+            visible_bar_count: Some(3),
+            viewport: Some(StudyViewportGeometry {
+                pane_width_px: 900.0,
+                pane_height_px: 450.0,
+                dpr: 2.0,
+                price_min: 95.0,
+                price_max: 110.0,
+                is_log_scale: true,
+                bar_spacing_px: 8.0,
+                ..Default::default()
+            }),
+            theme: Some(StudyThemePalette {
+                is_dark: false,
+                ..Default::default()
+            }),
+        },
+    );
+    assert_eq!(notified, vec![study_id]);
+    let mut no_live = |_: &StudyMarketInput| None;
+    let vp_exec = runtime
+        .execute_viewport_change_subtree_with_live(&engine, study_id, &mut no_live)
+        .expect("viewport exec");
+    assert_eq!(vp_exec, vec![study_id]);
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[0],
+        Some(0.0)
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(2)).unwrap().values()[2],
+        Some(4.0)
+    );
+}
+
+#[test]
+fn input_reinitialization_preserves_state_and_recompile_or_symbol_change_resets_it() {
+    let StateProbeFixture {
+        mut runtime,
+        mut engine,
+        owner,
+        source,
+        generation: gen1,
+        study_id,
+    } = state_probe_after_full_run();
+    let other_source = series("ETHUSDT");
+
+    // 1. @input change with same digest and series => Input (1), persistent state preserved
+    // -> the counter continues from 1 to 2, acc = 2 * 10 = 20.
+    runtime
+        .reinitialize_native_for_consumer(
+            owner,
+            study_id,
+            state_probe_registration(source.clone(), STATE_PROBE_DIGEST_V1, 10.0),
+        )
+        .expect("input reinit");
+    assert!(
+        runtime
+            .execute_ready(&engine, study_id)
+            .expect("input exec")
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[0],
+        Some(reason_value(StudyUpdateReason::Input))
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(1)).unwrap().values()[0],
+        Some(0.0)
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(2)).unwrap().values()[0],
+        Some(20.0)
+    );
+
+    // 2. Recompile (different program_digest) => Full (0), state resets cleanly -> acc = 1 * 10 = 10!
+    runtime
+        .reinitialize_native_for_consumer(
+            owner,
+            study_id,
+            state_probe_registration(source, STATE_PROBE_DIGEST_V2, 10.0),
+        )
+        .expect("recompile reinit");
+    assert!(
+        runtime
+            .execute_ready(&engine, study_id)
+            .expect("recompile exec")
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[0],
+        Some(reason_value(StudyUpdateReason::Full))
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(2)).unwrap().values()[0],
+        Some(10.0)
+    );
+
+    // 3. Symbol change (different dependency key even with same digest) => Full (0), state resets!
+    engine
+        .install_history(
+            gen1,
+            &other_source,
+            1,
+            3,
+            vec![bar(1, 0, 20_000), bar(2, 60, 20_100)],
+        )
+        .expect("other history");
+    runtime
+        .reinitialize_native_for_consumer(
+            owner,
+            study_id,
+            state_probe_registration(other_source, STATE_PROBE_DIGEST_V2, 3.0),
+        )
+        .expect("symbol reinit");
+    runtime
+        .reconcile_market_leases(&mut engine)
+        .expect("other leases");
+    assert!(
+        runtime
+            .execute_ready(&engine, study_id)
+            .expect("symbol exec")
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(0)).unwrap().values()[0],
+        Some(reason_value(StudyUpdateReason::Full))
+    );
+    assert_eq!(
+        runtime.output_series(study_id.output(2)).unwrap().values()[0],
+        Some(3.0)
     );
 }

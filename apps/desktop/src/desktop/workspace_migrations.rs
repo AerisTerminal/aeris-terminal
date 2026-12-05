@@ -267,6 +267,7 @@ fn migrate_2_to_3(workspace: &mut WorkspaceState) {
             canonicalize_chart_appearance(appearance);
         }
         materialize_legacy_indicators(chart);
+        materialize_legacy_big_trades(chart);
     }
     for template in &mut workspace.chart_settings_templates {
         if let Some(appearance) = template.appearance.as_mut() {
@@ -528,6 +529,96 @@ fn materialize_legacy_indicators(chart: &mut WorkspaceChartState) {
         });
     }
     chart.indicators = retained;
+}
+
+/// Migrates any legacy `order_flow.big_trades` state into a `builtin.large_trades` study
+/// if no `builtin.large_trades` study already exists on the chart.
+fn materialize_legacy_big_trades(chart: &mut WorkspaceChartState) {
+    let Some(big_trades) = chart
+        .order_flow
+        .as_mut()
+        .and_then(|of| of.big_trades.take())
+    else {
+        return;
+    };
+    if chart
+        .studies
+        .iter()
+        .any(|s| s.identifier == aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER)
+    {
+        return;
+    }
+    let last_local_id = chart
+        .studies
+        .iter()
+        .map(|study| study.local_id)
+        .max()
+        .unwrap_or(0);
+    let Some(local_id) = last_local_id.checked_add(1) else {
+        return;
+    };
+    let mut study =
+        super::workspace_surface::default_large_trades_runtime_study(local_id, !big_trades.hidden);
+    let choice = |id: &str, value: &str| aeris_contracts::WorkspaceStudySettingState {
+        identifier: id.to_string(),
+        value: Some(
+            aeris_contracts::workspace_study_setting_state::Value::Choice(value.to_string()),
+        ),
+    };
+    let (filter_mode, intensity) = match big_trades.filter {
+        0 => ("adaptive", "conservative"),
+        2 => ("adaptive", "aggressive"),
+        3 => ("fixed", "normal"),
+        _ => ("adaptive", "normal"),
+    };
+    study.settings.push(choice(
+        aeris_study_sdk::large_trades::LARGE_TRADES_FILTER_MODE_SETTING,
+        filter_mode,
+    ));
+    study.settings.push(choice(
+        aeris_study_sdk::large_trades::LARGE_TRADES_INTENSITY_SETTING,
+        intensity,
+    ));
+    let minimum_volume = f64::from_bits(big_trades.minimum_volume_bits);
+    // A volume the mantissa cannot hold keeps the study's default minimum.
+    if filter_mode == "fixed"
+        && minimum_volume.is_finite()
+        && minimum_volume > 0.0
+        && let Ok(mantissa) =
+            aeris_market_data::parse_decimal_to_fixed(&format!("{minimum_volume:.4}"), 4)
+    {
+        study
+            .settings
+            .push(aeris_contracts::WorkspaceStudySettingState {
+                identifier: aeris_study_sdk::large_trades::LARGE_TRADES_MIN_VOLUME_SETTING
+                    .to_string(),
+                value: Some(
+                    aeris_contracts::workspace_study_setting_state::Value::Decimal(
+                        aeris_contracts::WorkspaceStudyDecimalState { mantissa, scale: 4 },
+                    ),
+                ),
+            });
+    }
+    let size_scale = match big_trades.size {
+        0 => "small",
+        2 => "large",
+        _ => "medium",
+    };
+    study.settings.push(choice(
+        aeris_study_sdk::large_trades::LARGE_TRADES_SIZE_SCALE_SETTING,
+        size_scale,
+    ));
+    study
+        .settings
+        .push(aeris_contracts::WorkspaceStudySettingState {
+            identifier: aeris_study_sdk::large_trades::LARGE_TRADES_SHOW_VOLUME_SETTING.to_string(),
+            value: Some(
+                aeris_contracts::workspace_study_setting_state::Value::Boolean(
+                    big_trades.show_volume,
+                ),
+            ),
+        });
+    chart.studies.push(study);
 }
 
 #[cfg(test)]

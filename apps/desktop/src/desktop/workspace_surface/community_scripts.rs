@@ -5,16 +5,16 @@ use crate::desktop::{
     Context, Duration, PaneNoticeEvent, StudyInstanceId, WorkspaceSurface, notification_center,
     study_editor_store,
 };
+use aeris_observability::diagnostic;
 
 impl WorkspaceSurface {
-    /// Fetches public community scripts and (when signed in) the user's own cloud scripts
-    /// off the GPUI thread, plus refreshes installed cloud script update badges.
+    /// Fetches public community scripts off the GPUI thread, plus refreshes installed cloud
+    /// script update badges. The user's own published scripts are listed by the Study Editor.
     pub(in crate::desktop) fn refresh_community_scripts(&mut self, cx: &mut Context<Self>) {
         if self.community_scripts_loading {
             return;
         }
         let client = self.lifecycle.community_scripts().clone();
-        let signed_in = self.lifecycle.account_service().is_authenticated();
         let data_root = aeris_platform_runtime::active_data_root()
             .ok()
             .map(|r| r.path().to_path_buf());
@@ -27,36 +27,37 @@ impl WorkspaceSurface {
                 .background_executor()
                 .spawn(async move {
                     let public_res = client.list_public("", None, 50);
-                    let mine_res = if signed_in {
-                        client.list_mine().unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
                     if let Some(root_path) = data_root {
                         let store = study_editor_store::StudyProjectStore::new(&root_path);
                         let installed = store.list_installed_cloud_versions();
                         if !installed.is_empty() {
                             let items: Vec<_> =
                                 installed.into_iter().map(|(_, item)| item).collect();
-                            if let Ok(updates) = client.check_updates(&items) {
-                                let _ = store.record_available_updates(&updates);
+                            // The returned pairs refresh chart badges; this pass only
+                            // records the newer versions for the catalog it loads.
+                            match client.check_updates(&items) {
+                                Ok(updates) => {
+                                    store.record_available_updates(&updates);
+                                }
+                                Err(error) => diagnostic!(
+                                    "Aeris could not check cloud scripts for updates: {error}"
+                                ),
                             }
                         }
                     }
-                    public_res.map(|public| (public, mine_res))
+                    public_res
                 })
                 .await;
 
             drop(surface.update(cx, |app, app_cx| {
                 app.community_scripts_loading = false;
                 match outcome {
-                    Ok((public, mine)) => {
+                    Ok(public) => {
                         app.cached_community_scripts = public;
-                        app.cached_my_cloud_scripts = mine;
                         app.community_scripts_error = None;
                     }
                     Err(error) => {
-                        app.community_scripts_error = Some(error);
+                        app.community_scripts_error = Some(error.to_string());
                     }
                 }
                 Self::refresh_user_scripts_cache(app_cx);
@@ -163,7 +164,9 @@ impl WorkspaceSurface {
                     ) {
                         return Ok::<_, String>(Err(toolchain));
                     }
-                    let bundle = client.fetch_version(&script_id, version, is_private)?;
+                    let bundle = client
+                        .fetch_version(&script_id, version, is_private)
+                        .map_err(|error| error.to_string())?;
                     if bundle.sdk_compatibility_epoch > aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH
                     {
                         return Err(format!(
@@ -183,7 +186,7 @@ impl WorkspaceSurface {
                             diags.len()
                         )
                     })?;
-                    let project = store.install_or_update_cloud_bundle(None, &bundle, &artifact)?;
+                    let project = store.save_cloud_bundle(None, &bundle, Some(&artifact))?;
                     let spec =
                         study_editor_store::parse_study_source_spec(&bundle.source, &bundle.name);
                     Ok(Ok((project, Box::new(spec), artifact.compiled)))
@@ -349,7 +352,9 @@ impl WorkspaceSurface {
                     ) {
                         return Ok::<_, String>(Err(toolchain));
                     }
-                    let bundle = client.fetch_version(&cloud_id, target_version, is_private)?;
+                    let bundle = client
+                        .fetch_version(&cloud_id, target_version, is_private)
+                        .map_err(|error| error.to_string())?;
                     if bundle.sdk_compatibility_epoch > aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH
                     {
                         return Err(format!(
@@ -370,11 +375,8 @@ impl WorkspaceSurface {
                             installed_version
                         )
                     })?;
-                    let project = store.install_or_update_cloud_bundle(
-                        Some(&identifier),
-                        &bundle,
-                        &artifact,
-                    )?;
+                    let project =
+                        store.save_cloud_bundle(Some(&identifier), &bundle, Some(&artifact))?;
                     let spec =
                         study_editor_store::parse_study_source_spec(&bundle.source, &bundle.name);
                     Ok(Ok((project, Box::new(spec), artifact.compiled)))

@@ -65,16 +65,107 @@ impl StudyPoint {
         }
     }
 
-    fn validate_with_anchor(self, anchor: StudyHorizontalAnchor) -> Result<(), String> {
+    fn validate_with_anchor(self, anchor: StudyHorizontalAnchor) -> Result<(), StudySceneError> {
         if !self.price.is_finite() {
-            return Err("study scene point price must be finite".to_string());
+            return Err(StudySceneError::NonFinitePrice);
         }
         if !matches!(anchor, StudyHorizontalAnchor::Time)
             && self.timestamp_unix_nanos.saturating_abs() > MAXIMUM_STUDY_EDGE_MILLIPX
         {
-            return Err("study scene edge-anchored x offset out of bounds".to_string());
+            return Err(StudySceneError::EdgeOffsetOutOfBounds);
         }
         Ok(())
+    }
+}
+
+/// The scene object whose text exceeded [`MAXIMUM_STUDY_SCENE_TEXT_BYTES`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StudySceneText {
+    Box,
+    Label,
+    Circle,
+    TableCell,
+}
+
+/// Why a study scene refused an object or edit; `Display` gives the study-facing message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StudySceneError {
+    NonFinitePrice,
+    EdgeOffsetOutOfBounds,
+    InvalidCircleGeometry,
+    TextTooLong(StudySceneText),
+    ObjectLimit,
+    TableLimit,
+    IdentityExhausted,
+    PolylinePointCount,
+    LineFillNeedsTwoLines,
+    LineFillTargetsNotLines,
+    EmptyTable,
+    TableCellLimit,
+    TableCellOutOfBounds,
+    UnknownObject,
+    NotATable,
+}
+
+impl std::fmt::Display for StudySceneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFinitePrice => f.write_str("study scene point price must be finite"),
+            Self::EdgeOffsetOutOfBounds => {
+                f.write_str("study scene edge-anchored x offset out of bounds")
+            }
+            Self::InvalidCircleGeometry => {
+                f.write_str("study circle geometry must be finite and within bounds")
+            }
+            Self::TextTooLong(owner) => {
+                let owner = match owner {
+                    StudySceneText::Box => "box",
+                    StudySceneText::Label => "label",
+                    StudySceneText::Circle => "circle",
+                    StudySceneText::TableCell => "table cell",
+                };
+                write!(
+                    f,
+                    "study {owner} text exceeds {MAXIMUM_STUDY_SCENE_TEXT_BYTES} bytes"
+                )
+            }
+            Self::ObjectLimit => write!(
+                f,
+                "study scene object count exceeds {MAXIMUM_STUDY_SCENE_OBJECTS}"
+            ),
+            Self::TableLimit => write!(
+                f,
+                "study scene table count exceeds {MAXIMUM_STUDY_SCENE_TABLES}"
+            ),
+            Self::IdentityExhausted => f.write_str("study scene object id exhausted"),
+            Self::PolylinePointCount => write!(
+                f,
+                "study polyline point count must be in 2..={MAXIMUM_STUDY_POLYLINE_POINTS}"
+            ),
+            Self::LineFillNeedsTwoLines => {
+                f.write_str("study line fill requires two distinct lines")
+            }
+            Self::LineFillTargetsNotLines => {
+                f.write_str("study line fill references non-existent or non-line objects")
+            }
+            Self::EmptyTable => f.write_str("study table dimensions must be non-zero"),
+            Self::TableCellLimit => write!(
+                f,
+                "study table cell count exceeds {MAXIMUM_STUDY_TABLE_CELLS}"
+            ),
+            Self::TableCellOutOfBounds => f.write_str("study table cell coordinates out of bounds"),
+            Self::UnknownObject => f.write_str("study scene object does not exist"),
+            Self::NotATable => f.write_str("study scene target is not a table"),
+        }
+    }
+}
+
+impl std::error::Error for StudySceneError {}
+
+/// Study calculations report failures as text; a scene refusal becomes its message.
+impl From<StudySceneError> for String {
+    fn from(error: StudySceneError) -> Self {
+        error.to_string()
     }
 }
 
@@ -164,6 +255,19 @@ pub struct StudyLineObject {
     pub x_anchor: StudyHorizontalAnchor,
 }
 
+/// Text overflow policy inside a semantic box (`BoxZone`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum StudyTextOverflow {
+    /// Draw text at full box bounds without extra clipping/hiding (default, backwards compatible).
+    #[default]
+    Visible = 0,
+    /// Clip box text strictly to the box's pixel bounds.
+    Clip = 1,
+    /// Skip drawing box text when measured bounds exceed the padded box dimensions.
+    Hide = 2,
+}
+
 /// Semantic rectangular zone/box object (e.g. FVG, order block, opening range).
 #[derive(Clone, Debug, PartialEq)]
 pub struct StudyBoxObject {
@@ -179,6 +283,9 @@ pub struct StudyBoxObject {
     pub text_halign: StudyTextAlign,
     pub text_valign: StudyTextVAlign,
     pub text_size: StudyTextSize,
+    pub text_overflow: StudyTextOverflow,
+    pub text_padding_millipx: i32,
+    pub text_auto_contrast: bool,
     pub x_anchor: StudyHorizontalAnchor,
 }
 
@@ -192,6 +299,51 @@ pub struct StudyPolylineObject {
     pub fill_color: Option<StudyColor>,
     pub closed: bool,
     pub x_anchor: StudyHorizontalAnchor,
+}
+
+/// Semantic circle or circular sector anchored at `(x, price)` with pixel radius and optional offset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StudyCircleObject {
+    pub center: StudyPoint,
+    pub radius_px: f64,
+    pub dx_px: f64,
+    pub dy_px: f64,
+    pub start_angle_rad: f64,
+    pub sweep_angle_rad: f64,
+    pub fill_color: Option<StudyColor>,
+    pub border_color: Option<StudyColor>,
+    pub border_width: u8,
+    pub text: Option<String>,
+    pub text_color: Option<StudyColor>,
+    pub text_size: StudyTextSize,
+    pub x_anchor: StudyHorizontalAnchor,
+    pub text_overflow: StudyTextOverflow,
+    pub text_auto_contrast: bool,
+}
+
+impl StudyCircleObject {
+    /// Checks the anchor, finite geometry within a 256 px radius, and the text bound.
+    fn validate(&self) -> Result<(), StudySceneError> {
+        self.center.validate_with_anchor(self.x_anchor)?;
+        if !self.radius_px.is_finite()
+            || self.radius_px < 0.0
+            || self.radius_px > 256.0
+            || !self.dx_px.is_finite()
+            || !self.dy_px.is_finite()
+            || !self.start_angle_rad.is_finite()
+            || !self.sweep_angle_rad.is_finite()
+        {
+            return Err(StudySceneError::InvalidCircleGeometry);
+        }
+        if self
+            .text
+            .as_ref()
+            .is_some_and(|text| text.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES)
+        {
+            return Err(StudySceneError::TextTooLong(StudySceneText::Circle));
+        }
+        Ok(())
+    }
 }
 
 /// Semantic shaded fill connecting two line objects in the same study scene.
@@ -244,6 +396,7 @@ pub enum StudySceneObject {
     Line(StudyLineObject),
     Box(StudyBoxObject),
     Polyline(StudyPolylineObject),
+    Circle(StudyCircleObject),
     LineFill(StudyLineFillObject),
     Label(StudyLabelObject),
     Table(StudyTableObject),
@@ -300,24 +453,23 @@ impl StudySceneState {
     ///
     /// # Errors
     /// Returns an error if scene object limits, table limits, or object invariants are violated.
-    pub fn insert(&mut self, object: StudySceneObject) -> Result<StudySceneObjectId, String> {
+    pub fn insert(
+        &mut self,
+        object: StudySceneObject,
+    ) -> Result<StudySceneObjectId, StudySceneError> {
         if self.objects.len() >= MAXIMUM_STUDY_SCENE_OBJECTS {
-            return Err(format!(
-                "study scene object count exceeds {MAXIMUM_STUDY_SCENE_OBJECTS}"
-            ));
+            return Err(StudySceneError::ObjectLimit);
         }
         if matches!(object, StudySceneObject::Table(_))
             && self.table_count() >= MAXIMUM_STUDY_SCENE_TABLES
         {
-            return Err(format!(
-                "study scene table count exceeds {MAXIMUM_STUDY_SCENE_TABLES}"
-            ));
+            return Err(StudySceneError::TableLimit);
         }
         self.validate_object(&object)?;
         self.next_id = self
             .next_id
             .checked_add(1)
-            .ok_or_else(|| "study scene object id exhausted".to_string())?;
+            .ok_or(StudySceneError::IdentityExhausted)?;
         let id = StudySceneObjectId(self.next_id);
         self.objects.insert(id, object);
         Ok(id)
@@ -327,7 +479,10 @@ impl StudySceneState {
     ///
     /// # Errors
     /// Returns an error if bounds or coordinate validation fail.
-    pub fn create_line(&mut self, line: StudyLineObject) -> Result<StudySceneObjectId, String> {
+    pub fn create_line(
+        &mut self,
+        line: StudyLineObject,
+    ) -> Result<StudySceneObjectId, StudySceneError> {
         self.insert(StudySceneObject::Line(line))
     }
 
@@ -335,7 +490,10 @@ impl StudySceneState {
     ///
     /// # Errors
     /// Returns an error if bounds or coordinate/text validation fail.
-    pub fn create_box(&mut self, bx: StudyBoxObject) -> Result<StudySceneObjectId, String> {
+    pub fn create_box(
+        &mut self,
+        bx: StudyBoxObject,
+    ) -> Result<StudySceneObjectId, StudySceneError> {
         self.insert(StudySceneObject::Box(bx))
     }
 
@@ -346,7 +504,7 @@ impl StudySceneState {
     pub fn create_polyline(
         &mut self,
         polyline: StudyPolylineObject,
-    ) -> Result<StudySceneObjectId, String> {
+    ) -> Result<StudySceneObjectId, StudySceneError> {
         self.insert(StudySceneObject::Polyline(polyline))
     }
 
@@ -357,7 +515,7 @@ impl StudySceneState {
     pub fn create_line_fill(
         &mut self,
         fill: StudyLineFillObject,
-    ) -> Result<StudySceneObjectId, String> {
+    ) -> Result<StudySceneObjectId, StudySceneError> {
         self.insert(StudySceneObject::LineFill(fill))
     }
 
@@ -365,7 +523,10 @@ impl StudySceneState {
     ///
     /// # Errors
     /// Returns an error if bounds, coordinate, or text validation fail.
-    pub fn create_label(&mut self, label: StudyLabelObject) -> Result<StudySceneObjectId, String> {
+    pub fn create_label(
+        &mut self,
+        label: StudyLabelObject,
+    ) -> Result<StudySceneObjectId, StudySceneError> {
         self.insert(StudySceneObject::Label(label))
     }
 
@@ -380,7 +541,7 @@ impl StudySceneState {
         rows: u16,
         border_color: Option<StudyColor>,
         border_width: u8,
-    ) -> Result<StudySceneObjectId, String> {
+    ) -> Result<StudySceneObjectId, StudySceneError> {
         self.insert(StudySceneObject::Table(StudyTableObject {
             position,
             columns,
@@ -391,6 +552,17 @@ impl StudySceneState {
         }))
     }
 
+    /// Inserts a validated circle or circular sector object into the scene.
+    ///
+    /// # Errors
+    /// Returns an error if the circle fails validation or the object budget is exhausted.
+    pub fn create_circle(
+        &mut self,
+        circle: StudyCircleObject,
+    ) -> Result<StudySceneObjectId, StudySceneError> {
+        self.insert(StudySceneObject::Circle(circle))
+    }
+
     /// Updates an existing semantic object in place.
     ///
     /// # Errors
@@ -399,17 +571,15 @@ impl StudySceneState {
         &mut self,
         id: StudySceneObjectId,
         object: StudySceneObject,
-    ) -> Result<(), String> {
+    ) -> Result<(), StudySceneError> {
         let Some(existing) = self.objects.get(&id) else {
-            return Err("study scene object does not exist".to_string());
+            return Err(StudySceneError::UnknownObject);
         };
         if !matches!(existing, StudySceneObject::Table(_))
             && matches!(object, StudySceneObject::Table(_))
             && self.table_count() >= MAXIMUM_STUDY_SCENE_TABLES
         {
-            return Err(format!(
-                "study scene table count exceeds {MAXIMUM_STUDY_SCENE_TABLES}"
-            ));
+            return Err(StudySceneError::TableLimit);
         }
         self.validate_object(&object)?;
         self.objects.insert(id, object);
@@ -426,23 +596,19 @@ impl StudySceneState {
         col: u16,
         row: u16,
         cell: StudyTableCell,
-    ) -> Result<(), String> {
+    ) -> Result<(), StudySceneError> {
         if cell.text.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES {
-            return Err(format!(
-                "study table cell text exceeds {MAXIMUM_STUDY_SCENE_TEXT_BYTES} bytes"
-            ));
+            return Err(StudySceneError::TextTooLong(StudySceneText::TableCell));
         }
         let Some(StudySceneObject::Table(table)) = self.objects.get_mut(&table_id) else {
-            return Err("study scene target is not a table".to_string());
+            return Err(StudySceneError::NotATable);
         };
         if col >= table.columns || row >= table.rows {
-            return Err("study table cell coordinates out of bounds".to_string());
+            return Err(StudySceneError::TableCellOutOfBounds);
         }
         if !table.cells.contains_key(&(col, row)) && table.cells.len() >= MAXIMUM_STUDY_TABLE_CELLS
         {
-            return Err(format!(
-                "study table cell count exceeds {MAXIMUM_STUDY_TABLE_CELLS}"
-            ));
+            return Err(StudySceneError::TableCellLimit);
         }
         table.cells.insert((col, row), cell);
         Ok(())
@@ -490,7 +656,8 @@ impl StudySceneState {
             .count()
     }
 
-    fn validate_object(&self, object: &StudySceneObject) -> Result<(), String> {
+    fn validate_object(&self, object: &StudySceneObject) -> Result<(), StudySceneError> {
+        let text_fits = |text: &str| text.len() <= MAXIMUM_STUDY_SCENE_TEXT_BYTES;
         match object {
             StudySceneObject::Line(line) => {
                 line.start.validate_with_anchor(line.x_anchor)?;
@@ -500,22 +667,14 @@ impl StudySceneState {
             StudySceneObject::Box(bx) => {
                 bx.top_left.validate_with_anchor(bx.x_anchor)?;
                 bx.bottom_right.validate_with_anchor(bx.x_anchor)?;
-                if bx
-                    .text
-                    .as_ref()
-                    .is_some_and(|text| text.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES)
-                {
-                    return Err(format!(
-                        "study box text exceeds {MAXIMUM_STUDY_SCENE_TEXT_BYTES} bytes"
-                    ));
+                if !bx.text.as_deref().is_none_or(text_fits) {
+                    return Err(StudySceneError::TextTooLong(StudySceneText::Box));
                 }
                 Ok(())
             }
             StudySceneObject::Polyline(poly) => {
                 if poly.points.len() < 2 || poly.points.len() > MAXIMUM_STUDY_POLYLINE_POINTS {
-                    return Err(format!(
-                        "study polyline point count must be in 2..={MAXIMUM_STUDY_POLYLINE_POINTS}"
-                    ));
+                    return Err(StudySceneError::PolylinePointCount);
                 }
                 for point in &poly.points {
                     point.validate_with_anchor(poly.x_anchor)?;
@@ -524,7 +683,7 @@ impl StudySceneState {
             }
             StudySceneObject::LineFill(fill) => {
                 if fill.first_line == fill.second_line {
-                    return Err("study line fill requires two distinct lines".to_string());
+                    return Err(StudySceneError::LineFillNeedsTwoLines);
                 }
                 if !matches!(
                     self.objects.get(&fill.first_line),
@@ -533,38 +692,31 @@ impl StudySceneState {
                     self.objects.get(&fill.second_line),
                     Some(StudySceneObject::Line(_))
                 ) {
-                    return Err(
-                        "study line fill references non-existent or non-line objects".to_string(),
-                    );
+                    return Err(StudySceneError::LineFillTargetsNotLines);
                 }
                 Ok(())
             }
             StudySceneObject::Label(label) => {
                 label.point.validate_with_anchor(label.x_anchor)?;
-                if label.text.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES {
-                    return Err(format!(
-                        "study label text exceeds {MAXIMUM_STUDY_SCENE_TEXT_BYTES} bytes"
-                    ));
+                if !text_fits(&label.text) {
+                    return Err(StudySceneError::TextTooLong(StudySceneText::Label));
                 }
                 Ok(())
             }
+            StudySceneObject::Circle(circle) => circle.validate(),
             StudySceneObject::Table(table) => {
                 if table.columns == 0 || table.rows == 0 {
-                    return Err("study table dimensions must be non-zero".to_string());
+                    return Err(StudySceneError::EmptyTable);
                 }
                 if table.cells.len() > MAXIMUM_STUDY_TABLE_CELLS {
-                    return Err(format!(
-                        "study table cell count exceeds {MAXIMUM_STUDY_TABLE_CELLS}"
-                    ));
+                    return Err(StudySceneError::TableCellLimit);
                 }
                 for (&(col, row), cell) in &table.cells {
                     if col >= table.columns || row >= table.rows {
-                        return Err("study table cell coordinates out of bounds".to_string());
+                        return Err(StudySceneError::TableCellOutOfBounds);
                     }
-                    if cell.text.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES {
-                        return Err(format!(
-                            "study table cell text exceeds {MAXIMUM_STUDY_SCENE_TEXT_BYTES} bytes"
-                        ));
+                    if !text_fits(&cell.text) {
+                        return Err(StudySceneError::TextTooLong(StudySceneText::TableCell));
                     }
                 }
                 Ok(())

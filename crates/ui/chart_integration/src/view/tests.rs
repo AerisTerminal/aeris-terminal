@@ -7564,3 +7564,99 @@ fn chart_type_switches_reuse_installed_order_flow_window_and_ohlc_bars() {
     chart.clear_order_flow_trades();
     assert!(chart.needs_order_flow_tape_window());
 }
+
+#[test]
+fn viewport_geometry_and_theme_palette_track_zoom_log_scale_and_theme_switches() {
+    let mut chart = AerisChartView::new();
+    let (_, initial_prices) = price_series_values(&chart);
+    let min_p = initial_prices.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_p = initial_prices
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let span = (max_p - min_p).max(1.0);
+    chart.engine.fit_content();
+    chart
+        .engine
+        .recompute_layout_with_measure(true, |_, _| 48.0, |_, _| 48.0);
+    chart.engine.set_price_scale_visible_range_for(
+        0,
+        PriceScaleTarget::Right,
+        min_p - span * 0.1,
+        max_p + span * 0.1,
+    );
+    chart
+        .engine
+        .recompute_layout_with_measure(false, |_, _| 48.0, |_, _| 48.0);
+
+    let dark_pal = chart.theme_palette();
+    assert!(dark_pal.is_dark);
+    assert_ne!(dark_pal.bg_rgba, dark_pal.fg_rgba);
+    assert_ne!(dark_pal.bull_rgba, dark_pal.bear_rgba);
+
+    let lin_geom = chart.viewport_geometry().expect("linear geometry");
+    assert!(lin_geom.pane_width_px > 0.0);
+    assert!(lin_geom.pane_height_px > 0.0);
+    assert!(!lin_geom.is_log_scale);
+    assert!(lin_geom.price_max > lin_geom.price_min);
+    assert!(lin_geom.bar_spacing_px > 0.0);
+    let sid = chart
+        .primary_series_id_on_scale(0, PriceScaleTarget::Right)
+        .unwrap_or(0);
+    let mid_price = lin_geom.price_min.midpoint(lin_geom.price_max);
+    let engine_y = chart
+        .engine
+        .series_price_to_coordinate(sid, mid_price)
+        .expect("engine y");
+    let guest_span = lin_geom.pane_height_px - 1.0;
+    let formula_y =
+        ((lin_geom.price_max - mid_price) / (lin_geom.price_max - lin_geom.price_min)) * guest_span;
+    assert!(
+        (engine_y - formula_y).abs() < 1e-6,
+        "linear price_to_y must match engine coordinate: engine={engine_y} formula={formula_y}"
+    );
+
+    // Switch to Logarithmic price scale and check exact geometry projection.
+    chart.engine.set_price_scale_mode_for(
+        0,
+        PriceScaleTarget::Right,
+        aeris_charts_engine::PriceScaleMode::Logarithmic,
+    );
+    chart
+        .engine
+        .recompute_layout_with_measure(false, |_, _| 48.0, |_, _| 48.0);
+    let log_geom = chart.viewport_geometry().expect("log geometry");
+    assert!(log_geom.is_log_scale);
+    let to_log = |p: f64| (p.abs() + 0.0001).log10() + 4.0;
+    let mid_log_price = log_geom.price_min.midpoint(log_geom.price_max);
+    let engine_log_y = chart
+        .engine
+        .series_price_to_coordinate(sid, mid_log_price)
+        .expect("engine log y");
+    let formula_log_y = ((to_log(log_geom.price_max) - to_log(mid_log_price))
+        / (to_log(log_geom.price_max) - to_log(log_geom.price_min)))
+        * (log_geom.pane_height_px - 1.0);
+    assert!(
+        (engine_log_y - formula_log_y).abs() < 1e-6,
+        "log price_to_y must match engine coordinate: engine={engine_log_y} formula={formula_log_y}"
+    );
+
+    // Switch theme to Light and verify theme_palette flips is_dark and updates bg/fg.
+    chart.set_theme(AerisTheme::light());
+    let light_pal = chart.theme_palette();
+    assert!(!light_pal.is_dark);
+    assert_ne!(light_pal.bg_rgba, dark_pal.bg_rgba);
+
+    // Verify x_bar0_px + bar_spacing_px matches engine.time_scale coordinates.
+    assert!(light_pal.bg_rgba != 0);
+    let geom = chart.viewport_geometry().expect("geometry");
+    assert!(geom.bar_spacing_px > 0.0);
+    for idx in [0_i32, 5, 10] {
+        let engine_x = chart.engine.time_scale.index_to_coordinate(i64::from(idx));
+        let formula_x = geom.x_bar0_px + f64::from(idx) * geom.bar_spacing_px;
+        assert!(
+            (engine_x - formula_x).abs() < 1e-6,
+            "bar {idx}: engine={engine_x} formula={formula_x}"
+        );
+    }
+}

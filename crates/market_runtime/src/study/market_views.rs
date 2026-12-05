@@ -74,6 +74,7 @@ pub struct StudyMarketSeries {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StudyTradeSample {
     pub observed_unix_nanos: i64,
+    pub exchange_timestamp_unix_nanos: i64,
     pub price: i64,
     pub quantity: i64,
     pub aggressor: AggressorSide,
@@ -155,8 +156,14 @@ impl<'a> StudyTradeWindow<'a> {
 }
 
 fn study_trade_sample(trade: &RetainedMarketTrade) -> StudyTradeSample {
+    let timestamps = &trade.trade.metadata.timestamps;
+    let exchange_timestamp_unix_nanos = timestamps
+        .exchange_unix_nanos
+        .or(timestamps.provider_unix_nanos)
+        .unwrap_or(trade.observed_unix_nanos);
     StudyTradeSample {
         observed_unix_nanos: trade.observed_unix_nanos,
+        exchange_timestamp_unix_nanos,
         price: trade.trade.price,
         quantity: trade.trade.quantity,
         aggressor: trade.trade.aggressor,

@@ -382,11 +382,60 @@ impl GenerationCoalescingQueue {
     }
 }
 
+/// Whether `next` makes the still-queued `queued` redundant for the same consumer lifetime and
+/// selection: an order-book image or a study output image replaces the older image of the same
+/// output completely, and a tape reset covers every tape update queued before it. The runtime
+/// keeps the same latest-image slots; this keeps them once the bridge has moved the events into
+/// the pane's queue, so the pane never spends a frame on an image that is already stale and a
+/// slider's or new indicator's output does not wait behind them. An event carrying a recovery
+/// acknowledgement is never dropped.
+fn supersedes_market_publication(next: &PaneProjectionEvent, queued: &PaneProjectionEvent) -> bool {
+    let (
+        PaneProjectionEvent::RuntimeProjection(next),
+        PaneProjectionEvent::RuntimeProjection(queued),
+    ) = (next, queued)
+    else {
+        return false;
+    };
+    if queued.recovery_request_id.is_some() || next.event.epoch != queued.event.epoch {
+        return false;
+    }
+    match (&next.event.value, &queued.event.value) {
+        (
+            MarketRuntimeEvent::OrderBookSnapshot(next),
+            MarketRuntimeEvent::OrderBookSnapshot(queued),
+        ) => next.consumer_id == queued.consumer_id && next.generation == queued.generation,
+        (
+            MarketRuntimeEvent::StudyOutputSnapshot(next),
+            MarketRuntimeEvent::StudyOutputSnapshot(queued),
+        ) => {
+            next.consumer_id == queued.consumer_id
+                && next.generation == queued.generation
+                && next.output_id == queued.output_id
+        }
+        (
+            MarketRuntimeEvent::TradeTapeUpdate(next),
+            MarketRuntimeEvent::TradeTapeUpdate(queued),
+        ) => {
+            matches!(
+                next.operation,
+                aeris_market_runtime::MarketTradeTapeOperation::Reset { .. }
+            ) && next.consumer_id == queued.consumer_id
+                && next.generation == queued.generation
+        }
+        _ => false,
+    }
+}
+
 #[must_use]
 pub fn market_projection_channel(
     capacity: NonZeroUsize,
 ) -> (MarketProjectionSender, MarketProjectionReceiver) {
-    pane_projection_channel(capacity, is_market_publication)
+    pane_projection_channel(
+        capacity,
+        is_market_publication,
+        supersedes_market_publication,
+    )
 }
 
 /// How much of the selected market's book a pane's shown consumers need.
@@ -455,11 +504,13 @@ pub struct CatalogSelectionRequest {
     pub interval: ChartInterval,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChartViewportUpdate {
     pub start_unix_nanos: i64,
     pub end_unix_nanos: i64,
     pub selection_generation: u64,
+    pub viewport: Option<aeris_market_runtime::study::StudyViewportGeometry>,
+    pub theme: Option<aeris_market_runtime::study::StudyThemePalette>,
 }
 
 pub struct PendingUiDiagnostics {
@@ -952,12 +1003,26 @@ impl MarketDataWorker {
     /// Persists a changed chart viewport through the worker boundary without blocking.
     ///
     /// # Errors
-    /// Returns the update when the bounded command mailbox is full or disconnected.
+    /// Returns why the update was not queued: the bounded command mailbox is full or disconnected.
     pub fn try_set_chart_viewport(
         &self,
         start_unix_nanos: i64,
         end_unix_nanos: i64,
-    ) -> Result<(), TrySendError<ChartViewportUpdate>> {
+    ) -> Result<(), MarketWorkerSendError> {
+        self.try_set_chart_viewport_with_context(start_unix_nanos, end_unix_nanos, None, None)
+    }
+
+    /// Reports the visible chart range together with optional pane pixel geometry and theme palette.
+    ///
+    /// # Errors
+    /// Returns why the update was not queued: the bounded command mailbox is full or disconnected.
+    pub fn try_set_chart_viewport_with_context(
+        &self,
+        start_unix_nanos: i64,
+        end_unix_nanos: i64,
+        viewport: Option<aeris_market_runtime::study::StudyViewportGeometry>,
+        theme: Option<aeris_market_runtime::study::StudyThemePalette>,
+    ) -> Result<(), MarketWorkerSendError> {
         let selection_generation = self
             .engine_selection_sequence
             .as_ref()
@@ -966,23 +1031,18 @@ impl MarketDataWorker {
             start_unix_nanos,
             end_unix_nanos,
             selection_generation,
+            viewport,
+            theme,
         };
         let Some(commands) = self.commands.as_ref() else {
-            return Err(TrySendError::Disconnected(update));
+            return Err(MarketWorkerSendError::Disconnected);
         };
         commands
             .try_send(MarketWorkerCommand::ChartViewport(update))
             .inspect(|()| commands.notify())
             .map_err(|error| match error {
-                TrySendError::Full(MarketWorkerCommand::ChartViewport(update)) => {
-                    TrySendError::Full(update)
-                }
-                TrySendError::Disconnected(MarketWorkerCommand::ChartViewport(update)) => {
-                    TrySendError::Disconnected(update)
-                }
-                TrySendError::Full(_) | TrySendError::Disconnected(_) => {
-                    unreachable!("viewport send errors retain the viewport command")
-                }
+                TrySendError::Full(_) => MarketWorkerSendError::Full,
+                TrySendError::Disconnected(_) => MarketWorkerSendError::Disconnected,
             })
     }
 
@@ -1808,6 +1868,8 @@ mod tests {
                 start_unix_nanos: 1,
                 end_unix_nanos: 2,
                 selection_generation: 3,
+                viewport: None,
+                theme: None,
             }))
             .expect("command mailbox is filled");
         let (_message_tx, message_rx) = market_projection_channel(NonZeroUsize::MIN);
@@ -2008,7 +2070,7 @@ mod tests {
     #[test]
     fn fenced_runtime_events_share_publication_capacity_without_suppressing_controls() {
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let tape = || {
+        let tape = |operation| {
             PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection::event(
                 FixtureMarketEvents::default().trade_tape(MarketTradeTapeUpdate {
                     consumer_id: MarketConsumerId(NonZeroU64::MIN),
@@ -2023,14 +2085,25 @@ mod tests {
                     price_scale: 2,
                     quantity_scale: 3,
                     sweeps: Arc::from([]),
-                    operation: MarketTradeTapeOperation::Reset {
-                        trades: Arc::from([]),
-                    },
+                    operation,
                 }),
             ))
         };
-        assert!(sender.send(tape()).is_ok());
-        assert_eq!(sender.send(tape()), Err(super::MarketWorkerSendError::Full));
+        assert!(
+            sender
+                .send(tape(MarketTradeTapeOperation::Reset {
+                    trades: Arc::from([]),
+                }))
+                .is_ok()
+        );
+        // An append continues the queued reset rather than replacing it, so it needs capacity.
+        assert_eq!(
+            sender.send(tape(MarketTradeTapeOperation::Append {
+                from_ordinal: 1,
+                trades: Arc::from([]),
+            })),
+            Err(super::MarketWorkerSendError::Full)
+        );
         sender
             .send(status_message(
                 aeris_market_runtime::SeriesLoadState::Ready,
@@ -2077,12 +2150,18 @@ mod tests {
                 })
             ]
         ));
+        let append = || {
+            tape(MarketTradeTapeOperation::Append {
+                from_ordinal: 1,
+                trades: Arc::from([]),
+            })
+        };
         sender
-            .send(tape())
+            .send(append())
             .expect("next tape enters freed capacity");
         receiver.set_market_publications_enabled(false);
         sender
-            .send(tape())
+            .send(append())
             .expect("background tape suppression is explicit");
         assert!(receiver.drain().0.is_empty());
         assert_eq!(sender.occupancy().0, 0);
@@ -3170,7 +3249,7 @@ mod tests {
     }
 
     #[test]
-    fn order_book_mailbox_preserves_regressing_runtime_order() {
+    fn order_book_mailbox_delivers_the_last_emitted_image_even_when_it_regresses() {
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(2).expect("capacity is nonzero"));
         let frame = |revision, state| OrderBookFrame {
@@ -3210,18 +3289,13 @@ mod tests {
         let (messages, _) = receiver.drain();
         assert!(matches!(
             messages.as_slice(),
-            [
-                first,
-                second,
-            ] if book_snapshot(first).is_some_and(|item| item.publication.revision == 3
-                && item.publication.state == OrderBookState::Ready)
-                && book_snapshot(second).is_some_and(|item| item.publication.revision == 2
+            [only] if book_snapshot(only).is_some_and(|item| item.publication.revision == 2
                 && item.publication.state == OrderBookState::Recovering(OrderBookRecoveryReason::SequenceGap))
         ));
     }
 
     #[test]
-    fn order_book_mailbox_preserves_newer_frames_after_earlier_frames() {
+    fn order_book_mailbox_replaces_a_queued_image_with_the_newer_one() {
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(2).expect("capacity is nonzero"));
         let frame = |revision| OrderBookFrame {
@@ -3255,10 +3329,56 @@ mod tests {
         let (messages, _) = receiver.drain();
         assert!(matches!(
             messages.as_slice(),
-            [first, second]
-                if book_snapshot(first).is_some_and(|item| item.publication.revision == 2)
-                    && book_snapshot(second).is_some_and(|item| item.publication.revision == 3)
+            [only] if book_snapshot(only).is_some_and(|item| item.publication.revision == 3)
         ));
+    }
+
+    #[test]
+    fn a_depth_burst_never_fills_the_mailbox_ahead_of_other_publications() {
+        // The pane drains 64 messages per frame (`MARKET_MESSAGES_PER_FRAME` in the binary).
+        const FRAME_BUDGET: usize = 64;
+        let (sender, receiver) =
+            market_projection_channel(NonZeroUsize::new(2).expect("capacity is nonzero"));
+        let frame = |revision| OrderBookFrame {
+            provider_id: "rithmic".to_string(),
+            instrument_id: "rithmic:CME:MNQ".to_string(),
+            entitlement_id: "test".to_string(),
+            session_generation: 1,
+            selection_generation: 2,
+            revision,
+            source_watermark: revision,
+            bbo_source_watermark: revision,
+            state: OrderBookState::Ready,
+            price_scale: 2,
+            quantity_scale: 0,
+            price_increment: Some(25),
+            best_bid: None,
+            best_ask: None,
+            traded_volumes: std::collections::BTreeMap::default(),
+            trade_source_watermark: revision,
+            top_of_book_only: false,
+            rows: Vec::new(),
+            order_queues: None,
+        };
+        // A volatility burst emits far more book images than one frame drains.
+        for revision in 1..=1_000 {
+            sender
+                .send(book_message(frame(revision)))
+                .expect("a newer book image replaces the queued one instead of filling the queue");
+        }
+        sender
+            .send(status_message(
+                aeris_market_runtime::SeriesLoadState::Ready,
+                "ready",
+            ))
+            .expect("the publication after the burst still has room");
+        let (messages, _) = receiver.drain_up_to(FRAME_BUDGET);
+        assert_eq!(
+            messages.len(),
+            2,
+            "one frame applies the newest book and the status"
+        );
+        assert!(book_snapshot(&messages[0]).is_some_and(|item| item.publication.revision == 1_000));
     }
 
     #[test]

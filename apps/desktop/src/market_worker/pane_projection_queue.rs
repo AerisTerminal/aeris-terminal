@@ -16,6 +16,9 @@ struct PaneProjectionQueue<T> {
     queue: Mutex<VecDeque<T>>,
     capacity: usize,
     is_publication: fn(&T) -> bool,
+    /// Whether a newly sent event makes a queued one redundant; the queued one is dropped so
+    /// the pane never applies an image a newer one already replaces.
+    supersedes: fn(&T, &T) -> bool,
     sender_count: AtomicUsize,
     receiver_alive: AtomicBool,
     wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -91,6 +94,7 @@ impl<T> PaneProjectionSender<T> {
             {
                 return Ok(());
             }
+            queue.retain(|queued| !(self.state.supersedes)(&event, queued));
             let limit = if (self.state.is_publication)(&event) {
                 self.state.capacity
             } else {
@@ -203,11 +207,13 @@ impl<T> Drop for PaneProjectionReceiver<T> {
 pub fn pane_projection_channel<T>(
     capacity: NonZeroUsize,
     is_publication: fn(&T) -> bool,
+    supersedes: fn(&T, &T) -> bool,
 ) -> (PaneProjectionSender<T>, PaneProjectionReceiver<T>) {
     let state = Arc::new(PaneProjectionQueue {
         queue: Mutex::new(VecDeque::with_capacity(capacity.get().saturating_add(1))),
         capacity: capacity.get(),
         is_publication,
+        supersedes,
         sender_count: AtomicUsize::new(1),
         receiver_alive: AtomicBool::new(true),
         wake: Mutex::new(None),
@@ -229,7 +235,7 @@ mod tests {
     #[test]
     fn pane_projection_fifo_budget_and_overflow() {
         let (sender, receiver) =
-            pane_projection_channel(NonZeroUsize::new(10_000).unwrap(), |_| true);
+            pane_projection_channel(NonZeroUsize::new(10_000).unwrap(), |_| true, |_, _| false);
         for sequence in 0..10_000 {
             sender.send(sequence).unwrap();
         }
@@ -244,5 +250,19 @@ mod tests {
             assert!(!disconnected);
         }
         assert_eq!(sender.occupancy().0, 0);
+    }
+
+    #[test]
+    fn a_superseding_event_drops_the_queued_one_it_replaces_and_keeps_order() {
+        // Even numbers stand for images of one key: a newer one replaces every older one.
+        let (sender, receiver) = pane_projection_channel(
+            NonZeroUsize::new(8).unwrap(),
+            |_| true,
+            |next: &u32, queued: &u32| next.is_multiple_of(2) && queued.is_multiple_of(2),
+        );
+        for event in [2, 1, 4, 3, 6] {
+            sender.send(event).unwrap();
+        }
+        assert_eq!(receiver.drain().0, vec![1, 3, 6]);
     }
 }

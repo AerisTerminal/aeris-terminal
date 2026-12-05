@@ -208,7 +208,8 @@ fn update_dashboard_scene(
             align: StudyTextAlign::Right,
             ..StudyTableCell::default()
         },
-    )
+    )?;
+    Ok(())
 }
 
 fn main() {

@@ -1,9 +1,90 @@
 //! Deterministic execution metadata, read-only chart viewport context, and
 //! non-repainting multi-timeframe / lower-timeframe request alignment helpers.
 
-use super::StudyMarketSeries;
+use super::{StudyColor, StudyMarketSeries};
 use aeris_market_data::BarPeriod;
 use std::ops::Range;
+
+/// Cause of a native/WASM study recalculation wave, surfaced to `Ctx::update_reason()`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StudyUpdateReason {
+    /// Initial load, symbol/timeframe change, recompile, or historical backfill.
+    #[default]
+    Full = 0,
+    /// User modified an `@input` setting without changing code or symbol/timeframe.
+    Input = 1,
+    /// New bar opened or previous forming bar finalized.
+    BarClose = 2,
+    /// Live price/tape tick update on the active bar.
+    Tick = 3,
+    /// Viewport pan/zoom/resize or terminal theme change (historical bar data unchanged).
+    Viewport = 4,
+}
+
+/// Active chart theme palette forwarded to theme-aware studies (`super::theme`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StudyThemePalette {
+    pub is_dark: bool,
+    pub bg: StudyColor,
+    pub surface: StudyColor,
+    pub fg: StudyColor,
+    pub muted_fg: StudyColor,
+    pub grid: StudyColor,
+    pub bull: StudyColor,
+    pub bear: StudyColor,
+    pub accent: StudyColor,
+}
+
+impl Default for StudyThemePalette {
+    fn default() -> Self {
+        Self {
+            is_dark: true,
+            bg: StudyColor::rgb(0x13, 0x17, 0x22),
+            surface: StudyColor::rgb(0x1e, 0x22, 0x2d),
+            fg: StudyColor::rgb(0xd1, 0xd4, 0xdc),
+            muted_fg: StudyColor::rgb(0x78, 0x7b, 0x86),
+            grid: StudyColor::rgb(0x2a, 0x2e, 0x39),
+            bull: StudyColor::rgb(0x08, 0x99, 0x81),
+            bear: StudyColor::rgb(0xf2, 0x36, 0x45),
+            accent: StudyColor::rgb(0x29, 0x62, 0xff),
+        }
+    }
+}
+
+/// Active pane pixel dimensions and Y-axis transform parameters (`super::viewport`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StudyViewportGeometry {
+    pub pane_width_px: f64,
+    pub pane_height_px: f64,
+    pub dpr: f64,
+    /// Visible price at bottom edge (`y = pane_height_px - 1.0`, or margin bottom fallback).
+    pub price_min: f64,
+    /// Visible price at top edge (`y = 0.0`, or margin top fallback).
+    pub price_max: f64,
+    pub is_log_scale: bool,
+    pub bar_spacing_px: f64,
+    pub log_logical_offset: i32,
+    pub log_coord_offset: f64,
+    pub x_bar0_px: f64,
+}
+
+impl Default for StudyViewportGeometry {
+    fn default() -> Self {
+        Self {
+            pane_width_px: 0.0,
+            pane_height_px: 0.0,
+            dpr: 1.0,
+            price_min: 0.0,
+            price_max: 0.0,
+            is_log_scale: false,
+            bar_spacing_px: 0.0,
+            log_logical_offset: 4,
+            log_coord_offset: 0.0001,
+            x_bar0_px: 0.0,
+        }
+    }
+}
 
 /// Deterministic runtime-supplied execution metadata for one study invocation.
 ///
@@ -23,6 +104,10 @@ pub struct StudyExecutionMeta {
     pub bar_count: usize,
     /// Primary market bar period when dependency 0 is a market series.
     pub bar_period: Option<BarPeriod>,
+    /// Semantic reason for this execution wave.
+    pub update_reason: StudyUpdateReason,
+    /// First bar index whose OHLCV/orderflow data changed (`0` on `Full`).
+    pub dirty_from: usize,
 }
 
 impl StudyExecutionMeta {
@@ -37,12 +122,14 @@ impl StudyExecutionMeta {
 ///
 /// Ordinary studies ignore this context; studies that opt in via
 /// [`super::NativeStudyProgram::with_chart_context`] receive deterministic recalculation
-/// notifications when the visible window changes without gaining chart ownership.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// notifications when the visible window, viewport geometry, or theme changes without gaining chart ownership.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StudyChartContext {
     pub visible_start_unix_nanos: Option<i64>,
     pub visible_end_unix_nanos: Option<i64>,
     pub visible_bar_count: Option<usize>,
+    pub viewport: Option<StudyViewportGeometry>,
+    pub theme: Option<StudyThemePalette>,
 }
 
 impl StudyChartContext {

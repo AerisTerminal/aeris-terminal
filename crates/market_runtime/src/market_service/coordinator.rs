@@ -84,6 +84,7 @@ impl TimerKey {
 pub(super) enum StudyChange<'a> {
     Ready(super::StudyInstanceId),
     ReadySubtree(super::StudyInstanceId),
+    ViewportSubtree(super::StudyInstanceId),
     Market(&'a BarSeriesKey),
     Bar(&'a BarSeriesKey, i64),
     History(&'a BarSeriesKey, i64, i64),

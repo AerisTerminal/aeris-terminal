@@ -29,7 +29,23 @@ pub extern "C" fn aeris_study_calculate_multi(
         )
     };
     let mut slices: Vec<&mut [f64]> = flat_out.chunks_exact_mut(n).collect();
-    let mut ctx = Ctx::new(open, high, low, close, volume, &mut slices);
+    let time_ms = clone_time_ms_vec();
+    let mut state_slot = take_ctx_state();
+    let update_reason = EXEC_UPDATE_REASON.load(Ordering::Relaxed) as u8;
+    let dirty_from = (EXEC_DIRTY_FROM.load(Ordering::Relaxed) as usize).min(n);
+    let mut ctx = Ctx::new(
+        open,
+        high,
+        low,
+        close,
+        volume,
+        &time_ms,
+        &mut slices,
+        update_reason,
+        dirty_from,
+        &mut state_slot,
+    );
     user_study::run(&mut ctx);
+    restore_ctx_state(state_slot);
     0
 }

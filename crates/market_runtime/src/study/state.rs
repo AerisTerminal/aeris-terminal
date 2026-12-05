@@ -155,6 +155,9 @@ pub struct NativeStudyProgram {
     /// When `true`, secondary market inputs (`index > 0`) that are not yet available degrade to `None`
     /// rather than blocking primary study execution.
     pub optional_secondary_inputs: bool,
+    /// Optional content digest identifying compiled script code so `@input` reinitializations
+    /// on the same code and series can preserve persistent guest instance state.
+    pub program_digest: Option<[u8; 32]>,
 }
 
 impl NativeStudyProgram {
@@ -169,6 +172,7 @@ impl NativeStudyProgram {
             observes_chart_context: false,
             update_cadence: StudyUpdateCadence::EveryTick,
             optional_secondary_inputs: false,
+            program_digest: None,
         }
     }
 
@@ -184,6 +188,7 @@ impl NativeStudyProgram {
             observes_chart_context: false,
             update_cadence: StudyUpdateCadence::EveryTick,
             optional_secondary_inputs: false,
+            program_digest: None,
         }
     }
 
@@ -202,6 +207,7 @@ impl NativeStudyProgram {
             observes_chart_context: false,
             update_cadence: StudyUpdateCadence::EveryTick,
             optional_secondary_inputs: false,
+            program_digest: None,
         }
     }
 
@@ -237,6 +243,13 @@ impl NativeStudyProgram {
     #[must_use]
     pub const fn with_optional_secondary_inputs(mut self) -> Self {
         self.optional_secondary_inputs = true;
+        self
+    }
+
+    /// Attaches a compiled program digest for preserving persistent state on `@input` edits.
+    #[must_use]
+    pub const fn with_program_digest(mut self, digest: [u8; 32]) -> Self {
+        self.program_digest = Some(digest);
         self
     }
 }

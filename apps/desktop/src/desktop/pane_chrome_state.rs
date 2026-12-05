@@ -21,7 +21,6 @@ pub(super) enum IndicatorMenuSection {
     Technicals,
     OrderFlow,
     Community,
-    MyCloud,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

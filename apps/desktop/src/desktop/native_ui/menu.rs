@@ -250,8 +250,19 @@ pub(crate) struct MenuRow {
 struct MenuRowBehavior {
     highlighted: bool,
     disabled: bool,
-    destructive: bool,
+    tone: MenuRowTone,
     checked: Option<bool>,
+}
+
+/// The ink a row's label and glyph take; the tones are exclusive and the last one set wins.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum MenuRowTone {
+    #[default]
+    Neutral,
+    /// The `danger` ramp, for an action that removes something.
+    Destructive,
+    /// The `primary` ink while enabled, for the one action a menu leads with.
+    Accent,
 }
 
 #[derive(Clone, Copy)]
@@ -357,8 +368,21 @@ impl MenuRow {
         self
     }
 
-    pub(crate) fn destructive(mut self, destructive: bool) -> Self {
-        self.behavior.destructive = destructive;
+    pub(crate) fn destructive(self, destructive: bool) -> Self {
+        self.tone(MenuRowTone::Destructive, destructive)
+    }
+
+    /// Draws an enabled row's label and glyph in `primary`.
+    pub(crate) fn accent(self, accent: bool) -> Self {
+        self.tone(MenuRowTone::Accent, accent)
+    }
+
+    fn tone(mut self, tone: MenuRowTone, on: bool) -> Self {
+        if on {
+            self.behavior.tone = tone;
+        } else if self.behavior.tone == tone {
+            self.behavior.tone = MenuRowTone::Neutral;
+        }
         self
     }
 
@@ -398,14 +422,18 @@ impl MenuRow {
     fn presentation(&self) -> MenuRowPresentation {
         let colors = self.theme.colors;
         let enabled = accepts_input(self.behavior.disabled, self.activation.is_some());
-        let destructive = self.behavior.destructive;
+        let destructive = self.behavior.tone == MenuRowTone::Destructive;
         let highlighted = self.behavior.highlighted;
         let ink = row_ink(&self.theme, destructive, enabled);
         // A highlighted row is already in its hover look, so it takes the hover ink outright; an
         // enabled row switches to it only while the pointer is over the row.
-        let (label_ink, icon_ink) = match ink.hover.filter(|_| highlighted) {
-            Some(hover) => (hover, hover),
-            None => (ink.label, ink.icon),
+        let (label_ink, icon_ink) = if self.behavior.tone == MenuRowTone::Accent && enabled {
+            (colors.primary, colors.primary)
+        } else {
+            match ink.hover.filter(|_| highlighted) {
+                Some(hover) => (hover, hover),
+                None => (ink.label, ink.icon),
+            }
         };
         let hover_ink = ink.hover.filter(|_| enabled && !highlighted);
         let (hover_token, active_token) = if self.resting_fill == colors.surface_secondary {
