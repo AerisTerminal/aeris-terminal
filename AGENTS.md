@@ -6,8 +6,9 @@ Aeris is a local-first Rust/GPUI trading terminal. The desktop is the single app
 In-process `market_runtime` and `account_runtime` own provider sessions, canonical market/account state,
 and bounded background work; GPUI owns presentation scheduling only. A secondary local market process must not return.
 
-Aeris is in production. Version 1.0.0 shipped publicly for Windows x64 and macOS Apple silicon on
-2026-10-25 through `https://aeristerminal.com/download/`, and real users run it with their own data.
+Aeris is in production. It has shipped publicly for Windows x64 and macOS Apple silicon since 1.0.0
+(2026-10-25) through `https://aeristerminal.com/download/`; `RELEASES.md` records every version.
+Real users run it with their own data.
 Treat every change as a change to a shipped product: durable state written by any released version
 must keep opening and migrating, and a user-visible capability ships only when it works on the
 installed app. What the website (`https://aeristerminal.com/`, sibling repository) says Aeris can do
@@ -214,6 +215,11 @@ violations and missing verification explicitly, and never describe them as satis
   Failed pane replacements re-adopt the prior instrument and interval through the controller's
   restore target, not a provider-named workspace field. The independent market-summary worker
   checks its initial descriptor generation separately, at the exact reasoned `desktop.rs` exception.
+  The pane mailbox (`market_worker/pane_projection_queue.rs`) drops a queued order-book image,
+  study output or trade-tape update when a newer image of the same consumer, generation and
+  epoch replaces it (a tape `Reset` replaces any queued tape update; an `Append` never does), and
+  never one carrying a recovery request. `supersedes_market_publication` in `market_worker.rs`
+  owns that key at its counted exception; it never accepts or rejects a publication.
 - Production queues, caches, retries, and background work remain bounded with explicit overflow and
   cancellation behavior.
 - The desktop must stay provider-neutral. It does not own provider adapters, storage implementations,
@@ -278,6 +284,21 @@ violations and missing verification explicitly, and never describe them as satis
   Devanagari, Chinese, Japanese and Korean glyphs come from the operating system's font fallback
   (DirectWrite, Core Text), so no CJK or Indic font is bundled. Faculty Glyphic stays brand-only.
   Prices and quantities keep the exchange's number format in every language.
+- Studies and Aeris Script (`crates/study_sdk/aeris_script.md` is the reference): the Study Runtime
+  in `market_runtime` (`study.rs`, `market_service/coordinator/studies.rs`) is the one calculation
+  owner, and a study's dependencies become leases in `MarketEngine`'s one demand registry; a study
+  never opens a provider session or keeps canonical market or account state. Aeris-owned and
+  reviewed studies are statically linked through the product allowlist in
+  `apps/desktop/src/desktop/study_packages.rs`. User scripts are never loaded as native code: they
+  compile on the user's machine to `wasm32-unknown-unknown` and run in `wasmi` through
+  `SandboxedStudyRegistry`, which rejects any module that imports a host or WASI function and runs
+  each call under fuel, deadline and memory limits. A failed build keeps the last working
+  artifact, and a failed or panicking run commits no state, output, drawing or alert. Scene
+  objects use study-local identities, never Aeris Charts or GPUI handles. The Scripts API
+  (`crates/account_runtime/src/community_scripts.rs`, backend in the website repository) stores and
+  serves source only and never compiles or runs it; every install is checked against its SHA-256
+  and compiled locally. A script's `official` mark is derived by the server from its configured
+  official publisher IDs on every read; the desktop shows the Aeris chip only from that field.
 - Market history is loaded on demand and bounded; do not restore market-history persistence or a
   second desktop-owned market-state model. The one exception is the opt-in market recorder
   (`market_service/recording/`): off by default, it records only live trades, quotes and
@@ -463,105 +484,98 @@ violations and missing verification explicitly, and never describe them as satis
   `the_workspace_persists_through_the_durable_container` rejects a
   second container or a direct writer, `.bak` or `read_to_string` path in the workspace
   file's owner and any container or file writer in `chart_chrome.rs`.
-- Trading SQLite persistence is organized under `trading_runtime/src/store/` by table family;
-  `schema.rs` retains the V1–V34 migration sequence. V20 adds nullable verified market routes;
-  migrated legacy instruments remain route-less until verified Terms arrive. V21 backfills
-  `fill_accounting` and `trade_cycles`; V22 adds lifecycle columns and V23 adds
-  `order_groups` and `order_group_legs`. V24 drops the legacy `managed_brackets` and
-  `protective_orders` tables; it is applied by the gated `finalize_group_migration` step (after
-  the group backfill and the runtime conversion of awaiting brackets), never by the migration
-  chain, so a failed conversion keeps its rows and retries on the next start. V25 adds the
-  `ledger_entries` cash ledger, per-account `fee_schedules`, the exact position cost-basis
-  columns and the denormalized instrument class/price-grid columns; its backfill runs once per
-  store after the group finalize as part of `complete_post_group_migrations`. A simulated
-  account's balance is the exact sum of its cash-ledger entries; only a gated pre-group store
-  awaiting conversion keeps the legacy starting-equity math until its backfill. V26 adds
-  `position_checkpoints`, `ledger_checkpoints` and the `equity_samples` history; retention
-  folds each pruned fill prefix and its ledger entries into those checkpoints inside the
-  deletion transaction, and recovery rebuilds a checkpointed position as checkpoint plus the
-  retained fill suffix. Each simulated fill carries one equity sample inside its commit
-  transaction, the 60-second owner timer adds a sample only when equity changed plus one at
-  each risk session boundary, and a 1,440-entry in-memory ring per account is rebuilt from
-  the durable history at open; retention downsamples minute samples older than seven days
-  into last-of-hour rows and drops hourly rows older than a year, with both windows trailing
-  the newest sample so a backward clock correction cannot mass-expire history. V27 adds
-  `risk_sessions` (seeded per registered risk profile from the registration baseline) and the
-  `risk_locks.kind` column; the owner timer rolls each account's session at its configured
-  boundary (UTC midnight by default, 17:00 America/Chicago for futures) in one transaction that
-  persists the rolled row with the realized baseline, resets the daily meter, releases only
-  daily-meter locks (manual locks survive) and writes the boundary equity sample. V28 makes broker
-  accounts netted futures accounts: broker fills run through the same `positions` ledger as
-  practice fills, so it drops the hedged `broker_positions` table and
-  `broker_deals.broker_position_id` and adds `broker_bracket_levels`, the server-held target and
-  stop levels kept with their entry order. A venue position report sets only the open P&L; a
+- Trading SQLite persistence lives under `trading_runtime/src/store/` by table family.
+  `schema.rs` retains the V1–V34 migration sequence and documents what each version adds; a
+  released migration is never edited or reordered. Rules the migrations and owner rely on:
+  - Migrated legacy instruments stay route-less until verified Terms arrive. The legacy
+    `managed_brackets` and `protective_orders` tables drop only in the gated
+    `finalize_group_migration` step (after the group backfill and the runtime conversion of
+    awaiting brackets), never in the migration chain, so a failed conversion keeps its rows and
+    retries on the next start. The later backfills (cash ledger, cost basis, instrument class and
+    price-grid columns) run once per store through `complete_post_group_migrations`. Until then a
+    gated pre-group store keeps the legacy starting-equity math, reads trade-cycle open times as
+    unknown, and a check that cannot read its position blocks instead of guessing.
+  - A simulated account's balance is the exact sum of its cash-ledger entries. Retention folds
+    each pruned fill prefix and its ledger entries into position and ledger checkpoints inside
+    the deletion transaction, and recovery rebuilds a checkpointed position as checkpoint plus
+    the retained fill suffix.
+  - Each simulated fill carries one equity sample inside its commit transaction. The 60-second
+    owner timer adds a sample only when equity changed, plus one at each risk session boundary,
+    and a 1,440-entry in-memory ring per account is rebuilt from the durable history at open.
+    Retention downsamples minute samples older than seven days into last-of-hour rows and drops
+    hourly rows older than a year, with both windows trailing the newest sample so a backward
+    clock correction cannot mass-expire history.
+  - The owner timer rolls each account's risk session at its configured boundary (UTC midnight by
+    default, 17:00 America/Chicago for futures) in one transaction: it persists the rolled row
+    with the realized baseline, resets the daily meter, releases only daily-meter locks (manual
+    locks survive) and writes the boundary equity sample.
+  - Closed-trade keyset pages are read-only. Migrated exits without recorded P&L are identified
+    by a reduction of the position's prior signed quantity and keep unknown P&L. The old P&L
+    tables and per-fill columns stay unread until a deferred removal migration.
+- Broker accounts are netted futures accounts. Broker fills run through the same `positions`
+  ledger as practice fills; the server-held target and stop levels are kept with their entry
+  order (`broker_bracket_levels`). A venue position report sets only the open P&L, and a
   reconcile snapshot that disagrees with the ledger rebases the position in one transaction.
   Broker accounts write no cash-ledger entries (their balance is the venue's), and a broker venue
   declares its `VenueCapabilities` (held bracket levels, client order id length) when attached.
-  V29 adds `broker_unresolved_contracts` and `broker_pending_reverses`. A broker account admits no
-  new risk-increasing order until the current venue session has reconciled it, nor while it holds an
-  unresolved contract (a fill or position the owner could not account, which also lowers the
-  reconcile replay floor); cancels, exits and flatten stay allowed. Broker mirror order IDs come from
-  the owner sequence, a fill before its ack binds the unbound order by client id, and a reverse sends
-  only its exit until the position is flat; a reverse still waiting at restart is dropped with an
-  `InterruptedReverse` recovery notice. Venue refusals arrive as `VenueUpdate::OperationFailed` and become bounded owner
-  `VenueNotice`s (32) shown on the desktop feedback line; every relay command has a 30-second
-  deadline, and an unanswered command forces a reconcile.
-  V30 indexes account, execution time and fill ID for read-only closed-trade
-  keyset pages; migrated exits without recorded P&L are identified by a
-  reduction of the position's prior signed quantity and keep unknown P&L.
-  Old P&L tables and per-fill columns remain unread until their deferred removal migration.
-  V31 adds `workflows` and `workflow_firings`: user-accepted trading workflows (at most 64,
-  each a trigger and an acyclic graph of at most 32 If and action blocks from a closed set,
-  with required limits) owned by `trading_runtime::workflow`. Each row also keeps the board
-  layout (block positions) apart from the definition: a layout change keeps the revision, state
-  and firings. Every accepted revision starts paused; only the owner evaluates an armed
-  workflow, against its own verified quotes and injected clock, takes the branch each If
-  answers, and sends its actions through the same admission, risk and venue paths as a manual
-  command. The desktop Workflows page (a header page beside Terminal and Screener) edits a draft
-  board and sends only the definition and layout the user saved. The order ticket's Workflows
-  section arms and pauses through the page's one `TerminalApp::run_workflow` path, which holds
-  one command per workflow and answers a ticket on its pane's feedback line. A firing is committed
-  before its first action runs, so a stop in between leaves it `Interrupted` and a restart never
-  repeats it. A workflow runs on one instrument or on any symbol (`WorkflowScope`; the stored
-  definition then names no instrument, and one stored with an instrument keeps opening): on any
-  symbol a run acts on every position of its account, a position trigger acts on the symbols
-  that moved, an If that reads the position narrows the run to the positions that passed, and
-  price triggers, price checks and entries are refused. Armed one-symbol workflows join the
-  owner's quote interest (on any symbol, the account's open positions when a check reads the
-  quote), and every one-symbol workflow's instrument is in the working set's registered
-  terms. No model or remote service evaluates
-  or fires a workflow. V32 adds `trade_cycles.opened_unix_nanos`, the owner time a position
-  opened, so position opened and closed triggers and the time-in-trade, open-profit and pullback
-  checks read the owner's own trade cycle; a pre-group store awaiting conversion reads it as
-  unknown, and a check that cannot read its position blocks instead of guessing.
-  V33 adds `order_templates`: user-managed order templates (ATM strategies, at most 64, a save
-  past the bound is refused and none is evicted) owned by `trading_runtime::order_templates`.
-  Each holds a name, a default quantity, one stop, one to `MAXIMUM_BRACKET_TARGETS` targets
-  whose quantities split that quantity exactly, and an optional trailing stop; the owner
-  validates every revision, and their `user-<hex>` identities are reserved apart from the
-  internal bracket templates. `place_bracket` with a template's identity places its bracket
-  (an unpriced entry is priced at the touch, a resting one keeps its price), and removing a
-  template keeps the groups already placed with it. The desktop chart chrome keeps only the
-  selected template (`WorkspaceChromeState.order_template`, tag 21; none places the ticket's
-  own bracket). The order ticket, the buy and sell shortcuts and the chart trade bar read that
-  choice at the click or key, and a selected template that is no longer saved refuses the order
-  instead of placing it unprotected or with another bracket.
-  V34 adds the prop-firm risk rules: nullable `risk_profiles` columns for an optional daily
-  profit target and an optional maximum drawdown (amount, intraday or end-of-day mode and an
-  optional equity at which its floor stops trailing), and `risk_rule_states.equity_peak`, the
-  durable equity high-water mark. Rows written before V34 open with neither rule. Session P&L at
-  the target locks the account with kind `profit_target`, a daily-meter lock the session
-  boundary releases. Equity at or below `min(peak - amount, floor stop)` locks it with kind
-  `max_drawdown`, which no boundary releases; only an explicit unlock clears it. An intraday
-  peak follows live equity, an end-of-day peak rises only to the boundary equity at each
-  rollover, and a profile revision that keeps the rule keeps its peak. The owner refuses a
-  maximum drawdown on a broker account (practice only) and refuses either rule on a gated
-  pre-group store until its migration finishes. The desktop Accounts panel's Risk rules section
-  (`desktop/risk_rules_view.rs`) edits one practice account's profile as an inline draft
-  dropped when the section or panel closes, checks it with `RiskProfile::validate`, sends only
-  the saved profile through `register_risk_profile` and shows the owner's live risk meter and
-  lock, with an unlock through the owner's `unlock_account`.
-  Store-open preflight scratch cleanup may remove only exact preflight directories containing
+  A broker account admits no new risk-increasing order until the current venue session has
+  reconciled it, nor while it holds an unresolved contract (a fill or position the owner could
+  not account, which also lowers the reconcile replay floor); cancels, exits and flatten stay
+  allowed. Broker mirror order IDs come from the owner sequence, a fill before its ack binds the
+  unbound order by client id, and a reverse sends only its exit until the position is flat; a
+  reverse still waiting at restart is dropped with an `InterruptedReverse` recovery notice. Venue
+  refusals arrive as `VenueUpdate::OperationFailed` and become bounded owner `VenueNotice`s (32)
+  shown on the desktop feedback line; every relay command has a 30-second deadline, and an
+  unanswered command forces a reconcile.
+- Trading workflows are owned by `trading_runtime::workflow` (tables `workflows` and
+  `workflow_firings`): user-accepted, at most 64, each a trigger and an acyclic graph of at most
+  32 If and action blocks from a closed set, with required limits. The board layout (block
+  positions) is kept apart from the definition, so a layout change keeps the revision, state and
+  firings. Every accepted revision starts paused. Only the owner evaluates an armed workflow,
+  against its own verified quotes and injected clock, takes the branch each If answers, and sends
+  its actions through the same admission, risk and venue paths as a manual command. No model or
+  remote service evaluates or fires a workflow. A firing is committed before its first action
+  runs, so a stop in between leaves it `Interrupted` and a restart never repeats it. A workflow
+  runs on one instrument or on any symbol (`WorkflowScope`; the stored definition then names no
+  instrument, and one stored with an instrument keeps opening): on any symbol a run acts on every
+  position of its account, a position trigger acts on the symbols that moved, an If that reads the
+  position narrows the run to the positions that passed, and price triggers, price checks and
+  entries are refused. Armed one-symbol workflows join the owner's quote interest (on any symbol,
+  the account's open positions when a check reads the quote), and every one-symbol workflow's
+  instrument is in the working set's registered terms. Position opened and closed triggers and
+  the time-in-trade, open-profit and pullback checks read the owner's own trade cycle
+  (`trade_cycles.opened_unix_nanos`). The desktop Workflows page (a header page beside Terminal
+  and Screener) edits a draft board and sends only the definition and layout the user saved. The
+  order ticket's Workflows section arms and pauses through the page's one
+  `TerminalApp::run_workflow` path, which holds one command per workflow and answers a ticket on
+  its pane's feedback line.
+- Order templates (ATM strategies) are owned by `trading_runtime::order_templates` (table
+  `order_templates`): at most 64, a save past the bound is refused and none is evicted. Each
+  holds a name, a default quantity, one stop, one to `MAXIMUM_BRACKET_TARGETS` targets whose
+  quantities split that quantity exactly, and an optional trailing stop. The owner validates
+  every revision, and their `user-<hex>` identities are reserved apart from the internal bracket
+  templates. `place_bracket` with a template's identity places its bracket (an unpriced entry is
+  priced at the touch, a resting one keeps its price), and removing a template keeps the groups
+  already placed with it. The desktop chart chrome keeps only the selected template
+  (`WorkspaceChromeState.order_template`, tag 21; none places the ticket's own bracket). The order
+  ticket, the buy and sell shortcuts and the chart trade bar read that choice at the click or
+  key, and a selected template that is no longer saved refuses the order instead of placing it
+  unprotected or with another bracket.
+- Prop-firm risk rules are optional per risk profile: a daily profit target and a maximum
+  drawdown (amount, intraday or end-of-day mode and an optional equity at which its floor stops
+  trailing), with the durable equity high-water mark in `risk_rule_states.equity_peak`. Profiles
+  written before they existed open with neither rule. Session P&L at the target locks the account
+  with kind `profit_target`, a daily-meter lock the session boundary releases. Equity at or below
+  `min(peak - amount, floor stop)` locks it with kind `max_drawdown`, which no boundary releases;
+  only an explicit unlock clears it. An intraday peak follows live equity, an end-of-day peak
+  rises only to the boundary equity at each rollover, and a profile revision that keeps the rule
+  keeps its peak. The owner refuses a maximum drawdown on a broker account (practice only) and
+  refuses either rule on a gated pre-group store until its migration finishes. The desktop
+  Accounts panel's Risk rules section (`desktop/risk_rules_view.rs`) edits one practice account's
+  profile as an inline draft dropped when the section or panel closes, checks it with
+  `RiskProfile::validate`, sends only the saved profile through `register_risk_profile` and shows
+  the owner's live risk meter and lock, with an unlock through the owner's `unlock_account`.
+- Store-open preflight scratch cleanup may remove only exact preflight directories containing
   solely the expected database copy and SQLite sidecars, and exact readiness directories
   containing solely that copy, its migration backups and its preflight scratch; preserve
   unknown contents and report cleanup failures through observability.
@@ -905,7 +919,7 @@ Chart behavior is owned by Aeris Charts, never re-implemented here:
 ## GPUI
 
 GPUI comes only from upstream Zed, `https://github.com/zed-industries/zed`, at one exact
-revision (currently `c7bea343`), never from crates.io or a fork. `Cargo.toml` names that revision
+revision (currently `2a1fed50`), never from crates.io or a fork. `Cargo.toml` names that revision
 twice, on the `gpui` and `gpui_platform` workspace dependencies, and Aeris Charts pins the same
 revision in `aeris_charts_render_gpui`. Because both repositories name the identical Git source and
 revision, Cargo resolves exactly one GPUI without any `[patch]` table; a mismatch splits GPUI types
@@ -976,7 +990,7 @@ When changing shared platform tokens such as colors, typography, radii, or inter
 
 Theme presets are the `[data-theme="<id>"]` blocks in `platform.css`, compiled into `ThemePreset` and
 `AerisTheme::resolve`; the desktop opens in `AerisTheme::initial()` (Aeris, dark), the stylesheet's
-`:root` palette; `themes.md` is their palette source and every theme block must match it. Floating
+`:root` palette; the blocks in `platform.css` are the palette source. Floating
 layers, dropdown and context menus included, sit on `surface-secondary` with a `border-secondary`
 edge through the one `popover_surface`. Presets are platform-only:
 `crates/ui/chart_integration` projects every preset, Aeris included, onto Aeris Charts through its
@@ -1150,12 +1164,11 @@ If something fails, the user sends back `~/Library/Application Support/Aeris/log
 - Do not create planning documents, architecture diaries, nested agent files, or duplicate README files.
   Durable architecture rules belong in code/tests/`tools/naming_check`; implementation notes belong near
   the code they describe. `repository_markdown_inventory_is_exact` walks the whole tree (vendored and
-  asset folders included) and allows only the reasoned `MARKDOWN_FILES` in `tools/naming_check`
-  (`README.md`, this file, `CSS.md`, `themes.md`, the release record `RELEASES.md`, the brand-asset
-  `USAGE.md`, the Study SDK guide and the pinned `gpui_base` notes) plus the one planning directory
-  below; a stale entry fails too.
-- `plan/longterm_plan/` (the long-term product plans and `known_gaps.md`, the open gaps and deferred
-  work) is the one sanctioned exception to the rule above.
+  asset folders included) and allows only the reasoned `MARKDOWN_FILES` in `tools/naming_check`;
+  a stale entry fails too. There is no planning directory: state open work in the commit message
+  or the delivery report, and keep the rule it protects in code, tests or `tools/naming_check`.
+- The Aeris Script reference is `crates/study_sdk/aeris_script.md`; change it in the same commit as
+  any change to the script directives, prelude, sandbox limits, toolchain policy or Scripts API.
 - Every commit that introduces or changes an architecture restriction (a `tools/naming_check` rule, a
   crate boundary, a writer or CI rule) must also update this `AGENTS.md` in the same commit, so the
   rule lives where future agents read it.

@@ -29,12 +29,7 @@ const MARKDOWN_FILES: &[(&str, &str)] = &[
     ("README.md", "the repository overview"),
     ("AGENTS.md", "the contributor and architecture rules"),
     ("CSS.md", "the Theme System CSS and its usage rules"),
-    ("themes.md", "the palette source of the theme presets"),
     ("RELEASES.md", "the release record"),
-    (
-        "refactor.md",
-        "the active architectural refactoring roadmap and tracked execution checklist",
-    ),
     (
         "apps/desktop/assets/aeris_assets/USAGE.md",
         "brand asset usage rules kept beside the assets",
@@ -42,6 +37,10 @@ const MARKDOWN_FILES: &[(&str, &str)] = &[
     (
         "crates/study_sdk/readme.md",
         "the Study SDK author guide for its published facade",
+    ),
+    (
+        "crates/study_sdk/aeris_script.md",
+        "the Aeris Script reference: authoring, build, sandbox, data and publishing",
     ),
     (
         "third_party/gpui_base/README.md",
@@ -90,8 +89,9 @@ const DESKTOP_MARKET_FENCE_ALLOWLIST: &[(&str, usize, &str)] = &[
     ),
     (
         "apps/desktop/src/market_worker.rs",
-        3,
-        "verified terms and bounded diagnostics",
+        6,
+        "verified terms, bounded diagnostics and the pane mailbox's same-generation image \
+         supersede key (book, study output, tape reset); acceptance stays in the controller",
     ),
     (
         "apps/desktop/src/desktop/engine_market_worker.rs",
@@ -4266,8 +4266,6 @@ mod tests {
             Vec::<&str>::new()
         );
     }
-    /// Planning Markdown lives only under these directories.
-    const MARKDOWN_DIRECTORIES: &[&str] = &["plan/longterm_plan/"];
 
     /// Every Markdown file under `directory`, including vendored and asset trees; only
     /// build output, dot directories and the external proto kit junction are skipped.
@@ -4295,8 +4293,7 @@ mod tests {
         }
     }
 
-    /// Markdown outside the exact inventory and the planning directories, and inventory
-    /// entries or planning directories that no longer hold a file.
+    /// Markdown outside the exact inventory, and inventory entries that no longer hold a file.
     fn markdown_inventory_violations(found: &[String]) -> Vec<String> {
         let mut violations = found
             .iter()
@@ -4304,20 +4301,12 @@ mod tests {
                 !super::MARKDOWN_FILES
                     .iter()
                     .any(|(allowed, _)| path.as_str() == *allowed)
-                    && !MARKDOWN_DIRECTORIES
-                        .iter()
-                        .any(|directory| path.starts_with(directory))
             })
             .map(|path| format!("{path} is not in the Markdown inventory"))
             .collect::<Vec<_>>();
         for (allowed, _) in super::MARKDOWN_FILES {
             if !found.iter().any(|path| path == allowed) {
                 violations.push(format!("stale Markdown inventory entry {allowed}"));
-            }
-        }
-        for directory in MARKDOWN_DIRECTORIES {
-            if !found.iter().any(|path| path.starts_with(directory)) {
-                violations.push(format!("stale Markdown directory {directory}"));
             }
         }
         violations
@@ -4328,7 +4317,6 @@ mod tests {
         let mut inventory = super::MARKDOWN_FILES
             .iter()
             .map(|(path, _)| (*path).to_string())
-            .chain(["plan/longterm_plan/pricing_strategy.md".to_string()])
             .collect::<Vec<_>>();
         assert_eq!(
             markdown_inventory_violations(&inventory),
@@ -4337,6 +4325,7 @@ mod tests {
         for added in [
             "crates/market_runtime/README.md",
             "plan/notes.md",
+            "plan/longterm_plan/known_gaps.md",
             "plan/stabilization/stabilization_work.md",
             "docs/architecture.md",
         ] {
