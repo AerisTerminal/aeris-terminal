@@ -230,9 +230,10 @@ pub(super) fn queue_trade_tape_update(
     events: &mut ConsumerEvents,
     consumer_id: ConsumerId,
     generation: GenerationId,
-    order_book: &ProviderOrderBook,
+    order_book: &mut ProviderOrderBook,
     cached_reset: &mut Option<Arc<[crate::RetainedMarketTrade]>>,
 ) {
+    order_book.ensure_trade_sweeps_current();
     let (Ok(price_scale), Ok(quantity_scale)) = (
         u8::try_from(order_book.instrument.price_scale),
         u8::try_from(order_book.instrument.quantity_scale),
@@ -988,13 +989,14 @@ impl Coordinator<'_> {
         let order_levels = demands_order_levels(demand);
         let Some(order_book) = self
             .order_books
-            .get(&(series.provider_id.clone(), series.instrument_id.clone()))
+            .get_mut(&(series.provider_id.clone(), series.instrument_id.clone()))
         else {
             return;
         };
         if order_book.instrument.entitlement_id != series.entitlement_id {
             return;
         }
+        order_book.ensure_trade_sweeps_current();
         let display_depth = self
             .display_depth
             .get(&(series.provider_id.clone(), series.instrument_id.clone()));
@@ -1011,6 +1013,25 @@ impl Coordinator<'_> {
     }
 
     pub(super) fn broadcast_order_book(&mut self, provider: &str, instrument_id: &str) {
+        if self.order_book_broadcast_mode == super::coordinator::OrderBookBroadcastMode::Deferred {
+            self.dirty_order_books
+                .insert((provider.to_string(), instrument_id.to_string()));
+            return;
+        }
+        self.broadcast_order_book_now(provider, instrument_id);
+    }
+
+    pub(super) fn flush_dirty_order_books(&mut self) {
+        if self.dirty_order_books.is_empty() {
+            return;
+        }
+        let dirty = std::mem::take(&mut self.dirty_order_books);
+        for (provider, instrument_id) in dirty {
+            self.broadcast_order_book_now(&provider, &instrument_id);
+        }
+    }
+
+    pub(super) fn broadcast_order_book_now(&mut self, provider: &str, instrument_id: &str) {
         let consumers = self
             .events
             .keys()
@@ -1067,7 +1088,7 @@ impl Coordinator<'_> {
         };
         let Some(order_book) = self
             .order_books
-            .get(&(series.provider_id.clone(), series.instrument_id.clone()))
+            .get_mut(&(series.provider_id.clone(), series.instrument_id.clone()))
         else {
             return;
         };
@@ -1572,7 +1593,7 @@ mod tests {
             &mut events,
             consumer_id,
             generation,
-            &order_book,
+            &mut order_book,
             &mut cached_reset,
         );
         assert!(
@@ -1606,7 +1627,7 @@ mod tests {
             &mut events,
             consumer_id,
             generation,
-            &order_book,
+            &mut order_book,
             &mut append_cache,
         );
         assert!(
@@ -1627,7 +1648,13 @@ mod tests {
         assert_eq!(append.sweeps.len(), 1);
 
         // No new prints means no queued update.
-        queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
+        queue_trade_tape_update(
+            &mut events,
+            consumer_id,
+            generation,
+            &mut order_book,
+            &mut None,
+        );
         assert!(events.tape_updates.is_empty());
     }
 
@@ -1637,13 +1664,25 @@ mod tests {
         let mut order_book = ProviderOrderBook::new(instrument.clone(), false);
         assert!(order_book.accept_recent_trade(&tape_trade(&instrument, 1, 1, 100, 1)));
         let (consumer_id, generation, mut events) = consumer_events();
-        queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
+        queue_trade_tape_update(
+            &mut events,
+            consumer_id,
+            generation,
+            &mut order_book,
+            &mut None,
+        );
         let _ = queued_tape_update(&mut events);
 
         // A provider-session restart rewinds ordinals and rewrites the tape.
         order_book.update_instrument(hyperliquid_instrument(2));
         assert!(order_book.accept_recent_trade(&tape_trade(&instrument, 2, 1, 200, 1)));
-        queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
+        queue_trade_tape_update(
+            &mut events,
+            consumer_id,
+            generation,
+            &mut order_book,
+            &mut None,
+        );
         let restarted = queued_tape_update(&mut events);
         assert_eq!(restarted.provider_generation, 2);
         assert!(restarted.rewrite_generation > 0);
@@ -1658,7 +1697,7 @@ mod tests {
             &mut events,
             consumer_id,
             new_generation,
-            &order_book,
+            &mut order_book,
             &mut None,
         );
         let reselected = queued_tape_update(&mut events);
@@ -1683,7 +1722,13 @@ mod tests {
         let total = u64::try_from(super::CONSUMER_TAPE_UPDATE_CAPACITY).expect("small") + 10;
         for sequence in 1..=total {
             assert!(order_book.accept_recent_trade(&tape_trade(&instrument, 1, sequence, 100, 1)));
-            queue_trade_tape_update(&mut events, consumer_id, generation, &order_book, &mut None);
+            queue_trade_tape_update(
+            &mut events,
+            consumer_id,
+            generation,
+            &mut order_book,
+            &mut None,
+        );
             assert!(events.tape_updates.len() <= super::CONSUMER_TAPE_UPDATE_CAPACITY);
         }
 

@@ -1,7 +1,7 @@
 //! OKX V5 WebSocket `trades` decoding with exact `ctVal` base-unit scaling.
 
 use aeris_crypto_common::{
-    CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, RawDecimal,
+    BorrowedDecimal, CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
     multiply_fixed_decimal,
 };
 use aeris_market_data::{AggressorSide, EventMetadata, MarketTrade, QualifiedTimestamp};
@@ -12,12 +12,15 @@ const ONE_FIXED: i64 = 100_000_000;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WireTradeItem {
+struct WireTradeItem<'a> {
     trade_id: String,
-    px: RawDecimal,
-    sz: RawDecimal,
-    side: String,
-    ts: RawDecimal,
+    #[serde(borrow)]
+    px: BorrowedDecimal<'a>,
+    #[serde(borrow)]
+    sz: BorrowedDecimal<'a>,
+    side: &'a str,
+    #[serde(borrow)]
+    ts: BorrowedDecimal<'a>,
 }
 
 /// Decodes an OKX `trades` `data` array into `(trade_id, MarketTrade)` pairs,
@@ -50,7 +53,7 @@ pub fn decode_trades(
         if price <= 0 || quantity <= 0 {
             continue;
         }
-        let aggressor = match item.side.as_str() {
+        let aggressor = match item.side {
             "buy" => AggressorSide::Buy,
             "sell" => AggressorSide::Sell,
             _ => AggressorSide::Unknown,

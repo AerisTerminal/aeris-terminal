@@ -1,8 +1,8 @@
 //! Bybit V5 `orderbook.200` snapshot+delta synchronization.
 
 use aeris_crypto_common::{
-    BookLevelUpdate, CryptoError, CryptoResult, LocalOrderBook, NORMALIZED_PRICE_SCALE,
-    NORMALIZED_QUANTITY_SCALE, RawDecimal,
+    BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
 };
 use aeris_market_data::{DepthSnapshot, EventMetadata, QualifiedTimestamp, TopOfBookQuote};
 use serde::Deserialize;
@@ -141,14 +141,16 @@ impl BybitBookState {
 }
 
 #[derive(Deserialize)]
-struct WireOrderbookData {
-    s: String,
-    b: Vec<[RawDecimal; 2]>,
-    a: Vec<[RawDecimal; 2]>,
+struct WireOrderbookData<'a> {
+    s: &'a str,
+    #[serde(borrow)]
+    b: Vec<[BorrowedDecimal<'a>; 2]>,
+    #[serde(borrow)]
+    a: Vec<[BorrowedDecimal<'a>; 2]>,
     u: u64,
 }
 
-fn decode_levels(raw: &[[RawDecimal; 2]]) -> CryptoResult<Vec<BookLevelUpdate>> {
+fn decode_levels(raw: &[[BorrowedDecimal<'_>; 2]]) -> CryptoResult<Vec<BookLevelUpdate>> {
     let mut out = Vec::with_capacity(raw.len());
     for pair in raw {
         out.push(BookLevelUpdate {

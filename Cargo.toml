@@ -58,6 +58,8 @@ getrandom = "=0.4.3"
 # GPUI's own raster type; pinned to the version GPUI resolves so frames share one type.
 image = { version = "=0.25.10", default-features = false }
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
+# Lock-free cross-thread allocator for desktop runtime/UI pipelines (Rust heap only, no C override).
+mimalloc = { version = "=0.1.52", default-features = false }
 notify-rust = "=4.19.0"
 num-traits = "=0.2.19"
 resvg = { version = "=0.50.0", default-features = false }

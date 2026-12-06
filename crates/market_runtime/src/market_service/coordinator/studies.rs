@@ -435,6 +435,20 @@ impl Coordinator<'_> {
         &mut self,
         change: StudyChange<'_>,
     ) -> Result<StudyExecutionBatch, StudyRuntimeError> {
+        if self.studies.is_empty() {
+            return Ok(StudyExecutionBatch {
+                executed: Vec::new(),
+                errors: Vec::new(),
+            });
+        }
+        if let StudyChange::NonBar(non_bar) = change
+            && !self.studies.has_non_bar_dependents(non_bar)
+        {
+            return Ok(StudyExecutionBatch {
+                executed: Vec::new(),
+                errors: Vec::new(),
+            });
+        }
         let mut liquidation_snapshots =
             BTreeMap::<BarSeriesKey, Vec<crate::study::StudyVenueLiquidations>>::new();
         if !self.liquidation_breakdowns.is_empty() {

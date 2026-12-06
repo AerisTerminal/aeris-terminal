@@ -380,7 +380,7 @@ impl Coordinator<'_> {
             .collect::<Vec<_>>();
         for identity in affected {
             self.display_depth.remove(&identity);
-            self.broadcast_order_book(&identity.0, &identity.1);
+            self.broadcast_order_book_now(&identity.0, &identity.1);
         }
     }
 
@@ -400,7 +400,9 @@ impl Coordinator<'_> {
             })
             .collect::<Vec<_>>();
         for (provider, instrument_id) in affected {
-            self.broadcast_order_book(&provider, &instrument_id);
+            self.dirty_order_books
+                .remove(&(provider.clone(), instrument_id.clone()));
+            self.broadcast_order_book_now(&provider, &instrument_id);
         }
     }
 
@@ -1127,6 +1129,15 @@ impl Coordinator<'_> {
         provider_detail: Option<String>,
         recovery_reason: Option<RecoveryReason>,
     ) {
+        diagnostic!(
+            "Aeris market {provider} entering recovery at generation {generation}: {detail}"
+        );
+        aeris_observability::report_incident(
+            aeris_observability::DiagnosticIncidentKind::FeedRecovering,
+            provider,
+            generation,
+            detail,
+        );
         if model == super::LiveModel::TradeBuilt
             && recovery_reason == Some(RecoveryReason::SequenceGap)
         {
@@ -1210,15 +1221,29 @@ impl Coordinator<'_> {
             }
         } else {
             let mut dirty_books = BTreeSet::new();
+            let mut non_bar_changes = BTreeMap::<(String, String), i64>::new();
             for trade in trades {
-                if let Some(instrument_id) =
-                    self.accept_provider_candle_trade(provider, generation, trade)
+                if let Some((instrument_id, entitlement_id, observed_unix_nanos)) =
+                    self.accept_provider_candle_trade_batched(provider, generation, trade)
                 {
-                    dirty_books.insert(instrument_id);
+                    dirty_books.insert(instrument_id.clone());
+                    non_bar_changes
+                        .entry((instrument_id, entitlement_id))
+                        .and_modify(|ts| *ts = (*ts).max(observed_unix_nanos))
+                        .or_insert(observed_unix_nanos);
                 }
             }
             for instrument_id in dirty_books {
                 self.broadcast_order_book(provider, &instrument_id);
+            }
+            for ((instrument_id, entitlement_id), observed_unix_nanos) in non_bar_changes {
+                self.publish_non_bar_study_change(
+                    provider,
+                    &instrument_id,
+                    &entitlement_id,
+                    MarketStream::Trades,
+                    observed_unix_nanos,
+                );
             }
             if self
                 .series
@@ -1362,6 +1387,20 @@ impl Coordinator<'_> {
             self.handle_idle_stop_overlap(provider, generation, descriptor);
             return;
         }
+        let disconnect_detail = match reason {
+            ProviderDisconnect::SequenceGap { detail, .. }
+            | ProviderDisconnect::Recover { detail, .. }
+            | ProviderDisconnect::Fail { detail, .. } => *detail,
+        };
+        diagnostic!(
+            "Aeris market {provider} disconnected unexpectedly at generation {generation}: {disconnect_detail}"
+        );
+        aeris_observability::report_incident(
+            aeris_observability::DiagnosticIncidentKind::FeedDisconnected,
+            provider,
+            generation,
+            disconnect_detail,
+        );
         match descriptor.capabilities.live_model {
             super::LiveModel::TradeBuilt => {
                 self.session_mut(provider).accepted = None;
@@ -1476,12 +1515,12 @@ impl Coordinator<'_> {
         self.broadcast_provider_for(provider, None);
     }
 
-    pub(super) fn accept_provider_candle_trade(
+    fn accept_provider_candle_trade_batched(
         &mut self,
         provider: &str,
         generation: u64,
         trade: &MarketTrade,
-    ) -> Option<String> {
+    ) -> Option<(String, String, i64)> {
         let Ok(generation) = id(generation).map(ProviderGeneration) else {
             return None;
         };
@@ -1529,16 +1568,7 @@ impl Coordinator<'_> {
             .order_books
             .get_mut(&(provider.to_string(), instrument_id.clone()))
             .is_some_and(|order_book| order_book.accept_recent_trade(trade));
-        if trade_changed {
-            self.publish_non_bar_study_change(
-                provider,
-                &instrument_id,
-                &entitlement_id,
-                MarketStream::Trades,
-                observed_unix_nanos,
-            );
-        }
-        trade_changed.then_some(instrument_id)
+        trade_changed.then_some((instrument_id, entitlement_id, observed_unix_nanos))
     }
 
     pub(super) fn evaluate_price_alert_trade(&mut self, trade: &MarketTrade) {

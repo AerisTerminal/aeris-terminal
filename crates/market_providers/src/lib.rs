@@ -10,6 +10,7 @@
 pub(crate) use aeris_hyperliquid_market_adapter::display_depth as hyperliquid_display_depth;
 
 mod aggregated_crypto;
+mod aggregated_crypto_venues;
 mod binance;
 mod bybit;
 mod coinbase;

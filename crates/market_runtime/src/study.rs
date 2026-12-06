@@ -1933,6 +1933,34 @@ impl StudyRuntime {
         self.execute_pending_ranges_with_live(engine, pending, live_market, None)
     }
 
+    /// Returns true if any registered study subscribes to `change`'s instrument and is eligible
+    /// for non-bar updates (excluding `OnBarClose` studies and studies not requesting that stream).
+    #[must_use]
+    pub(crate) fn has_non_bar_dependents(&self, change: StudyNonBarChange<'_>) -> bool {
+        self.market_dependents.iter().any(|(series, study_ids)| {
+            series.provider_id == change.provider_id
+                && series.instrument_id == change.instrument_id
+                && series.entitlement_id == change.entitlement_id
+                && study_ids.iter().any(|study_id| {
+                    self.studies.get(study_id).is_some_and(|node| {
+                        !matches!(
+                            effective_update_cadence(node),
+                            StudyUpdateCadence::OnBarClose
+                        ) && node
+                            .definition
+                            .dependencies
+                            .iter()
+                            .any(|dep| match dep {
+                                StudyDependency::Market(input) => {
+                                    input.series == *series && input.streams.contains(change.stream)
+                                }
+                                StudyDependency::Output(_) => false,
+                            })
+                    })
+                })
+        })
+    }
+
     pub(crate) fn execute_live_non_bar_change_with_live<'a, F, R>(
         &mut self,
         engine: &MarketEngine,

@@ -6,6 +6,7 @@ pub mod browser;
 mod capability;
 mod credential_vault;
 pub mod data_root;
+mod diagnostics_uploader;
 mod dns;
 mod durable_container;
 mod file_manager;
@@ -38,6 +39,10 @@ pub use data_root::{
     ParsedDataRootArguments, active_data_root, initialize_data_root,
     migrate_legacy_native_data_root, native_data_root, parse_data_root_arguments,
 };
+pub use diagnostics_uploader::{
+    DEFAULT_DIAGNOSTICS_ENDPOINT, DiagnosticsUploaderConfig, DiagnosticsUploaderGuard,
+    start_diagnostics_uploader,
+};
 pub use dns::resolve_addresses;
 pub use durable_container::{
     DURABLE_CONTAINER_MAGIC, DURABLE_CONTAINER_VERSION, DurableCandidate, DurableContainer,
@@ -55,7 +60,7 @@ pub use live_market_gate::{
 };
 pub use market_socket::{
     MAXIMUM_MARKET_SOCKET_MESSAGE_BYTES, MarketSocket, MarketSocketError, MarketSocketEvent,
-    MarketSocketReadFailure, MarketSocketShutdown,
+    MarketSocketPoll, MarketSocketReadFailure, MarketSocketShutdown,
 };
 pub use network_notifications::{
     NativeNetworkMonitor, NativeNetworkMonitorCancellation, NetworkEvent, NetworkNotificationError,

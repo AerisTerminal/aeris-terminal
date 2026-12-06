@@ -34,14 +34,14 @@ pub fn parse_aggregate_decimal_to_fixed(raw: &str, scale: u32) -> CryptoResult<i
             "crypto decimal value is empty".to_string(),
         ));
     }
-    let text = if text.bytes().any(|byte| byte == b'e' || byte == b'E') {
-        expand_decimal_exponent(text).map_err(CryptoError::Decimal)?
+    let text: std::borrow::Cow<'_, str> = if text.bytes().any(|byte| byte == b'e' || byte == b'E') {
+        std::borrow::Cow::Owned(expand_decimal_exponent(text).map_err(CryptoError::Decimal)?)
     } else {
-        text.to_string()
+        std::borrow::Cow::Borrowed(text)
     };
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(&text)),
+        None => (false, text.strip_prefix('+').unwrap_or(text.as_ref())),
     };
     let mut parts = unsigned.split('.');
     let whole = parts.next().unwrap_or("");
@@ -138,16 +138,60 @@ pub fn multiply_fixed_decimal(lhs: i64, rhs: i64, scale: u32) -> CryptoResult<i6
 #[must_use]
 pub fn decimal_places_for_step(step: &str) -> u8 {
     let trimmed = step.trim();
-    let expanded = if trimmed.bytes().any(|b| b == b'e' || b == b'E') {
-        expand_decimal_exponent(trimmed).unwrap_or_else(|_| trimmed.to_string())
+    let expanded: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b == b'e' || b == b'E') {
+        expand_decimal_exponent(trimmed).map_or(
+            std::borrow::Cow::Borrowed(trimmed),
+            std::borrow::Cow::Owned,
+        )
     } else {
-        trimmed.to_string()
+        std::borrow::Cow::Borrowed(trimmed)
     };
     let Some((_, fraction)) = expanded.split_once('.') else {
         return 0;
     };
     let significant = fraction.trim_end_matches('0');
     u8::try_from(significant.len()).unwrap_or(8).min(8)
+}
+
+/// Zero-copy borrowed JSON decimal (string or number) for hot-path wire decoding without `f64`
+/// or per-field heap allocations.
+#[derive(Clone, Copy, Debug)]
+pub struct BorrowedDecimal<'a>(&'a serde_json::value::RawValue);
+
+impl<'a> BorrowedDecimal<'a> {
+    /// Returns the unquoted raw decimal text.
+    #[must_use]
+    pub fn as_str(self) -> &'a str {
+        let text = self.0.get().trim();
+        text.strip_prefix('"')
+            .and_then(|inner| inner.strip_suffix('"'))
+            .unwrap_or(text)
+    }
+
+    /// Converts the borrowed decimal strictly into `value * 10^scale`.
+    ///
+    /// # Errors
+    /// Returns an error for malformed text, over-precise fractions, or overflow.
+    pub fn to_fixed(self, scale: u32) -> CryptoResult<i64> {
+        parse_decimal_to_fixed(self.as_str(), scale).map_err(CryptoError::Decimal)
+    }
+
+    /// Converts an aggregate decimal into `value * 10^scale`, rounding surplus precision.
+    ///
+    /// # Errors
+    /// Returns an error for malformed input, unsupported scale, or overflow.
+    pub fn to_fixed_aggregate(self, scale: u32) -> CryptoResult<i64> {
+        parse_aggregate_decimal_to_fixed(self.as_str(), scale)
+    }
+}
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for BorrowedDecimal<'a> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <&'a serde_json::value::RawValue>::deserialize(deserializer).map(Self)
+    }
 }
 
 /// One JSON decimal captured as raw source text (string or number) without `f64`.
@@ -224,5 +268,27 @@ mod tests {
         assert_eq!(decimal_places_for_step("0.00010000"), 4);
         assert_eq!(decimal_places_for_step("1.00"), 0);
         assert_eq!(decimal_places_for_step("1e-5"), 5);
+    }
+
+    #[test]
+    fn borrowed_decimal_parses_quoted_numeric_negative_and_scientific_without_allocating() {
+        #[derive(serde::Deserialize)]
+        struct Wire<'a> {
+            #[serde(borrow)]
+            quoted: BorrowedDecimal<'a>,
+            #[serde(borrow)]
+            bare: BorrowedDecimal<'a>,
+            #[serde(borrow)]
+            sci: BorrowedDecimal<'a>,
+            #[serde(borrow)]
+            neg: BorrowedDecimal<'a>,
+        }
+
+        let json = r#"{"quoted":"64250.50","bare":0.125,"sci":"1.5e-5","neg":"-0.0025"}"#;
+        let wire: Wire<'_> = serde_json::from_str(json).expect("valid wire json");
+        assert_eq!(wire.quoted.to_fixed(8).unwrap(), 6_425_050_000_000);
+        assert_eq!(wire.bare.to_fixed(8).unwrap(), 12_500_000);
+        assert_eq!(wire.sci.to_fixed(8).unwrap(), 1_500);
+        assert_eq!(wire.neg.to_fixed(8).unwrap(), -250_000);
     }
 }

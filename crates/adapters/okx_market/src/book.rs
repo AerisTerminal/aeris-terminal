@@ -2,8 +2,8 @@
 //! `seqId`/`prevSeqId` continuity checking and `ctVal` base-unit scaling.
 
 use aeris_crypto_common::{
-    BookLevelUpdate, CryptoError, CryptoResult, LocalOrderBook, NORMALIZED_PRICE_SCALE,
-    NORMALIZED_QUANTITY_SCALE, RawDecimal, multiply_fixed_decimal,
+    BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, multiply_fixed_decimal,
 };
 use aeris_market_data::{DepthSnapshot, EventMetadata, QualifiedTimestamp, TopOfBookQuote};
 use serde::Deserialize;
@@ -166,15 +166,21 @@ impl OkxBookState {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct WireBookEntry {
-    bids: Vec<[RawDecimal; 4]>,
-    asks: Vec<[RawDecimal; 4]>,
-    ts: RawDecimal,
+struct WireBookEntry<'a> {
+    #[serde(borrow)]
+    bids: Vec<[BorrowedDecimal<'a>; 4]>,
+    #[serde(borrow)]
+    asks: Vec<[BorrowedDecimal<'a>; 4]>,
+    #[serde(borrow)]
+    ts: BorrowedDecimal<'a>,
     seq_id: i64,
     prev_seq_id: i64,
 }
 
-fn decode_levels(raw: &[[RawDecimal; 4]], ct_val_fixed: i64) -> CryptoResult<Vec<BookLevelUpdate>> {
+fn decode_levels(
+    raw: &[[BorrowedDecimal<'_>; 4]],
+    ct_val_fixed: i64,
+) -> CryptoResult<Vec<BookLevelUpdate>> {
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
         let price = entry[0].to_fixed(NORMALIZED_PRICE_SCALE)?;

@@ -6,6 +6,11 @@
 
 //! Native executable entry point.
 
+use mimalloc::MiMalloc;
+
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
+
 mod desktop;
 
 fn main() {
@@ -87,11 +92,21 @@ fn main() {
     );
     if let Err(error) = aeris_observability::install_panic_hook(
         &logs_directory,
-        release.release_identity,
+        release.release_identity.clone(),
         release.install_generation,
     ) {
         aeris_observability::diagnostic!("Aeris crash diagnostics could not start: {error}");
     }
+    let _diagnostics_uploader = aeris_platform_runtime::start_diagnostics_uploader(
+        aeris_platform_runtime::DiagnosticsUploaderConfig::for_desktop(
+            logs_directory,
+            log_path,
+            env!("CARGO_PKG_VERSION"),
+            release.release_identity,
+            release.install_generation,
+            readiness,
+        ),
+    );
 
     desktop::run(parsed.command_arguments, instance_lock);
 }

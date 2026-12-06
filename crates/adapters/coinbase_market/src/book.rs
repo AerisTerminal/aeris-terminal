@@ -1,8 +1,8 @@
 //! Coinbase Advanced Trade `level2` (`l2_data`) snapshot and incremental order book state.
 
 use aeris_crypto_common::{
-    BookLevelUpdate, CryptoError, CryptoResult, LocalOrderBook, NORMALIZED_PRICE_SCALE,
-    NORMALIZED_QUANTITY_SCALE, RawDecimal,
+    BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
 };
 use aeris_market_data::{DepthSnapshot, EventMetadata, QualifiedTimestamp, TopOfBookQuote};
 use serde::Deserialize;
@@ -150,21 +150,23 @@ impl CoinbaseBookState {
 }
 
 #[derive(Deserialize)]
-struct WireL2Event {
+struct WireL2Event<'a> {
     #[serde(rename = "type")]
-    event_type: String,
-    product_id: String,
-    #[serde(default)]
-    updates: Vec<WireL2Update>,
+    event_type: &'a str,
+    product_id: &'a str,
+    #[serde(default, borrow)]
+    updates: Vec<WireL2Update<'a>>,
 }
 
 #[derive(Deserialize)]
-struct WireL2Update {
-    side: String,
-    price_level: RawDecimal,
-    new_quantity: RawDecimal,
+struct WireL2Update<'a> {
+    side: &'a str,
+    #[serde(borrow)]
+    price_level: BorrowedDecimal<'a>,
+    #[serde(borrow)]
+    new_quantity: BorrowedDecimal<'a>,
     #[serde(default)]
-    event_time: Option<String>,
+    event_time: Option<&'a str>,
 }
 
 /// Decodes a Coinbase `l2_data` `events` array into [`CoinbaseBookMessage`] items.
@@ -187,7 +189,7 @@ pub fn decode_l2_events(
         for upd in event.updates {
             let price = upd.price_level.to_fixed(NORMALIZED_PRICE_SCALE)?;
             let quantity = upd.new_quantity.to_fixed(NORMALIZED_QUANTITY_SCALE)?;
-            if let Some(ref time) = upd.event_time
+            if let Some(time) = upd.event_time
                 && let Ok(parsed) = parse_rfc3339_nanos(time)
             {
                 ts_nanos = ts_nanos.max(parsed);

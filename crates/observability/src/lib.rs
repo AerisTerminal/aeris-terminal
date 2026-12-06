@@ -2,12 +2,17 @@
 
 mod diagnostic_output;
 mod feed_diagnostics;
+mod incident_report;
 mod overhead;
 
 pub use aeris_platform_sys::fs::write_file_durably;
 pub use diagnostic_output::{
     DEFAULT_LOG_FILE_BYTES, LOG_CHANNEL_CAPACITY, LogSinkGuard, flush_diagnostics,
     install_log_sink, install_panic_hook, write_diagnostic,
+};
+pub use incident_report::{
+    DiagnosticIncident, DiagnosticIncidentKind, INCIDENT_CHANNEL_CAPACITY, IncidentSinkGuard,
+    install_incident_sink, read_redacted_log_tail, redact_diagnostic_text, report_incident,
 };
 pub use feed_diagnostics::{
     ClockRelativeAge, DiagnosticsError, DiagnosticsQueue, FeedConnectionState, FeedCounter,

@@ -1,7 +1,7 @@
 //! Bybit V5 WebSocket `publicTrade` decoding.
 
 use aeris_crypto_common::{
-    CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, RawDecimal,
+    BorrowedDecimal, CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
 };
 use aeris_market_data::{AggressorSide, EventMetadata, MarketTrade, QualifiedTimestamp};
 use serde::Deserialize;
@@ -9,15 +9,15 @@ use serde::Deserialize;
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
 #[derive(Deserialize)]
-struct WireTradeItem {
+struct WireTradeItem<'a> {
     #[serde(rename = "T")]
     ts_ms: i64,
     #[serde(rename = "S")]
-    side: String,
-    #[serde(rename = "v")]
-    size: RawDecimal,
-    #[serde(rename = "p")]
-    price: RawDecimal,
+    side: &'a str,
+    #[serde(rename = "v", borrow)]
+    size: BorrowedDecimal<'a>,
+    #[serde(rename = "p", borrow)]
+    price: BorrowedDecimal<'a>,
     #[serde(rename = "i")]
     trade_id: String,
 }
@@ -44,7 +44,7 @@ pub fn decode_public_trades(
         if price <= 0 || quantity <= 0 {
             continue;
         }
-        let aggressor = match item.side.as_str() {
+        let aggressor = match item.side {
             "Buy" => AggressorSide::Buy,
             "Sell" => AggressorSide::Sell,
             _ => AggressorSide::Unknown,

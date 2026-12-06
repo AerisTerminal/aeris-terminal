@@ -155,6 +155,15 @@ pub enum MarketSocketEvent {
     Pong,
 }
 
+/// Outcome of a zero-copy text frame read via [`MarketSocket::read_event_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarketSocketPoll {
+    /// A complete text frame was delivered to the caller's callback.
+    Text,
+    /// A WebSocket pong frame arrived.
+    Pong,
+}
+
 impl MarketSocket {
     /// Opens the feed socket with a bounded TCP/TLS handshake.
     ///
@@ -260,12 +269,36 @@ impl MarketSocket {
         &mut self,
         deadline: Instant,
     ) -> Result<MarketSocketEvent, MarketSocketError> {
+        let mut owned = None;
+        match self.read_event_with(deadline, |text| {
+            owned = Some(text.to_owned());
+        })? {
+            MarketSocketPoll::Text => Ok(MarketSocketEvent::Text(owned.unwrap_or_default())),
+            MarketSocketPoll::Pong => Ok(MarketSocketEvent::Pong),
+        }
+    }
+
+    /// Reads one feed event without copying text frames into an intermediate `String`.
+    ///
+    /// Ping frames are answered in place and never surface; text frames are
+    /// borrowed directly from the WebSocket buffer for the duration of `on_text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on close frames, binary frames, oversized messages,
+    /// I/O failure, deadline expiry, or cancellation.
+    pub fn read_event_with(
+        &mut self,
+        deadline: Instant,
+        mut on_text: impl FnMut(&str),
+    ) -> Result<MarketSocketPoll, MarketSocketError> {
         self.set_read_deadline(deadline);
         loop {
             let message = self.socket.read().map_err(map_read_error)?;
             match message {
                 Message::Text(text) => {
-                    return Ok(MarketSocketEvent::Text(text.as_str().to_owned()));
+                    on_text(text.as_str());
+                    return Ok(MarketSocketPoll::Text);
                 }
                 Message::Binary(_) => return Err(MarketSocketError::Binary),
                 Message::Ping(_) => {
@@ -275,7 +308,7 @@ impl MarketSocket {
                     self.set_write_deadline(write_deadline());
                     self.socket.flush().map_err(|_| MarketSocketError::Pong)?;
                 }
-                Message::Pong(_) => return Ok(MarketSocketEvent::Pong),
+                Message::Pong(_) => return Ok(MarketSocketPoll::Pong),
                 Message::Close(_) => return Err(MarketSocketError::Closed),
                 Message::Frame(_) => {}
             }

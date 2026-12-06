@@ -227,10 +227,10 @@ fn coordinator_turn(
             }
         }
     }
-    let drained = drain_coordinator_events(coordinator);
+    let drain = drain_coordinator_events(coordinator);
     let now = coordinator.clock.monotonic();
     let due = coordinator.take_due_timers(now);
-    let active = coordinator.pending_activity || drained > 0;
+    let active = coordinator.pending_activity || drain.drained > 0;
     coordinator.pending_activity = false;
     if active || due.contains(TimerKey::TRADE_TAPE) {
         coordinator.broadcast_dirty_trade_tapes();
@@ -280,7 +280,7 @@ fn coordinator_turn(
         coordinator.refresh_deadlines();
     }
     coordinator.signal_pending_consumers();
-    let wait = if drained >= REALTIME_DRAIN_BUDGET {
+    let wait = if drain.drained >= REALTIME_DRAIN_BUDGET || drain.yielded_early {
         Some(Duration::ZERO)
     } else {
         match (coordinator.next_wait(), test_wait) {
@@ -357,6 +357,8 @@ impl<'a> Coordinator<'a> {
             control_retry: false,
             series_effects: super::lifecycle::EffectBuf::default(),
             order_books: BTreeMap::new(),
+            dirty_order_books: BTreeSet::new(),
+            order_book_broadcast_mode: OrderBookBroadcastMode::Immediate,
             display_depth: BTreeMap::new(),
             display_generations: BTreeMap::new(),
             price_alerts: PriceAlertRegistry::default(),
@@ -391,7 +393,19 @@ fn configured_studies() -> StudyRuntime {
     })
 }
 
-fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> usize {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OrderBookBroadcastMode {
+    Immediate,
+    Deferred,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DrainOutcome {
+    drained: usize,
+    yielded_early: bool,
+}
+
+fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> DrainOutcome {
     if let Some(wake) = coordinator.providers.wake {
         for (provider, slot) in wake.slots.iter() {
             if slot.catalog_overflow.swap(false, Ordering::AcqRel) {
@@ -400,6 +414,8 @@ fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> usize {
         }
     }
     let mut drained = 0;
+    let mut yielded_early = false;
+    coordinator.order_book_broadcast_mode = OrderBookBroadcastMode::Deferred;
     let started = Instant::now();
     let first_lane = coordinator
         .providers
@@ -446,6 +462,7 @@ fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> usize {
             if let Some(wake) = coordinator.providers.wake
                 && started.elapsed() >= Duration::from_millis(4)
             {
+                yielded_early = true;
                 wake.notify();
                 break 'drain;
             }
@@ -454,8 +471,13 @@ fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> usize {
             break;
         }
     }
+    coordinator.order_book_broadcast_mode = OrderBookBroadcastMode::Immediate;
+    coordinator.flush_dirty_order_books();
     apply_reported_provider_faults(coordinator);
-    drained
+    DrainOutcome {
+        drained,
+        yielded_early,
+    }
 }
 
 /// Marks each provider whose event queue overflowed as recovering and each provider whose
@@ -489,6 +511,12 @@ fn apply_reported_provider_faults(coordinator: &mut Coordinator<'_>) {
             diagnostic!(
                 "Aeris market {provider} event queue overflowed at generation {generation}"
             );
+            aeris_observability::report_incident(
+                aeris_observability::DiagnosticIncidentKind::QueueOverflow,
+                provider,
+                generation,
+                descriptor.capabilities.overflow_recovery_detail,
+            );
         }
         for (provider, slot) in wake.slots.iter() {
             let generation = slot.pending_failure.swap(0, Ordering::AcqRel);
@@ -501,6 +529,12 @@ fn apply_reported_provider_faults(coordinator: &mut Coordinator<'_>) {
                 diagnostic!(
                     "Aeris market {provider} stopped after retry limit at generation {generation}"
                 );
+                aeris_observability::report_incident(
+                    aeris_observability::DiagnosticIncidentKind::ProviderRetryExhausted,
+                    provider,
+                    generation,
+                    "Adapter transport retry scheduler exhausted",
+                );
             }
         }
     }
@@ -512,7 +546,7 @@ fn apply_reported_provider_faults(coordinator: &mut Coordinator<'_>) {
 pub(super) fn drain_shutdown_provider_events(coordinator: &mut Coordinator<'_>) {
     let maximum_rounds = REALTIME_CAPACITY.div_ceil(REALTIME_DRAIN_BUDGET).max(1);
     for _ in 0..maximum_rounds {
-        if drain_coordinator_events(coordinator) == 0 {
+        if drain_coordinator_events(coordinator).drained == 0 {
             break;
         }
     }
@@ -551,6 +585,8 @@ pub(super) struct Coordinator<'a> {
     pub(super) control_retry: bool,
     pub(super) series_effects: super::lifecycle::EffectBuf,
     pub(super) order_books: BTreeMap<(String, String), ProviderOrderBook>,
+    pub(super) dirty_order_books: BTreeSet<(String, String)>,
+    pub(super) order_book_broadcast_mode: OrderBookBroadcastMode,
     /// Provider-aggregated depth used only for DOM presentation.
     /// Canonical `order_books` remain sourced from the standard full-precision
     /// L2 subscription.
@@ -1970,6 +2006,8 @@ mod tests {
             control_retry: false,
             series_effects: super::super::lifecycle::EffectBuf::default(),
             order_books: BTreeMap::new(),
+            dirty_order_books: BTreeSet::new(),
+            order_book_broadcast_mode: OrderBookBroadcastMode::Immediate,
             display_depth: BTreeMap::new(),
             display_generations: BTreeMap::new(),
             price_alerts: PriceAlertRegistry::default(),

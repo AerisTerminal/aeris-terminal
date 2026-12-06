@@ -29,9 +29,10 @@ pub(super) struct ProviderOrderBook {
     pub(super) book: OrderBook,
     pub(super) top_of_book: Option<TopOfBookQuote>,
     pub(super) recent_trades: VecDeque<crate::RetainedMarketTrade>,
-    /// Sweeps classified once per ingested trade over the trailing window of
-    /// `recent_trades`; shared by every tape publication until reclassified.
+    /// Sweeps classified lazily over the trailing window of `recent_trades` when
+    /// a tape publication consumes them; shared by every consumer until reclassified.
     pub(super) trade_sweeps: Arc<[crate::MarketTradeSweep]>,
+    trade_sweeps_state: SweepCacheState,
     sweep_scratch: Vec<super::trade_sweeps::SweepClassifierTrade>,
     pub(super) traded_volumes: BTreeMap<i64, AggressorTradeVolumes>,
     pub(super) trade_session_generation: u64,
@@ -51,6 +52,13 @@ pub(super) struct ProviderOrderBook {
     order_level_subscription: OrderLevelSubscription,
     /// Images discarded since this book opened, for consumer diagnostics.
     pub(super) order_level_recoveries: u64,
+}
+
+/// Whether `trade_sweeps` reflects the latest `recent_trades` window.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SweepCacheState {
+    Current,
+    Dirty,
 }
 
 /// Whether current demand holds one of a provider's bounded order-level
@@ -79,6 +87,7 @@ impl ProviderOrderBook {
             top_of_book: None,
             recent_trades: VecDeque::new(),
             trade_sweeps: std::sync::Arc::from([]),
+            trade_sweeps_state: SweepCacheState::Current,
             sweep_scratch: Vec::new(),
             traded_volumes: BTreeMap::new(),
             trade_session_generation,
@@ -232,6 +241,7 @@ impl ProviderOrderBook {
     fn reset_recent_trades_for_session(&mut self, session_generation: u64) {
         self.recent_trades.clear();
         self.trade_sweeps = std::sync::Arc::from([]);
+        self.trade_sweeps_state = SweepCacheState::Current;
         self.trade_tape_rewrite_generation = self.trade_tape_rewrite_generation.saturating_add(1);
         self.traded_volumes.clear();
         self.trade_session_generation = session_generation;
@@ -285,9 +295,19 @@ impl ProviderOrderBook {
         if changed {
             self.trade_tape_revision = self.trade_tape_revision.saturating_add(1);
             self.trade_tape_dirty = true;
-            self.refresh_trade_sweeps();
+            self.trade_sweeps_state = SweepCacheState::Dirty;
         }
         changed
+    }
+
+    /// Reclassifies sweeps over the trailing window once before a tape publication
+    /// reads `trade_sweeps`, avoiding redundant per-trade scans during trade bursts.
+    pub(super) fn ensure_trade_sweeps_current(&mut self) {
+        if self.trade_sweeps_state == SweepCacheState::Current {
+            return;
+        }
+        self.trade_sweeps_state = SweepCacheState::Current;
+        self.refresh_trade_sweeps();
     }
 
     /// Reclassifies sweeps over the trailing window after any retention or
@@ -372,7 +392,7 @@ impl ProviderOrderBook {
             .trade_tape_revision
             .saturating_add(1 + u64::from(pruned_before));
         self.trade_tape_dirty = true;
-        self.refresh_trade_sweeps();
+        self.trade_sweeps_state = SweepCacheState::Dirty;
         true
     }
 

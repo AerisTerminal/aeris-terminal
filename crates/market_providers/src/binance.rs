@@ -34,20 +34,22 @@ use aeris_market_runtime::{
         ReconnectPolicy, TradeDemandPolicy,
     },
 };
-use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
+use aeris_observability::diagnostic;
+use aeris_platform_runtime::{MarketSocket, MarketSocketPoll};
 
 use crate::crypto_runtime::{
-    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCatalogControl,
-    CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
-    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, IDLE_CONTROL_POLL,
+    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCandleBatcher,
+    CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
+    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, CryptoTradeBatcher,
     READ_TIMEOUT, SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
-    emit_lifecycle, now_unix_nanos, publish_catalog_event, reject_catalog,
+    emit_lifecycle, next_session_sink, now_unix_nanos, publish_catalog_event, reject_catalog,
 };
 
 pub(crate) const BINANCE_PUBLIC_ACCOUNT_ID: &str = "binance-public";
 pub(crate) const BINANCE_PUBLIC_ENTITLEMENT_ID: &str = "binance-public";
 const CATALOG_WORKER_NAME: &str = "aeris-binance-catalog";
 const PROVIDER_WORKER_NAME: &str = "aeris-binance-provider";
+const PING_INTERVAL: Duration = Duration::from_secs(20);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 const RESYNC_COOLDOWN: Duration = Duration::from_secs(2);
 
@@ -555,19 +557,11 @@ fn run_realtime(
     let mut demand = CryptoDemand::default();
     let mut http = BinanceHttpClient::default();
 
+    let mut reconnect = None;
+
     loop {
-        if stop.load(Ordering::Acquire) {
+        let Some(sink) = next_session_sink(controls, stop, &mut demand, &mut reconnect) else {
             return;
-        }
-        // Wait for Connect while keeping the latest demand.
-        let sink = match controls.recv_timeout(IDLE_CONTROL_POLL) {
-            Ok(CryptoRealtimeControl::Connect(sink)) => sink,
-            Ok(CryptoRealtimeControl::Subscribe(next)) => {
-                demand = next;
-                continue;
-            }
-            Ok(CryptoRealtimeControl::Stop) | Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
         };
 
         let generation = sink.epoch.get().get();
@@ -602,9 +596,14 @@ fn run_realtime(
         let mut connected = false;
         let mut failed = false;
         let mut backfilled_trades: BTreeSet<String> = BTreeSet::new();
+        let mut trade_batcher = CryptoTradeBatcher::new();
+        let mut candle_batcher = CryptoCandleBatcher::new();
+        let mut last_ping = Instant::now();
 
         'session: loop {
             if stop.load(Ordering::Acquire) {
+                trade_batcher.clear();
+                candle_batcher.clear();
                 futures_market.close();
                 futures_public.close();
                 spot.close();
@@ -612,7 +611,18 @@ fn run_realtime(
             }
             while let Ok(ctrl) = controls.try_recv() {
                 match ctrl {
-                    CryptoRealtimeControl::Connect(_) | CryptoRealtimeControl::Stop => {
+                    CryptoRealtimeControl::Connect(next) => {
+                        trade_batcher.clear();
+                        candle_batcher.clear();
+                        futures_market.close();
+                        futures_public.close();
+                        spot.close();
+                        reconnect = Some(next);
+                        break 'session;
+                    }
+                    CryptoRealtimeControl::Stop => {
+                        trade_batcher.clear();
+                        candle_batcher.clear();
                         futures_market.close();
                         futures_public.close();
                         spot.close();
@@ -644,6 +654,7 @@ fn run_realtime(
                     &mut http,
                     &mut futures_market.trade_dedup,
                     &mut spot.trade_dedup,
+                    &mut trade_batcher,
                     sink,
                     events,
                     wake,
@@ -703,6 +714,7 @@ fn run_realtime(
                 }
             }
 
+            let send_ping = last_ping.elapsed() >= PING_INTERVAL;
             let mut any_socket = false;
             for seg in [&mut futures_market, &mut futures_public, &mut spot] {
                 if seg.socket.is_none() {
@@ -710,37 +722,49 @@ fn run_realtime(
                 }
                 any_socket = true;
                 if seg.last_activity.elapsed() > SILENCE_TIMEOUT {
+                    diagnostic!("Aeris binance {:?} silent for >45s; reconnecting", seg.kind);
                     failed = true;
                     break 'session;
                 }
-                for frame_idx in 0..32 {
-                    let timeout = if frame_idx == 0 {
-                        READ_TIMEOUT
-                    } else {
-                        Duration::from_millis(1)
+                if send_ping
+                    && let Some(sock) = seg.socket.as_mut()
+                    && let Err(err) = sock.send_ping()
+                {
+                    diagnostic!("Aeris binance {:?} keepalive failed ({err}); reconnecting", seg.kind);
+                    failed = true;
+                    break 'session;
+                }
+                let deadline = Instant::now() + READ_TIMEOUT;
+                for _ in 0..32 {
+                    let Some(mut sock) = seg.socket.take() else {
+                        break;
                     };
-                    let read = match seg.socket.as_mut() {
-                        Some(sock) => sock.read_event(Instant::now() + timeout),
-                        None => break,
-                    };
+                    let mut saw_text = false;
+                    let read = sock.read_event_with(deadline, |text| {
+                        saw_text = true;
+                        seg.last_activity = Instant::now();
+                        handle_binance_frame(
+                            seg,
+                            text,
+                            &demand,
+                            &mut http,
+                            liquidation_ledger,
+                            &mut trade_batcher,
+                            &mut candle_batcher,
+                            sink,
+                            events,
+                            wake,
+                            stop,
+                            generation,
+                            &mut seq,
+                        );
+                    });
+                    seg.socket = Some(sock);
                     match read {
-                        Ok(MarketSocketEvent::Text(text)) => {
-                            seg.last_activity = Instant::now();
-                            handle_binance_frame(
-                                seg,
-                                &text,
-                                &demand,
-                                &mut http,
-                                liquidation_ledger,
-                                sink,
-                                events,
-                                wake,
-                                stop,
-                                generation,
-                                &mut seq,
-                            );
+                        Ok(MarketSocketPoll::Text) => {
+                            let _ = saw_text;
                         }
-                        Ok(MarketSocketEvent::Pong) => {
+                        Ok(MarketSocketPoll::Pong) => {
                             seg.last_activity = Instant::now();
                             emit_data(
                                 sink,
@@ -750,19 +774,28 @@ fn run_realtime(
                             );
                         }
                         Err(err) if err.is_read_timeout() => break,
-                        Err(_) => {
+                        Err(err) => {
+                            diagnostic!("Aeris binance {:?} socket disconnected ({err}); reconnecting", seg.kind);
                             failed = true;
                             break 'session;
                         }
                     }
                 }
             }
+            if send_ping {
+                last_ping = Instant::now();
+            }
+
+            trade_batcher.flush_due(sink, events, wake, generation);
+            candle_batcher.flush(sink, events, wake, generation);
 
             if !any_socket {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
 
+        trade_batcher.clear();
+        candle_batcher.clear();
         futures_market.close();
         futures_public.close();
         spot.close();
@@ -796,6 +829,7 @@ fn backfill_binance_trades(
     http_client: &mut BinanceHttpClient,
     futures_dedup: &mut BTreeMap<String, TradeDedupRing<u64>>,
     spot_dedup: &mut BTreeMap<String, TradeDedupRing<u64>>,
+    trade_batcher: &mut CryptoTradeBatcher,
     sink: ProviderEventSink,
     events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
@@ -804,7 +838,6 @@ fn backfill_binance_trades(
     seq: &mut u64,
 ) {
     const BACKFILL_PAGES: usize = 5;
-    const CHUNK_SIZE: usize = 500;
     backfilled.retain(|sym| demand.trades.iter().any(|t| t.provider_symbol == *sym));
     for inst in &demand.trades {
         if stop.load(Ordering::Acquire) {
@@ -837,29 +870,17 @@ fn backfill_binance_trades(
         let dedup = dedup_map
             .entry(sym.wire_symbol.clone())
             .or_insert_with(|| TradeDedupRing::new(8_192));
-        let mut batch = Vec::with_capacity(CHUNK_SIZE);
-        for (agg_id, trade) in trades {
-            if dedup.insert(agg_id) {
-                batch.push(trade);
-                if batch.len() >= CHUNK_SIZE {
-                    emit_data(
-                        sink,
-                        events,
-                        CryptoRealtimeEvent::Trades(generation, std::mem::take(&mut batch)),
-                        wake,
-                    );
-                }
-            }
-        }
-        if !batch.is_empty() {
-            emit_data(
-                sink,
-                events,
-                CryptoRealtimeEvent::Trades(generation, batch),
-                wake,
-            );
-        }
+        trade_batcher.push_many(
+            trades
+                .into_iter()
+                .filter_map(|(agg_id, trade)| dedup.insert(agg_id).then_some(trade)),
+            sink,
+            events,
+            wake,
+            generation,
+        );
     }
+    trade_batcher.flush_now(sink, events, wake, generation);
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -869,6 +890,8 @@ fn handle_binance_frame(
     demand: &CryptoDemand,
     http: &mut BinanceHttpClient,
     liquidation_ledger: &LiquidationLedger,
+    trade_batcher: &mut CryptoTradeBatcher,
+    candle_batcher: &mut CryptoCandleBatcher,
     sink: ProviderEventSink,
     events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
@@ -905,12 +928,7 @@ fn handle_binance_frame(
                     .entry(sym)
                     .or_insert_with(|| TradeDedupRing::new(4_096));
                 if ring.insert(agg_id) {
-                    emit_data(
-                        sink,
-                        events,
-                        CryptoRealtimeEvent::Trades(generation, vec![trade]),
-                        wake,
-                    );
+                    trade_batcher.push(trade, sink, events, wake, generation);
                 }
             }
         }
@@ -944,11 +962,12 @@ fn handle_binance_frame(
         BinanceWsEvent::Kline(raw) => {
             if let Ok((sym, interval, live)) = decode_live_candle(&raw) {
                 let provider_symbol = format!("{}:{sym}", seg.kind.prefix());
-                emit_data(
+                candle_batcher.push(
+                    (provider_symbol, interval, live.bar),
                     sink,
                     events,
-                    CryptoRealtimeEvent::Candle(generation, provider_symbol, interval, live.bar),
                     wake,
+                    generation,
                 );
             }
         }
@@ -1101,21 +1120,31 @@ mod tests {
         let mut http = BinanceHttpClient::default();
         let stop = Arc::new(AtomicBool::new(false));
         let liquidation_ledger = LiquidationLedger::new();
+        let mut trade_batcher = CryptoTradeBatcher::new();
+        let mut candle_batcher = CryptoCandleBatcher::new();
         let mut seq = 0u64;
+        let mut dispatch = |frame: &str, seq: &mut u64| {
+            handle_binance_frame(
+                &mut seg,
+                frame,
+                &demand,
+                &mut http,
+                &liquidation_ledger,
+                &mut trade_batcher,
+                &mut candle_batcher,
+                sink,
+                &events,
+                &wake,
+                &stop,
+                7,
+                seq,
+            );
+            trade_batcher.flush_now(sink, &events, &wake, 7);
+        };
 
         // Trade for SOLUSDT (3rd instrument) should bump seq once and emit one trade for SOLUSDT.
-        let agg_frame = r#"{"stream":"solusdt@aggTrade","data":{"e":"aggTrade","E":1700000000100,"s":"SOLUSDT","a":42,"p":"150.25","q":"2.5","f":1,"l":1,"T":1700000000050,"m":false}}"#;
-        handle_binance_frame(
-            &mut seg,
-            agg_frame,
-            &demand,
-            &mut http,
-            &liquidation_ledger,
-            sink,
-            &events,
-            &wake,
-            &stop,
-            7,
+        dispatch(
+            r#"{"stream":"solusdt@aggTrade","data":{"e":"aggTrade","E":1700000000100,"s":"SOLUSDT","a":42,"p":"150.25","q":"2.5","f":1,"l":1,"T":1700000000050,"m":false}}"#,
             &mut seq,
         );
         assert_eq!(seq, 1);
@@ -1130,36 +1159,16 @@ mod tests {
         }
 
         // Unmatched symbol must not bump seq or emit.
-        let unmatched_frame = r#"{"stream":"dogeusdt@aggTrade","data":{"e":"aggTrade","E":1700000000200,"s":"DOGEUSDT","a":99,"p":"0.20","q":"100","f":1,"l":1,"T":1700000000150,"m":true}}"#;
-        handle_binance_frame(
-            &mut seg,
-            unmatched_frame,
-            &demand,
-            &mut http,
-            &liquidation_ledger,
-            sink,
-            &events,
-            &wake,
-            &stop,
-            7,
+        dispatch(
+            r#"{"stream":"dogeusdt@aggTrade","data":{"e":"aggTrade","E":1700000000200,"s":"DOGEUSDT","a":99,"p":"0.20","q":"100","f":1,"l":1,"T":1700000000150,"m":true}}"#,
             &mut seq,
         );
         assert_eq!(seq, 1);
         assert!(rx.try_recv().is_err());
 
         // BookTicker for ETHUSDT (2nd instrument) should bump seq once and emit quote for ETHUSDT.
-        let ticker_frame = r#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":10,"s":"ETHUSDT","b":"3200.50","B":"1.5","a":"3200.60","A":"2.0","T":1700000000300,"E":1700000000301}}"#;
-        handle_binance_frame(
-            &mut seg,
-            ticker_frame,
-            &demand,
-            &mut http,
-            &liquidation_ledger,
-            sink,
-            &events,
-            &wake,
-            &stop,
-            7,
+        dispatch(
+            r#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":10,"s":"ETHUSDT","b":"3200.50","B":"1.5","a":"3200.60","A":"2.0","T":1700000000300,"E":1700000000301}}"#,
             &mut seq,
         );
         assert_eq!(seq, 2);

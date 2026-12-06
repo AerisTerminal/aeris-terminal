@@ -2,7 +2,7 @@
 //! (Binance, Bybit, OKX, Coinbase, and the Aggregated multi-venue feed).
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -44,6 +44,10 @@ pub(crate) const LIFECYCLE_EMIT_BACKPRESSURE: Duration = Duration::from_secs(2);
 pub(crate) const LIFECYCLE_EMIT_POLL: Duration = Duration::from_millis(20);
 pub(crate) const CATALOG_REFRESH_INTERVAL: Duration = Duration::from_mins(5);
 pub(crate) const CATALOG_POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const TRADE_BATCH_SIZE: usize = 128;
+pub(crate) const TRADE_BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(12);
+pub(crate) const MAXIMUM_PENDING_TRADES: usize = 16_384;
+pub(crate) const MAXIMUM_PENDING_CANDLES: usize = 512;
 
 /// Instrument routing identity carried in a provider demand update.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -1028,6 +1032,243 @@ pub(crate) fn emit_data(
     }
 }
 
+/// Bounded per-session trade batcher that coalesces high-frequency exchange prints into
+/// multi-trade channel messages and absorbs transient coordinator backpressure before
+/// declaring an overflow.
+pub(crate) struct CryptoTradeBatcher {
+    pending: VecDeque<MarketTrade>,
+    last_flush: Instant,
+}
+
+impl CryptoTradeBatcher {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: VecDeque::with_capacity(TRADE_BATCH_SIZE * 2),
+            last_flush: Instant::now(),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.last_flush = Instant::now();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        trade: MarketTrade,
+        sink: ProviderEventSink,
+        events: &CryptoEventSender,
+        wake: &ProviderCoordinatorWake,
+        generation: u64,
+    ) {
+        if wake.overflowed(events.provider, generation) {
+            self.pending.clear();
+            return;
+        }
+        self.pending.push_back(trade);
+        if self.pending.len() >= TRADE_BATCH_SIZE {
+            self.flush_internal(false, sink, events, wake, generation);
+        }
+    }
+
+    pub(crate) fn push_many(
+        &mut self,
+        trades: impl IntoIterator<Item = MarketTrade>,
+        sink: ProviderEventSink,
+        events: &CryptoEventSender,
+        wake: &ProviderCoordinatorWake,
+        generation: u64,
+    ) {
+        if wake.overflowed(events.provider, generation) {
+            self.pending.clear();
+            return;
+        }
+        self.pending.extend(trades);
+        if self.pending.len() >= TRADE_BATCH_SIZE {
+            self.flush_internal(false, sink, events, wake, generation);
+        }
+    }
+
+    pub(crate) fn flush_due(
+        &mut self,
+        sink: ProviderEventSink,
+        events: &CryptoEventSender,
+        wake: &ProviderCoordinatorWake,
+        generation: u64,
+    ) {
+        self.flush_internal(false, sink, events, wake, generation);
+    }
+
+    pub(crate) fn flush_now(
+        &mut self,
+        sink: ProviderEventSink,
+        events: &CryptoEventSender,
+        wake: &ProviderCoordinatorWake,
+        generation: u64,
+    ) {
+        self.flush_internal(true, sink, events, wake, generation);
+    }
+
+    fn flush_internal(
+        &mut self,
+        force: bool,
+        sink: ProviderEventSink,
+        events: &CryptoEventSender,
+        wake: &ProviderCoordinatorWake,
+        generation: u64,
+    ) {
+        if wake.overflowed(events.provider, generation) {
+            self.pending.clear();
+            return;
+        }
+        while !self.pending.is_empty()
+            && (force
+                || self.pending.len() >= TRADE_BATCH_SIZE
+                || self.last_flush.elapsed() >= TRADE_BATCH_FLUSH_INTERVAL)
+        {
+            let count = self.pending.len().min(TRADE_BATCH_SIZE);
+            let batch: Vec<MarketTrade> = self.pending.drain(..count).collect();
+            match events
+                .events
+                .try_send(sink.stamp(CryptoRealtimeEvent::Trades(generation, batch)))
+            {
+                Ok(()) => {
+                    wake.notify();
+                    self.last_flush = Instant::now();
+                }
+                Err(TrySendError::Full(fenced)) => {
+                    if let CryptoRealtimeEvent::Trades(_, returned) = fenced.value {
+                        for trade in returned.into_iter().rev() {
+                            self.pending.push_front(trade);
+                        }
+                    }
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.pending.clear();
+                    return;
+                }
+            }
+        }
+        if self.pending.len() > MAXIMUM_PENDING_TRADES {
+            self.pending.clear();
+            wake.report_overflow(events.provider, generation);
+        }
+    }
+}
+
+/// Bounded per-session candle queue that absorbs brief channel pressure and coalesces
+/// repeated updates for the same `(symbol, interval, open_timestamp)` before falling back
+/// to overflow recovery.
+pub(crate) struct CryptoCandleBatcher {
+    pending: VecDeque<(String, String, MarketBar)>,
+}
+
+impl CryptoCandleBatcher {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: VecDeque::with_capacity(64),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+    }
+
+    pub(crate) fn push(
+        &mut self,
+        candle: (String, String, MarketBar),
+        sink: ProviderEventSink,
+        events: &CryptoEventSender,
+        wake: &ProviderCoordinatorWake,
+        generation: u64,
+    ) {
+        if wake.overflowed(events.provider, generation) {
+            self.pending.clear();
+            return;
+        }
+        let (symbol, interval, bar) = candle;
+        if let Some(existing) = self.pending.iter_mut().rev().find(|(s, iv, b)| {
+            s == &symbol
+                && iv == &interval
+                && b.exchange_timestamp_unix_nanos == bar.exchange_timestamp_unix_nanos
+        }) {
+            existing.2 = bar;
+        } else {
+            self.pending.push_back((symbol, interval, bar));
+        }
+        self.flush(sink, events, wake, generation);
+    }
+
+    pub(crate) fn flush(
+        &mut self,
+        sink: ProviderEventSink,
+        events: &CryptoEventSender,
+        wake: &ProviderCoordinatorWake,
+        generation: u64,
+    ) {
+        if wake.overflowed(events.provider, generation) {
+            self.pending.clear();
+            return;
+        }
+        while let Some((symbol, interval, bar)) = self.pending.pop_front() {
+            match events
+                .events
+                .try_send(sink.stamp(CryptoRealtimeEvent::Candle(
+                    generation, symbol, interval, bar,
+                ))) {
+                Ok(()) => wake.notify(),
+                Err(TrySendError::Full(fenced)) => {
+                    if let CryptoRealtimeEvent::Candle(_, symbol, interval, bar) = fenced.value {
+                        self.pending.push_front((symbol, interval, bar));
+                    }
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.pending.clear();
+                    return;
+                }
+            }
+        }
+        if self.pending.len() > MAXIMUM_PENDING_CANDLES {
+            self.pending.clear();
+            wake.report_overflow(events.provider, generation);
+        }
+    }
+}
+
+/// Waits on an idle realtime worker's controls for the sink of its next session, keeping the
+/// latest demand. A `Connect` the worker took while a session was running ends that session
+/// and arrives here as `reconnect`: it starts the next session at once, because the
+/// coordinator sends one `Connect` per session generation and never repeats it. Returns
+/// `None` when the worker must exit.
+pub(crate) fn next_session_sink(
+    controls: &Receiver<CryptoRealtimeControl>,
+    stop: &AtomicBool,
+    demand: &mut CryptoDemand,
+    reconnect: &mut Option<ProviderEventSink>,
+) -> Option<ProviderEventSink> {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(sink) = reconnect.take() {
+            return Some(sink);
+        }
+        match controls.recv_timeout(IDLE_CONTROL_POLL) {
+            Ok(CryptoRealtimeControl::Connect(sink)) => return Some(sink),
+            Ok(CryptoRealtimeControl::Subscribe(next)) => *demand = next,
+            Ok(CryptoRealtimeControl::Stop) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 /// Current monotonic-ish wall-clock Unix nanoseconds for `received_unix_nanos`.
 #[must_use]
 pub(crate) fn now_unix_nanos() -> i64 {
@@ -1090,6 +1331,55 @@ mod tests {
             &wake,
         );
         assert!(received.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_reconnect_taken_mid_session_starts_the_next_session_without_another_connect() {
+        let mut epochs = aeris_market_engine::fence::EpochSequence::<ProviderTag>::default();
+        let first = ProviderEventSink {
+            epoch: epochs.next(),
+        };
+        let recovered = ProviderEventSink {
+            epoch: epochs.next(),
+        };
+        let (controls_tx, controls) = mpsc::sync_channel(REALTIME_CONTROL_CAPACITY);
+        let stop = AtomicBool::new(false);
+        let mut demand = CryptoDemand::default();
+        let mut reconnect = None;
+
+        controls_tx
+            .send(CryptoRealtimeControl::Connect(first))
+            .expect("control lane");
+        let started = next_session_sink(&controls, &stop, &mut demand, &mut reconnect)
+            .expect("first session");
+        assert_eq!(started.epoch, first.epoch);
+
+        // An overflow recovery: the coordinator sends one Connect while the session still runs,
+        // the session loop takes it and ends, and nothing else arrives on the control lane.
+        reconnect = Some(recovered);
+        let resumed = next_session_sink(&controls, &stop, &mut demand, &mut reconnect)
+            .expect("recovered session");
+        assert_eq!(resumed.epoch, recovered.epoch);
+        assert!(reconnect.is_none());
+
+        // Demand received while idle is kept for the next session.
+        let latest = CryptoDemand {
+            trades: vec![CryptoInstrumentDemand::default()],
+            ..CryptoDemand::default()
+        };
+        controls_tx
+            .send(CryptoRealtimeControl::Subscribe(latest.clone()))
+            .expect("control lane");
+        controls_tx
+            .send(CryptoRealtimeControl::Connect(first))
+            .expect("control lane");
+        next_session_sink(&controls, &stop, &mut demand, &mut reconnect).expect("next session");
+        assert_eq!(demand, latest);
+
+        // Stopping the worker wins over a pending reconnect.
+        reconnect = Some(recovered);
+        stop.store(true, Ordering::Release);
+        assert!(next_session_sink(&controls, &stop, &mut demand, &mut reconnect).is_none());
     }
 
     #[test]
@@ -1224,5 +1514,153 @@ mod tests {
             assert_eq!(terms.currency, "USD");
             assert_eq!(terms.route.provider_id, provider);
         }
+    }
+
+    fn make_test_trade(seq: u64) -> MarketTrade {
+        MarketTrade {
+            metadata: aeris_market_data::EventMetadata {
+                provider_id: "crypto_agg".to_string(),
+                instrument_id: "instrument:crypto_agg:BTCUSDT.P".to_string(),
+                entitlement_id: "crypto-agg-public".to_string(),
+                source_sequence: seq,
+                session_generation: 3,
+                timestamps: aeris_market_data::QualifiedTimestamp {
+                    exchange_unix_nanos: Some(1_000_000_000 + i64::try_from(seq).unwrap()),
+                    provider_unix_nanos: Some(1_000_000_000 + i64::try_from(seq).unwrap()),
+                    received_unix_nanos: 1_000_000_000 + i64::try_from(seq).unwrap(),
+                },
+            },
+            trade_id: format!("bin:{seq}"),
+            price: 6_500_000_000_000,
+            quantity: 10_000_000,
+            aggressor: aeris_market_data::AggressorSide::Buy,
+        }
+    }
+
+    #[test]
+    fn trade_batcher_coalesces_batches_and_absorbs_transient_channel_full_in_order() {
+        // Capacity 2: pushing 500 trades fills the channel after 2 batches (256 trades),
+        // leaving 244 buffered inside the batcher WITHOUT triggering overflow.
+        let (sender, received) = mpsc::sync_channel(2);
+        let events = CryptoEventSender::new(sender, "crypto_agg");
+        let wake = ProviderCoordinatorWake::for_test_providers(["crypto_agg"]);
+        let sink = ProviderEventSink {
+            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+        };
+        let mut batcher = CryptoTradeBatcher::new();
+        for seq in 1..=500_u64 {
+            batcher.push(make_test_trade(seq), sink, &events, &wake, 3);
+        }
+        assert!(
+            !wake.overflowed("crypto_agg", 3),
+            "transient TrySendError::Full must be absorbed by the bounded batcher"
+        );
+
+        let mut drained = Vec::new();
+        // Drain initial 2 batches (2 * 128 = 256 trades), then flush the rest in order.
+        for _ in 0..2 {
+            let msg = received.try_recv().expect("queued batch").value;
+            let CryptoRealtimeEvent::Trades(generation, trades) = msg else {
+                panic!("expected Trades batch");
+            };
+            assert_eq!(generation, 3);
+            assert_eq!(trades.len(), TRADE_BATCH_SIZE);
+            drained.extend(trades.into_iter().map(|t| t.metadata.source_sequence));
+        }
+        assert_eq!(drained.len(), TRADE_BATCH_SIZE * 2);
+
+        // Now flush the remaining 244 trades across subsequent drains.
+        while !batcher.is_empty() {
+            batcher.flush_now(sink, &events, &wake, 3);
+            while let Ok(fenced) = received.try_recv() {
+                let CryptoRealtimeEvent::Trades(_, trades) = fenced.value else {
+                    panic!("expected Trades batch");
+                };
+                assert!(trades.len() <= TRADE_BATCH_SIZE);
+                drained.extend(trades.into_iter().map(|t| t.metadata.source_sequence));
+            }
+        }
+        assert!(!wake.overflowed("crypto_agg", 3));
+        assert_eq!(drained, (1..=500_u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn trade_batcher_reports_overflow_only_when_pending_bound_is_exceeded() {
+        let (sender, _received) = mpsc::sync_channel(1);
+        let events = CryptoEventSender::new(sender, "crypto_agg");
+        let wake = ProviderCoordinatorWake::for_test_providers(["crypto_agg"]);
+        let sink = ProviderEventSink {
+            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+        };
+        let mut batcher = CryptoTradeBatcher::new();
+        // Fill the 1-slot channel with the first batch of 128 trades.
+        for seq in 1..=u64::try_from(TRADE_BATCH_SIZE).unwrap() {
+            batcher.push(make_test_trade(seq), sink, &events, &wake, 3);
+        }
+        // Up to MAXIMUM_PENDING_TRADES buffered without overflow.
+        for seq in 1..=u64::try_from(MAXIMUM_PENDING_TRADES).unwrap() {
+            batcher.push(make_test_trade(1_000 + seq), sink, &events, &wake, 3);
+        }
+        assert!(!wake.overflowed("crypto_agg", 3));
+        // One trade past the bound triggers explicit overflow recovery.
+        batcher.push(make_test_trade(999_999), sink, &events, &wake, 3);
+        assert!(wake.overflowed("crypto_agg", 3));
+        assert!(batcher.is_empty());
+    }
+
+    #[test]
+    fn candle_batcher_coalesces_same_bar_under_backpressure_without_overflow() {
+        let (sender, received) = mpsc::sync_channel(1);
+        let events = CryptoEventSender::new(sender, "crypto_agg");
+        let wake = ProviderCoordinatorWake::for_test_providers(["crypto_agg"]);
+        let sink = ProviderEventSink {
+            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+        };
+        // Occupy the single channel slot so subsequent pushes buffer inside the candle batcher.
+        emit_data(
+            sink,
+            &events,
+            CryptoRealtimeEvent::Heartbeat(9, None),
+            &wake,
+        );
+        let mut batcher = CryptoCandleBatcher::new();
+        for close in 100..=1_000_i64 {
+            let bar = MarketBar {
+                source_sequence: 1,
+                exchange_timestamp_seconds: 60,
+                exchange_timestamp_unix_nanos: 60_000_000_000,
+                open: 100,
+                high: close,
+                low: 100,
+                close,
+                volume: close - 99,
+            };
+            batcher.push(
+                ("BTC-USDT-PERP".to_string(), "1m".to_string(), bar),
+                sink,
+                &events,
+                &wake,
+                9,
+            );
+        }
+        assert!(
+            !wake.overflowed("crypto_agg", 9),
+            "900 updates to the same forming bar must coalesce to 1 pending slot"
+        );
+        // Drain heartbeat, flush candle batcher, and verify the latest coalesced bar arrives.
+        let _ = received.try_recv().expect("heartbeat");
+        batcher.flush(sink, &events, &wake, 9);
+        let msg = received.try_recv().expect("coalesced candle").value;
+        match msg {
+            CryptoRealtimeEvent::Candle(generation, sym, iv, bar) => {
+                assert_eq!(generation, 9);
+                assert_eq!(sym, "BTC-USDT-PERP");
+                assert_eq!(iv, "1m");
+                assert_eq!(bar.close, 1_000);
+                assert_eq!(bar.high, 1_000);
+            }
+            _ => panic!("expected Candle event"),
+        }
+        assert!(received.try_recv().is_err());
     }
 }

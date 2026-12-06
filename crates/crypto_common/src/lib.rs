@@ -22,9 +22,9 @@ pub use book::{
 };
 pub use canonical::{CanonicalCryptoKey, CryptoMarketKind};
 pub use decimal::{
-    FUNDING_RATE_SCALE, MAXIMUM_CRYPTO_DECIMALS, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
-    NOTIONAL_SCALE, RawDecimal, decimal_places_for_step, multiply_fixed_decimal,
-    parse_aggregate_decimal_to_fixed, parse_decimal_to_fixed,
+    BorrowedDecimal, FUNDING_RATE_SCALE, MAXIMUM_CRYPTO_DECIMALS, NORMALIZED_PRICE_SCALE,
+    NORMALIZED_QUANTITY_SCALE, NOTIONAL_SCALE, RawDecimal, decimal_places_for_step,
+    multiply_fixed_decimal, parse_aggregate_decimal_to_fixed, parse_decimal_to_fixed,
 };
 pub use error::{CryptoError, CryptoResult};
 pub use history::{bar_period_millis, history_window, history_window_for_range};

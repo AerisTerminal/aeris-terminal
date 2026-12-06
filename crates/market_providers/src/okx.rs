@@ -27,20 +27,21 @@ use aeris_market_runtime::{
         ReconnectPolicy, TradeDemandPolicy,
     },
 };
+use aeris_observability::diagnostic;
 use aeris_okx_market_adapter::{
     OKX_BUSINESS_WS_URL, OKX_PUBLIC_WS_URL, OkxBookApplyOutcome, OkxBookState, OkxCatalog,
     OkxHttpClient, OkxMarketKind, OkxWsEvent, build_ping, build_subscribe, build_unsubscribe,
     decode_books, decode_live_candle, decode_trades, decode_ws_liquidations,
     okx_interval_for_period, parse_provider_symbol, parse_ws_frame, period_for_okx_interval,
 };
-use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
+use aeris_platform_runtime::{MarketSocket, MarketSocketPoll};
 
 use crate::crypto_runtime::{
-    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCatalogControl,
-    CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
-    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, IDLE_CONTROL_POLL,
+    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCandleBatcher,
+    CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
+    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, CryptoTradeBatcher,
     READ_TIMEOUT, SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
-    emit_lifecycle, now_unix_nanos, publish_catalog_event, reject_catalog,
+    emit_lifecycle, next_session_sink, now_unix_nanos, publish_catalog_event, reject_catalog,
 };
 
 pub(crate) const OKX_PUBLIC_ACCOUNT_ID: &str = "okx-public";
@@ -468,18 +469,11 @@ fn run_realtime(
 ) {
     let mut demand = CryptoDemand::default();
 
+    let mut reconnect = None;
+
     loop {
-        if stop.load(Ordering::Acquire) {
+        let Some(sink) = next_session_sink(controls, stop, &mut demand, &mut reconnect) else {
             return;
-        }
-        let sink = match controls.recv_timeout(IDLE_CONTROL_POLL) {
-            Ok(CryptoRealtimeControl::Connect(sink)) => sink,
-            Ok(CryptoRealtimeControl::Subscribe(next)) => {
-                demand = next;
-                continue;
-            }
-            Ok(CryptoRealtimeControl::Stop) | Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return,
         };
 
         let generation = sink.epoch.get().get();
@@ -502,16 +496,30 @@ fn run_realtime(
         let mut demand_dirty = true;
         let mut connected = false;
         let mut failed = false;
+        let mut trade_batcher = CryptoTradeBatcher::new();
+        let mut candle_batcher = CryptoCandleBatcher::new();
 
         'session: loop {
             if stop.load(Ordering::Acquire) {
+                trade_batcher.clear();
+                candle_batcher.clear();
                 public_ws.close();
                 business_ws.close();
                 return;
             }
             while let Ok(ctrl) = controls.try_recv() {
                 match ctrl {
-                    CryptoRealtimeControl::Connect(_) | CryptoRealtimeControl::Stop => {
+                    CryptoRealtimeControl::Connect(next) => {
+                        trade_batcher.clear();
+                        candle_batcher.clear();
+                        public_ws.close();
+                        business_ws.close();
+                        reconnect = Some(next);
+                        break 'session;
+                    }
+                    CryptoRealtimeControl::Stop => {
+                        trade_batcher.clear();
+                        candle_batcher.clear();
                         public_ws.close();
                         business_ws.close();
                         break 'session;
@@ -605,63 +613,88 @@ fn run_realtime(
                 }
                 any_socket = true;
                 if ws.last_activity.elapsed() > SILENCE_TIMEOUT {
+                    diagnostic!("Aeris okx {} silent for >45s; reconnecting", if is_public { "public" } else { "business" });
                     failed = true;
                     break 'session;
                 }
                 if ws.last_ping.elapsed() >= PING_INTERVAL {
                     if let Some(sock) = ws.socket.as_mut()
-                        && sock.send_text(&build_ping()).is_err()
+                        && let Err(err) = sock.send_text(&build_ping())
                     {
+                        diagnostic!("Aeris okx {} keepalive failed ({err}); reconnecting", if is_public { "public" } else { "business" });
                         failed = true;
                         break 'session;
                     }
                     ws.last_ping = Instant::now();
                 }
-                let read = match ws.socket.as_mut() {
-                    Some(sock) => sock.read_event(Instant::now() + READ_TIMEOUT),
-                    None => continue,
-                };
-                match read {
-                    Ok(MarketSocketEvent::Text(text)) => {
+                let deadline = Instant::now() + READ_TIMEOUT;
+                for _ in 0..32 {
+                    let Some(mut sock) = ws.socket.take() else {
+                        break;
+                    };
+                    let mut resync_inst: Option<String> = None;
+                    let read = sock.read_event_with(deadline, |text| {
                         ws.last_activity = Instant::now();
-                        handle_okx_frame(
+                        resync_inst = handle_okx_frame(
                             is_public,
-                            ws,
-                            &text,
+                            text,
                             &demand,
                             ct_vals,
                             liquidation_ledger,
                             &mut books,
                             &mut trade_dedup,
+                            &mut trade_batcher,
+                            &mut candle_batcher,
                             sink,
                             events,
                             wake,
                             generation,
                             &mut seq,
                         );
+                    });
+                    if let Some(inst_id) = resync_inst {
+                        let arg = [("books".to_string(), inst_id)];
+                        if sock.send_text(&build_unsubscribe(&arg)).is_err()
+                            || sock.send_text(&build_subscribe(&arg)).is_err()
+                        {
+                            sock.close();
+                            ws.close();
+                            failed = true;
+                            break 'session;
+                        }
                     }
-                    Ok(MarketSocketEvent::Pong) => {
-                        ws.last_activity = Instant::now();
-                        emit_data(
-                            sink,
-                            events,
-                            CryptoRealtimeEvent::Heartbeat(generation, None),
-                            wake,
-                        );
-                    }
-                    Err(err) if err.is_read_timeout() => {}
-                    Err(_) => {
-                        failed = true;
-                        break 'session;
+                    ws.socket = Some(sock);
+                    match read {
+                        Ok(MarketSocketPoll::Text) => {}
+                        Ok(MarketSocketPoll::Pong) => {
+                            ws.last_activity = Instant::now();
+                            emit_data(
+                                sink,
+                                events,
+                                CryptoRealtimeEvent::Heartbeat(generation, None),
+                                wake,
+                            );
+                        }
+                        Err(err) if err.is_read_timeout() => break,
+                        Err(err) => {
+                            diagnostic!("Aeris okx {} socket disconnected ({err}); reconnecting", if is_public { "public" } else { "business" });
+                            failed = true;
+                            break 'session;
+                        }
                     }
                 }
             }
+
+            trade_batcher.flush_due(sink, events, wake, generation);
+            candle_batcher.flush(sink, events, wake, generation);
 
             if !any_socket {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
 
+        trade_batcher.clear();
+        candle_batcher.clear();
         public_ws.close();
         business_ws.close();
         if failed {
@@ -690,21 +723,22 @@ fn run_realtime(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_okx_frame(
     is_public: bool,
-    ws: &mut OkxSocket,
     text: &str,
     demand: &CryptoDemand,
     ct_vals: &RwLock<BTreeMap<String, i64>>,
     liquidation_ledger: &LiquidationLedger,
     books: &mut BTreeMap<String, OkxBookState>,
     trade_dedup: &mut BTreeMap<String, TradeDedupRing<String>>,
+    trade_batcher: &mut CryptoTradeBatcher,
+    candle_batcher: &mut CryptoCandleBatcher,
     sink: ProviderEventSink,
     events: &CryptoEventSender,
     wake: &ProviderCoordinatorWake,
     generation: u64,
     seq: &mut u64,
-) {
+) -> Option<String> {
     let Ok(parsed) = parse_ws_frame(text) else {
-        return;
+        return None;
     };
     let received_nanos = now_unix_nanos();
     match parsed {
@@ -717,9 +751,7 @@ fn handle_okx_frame(
             );
         }
         OkxWsEvent::Trades { inst_id, data } if is_public => {
-            let Some(inst) = find_okx_instrument(&demand.trades, &inst_id) else {
-                return;
-            };
+            let inst = find_okx_instrument(&demand.trades, &inst_id)?;
             let ct_val = ct_vals
                 .read()
                 .ok()
@@ -737,18 +769,15 @@ fn handle_okx_frame(
                 let ring = trade_dedup
                     .entry(inst_id)
                     .or_insert_with(|| TradeDedupRing::new(4_096));
-                let fresh: Vec<_> = decoded
-                    .into_iter()
-                    .filter_map(|(id, trade)| ring.insert(id).then_some(trade))
-                    .collect();
-                if !fresh.is_empty() {
-                    emit_data(
-                        sink,
-                        events,
-                        CryptoRealtimeEvent::Trades(generation, fresh),
-                        wake,
-                    );
-                }
+                trade_batcher.push_many(
+                    decoded
+                        .into_iter()
+                        .filter_map(|(id, trade)| ring.insert(id).then_some(trade)),
+                    sink,
+                    events,
+                    wake,
+                    generation,
+                );
             }
         }
         OkxWsEvent::Books {
@@ -762,7 +791,7 @@ fn handle_okx_frame(
                 .and_then(|map| map.get(&inst_id).copied())
                 .unwrap_or(ONE_FIXED);
             let Ok(messages) = decode_books(&data, &action, ct_val) else {
-                return;
+                return None;
             };
             let state = books.entry(inst_id.clone()).or_default();
             for msg in messages {
@@ -807,13 +836,7 @@ fn handle_okx_frame(
                     }
                     OkxBookApplyOutcome::NoChange => {}
                     OkxBookApplyOutcome::NeedsResync => {
-                        let arg = [("books".to_string(), inst_id.clone())];
-                        if let Some(sock) = ws.socket.as_mut()
-                            && (sock.send_text(&build_unsubscribe(&arg)).is_err()
-                                || sock.send_text(&build_subscribe(&arg)).is_err())
-                        {
-                            ws.close();
-                        }
+                        return Some(inst_id);
                     }
                 }
             }
@@ -823,9 +846,7 @@ fn handle_okx_frame(
             interval,
             data,
         } if !is_public => {
-            let Some(period) = period_for_okx_interval(&interval) else {
-                return;
-            };
+            let period = period_for_okx_interval(&interval)?;
             let kind = if inst_id.ends_with("-SWAP") {
                 OkxMarketKind::Swap
             } else {
@@ -834,16 +855,12 @@ fn handle_okx_frame(
             let provider_symbol = format!("{}:{inst_id}", kind.prefix());
             if let Ok(candles) = decode_live_candle(&data, kind, period) {
                 for live in candles {
-                    emit_data(
+                    candle_batcher.push(
+                        (provider_symbol.clone(), interval.clone(), live.bar),
                         sink,
                         events,
-                        CryptoRealtimeEvent::Candle(
-                            generation,
-                            provider_symbol.clone(),
-                            interval.clone(),
-                            live.bar,
-                        ),
                         wake,
+                        generation,
                     );
                 }
             }
@@ -863,4 +880,5 @@ fn handle_okx_frame(
         }
         _ => {}
     }
+    None
 }

@@ -20,14 +20,14 @@ pub fn parse_decimal_to_fixed(raw: &str, scale: u32) -> Result<i64, String> {
     // Shortest-repr floats can surface exponent notation (e.g. `1e-7`);
     // normalize the decimal point first so the strict parser below still
     // sees plain decimal text.
-    let text = if text.bytes().any(|byte| byte == b'e' || byte == b'E') {
-        expand_decimal_exponent(text)?
+    let text: std::borrow::Cow<'_, str> = if text.bytes().any(|byte| byte == b'e' || byte == b'E') {
+        std::borrow::Cow::Owned(expand_decimal_exponent(text)?)
     } else {
-        text.to_string()
+        std::borrow::Cow::Borrowed(text)
     };
     let (negative, digits) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
-        None => (false, text.strip_prefix('+').unwrap_or(&text)),
+        None => (false, text.strip_prefix('+').unwrap_or(text.as_ref())),
     };
     if digits.is_empty() {
         return Err("market decimal value is malformed".to_string());

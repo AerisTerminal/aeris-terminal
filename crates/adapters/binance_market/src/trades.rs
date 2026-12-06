@@ -1,7 +1,7 @@
 //! Binance WebSocket aggregate trade (`aggTrade`) decoding.
 
 use aeris_crypto_common::{
-    CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, RawDecimal,
+    BorrowedDecimal, CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
 };
 use aeris_market_data::{AggressorSide, EventMetadata, MarketTrade, QualifiedTimestamp};
 use serde::Deserialize;
@@ -9,15 +9,15 @@ use serde::Deserialize;
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
 #[derive(Deserialize)]
-struct WireAggTrade {
+struct WireAggTrade<'a> {
     #[serde(rename = "s")]
-    symbol: String,
+    symbol: &'a str,
     #[serde(rename = "a")]
     agg_trade_id: u64,
-    #[serde(rename = "p")]
-    price: RawDecimal,
-    #[serde(rename = "q")]
-    quantity: RawDecimal,
+    #[serde(rename = "p", borrow)]
+    price: BorrowedDecimal<'a>,
+    #[serde(rename = "q", borrow)]
+    quantity: BorrowedDecimal<'a>,
     #[serde(rename = "T")]
     trade_time_ms: i64,
     #[serde(rename = "m")]
@@ -133,13 +133,13 @@ pub fn decode_agg_trade(
 }
 
 #[derive(Deserialize)]
-struct WireRestAggTrade {
+struct WireRestAggTrade<'a> {
     #[serde(rename = "a")]
     agg_trade_id: u64,
-    #[serde(rename = "p")]
-    price: RawDecimal,
-    #[serde(rename = "q")]
-    quantity: RawDecimal,
+    #[serde(rename = "p", borrow)]
+    price: BorrowedDecimal<'a>,
+    #[serde(rename = "q", borrow)]
+    quantity: BorrowedDecimal<'a>,
     #[serde(rename = "T")]
     trade_time_ms: i64,
     #[serde(rename = "m")]

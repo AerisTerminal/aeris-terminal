@@ -1,33 +1,35 @@
 //! Coinbase Advanced Trade WebSocket `market_trades` and REST `/ticker` trade decoding.
 
 use aeris_crypto_common::{
-    CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, RawDecimal,
+    BorrowedDecimal, CryptoError, CryptoResult, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
 };
 use aeris_market_data::{AggressorSide, EventMetadata, MarketTrade, QualifiedTimestamp};
 use chrono::DateTime;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
-struct WireTradeEvent {
-    #[serde(default)]
-    trades: Vec<WireTrade>,
+struct WireTradeEvent<'a> {
+    #[serde(default, borrow)]
+    trades: Vec<WireTrade<'a>>,
 }
 
 #[derive(Deserialize)]
-struct WireTickerResponse {
-    #[serde(default)]
-    trades: Vec<WireTrade>,
+struct WireTickerResponse<'a> {
+    #[serde(default, borrow)]
+    trades: Vec<WireTrade<'a>>,
 }
 
 #[derive(Deserialize)]
-struct WireTrade {
+struct WireTrade<'a> {
     trade_id: String,
-    product_id: String,
-    price: RawDecimal,
-    size: RawDecimal,
-    time: String,
+    product_id: &'a str,
+    #[serde(borrow)]
+    price: BorrowedDecimal<'a>,
+    #[serde(borrow)]
+    size: BorrowedDecimal<'a>,
+    time: &'a str,
     #[serde(default)]
-    side: String,
+    side: &'a str,
 }
 
 /// Parses an RFC3339 Coinbase timestamp string into Unix nanoseconds.
@@ -60,7 +62,7 @@ pub fn aggressor_from_maker_side(side: &str) -> AggressorSide {
 }
 
 fn build_trade(
-    item: &WireTrade,
+    item: &WireTrade<'_>,
     instrument_id: &str,
     entitlement_id: &str,
     session_generation: u64,
@@ -72,8 +74,8 @@ fn build_trade(
     if price <= 0 || quantity <= 0 {
         return Ok(None);
     }
-    let exchange_nanos = parse_rfc3339_nanos(&item.time)?;
-    let aggressor = aggressor_from_maker_side(&item.side);
+    let exchange_nanos = parse_rfc3339_nanos(item.time)?;
+    let aggressor = aggressor_from_maker_side(item.side);
     *next_sequence = next_sequence.saturating_add(1).max(1);
     let trade = MarketTrade {
         metadata: EventMetadata {

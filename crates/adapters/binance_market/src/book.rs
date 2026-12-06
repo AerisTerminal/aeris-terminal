@@ -4,8 +4,8 @@
 use std::collections::VecDeque;
 
 use aeris_crypto_common::{
-    BookLevelUpdate, CryptoError, CryptoResult, LocalOrderBook, NORMALIZED_PRICE_SCALE,
-    NORMALIZED_QUANTITY_SCALE, RawDecimal,
+    BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
 };
 use aeris_market_data::{
     DepthSnapshot, EventMetadata, QualifiedTimestamp, QuoteLevel, TopOfBookQuote,
@@ -310,50 +310,52 @@ impl BinanceOrderBookSync {
 }
 
 #[derive(Deserialize)]
-struct WireDepthSnapshot {
+struct WireDepthSnapshot<'a> {
     #[serde(rename = "lastUpdateId")]
     last_update_id: u64,
-    bids: Vec<[RawDecimal; 2]>,
-    asks: Vec<[RawDecimal; 2]>,
+    #[serde(borrow)]
+    bids: Vec<[BorrowedDecimal<'a>; 2]>,
+    #[serde(borrow)]
+    asks: Vec<[BorrowedDecimal<'a>; 2]>,
 }
 
 #[derive(Deserialize)]
-struct WireDepthUpdate {
+struct WireDepthUpdate<'a> {
     #[serde(rename = "E")]
     event_time_ms: i64,
     #[serde(rename = "s")]
-    symbol: String,
+    symbol: &'a str,
     #[serde(rename = "U")]
     first_update_id: u64,
     #[serde(rename = "u")]
     final_update_id: u64,
     #[serde(rename = "pu", default)]
     prev_final_update_id: Option<u64>,
-    #[serde(rename = "b")]
-    bids: Vec<[RawDecimal; 2]>,
-    #[serde(rename = "a")]
-    asks: Vec<[RawDecimal; 2]>,
+    #[serde(rename = "b", borrow)]
+    bids: Vec<[BorrowedDecimal<'a>; 2]>,
+    #[serde(rename = "a", borrow)]
+    asks: Vec<[BorrowedDecimal<'a>; 2]>,
 }
 
 #[derive(Deserialize)]
-struct WireBookTicker {
+struct WireBookTicker<'a> {
     #[serde(rename = "s")]
-    symbol: String,
-    #[serde(rename = "b")]
-    bid_price: RawDecimal,
-    #[serde(rename = "B")]
-    bid_qty: RawDecimal,
-    #[serde(rename = "a")]
-    ask_price: RawDecimal,
-    #[serde(rename = "A")]
-    ask_qty: RawDecimal,
+    symbol: &'a str,
+    #[serde(rename = "b", borrow)]
+    bid_price: BorrowedDecimal<'a>,
+    #[serde(rename = "B", borrow)]
+    bid_qty: BorrowedDecimal<'a>,
+    #[serde(rename = "a", borrow)]
+    ask_price: BorrowedDecimal<'a>,
+    #[serde(rename = "A", borrow)]
+    ask_qty: BorrowedDecimal<'a>,
     #[serde(rename = "T", default)]
     transaction_time_ms: Option<i64>,
     #[serde(rename = "E", default)]
     event_time_ms: Option<i64>,
 }
 
-fn decode_levels(raw: &[[RawDecimal; 2]]) -> CryptoResult<Vec<BookLevelUpdate>> {
+fn decode_levels(raw: &[[BorrowedDecimal<'_>; 2]]) -> CryptoResult<Vec<BookLevelUpdate>> {
     let mut out = Vec::with_capacity(raw.len());
     for pair in raw {
         let price = pair[0].to_fixed(NORMALIZED_PRICE_SCALE)?;
