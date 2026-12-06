@@ -15,7 +15,7 @@ use aeris_binance_market_adapter::{
     BINANCE_FUTURES_MARKET_WS_URL, BINANCE_FUTURES_PUBLIC_WS_URL, BINANCE_SPOT_WS_URL,
     BinanceCatalog, BinanceHttpClient, BinanceHttpConfig, BinanceMarketKind, BinanceOrderBookSync,
     BinanceWsEvent, binance_interval_for_period, book::BookSyncOutcome, build_subscribe,
-    build_unsubscribe, decode_agg_trade, decode_book_ticker, decode_depth_update,
+    build_unsubscribe, decode_agg_trade_raw, decode_book_ticker_raw, decode_depth_update,
     decode_force_order, decode_live_candle, parse_provider_symbol, parse_ws_frame,
 };
 use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDedupRing};
@@ -882,68 +882,63 @@ fn handle_binance_frame(
     let received_nanos = now_unix_nanos();
     match parsed {
         BinanceWsEvent::AggTrade(raw) => {
-            // Peek symbol from raw or match against demanded trades
-            for inst in &demand.trades {
-                let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol) else {
-                    continue;
-                };
-                if sym_ref.kind != seg.kind {
-                    continue;
-                }
-                *seq = seq.saturating_add(1).max(1);
-                if let Ok((sym, agg_id, trade)) = decode_agg_trade(
-                    &raw,
-                    &inst.instrument_id,
-                    &inst.entitlement_id,
-                    generation,
-                    *seq,
-                    received_nanos,
-                ) {
-                    if sym != sym_ref.wire_symbol {
-                        continue;
-                    }
-                    let ring = seg
-                        .trade_dedup
-                        .entry(sym)
-                        .or_insert_with(|| TradeDedupRing::new(4_096));
-                    if ring.insert(agg_id) {
-                        emit_data(
-                            sink,
-                            events,
-                            CryptoRealtimeEvent::Trades(generation, vec![trade]),
-                            wake,
-                        );
-                    }
-                    break;
+            let Ok(decoded) = decode_agg_trade_raw(&raw) else {
+                return;
+            };
+            let Some(inst) = demand.trades.iter().find(|inst| {
+                parse_provider_symbol(&inst.provider_symbol).is_ok_and(|sym_ref| {
+                    sym_ref.kind == seg.kind && sym_ref.wire_symbol == decoded.wire_symbol
+                })
+            }) else {
+                return;
+            };
+            *seq = seq.saturating_add(1).max(1);
+            if let Ok((sym, agg_id, trade)) = decoded.into_market_trade(
+                &inst.instrument_id,
+                &inst.entitlement_id,
+                generation,
+                *seq,
+                received_nanos,
+            ) {
+                let ring = seg
+                    .trade_dedup
+                    .entry(sym)
+                    .or_insert_with(|| TradeDedupRing::new(4_096));
+                if ring.insert(agg_id) {
+                    emit_data(
+                        sink,
+                        events,
+                        CryptoRealtimeEvent::Trades(generation, vec![trade]),
+                        wake,
+                    );
                 }
             }
         }
         BinanceWsEvent::BookTicker(raw) => {
-            for inst in &demand.quotes {
-                let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol) else {
-                    continue;
-                };
-                if sym_ref.kind != seg.kind {
-                    continue;
-                }
-                *seq = seq.saturating_add(1).max(1);
-                if let Ok((sym, quote)) = decode_book_ticker(
-                    &raw,
-                    &inst.instrument_id,
-                    &inst.entitlement_id,
-                    generation,
-                    *seq,
-                    received_nanos,
-                ) && sym == sym_ref.wire_symbol
-                {
-                    emit_data(
-                        sink,
-                        events,
-                        CryptoRealtimeEvent::Quote(generation, quote),
-                        wake,
-                    );
-                    break;
-                }
+            let Ok(decoded) = decode_book_ticker_raw(&raw) else {
+                return;
+            };
+            let Some(inst) = demand.quotes.iter().find(|inst| {
+                parse_provider_symbol(&inst.provider_symbol).is_ok_and(|sym_ref| {
+                    sym_ref.kind == seg.kind && sym_ref.wire_symbol == decoded.wire_symbol
+                })
+            }) else {
+                return;
+            };
+            *seq = seq.saturating_add(1).max(1);
+            if let Ok((_, quote)) = decoded.into_top_of_book_quote(
+                &inst.instrument_id,
+                &inst.entitlement_id,
+                generation,
+                *seq,
+                received_nanos,
+            ) {
+                emit_data(
+                    sink,
+                    events,
+                    CryptoRealtimeEvent::Quote(generation, quote),
+                    wake,
+                );
             }
         }
         BinanceWsEvent::Kline(raw) => {
@@ -1051,5 +1046,130 @@ fn handle_binance_frame(
             }
         }
         BinanceWsEvent::Ack | BinanceWsEvent::Ignored => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    fn make_demand_inst(wire: &str) -> CryptoInstrumentDemand {
+        CryptoInstrumentDemand {
+            instrument_id: format!("binance:usdm:{wire}"),
+            provider_symbol: format!("usdm:{wire}"),
+            entitlement_id: "binance.public".to_string(),
+            price_scale: 8,
+            quantity_scale: 8,
+        }
+    }
+
+    #[test]
+    fn single_decode_routes_agg_trade_and_book_ticker_to_matching_symbol_only() {
+        let mut seg = SegmentSocket::new(
+            BinanceMarketKind::UsdmPerp,
+            SegmentRole::FuturesPublic,
+            BINANCE_FUTURES_PUBLIC_WS_URL,
+        );
+        let demand = CryptoDemand {
+            trades: vec![
+                make_demand_inst("BTCUSDT"),
+                make_demand_inst("ETHUSDT"),
+                make_demand_inst("SOLUSDT"),
+            ]
+            .into_iter()
+            .collect(),
+            quotes: vec![
+                make_demand_inst("BTCUSDT"),
+                make_demand_inst("ETHUSDT"),
+                make_demand_inst("SOLUSDT"),
+            ]
+            .into_iter()
+            .collect(),
+            candles: Vec::new(),
+            books: Vec::new(),
+        };
+        let (tx, rx) = mpsc::sync_channel(16);
+        let events = CryptoEventSender::new(tx, "binance");
+        let sink = ProviderEventSink {
+            epoch: aeris_market_engine::fence::EpochSequence::<
+                aeris_market_engine::fence::ProviderTag,
+            >::default()
+            .next(),
+        };
+        let wake = ProviderCoordinatorWake::for_tests();
+        let mut http = BinanceHttpClient::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let liquidation_ledger = LiquidationLedger::new();
+        let mut seq = 0u64;
+
+        // Trade for SOLUSDT (3rd instrument) should bump seq once and emit one trade for SOLUSDT.
+        let agg_frame = r#"{"stream":"solusdt@aggTrade","data":{"e":"aggTrade","E":1700000000100,"s":"SOLUSDT","a":42,"p":"150.25","q":"2.5","f":1,"l":1,"T":1700000000050,"m":false}}"#;
+        handle_binance_frame(
+            &mut seg,
+            agg_frame,
+            &demand,
+            &mut http,
+            &liquidation_ledger,
+            sink,
+            &events,
+            &wake,
+            &stop,
+            7,
+            &mut seq,
+        );
+        assert_eq!(seq, 1);
+        match rx.try_recv().expect("trade event").value {
+            CryptoRealtimeEvent::Trades(generation, trades) => {
+                assert_eq!(generation, 7);
+                assert_eq!(trades.len(), 1);
+                assert_eq!(trades[0].metadata.instrument_id, "binance:usdm:SOLUSDT");
+                assert_eq!(trades[0].metadata.source_sequence, 1);
+            }
+            _ => panic!("expected Trades event"),
+        }
+
+        // Unmatched symbol must not bump seq or emit.
+        let unmatched_frame = r#"{"stream":"dogeusdt@aggTrade","data":{"e":"aggTrade","E":1700000000200,"s":"DOGEUSDT","a":99,"p":"0.20","q":"100","f":1,"l":1,"T":1700000000150,"m":true}}"#;
+        handle_binance_frame(
+            &mut seg,
+            unmatched_frame,
+            &demand,
+            &mut http,
+            &liquidation_ledger,
+            sink,
+            &events,
+            &wake,
+            &stop,
+            7,
+            &mut seq,
+        );
+        assert_eq!(seq, 1);
+        assert!(rx.try_recv().is_err());
+
+        // BookTicker for ETHUSDT (2nd instrument) should bump seq once and emit quote for ETHUSDT.
+        let ticker_frame = r#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":10,"s":"ETHUSDT","b":"3200.50","B":"1.5","a":"3200.60","A":"2.0","T":1700000000300,"E":1700000000301}}"#;
+        handle_binance_frame(
+            &mut seg,
+            ticker_frame,
+            &demand,
+            &mut http,
+            &liquidation_ledger,
+            sink,
+            &events,
+            &wake,
+            &stop,
+            7,
+            &mut seq,
+        );
+        assert_eq!(seq, 2);
+        match rx.try_recv().expect("quote event").value {
+            CryptoRealtimeEvent::Quote(generation, quote) => {
+                assert_eq!(generation, 7);
+                assert_eq!(quote.metadata.instrument_id, "binance:usdm:ETHUSDT");
+                assert_eq!(quote.metadata.source_sequence, 2);
+            }
+            _ => panic!("expected Quote event"),
+        }
     }
 }

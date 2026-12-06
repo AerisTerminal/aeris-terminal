@@ -24,18 +24,62 @@ struct WireAggTrade {
     buyer_is_maker: bool,
 }
 
-/// Decodes one Binance `aggTrade` payload into `(wire_symbol, agg_trade_id, MarketTrade)`.
+/// Decoded Binance `aggTrade` fields prior to instrument-identity binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedAggTrade {
+    pub wire_symbol: String,
+    pub agg_trade_id: u64,
+    pub price: i64,
+    pub quantity: i64,
+    pub exchange_nanos: i64,
+    pub aggressor: AggressorSide,
+}
+
+impl DecodedAggTrade {
+    /// Materializes a validated [`MarketTrade`] for the matched instrument.
+    ///
+    /// # Errors
+    /// Returns an error if the resulting `MarketTrade` fails validation.
+    pub fn into_market_trade(
+        self,
+        instrument_id: &str,
+        entitlement_id: &str,
+        session_generation: u64,
+        source_sequence: u64,
+        received_unix_nanos: i64,
+    ) -> CryptoResult<(String, u64, MarketTrade)> {
+        let trade = MarketTrade {
+            metadata: EventMetadata {
+                provider_id: "binance".to_string(),
+                instrument_id: instrument_id.to_string(),
+                entitlement_id: entitlement_id.to_string(),
+                source_sequence,
+                session_generation,
+                timestamps: QualifiedTimestamp {
+                    exchange_unix_nanos: Some(self.exchange_nanos),
+                    provider_unix_nanos: Some(self.exchange_nanos),
+                    received_unix_nanos,
+                },
+            },
+            trade_id: self.agg_trade_id.to_string(),
+            price: self.price,
+            quantity: self.quantity,
+            aggressor: self.aggressor,
+        };
+        trade
+            .validate()
+            .map_err(|error| CryptoError::MalformedPayload(error.to_string()))?;
+        Ok((self.wire_symbol, self.agg_trade_id, trade))
+    }
+}
+
+/// Decodes one Binance `aggTrade` JSON payload once without binding an instrument identity.
 ///
 /// # Errors
 /// Returns an error if the JSON payload or trade fields are invalid.
-pub fn decode_agg_trade(
+pub fn decode_agg_trade_raw(
     payload: &serde_json::value::RawValue,
-    instrument_id: &str,
-    entitlement_id: &str,
-    session_generation: u64,
-    source_sequence: u64,
-    received_unix_nanos: i64,
-) -> CryptoResult<(String, u64, MarketTrade)> {
+) -> CryptoResult<DecodedAggTrade> {
     let wire: WireAggTrade = serde_json::from_str(payload.get()).map_err(|_| {
         CryptoError::MalformedPayload("binance aggTrade payload is malformed".to_string())
     })?;
@@ -57,28 +101,35 @@ pub fn decode_agg_trade(
     } else {
         AggressorSide::Buy
     };
-    let trade = MarketTrade {
-        metadata: EventMetadata {
-            provider_id: "binance".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        },
-        trade_id: wire.agg_trade_id.to_string(),
+    Ok(DecodedAggTrade {
+        wire_symbol: wire.symbol.to_ascii_uppercase(),
+        agg_trade_id: wire.agg_trade_id,
         price,
         quantity,
+        exchange_nanos,
         aggressor,
-    };
-    trade
-        .validate()
-        .map_err(|error| CryptoError::MalformedPayload(error.to_string()))?;
-    Ok((wire.symbol.to_ascii_uppercase(), wire.agg_trade_id, trade))
+    })
+}
+
+/// Decodes one Binance `aggTrade` payload into `(wire_symbol, agg_trade_id, MarketTrade)`.
+///
+/// # Errors
+/// Returns an error if the JSON payload or trade fields are invalid.
+pub fn decode_agg_trade(
+    payload: &serde_json::value::RawValue,
+    instrument_id: &str,
+    entitlement_id: &str,
+    session_generation: u64,
+    source_sequence: u64,
+    received_unix_nanos: i64,
+) -> CryptoResult<(String, u64, MarketTrade)> {
+    decode_agg_trade_raw(payload)?.into_market_trade(
+        instrument_id,
+        entitlement_id,
+        session_generation,
+        source_sequence,
+        received_unix_nanos,
+    )
 }
 
 #[derive(Deserialize)]

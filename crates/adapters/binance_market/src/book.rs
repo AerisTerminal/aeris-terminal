@@ -403,6 +403,85 @@ pub fn decode_depth_update(
     })
 }
 
+/// Decoded Binance `bookTicker` fields prior to instrument-identity binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedBookTicker {
+    pub wire_symbol: String,
+    pub bid: Option<QuoteLevel>,
+    pub ask: Option<QuoteLevel>,
+    pub exchange_nanos: Option<i64>,
+}
+
+impl DecodedBookTicker {
+    /// Materializes a validated [`TopOfBookQuote`] for the matched instrument.
+    ///
+    /// # Errors
+    /// Returns an error if the resulting `TopOfBookQuote` fails validation.
+    pub fn into_top_of_book_quote(
+        self,
+        instrument_id: &str,
+        entitlement_id: &str,
+        session_generation: u64,
+        source_sequence: u64,
+        received_unix_nanos: i64,
+    ) -> CryptoResult<(String, TopOfBookQuote)> {
+        let quote = TopOfBookQuote {
+            metadata: EventMetadata {
+                provider_id: "binance".to_string(),
+                instrument_id: instrument_id.to_string(),
+                entitlement_id: entitlement_id.to_string(),
+                source_sequence,
+                session_generation,
+                timestamps: QualifiedTimestamp {
+                    exchange_unix_nanos: self.exchange_nanos,
+                    provider_unix_nanos: self.exchange_nanos,
+                    received_unix_nanos,
+                },
+            },
+            bid: self.bid,
+            ask: self.ask,
+        };
+        quote
+            .validate()
+            .map_err(|error| CryptoError::MalformedPayload(error.to_string()))?;
+        Ok((self.wire_symbol, quote))
+    }
+}
+
+/// Decodes a WebSocket `bookTicker` payload once without binding an instrument identity.
+///
+/// # Errors
+/// Returns an error if the JSON or quote values are invalid.
+pub fn decode_book_ticker_raw(
+    payload: &serde_json::value::RawValue,
+) -> CryptoResult<DecodedBookTicker> {
+    let wire: WireBookTicker = serde_json::from_str(payload.get()).map_err(|_| {
+        CryptoError::MalformedPayload("binance bookTicker payload is malformed".to_string())
+    })?;
+    let bid_price = wire.bid_price.to_fixed(NORMALIZED_PRICE_SCALE)?;
+    let bid_qty = wire.bid_qty.to_fixed(NORMALIZED_QUANTITY_SCALE)?;
+    let ask_price = wire.ask_price.to_fixed(NORMALIZED_PRICE_SCALE)?;
+    let ask_qty = wire.ask_qty.to_fixed(NORMALIZED_QUANTITY_SCALE)?;
+    let exchange_nanos = wire
+        .transaction_time_ms
+        .or(wire.event_time_ms)
+        .and_then(|ms| ms.checked_mul(NANOS_PER_MILLI));
+    Ok(DecodedBookTicker {
+        wire_symbol: wire.symbol.to_ascii_uppercase(),
+        bid: (bid_price > 0 && bid_qty > 0).then_some(QuoteLevel {
+            price: bid_price,
+            quantity: Some(bid_qty),
+            order_count: None,
+        }),
+        ask: (ask_price > 0 && ask_qty > 0).then_some(QuoteLevel {
+            price: ask_price,
+            quantity: Some(ask_qty),
+            order_count: None,
+        }),
+        exchange_nanos,
+    })
+}
+
 /// Decodes a WebSocket `bookTicker` payload into `(symbol, TopOfBookQuote)`.
 ///
 /// # Errors
@@ -415,45 +494,13 @@ pub fn decode_book_ticker(
     source_sequence: u64,
     received_unix_nanos: i64,
 ) -> CryptoResult<(String, TopOfBookQuote)> {
-    let wire: WireBookTicker = serde_json::from_str(payload.get()).map_err(|_| {
-        CryptoError::MalformedPayload("binance bookTicker payload is malformed".to_string())
-    })?;
-    let bid_price = wire.bid_price.to_fixed(NORMALIZED_PRICE_SCALE)?;
-    let bid_qty = wire.bid_qty.to_fixed(NORMALIZED_QUANTITY_SCALE)?;
-    let ask_price = wire.ask_price.to_fixed(NORMALIZED_PRICE_SCALE)?;
-    let ask_qty = wire.ask_qty.to_fixed(NORMALIZED_QUANTITY_SCALE)?;
-    let exchange_nanos = wire
-        .transaction_time_ms
-        .or(wire.event_time_ms)
-        .and_then(|ms| ms.checked_mul(NANOS_PER_MILLI));
-    let quote = TopOfBookQuote {
-        metadata: EventMetadata {
-            provider_id: "binance".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: exchange_nanos,
-                provider_unix_nanos: exchange_nanos,
-                received_unix_nanos,
-            },
-        },
-        bid: (bid_price > 0 && bid_qty > 0).then_some(QuoteLevel {
-            price: bid_price,
-            quantity: Some(bid_qty),
-            order_count: None,
-        }),
-        ask: (ask_price > 0 && ask_qty > 0).then_some(QuoteLevel {
-            price: ask_price,
-            quantity: Some(ask_qty),
-            order_count: None,
-        }),
-    };
-    quote
-        .validate()
-        .map_err(|error| CryptoError::MalformedPayload(error.to_string()))?;
-    Ok((wire.symbol.to_ascii_uppercase(), quote))
+    decode_book_ticker_raw(payload)?.into_top_of_book_quote(
+        instrument_id,
+        entitlement_id,
+        session_generation,
+        source_sequence,
+        received_unix_nanos,
+    )
 }
 
 #[cfg(test)]

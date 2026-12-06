@@ -18,8 +18,8 @@ pub mod trades;
 pub mod ws;
 
 pub use book::{
-    BinanceDepthUpdate, BinanceOrderBookSync, MAXIMUM_BINANCE_BOOK_LEVELS, decode_book_ticker,
-    decode_depth_snapshot, decode_depth_update,
+    BinanceDepthUpdate, BinanceOrderBookSync, DecodedBookTicker, MAXIMUM_BINANCE_BOOK_LEVELS,
+    decode_book_ticker, decode_book_ticker_raw, decode_depth_snapshot, decode_depth_update,
 };
 pub use candles::{
     BinanceCandlePage, BinanceLiveCandle, MAXIMUM_BINANCE_FUTURES_CANDLES,
@@ -37,5 +37,5 @@ pub use identity::{
 };
 pub use liquidations::decode_force_order;
 pub use meta::BinanceCatalog;
-pub use trades::decode_agg_trade;
+pub use trades::{DecodedAggTrade, decode_agg_trade, decode_agg_trade_raw};
 pub use ws::{BinanceWsEvent, build_subscribe, build_unsubscribe, parse_ws_frame};
