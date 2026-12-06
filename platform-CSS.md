@@ -194,9 +194,9 @@ This file follows `CSS.md`, the shared specification. When `CSS.md` changes, upd
 |---|---|---|
 | `--radius-xs` | `1px` | Chart bar tops. |
 | `--radius-sm` | `2px` | Small chart marks. Not used on candles: candle bodies are square. |
-| `--radius-df` | `3px` | The default radius. Use it almost everywhere: buttons, inputs, chips, segmented controls, dropdown and context menus, menu rows. |
+| `--radius-df` | `3px` | The default radius. Use it almost everywhere: buttons, inputs, chips, segmented controls, menu rows. |
 | `--radius-lg` | `4px` | Inner tiles, chart tiles, inset windows. |
-| `--radius-xl` | `6px` | Cards, panels, dialogs, product windows. |
+| `--radius-xl` | `6px` | Cards, panels, menus, dialogs, product windows. |
 | `--radius-2xl` | `10px` | Hero product frame. |
 | `--radius-full` | `9999px` | Pills, toggle tracks, and track tabs (the track and each tab). |
 | `--radius-circle` | `50%` | Dots, avatars, round icons. |

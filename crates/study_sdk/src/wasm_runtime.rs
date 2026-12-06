@@ -5692,7 +5692,10 @@ fn decode_wasm_scene_commands_with_config(
             },
             _ => false,
         };
-        if !matches!(op, OP_KEYED_PREFIX | OP_ANCHOR_PREFIX) {
+        if !matches!(
+            op,
+            OP_KEYED_PREFIX | OP_ANCHOR_PREFIX | OP_BOX_TEXT_CTRL_PREFIX | OP_POLYLINE_FILL_PREFIX
+        ) {
             pending_anchor = StudyHorizontalAnchor::Time;
         }
         if !ok {
@@ -6413,9 +6416,13 @@ mod tests {
             volume: vec![10, 20],
         };
         let mut buf = Vec::new();
-        // 1. Right-edge clamped BoxZone (0px .. 64.5px from right price axis)
+        // 1. Right-edge clamped BoxZone with box text control prefix (0px .. 64.5px from right price axis)
         buf.push(OP_ANCHOR_PREFIX);
         buf.push(2); // RightEdgePx
+        buf.push(OP_BOX_TEXT_CTRL_PREFIX);
+        buf.push(1); // StudyTextOverflow::Hide
+        buf.extend_from_slice(&4_000_i32.to_le_bytes());
+        buf.push(0); // auto_contrast = false
         buf.push(OP_BOX_V2);
         buf.extend_from_slice(&0.0_f64.to_le_bytes());
         buf.extend_from_slice(&102.0_f64.to_le_bytes());

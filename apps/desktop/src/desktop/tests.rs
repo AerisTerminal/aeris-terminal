@@ -3358,6 +3358,90 @@ mod timeframe_input {
             "showing hidden drawings also shows every drawing"
         );
     }
+
+    #[gpui::test]
+    fn apply_to_all_charts_carries_the_footprint_settings_to_every_pane(cx: &mut TestAppContext) {
+        let lifecycle = DesktopLifecycle::new_for_test();
+        let (factory, _additions) =
+            engine_market_worker::WorkspaceMarketFactory::unstarted(lifecycle.market().clone());
+        let product = local_state::fixture_workspace().watchlist_entries[0]
+            .instrument
+            .clone()
+            .expect("default instrument");
+        let (_publications, messages) = market_projection_channel(NonZeroUsize::MIN);
+        let (terminal, _requests, cx) =
+            terminal_harness_with_requests(cx, lifecycle, Some(factory), product, messages);
+        let first = cx.read(|cx| terminal.read(cx).active_surface());
+        update_terminal(&terminal, cx, |terminal, window, cx| {
+            terminal.split_pane_horizontal(&SplitPaneHorizontal, window, cx);
+        });
+        let second = cx.read(|cx| terminal.read(cx).active_surface());
+        assert_ne!(
+            first.entity_id(),
+            second.entity_id(),
+            "the tab has two charts"
+        );
+        publish_snapshot(&first, cx);
+        publish_snapshot(&second, cx);
+        let footprint = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                surface
+                    .read(cx)
+                    .chart_order_flow_settings(cx)
+                    .expect("the pane has a chart")
+            })
+        };
+        let before = footprint(&second, cx);
+        let menu = cx.read(|cx| {
+            let workspace = terminal.read(cx).tabs.active();
+            let pane = workspace
+                .panes
+                .iter()
+                .find(|pane| pane.surface.entity_id() == first.entity_id())
+                .expect("first pane");
+            ChartContextMenu {
+                workspace_id: workspace.id,
+                pane_id: pane.id,
+                position: point(px(20.0), px(20.0)),
+                kind: ChartContextKind::Pane,
+                flyout: PriceAxisMenuFlyout::None,
+                capture_flyout_open: false,
+                copy_price: None,
+                copy_feedback: None,
+            }
+        });
+        update_terminal(&terminal, cx, |terminal, _, cx| {
+            terminal.apply_chart_settings_action(
+                &menu,
+                ChartSettingsAction::ToggleFootprintHistory,
+                cx,
+            );
+            terminal.apply_chart_settings_action(
+                &menu,
+                ChartSettingsAction::ToggleFootprintNakedPocs,
+                cx,
+            );
+        });
+        let chosen = footprint(&first, cx);
+        assert_ne!(
+            chosen.live_only, before.live_only,
+            "the history switch flipped"
+        );
+        assert_eq!(
+            footprint(&second, cx),
+            before,
+            "only the first chart changed"
+        );
+
+        update_terminal(&terminal, cx, |terminal, _, cx| {
+            terminal.apply_chart_settings_to_all(&menu, cx);
+        });
+        assert_eq!(
+            footprint(&second, cx),
+            chosen,
+            "every chart takes the footprint settings of the chart the panel was opened on"
+        );
+    }
     const TICKET_WORKFLOW: &str = "wf-ticket";
 
     /// A real trading owner holding one paused workflow on its fixture account and

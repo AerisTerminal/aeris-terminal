@@ -1737,6 +1737,11 @@ impl TerminalApp {
         let Some(template) = self.current_chart_settings_template(menu, String::new(), cx) else {
             return;
         };
+        // The footprint section of the panel is not part of a settings template; every chart
+        // takes the source chart's footprint settings through its own order-flow owner.
+        let order_flow = self
+            .chart_settings_surface(menu)
+            .and_then(|surface| surface.read(cx).chart_order_flow_settings(cx));
         let pane_ids = self
             .tabs
             .iter()
@@ -1754,6 +1759,13 @@ impl TerminalApp {
                 ..menu.clone()
             };
             self.apply_chart_settings_template_to_surface(&target, &template, cx);
+            if let Some(settings) = order_flow
+                && let Some(surface) = self.chart_settings_surface(&target)
+            {
+                surface.update(cx, |surface, surface_cx| {
+                    surface.set_chart_order_flow_settings(settings, surface_cx);
+                });
+            }
         }
         self.chart_menus.close_templates();
         cx.notify();

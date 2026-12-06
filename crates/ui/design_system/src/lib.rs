@@ -352,15 +352,20 @@ impl ThemeColor {
     }
 
     /// Returns HSLA components in GPUI's `0.0..=1.0` ranges.
-    /// Near-gray tokens keep zero saturation so translucent hover cannot tint.
+    ///
+    /// The conversion is exact: every distinct eight-bit token keeps its own shade, so a
+    /// cool near-gray such as `#f0f2f4` never collapses to a neutral gray. Only channels
+    /// closer than half an eight-bit step are treated as achromatic, which keeps true grays
+    /// at zero saturation so they cannot pick up a conversion tint.
     #[must_use]
     pub fn hsla_components(self) -> (f32, f32, f32, f32) {
+        const ACHROMATIC_DELTA: f32 = 0.5 / 255.0;
         let (red, green, blue) = (self.red, self.green, self.blue);
         let max = red.max(green.max(blue));
         let min = red.min(green.min(blue));
         let lightness = f32::midpoint(max, min);
         let delta = max - min;
-        if delta < 0.02 {
+        if delta < ACHROMATIC_DELTA {
             return (0.0, 0.0, lightness, self.alpha);
         }
         let saturation = if lightness <= 0.0 || lightness >= 1.0 {
@@ -711,6 +716,53 @@ mod tests {
             "color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary))"
         );
         assert!(light.hover_bg_subtle.red() > light.hover_bg.red());
+    }
+
+    /// The inverse of `hsla_components`, the conversion GPUI applies when it paints a fill.
+    fn rgb_from_hsl(hue: f32, saturation: f32, lightness: f32) -> (f32, f32, f32) {
+        let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
+        let sector = hue * 6.0;
+        let second = chroma * (1.0 - (sector.rem_euclid(2.0) - 1.0).abs());
+        let (red, green, blue) = match sector {
+            s if s < 1.0 => (chroma, second, 0.0),
+            s if s < 2.0 => (second, chroma, 0.0),
+            s if s < 3.0 => (0.0, chroma, second),
+            s if s < 4.0 => (0.0, second, chroma),
+            s if s < 5.0 => (second, 0.0, chroma),
+            _ => (chroma, 0.0, second),
+        };
+        let offset = lightness - chroma / 2.0;
+        (red + offset, green + offset, blue + offset)
+    }
+
+    #[test]
+    fn every_color_token_paints_its_exact_shade() {
+        let to_u8 = super::channel_to_u8;
+        for theme in [AerisTheme::light(), AerisTheme::dark()] {
+            for token in theme.color_tokens() {
+                let color = token.resolved;
+                let (hue, saturation, lightness, alpha) = color.hsla_components();
+                let (red, green, blue) = rgb_from_hsl(hue, saturation, lightness);
+                assert_eq!(
+                    (to_u8(red), to_u8(green), to_u8(blue)),
+                    (
+                        to_u8(color.red()),
+                        to_u8(color.green()),
+                        to_u8(color.blue())
+                    ),
+                    "{:?} --{} changes shade when painted",
+                    theme.mode,
+                    token.canonical_identifier,
+                );
+                assert!((alpha - color.alpha()).abs() < f32::EPSILON);
+            }
+        }
+        // The cool light secondary surface keeps its blue cast instead of becoming gray.
+        let (_, saturation, _, _) = AerisTheme::light()
+            .colors
+            .surface_secondary
+            .hsla_components();
+        assert!(saturation > 0.0);
     }
 
     #[test]
