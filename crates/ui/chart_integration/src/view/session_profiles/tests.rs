@@ -1,5 +1,5 @@
 use super::*;
-use aeris_application::ReplaySnapshot;
+use crate::feed::ReplaySnapshot;
 
 const HALF_HOUR: i64 = 1_800;
 const HOUR: i64 = 3_600;

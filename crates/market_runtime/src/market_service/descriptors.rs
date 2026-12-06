@@ -7,7 +7,7 @@ use aeris_contracts::{
 };
 use aeris_instruments::{CalendarSourceKind, InstrumentClass, PriceGrid};
 use aeris_market_data::{BarPeriod, BarSeriesKey, ChartInterval};
-use aeris_market_engine::{GenerationId, StreamRequirements, Viewport};
+use crate::engine::{GenerationId, StreamRequirements, Viewport};
 use aeris_provider_spi::{
     ResolvedContractMetadata, ResolvedInstrumentClass, ResolvedProviderInstrument,
     ResolvedSessionHours,

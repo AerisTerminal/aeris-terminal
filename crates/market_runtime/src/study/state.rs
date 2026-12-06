@@ -3,7 +3,7 @@ use super::{
     StudyRuntimeError, StudySettings, StudyUpdateCadence,
 };
 use aeris_market_data::BarSeriesKey;
-use aeris_market_engine::{MarketDataLeaseId, StreamRequirements};
+use crate::engine::{MarketDataLeaseId, StreamRequirements};
 use std::any::Any;
 use std::sync::Arc;
 

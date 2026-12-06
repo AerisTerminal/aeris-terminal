@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 aeris_instruments = { path = "../domain/instruments" }
 aeris_market_data = { path = "../domain/market_data" }
-aeris_provider_history = { path = "../provider_history" }
 serde.workspace = true
 
 [lints]

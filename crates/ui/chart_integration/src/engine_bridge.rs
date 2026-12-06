@@ -1,8 +1,8 @@
 //! Aeris Charts engine installation and fixed-point conversion helpers.
 
 use crate::bridge::MergedChartData;
+use crate::feed::{ProvenancedMarketBar, ReplaySnapshot};
 use crate::view::ChartType;
-use aeris_application::{ProvenancedMarketBar, ReplaySnapshot};
 use aeris_charts_engine::{ChartEngine, ChartLanguage, PriceScaleTarget, SeriesKind};
 use aeris_localization::{Language, chart_ui, tr};
 use num_traits::ToPrimitive;

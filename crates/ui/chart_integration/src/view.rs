@@ -7,13 +7,13 @@ use crate::engine_bridge::{
     install_product_series, install_replay, price_display_precision, replay_display_precision,
     replay_legend_title, replay_price_divisor, replay_quantity_divisor, sync_chart_language,
 };
-use crate::provenance::DisplayedProvenance;
-use aeris_application::ReplayRecoveryCommand;
+use crate::feed::ReplayRecoveryCommand;
 #[cfg(any(test, feature = "test-support"))]
-use aeris_application::{EmbeddedReplaySource, LoadEmbeddedReplay};
-use aeris_application::{
+use crate::feed::{EmbeddedReplaySource, LoadEmbeddedReplay};
+use crate::feed::{
     MarketEventProvenance, ReplaySnapshot, ReplayStreamUpdate, ReplayValidationError,
 };
+use crate::provenance::DisplayedProvenance;
 pub use aeris_charts_engine::DrawingKind as ChartDrawingKind;
 #[cfg(test)]
 use aeris_charts_engine::FinancialThemeColors;

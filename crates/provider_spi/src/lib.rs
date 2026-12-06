@@ -31,8 +31,11 @@ pub use connection::{
 };
 pub use fault::{ProviderFault, ProviderFaultKind};
 pub use history::{
-    FormingBar, HistoryContractMetadata, HistoryFetchWindow, HistoryInstrument,
-    ProviderHistorySnapshot,
+    Continuation, DataClass, DatasetCapability, FormingBar, HandoffBatch, HandoffCoordinator,
+    HandoffState, HistoryCapabilities, HistoryContractMetadata, HistoryFetchWindow,
+    HistoryInstrument, HistoryItem, HistoryPage, HistoryPageRequest, HistoryRange, LiveAcceptance,
+    PaginationStyle, ProviderHistoryAdapter, ProviderHistoryError, ProviderHistorySnapshot,
+    RateLimit, SequencedHistory, VerifiedHistorySnapshot,
 };
 pub use instrument::{
     ResolvedContractMetadata, ResolvedInstrumentClass, ResolvedProviderInstrument,

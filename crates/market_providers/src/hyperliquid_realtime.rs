@@ -30,7 +30,7 @@ use aeris_hyperliquid_market_adapter::{
     decode_trades_batch, fetch_meta_bundle, parse_ws_frame,
 };
 use aeris_market_data::{BarPeriod, DepthSnapshot, MarketTrade, TopOfBookQuote};
-use aeris_market_engine::fence::{Fenced, ProviderTag};
+use aeris_market_runtime::engine::fence::{Fenced, ProviderTag};
 use aeris_market_runtime::{
     ProviderCatalogRejected, ProviderCatalogRejectionReason, ProviderInstrumentSearchResult,
     ProviderMarketScan, ProviderMarketScreen, ScanProviderMarkets, ScreenProviderMarkets,
@@ -1807,7 +1807,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = ProviderCoordinatorWake::for_tests();
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
         };
         // Fill the queue so the lifecycle emission must retry under
         // backpressure instead of dropping the epoch-opening event.
@@ -1856,7 +1856,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = ProviderCoordinatorWake::for_tests();
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
         };
         assert!(emit_lifecycle(
             &events,
@@ -2465,7 +2465,7 @@ mod tests {
             .expect("demand");
         controls
             .send(HyperliquidRealtimeControl::Connect(ProviderEventSink {
-                epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+                epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
             }))
             .expect("connect");
         let deadline = Instant::now() + Duration::from_secs(20);

@@ -200,7 +200,7 @@ pub(super) fn process_command(
         product,
         interval,
         endpoint,
-        initial_selection_pending,
+        selection,
         ..
     } = record;
     match command {
@@ -261,7 +261,7 @@ pub(super) fn process_command(
             client_id,
             endpoint,
             &product.provider,
-            endpoint.active_generation == 0 || *initial_selection_pending,
+            endpoint.active_generation == 0 || selection.is_initial_pending(),
             detail,
         ),
         MarketWorkerCommand::ResourceClass(resource_class) => {
@@ -322,8 +322,13 @@ fn process_catalog_select(
             .map_err(|send| send.to_string())?;
         return Ok(());
     }
-    record.pending_selection = Some((request.sequence, record.product.clone(), request.interval));
-    record.pending_catalog_selection = Some((request.sequence, request.browser_generation));
+    record.selection.start_replacement(
+        request.sequence,
+        request.interval,
+        super::ReplacementOrigin::Catalog {
+            browser_generation: request.browser_generation,
+        },
+    );
     Ok(())
 }
 
@@ -363,8 +368,11 @@ fn process_engine_select(
     }
     // The endpoint adopts the new binding only after Selected arrives ahead
     // of its first snapshot. A failure leaves the old series live.
-    record.pending_selection = Some((request.sequence, request.product.clone(), request.interval));
-    record.pending_catalog_selection = None;
+    record.selection.start_replacement(
+        request.sequence,
+        request.interval,
+        super::ReplacementOrigin::Direct,
+    );
     Ok(())
 }
 

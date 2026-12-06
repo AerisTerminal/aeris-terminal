@@ -27,10 +27,10 @@ Delete the folder when the run is finished.
 ## Project layout
 
 - `apps/desktop`: the native application and its composition root
-- `crates/market_runtime`, `crates/trading_runtime`, `crates/account_runtime`,
-  `crates/context_runtime`: in-process runtime owners
-- `crates/market_engine`, `crates/provider_history`, `crates/adapters`: market demand, history
-  and provider adapters
+- `crates/market_runtime`, `crates/trading_runtime`, `crates/account_runtime`: in-process runtime
+  owners
+- `crates/provider_spi`, `crates/market_providers`, `crates/adapters`: provider contracts,
+  composition and venue/market adapters
 - `crates/domain`, `crates/contracts`: shared domain types and the persisted workspace schema
 - `crates/platform_runtime`, `crates/platform_sys`, `crates/observability`: platform services;
   `platform_sys` holds the target-specific FFI and is the only Aeris crate allowed `unsafe`

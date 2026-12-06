@@ -10,7 +10,7 @@ use aeris_instruments::calendar::{
 use aeris_market_data::{
     ChartInterval, MarketBar, RithmicChartAggregation, RithmicDailyAggregation, RithmicTimeUnit,
 };
-use aeris_provider_history::{
+use aeris_provider_spi::{
     DataClass, DatasetCapability, HandoffBatch, HandoffCoordinator, HandoffState,
     HistoryCapabilities, HistoryItem, HistoryPage, HistoryPageRequest, HistoryRange,
     LiveAcceptance, PaginationStyle, ProviderHistoryAdapter, ProviderHistoryError, RateLimit,
@@ -1621,7 +1621,7 @@ mod tests {
     use super::*;
     use crate::InstrumentDescriptor;
     use crate::{BarIdentity, DecodedTickBar, ObservedHistoryRange, Ohlc, TickBarKey};
-    use aeris_provider_history::HistoryRange;
+    use aeris_provider_spi::HistoryRange;
     use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
     #[derive(Clone)]

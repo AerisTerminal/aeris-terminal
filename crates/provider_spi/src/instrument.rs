@@ -11,63 +11,8 @@ use aeris_instruments::InstrumentClass;
 
 use crate::history::{HistoryContractMetadata, HistoryInstrument};
 
-/// Provider-neutral instrument classification.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub enum ResolvedInstrumentClass {
-    #[default]
-    Other,
-    Equity,
-    Option,
-    Future,
-    ForeignExchange,
-    CryptoSpot,
-    CryptoPerpetual,
-}
-
-impl ResolvedInstrumentClass {
-    /// Projects this provider classification into the canonical domain `InstrumentClass`.
-    #[must_use]
-    pub const fn to_instrument_class(self) -> InstrumentClass {
-        match self {
-            Self::Other => InstrumentClass::Other,
-            Self::Equity => InstrumentClass::Equity,
-            Self::Option => InstrumentClass::Option,
-            Self::Future => InstrumentClass::Future,
-            Self::ForeignExchange => InstrumentClass::ForeignExchange,
-            Self::CryptoSpot => InstrumentClass::CryptoSpot,
-            Self::CryptoPerpetual => InstrumentClass::CryptoPerpetual,
-        }
-    }
-
-    /// Stable wire discriminant matching `ProviderInstrumentClass`.
-    #[must_use]
-    pub const fn to_wire_i32(self) -> i32 {
-        match self {
-            Self::Other => 0,
-            Self::Equity => 1,
-            Self::Option => 2,
-            Self::Future => 3,
-            Self::ForeignExchange => 4,
-            Self::CryptoSpot => 5,
-            Self::CryptoPerpetual => 6,
-        }
-    }
-
-    /// Decodes a wire discriminant matching `ProviderInstrumentClass`.
-    #[must_use]
-    pub const fn from_wire_i32(value: i32) -> Option<Self> {
-        match value {
-            0 => Some(Self::Other),
-            1 => Some(Self::Equity),
-            2 => Some(Self::Option),
-            3 => Some(Self::Future),
-            4 => Some(Self::ForeignExchange),
-            5 => Some(Self::CryptoSpot),
-            6 => Some(Self::CryptoPerpetual),
-            _ => None,
-        }
-    }
-}
+/// Canonical instrument classification shared directly across adapters and runtimes.
+pub type ResolvedInstrumentClass = InstrumentClass;
 
 /// One provider-reported weekly exchange session segment.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -120,10 +65,7 @@ impl ResolvedProviderInstrument {
         self.contract_metadata
             .as_deref()
             .and_then(|metadata| metadata.instrument_class)
-            .map_or(
-                InstrumentClass::Other,
-                ResolvedInstrumentClass::to_instrument_class,
-            )
+            .unwrap_or(InstrumentClass::Other)
     }
 
     /// Returns the non-blank settlement currency if reported by the provider.

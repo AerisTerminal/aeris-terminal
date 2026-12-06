@@ -31,7 +31,7 @@ use crate::market_service::{
 };
 use aeris_contracts::InstallProviderInstrument;
 use aeris_market_data::BarPeriod;
-use aeris_market_engine::fence::{Epoch, ProviderTag};
+use crate::engine::fence::{Epoch, ProviderTag};
 use aeris_observability::diagnostic;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1086,8 +1086,8 @@ mod tests {
     use super::*;
     use crate::market_service::clock::ScriptedClock;
     use aeris_market_data::BarSeriesKey;
-    use aeris_market_engine::ProviderGeneration;
-    use aeris_market_engine::fence::EpochSequence;
+    use crate::engine::ProviderGeneration;
+    use crate::engine::fence::EpochSequence;
     use std::num::NonZeroU64;
 
     const SECOND: i64 = 1_000_000_000;

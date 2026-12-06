@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aeris_contracts::{InstallProviderInstrument, PriceAlertCondition, PriceAlertFrequency};
-use aeris_market_engine::{ConsumerId, InstrumentStreamKey};
+use crate::engine::{ConsumerId, InstrumentStreamKey};
 
 use crate::{MAXIMUM_PRICE_ALERTS_PER_CONSUMER, MarketPriceAlert, MarketPriceAlertTrigger};
 

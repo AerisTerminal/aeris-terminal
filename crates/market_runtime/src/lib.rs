@@ -5,10 +5,10 @@
 
 mod cadence;
 mod catalog;
-/// Consumer-event fence types exposed without a desktop dependency on the
-/// market engine implementation crate.
+pub mod engine;
+/// Consumer-event fence types exposed for desktop consumption.
 pub mod fence {
-    pub use aeris_market_engine::fence::{ConsumerTag, EpochSequence, Fenced};
+    pub use crate::engine::fence::{ConsumerTag, EpochSequence, Fenced};
 }
 pub mod market_service;
 mod provider_presentation;
@@ -73,7 +73,7 @@ pub struct MarketPriceAlert {
 /// Exact trade observation that satisfied one runtime-owned price alert.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketPriceAlertTrigger {
-    pub consumer_id: aeris_market_engine::ConsumerId,
+    pub consumer_id: crate::engine::ConsumerId,
     pub alert_id: String,
     pub instrument: aeris_contracts::InstallProviderInstrument,
     pub threshold_price: i64,
@@ -162,8 +162,8 @@ pub struct MarketOrderLevelView {
 /// so depth-only snapshots stay small.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketOrderBookSnapshot {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: aeris_market_engine::GenerationId,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: crate::engine::GenerationId,
     pub publication: aeris_market_data::OrderBookPublication,
     pub display_depth: Option<MarketDisplayDepth>,
     pub order_levels: Option<Box<MarketOrderLevelView>>,
@@ -226,8 +226,8 @@ pub enum MarketTradeTapeOperation {
 /// trailing retained window at publication.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketTradeTapeUpdate {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: aeris_market_engine::GenerationId,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: crate::engine::GenerationId,
     pub provider_id: String,
     pub instrument_id: String,
     pub entitlement_id: String,
@@ -246,7 +246,7 @@ pub struct MarketTradeTapeUpdate {
 /// Direct completed provider selection for one runtime consumer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketProviderInstrumentSelection {
-    pub consumer_id: aeris_market_engine::ConsumerId,
+    pub consumer_id: crate::engine::ConsumerId,
     pub instrument: aeris_contracts::InstallProviderInstrument,
     pub command_generation: u64,
 }
@@ -267,8 +267,8 @@ pub enum SeriesPresentationStatus {
 /// Direct generation-fenced readiness state for one canonical series.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketSeriesState {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: aeris_market_engine::GenerationId,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: crate::engine::GenerationId,
     pub series: Option<aeris_market_data::BarSeriesKey>,
     pub state: crate::SeriesLoadState,
     pub detail: Option<String>,
@@ -293,8 +293,8 @@ pub enum MarketDemandErrorScope {
 /// Direct structured failure for one canonical series demand.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketDemandError {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: aeris_market_engine::GenerationId,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: crate::engine::GenerationId,
     pub scope: MarketDemandErrorScope,
     pub code: crate::EngineFaultCode,
     pub stage: crate::FailureStage,
@@ -313,9 +313,9 @@ pub struct MarketDemandError {
 /// supersedes an older queued one.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketStudyOutputSnapshot {
-    pub consumer_id: aeris_market_engine::ConsumerId,
+    pub consumer_id: crate::engine::ConsumerId,
     /// The exact demand selection that produced these immutable study points.
-    pub generation: Option<aeris_market_engine::GenerationId>,
+    pub generation: Option<crate::engine::GenerationId>,
     pub study_id: study::StudyInstanceId,
     pub output_id: study::StudyOutputId,
     pub study_identifier: String,
@@ -325,7 +325,7 @@ pub struct MarketStudyOutputSnapshot {
     /// The runtime remains the owner of those streams; this metadata lets a
     /// presentation host retain the typed binding contract without receiving
     /// or duplicating the canonical tape/book.
-    pub stream_requirements: aeris_market_engine::StreamRequirements,
+    pub stream_requirements: crate::engine::StreamRequirements,
     pub series: study::StudyOutputSeries,
 }
 
@@ -336,8 +336,8 @@ pub struct MarketStudyOutputSnapshot {
 /// reconstructing runtime dependency state.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketStudyRemoved {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: Option<aeris_market_engine::GenerationId>,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: Option<crate::engine::GenerationId>,
     pub study_ids: Vec<study::StudyInstanceId>,
 }
 
@@ -346,16 +346,16 @@ pub struct MarketStudyRemoved {
 /// output series until replacement snapshots arrive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketStudyOutputsInvalidated {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: Option<aeris_market_engine::GenerationId>,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: Option<crate::engine::GenerationId>,
     pub study_ids: Vec<study::StudyInstanceId>,
 }
 
 /// Compact incremental semantic drawing/table deltas emitted by one committed study wave.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketStudySceneDelta {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: Option<aeris_market_engine::GenerationId>,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: Option<crate::engine::GenerationId>,
     pub study_id: study::StudyInstanceId,
     pub study_identifier: String,
     pub deltas: Vec<study::StudySceneDelta>,
@@ -365,8 +365,8 @@ pub struct MarketStudySceneDelta {
 /// candles for one runtime-owned study.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketStudyStyleOverlay {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: Option<aeris_market_engine::GenerationId>,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: Option<crate::engine::GenerationId>,
     pub study_id: study::StudyInstanceId,
     pub study_identifier: String,
     /// Sparse `(timestamp_unix_nanos, color)` candle color overrides.
@@ -385,8 +385,8 @@ pub struct MarketStudyStyleOverlay {
 /// One committed, deduplicated study alert emitted for product-owned notification delivery.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MarketStudyAlertTriggered {
-    pub consumer_id: aeris_market_engine::ConsumerId,
-    pub generation: Option<aeris_market_engine::GenerationId>,
+    pub consumer_id: crate::engine::ConsumerId,
+    pub generation: Option<crate::engine::GenerationId>,
     pub study_id: study::StudyInstanceId,
     pub study_identifier: String,
     pub event: study::StudyAlertEvent,
@@ -404,8 +404,8 @@ pub enum MarketRuntimeEvent {
         provider: String,
     },
     ProviderState(crate::ProviderState),
-    SeriesSnapshot(aeris_market_engine::ConsumerPublication),
-    SeriesUpdate(aeris_market_engine::ConsumerSeriesUpdate),
+    SeriesSnapshot(crate::engine::ConsumerPublication),
+    SeriesUpdate(crate::engine::ConsumerSeriesUpdate),
     SeriesState(MarketSeriesState),
     DemandError(MarketDemandError),
     OrderBookSnapshot(MarketOrderBookSnapshot),
@@ -435,7 +435,7 @@ pub enum MarketRuntimeEvent {
 }
 
 impl MarketRuntimeEvent {
-    fn selection_generation(&self) -> Option<aeris_market_engine::GenerationId> {
+    fn selection_generation(&self) -> Option<crate::engine::GenerationId> {
         match self {
             Self::SeriesSnapshot(event) => Some(event.generation),
             Self::SeriesUpdate(event) => Some(event.generation),
@@ -469,9 +469,9 @@ impl MarketRuntimeEvent {
 /// Its epoch identifies the registered consumer lifetime, not an adapter wire
 /// generation. Demand-bound payloads additionally carry their selection epoch.
 pub type MarketConsumerEvent =
-    aeris_market_engine::fence::Fenced<aeris_market_engine::fence::ConsumerTag, MarketRuntimeEvent>;
+    crate::engine::fence::Fenced<crate::engine::fence::ConsumerTag, MarketRuntimeEvent>;
 
-pub use aeris_market_engine::{
+pub use crate::engine::{
     ConsumerId as MarketConsumerId, ConsumerPublication as MarketSeriesSnapshot,
     ConsumerResourceClass as MarketConsumerResourceClass,
     ConsumerSeriesUpdate as MarketSeriesUpdate, GenerationId as MarketGenerationId,

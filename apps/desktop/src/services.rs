@@ -4,7 +4,6 @@ use crate::account::DesktopAccount;
 use crate::chart_chrome::DesktopPersistence;
 use crate::trading::TradingFeedback;
 use aeris_account_runtime::{AccountService, CommunityScriptsClient, CommunityScriptsConfig};
-use aeris_assistant_runtime::{AssistantService, GatewayConfig};
 use aeris_market_runtime::MarketService;
 use aeris_trading_runtime::TradingService;
 use aeris_trading_runtime::clock::Clock;
@@ -18,7 +17,6 @@ pub struct DesktopServices {
     pub trading: TradingService,
     pub trading_feedback: TradingFeedback,
     pub account_service: AccountService,
-    pub assistant: AssistantService,
     pub community_scripts: CommunityScriptsClient,
     pub account: Option<DesktopAccount>,
     pub persistence: DesktopPersistence,
@@ -34,7 +32,6 @@ impl DesktopServices {
         persistence: DesktopPersistence,
         clock: Arc<dyn Clock>,
     ) -> Self {
-        let assistant = AssistantService::new(account_service.clone(), GatewayConfig::default());
         let community_scripts =
             CommunityScriptsClient::new(account_service.clone(), CommunityScriptsConfig::default());
         Self {
@@ -42,7 +39,6 @@ impl DesktopServices {
             trading,
             trading_feedback: TradingFeedback::with_clock(Arc::clone(&clock)),
             account_service,
-            assistant,
             community_scripts,
             account: None,
             persistence,

@@ -28,17 +28,15 @@ pub(super) enum AppView {
     #[default]
     Terminal,
     Screener,
-    Workflows,
 }
 
 impl AppView {
-    pub(super) const ALL: [Self; 3] = [Self::Terminal, Self::Screener, Self::Workflows];
+    pub(super) const ALL: [Self; 2] = [Self::Terminal, Self::Screener];
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Terminal => tr!(panels::APP_VIEW_TERMINAL),
             Self::Screener => tr!(panels::APP_VIEW_SCREENER),
-            Self::Workflows => tr!(panels::APP_VIEW_WORKFLOWS),
         }
     }
 
@@ -46,7 +44,6 @@ impl AppView {
         match self {
             Self::Terminal => HugeIcon::Chart,
             Self::Screener => HugeIcon::DataPanel,
-            Self::Workflows => HugeIcon::Template,
         }
     }
 }
@@ -508,6 +505,58 @@ pub(super) struct ScreenerPoll {
     pub(super) resolved: Option<ResolvedMarket>,
 }
 
+/// Discriminated union for the screener's market-refresh cadence and in-flight request.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ScreenRefreshState {
+    #[default]
+    DueNow,
+    Scheduled {
+        due_at: Instant,
+    },
+    InFlight {
+        generation: u64,
+        sent_at: Instant,
+        next_due_at: Option<Instant>,
+    },
+}
+
+impl ScreenRefreshState {
+    fn is_blocked(&self, now: Instant) -> bool {
+        match *self {
+            Self::DueNow => false,
+            Self::Scheduled { due_at } => now < due_at,
+            Self::InFlight {
+                sent_at,
+                next_due_at,
+                ..
+            } => {
+                now.saturating_duration_since(sent_at) < SCREENER_RESPONSE_TIMEOUT
+                    || next_due_at.is_some_and(|due| now < due)
+            }
+        }
+    }
+
+    fn request_immediate(&mut self) {
+        match self {
+            Self::DueNow | Self::Scheduled { .. } => *self = Self::DueNow,
+            Self::InFlight { next_due_at, .. } => *next_due_at = None,
+        }
+    }
+
+    fn matches_generation(&self, generation: u64) -> bool {
+        matches!(self, Self::InFlight { generation: active, .. } if *active == generation)
+    }
+
+    fn finish_in_flight(&mut self) {
+        if let Self::InFlight { next_due_at, .. } = *self {
+            *self = match next_due_at {
+                Some(due_at) => Self::Scheduled { due_at },
+                None => Self::DueNow,
+            };
+        }
+    }
+}
+
 pub(super) struct MarketScreener {
     provider: Option<&'static ProviderPresentationDescriptor>,
     worker: Option<MarketDataWorker>,
@@ -515,8 +564,7 @@ pub(super) struct MarketScreener {
     captured_at_unix_millis: Option<i64>,
     displayed_generation: u64,
     next_generation: u64,
-    pending_screen: Option<(u64, Instant)>,
-    next_refresh_at: Option<Instant>,
+    refresh: ScreenRefreshState,
     pending_selection: Option<PendingScreenerSelection>,
     message: Option<String>,
     /// The latest row added to the watchlist from this page, until another row is acted on.
@@ -547,8 +595,7 @@ impl Default for MarketScreener {
             captured_at_unix_millis: None,
             displayed_generation: 0,
             next_generation: 1,
-            pending_screen: None,
-            next_refresh_at: None,
+            refresh: ScreenRefreshState::DueNow,
             pending_selection: None,
             message: None,
             watchlist_outcome: None,
@@ -674,7 +721,7 @@ impl MarketScreener {
             self.tab = tab;
             self.scans.close_menu();
             self.row_menu = None;
-            self.next_refresh_at = None;
+            self.refresh.request_immediate();
         }
     }
 
@@ -720,7 +767,7 @@ impl MarketScreener {
 
     /// Makes the next refresh check send a screen immediately.
     pub(super) fn refresh_now(&mut self) {
-        self.next_refresh_at = None;
+        self.refresh.request_immediate();
     }
 
     pub(super) fn keep_refreshing(&mut self, task: Task<()>) {
@@ -746,15 +793,12 @@ impl MarketScreener {
         let (Some(worker), Some(provider)) = (&self.worker, self.provider) else {
             return false;
         };
-        if self.pending_screen.is_some_and(|(_, sent)| {
-            now.saturating_duration_since(sent) < SCREENER_RESPONSE_TIMEOUT
-        }) || self.next_refresh_at.is_some_and(|due| now < due)
-        {
+        if self.refresh.is_blocked(now) {
             return false;
         }
         let generation = self.next_generation;
         self.next_generation = generation.checked_add(1).unwrap_or(1);
-        self.next_refresh_at = Some(now + SCREENER_REFRESH_INTERVAL);
+        let due_at = now + SCREENER_REFRESH_INTERVAL;
         let request = ScreenProviderMarkets {
             consumer_id: 0,
             screen_generation: generation,
@@ -762,9 +806,14 @@ impl MarketScreener {
             maximum_results: SCREENER_MAXIMUM_RESULTS,
         };
         if worker.try_screen_provider(request).is_ok() {
-            self.pending_screen = Some((generation, now));
+            self.refresh = ScreenRefreshState::InFlight {
+                generation,
+                sent_at: now,
+                next_due_at: Some(due_at),
+            };
             false
         } else {
+            self.refresh = ScreenRefreshState::Scheduled { due_at };
             self.message = Some(tr!(panels::SCREENER_BUSY).to_string());
             true
         }
@@ -851,7 +900,7 @@ impl MarketScreener {
     /// Hands the screen consumer to shutdown; the page restarts it if opened again.
     pub(super) fn begin_retirement(&mut self) -> Option<MarketWorkerRetirement> {
         self.refresh_task = None;
-        self.pending_screen = None;
+        self.refresh.finish_in_flight();
         self.pending_selection = None;
         self.row_menu = None;
         self.scans.lose_pending();
@@ -905,7 +954,7 @@ impl MarketScreener {
                     scope: aeris_desktop::market_worker::LocalFailureScope::Catalog,
                     message,
                 } => {
-                    self.pending_screen = None;
+                    self.refresh.finish_in_flight();
                     self.pending_selection = None;
                     self.scans.lose_pending();
                     self.message = Some(message);
@@ -916,7 +965,7 @@ impl MarketScreener {
         }
         if disconnected {
             self.worker = None;
-            self.pending_screen = None;
+            self.refresh.finish_in_flight();
             self.pending_selection = None;
             self.scans.lose_pending();
             self.message = Some(tr!(panels::SCREENER_STATS_UNAVAILABLE).to_string());
@@ -932,11 +981,9 @@ impl MarketScreener {
     ) -> bool {
         match event {
             ProviderCatalogEvent::ScreenCompleted(screen)
-                if self
-                    .pending_screen
-                    .is_some_and(|(generation, _)| generation == screen.screen_generation) =>
+                if self.refresh.matches_generation(screen.screen_generation) =>
             {
-                self.pending_screen = None;
+                self.refresh.finish_in_flight();
                 self.displayed_generation = screen.screen_generation;
                 self.captured_at_unix_millis = Some(screen.captured_at_unix_millis);
                 self.counts = screener_category_counts(&screen.markets);
@@ -949,10 +996,10 @@ impl MarketScreener {
             }
             ProviderCatalogEvent::ScreenRejected(rejection)
                 if self
-                    .pending_screen
-                    .is_some_and(|(generation, _)| generation == rejection.command_generation) =>
+                    .refresh
+                    .matches_generation(rejection.command_generation) =>
             {
-                self.pending_screen = None;
+                self.refresh.finish_in_flight();
                 self.message = Some(tr!(panels::SCREENER_STATS_RETRYING).to_string());
                 true
             }

@@ -95,7 +95,7 @@ violations and missing verification explicitly, and never describe them as satis
 - Instrument quote interests and series interests share `MarketEngine`'s one bounded
   `DataLeaseRegistry`; do not add a second market-demand owner for trading or alerts.
   Provider-neutral feed contracts live in `aeris_trading::market` and depend only on
-  `aeris_instruments`; `market_engine` may depend on `aeris_instruments` but never on
+  `aeris_instruments`; `market_runtime::engine` may depend on `aeris_instruments` but never on
   `aeris_trading` or a provider adapter.
 - `trading_runtime` is the single in-process owner of broker accounts, orders, order events, fills,
   positions, PnL, simulated execution and the embedded user-record store. The desktop holds command/view
@@ -259,11 +259,10 @@ violations and missing verification explicitly, and never describe them as satis
 - `FixtureMarketWorker` lives only under `apps/desktop/src/test_support/`; the module is
   compiled only for tests or the explicit `diagnostics` feature. Default desktop builds cannot
   construct fixture market publications. The diagnostic conformance command is gated likewise.
-- The embedded demo replay (`aeris_application::EmbeddedReplaySource`) and the demo chart
+- The embedded demo replay (`aeris_chart_integration::feed::EmbeddedReplaySource`) and the demo chart
   constructor (`AerisChartView::new` and `Default`) compile only for tests or the `test-support`
-  features of `aeris_application` and `aeris_chart_integration`. Only dev-dependencies, the chart
-  integration's own `test-support` feature and the desktop `diagnostics` feature may enable those
-  features; `embedded_demo_replay_is_test_support_only` checks every workspace manifest.
+  feature of `aeris_chart_integration`. Only dev-dependencies and the desktop `diagnostics` feature
+  may enable that feature; `embedded_demo_replay_is_test_support_only` checks every workspace manifest.
 - The desktop stores `ChartInterval` and must not construct `SeriesCadence`; interval-to-cadence mapping
   belongs to `market_runtime`.
 - `aeris_localization` (`crates/localization`, a leaf crate) owns every translated user-interface
@@ -360,10 +359,10 @@ violations and missing verification explicitly, and never describe them as satis
   `crate_dependencies_follow_the_direction_rules` reads from every `Cargo.toml`. Leaf crates
   depend on no workspace crate; the domain crate only on leaf and domain crates; platform crates
   and adapters only on leaf, domain and platform crates; runtimes also on adapters and runtimes;
-  presentation crates (`application`, `chart_integration`, `terminal_ui`) never on a runtime or
+  presentation crates (`chart_integration`, `terminal_ui`) never on a runtime or
   adapter; and nothing depends on a composition root (`desktop`, `aeris_probes`,
   `release_packager`, `naming_check`). Every workspace package needs a layer there.
-  `trading_runtime` never depends on `market_runtime`, `market_engine`, `platform_runtime` or an
+  `trading_runtime` never depends on `market_runtime`, `platform_runtime` or an
   adapter; `market_runtime` never depends on `trading_runtime` or `study_sdk`; only a composition
   root depends on both runtimes; and `rusqlite` belongs to `trading_runtime` plus the probes'
   read-only store check. `study_sdk -> market_runtime` is the accepted published-API facade.
@@ -527,28 +526,10 @@ violations and missing verification explicitly, and never describe them as satis
   refusals arrive as `VenueUpdate::OperationFailed` and become bounded owner `VenueNotice`s (32)
   shown on the desktop feedback line; every relay command has a 30-second deadline, and an
   unanswered command forces a reconcile.
-- Trading workflows are owned by `trading_runtime::workflow` (tables `workflows` and
-  `workflow_firings`): user-accepted, at most 64, each a trigger and an acyclic graph of at most
-  32 If and action blocks from a closed set, with required limits. The board layout (block
-  positions) is kept apart from the definition, so a layout change keeps the revision, state and
-  firings. Every accepted revision starts paused. Only the owner evaluates an armed workflow,
-  against its own verified quotes and injected clock, takes the branch each If answers, and sends
-  its actions through the same admission, risk and venue paths as a manual command. No model or
-  remote service evaluates or fires a workflow. A firing is committed before its first action
-  runs, so a stop in between leaves it `Interrupted` and a restart never repeats it. A workflow
-  runs on one instrument or on any symbol (`WorkflowScope`; the stored definition then names no
-  instrument, and one stored with an instrument keeps opening): on any symbol a run acts on every
-  position of its account, a position trigger acts on the symbols that moved, an If that reads the
-  position narrows the run to the positions that passed, and price triggers, price checks and
-  entries are refused. Armed one-symbol workflows join the owner's quote interest (on any symbol,
-  the account's open positions when a check reads the quote), and every one-symbol workflow's
-  instrument is in the working set's registered terms. Position opened and closed triggers and
-  the time-in-trade, open-profit and pullback checks read the owner's own trade cycle
-  (`trade_cycles.opened_unix_nanos`). The desktop Workflows page (a header page beside Terminal
-  and Screener) edits a draft board and sends only the definition and layout the user saved. The
-  order ticket's Workflows section arms and pauses through the page's one
-  `TerminalApp::run_workflow` path, which holds one command per workflow and answers a ticket on
-  its pane's feedback line.
+- Trading workflows, Economic/Fundamentals Context (`context_runtime`), and the disabled AI
+  Assistant (`assistant_runtime`) have been removed; legacy SQLite `workflows` tables and persisted
+  protobuf context-panel fields remain tolerated on read for backward compatibility with stores
+  written by released versions.
 - Order templates (ATM strategies) are owned by `trading_runtime::order_templates` (table
   `order_templates`): at most 64, a save past the bound is refused and none is evicted. Each
   holds a name, a default quantity, one stop, one to `MAXIMUM_BRACKET_TARGETS` targets whose
@@ -1162,6 +1143,17 @@ If something fails, the user sends back `~/Library/Application Support/Aeris/log
   `desktop_modules_follow_the_directory_tree` rejects a `#[path]` attribute anywhere in
   `apps/desktop/src`.
 - Fix Clippy findings rather than adding broad lint suppression.
+- **Extreme simplicity & AI lint ceilings (`clippy.toml` + `[workspace.lints.clippy]`):**
+  - Keep functions flat and small: cognitive complexity `<= 15`, `<= 65` lines, `<= 6` arguments,
+    nesting depth `<= 3` (use `let ... else`, `?`, and small pure helpers).
+  - **Make illegal states unrepresentable with discriminated unions:** never pack mutually
+    exclusive state into structs with `> 2` `bool`s or multiple coupled `Option<T>` fields; model
+    explicit `enum` state machines with data payloads and match exhaustively (no wildcard `_ =>`
+    catch-alls on internal domain enums).
+  - **Zero mirror DTO layers:** share canonical domain types across in-process crates and convert
+    only at external I/O boundaries (disk protobuf persistence, SQLite, exchange wire frames).
+  - `todo!()`, `unimplemented!()`, and `dbg!()` are denied workspace-wide; any unavoidable lint
+    exception must use `#[expect(..., reason = "...")]` rather than unreasoned `#[allow(...)]`.
 - Do not create planning documents, architecture diaries, nested agent files, or duplicate README files.
   Durable architecture rules belong in code/tests/`tools/naming_check`; implementation notes belong near
   the code they describe. `repository_markdown_inventory_is_exact` walks the whole tree (vendored and

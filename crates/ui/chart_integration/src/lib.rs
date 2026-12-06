@@ -6,6 +6,7 @@
 
 mod bridge;
 mod engine_bridge;
+pub mod feed;
 mod general_chart;
 mod provenance;
 mod saved_drawings;
@@ -13,7 +14,6 @@ mod trading_projection;
 mod view;
 mod workspace;
 
-pub use aeris_application::ReplayRecoveryCommand;
 pub use aeris_charts_engine::ChartTheme as AerisChartTheme;
 pub use aeris_charts_engine::{
     AggressorSide as ChartAggressorSide, AlertCondition as ChartAlertCondition,
@@ -56,6 +56,7 @@ pub use aeris_charts_engine::{
 /// The keys a focused chart consumes; desktop shortcuts must stay off them.
 pub use aeris_charts_render_gpui::input::chart_keystrokes;
 pub use bridge::ChartBridgeMetrics;
+pub use feed::ReplayRecoveryCommand;
 pub use general_chart::{GeneralCurveChart, GeneralCurveSpec};
 pub use saved_drawings::saved_drawings_document;
 pub use trading_projection::chart_order_status;

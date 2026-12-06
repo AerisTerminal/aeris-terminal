@@ -13,7 +13,6 @@ use crate::{
     BracketView, GroupKind, OrderGroup, PlannedLeg, PositionPnl, PositionProtection,
     ProtectionRole, ProtectionView, RecoveryNotice, RiskLock, RiskMeter, RiskProfile, SessionPlan,
     TradeCopierConfig, TradeCopyDispatch, TradeRoundTrip, TradingInstrument, VenueNotice,
-    WorkflowView,
 };
 use aeris_instruments::InstrumentId;
 use aeris_trading::market::{FeedReason, FeedState};
@@ -80,8 +79,6 @@ pub struct WorkingSet {
     pub recovery_notices: Vec<RecoveryNotice>,
     /// The newest broker venue notices, oldest first.
     pub venue_notices: Vec<VenueNotice>,
-    /// Every accepted workflow, by identity.
-    pub workflows: Vec<WorkflowView>,
     /// Every user-managed order template, by identity; at most
     /// [`crate::MAXIMUM_ORDER_TEMPLATES`].
     pub order_templates: Vec<crate::OrderTemplate>,
@@ -479,7 +476,6 @@ impl crate::TradingCore {
             .chain(positions.iter().map(|position| &position.instrument_id))
             .chain(fills.iter().map(|fill| &fill.instrument_id))
             .chain(self.ticket_interest.keys())
-            .chain(self.workflow_instruments())
             .chain(
                 self.copy_dispatches
                     .iter()
@@ -544,7 +540,6 @@ impl crate::TradingCore {
             market_observation_error: self.market_observation_error.clone(),
             recovery_notices: self.recovery_notices.clone(),
             venue_notices: self.broker_sync.notices(),
-            workflows: self.workflow_views(),
             order_templates: self.state.order_templates.values().cloned().collect(),
             trade_copiers: self.state.trade_copiers.values().cloned().collect(),
             copy_dispatches: self.copy_dispatches.iter().cloned().collect(),

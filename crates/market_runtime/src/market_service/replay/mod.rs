@@ -4,7 +4,7 @@ use crate::market_service::{
     HistoryRequest, ProviderDemand,
     provider_session::{ProviderEventSink, ProviderSession, ProviderSessionError},
 };
-use aeris_market_engine::fence::{Epoch, ProviderTag};
+use crate::engine::fence::{Epoch, ProviderTag};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -479,8 +479,8 @@ fn assert_contiguous_replay_history(events: &[MarketRuntimeEvent]) {
             continue;
         };
         match update.operation {
-            aeris_market_engine::SeriesTailOperation::Append => view.push(update.bar),
-            aeris_market_engine::SeriesTailOperation::Revise => {
+            crate::engine::SeriesTailOperation::Append => view.push(update.bar),
+            crate::engine::SeriesTailOperation::Revise => {
                 *view.last_mut().expect("a revision follows a bar") = update.bar;
             }
         }
@@ -701,7 +701,7 @@ fn replay_overflow_covering_snapshot() {
 
 #[test]
 fn replay_quote_lease_share_release() {
-    use aeris_market_engine::{MarketStream, StreamRequirements};
+    use crate::engine::{MarketStream, StreamRequirements};
     let mut harness = ReplayHarness::new();
     let series = harness.boundary.series();
     let (chart, _) = harness
@@ -854,7 +854,7 @@ fn replay_series_stall(
         history::tracker::{HistoryTicket, LaneKind},
         lifecycle::{EffectBuf, RecoveryReason, SeriesInput, SeriesLifecycle, StepContext},
     };
-    use aeris_market_engine::{
+    use crate::engine::{
         ProviderGeneration,
         fence::{DemandTag, EpochSequence},
     };

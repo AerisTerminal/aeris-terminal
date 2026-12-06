@@ -39,7 +39,6 @@ use study_codecs::{
 use study_codecs::{parse_study_decimal, runtime_study_registration_with_registry};
 
 use super::alerts_controller::AlertsController;
-use super::context_panel_controller::ContextPanelController;
 use super::order_flow_presenter::{OrderBookDemandChange, OrderFlowPresenter, TapeApply};
 use super::pane_chrome_state::{PaneChromeState, TimeframeFlyoutChange};
 use super::pane_persistence::PanePersistence;
@@ -63,12 +62,19 @@ pub(super) enum PendingCloudScriptAction {
     Upgrade(StudyInstanceId),
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum CloudToolchainInstallState {
+    #[default]
+    Ready,
+    Installing,
+    Failed(String),
+}
+
 pub(super) struct CloudToolchainPrompt {
     pub(super) script_name: String,
     pub(super) status: aeris_study_sdk::toolchain::StudyDevPackStatus,
     pub(super) action: PendingCloudScriptAction,
-    pub(super) installing: bool,
-    pub(super) error: Option<String>,
+    pub(super) install_state: CloudToolchainInstallState,
 }
 
 enum MenuBuildOutcome {
@@ -159,7 +165,6 @@ struct WorkspaceSurfaceInitialization {
     studies: StudiesController,
     alerts: AlertsController,
     order_book: Entity<ReadOnlyOrderBookView>,
-    context_panel: ContextPanelController,
     chart_time_zone: String,
     chart_trading_visibility: ChartTradingVisibilitySettings,
     chrome_focus: FocusHandle,
@@ -196,7 +201,6 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         chart: init.startup.chart,
         order_book: init.order_book,
         order_flow: OrderFlowPresenter::default(),
-        context_panel: init.context_panel,
         chart_time_zone: init.chart_time_zone,
         pending_chart_sync_events: VecDeque::new(),
         pending_linked_instrument: None,
@@ -474,7 +478,6 @@ impl WorkspaceSurface {
             Some(self.chart_trading_visibility.show_order_management_lines);
         state.show_execution_marks = Some(self.chart_trading_visibility.show_execution_marks);
         state.extend_order_lines_left = Some(self.chart_trading_visibility.extend_order_lines_left);
-        self.context_panel.persist_into(state);
     }
 
     fn pane_presentation(&self, saved: Option<&WorkspaceChartState>) -> PanePresentation {
@@ -651,9 +654,8 @@ impl WorkspaceSurface {
         restored_chart_state: Option<WorkspaceChartState>,
     ) -> Self {
         let theme = chart_chrome.theme();
-        let MarketWorkerStartup::Loading(ref loading) = startup;
-        let interval = loading.interval;
-        let restored_viewport = loading.restored_viewport;
+        let interval = startup.interval;
+        let restored_viewport = startup.restored_viewport;
         let symbol_entry = SymbolEntry::new(
             SymbolBrowser::new(chart_chrome.symbol_search_scope),
             symbol_input,
@@ -674,10 +676,6 @@ impl WorkspaceSurface {
             order_book.set_order_queues_offered(order_queues_offered, cx);
             order_book
         });
-        let context_panel = ContextPanelController::restore(
-            lifecycle.context_view(),
-            restored_chart_state.as_ref(),
-        );
         let chart_time_zone = restored_chart_time_zone(restored_chart_state.as_ref());
         let chart_trading_visibility =
             restored_chart_trading_visibility(restored_chart_state.as_ref());
@@ -697,7 +695,6 @@ impl WorkspaceSurface {
             studies,
             alerts,
             order_book,
-            context_panel,
             chart_time_zone,
             chart_trading_visibility,
             chrome_focus: cx.focus_handle().tab_stop(true),
@@ -1953,7 +1950,7 @@ impl WorkspaceSurface {
     /// state, before it is first drawn.
     pub(super) fn install_snapshot_chart(
         &mut self,
-        snapshot: &aeris_application::ReplaySnapshot,
+        snapshot: &aeris_chart_integration::feed::ReplaySnapshot,
         cx: &mut Context<Self>,
     ) {
         let theme = self.theme;
@@ -2096,7 +2093,7 @@ impl WorkspaceSurface {
         // snapshot may, and that snapshot is what swaps the chart.
         let swapping = self.chart_pane_controller.chart_needs_replacement();
         let next_state = match (&self.chart, update) {
-            (existing, aeris_application::ReplayStreamUpdate::Snapshot(snapshot))
+            (existing, aeris_chart_integration::feed::ReplayStreamUpdate::Snapshot(snapshot))
                 if existing.is_none() || swapping =>
             {
                 self.install_snapshot_chart(&snapshot, cx);
@@ -4327,10 +4324,6 @@ impl WorkspaceSurface {
     }
 
     pub(super) fn poll_market_worker(&mut self, cx: &mut Context<Self>) -> usize {
-        let context_changed = self.context_panel.refresh_snapshot();
-        if context_changed {
-            cx.notify();
-        }
         let chart_was_missing = self.chart.is_none();
         let (messages, disconnected) = self
             .market_worker
@@ -4363,7 +4356,7 @@ impl WorkspaceSurface {
                 chart.update(cx, |_, chart_cx| chart_cx.notify());
             }
         }
-        applied + usize::from(disconnected) + usize::from(context_changed)
+        applied + usize::from(disconnected)
     }
 
     /// Follows a chart change the pane's mailbox does not announce: a recovery the chart's
@@ -5928,107 +5921,6 @@ impl WorkspaceSurface {
         }
     }
 
-    pub(super) fn toggle_context_panel(&mut self, cx: &mut Context<Self>) {
-        self.set_context_panel_visible(!self.context_panel.is_visible(), cx);
-    }
-
-    pub(super) fn set_context_panel_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        let changed = self.context_panel.set_visible(visible);
-        self.context_panel_layout_changed(changed, cx);
-    }
-
-    pub(super) fn set_context_panel_height(&mut self, height: f32, cx: &mut Context<Self>) {
-        let changed = self.context_panel.set_height(height);
-        self.context_panel_layout_changed(changed, cx);
-    }
-
-    pub(super) fn set_context_panel_tab(&mut self, tab: ContextPanelTab, cx: &mut Context<Self>) {
-        let changed = self.context_panel.set_tab(tab);
-        self.context_panel_layout_changed(changed, cx);
-    }
-
-    fn context_panel_layout_changed(&mut self, changed: bool, cx: &mut Context<Self>) {
-        if changed {
-            self.persistence.mark_dirty();
-            cx.notify();
-        }
-    }
-
-    pub(super) fn toggle_context_credential_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.context_panel.toggle_credential_dialog(|| {
-            [
-                ContextSource::Eia,
-                ContextSource::Usda,
-                ContextSource::UsdaFas,
-                ContextSource::Fred,
-            ]
-            .into_iter()
-            .map(|source| {
-                let input = cx.new(|input_cx| {
-                    InputState::new(window, input_cx)
-                        .placeholder(tr!(workspace::ENTER_NEW_KEY))
-                        .masked(true)
-                });
-                (source, input)
-            })
-            .collect()
-        });
-        cx.notify();
-    }
-
-    pub(super) fn save_context_api_keys(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.context_panel.take_credential_dialog() else {
-            return;
-        };
-        let entries = dialog
-            .inputs
-            .into_iter()
-            .filter_map(|(source, input)| {
-                let value = input.read(cx).value().to_string();
-                (!value.trim().is_empty()).then_some((source, value))
-            })
-            .collect::<Vec<_>>();
-        if entries.is_empty() {
-            self.context_panel
-                .set_credential_message(tr!(workspace::CREDENTIAL_NO_KEYS));
-            cx.notify();
-            return;
-        }
-        let Some(service) = self.lifecycle.context_service() else {
-            self.context_panel
-                .set_credential_message(tr!(workspace::CREDENTIAL_RUNTIME_UNAVAILABLE));
-            cx.notify();
-            return;
-        };
-        self.context_panel
-            .set_credential_message(tr!(workspace::CREDENTIAL_SAVING));
-        let save = cx.background_executor().spawn(async move {
-            for (source, value) in entries {
-                service.store_api_key(source, value)?;
-            }
-            Ok::<_, String>(())
-        });
-        cx.spawn(async move |surface, cx| {
-            let result = save.await;
-            if let Err(error) = surface.update(cx, |surface, surface_cx| {
-                surface.context_panel.set_credential_message(match result {
-                    Ok(()) => tr!(workspace::CREDENTIAL_SAVED).to_string(),
-                    Err(error) => tr!(workspace::CREDENTIAL_SAVE_FAILED, error = error),
-                });
-                surface_cx.notify();
-            }) && surface.upgrade().is_some()
-            {
-                diagnostic!("Live pane could not receive context credential save result: {error}");
-            }
-        })
-        .detach();
-        cx.notify();
-    }
-
     pub(super) fn take_chart_sync_events(
         &mut self,
     ) -> Vec<aeris_chart_integration::ChartSyncEvent> {
@@ -6816,10 +6708,7 @@ impl WorkspaceSurface {
                                 settings: persisted_settings,
                                 dependencies: vec![WorkspaceStudyDependencyState {
                                     kind: WorkspaceStudyDependencyKind::CurrentChartSeries as i32,
-                                    streams: if spec.requires_order_flow
-                                        || spec.requires_footprint
-                                        || spec.requires_liquidations
-                                    {
+                                    streams: if spec.capabilities.requires_trades() {
                                         vec![
                                             WorkspaceStudyMarketStream::Bars as i32,
                                             WorkspaceStudyMarketStream::Trades as i32,

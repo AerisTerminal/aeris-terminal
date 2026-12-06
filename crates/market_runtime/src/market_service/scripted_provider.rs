@@ -12,7 +12,7 @@ use super::{
     thread, validate_provider_instrument,
 };
 use aeris_market_data::{EventMetadata, QualifiedTimestamp, QuoteLevel};
-use aeris_market_engine::MarketStream;
+use crate::engine::MarketStream;
 
 const SCRIPTED_CONTROL_CAPACITY: usize = 4;
 
@@ -129,7 +129,7 @@ struct ScriptedSession {
 impl ProviderSession for ScriptedSession {
     fn connect(
         &self,
-        _epoch: aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+        _epoch: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
         sink: ProviderEventSink,
     ) -> Result<bool, ProviderSessionError> {
         try_control(&self.controls, ScriptedControl::Connect(sink))

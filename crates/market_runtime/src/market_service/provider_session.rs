@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aeris_market_engine::fence::{Epoch, EpochSequence, ProviderTag};
+use crate::engine::fence::{Epoch, EpochSequence, ProviderTag};
 
 use super::{
     HistoryRequest, ProviderDemand,
@@ -149,8 +149,8 @@ pub struct ProviderEventSink {
 
 impl ProviderEventSink {
     #[must_use]
-    pub fn stamp<T>(self, value: T) -> aeris_market_engine::fence::Fenced<ProviderTag, T> {
-        aeris_market_engine::fence::Fenced {
+    pub fn stamp<T>(self, value: T) -> crate::engine::fence::Fenced<ProviderTag, T> {
+        crate::engine::fence::Fenced {
             epoch: self.epoch,
             value,
         }

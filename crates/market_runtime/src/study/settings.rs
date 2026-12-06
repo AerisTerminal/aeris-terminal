@@ -4,7 +4,7 @@ use super::{
     MAXIMUM_STUDY_SETTING_TEXT_BYTES, MAXIMUM_STUDY_SETTINGS, StudyMarketInput, StudyRuntimeError,
 };
 use aeris_market_data::{BarPeriod, BarSeriesKey};
-use aeris_market_engine::StreamRequirements;
+use crate::engine::StreamRequirements;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Exact 8-bit RGBA color shared across semantic study settings, outputs, and scene objects.

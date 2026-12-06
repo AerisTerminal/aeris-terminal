@@ -14,7 +14,7 @@ use std::{
 
 use aeris_contracts::InstallProviderInstrument;
 use aeris_market_data::{BarPeriod, MarketBar, MarketTrade, OrderLevelEvent};
-use aeris_market_engine::{
+use crate::engine::{
     MarketStream, StreamRequirements,
     fence::{Epoch, Fenced, ProviderTag},
 };

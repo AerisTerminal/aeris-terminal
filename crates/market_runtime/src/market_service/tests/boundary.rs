@@ -158,7 +158,7 @@ impl Boundary {
         let (reply, received) = std::sync::mpsc::sync_channel(1);
         self.command(Command::Viewport(
             client(1), self.consumer, generation(generation_number),
-            aeris_market_engine::Viewport::try_new(start, end).expect("valid viewport"), reply,
+            crate::engine::Viewport::try_new(start, end).expect("valid viewport"), reply,
         ));
         received.recv().expect("viewport reply").expect("viewport accepted");
     }
@@ -338,7 +338,7 @@ fn trade_built_chart_opens_with_its_forming_bar_whether_or_not_the_feed_is_onlin
             matches!(live.as_slice(), [MarketRuntimeEvent::SeriesUpdate(update)]
                 if update.forming
                     && update.bar.source_sequence == 4
-                    && update.operation == aeris_market_engine::SeriesTailOperation::Revise),
+                    && update.operation == crate::engine::SeriesTailOperation::Revise),
             "online={online}: a live trade revises the one canonical forming bar: {live:?}"
         );
     }

@@ -296,12 +296,11 @@ fn sidebar_nav_item(
         } else {
             gpui::transparent_black()
         })
-        .hover(|el| {
-            if active {
-                el.bg(gpui_color(colors.active_bg))
-            } else {
+        .when(!active, |el| {
+            el.hover(move |el| {
                 el.bg(gpui_color(colors.hover_bg))
-            }
+                    .text_color(gpui_color(colors.text_default))
+            })
         })
         .text_size(px(13.0))
         .font_weight(if active {
@@ -620,7 +619,9 @@ fn cloud_toolchain_dialog_body(
                 )),
         );
 
-    if let Some(error) = &prompt.error {
+    if let super::workspace_surface::CloudToolchainInstallState::Failed(error) =
+        &prompt.install_state
+    {
         body = body.child(
             div()
                 .p_2p5()
@@ -651,7 +652,11 @@ pub(super) fn cloud_toolchain_dialog_layer(
         prompt.status,
         aeris_study_sdk::toolchain::StudyDevPackStatus::Unavailable
     );
-    let action_label = if prompt.installing {
+    let installing = matches!(
+        prompt.install_state,
+        super::workspace_surface::CloudToolchainInstallState::Installing
+    );
+    let action_label = if installing {
         "Installing toolchain..."
     } else if missing_rust {
         "Install Rust Toolchain"
@@ -677,7 +682,7 @@ pub(super) fn cloud_toolchain_dialog_layer(
         Button::new("cloud_toolchain_cancel", theme)
             .variant(ButtonVariant::Secondary)
             .label(tr!(aeris_localization::common::CANCEL))
-            .disabled(prompt.installing)
+            .disabled(installing)
             .on_click(move |_, _, cx| {
                 cancel.update(cx, WorkspaceSurface::dismiss_cloud_toolchain_prompt);
             }),
@@ -687,7 +692,7 @@ pub(super) fn cloud_toolchain_dialog_layer(
             .variant(ButtonVariant::Accent)
             .icon(header_icon(HugeIcon::Download))
             .label(action_label)
-            .disabled(prompt.installing)
+            .disabled(installing)
             .on_click(move |_, _, cx| {
                 install.update(
                     cx,

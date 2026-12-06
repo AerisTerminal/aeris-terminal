@@ -77,7 +77,7 @@ pub enum AssetClass {
 }
 
 /// Trading-specific classification, including contracts that share an asset class.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum InstrumentClass {
     Equity,
     Option,
@@ -85,7 +85,39 @@ pub enum InstrumentClass {
     ForeignExchange,
     CryptoSpot,
     CryptoPerpetual,
+    #[default]
     Other,
+}
+
+impl InstrumentClass {
+    /// Stable wire discriminant matching persisted `ProviderInstrumentClass`.
+    #[must_use]
+    pub const fn to_wire_i32(self) -> i32 {
+        match self {
+            Self::Other => 0,
+            Self::Equity => 1,
+            Self::Option => 2,
+            Self::Future => 3,
+            Self::ForeignExchange => 4,
+            Self::CryptoSpot => 5,
+            Self::CryptoPerpetual => 6,
+        }
+    }
+
+    /// Decodes a wire discriminant matching persisted `ProviderInstrumentClass`.
+    #[must_use]
+    pub const fn from_wire_i32(value: i32) -> Option<Self> {
+        match value {
+            0 => Some(Self::Other),
+            1 => Some(Self::Equity),
+            2 => Some(Self::Option),
+            3 => Some(Self::Future),
+            4 => Some(Self::ForeignExchange),
+            5 => Some(Self::CryptoSpot),
+            6 => Some(Self::CryptoPerpetual),
+            _ => None,
+        }
+    }
 }
 
 /// Provider-sourced admissible price grid. Unknown is not a fixed-tick claim.

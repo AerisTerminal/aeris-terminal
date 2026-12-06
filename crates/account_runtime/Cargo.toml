@@ -7,7 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-aeris_account = { path = "../domain/account" }
 aeris_observability = { path = "../observability" }
 aeris_platform_runtime = { path = "../platform_runtime" }
 base64.workspace = true

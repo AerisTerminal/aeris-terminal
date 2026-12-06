@@ -8,8 +8,11 @@ use gpui::Point;
 use super::notification_feed::{FeedEntry, entry_wall_unix_nanos};
 use super::price_alert_dialog::{condition_label, frequency_label};
 use super::toaster::tone_icon;
-use super::workflows_page::firing_time_text;
 use super::*;
+
+fn firing_time_text(unix_nanos: i64) -> String {
+    super::market_screener::capture_time_label(unix_nanos.div_euclid(1_000_000))
+}
 
 const POPOVER_WIDTH: f32 = 360.0;
 const POPOVER_MAX_HEIGHT: f32 = 480.0;

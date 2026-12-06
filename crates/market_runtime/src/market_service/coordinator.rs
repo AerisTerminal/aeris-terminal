@@ -36,7 +36,7 @@ use crate::{
         StudyRuntimeError,
     },
 };
-use aeris_market_engine::fence::{ConsumerTag, Epoch, EpochSequence};
+use crate::engine::fence::{ConsumerTag, Epoch, EpochSequence};
 use aeris_observability::diagnostic;
 
 pub(super) struct OwnedCoordinatorChannels {
@@ -649,7 +649,7 @@ impl Coordinator<'_> {
     fn begin_reserved_provider_epoch(
         &mut self,
         id: &str,
-        epoch: aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+        epoch: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
     ) {
         self.quotes
             .lock()
@@ -1115,7 +1115,7 @@ mod tests {
         AggressorSide, BarPeriod, DepthLevel, DepthSnapshot, EventMetadata, MarketBar, MarketTrade,
         OrderBookState, QualifiedTimestamp, TopOfBookQuote,
     };
-    use aeris_market_engine::{ConsumerResourceClass, GenerationId, Viewport, WorkspaceId};
+    use crate::engine::{ConsumerResourceClass, GenerationId, Viewport, WorkspaceId};
     use std::num::NonZeroU64;
 
     const _: () = {
@@ -2109,7 +2109,7 @@ mod tests {
         coordinator: &mut Coordinator<'_>,
         provider: &str,
         generation: ProviderGeneration,
-    ) -> aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag> {
+    ) -> crate::engine::fence::Epoch<crate::engine::fence::ProviderTag> {
         coordinator
             .provider_epochs
             .stamp(
@@ -2419,7 +2419,7 @@ mod tests {
     impl super::super::provider_session::ProviderSession for SaturatedHistory {
         fn connect(
             &self,
-            _: aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+            _: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
             _: super::super::provider_session::ProviderEventSink,
         ) -> Result<bool, super::super::provider_session::ProviderSessionError> {
             Ok(true)
@@ -2928,7 +2928,7 @@ mod tests {
         consumer_id: ConsumerId,
         boundary: i64,
         live_timestamp: i64,
-        detached_snapshot: Arc<aeris_market_engine::SeriesSnapshot>,
+        detached_snapshot: Arc<crate::engine::SeriesSnapshot>,
     }
 
     fn detached_rithmic_fixture() -> DetachedRithmicFixture {
@@ -3196,7 +3196,7 @@ mod tests {
         consumer_id: ConsumerId,
         series: BarSeriesKey,
         generation: ProviderGeneration,
-        epoch: aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+        epoch: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
     }
 
     /// Every covering attempt ends in the observed `Session(Deadline)` timeout;
@@ -4575,11 +4575,11 @@ mod tests {
             .expect("demand installs");
         assert_eq!(current_provider_generation.0.get(), 2);
 
-        let retained = aeris_market_engine::ConsumerPublication {
+        let retained = crate::engine::ConsumerPublication {
             consumer_id: consumer,
             generation: generation(7),
             publication_generation: 1,
-            snapshot: Arc::new(aeris_market_engine::SeriesSnapshot {
+            snapshot: Arc::new(crate::engine::SeriesSnapshot {
                 series: selected_series.clone(),
                 provider_generation: ProviderGeneration(nonzero(1)),
                 publication_generation: 1,
@@ -4942,8 +4942,8 @@ mod tests {
         assert_eq!(published(&coordinator), Some(Status::Live));
         coordinator.transition_candle_series(&series, SeriesInput::ProviderOffline(epoch));
         assert_eq!(published(&coordinator), Some(Status::Recovering));
-        let mut epochs = aeris_market_engine::fence::EpochSequence::<
-            aeris_market_engine::fence::ProviderTag,
+        let mut epochs = crate::engine::fence::EpochSequence::<
+            crate::engine::fence::ProviderTag,
         >::default();
         epochs.next();
         let replacement = epochs.next();
@@ -5734,9 +5734,9 @@ mod tests {
             .engine
             .register_provider(
                 "quotes".into(),
-                aeris_market_engine::ProviderConfig {
+                crate::engine::ProviderConfig {
                     account_id: "quotes:public".into(),
-                    capabilities: aeris_market_engine::ProviderCapabilities {
+                    capabilities: crate::engine::ProviderCapabilities {
                         historical_bars: false,
                         realtime_bars: false,
                         streams: StreamRequirements::NONE.with(MarketStream::Quotes),
@@ -5745,7 +5745,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let key = aeris_market_engine::InstrumentStreamKey {
+        let key = crate::engine::InstrumentStreamKey {
             provider: "quotes".into(),
             instrument: aeris_instruments::InstrumentId::try_new("BTC").unwrap(),
             entitlement: None,
@@ -8836,7 +8836,7 @@ mod tests {
 
     #[test]
     fn retired_epoch_connected_does_not_publish_catalog_ready() {
-        use aeris_market_engine::fence::{EpochSequence, ProviderTag};
+        use crate::engine::fence::{EpochSequence, ProviderTag};
 
         let mut coordinator = coordinator();
         let owner = consumer(1);

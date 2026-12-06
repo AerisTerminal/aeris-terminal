@@ -17,7 +17,7 @@ use aeris_crypto_common::{
     CryptoError, CryptoResult, LiquidationLedger, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
 };
 use aeris_market_data::{BarPeriod, DepthSnapshot, MarketBar, MarketTrade, TopOfBookQuote};
-use aeris_market_engine::{
+use aeris_market_runtime::engine::{
     MarketStream,
     fence::{Epoch, Fenced, ProviderTag},
 };
@@ -1290,7 +1290,7 @@ mod tests {
         let events = CryptoEventSender::new(sender, "binance");
         let wake = ProviderCoordinatorWake::for_test_providers(["binance"]);
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
         };
         emit_data(
             sink,
@@ -1335,7 +1335,7 @@ mod tests {
 
     #[test]
     fn a_reconnect_taken_mid_session_starts_the_next_session_without_another_connect() {
-        let mut epochs = aeris_market_engine::fence::EpochSequence::<ProviderTag>::default();
+        let mut epochs = aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default();
         let first = ProviderEventSink {
             epoch: epochs.next(),
         };
@@ -1388,7 +1388,7 @@ mod tests {
         let events = CryptoEventSender::new(sender, "bybit");
         let wake = ProviderCoordinatorWake::for_test_providers(["bybit"]);
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
         };
         emit_data(
             sink,
@@ -1545,7 +1545,7 @@ mod tests {
         let events = CryptoEventSender::new(sender, "crypto_agg");
         let wake = ProviderCoordinatorWake::for_test_providers(["crypto_agg"]);
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
         };
         let mut batcher = CryptoTradeBatcher::new();
         for seq in 1..=500_u64 {
@@ -1590,7 +1590,7 @@ mod tests {
         let events = CryptoEventSender::new(sender, "crypto_agg");
         let wake = ProviderCoordinatorWake::for_test_providers(["crypto_agg"]);
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
         };
         let mut batcher = CryptoTradeBatcher::new();
         // Fill the 1-slot channel with the first batch of 128 trades.
@@ -1614,7 +1614,7 @@ mod tests {
         let events = CryptoEventSender::new(sender, "crypto_agg");
         let wake = ProviderCoordinatorWake::for_test_providers(["crypto_agg"]);
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
         };
         // Occupy the single channel slot so subsequent pushes buffer inside the candle batcher.
         emit_data(

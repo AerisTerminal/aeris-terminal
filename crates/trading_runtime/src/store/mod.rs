@@ -14,7 +14,6 @@ mod schema;
 mod trade_history;
 mod user_records;
 mod venue_sync;
-mod workflows;
 #[cfg(test)]
 use export::write_atomic;
 #[cfg(test)]

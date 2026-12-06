@@ -287,8 +287,6 @@ impl TerminalApp {
         let frames = FrameScheduler::default();
         let workspace_persistence =
             Self::start_workspace_layout_persistence(&init, &lifecycle, frames.dirty());
-        // Context snapshots are shared by every pane's context panel.
-        lifecycle.set_context_publication_wake(frames.dirty().all_panes_wake());
         let mut tabs = TabStrip::new(init.workspaces, init.active_workspace_id);
         Self::wire_restored_surfaces(tabs.as_slice(), tabs.active_index(), frames.dirty(), cx);
         let (layout_library, layout_drawings) = layout_tabs::restored_layouts(
@@ -333,7 +331,6 @@ impl TerminalApp {
                 init.workspace_factory,
                 updater,
                 download_offer,
-                Instant::now(),
             ),
             market_watch: MarketWatch::restore(init.watchlist_entries, cx.focus_handle()),
             saved: SavedWorkspace::new(
@@ -358,7 +355,6 @@ impl TerminalApp {
             shortcut_editor: keyboard_shortcuts::ShortcutEditor::default(),
             study_editor: None,
             community_update_task: None,
-            assistant: assistant_panel::AssistantPanelState::new(),
             recording,
         };
         if records_market {
@@ -3488,7 +3484,6 @@ impl TerminalApp {
         }
         self.retire_market_summaries(cx);
         self.retire_market_screener(cx);
-        self.retire_workflow_markets(cx);
         self.retire_workspaces(cx);
         true
     }
@@ -3802,9 +3797,6 @@ impl TerminalApp {
         }
         if work.contains(AppSource::Screener) {
             self.poll_market_screener(window, cx);
-        }
-        if work.contains(AppSource::WorkflowMarkets) {
-            self.poll_workflow_markets(window, cx);
         }
         #[cfg(feature = "diagnostics")]
         let mut presented = Vec::new();

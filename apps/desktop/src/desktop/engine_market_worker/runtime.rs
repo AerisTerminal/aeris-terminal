@@ -440,12 +440,12 @@ fn apply_received_event(
     {
         // Another provider's state belongs to a selection this pane has not
         // adopted yet; anything else is left over from a replaced demand.
-        if record.pending_selection.is_some() || record.initial_selection_pending {
-            record.pending_provider_state = Some(aeris_market_runtime::MarketConsumerEvent {
+        record
+            .selection
+            .buffer_provider_state(aeris_market_runtime::MarketConsumerEvent {
                 epoch: consumer_epoch,
                 value: event,
             });
-        }
         return Ok(false);
     }
     let event = aeris_market_runtime::MarketConsumerEvent {
@@ -839,16 +839,8 @@ fn adopt_selection_outcome(
     record: &mut EndpointRecord,
     outcome: aeris_market_runtime::SelectionOutcome,
 ) -> Result<(), String> {
-    let adopted = matches!(
-        &outcome,
-        aeris_market_runtime::SelectionOutcome::Selected { generation, .. }
-            if selection_matches_request(record, generation.0.get())
-    );
-    apply_selection_outcome(record, outcome)?;
-    if record.pending_selection.is_none()
-        && !record.initial_selection_pending
-        && let Some(event) = record.pending_provider_state.take()
-        && adopted
+    let (adopted, buffered_provider_state) = apply_selection_outcome(record, outcome)?;
+    if let Some(event) = buffered_provider_state
         && matches!(&event.value, MarketRuntimeEvent::ProviderState(state) if state.provider == record.product.provider)
     {
         deliver_runtime_provider_state(&record.endpoint, &record.product.provider, event)?;
@@ -867,9 +859,12 @@ fn adopt_selection_outcome(
 }
 
 fn selection_matches_request(record: &EndpointRecord, generation: u64) -> bool {
-    match record.pending_selection.as_ref() {
-        Some((pending, _, _)) => *pending == generation,
-        None => record.initial_selection_pending && record.endpoint.active_generation == generation,
+    match &record.selection {
+        super::SelectionState::Settled => false,
+        super::SelectionState::AwaitingInitial { .. } => {
+            record.endpoint.active_generation == generation
+        }
+        super::SelectionState::Replacing { sequence, .. } => *sequence == generation,
     }
 }
 
@@ -879,10 +874,7 @@ fn selection_terms_match(
     series: &aeris_market_runtime::ResolvedSeries,
 ) -> bool {
     let selected = &descriptor.instrument;
-    let requested_interval = record
-        .pending_selection
-        .as_ref()
-        .map_or(record.interval, |(_, _, interval)| *interval);
+    let requested_interval = record.selection.requested_interval(record.interval);
     descriptor.entitlement_id == selected.entitlement_id
         && series.key.provider_id == selected.provider
         && series.key.instrument_id == selected.instrument_id
@@ -894,17 +886,19 @@ fn selection_terms_match(
 pub(super) fn apply_selection_outcome(
     record: &mut EndpointRecord,
     outcome: aeris_market_runtime::SelectionOutcome,
-) -> Result<(), String> {
+) -> Result<(bool, Option<aeris_market_runtime::MarketConsumerEvent>), String> {
     match outcome {
         aeris_market_runtime::SelectionOutcome::Selected {
             generation,
             descriptor,
             series,
-        } => apply_selected_descriptor(record, generation.0.get(), *descriptor, &series)?,
+        } => apply_selected_descriptor(record, generation.0.get(), *descriptor, &series),
         aeris_market_runtime::SelectionOutcome::Failed { generation, error } => {
-            if selection_matches_request(record, generation.0.get()) {
-                if record.pending_selection.is_none() {
-                    record.initial_selection_pending = false;
+            if !selection_matches_request(record, generation.0.get()) {
+                return Ok((false, None));
+            }
+            match record.selection.finish_failed() {
+                None => {
                     if matches!(
                         record.initial_instrument,
                         aeris_market_runtime::InstrumentRequest::Default
@@ -912,24 +906,24 @@ pub(super) fn apply_selection_outcome(
                         error,
                         aeris_market_runtime::SelectionError::InstrumentUnavailable
                     ) {
-                        record.endpoint.messages.send(PaneProjectionEvent::LocalCommandOutcome(
-                            aeris_desktop::market_worker::LocalCommandOutcome::DefaultUnavailable {
-                                generation: generation.0.get(),
-                            },
-                        )).map_err(|send| send.to_string())?;
-                        return Ok(());
+                        record
+                            .endpoint
+                            .messages
+                            .send(PaneProjectionEvent::LocalCommandOutcome(
+                                aeris_desktop::market_worker::LocalCommandOutcome::DefaultUnavailable {
+                                    generation: generation.0.get(),
+                                },
+                            ))
+                            .map_err(|send| send.to_string())?;
+                        return Ok((false, None));
                     }
                     report_failure(
                         &record.endpoint.messages,
                         Some(generation.0.get()),
                         "Market history could not start. Try again.".to_string(),
                     );
-                    return Ok(());
                 }
-                record.pending_selection = None;
-                if let Some((sequence, browser_generation)) =
-                    record.pending_catalog_selection.take()
-                {
+                Some((sequence, super::ReplacementOrigin::Catalog { browser_generation })) => {
                     record
                         .endpoint
                         .messages
@@ -941,22 +935,23 @@ pub(super) fn apply_selection_outcome(
                             },
                         ))
                         .map_err(|send| send.to_string())?;
-                } else {
+                }
+                Some((sequence, super::ReplacementOrigin::Direct)) => {
                     record
                         .endpoint
                         .messages
                         .send(PaneProjectionEvent::LocalCommandOutcome(
                             aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
-                                sequence: generation.0.get(),
+                                sequence,
                                 succeeded: false,
                             },
                         ))
                         .map_err(|send| send.to_string())?;
                 }
             }
+            Ok((false, None))
         }
     }
-    Ok(())
 }
 
 fn apply_selected_descriptor(
@@ -964,9 +959,9 @@ fn apply_selected_descriptor(
     generation: u64,
     descriptor: aeris_market_runtime::InstrumentDescriptor,
     series: &aeris_market_runtime::ResolvedSeries,
-) -> Result<(), String> {
+) -> Result<(bool, Option<aeris_market_runtime::MarketConsumerEvent>), String> {
     if !selection_matches_request(record, generation) {
-        return Ok(());
+        return Ok((false, None));
     }
     if !selection_terms_match(record, &descriptor, series) {
         return Err("runtime selection returned inconsistent catalog terms".into());
@@ -985,26 +980,27 @@ fn apply_selected_descriptor(
         .map_err(|error| error.to_string())?;
     record.descriptor = Some(descriptor);
     record.product = selected.clone();
-    record.initial_selection_pending = false;
-    let selected_outcome = if let Some((_, _, interval)) = record.pending_selection.take() {
-        record.interval = interval;
-        if let Some((sequence, browser_generation)) = record.pending_catalog_selection.take() {
+    let (replacement, buffered_provider_state) = record.selection.finish_selected();
+    let selected_outcome = match replacement {
+        Some((sequence, interval, super::ReplacementOrigin::Catalog { browser_generation })) => {
+            record.interval = interval;
             aeris_desktop::market_worker::LocalCommandOutcome::CatalogSwitch {
                 sequence,
                 browser_generation,
                 result: Ok((selected, interval)),
             }
-        } else {
+        }
+        Some((sequence, interval, super::ReplacementOrigin::Direct)) => {
+            record.interval = interval;
             aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
-                sequence: generation,
+                sequence,
                 succeeded: true,
             }
         }
-    } else {
-        aeris_desktop::market_worker::LocalCommandOutcome::SelectedInstrument {
+        None => aeris_desktop::market_worker::LocalCommandOutcome::SelectedInstrument {
             generation,
             instrument: selected,
-        }
+        },
     };
     record
         .endpoint
@@ -1013,7 +1009,7 @@ fn apply_selected_descriptor(
         .map_err(|error| error.to_string())?;
     record.endpoint.active_generation = generation;
     record.session_status_sent = None;
-    Ok(())
+    Ok((true, buffered_provider_state))
 }
 
 pub(super) fn retire_endpoint(
@@ -1233,12 +1229,16 @@ mod tests {
             7,
         );
         assert!(selection_matches_request(&record, 7));
-        record.initial_selection_pending = false;
+        record.selection = super::super::SelectionState::Settled;
         assert!(!selection_matches_request(&record, 7));
-        record.pending_selection = Some((8, product, aeris_market_data::ChartInterval::Hour1));
+        record.selection.start_replacement(
+            8,
+            aeris_market_data::ChartInterval::Hour1,
+            super::super::ReplacementOrigin::Direct,
+        );
         assert!(!selection_matches_request(&record, 7));
         assert!(selection_matches_request(&record, 8));
-        record.pending_selection = None;
+        record.selection = super::super::SelectionState::Settled;
         assert!(!selection_matches_request(&record, 8));
         assert!(!selection_matches_request(&record, 9));
     }
@@ -1299,8 +1299,11 @@ mod tests {
             ]
         ));
 
-        record.pending_selection =
-            Some((8, product.clone(), aeris_market_data::ChartInterval::Hour1));
+        record.selection.start_replacement(
+            8,
+            aeris_market_data::ChartInterval::Hour1,
+            super::super::ReplacementOrigin::Direct,
+        );
         apply_selection_outcome(
             &mut record,
             outcome(8, aeris_market_data::ChartInterval::Hour1),
@@ -1349,9 +1352,12 @@ mod tests {
             None,
             7,
         );
-        record.initial_selection_pending = false;
-        record.pending_selection =
-            Some((8, product.clone(), aeris_market_data::ChartInterval::Hour1));
+        record.selection = super::super::SelectionState::Settled;
+        record.selection.start_replacement(
+            8,
+            aeris_market_data::ChartInterval::Hour1,
+            super::super::ReplacementOrigin::Direct,
+        );
         let descriptor =
             InstrumentDescriptor::from_install(&product, presentation, true).expect("descriptor");
         let series = ResolvedSeries::resolve(
@@ -1390,10 +1396,10 @@ mod tests {
                 .is_err()
             );
             assert_eq!(record.product, product);
-            assert_eq!(
-                record.pending_selection.as_ref().map(|pending| pending.0),
-                Some(8)
-            );
+            assert!(matches!(
+                record.selection,
+                super::super::SelectionState::Replacing { sequence: 8, .. }
+            ));
             assert_eq!(record.endpoint.active_generation, 7);
             assert!(pane.worker.drain_messages().0.is_empty());
         }
@@ -1422,7 +1428,7 @@ mod tests {
             },
         )
         .expect("no default does not abort workspace");
-        assert!(!record.initial_selection_pending);
+        assert!(!record.selection.is_initial_pending());
         assert!(matches!(
             pane.worker.drain_messages().0.as_slice(),
             [PaneProjectionEvent::LocalCommandOutcome(
@@ -1719,13 +1725,13 @@ mod tests {
             None,
             7,
         );
-        record.initial_selection_pending = false;
+        record.selection = super::super::SelectionState::Settled;
         let selected = super::super::fixture_futures_contract("MNQ");
-        record.pending_selection = Some((
+        record.selection.start_replacement(
             8,
-            record.product.clone(),
             aeris_market_data::ChartInterval::Minute1,
-        ));
+            super::super::ReplacementOrigin::Direct,
+        );
         let mut records = vec![record];
         let mut epochs = EpochSequence::<ConsumerTag>::default();
         let epoch = epochs.next();
@@ -1794,7 +1800,10 @@ mod tests {
                 }
             )
         )));
-        assert!(records[0].pending_provider_state.is_none());
+        assert!(matches!(
+            records[0].selection,
+            super::super::SelectionState::Settled
+        ));
     }
 
     #[test]

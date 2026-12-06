@@ -10,7 +10,7 @@ use std::{
 };
 
 use aeris_market_data::{ChartInterval, MarketBar};
-use aeris_market_engine::Viewport;
+use aeris_market_runtime::engine::Viewport;
 use aeris_market_runtime::{
     InstrumentDescriptor, InstrumentRef, InstrumentRequest, MarketDemandErrorScope,
     MarketRuntimeEvent, MarketService, SelectionOutcome, SelectionRequest, StreamRequirements,

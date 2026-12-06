@@ -1099,15 +1099,15 @@ fn meter_lines(set: &WorkingSet, account: &TradingAccount) -> Option<Vec<(&'stat
         ),
         (
             tr!(risk_rules::METER_DRAWDOWN_PEAK),
-            meter.maximum_drawdown_peak,
+            meter.maximum_drawdown.map(|m| m.peak),
         ),
         (
             tr!(risk_rules::METER_DRAWDOWN_FLOOR),
-            meter.maximum_drawdown_floor,
+            meter.maximum_drawdown.map(|m| m.floor),
         ),
         (
             tr!(risk_rules::METER_DRAWDOWN_REMAINING),
-            meter.maximum_drawdown_remaining,
+            meter.maximum_drawdown.map(|m| m.remaining),
         ),
     ];
     lines.extend(

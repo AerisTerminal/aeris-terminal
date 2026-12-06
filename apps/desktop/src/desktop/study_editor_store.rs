@@ -363,8 +363,41 @@ pub(crate) struct ParsedSecondaryRequest {
 
 /// Complete declarative presentation metadata parsed from a user study's header comments
 /// and Pine-style `indicator!(...)` / `strategy!(...)` / `library!(...)` header macros.
+/// Bitset of optional market-stream and rendering capabilities declared or used by a study.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct StudyCapabilities(u8);
+
+impl StudyCapabilities {
+    pub(crate) const ORDER_FLOW: u8 = 1 << 0;
+    pub(crate) const FOOTPRINT: u8 = 1 << 1;
+    pub(crate) const QUOTES_DEPTH: u8 = 1 << 2;
+    pub(crate) const OPEN_INTEREST: u8 = 1 << 3;
+    pub(crate) const LIQUIDATIONS: u8 = 1 << 4;
+    pub(crate) const VIEWPORT: u8 = 1 << 5;
+    pub(crate) const PER_POINT_COLORS: u8 = 1 << 6;
+
+    #[must_use]
+    pub(crate) const fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    pub(crate) fn set(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    pub(crate) fn set_if(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.set(flag);
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn requires_trades(self) -> bool {
+        self.has(Self::ORDER_FLOW | Self::FOOTPRINT | Self::LIQUIDATIONS)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ParsedStudySpec {
     pub(crate) script_version: u32,
     pub(crate) kind: StudyScriptKind,
@@ -384,13 +417,7 @@ pub(crate) struct ParsedStudySpec {
     pub(crate) ltf_requests: Vec<ParsedSecondaryRequest>,
     pub(crate) sessions: Vec<StudySession>,
     pub(crate) timezone_override: Option<String>,
-    pub(crate) requires_order_flow: bool,
-    pub(crate) requires_footprint: bool,
-    pub(crate) requires_quotes_depth: bool,
-    pub(crate) requires_open_interest: bool,
-    pub(crate) requires_liquidations: bool,
-    pub(crate) uses_viewport: bool,
-    pub(crate) uses_per_point_colors: bool,
+    pub(crate) capabilities: StudyCapabilities,
 }
 
 /// Parses `//@version=N` from the top of `source` (defaults to `1` if omitted).
@@ -1160,11 +1187,7 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
     let mut ltf_requests = Vec::new();
     let mut sessions = Vec::new();
     let mut timezone_override: Option<String> = None;
-    let mut requires_order_flow = false;
-    let mut requires_footprint = false;
-    let mut requires_quotes_depth = false;
-    let mut requires_open_interest = false;
-    let mut requires_liquidations = false;
+    let mut capabilities = StudyCapabilities::default();
 
     for (line_idx, raw_line) in source.lines().take(96).enumerate() {
         let line_no = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
@@ -1578,11 +1601,19 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
         } else if let Some(val) = lower.strip_prefix("@require:") {
             for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
                 match token {
-                    "order_flow" | "orderflow" | "trades" => requires_order_flow = true,
-                    "footprint" | "footprints" => requires_footprint = true,
-                    "quotes" | "depth" | "book" => requires_quotes_depth = true,
-                    "open_interest" | "openinterest" | "oi" => requires_open_interest = true,
-                    "liquidations" | "liquidation" | "liq" => requires_liquidations = true,
+                    "order_flow" | "orderflow" | "trades" => {
+                        capabilities.set(StudyCapabilities::ORDER_FLOW);
+                    }
+                    "footprint" | "footprints" => capabilities.set(StudyCapabilities::FOOTPRINT),
+                    "quotes" | "depth" | "book" => {
+                        capabilities.set(StudyCapabilities::QUOTES_DEPTH);
+                    }
+                    "open_interest" | "openinterest" | "oi" => {
+                        capabilities.set(StudyCapabilities::OPEN_INTEREST);
+                    }
+                    "liquidations" | "liquidation" | "liq" => {
+                        capabilities.set(StudyCapabilities::LIQUIDATIONS);
+                    }
                     other => diagnostics.push(StudyDiagnostic {
                         severity: StudyDiagnosticSeverity::Warning,
                         line: line_no,
@@ -1652,17 +1683,23 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
         );
     }
 
-    let uses_per_point_colors = source.lines().any(|line| {
-        let code = line.split("//").next().unwrap_or("");
-        code.contains("set_plot_color") || code.contains("plot_color(")
-    });
-    let uses_viewport = source.lines().any(|line| {
-        let code = line.split("//").next().unwrap_or("");
-        code.contains("visible_range")
-            || code.contains("theme::")
-            || code.contains("contrast_text(")
-            || code.contains("viewport::")
-    });
+    capabilities.set_if(
+        StudyCapabilities::PER_POINT_COLORS,
+        source.lines().any(|line| {
+            let code = line.split("//").next().unwrap_or("");
+            code.contains("set_plot_color") || code.contains("plot_color(")
+        }),
+    );
+    capabilities.set_if(
+        StudyCapabilities::VIEWPORT,
+        source.lines().any(|line| {
+            let code = line.split("//").next().unwrap_or("");
+            code.contains("visible_range")
+                || code.contains("theme::")
+                || code.contains("contrast_text(")
+                || code.contains("viewport::")
+        }),
+    );
 
     (
         ParsedStudySpec {
@@ -1684,13 +1721,7 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
             ltf_requests,
             sessions,
             timezone_override,
-            requires_order_flow,
-            requires_footprint,
-            requires_quotes_depth,
-            requires_open_interest,
-            requires_liquidations,
-            uses_viewport,
-            uses_per_point_colors,
+            capabilities,
         },
         diagnostics,
     )
@@ -1737,10 +1768,10 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
     telemetry_sink: Option<WasmStudyTelemetrySink>,
 ) -> NativeStudyRegistration {
     let mut primary_streams = StreamRequirements::BARS;
-    if spec.requires_order_flow || spec.requires_footprint || spec.requires_liquidations {
+    if spec.capabilities.requires_trades() {
         primary_streams = primary_streams.with(MarketStream::Trades);
     }
-    if spec.requires_quotes_depth {
+    if spec.capabilities.has(StudyCapabilities::QUOTES_DEPTH) {
         primary_streams = primary_streams
             .with(MarketStream::Quotes)
             .with(MarketStream::Depth);
@@ -1816,7 +1847,7 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
         if study_legend_title.is_some() || spec.outputs.len() > 1 {
             out_builder = out_builder.legend_label(&out.title);
         }
-        if spec.uses_per_point_colors {
+        if spec.capabilities.has(StudyCapabilities::PER_POINT_COLORS) {
             out_builder = out_builder.point_style(StudyPointStyle::PerPoint);
         }
         builder = builder.output(out_builder.build());
@@ -1852,12 +1883,12 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
             source_dep_indices,
             sessions: spec.sessions.clone(),
             timezone_override: spec.timezone_override.clone(),
-            include_order_flow: spec.requires_order_flow,
-            include_footprint: spec.requires_footprint,
-            include_quotes_depth: spec.requires_quotes_depth,
-            include_open_interest: spec.requires_open_interest,
-            include_liquidations: spec.requires_liquidations,
-            uses_viewport: spec.uses_viewport,
+            include_order_flow: spec.capabilities.has(StudyCapabilities::ORDER_FLOW),
+            include_footprint: spec.capabilities.has(StudyCapabilities::FOOTPRINT),
+            include_quotes_depth: spec.capabilities.has(StudyCapabilities::QUOTES_DEPTH),
+            include_open_interest: spec.capabilities.has(StudyCapabilities::OPEN_INTEREST),
+            include_liquidations: spec.capabilities.has(StudyCapabilities::LIQUIDATIONS),
+            uses_viewport: spec.capabilities.has(StudyCapabilities::VIEWPORT),
             program_digest,
             update_cadence,
             optional_secondary_inputs: true,
@@ -3551,11 +3582,14 @@ pub(crate) fn run_offline_preview_check(
     let limits = StudySandboxLimits::default();
     match compile_study_source_to_wasm(source) {
         Ok(artifact) => {
-            let preview_of = spec.requires_order_flow.then(|| {
-                aeris_study_sdk::wasm_runtime::aggregate_order_flow_columns(&fixture.bars, None)
-            });
+            let preview_of = spec
+                .capabilities
+                .has(StudyCapabilities::ORDER_FLOW)
+                .then(|| {
+                    aeris_study_sdk::wasm_runtime::aggregate_order_flow_columns(&fixture.bars, None)
+                });
             let preview_liq: Vec<aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns> =
-                if spec.requires_liquidations {
+                if spec.capabilities.has(StudyCapabilities::LIQUIDATIONS) {
                     let n = fixture.bars.len();
                     (0..3usize)
                         .map(|v_idx| {
@@ -3598,83 +3632,88 @@ pub(crate) fn run_offline_preview_check(
                 symbol: "PREVIEW".to_string(),
                 ..Default::default()
             };
-            let preview_footprint = spec.requires_footprint.then(|| {
-                let n = fixture.bars.len();
-                let mut bar_offsets = Vec::with_capacity(n + 1);
-                let mut has_data = vec![0_u8; n];
-                let mut level_steps = vec![0.0_f64; n];
-                let mut prices = Vec::new();
-                let mut buy_vols = Vec::new();
-                let mut sell_vols = Vec::new();
-                let step = 10_f64.powi(-i32::from(fixture.bars.price_scale));
-                bar_offsets.push(0_u32);
-                for i in 0..n {
-                    if i + 32 >= n {
-                        let px = aeris_study_sdk::fixed_point_to_f64(
-                            fixture.bars.close[i],
-                            fixture.bars.price_scale,
-                        )
-                        .unwrap_or(100.0);
-                        let vol = aeris_study_sdk::fixed_point_to_f64(
-                            fixture.bars.volume[i],
+            let preview_footprint =
+                spec.capabilities
+                    .has(StudyCapabilities::FOOTPRINT)
+                    .then(|| {
+                        let n = fixture.bars.len();
+                        let mut bar_offsets = Vec::with_capacity(n + 1);
+                        let mut has_data = vec![0_u8; n];
+                        let mut level_steps = vec![0.0_f64; n];
+                        let mut prices = Vec::new();
+                        let mut buy_vols = Vec::new();
+                        let mut sell_vols = Vec::new();
+                        let step = 10_f64.powi(-i32::from(fixture.bars.price_scale));
+                        bar_offsets.push(0_u32);
+                        for i in 0..n {
+                            if i + 32 >= n {
+                                let px = aeris_study_sdk::fixed_point_to_f64(
+                                    fixture.bars.close[i],
+                                    fixture.bars.price_scale,
+                                )
+                                .unwrap_or(100.0);
+                                let vol = aeris_study_sdk::fixed_point_to_f64(
+                                    fixture.bars.volume[i],
+                                    fixture.bars.quantity_scale,
+                                )
+                                .unwrap_or(10.0)
+                                .max(1.0);
+                                has_data[i] = 1;
+                                level_steps[i] = step;
+                                prices.push(px);
+                                buy_vols.push(vol * 0.55);
+                                sell_vols.push(vol * 0.45);
+                            }
+                            bar_offsets.push(u32::try_from(prices.len()).unwrap_or(u32::MAX));
+                        }
+                        aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
+                            bar_offsets,
+                            has_data,
+                            level_steps,
+                            prices,
+                            buy_vols,
+                            sell_vols,
+                        }
+                    });
+            let (preview_recent_trades, preview_tape_profile) =
+                if spec.capabilities.has(StudyCapabilities::ORDER_FLOW) {
+                    let n = fixture.bars.len();
+                    let count = n.min(32);
+                    let mut packed = Vec::with_capacity(count * 4);
+                    let mut by_price: BTreeMap<i64, (f64, f64, f64, f64)> = BTreeMap::new();
+                    for offset in 0..count {
+                        let idx = n - 1 - offset;
+                        let ts_ms = (fixture.bars.timestamps_unix_nanos[idx] / 1_000_000) as f64;
+                        let raw_px = fixture.bars.close[idx];
+                        let px =
+                            aeris_study_sdk::fixed_point_to_f64(raw_px, fixture.bars.price_scale)
+                                .unwrap_or(100.0);
+                        let qty = aeris_study_sdk::fixed_point_to_f64(
+                            fixture.bars.volume[idx],
                             fixture.bars.quantity_scale,
                         )
-                        .unwrap_or(10.0)
-                        .max(1.0);
-                        has_data[i] = 1;
-                        level_steps[i] = step;
-                        prices.push(px);
-                        buy_vols.push(vol * 0.55);
-                        sell_vols.push(vol * 0.45);
+                        .unwrap_or(1.0)
+                        .max(1.0)
+                            / 10.0;
+                        let is_buy = raw_px >= fixture.bars.open[idx];
+                        let side = if is_buy { 1.0 } else { -1.0 };
+                        packed.extend_from_slice(&[ts_ms, px, qty, side]);
+                        let entry = by_price.entry(raw_px).or_insert((px, 0.0, 0.0, 0.0));
+                        if is_buy {
+                            entry.1 += qty;
+                        } else {
+                            entry.2 += qty;
+                        }
+                        entry.3 += 1.0;
                     }
-                    bar_offsets.push(u32::try_from(prices.len()).unwrap_or(u32::MAX));
-                }
-                aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
-                    bar_offsets,
-                    has_data,
-                    level_steps,
-                    prices,
-                    buy_vols,
-                    sell_vols,
-                }
-            });
-            let (preview_recent_trades, preview_tape_profile) = if spec.requires_order_flow {
-                let n = fixture.bars.len();
-                let count = n.min(32);
-                let mut packed = Vec::with_capacity(count * 4);
-                let mut by_price: BTreeMap<i64, (f64, f64, f64, f64)> = BTreeMap::new();
-                for offset in 0..count {
-                    let idx = n - 1 - offset;
-                    let ts_ms = (fixture.bars.timestamps_unix_nanos[idx] / 1_000_000) as f64;
-                    let raw_px = fixture.bars.close[idx];
-                    let px = aeris_study_sdk::fixed_point_to_f64(raw_px, fixture.bars.price_scale)
-                        .unwrap_or(100.0);
-                    let qty = aeris_study_sdk::fixed_point_to_f64(
-                        fixture.bars.volume[idx],
-                        fixture.bars.quantity_scale,
-                    )
-                    .unwrap_or(1.0)
-                    .max(1.0)
-                        / 10.0;
-                    let is_buy = raw_px >= fixture.bars.open[idx];
-                    let side = if is_buy { 1.0 } else { -1.0 };
-                    packed.extend_from_slice(&[ts_ms, px, qty, side]);
-                    let entry = by_price.entry(raw_px).or_insert((px, 0.0, 0.0, 0.0));
-                    if is_buy {
-                        entry.1 += qty;
-                    } else {
-                        entry.2 += qty;
+                    let mut profile = Vec::with_capacity(by_price.len() * 4);
+                    for (px, bv, sv, cnt) in by_price.into_values() {
+                        profile.extend_from_slice(&[px, bv, sv, cnt]);
                     }
-                    entry.3 += 1.0;
-                }
-                let mut profile = Vec::with_capacity(by_price.len() * 4);
-                for (px, bv, sv, cnt) in by_price.into_values() {
-                    profile.extend_from_slice(&[px, bv, sv, cnt]);
-                }
-                (Some(packed), Some(profile))
-            } else {
-                (None, None)
-            };
+                    (Some(packed), Some(profile))
+                } else {
+                    (None, None)
+                };
             let preview_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
                 recent_trades: preview_recent_trades,
                 tape_profile: preview_tape_profile,
@@ -4294,7 +4333,7 @@ pub fn calculate(
 "#;
         let spec = parse_study_source_spec(source, "Phase2");
         assert_eq!(spec.inputs.len(), 7);
-        assert!(spec.uses_per_point_colors);
+        assert!(spec.capabilities.has(StudyCapabilities::PER_POINT_COLORS));
         assert_eq!(spec.outputs[0].plot, StudyPlotKind::Area);
         assert_eq!(spec.inputs[0].presentation.group.as_deref(), Some("Core"));
         assert_eq!(
@@ -4344,7 +4383,7 @@ pub fn calculate_multi(
         assert_eq!(spec.secondary_requests.len(), 2);
         assert_eq!(spec.secondary_requests[0].alias, "htf");
         assert_eq!(spec.secondary_requests[1].symbol.as_deref(), Some("SPY"));
-        assert!(spec.requires_order_flow);
+        assert!(spec.capabilities.has(StudyCapabilities::ORDER_FLOW));
 
         let artifact = compile_study_source_to_wasm(source).expect("Phase 3 study compiles");
         let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 20, 60);
@@ -5135,7 +5174,7 @@ pub fn calculate_multi(
             spec.value_format,
             aeris_chart_integration::ChartStudyValueFormat::UsdCompact
         );
-        assert!(spec.requires_liquidations);
+        assert!(spec.capabilities.has(StudyCapabilities::LIQUIDATIONS));
         assert_eq!(spec.outputs.len(), 7);
 
         let artifact = compile_study_source_to_wasm(src).expect("liquidations study compiles");
@@ -6420,7 +6459,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
 "#;
         let (spec, diags) = parse_study_source_spec_with_diagnostics(tns_src, "T&S");
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
-        assert!(spec.requires_order_flow);
+        assert!(spec.capabilities.has(StudyCapabilities::ORDER_FLOW));
         assert!(StudySettings::defaults(&spec.inputs).is_ok());
 
         let (preview_diags, _summary, telemetry) =
@@ -6689,8 +6728,8 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         let (p_spec, p_diags) =
             parse_study_source_spec_with_diagnostics(LIVE_TAPE_PROFILE_SCRIPT, "T&SP");
         assert!(p_diags.is_empty(), "unexpected diagnostics: {p_diags:?}");
-        assert!(p_spec.requires_order_flow);
-        assert!(p_spec.uses_viewport);
+        assert!(p_spec.capabilities.has(StudyCapabilities::ORDER_FLOW));
+        assert!(p_spec.capabilities.has(StudyCapabilities::VIEWPORT));
         assert!(StudySettings::defaults(&p_spec.inputs).is_ok());
 
         let (p_prev_diags, _p_summary, p_tel) =
@@ -6896,7 +6935,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 64, 60);
         let parsed = parse_study_source_spec_with_diagnostics(source, "SDKv2Probe");
         assert!(parsed.1.is_empty(), "diagnostics: {:?}", parsed.1);
-        assert!(parsed.0.uses_viewport);
+        assert!(parsed.0.capabilities.has(StudyCapabilities::VIEWPORT));
 
         let artifact = compile_study_source_to_wasm(source).expect("sdk v2 probe compiles to wasm");
         let limits = StudySandboxLimits::default();
@@ -7368,8 +7407,8 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         let (spec, diags) =
             parse_study_source_spec_with_diagnostics(FOOTPRINT_VOLUME_PROFILE_V2_SCRIPT, "FPProf");
         assert!(diags.is_empty(), "diagnostics: {diags:?}");
-        assert!(spec.requires_footprint);
-        assert!(spec.uses_viewport);
+        assert!(spec.capabilities.has(StudyCapabilities::FOOTPRINT));
+        assert!(spec.capabilities.has(StudyCapabilities::VIEWPORT));
         let (fixture, fp_soa) = partial_footprint_fixture();
         let n = fixture.bars.len();
         let artifact = compile_study_source_to_wasm(FOOTPRINT_VOLUME_PROFILE_V2_SCRIPT)

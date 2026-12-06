@@ -1416,10 +1416,8 @@ fn durable_study_output_dependency_resolves_to_the_restored_runtime_identity() {
 
 mod instrument_drawings {
     use super::*;
-    use aeris_application::{EmbeddedReplaySource, LoadEmbeddedReplay};
-    use aeris_desktop::market_worker::{
-        EngineWorkerStartup, MarketWorkerCommand, market_projection_channel,
-    };
+    use aeris_chart_integration::feed::{EmbeddedReplaySource, LoadEmbeddedReplay};
+    use aeris_desktop::market_worker::{MarketWorkerCommand, market_projection_channel};
     use gpui::{TestAppContext, VisualTestContext};
     use std::num::NonZeroUsize;
     use std::sync::{atomic::AtomicU64, mpsc};
@@ -1478,13 +1476,13 @@ mod instrument_drawings {
         let (view, cx) = cx.add_window_view(move |window, cx| {
             gpui_base::init(cx);
             SurfaceHarness(workspace_surface_entity(
-                MarketWorkerStartup::Loading(Box::new(EngineWorkerStartup {
+                MarketWorkerStartup {
                     product,
                     interval: ChartInterval::Minute1,
                     restored_viewport: None,
                     subscription_id: "drawings_test".into(),
                     worker_label: "drawings_test".into(),
-                })),
+                },
                 worker,
                 &DesktopLifecycle::new_for_test(),
                 chart_chrome::ChartChromePreferences::default(),
@@ -1560,7 +1558,6 @@ mod instrument_drawings {
         let original = WorkspaceChartState {
             chart_type: "bars".into(),
             time_zone: "Etc/UTC".into(),
-            context_panel_tab: 1,
             show_order_management_lines: Some(true),
             show_execution_marks: Some(true),
             extend_order_lines_left: Some(true),
@@ -1574,9 +1571,6 @@ mod instrument_drawings {
                 show_execution_marks: false,
                 extend_order_lines_left: false,
             };
-            surface.context_panel.set_visible(true);
-            surface.context_panel.set_tab(ContextPanelTab::Energy);
-            surface.context_panel.set_height(320.0);
         });
         let pending = cx
             .read(|cx| surface.read(cx).workspace_chart_state(cx))
@@ -1586,12 +1580,6 @@ mod instrument_drawings {
         assert_eq!(pending.show_order_management_lines, Some(false));
         assert_eq!(pending.show_execution_marks, Some(false));
         assert_eq!(pending.extend_order_lines_left, Some(false));
-        assert!(pending.context_panel_visible);
-        assert_eq!(
-            pending.context_panel_tab,
-            ContextPanelTab::Energy.persisted()
-        );
-        assert_eq!(pending.context_panel_height, 320);
 
         let decoded = WorkspaceChartState::decode(pending.encode_to_vec().as_slice())
             .expect("pending presentation survives protobuf");
@@ -1611,15 +1599,6 @@ mod instrument_drawings {
             reopened_state.extend_order_lines_left,
             pending.extend_order_lines_left
         );
-        assert_eq!(
-            reopened_state.context_panel_visible,
-            pending.context_panel_visible
-        );
-        assert_eq!(reopened_state.context_panel_tab, pending.context_panel_tab);
-        assert_eq!(
-            reopened_state.context_panel_height,
-            pending.context_panel_height
-        );
 
         show(&surface, "A", cx);
         let loaded = saved(&surface, cx);
@@ -1633,9 +1612,6 @@ mod instrument_drawings {
             loaded.extend_order_lines_left,
             pending.extend_order_lines_left
         );
-        assert_eq!(loaded.context_panel_visible, pending.context_panel_visible);
-        assert_eq!(loaded.context_panel_tab, pending.context_panel_tab);
-        assert_eq!(loaded.context_panel_height, pending.context_panel_height);
     }
 
     #[gpui::test]
@@ -1697,9 +1673,6 @@ mod instrument_drawings {
         original.show_order_management_lines = Some(false);
         original.show_execution_marks = Some(false);
         original.extend_order_lines_left = Some(false);
-        original.context_panel_visible = true;
-        original.context_panel_tab = ContextPanelTab::Energy.persisted();
-        original.context_panel_height = 320;
 
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), Some(original.clone()));
         let pending = cx
@@ -1727,9 +1700,6 @@ mod instrument_drawings {
         assert_eq!(loaded.show_order_management_lines, Some(false));
         assert_eq!(loaded.show_execution_marks, Some(false));
         assert_eq!(loaded.extend_order_lines_left, Some(false));
-        assert!(loaded.context_panel_visible);
-        assert_eq!(loaded.context_panel_tab, original.context_panel_tab);
-        assert_eq!(loaded.context_panel_height, original.context_panel_height);
     }
 
     #[gpui::test]

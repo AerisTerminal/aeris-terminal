@@ -28,7 +28,6 @@ pub(super) struct DesktopLifecycle {
     trading_stores: Rc<RefCell<Vec<WeakEntity<trading_store::TradingStore>>>>,
     shutdown_started: Rc<Cell<bool>>,
     services: aeris_desktop::services::DesktopServices,
-    context: Option<aeris_context_runtime::ContextService>,
     instance_lock: Option<Arc<aeris_platform_runtime::InstanceLock>>,
     #[cfg(test)]
     fixture_without_trading_bridge: bool,
@@ -38,7 +37,6 @@ impl DesktopLifecycle {
     #[must_use]
     pub(super) fn new(
         services: aeris_desktop::services::DesktopServices,
-        context: aeris_context_runtime::ContextService,
         instance_lock: Arc<aeris_platform_runtime::InstanceLock>,
     ) -> Self {
         Self {
@@ -48,7 +46,6 @@ impl DesktopLifecycle {
             trading_stores: Rc::new(RefCell::new(Vec::new())),
             shutdown_started: Rc::new(Cell::new(false)),
             services,
-            context: Some(context),
             instance_lock: Some(instance_lock),
             #[cfg(test)]
             fixture_without_trading_bridge: false,
@@ -75,7 +72,6 @@ impl DesktopLifecycle {
                 ),
                 Arc::new(aeris_trading_runtime::clock::SystemClock::default()),
             ),
-            context: None,
             instance_lock: None,
             fixture_without_trading_bridge: true,
         }
@@ -93,12 +89,6 @@ impl DesktopLifecycle {
     #[cfg(test)]
     pub(super) fn fixture_without_trading_bridge(&self) -> bool {
         self.fixture_without_trading_bridge
-    }
-
-    pub(super) fn context_view(&self) -> Option<aeris_context_runtime::ContextView> {
-        self.context
-            .as_ref()
-            .map(aeris_context_runtime::ContextService::view)
     }
 
     pub(super) fn trading(&self) -> &aeris_trading_runtime::TradingService {
@@ -125,26 +115,12 @@ impl DesktopLifecycle {
         &self.services.account_service
     }
 
-    pub(super) fn assistant(&self) -> &aeris_assistant_runtime::AssistantService {
-        &self.services.assistant
-    }
-
     pub(super) fn community_scripts(&self) -> &aeris_account_runtime::CommunityScriptsClient {
         &self.services.community_scripts
     }
 
     pub(super) fn persistence(&self) -> &aeris_desktop::chart_chrome::DesktopPersistence {
         &self.services.persistence
-    }
-
-    pub(super) fn context_service(&self) -> Option<aeris_context_runtime::ContextService> {
-        self.context.clone()
-    }
-
-    pub(super) fn set_context_publication_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
-        if let Some(context) = &self.context {
-            context.set_publication_wake(wake);
-        }
     }
 
     pub(super) fn register_terminal(&self, terminal: &Entity<WorkspaceSurface>) {
@@ -201,7 +177,6 @@ impl DesktopLifecycle {
         let retirements = self.retirements.borrow_mut().drain(..).collect::<Vec<_>>();
         let market = self.services.market.clone();
         let trading = self.services.trading.clone();
-        let context = self.context.clone();
         let instance_lock = self.instance_lock.clone();
         Some(cx.background_executor().spawn(async move {
             let mut account_failure = None;
@@ -235,11 +210,6 @@ impl DesktopLifecycle {
                 failure = Some(error);
             }
             if let Err(error) = trading.shutdown(Duration::from_secs(2)) {
-                failure = Some(error);
-            }
-            if let Some(context) = context
-                && let Err(error) = context.shutdown(Duration::from_secs(2))
-            {
                 failure = Some(error);
             }
             drop(instance_lock);

@@ -2,7 +2,7 @@ use super::{
     DepthSnapshot, MarketBar, MarketTrade, OrderLevelEvent, TopOfBookQuote,
     lifecycle::RecoveryReason,
 };
-use aeris_market_engine::fence::{Epoch, ProviderTag};
+use crate::engine::fence::{Epoch, ProviderTag};
 pub use aeris_provider_spi::{ProviderFault, ProviderFaultKind};
 use std::collections::BTreeMap;
 

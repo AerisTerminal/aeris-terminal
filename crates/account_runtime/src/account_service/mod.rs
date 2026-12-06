@@ -30,7 +30,7 @@ use crate::{
     AccountDetail, AccountSessionState, AccountView, LoginAuthorization, ProfilePhoto,
     ProfilePhotoStatus,
 };
-use aeris_account::{
+use crate::model::{
     AccountId, MAXIMUM_PROFILE_EMAIL_BYTES, MAXIMUM_PROFILE_NAME_BYTES,
     MAXIMUM_PROFILE_PHOTO_URL_BYTES, PlanId,
 };

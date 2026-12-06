@@ -39,7 +39,7 @@ use aeris_hyperliquid_market_adapter::{
 use aeris_market_data::{
     BarPeriod, EventMetadata, MarketBar, MarketTrade, QualifiedTimestamp,
 };
-use aeris_market_engine::{
+use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
 };
 use aeris_market_runtime::{

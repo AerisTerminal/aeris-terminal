@@ -75,6 +75,11 @@ impl RenderOnce for Switch {
         } else {
             colors.border_secondary
         };
+        let track_hover = (!disabled).then_some(if self.checked {
+            colors.accent_hover
+        } else {
+            colors.border_secondary_hover
+        });
         BaseSwitch::new(self.id.clone())
             .checked(self.checked)
             .disabled(disabled)
@@ -109,6 +114,9 @@ impl RenderOnce for Switch {
                         }
                     })
                     .bg(gpui_color(track))
+                    .when_some(track_hover, |track, hover_fill| {
+                        track.hover(move |style| style.bg(gpui_color(hover_fill)))
+                    })
                     .rounded_full()
                     .child(
                         SwitchThumb::new(self.checked)

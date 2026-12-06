@@ -7,17 +7,12 @@ members = [
     "crates/adapters/hyperliquid_market",
     "crates/adapters/okx_market",
     "crates/adapters/rithmic_protocol",
-    "crates/application",
     "crates/account_runtime",
-    "crates/assistant_runtime",
-    "crates/market_engine",
     "crates/market_providers",
     "crates/market_runtime",
-    "crates/context_runtime",
     "crates/crypto_common",
     "crates/trading_runtime",
     "crates/study_sdk",
-    "crates/domain/account",
     "crates/domain/instruments",
     "crates/domain/market_data",
     "crates/domain/trading",
@@ -27,7 +22,6 @@ members = [
     "crates/platform_sys",
     "crates/platform_runtime",
     "crates/release_lifecycle",
-    "crates/provider_history",
     "crates/provider_spi",
     "crates/ui/chart_integration",
     "crates/ui/design_system",
@@ -121,5 +115,19 @@ strip = "symbols"
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
-all = "warn"
-pedantic = "warn"
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+# AI-coding guardrails: prevent placeholder code, debug leaks, option/bool soup, and deep branching.
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+cognitive_complexity = "warn"
+too_many_lines = "warn"
+struct_excessive_bools = "warn"
+fn_params_excessive_bools = "warn"
+redundant_clone = "warn"
+clone_on_ref_ptr = "warn"
+unwrap_used = "warn"
+allow_attributes_without_reason = "warn"

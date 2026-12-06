@@ -7,8 +7,6 @@
 //! the order: Buy (accent) and Sell (danger), each naming its quantity and what it sends. Cancel
 //! all and Flatten are default buttons.
 
-mod ticket_workflows;
-
 use super::order_templates_view::{OrderTemplateChoice, OrderTemplateDraft};
 use super::*;
 use aeris_localization::{Text, chart_ui, order_templates, panels, tr, tr_count};
@@ -213,7 +211,6 @@ pub(super) enum TicketMenu {
     Account,
     BracketMode,
     OrderTemplate,
-    Workflow,
 }
 
 /// The ticket's editing state: its tick fields and which menu is open. The values themselves
@@ -225,9 +222,6 @@ pub(super) struct OrderTicketControls {
     price_inputs: [Entity<InputState>; 2],
     prices: TicketPrices,
     open_menu: Option<TicketMenu>,
-    /// The workflow chosen in the Workflows section; while it is not among the account's
-    /// workflows the section shows the first that applies here.
-    workflow: Option<String>,
 }
 
 impl OrderTicketControls {
@@ -249,7 +243,6 @@ impl OrderTicketControls {
             price_inputs,
             prices: TicketPrices::default(),
             open_menu: None,
-            workflow: None,
         }
     }
 
@@ -458,12 +451,6 @@ impl WorkspaceSurface {
         self.order_ticket.open_menu = None;
         cx.notify();
     }
-
-    fn select_ticket_workflow(&mut self, workflow_id: String, cx: &mut Context<Self>) {
-        self.order_ticket.workflow = Some(workflow_id);
-        self.order_ticket.open_menu = None;
-        cx.notify();
-    }
 }
 
 /// Which venue holds an account's orders, as the ticket's broker field names it. Demo and
@@ -508,9 +495,7 @@ impl TicketBroker {
 #[derive(Clone, Copy)]
 pub(super) struct TradingOrderControlsState<'a> {
     pub(super) app: &'a Entity<WorkspaceSurface>,
-    /// The terminal that owns the workflow commands the ticket's Workflows section sends.
     pub(super) terminal: &'a Entity<TerminalApp>,
-    pub(super) workflows: &'a super::workflows_page::WorkflowsPage,
     pub(super) frame: Option<&'a aeris_market_data::OrderBookFrame>,
     pub(super) product: Option<&'a InstallProviderInstrument>,
     pub(super) store: &'a trading_store::TradingStore,
@@ -530,7 +515,6 @@ struct TicketView<'a> {
     broker: Option<TicketBroker>,
     position: Option<&'a aeris_trading_runtime::PositionPnl>,
     working_orders: usize,
-    instrument: Option<aeris_instruments::InstrumentId>,
     /// Orders may be placed: an unlocked account and instrument, or an instrument while the
     /// chart replays.
     ready: bool,
@@ -593,7 +577,6 @@ impl<'a> TicketView<'a> {
                 .replay
                 .map_or(working_orders, |replay| replay.working_orders),
             ready: (state.replay.is_some() || account_ready) && instrument.is_some(),
-            instrument,
             replay: state.replay,
         }
     }
@@ -658,7 +641,6 @@ pub(super) fn trading_order_controls(
         .child(submit_buttons(state, &view))
         .child(action_buttons(state, &view))
         .child(div().my_1().h_px().bg(gpui_color(colors.border_divider)))
-        .child(ticket_workflows::workflow_section(state, &view))
         .child(
             div()
                 .mx(px(2.0))

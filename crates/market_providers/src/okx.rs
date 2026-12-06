@@ -13,7 +13,7 @@ use std::{
 
 use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDedupRing};
 use aeris_market_data::BarPeriod;
-use aeris_market_engine::{
+use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
 };
 use aeris_market_runtime::{

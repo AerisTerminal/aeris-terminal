@@ -131,7 +131,7 @@ pub(super) fn history_request_bar_limit(
 
 fn viewport_history_range(
     series: &BarSeriesKey,
-    snapshot: &aeris_market_engine::SeriesSnapshot,
+    snapshot: &crate::engine::SeriesSnapshot,
     viewport: Viewport,
 ) -> Option<HistoryRange> {
     let first = snapshot.bars.first()?;
@@ -163,7 +163,7 @@ fn viewport_history_range(
 
 fn newer_viewport_history_range(
     series: &BarSeriesKey,
-    snapshot: &aeris_market_engine::SeriesSnapshot,
+    snapshot: &crate::engine::SeriesSnapshot,
     viewport: Viewport,
 ) -> Option<HistoryRange> {
     let last = snapshot.bars.last()?;
@@ -190,7 +190,7 @@ fn newer_viewport_history_range(
 
 fn viewport_refill_plan(
     series: &BarSeriesKey,
-    snapshot: &aeris_market_engine::SeriesSnapshot,
+    snapshot: &crate::engine::SeriesSnapshot,
     viewport: Viewport,
     detached_from_live: bool,
     live_coverage: Option<(i64, i64)>,
@@ -489,7 +489,7 @@ impl Coordinator<'_> {
         &mut self,
         series: &BarSeriesKey,
         provider_generation: ProviderGeneration,
-        snapshot: &Arc<aeris_market_engine::SeriesSnapshot>,
+        snapshot: &Arc<crate::engine::SeriesSnapshot>,
     ) -> Result<bool, String> {
         let needs_covering_repair = snapshot.provider_generation != provider_generation;
         if needs_covering_repair {
@@ -796,7 +796,7 @@ impl Coordinator<'_> {
         series: &BarSeriesKey,
         generation: ProviderGeneration,
     ) -> Result<
-        aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+        crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
         &'static str,
     > {
         if !self.ensure_provider_connection(&series.provider_id) {
@@ -952,7 +952,7 @@ impl Coordinator<'_> {
     fn history_retry_ready(
         &mut self,
         series: &BarSeriesKey,
-        epoch: aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+        epoch: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
         kind: LaneKind,
         range: Option<HistoryRange>,
     ) -> bool {
@@ -1001,7 +1001,7 @@ impl Coordinator<'_> {
     fn backwards_history_exhausted(
         &self,
         series: &BarSeriesKey,
-        epoch: aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+        epoch: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
         requested: HistoryRange,
     ) -> bool {
         self.history
@@ -1041,7 +1041,7 @@ impl Coordinator<'_> {
     fn uncovered_history_range(
         &self,
         series: &BarSeriesKey,
-        epoch: aeris_market_engine::fence::Epoch<aeris_market_engine::fence::ProviderTag>,
+        epoch: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
         requested: HistoryRange,
     ) -> Option<HistoryRange> {
         if self.backwards_history_exhausted(series, epoch, requested) {
@@ -1720,7 +1720,7 @@ impl Coordinator<'_> {
     /// Publishes one installed covering snapshot to every matching consumer.
     pub(super) fn publish_installed_history(
         &mut self,
-        publications: &[aeris_market_engine::ConsumerPublication],
+        publications: &[crate::engine::ConsumerPublication],
     ) {
         for publication in publications {
             if let Some(events) = self.events.get_mut(&publication.consumer_id) {
@@ -2004,7 +2004,7 @@ mod tests {
     fn detached_viewport_refill_continues_left_moves_right_and_rejoins_live() {
         let minute = 60_i64 * 1_000_000_000;
         let series = test_series("movable-window");
-        let snapshot = aeris_market_engine::SeriesSnapshot {
+        let snapshot = crate::engine::SeriesSnapshot {
             series: series.clone(),
             provider_generation: ProviderGeneration(NonZeroU64::MIN),
             publication_generation: 1,
@@ -2247,7 +2247,7 @@ mod tests {
     fn viewport_history_prefetches_one_visible_span_before_the_left_edge() {
         let minute = 60_i64 * 1_000_000_000;
         let series = test_series("prefetch");
-        let snapshot = aeris_market_engine::SeriesSnapshot {
+        let snapshot = crate::engine::SeriesSnapshot {
             series: series.clone(),
             provider_generation: ProviderGeneration(NonZeroU64::MIN),
             publication_generation: 1,
@@ -2276,7 +2276,7 @@ mod tests {
             })
         );
 
-        let partial = aeris_market_engine::SeriesSnapshot {
+        let partial = crate::engine::SeriesSnapshot {
             bars: vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 510 * 60,

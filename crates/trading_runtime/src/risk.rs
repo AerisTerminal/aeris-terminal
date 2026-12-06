@@ -349,6 +349,25 @@ pub struct RiskEvaluation {
     pub current_realized_pnl: FixedPoint,
 }
 
+/// Live consistency-rule standing when the account carries a consistency rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConsistencyMeter {
+    pub max_single_trade_percent: u8,
+    pub current_percent: u8,
+    pub additional_profit_required: FixedPoint,
+}
+
+/// Live maximum-drawdown standing when the account carries a maximum-drawdown rule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaximumDrawdownMeter {
+    /// The durable equity high-water mark the maximum drawdown trails.
+    pub peak: FixedPoint,
+    /// The equity at or below which the maximum drawdown locks the account.
+    pub floor: FixedPoint,
+    /// Equity above the maximum drawdown floor, never negative.
+    pub remaining: FixedPoint,
+}
+
 /// Bounded live rule-distance projection for one configured account.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RiskMeter {
@@ -360,18 +379,13 @@ pub struct RiskMeter {
     pub daily_loss_remaining: FixedPoint,
     pub trailing_drawdown_remaining: Option<FixedPoint>,
     pub contracts_remaining: FixedPoint,
-    pub consistency_max_single_trade_percent: Option<u8>,
-    pub consistency_current_percent: Option<u8>,
-    pub consistency_additional_profit_required: Option<FixedPoint>,
+    /// Live consistency standing when a consistency limit is configured.
+    pub consistency: Option<ConsistencyMeter>,
     pub restricted_until_unix_nanos: Option<i64>,
     /// Session profit still needed to reach the daily profit target, never negative.
     pub profit_target_remaining: Option<FixedPoint>,
-    /// The durable equity high-water mark the maximum drawdown trails.
-    pub maximum_drawdown_peak: Option<FixedPoint>,
-    /// The equity at or below which the maximum drawdown locks the account.
-    pub maximum_drawdown_floor: Option<FixedPoint>,
-    /// Equity above the maximum drawdown floor, never negative.
-    pub maximum_drawdown_remaining: Option<FixedPoint>,
+    /// Live maximum-drawdown peak, floor, and remaining buffer when configured.
+    pub maximum_drawdown: Option<MaximumDrawdownMeter>,
     pub lock_reason: Option<String>,
 }
 

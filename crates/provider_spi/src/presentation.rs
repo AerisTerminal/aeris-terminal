@@ -78,7 +78,10 @@ pub struct ProviderAttribution {
 
 /// Stable provider metadata for catalog and chart presentation.
 // Each flag is an independent, static provider capability, not encoded state.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent static provider capabilities, not mutually exclusive state"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProviderPresentationDescriptor {
     pub id: &'static str,

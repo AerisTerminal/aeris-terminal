@@ -1,6 +1,6 @@
 //! Cloud / Community script installation, Rust toolchain gating, and safe in-place upgrades.
 
-use super::{CloudToolchainPrompt, PendingCloudScriptAction};
+use super::{CloudToolchainInstallState, CloudToolchainPrompt, PendingCloudScriptAction};
 use crate::desktop::{
     Context, Duration, PaneNoticeEvent, StudyInstanceId, WorkspaceSurface, notification_center,
     study_editor_store,
@@ -201,8 +201,7 @@ impl WorkspaceSurface {
                             script_name: script_name.clone(),
                             status: toolchain_status,
                             action: PendingCloudScriptAction::Install(Box::new(summary)),
-                            installing: false,
-                            error: None,
+                            install_state: CloudToolchainInstallState::Ready,
                         });
                         Self::post_indicator_failure(
                             "cloud_script_toolchain",
@@ -404,8 +403,7 @@ impl WorkspaceSurface {
                             script_name: script_name.clone(),
                             status: toolchain_status,
                             action: PendingCloudScriptAction::Upgrade(study_id),
-                            installing: false,
-                            error: None,
+                            install_state: CloudToolchainInstallState::Ready,
                         });
                         Self::post_indicator_failure(
                             "cloud_script_toolchain",
@@ -502,7 +500,7 @@ impl WorkspaceSurface {
         let Some(prompt) = self.cloud_toolchain_prompt.as_mut() else {
             return;
         };
-        if prompt.installing {
+        if matches!(prompt.install_state, CloudToolchainInstallState::Installing) {
             return;
         }
         let is_full_install = matches!(
@@ -510,8 +508,7 @@ impl WorkspaceSurface {
             aeris_study_sdk::toolchain::StudyDevPackStatus::Unavailable
         );
         let action = prompt.action.clone();
-        prompt.installing = true;
-        prompt.error = None;
+        prompt.install_state = CloudToolchainInstallState::Installing;
         cx.notify();
 
         cx.spawn(async move |surface, cx| {
@@ -542,9 +539,8 @@ impl WorkspaceSurface {
                     }
                     Ok(status) => {
                         if let Some(prompt) = app.cloud_toolchain_prompt.as_mut() {
-                            prompt.installing = false;
                             prompt.status = status;
-                            prompt.error = Some(
+                            prompt.install_state = CloudToolchainInstallState::Failed(
                                 "Rust installed, but `wasm32-unknown-unknown` was not detected yet. Try again."
                                     .to_string(),
                             );
@@ -552,8 +548,7 @@ impl WorkspaceSurface {
                     }
                     Err(err) => {
                         if let Some(prompt) = app.cloud_toolchain_prompt.as_mut() {
-                            prompt.installing = false;
-                            prompt.error = Some(err);
+                            prompt.install_state = CloudToolchainInstallState::Failed(err);
                         }
                     }
                 }

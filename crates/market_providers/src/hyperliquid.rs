@@ -16,7 +16,7 @@ use aeris_hyperliquid_market_adapter::{
     HyperliquidHttpClient, HyperliquidHttpConfig, hyperliquid_interval_for_period,
 };
 use aeris_market_data::BarPeriod;
-use aeris_market_engine::{
+use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
     fence::{Epoch, Fenced, ProviderTag},
 };

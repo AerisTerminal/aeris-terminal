@@ -423,7 +423,7 @@ impl Coordinator<'_> {
     pub(in crate::market_service) fn restore_trade_from_snapshot(
         &mut self,
         series: &BarSeriesKey,
-        snapshot: &aeris_market_engine::SeriesSnapshot,
+        snapshot: &crate::engine::SeriesSnapshot,
     ) -> Result<(), String> {
         let existing_tick_trades = snapshot.bars.last().and_then(|last| {
             self.series
@@ -500,7 +500,7 @@ impl Coordinator<'_> {
     pub(in crate::market_service) fn restore_candle_from_snapshot(
         &mut self,
         series: &BarSeriesKey,
-        snapshot: &aeris_market_engine::SeriesSnapshot,
+        snapshot: &crate::engine::SeriesSnapshot,
     ) -> Result<(), String> {
         let (bars, forming) = match snapshot.bars.split_last() {
             Some((last, head)) if snapshot.forming => (

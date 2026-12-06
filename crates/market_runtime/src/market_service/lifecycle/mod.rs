@@ -11,8 +11,8 @@ use std::{
 
 use aeris_instruments::SessionPhase;
 use aeris_market_data::{BarSeriesKey, MarketBar};
-use aeris_market_engine::ProviderGeneration;
-use aeris_market_engine::fence::{Epoch, ProviderTag};
+use crate::engine::ProviderGeneration;
+use crate::engine::fence::{Epoch, ProviderTag};
 
 use super::{
     Coordinator, LIVE_BUFFER_CAPACITY, MarketTrade, SeriesLoadState, TradeHandoffSeed,
@@ -920,7 +920,7 @@ mod tests {
     use crate::market_service::clock::ScriptedClock;
     use crate::market_service::history::tracker::LaneKind;
     use aeris_market_data::BarPeriod;
-    use aeris_market_engine::fence::{DemandTag, EpochSequence};
+    use crate::engine::fence::{DemandTag, EpochSequence};
     use std::num::NonZeroU64;
 
     fn fixture() -> (

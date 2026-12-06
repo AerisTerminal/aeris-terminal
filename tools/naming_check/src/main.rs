@@ -148,7 +148,7 @@ const DESKTOP_MARKET_FENCE_ALLOWLIST: &[(&str, usize, &str)] = &[
     ),
     (
         "apps/desktop/src/desktop/market_screener.rs",
-        4,
+        2,
         "app-scoped screener fence",
     ),
     (
@@ -243,25 +243,20 @@ fn collect_desktop_fence_sources(
     directory: &Path,
     observed: &mut std::collections::BTreeMap<String, usize>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            if !path.ends_with("test_support") {
-                collect_desktop_fence_sources(root, &path, observed)?;
-            }
-        } else if path.extension().is_some_and(|extension| extension == "rs")
-            && path.file_name() != Some(OsStr::new("readiness_conformance.rs"))
-            && path.file_name() != Some(OsStr::new("pane_harness.rs"))
+    let mut sources = Vec::new();
+    collect_rust_sources(directory, &mut sources)?;
+    for path in sources {
+        if path
+            .components()
+            .any(|component| component.as_os_str() == "test_support")
+            || path.file_name() == Some(OsStr::new("readiness_conformance.rs"))
+            || path.file_name() == Some(OsStr::new("pane_harness.rs"))
         {
-            let count = desktop_fence_comparison_count(&read_source(&path)?);
-            if count > 0 {
-                observed.insert(
-                    relative_to(root, &path)
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                    count,
-                );
-            }
+            continue;
+        }
+        let count = desktop_fence_comparison_count(&read_source(&path)?);
+        if count > 0 {
+            observed.insert(relative_posix(root, &path), count);
         }
     }
     Ok(())
@@ -412,23 +407,20 @@ fn inspect_snapshot_boundary(
     directory: &Path,
     violations: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            inspect_snapshot_boundary(root, &path, violations)?;
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            let relative = relative_to(root, &path);
-            let name = relative.to_string_lossy().replace('\\', "/");
-            if name.starts_with("crates/trading_runtime/src/tests")
-                || name.starts_with("crates/trading_runtime/src/replay/")
-                || name.starts_with("crates/trading_runtime/src/admission/parity_tests.rs")
-                || name.starts_with("crates/trading_runtime/src/venue/scripted.rs")
-            {
-                continue; // Declared only under cfg(test) in their parent modules.
-            }
-            if !snapshot_boundary_ok(&name, &read_source(&path)?) {
-                violations.push(relative);
-            }
+    let mut sources = Vec::new();
+    collect_rust_sources(directory, &mut sources)?;
+    for path in sources {
+        let relative = relative_to(root, &path);
+        let name = relative.to_string_lossy().replace('\\', "/");
+        if name.starts_with("crates/trading_runtime/src/tests")
+            || name.starts_with("crates/trading_runtime/src/replay/")
+            || name.starts_with("crates/trading_runtime/src/admission/parity_tests.rs")
+            || name.starts_with("crates/trading_runtime/src/venue/scripted.rs")
+        {
+            continue; // Declared only under cfg(test) in their parent modules.
+        }
+        if !snapshot_boundary_ok(&name, &read_source(&path)?) {
+            violations.push(relative);
         }
     }
     Ok(())
@@ -925,18 +917,13 @@ fn collect_desktop_provider_sources(
     directory: &Path,
     observed: &mut BTreeSet<String>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            collect_desktop_provider_sources(root, &path, observed)?;
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            let relative = relative_to(root, &path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let source = read_source(&path)?;
-            let (gate_source, child_source, root_source) = if DESKTOP_PROVIDER_FIXTURE_PATHS
-                .contains(&relative.as_str())
-            {
+    let mut sources = Vec::new();
+    collect_rust_sources(directory, &mut sources)?;
+    for path in sources {
+        let relative = relative_posix(root, &path);
+        let source = read_source(&path)?;
+        let (gate_source, child_source, root_source) =
+            if DESKTOP_PROVIDER_FIXTURE_PATHS.contains(&relative.as_str()) {
                 let library = read_source(root.join("apps/desktop/src/lib.rs"))?;
                 let declaration = if relative == "apps/desktop/src/desktop/readiness_conformance.rs"
                     || relative == "apps/desktop/src/desktop/pane_harness.rs"
@@ -950,15 +937,14 @@ fn collect_desktop_provider_sources(
             } else {
                 (String::new(), String::new(), String::new())
             };
-            if desktop_provider_identity_at_path(
-                &relative,
-                &source,
-                &gate_source,
-                &child_source,
-                &root_source,
-            ) {
-                observed.insert(relative);
-            }
+        if desktop_provider_identity_at_path(
+            &relative,
+            &source,
+            &gate_source,
+            &child_source,
+            &root_source,
+        ) {
+            observed.insert(relative);
         }
     }
     Ok(())
@@ -1041,26 +1027,23 @@ fn inspect_desktop_boundaries(
     directory: &Path,
     violations: &mut Vec<PathBuf>,
 ) -> io::Result<()> {
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            inspect_desktop_boundaries(root, &path, violations)?;
-        } else if path.extension().is_some_and(|extension| extension == "rs") {
-            let relative = relative_to(root, &path);
-            let relative_path = relative.to_string_lossy().replace('\\', "/");
-            let source = read_source(&path)?;
-            if violates_desktop_quote_boundary(&relative_path, &source)
-                || desktop_has_fixed_provider_set(&source)
-                || desktop_control_flow_does_not_match_display_text(&source)
-                || violates_fixture_market_boundary(&relative_path, &source)
-                || has_process_global_desktop_trading(&source)
-                || !desktop_trading_reads_come_from_trading_store(&source)
-                || has_process_global_desktop_account(&source)
-                || has_process_global_desktop_market(&source)
-                || has_process_global_desktop_persistence(&source)
-            {
-                violations.push(relative);
-            }
+    let mut sources = Vec::new();
+    collect_rust_sources(directory, &mut sources)?;
+    for path in sources {
+        let relative = relative_to(root, &path);
+        let relative_path = relative.to_string_lossy().replace('\\', "/");
+        let source = read_source(&path)?;
+        if violates_desktop_quote_boundary(&relative_path, &source)
+            || desktop_has_fixed_provider_set(&source)
+            || desktop_control_flow_does_not_match_display_text(&source)
+            || violates_fixture_market_boundary(&relative_path, &source)
+            || has_process_global_desktop_trading(&source)
+            || !desktop_trading_reads_come_from_trading_store(&source)
+            || has_process_global_desktop_account(&source)
+            || has_process_global_desktop_market(&source)
+            || has_process_global_desktop_persistence(&source)
+        {
+            violations.push(relative);
         }
     }
     Ok(())
@@ -1164,7 +1147,8 @@ fn consumer_delivery_is_unfenced(consumer: &str, runtime: &str, commands: &str) 
         .split_once("pub type MarketConsumerEvent =")
         .and_then(|(_, alias)| alias.split_once(';'))
         .is_some_and(|(alias, _)| {
-            alias.contains("Fenced<aeris_market_engine::fence::ConsumerTag, MarketRuntimeEvent>")
+            alias.contains("Fenced<crate::engine::fence::ConsumerTag, MarketRuntimeEvent>")
+                || alias.contains("Fenced<engine::fence::ConsumerTag, MarketRuntimeEvent>")
         });
     // Delivery replies and results; the outbox's internal slots hold raw events legitimately.
     let unfenced = [
@@ -1479,6 +1463,10 @@ fn relative_to(root: &Path, path: &Path) -> PathBuf {
     path.strip_prefix(root).unwrap_or(path).to_path_buf()
 }
 
+fn relative_posix(root: &Path, path: &Path) -> String {
+    relative_to(root, path).to_string_lossy().replace('\\', "/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::production_source_prefix as production_prefix;
@@ -1623,12 +1611,12 @@ mod tests {
             DrainClient(Reply<Vec<(u64, crate::MarketConsumerEvent)>>)";
         let fenced = "#[cfg(test)] mod tests { pub type MarketConsumerEvent = MarketRuntimeEvent; }\n\
             pub type MarketConsumerEvent =\n\
-            aeris_market_engine::fence::Fenced<aeris_market_engine::fence::ConsumerTag, MarketRuntimeEvent>;";
+            crate::engine::fence::Fenced<crate::engine::fence::ConsumerTag, MarketRuntimeEvent>;";
         assert!(!super::consumer_delivery_is_unfenced(
             fenced, runtime, commands
         ));
         assert!(super::consumer_delivery_is_unfenced(
-            "#[cfg(test)] mod tests { pub type MarketConsumerEvent = Fenced<aeris_market_engine::fence::ConsumerTag, MarketRuntimeEvent>; }\n\
+            "#[cfg(test)] mod tests { pub type MarketConsumerEvent = Fenced<crate::engine::fence::ConsumerTag, MarketRuntimeEvent>; }\n\
              pub type MarketConsumerEvent = MarketRuntimeEvent;",
             runtime,
             commands
@@ -2480,18 +2468,18 @@ mod tests {
 
     #[test]
     fn embedded_demo_replay_is_test_support_only() {
-        let application = production_prefix(&manifest("crates/application/src/lib.rs"));
+        let feed = production_prefix(&manifest("crates/ui/chart_integration/src/feed/mod.rs"));
         for declaration in ["mod embedded_source;", "pub use embedded_source::"] {
             assert!(
-                application.contains(&format!(
+                feed.contains(&format!(
                     "#[cfg(any(test, feature = \"test-support\"))]\n{declaration}"
                 )),
-                "the embedded demo replay must stay behind the application test-support gate"
+                "the embedded demo replay must stay behind the chart-integration test-support gate"
             );
         }
         let view = production_prefix(&manifest("crates/ui/chart_integration/src/view.rs"));
         for gated in [
-            "#[cfg(any(test, feature = \"test-support\"))]\nuse aeris_application::{EmbeddedReplaySource, LoadEmbeddedReplay};",
+            "#[cfg(any(test, feature = \"test-support\"))]\nuse crate::feed::{EmbeddedReplaySource, LoadEmbeddedReplay};",
             "#[cfg(any(test, feature = \"test-support\"))]\n    #[must_use]\n    pub fn new() -> Self {",
             "#[cfg(any(test, feature = \"test-support\"))]\nimpl Default for AerisChartView {",
         ] {
@@ -2602,14 +2590,12 @@ mod tests {
 
     fn crate_layer(package: &str) -> Option<CrateLayer> {
         Some(match package {
-            "aeris_account"
-            | "aeris_contracts"
+            "aeris_contracts"
             | "aeris_design_system"
             | "aeris_instruments"
             | "aeris_localization"
             | "aeris_market_data"
             | "aeris_platform_sys"
-            | "aeris_provider_history"
             | "gpui-base" => CrateLayer::Leaf,
             "aeris_crypto_common" | "aeris_provider_spi" | "aeris_trading" => CrateLayer::Domain,
             "aeris_observability" | "aeris_platform_runtime" | "aeris_release_lifecycle" => {
@@ -2624,16 +2610,11 @@ mod tests {
             // `aeris_study_sdk` is the accepted published-API facade above the in-process
             // study runtime, so it sits with the runtimes and may depend on `market_runtime`.
             "aeris_account_runtime"
-            | "aeris_assistant_runtime"
-            | "aeris_context_runtime"
-            | "aeris_market_engine"
             | "aeris_market_runtime"
             | "aeris_study_sdk"
             | "aeris_trading_runtime" => CrateLayer::Runtime,
             "aeris_market_providers" => CrateLayer::ProviderComposition,
-            "aeris_application" | "aeris_chart_integration" | "aeris_terminal_ui" => {
-                CrateLayer::Presentation
-            }
+            "aeris_chart_integration" | "aeris_terminal_ui" => CrateLayer::Presentation,
             "aeris_desktop" | "aeris_naming_check" | "aeris_probes" | "aeris_release_packager" => {
                 CrateLayer::CompositionRoot
             }
@@ -2718,10 +2699,7 @@ mod tests {
     #[test]
     fn direction_rules_accept_and_reject_fixtures() {
         for (package, dependencies) in [
-            (
-                "aeris_market_runtime",
-                &["aeris_market_engine", "chrono"][..],
-            ),
+            ("aeris_market_runtime", &["aeris_market_data", "chrono"][..]),
             (
                 "aeris_market_providers",
                 &[
@@ -3285,7 +3263,6 @@ mod tests {
     fn cargo_dependency_direction_excludes_ui_from_backend_layers() {
         let ui = ["gpui", "aeris_chart_integration", "aeris_terminal_ui"];
         for relative in [
-            "crates/market_engine/Cargo.toml",
             "crates/market_runtime/Cargo.toml",
             "crates/account_runtime/Cargo.toml",
             "crates/domain/instruments/Cargo.toml",
@@ -4195,7 +4172,7 @@ mod tests {
 
     #[test]
     fn market_engine_has_one_lock_free_mutable_owner() {
-        for path in production_sources_under("crates/market_engine/src") {
+        for path in production_sources_under("crates/market_runtime/src/engine") {
             let contents = fs::read_to_string(&path)
                 .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
             let production = production_prefix(&contents);
@@ -4449,10 +4426,6 @@ mod tests {
                     ),
                     ("platform_menu.rs", "theme radio cards"),
                     ("watchlist_panel.rs", "selectable watchlist rows"),
-                    (
-                        "workflow_canvas.rs",
-                        "selectable workflow list and market search rows",
-                    ),
                 ],
             ),
             (
@@ -4582,15 +4555,6 @@ mod tests {
 
     #[test]
     fn market_core_manifests_exclude_process_and_runtime_dependencies() {
-        assert_dependencies_are(
-            "crates/application/Cargo.toml",
-            &["aeris_instruments", "aeris_market_data", "sha2"],
-        );
-        // Instrument quote leases use the leaf identity type, not trading or a provider runtime.
-        assert_dependencies_are(
-            "crates/market_engine/Cargo.toml",
-            &["aeris_instruments", "aeris_market_data"],
-        );
         // The shared weekly-hours calendar needs the already-pinned IANA zone
         // database for DST-correct market status and trading DAY recovery.
         assert_dependencies_are(
@@ -4792,11 +4756,6 @@ mod tests {
             "account refresh exit claim shared by the readiness and normal exit paths",
         ),
         (
-            "crates/context_runtime/src/lib.rs",
-            2,
-            "context credential store and fetcher seams for tests without the vault or network",
-        ),
-        (
             "crates/domain/instruments/src/calendar/weekly_hours.rs",
             1,
             "one recurring-session projection over domain and provider wire segments",
@@ -4862,7 +4821,7 @@ mod tests {
             "release origin: HTTPS in production, a directory in the lifecycle test",
         ),
         (
-            "crates/provider_history/src/model.rs",
+            "crates/provider_spi/src/history/model.rs",
             1,
             "provider history adapter boundary",
         ),
@@ -5321,7 +5280,11 @@ mod tests {
 
     #[test]
     fn provider_runtime_registry_remains_the_single_engine_dispatch_boundary() {
-        for root in ["apps/desktop/src", "crates/market_engine/src", "crates/ui"] {
+        for root in [
+            "apps/desktop/src",
+            "crates/market_runtime/src/engine",
+            "crates/ui",
+        ] {
             for path in production_sources_under(root) {
                 let contents = fs::read_to_string(&path).expect("source");
                 let production = production_prefix(&contents);
@@ -6679,36 +6642,6 @@ jobs:
                 !super::has_process_global_desktop_persistence(&source),
                 "{} bypasses injected desktop persistence",
                 relative_string(&path)
-            );
-        }
-    }
-    #[test]
-    fn context_data_remains_one_bounded_runtime_owned_boundary() {
-        let runtime_manifest = manifest("crates/context_runtime/Cargo.toml");
-        for forbidden in [
-            "aeris_market_runtime",
-            "aeris_trading_runtime",
-            "aeris_account_runtime",
-            "gpui",
-        ] {
-            assert!(
-                !runtime_manifest.contains(forbidden),
-                "context owner depends in the wrong direction on {forbidden}"
-            );
-        }
-        assert!(!manifest("apps/desktop/Cargo.toml").contains("ureq"));
-        let desktop = manifest("apps/desktop/src/desktop.rs");
-        for endpoint in [
-            "api.eia.gov",
-            "api.stlouisfed.org",
-            "api.weather.gov",
-            "publicreporting.cftc.gov",
-            "api.nass.usda.gov",
-            "api.fas.usda.gov",
-        ] {
-            assert!(
-                !desktop.contains(endpoint),
-                "desktop bypasses context ownership through {endpoint}"
             );
         }
     }

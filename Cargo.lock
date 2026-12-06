@@ -114,14 +114,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
-name = "aeris_account"
-version = "1.16.0"
-
-[[package]]
 name = "aeris_account_runtime"
 version = "1.16.0"
 dependencies = [
- "aeris_account",
  "aeris_observability",
  "aeris_platform_runtime",
  "base64",
@@ -135,34 +130,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "aeris_application"
-version = "1.16.0"
-dependencies = [
- "aeris_instruments",
- "aeris_market_data",
- "sha2 0.11.3",
-]
-
-[[package]]
-name = "aeris_assistant_runtime"
-version = "1.16.0"
-dependencies = [
- "aeris_account_runtime",
- "aeris_observability",
- "serde",
- "serde_json",
- "ureq",
- "zeroize",
-]
-
-[[package]]
 name = "aeris_binance_market_adapter"
 version = "1.16.0"
 dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "serde",
  "serde_json",
@@ -176,7 +149,6 @@ dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "serde",
  "serde_json",
@@ -187,13 +159,14 @@ dependencies = [
 name = "aeris_chart_integration"
 version = "1.16.0"
 dependencies = [
- "aeris_application",
  "aeris_charts_engine",
  "aeris_charts_native",
  "aeris_charts_render",
  "aeris_charts_render_gpui",
  "aeris_design_system",
+ "aeris_instruments",
  "aeris_localization",
+ "aeris_market_data",
  "aeris_observability",
  "aeris_terminal_ui",
  "aeris_trading",
@@ -202,6 +175,7 @@ dependencies = [
  "num-traits",
  "resvg 0.50.0",
  "serde_json",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -273,24 +247,11 @@ dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "chrono",
  "serde",
  "serde_json",
  "ureq",
-]
-
-[[package]]
-name = "aeris_context_runtime"
-version = "1.16.0"
-dependencies = [
- "aeris_platform_runtime",
- "chrono",
- "serde",
- "serde_json",
- "ureq",
- "zeroize",
 ]
 
 [[package]]
@@ -305,7 +266,7 @@ name = "aeris_crypto_common"
 version = "1.16.0"
 dependencies = [
  "aeris_market_data",
- "aeris_provider_history",
+ "aeris_provider_spi",
  "serde",
  "serde_json",
 ]
@@ -319,10 +280,7 @@ name = "aeris_desktop"
 version = "1.16.0"
 dependencies = [
  "aeris_account_runtime",
- "aeris_application",
- "aeris_assistant_runtime",
  "aeris_chart_integration",
- "aeris_context_runtime",
  "aeris_contracts",
  "aeris_design_system",
  "aeris_instruments",
@@ -362,7 +320,6 @@ version = "1.16.0"
 dependencies = [
  "aeris_market_data",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "serde",
  "serde_json",
@@ -386,16 +343,6 @@ name = "aeris_market_data"
 version = "1.16.0"
 
 [[package]]
-name = "aeris_market_engine"
-version = "1.16.0"
-dependencies = [
- "aeris_instruments",
- "aeris_market_data",
- "serde_json",
- "sha2 0.11.3",
-]
-
-[[package]]
 name = "aeris_market_providers"
 version = "1.16.0"
 dependencies = [
@@ -407,12 +354,10 @@ dependencies = [
  "aeris_hyperliquid_market_adapter",
  "aeris_instruments",
  "aeris_market_data",
- "aeris_market_engine",
  "aeris_market_runtime",
  "aeris_observability",
  "aeris_okx_market_adapter",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "aeris_rithmic_protocol_adapter",
  "aeris_trading",
@@ -429,10 +374,8 @@ dependencies = [
  "aeris_contracts",
  "aeris_instruments",
  "aeris_market_data",
- "aeris_market_engine",
  "aeris_observability",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "aeris_trading",
  "chrono",
@@ -462,7 +405,6 @@ dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "serde",
  "serde_json",
@@ -503,7 +445,6 @@ version = "1.16.0"
 dependencies = [
  "aeris_instruments",
  "aeris_market_data",
- "aeris_market_engine",
  "aeris_market_providers",
  "aeris_market_runtime",
  "aeris_platform_runtime",
@@ -516,16 +457,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "aeris_provider_history"
-version = "1.16.0"
-
-[[package]]
 name = "aeris_provider_spi"
 version = "1.16.0"
 dependencies = [
  "aeris_instruments",
  "aeris_market_data",
- "aeris_provider_history",
  "serde",
 ]
 
@@ -569,7 +505,6 @@ dependencies = [
  "aeris_market_data",
  "aeris_observability",
  "aeris_platform_runtime",
- "aeris_provider_history",
  "aeris_provider_spi",
  "aeris_trading",
  "chrono",

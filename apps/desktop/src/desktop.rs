@@ -13,8 +13,6 @@ use app_notices::AppNotices;
 mod app_services;
 use app_services::AppServices;
 mod assets;
-mod assistant_executor;
-mod assistant_panel;
 mod bar_replay;
 mod bar_replay_trading;
 mod bottom_panel;
@@ -23,10 +21,8 @@ mod chart_menus;
 mod settings_layout;
 use chart_menus::{ChartMenus, ChartSettingsPanel, ChartSettingsTemplateOverlay};
 mod chart_pane_controller;
-mod chart_sync;
-mod context_panel_controller;
-use context_panel_controller::{ContextCredentialDialogState, ContextPanelTab};
 mod chart_surface;
+mod chart_sync;
 mod chart_toolbar_menus;
 mod chart_ui_types;
 use chart_ui_types::{
@@ -38,7 +34,6 @@ use chart_ui_types::{
 };
 mod chrome_menu;
 mod command_palette;
-mod context_panel;
 mod download_offer;
 mod drawing_context_toolbar;
 mod drawing_settings_dialog;
@@ -119,13 +114,9 @@ mod volume_dialog;
 mod window_state;
 use window_state::{ActivityChange, WindowState};
 mod watchlist_panel;
-mod workflow_board;
-mod workflow_canvas;
-mod workflow_market_search;
-mod workflows_page;
 mod workspace_layout;
 
-use aeris_application::ReplayStreamUpdate;
+use aeris_chart_integration::feed::ReplayStreamUpdate;
 use aeris_chart_integration::{
     AerisChartView, AerisChartWorkspace, ChartAggressorSide, ChartAlertCondition,
     ChartAlertCreateRequest, ChartAlertFrequency, ChartAlertId, ChartAlertLine,
@@ -149,7 +140,6 @@ use aeris_chart_integration::{
     TpoSettings, VolumeAverageKind, VolumeAverageSettings, VolumeDefaultColors, VolumePlacement,
     VolumeSettings,
 };
-use aeris_context_runtime::{ContextSnapshot, ContextSource};
 use aeris_contracts::{
     InstallProviderInstrument, PriceAlertCondition, PriceAlertFrequency, PriceAlertStatus,
     SeriesKey, WorkspaceChartAppearanceState, WorkspaceChartIndicatorState,
@@ -229,7 +219,6 @@ use chrome_menu::{
     CHROME_MENU_LIST_HEIGHT, CHROME_MENU_MAX_HEIGHT, CHROME_MENU_SEARCH_HEIGHT, CHROME_MENU_WIDTH,
 };
 use command_palette::command_palette_layer;
-use context_panel::{ContextPanelHeightDrag, ContextPanelState, context_panel};
 use drawing_settings_dialog::{DrawingSettingsDialogState, drawing_settings_dialog_layer};
 use drawing_toolbar::{
     DrawingFavoritesToolbar, DrawingSidebar, DrawingToolChoice, DrawingToolbarState,
@@ -569,8 +558,8 @@ const SIDE_PANEL_RESIZE_HANDLE_WIDTH: f32 = 8.0;
 /// Space between adjacent workspace panels: the title bar, chart header, chart panes, docked
 /// side panels, panel rail, drawing toolbar and bottom panel. `surface-backdrop` shows through it.
 const PANEL_GAP: f32 = 4.0;
-/// Chart area always left above the context panel while resizing.
-const CONTEXT_PANEL_MINIMUM_CHART_HEIGHT: f32 = 160.0;
+/// Chart area always left above a bottom-docked panel while resizing.
+const BOTTOM_PANEL_MINIMUM_CHART_HEIGHT: f32 = 160.0;
 const MAXIMUM_STATUS_CHARACTERS: usize = 160;
 const MAXIMUM_OPEN_WORKSPACES: usize = 8;
 /// Hard ceiling that keeps pane-owned charts, market demand, persistence and
@@ -900,7 +889,6 @@ struct WorkspaceSurface {
     chart: Option<Entity<AerisChartView>>,
     order_book: Entity<ReadOnlyOrderBookView>,
     order_flow: order_flow_presenter::OrderFlowPresenter,
-    context_panel: context_panel_controller::ContextPanelController,
     /// The trader's selected IANA chart time zone. The surface owns it so every chart this
     /// pane creates (restore, symbol or timeframe swap) and every save use the same value.
     chart_time_zone: String,
@@ -1301,7 +1289,6 @@ struct WorkspaceScrollHandles {
     instrument: ScrollHandle,
     time_zone: ScrollHandle,
     time_sales: ScrollHandle,
-    context: ScrollHandle,
 }
 
 /// A registered runtime identity. Unknown persisted ids have no desktop provider.
@@ -3850,47 +3837,43 @@ struct TerminalStartupState {
 }
 
 fn terminal_startup_state(startup: MarketWorkerStartup) -> TerminalStartupState {
-    match startup {
-        MarketWorkerStartup::Loading(startup) => {
-            if startup.product.provider.is_empty() {
-                return TerminalStartupState {
-                    chart: None,
-                    chart_state: ChartState::Loading,
-                    chart_failure: None,
-                    replay_label: "waiting for the runtime default".to_string(),
-                    worker_label: startup.worker_label,
-                    subscription_id: startup.subscription_id,
-                    connection_state: Some(FeedConnectionState::Discovering),
-                    provider: ProviderId::unsupported(),
-                    product: None,
-                };
-            }
-            let Some(provider) = ProviderId::find(startup.product.provider.as_str()) else {
-                let message = ChartFailure::UnsupportedProvider.detail().to_string();
-                return TerminalStartupState {
-                    chart: None,
-                    chart_state: ChartState::Error,
-                    chart_failure: Some(ChartFailure::UnsupportedProvider),
-                    replay_label: message.clone(),
-                    worker_label: startup.worker_label,
-                    subscription_id: startup.subscription_id,
-                    connection_state: None,
-                    provider: ProviderId::unsupported(),
-                    product: None,
-                };
-            };
-            TerminalStartupState {
-                chart: None,
-                chart_state: ChartState::Loading,
-                chart_failure: None,
-                replay_label: "waiting for a covering market snapshot".to_string(),
-                worker_label: startup.worker_label,
-                subscription_id: startup.subscription_id,
-                connection_state: Some(FeedConnectionState::Discovering),
-                provider,
-                product: Some(startup.product),
-            }
-        }
+    if startup.product.provider.is_empty() {
+        return TerminalStartupState {
+            chart: None,
+            chart_state: ChartState::Loading,
+            chart_failure: None,
+            replay_label: "waiting for the runtime default".to_string(),
+            worker_label: startup.worker_label,
+            subscription_id: startup.subscription_id,
+            connection_state: Some(FeedConnectionState::Discovering),
+            provider: ProviderId::unsupported(),
+            product: None,
+        };
+    }
+    let Some(provider) = ProviderId::find(startup.product.provider.as_str()) else {
+        let message = ChartFailure::UnsupportedProvider.detail().to_string();
+        return TerminalStartupState {
+            chart: None,
+            chart_state: ChartState::Error,
+            chart_failure: Some(ChartFailure::UnsupportedProvider),
+            replay_label: message.clone(),
+            worker_label: startup.worker_label,
+            subscription_id: startup.subscription_id,
+            connection_state: None,
+            provider: ProviderId::unsupported(),
+            product: None,
+        };
+    };
+    TerminalStartupState {
+        chart: None,
+        chart_state: ChartState::Loading,
+        chart_failure: None,
+        replay_label: "waiting for a covering market snapshot".to_string(),
+        worker_label: startup.worker_label,
+        subscription_id: startup.subscription_id,
+        connection_state: Some(FeedConnectionState::Discovering),
+        provider,
+        product: Some(startup.product),
     }
 }
 
@@ -4356,7 +4339,7 @@ fn with_readiness_account_session<G, Q: AccountRefreshExitClaim>(
     }
 }
 
-/// Starts the candidate's market, trading and context owners and reports what they reached.
+/// Starts the candidate's market and trading owners and reports what they reached.
 fn run_candidate_services(
     workspace_revision: u64,
 ) -> Result<aeris_release_lifecycle::ReadinessReport, String> {
@@ -4364,7 +4347,6 @@ fn run_candidate_services(
     let (trading_copy, trading) =
         start_readiness_trading(&trading_database_path().map_err(|error| error.to_string())?)?;
     let report = (|| {
-        let context = start_context_service()?;
         let status = market.status()?;
         if status.providers.is_empty() {
             return Err("candidate market service did not reach readiness".to_string());
@@ -4391,10 +4373,10 @@ fn run_candidate_services(
                 market: aeris_release_lifecycle::ServiceStarted(true),
                 account: aeris_release_lifecycle::ServiceStarted(true),
                 trading: aeris_release_lifecycle::ServiceStarted(true),
+                // Retained for wire compatibility with installed launchers.
                 context: aeris_release_lifecycle::ServiceStarted(true),
             },
         };
-        context.shutdown(std::time::Duration::from_secs(2))?;
         market.shutdown(std::time::Duration::from_secs(2))?;
         Ok(report)
     })();
@@ -4599,12 +4581,6 @@ mod trading_corruption_tests {
         );
         std::fs::remove_dir_all(directory).expect("fixture cleanup");
     }
-}
-
-fn start_context_service() -> Result<aeris_context_runtime::ContextService, String> {
-    aeris_context_runtime::ContextService::start(
-        aeris_context_runtime::ContextServiceConfig::default(),
-    )
 }
 
 #[cfg(feature = "diagnostics")]
@@ -5243,7 +5219,6 @@ struct TerminalApp {
     shortcut_editor: keyboard_shortcuts::ShortcutEditor,
     study_editor: Option<StudyEditorDialogState>,
     community_update_task: Option<gpui::Task<()>>,
-    assistant: assistant_panel::AssistantPanelState,
     recording: market_recording::MarketRecordingUi,
 }
 
@@ -5692,7 +5667,7 @@ pub(super) fn run(
         Ok(account) => account,
         Err(error) => {
             diagnostic!("Aeris account session could not start: {error}");
-            stop_partial_startup(&trading, None);
+            stop_partial_startup(&trading);
             fatal_startup(&account_service, tr!(workspace::ACCOUNT_SESSION_FAILED));
         }
     };
@@ -5725,22 +5700,21 @@ pub(super) fn run(
     let SignedInRuntime {
         configured,
         services,
-        context,
     } = match start_signed_in_runtime(startup) {
         Ok(runtime) => runtime,
         Err(message) => {
-            stop_partial_startup(&trading, None);
+            stop_partial_startup(&trading);
             fatal_startup(&account_service, message);
         }
     };
-    let lifecycle = DesktopLifecycle::new(services, context, instance_lock);
+    let lifecycle = DesktopLifecycle::new(services, instance_lock);
     run_desktop(configured, lifecycle);
 }
 
 /// Owners opened before sign-in: only the local trading store, the account
 /// session and the persistence paths. Provider sessions, the broker venue,
-/// public context sources and the workspace that demands market data start
-/// only in [`start_signed_in_runtime`].
+/// and the workspace that demands market data start only in
+/// [`start_signed_in_runtime`].
 struct SignedInStartup {
     command_arguments: Vec<std::ffi::OsString>,
     trading: aeris_trading_runtime::TradingService,
@@ -5752,7 +5726,6 @@ struct SignedInStartup {
 struct SignedInRuntime {
     configured: ConfiguredDesktop,
     services: aeris_desktop::services::DesktopServices,
-    context: aeris_context_runtime::ContextService,
 }
 
 /// Starts everything that reaches a provider or public source. It runs once
@@ -5768,15 +5741,10 @@ fn start_signed_in_runtime(startup: SignedInStartup) -> Result<SignedInRuntime, 
         account,
         persistence,
     } = startup;
-    let context = start_context_service().map_err(|error| {
-        diagnostic!("Aeris context owner could not start: {error}");
-        tr!(workspace::CONTEXT_SERVICE_FAILED)
-    })?;
     let market = match aeris_market_providers::start_market_service() {
         Ok(market) => market,
         Err(error) => {
             diagnostic!("Aeris market owner could not start: {error}");
-            stop_signed_in_owners(None, &context);
             return Err(tr!(workspace::MARKET_SERVICE_FAILED));
         }
     };
@@ -5785,19 +5753,19 @@ fn start_signed_in_runtime(startup: SignedInStartup) -> Result<SignedInRuntime, 
     let configured = match configured_market_workers(command_arguments, &services) {
         Ok(Some(configured)) => configured,
         Ok(None) => {
-            stop_signed_in_owners(Some(&services.market), &context);
-            stop_partial_startup(&trading, None);
+            stop_signed_in_owners(Some(&services.market));
+            stop_partial_startup(&trading);
             exit_after_account_refresh_quiesce(&services.account_service, 0);
         }
         Err(error) => {
             diagnostic!("Aeris market worker could not start: {error}");
-            stop_signed_in_owners(Some(&services.market), &context);
+            stop_signed_in_owners(Some(&services.market));
             return Err(tr!(workspace::MARKET_SERVICE_FAILED));
         }
     };
     if let Err(error) = attach_trading_market_feed(&trading, &services.market) {
         diagnostic!("Aeris trading market feed could not attach: {error}");
-        stop_signed_in_owners(Some(&services.market), &context);
+        stop_signed_in_owners(Some(&services.market));
         return Err(tr!(workspace::TRADING_MARKET_FEED_FAILED));
     }
     if let Err(error) = attach_broker_venue(&trading, &services.market) {
@@ -5806,21 +5774,14 @@ fn start_signed_in_runtime(startup: SignedInStartup) -> Result<SignedInRuntime, 
     Ok(SignedInRuntime {
         configured,
         services,
-        context,
     })
 }
 
-fn stop_signed_in_owners(
-    market: Option<&aeris_market_runtime::MarketService>,
-    context: &aeris_context_runtime::ContextService,
-) {
+fn stop_signed_in_owners(market: Option<&aeris_market_runtime::MarketService>) {
     if let Some(market) = market
         && let Err(error) = market.shutdown(Duration::from_secs(2))
     {
         diagnostic!("Aeris market owner could not stop: {error}");
-    }
-    if let Err(error) = context.shutdown(Duration::from_secs(2)) {
-        diagnostic!("Aeris context owner could not stop: {error}");
     }
 }
 
@@ -5854,15 +5815,7 @@ fn attach_broker_venue(
     })
 }
 
-fn stop_partial_startup(
-    trading: &aeris_trading_runtime::TradingService,
-    context: Option<&aeris_context_runtime::ContextService>,
-) {
-    if let Some(context) = context
-        && let Err(error) = context.shutdown(Duration::from_secs(2))
-    {
-        diagnostic!("Aeris context owner could not stop during startup cleanup: {error}");
-    }
+fn stop_partial_startup(trading: &aeris_trading_runtime::TradingService) {
     if let Err(error) = trading.shutdown(Duration::from_secs(2)) {
         diagnostic!("Aeris trading owner could not stop during startup cleanup: {error}");
     }
@@ -6114,8 +6067,7 @@ fn command_key_action(
         CommandId::CancelAll => Box::new(TradingCancelAll),
         CommandId::FlattenAccount => Box::new(TradingFlattenAccount),
         CommandId::KillSwitch => Box::new(TradingKillSwitch),
-        CommandId::ToggleContext
-        | CommandId::ToggleOrderBook
+        CommandId::ToggleOrderBook
         | CommandId::ToggleOrderEntry
         | CommandId::ToggleTimeSales
         | CommandId::ToggleWatchlist

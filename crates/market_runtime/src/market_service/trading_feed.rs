@@ -119,11 +119,8 @@ pub fn instrument_terms_from_install(
 
 pub(super) fn instrument_class_from_provider(value: Option<i32>) -> InstrumentClass {
     value
-        .and_then(aeris_provider_spi::ResolvedInstrumentClass::from_wire_i32)
-        .map_or(
-            InstrumentClass::Other,
-            aeris_provider_spi::ResolvedInstrumentClass::to_instrument_class,
-        )
+        .and_then(InstrumentClass::from_wire_i32)
+        .unwrap_or(InstrumentClass::Other)
 }
 
 fn verified_session_hours(

@@ -5,7 +5,7 @@ use aeris_market_data::{
     AggressorSide, BarPeriod, DepthLevel, DepthSnapshot, EventMetadata, MarketBar, OrderBook,
     QualifiedTimestamp, QuoteLevel, TopOfBookQuote,
 };
-use aeris_market_engine::{
+use crate::engine::{
     EngineError, MarketEngineConfig, MarketStream, ProviderCapabilities, ProviderConfig,
     ProviderGeneration,
 };
@@ -3032,7 +3032,7 @@ fn study_market_lease_capacity_preflight_does_not_partially_mutate_engine() {
     assert_eq!(engine.data_lease_count(), 0);
     assert_eq!(
         engine.subscriptions(),
-        [] as [(BarSeriesKey, aeris_market_engine::SubscriptionStatus); 0]
+        [] as [(BarSeriesKey, crate::engine::SubscriptionStatus); 0]
     );
 }
 

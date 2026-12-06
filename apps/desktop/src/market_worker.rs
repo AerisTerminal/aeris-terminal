@@ -2,8 +2,8 @@
 //!
 //! This module does not implement a socket, live provider or production transport.
 
-use aeris_application::ReplayRecoveryCommand;
-use aeris_application::{ReplaySnapshot, ReplayStreamUpdate};
+use aeris_chart_integration::feed::ReplayRecoveryCommand;
+use aeris_chart_integration::feed::{ReplaySnapshot, ReplayStreamUpdate};
 use aeris_contracts::InstallProviderInstrument;
 use aeris_market_data::ChartInterval;
 use aeris_market_runtime::study::{NativeStudyRegistration, StudyInstanceId};
@@ -84,11 +84,7 @@ pub struct MarketWorkerBootstrap {
     pub worker_label: String,
 }
 
-pub enum MarketWorkerStartup {
-    Loading(Box<EngineWorkerStartup>),
-}
-
-pub struct EngineWorkerStartup {
+pub struct MarketWorkerStartup {
     pub product: InstallProviderInstrument,
     pub interval: ChartInterval,
     pub restored_viewport: Option<(i64, i64)>,

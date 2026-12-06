@@ -37,8 +37,6 @@ mod broker;
 mod broker_sync;
 #[path = "../venue/scales.rs"]
 mod scales;
-#[path = "../workflow/owner.rs"]
-mod workflow_owner;
 pub use bar_replay::{
     BarReplayTrading, BarReplayTradingError, MAXIMUM_REPLAY_FILLS, MAXIMUM_REPLAY_WORKING_ORDERS,
     ReplayBar, ReplayEntry, ReplayFill, ReplayOrder, ReplayOrderRequest, ReplayOrderRole,
@@ -67,9 +65,10 @@ pub use crate::plan::{
 };
 pub use crate::risk::session::{RiskSession, RiskSessionBoundary};
 pub use crate::risk::{
-    EconomicEventRiskAction, EconomicEventRiskImportance, EconomicEventRiskOutcome,
-    EconomicEventRiskRule, EconomicEventRiskTrigger, MaximumDrawdownRule, RiskEvaluation, RiskLock,
-    RiskLockKind, RiskMeter, RiskProfile, RiskRuleState, TrailingDrawdownMode,
+    ConsistencyMeter, EconomicEventRiskAction, EconomicEventRiskImportance,
+    EconomicEventRiskOutcome, EconomicEventRiskRule, EconomicEventRiskTrigger,
+    MaximumDrawdownMeter, MaximumDrawdownRule, RiskEvaluation, RiskLock, RiskLockKind, RiskMeter,
+    RiskProfile, RiskRuleState, TrailingDrawdownMode,
 };
 pub use crate::round_trip::{TradeLeg, TradeRoundTrip};
 use crate::service::Command;
@@ -81,19 +80,6 @@ pub use crate::strategy::{
     ProtectionView, TrailingStopRule,
 };
 use crate::venue::VenueInbox;
-pub use crate::workflow::{
-    MAXIMUM_WORKFLOW_CHECKS, MAXIMUM_WORKFLOW_COOLDOWN_SECONDS, MAXIMUM_WORKFLOW_ID_BYTES,
-    MAXIMUM_WORKFLOW_LAYOUT_COORDINATE, MAXIMUM_WORKFLOW_NAME_CHARS, MAXIMUM_WORKFLOW_NODES,
-    MAXIMUM_WORKFLOW_PROTECTION_TICKS, MAXIMUM_WORKFLOW_SESSION_FIRINGS,
-    MAXIMUM_WORKFLOW_TRADE_MINUTES, MAXIMUM_WORKFLOW_TRIGGERS, MAXIMUM_WORKFLOWS, MINUTES_PER_DAY,
-    PositionRequirement, PriceDirection, WORKFLOW_FIRING_HISTORY, WorkflowAction,
-    WorkflowActionResult, WorkflowBlocker, WorkflowCheck, WorkflowClockTime, WorkflowCompare,
-    WorkflowCondition, WorkflowDefinition, WorkflowError, WorkflowFiring, WorkflowFiringOutcome,
-    WorkflowInvalid, WorkflowJoin, WorkflowLayout, WorkflowLimits, WorkflowNode, WorkflowNodeId,
-    WorkflowNodePosition, WorkflowProtection, WorkflowRepeat, WorkflowScope, WorkflowState,
-    WorkflowStep, WorkflowStepOutcome, WorkflowStepResult, WorkflowTimeZone, WorkflowTrigger,
-    WorkflowView, WorkflowWeekdays,
-};
 use aeris_instruments::{ContractMetadata, InstrumentId};
 use aeris_trading::market::{MarketRoute, QuoteInterestSink};
 use aeris_trading::venue::{BROKER_VENUE_ID, BracketSide, VenueCapabilities};
@@ -763,9 +749,6 @@ pub(crate) struct TradingCore {
     /// In-memory stamp bumped by quote-only mark changes; revision-changing steps subsume it.
     mark_revision: u64,
     publication: publication::PublicationState,
-    /// Accepted workflows by identity, at most [`MAXIMUM_WORKFLOWS`]. Outside `StoredState`
-    /// because quote planning clones that state and workflows never fire inside a plan.
-    workflows: BTreeMap<String, workflow_owner::WorkflowEntry>,
     #[cfg(test)]
     timer_calls: usize,
 }
@@ -1581,7 +1564,6 @@ impl TradingCore {
             next_subscriber_id: 0,
             mark_revision: 0,
             publication: publication::PublicationState::default(),
-            workflows: BTreeMap::new(),
             #[cfg(test)]
             timer_calls: 0,
         };
@@ -1630,8 +1612,6 @@ impl TradingCore {
         // Expire durable DAY deadlines before the service acknowledges startup
         // or accepts a quote. A failed transaction leaves recovery retryable.
         core.expire_due_day_orders().map_err(StoreError::Other)?;
-        core.load_workflow_entries()
-            .map_err(|error| StoreError::Other(error.to_string()))?;
         Ok(core)
     }
 
@@ -1841,7 +1821,6 @@ impl TradingCore {
             Command::PutUserRecord(record, reply) => {
                 respond(&reply, self.put_user_record(&record));
             }
-            Command::Workflow(command) => self.handle_workflow_command(command),
             Command::OrderTemplate(command) => self.handle_order_template_command(command),
             #[cfg(any(test, feature = "test-support"))]
             Command::Snapshot(reply) => {
@@ -1871,10 +1850,8 @@ impl TradingCore {
         true
     }
 
-    /// Ends every owner step: position and condition workflows see the step's fills and
-    /// quotes, then quote interest follows whatever the step and those workflows changed.
+    /// Ends every owner step: recomputes quote interest after the step's state changes.
     fn finish_step(&mut self) {
-        self.evaluate_step_workflows();
         if let Err(error) = self.recompute_quote_interest() {
             self.market_observation_error = Some(error.to_string());
         }
@@ -1912,17 +1889,12 @@ impl TradingCore {
                 }
             }
         }
-        self.evaluate_price_workflows();
         self.finish_step();
     }
 
-    /// The next wall-clock instant timer work is due: an order deadline, a workflow time
-    /// trigger or a workflow expiry.
+    /// The next wall-clock instant timer work is due for an order deadline.
     pub(crate) fn next_wall_deadline_unix_nanos(&self) -> Option<i64> {
         self.next_order_deadline_unix_nanos()
-            .into_iter()
-            .chain(self.next_workflow_deadline_unix_nanos())
-            .min()
     }
 
     /// Runs due timer work only at a due deadline, never on an idle command wake.
@@ -1959,7 +1931,6 @@ impl TradingCore {
                 .saturating_add(ledger::EQUITY_SAMPLE_INTERVAL_NANOS);
             self.run_equity_timer(self.command_now);
         }
-        self.run_workflow_timer();
         self.finish_step();
     }
 

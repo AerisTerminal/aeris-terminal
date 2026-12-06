@@ -2,8 +2,8 @@
 
 use super::*;
 use aeris_desktop::market_worker::{
-    EngineWorkerStartup, LocalCommandOutcome, LocalSessionStatus, MarketProjectionSender,
-    MarketWorkerCommand, market_projection_channel,
+    LocalCommandOutcome, LocalSessionStatus, MarketProjectionSender, MarketWorkerCommand,
+    market_projection_channel,
 };
 use aeris_desktop::test_support::{FixtureMarketEvents, FixtureMarketWorker, FixtureSeries};
 use aeris_market_runtime::{ProviderInstrumentKind, ProviderInstrumentSummary};
@@ -319,13 +319,13 @@ impl PaneHarness {
             });
             let store = cx.new(|_| trading_store::TradingStore::default());
             lifecycle.register_trading_store(&store);
-            let startup = MarketWorkerStartup::Loading(Box::new(EngineWorkerStartup {
+            let startup = MarketWorkerStartup {
                 product,
                 interval,
                 restored_viewport: None,
                 subscription_id: "desktop_fixture_market_bars".into(),
                 worker_label: "disconnected fixture".into(),
-            }));
+            };
             let pane = workspace_surface_entity(
                 startup,
                 worker,

@@ -18,7 +18,6 @@ pub enum CommandId {
     MinimizeWindow,
     ZoomWindow,
     CloseWindow,
-    ToggleContext,
     ToggleOrderBook,
     ToggleOrderEntry,
     ToggleTimeSales,
@@ -57,13 +56,12 @@ pub enum CommandId {
 }
 
 impl CommandId {
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 40] = [
         Self::OpenPalette,
         Self::ToggleFullscreen,
         Self::MinimizeWindow,
         Self::ZoomWindow,
         Self::CloseWindow,
-        Self::ToggleContext,
         Self::ToggleOrderBook,
         Self::ToggleOrderEntry,
         Self::ToggleTimeSales,
@@ -149,7 +147,6 @@ impl CommandId {
             Self::MinimizeWindow => "minimize_window",
             Self::ZoomWindow => "zoom_window",
             Self::CloseWindow => "close_window",
-            Self::ToggleContext => "toggle_context",
             Self::ToggleOrderBook => "toggle_order_book",
             Self::ToggleOrderEntry => "toggle_order_entry",
             Self::ToggleTimeSales => "toggle_time_sales",
@@ -202,8 +199,7 @@ impl CommandId {
             | Self::MinimizeWindow
             | Self::ZoomWindow
             | Self::CloseWindow => CommandGroup::General,
-            Self::ToggleContext
-            | Self::ToggleOrderBook
+            Self::ToggleOrderBook
             | Self::ToggleOrderEntry
             | Self::ToggleTimeSales
             | Self::ToggleWatchlist => CommandGroup::Panels,
@@ -1117,12 +1113,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         &[ShortcutChord::named("f4").alt()],
     ),
     spec(
-        CommandId::ToggleContext,
-        shell::CMD_TOGGLE_CONTEXT,
-        shell::CMD_TOGGLE_CONTEXT_KEYWORDS,
-        &[],
-    ),
-    spec(
         CommandId::ToggleOrderBook,
         shell::CMD_TOGGLE_ORDER_BOOK,
         shell::CMD_TOGGLE_ORDER_BOOK_KEYWORDS,
@@ -1547,10 +1537,7 @@ mod tests {
         assert!(COMMANDS.iter().all(|spec| ids.insert(spec.id)));
         assert_eq!(ids, CommandId::ALL.into_iter().collect());
         assert_eq!(search("chart", 3).len(), 3);
-        assert_eq!(
-            tr!(command(CommandId::ToggleContext).title),
-            "Market context"
-        );
+        assert_eq!(tr!(command(CommandId::ToggleOrderBook).title), "Order book");
         let mut persisted = std::collections::BTreeSet::new();
         for (index, id) in CommandId::ALL.into_iter().enumerate() {
             assert_eq!(
@@ -1612,7 +1599,7 @@ mod tests {
         assert_eq!(refusal(&[bare], &[], &[]), ShortcutRefusal::NeedsModifier);
         let palette_only = CommandSpec {
             chords: CTRL_M,
-            ..*command(CommandId::ToggleContext)
+            ..*command(CommandId::ToggleOrderBook)
         };
         assert_eq!(
             refusal(&[palette_only], &[], &[]),
@@ -1757,7 +1744,7 @@ mod tests {
         assert_eq!(ShortcutChord::named("enter").alt().keys(), ["Alt", "Enter"]);
         assert_eq!(ShortcutChord::named("f11").label(), "F11");
         assert_eq!(
-            none.chords(CommandId::ToggleContext),
+            none.chords(CommandId::ToggleOrderBook),
             Vec::<ShortcutChord>::new()
         );
     }
@@ -1881,7 +1868,7 @@ mod tests {
             "Shift alone types a capital letter"
         );
         assert_eq!(
-            bind(&none, CommandId::ToggleContext, ctrl("m")),
+            bind(&none, CommandId::ToggleOrderBook, ctrl("m")),
             Err(ShortcutRefusal::NotBindable)
         );
         let function_key = bind(
@@ -1963,7 +1950,7 @@ mod tests {
         let restored = ShortcutOverrides::from_workspace(
             &[
                 saved("retired_command", "ctrl-shift-b"),
-                saved("toggle_context", "ctrl-m"),
+                saved("toggle_order_book", "ctrl-m"),
                 saved("buy_market", "meta-b"),
                 saved("sell_market", "ctrl-banana-q"),
                 saved("cancel_all", "ctrl-alt-c"),

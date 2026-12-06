@@ -7,7 +7,7 @@
 //! stream requirements without creating provider work itself.
 
 use aeris_market_data::BarSeriesKey;
-use aeris_market_engine::{
+use crate::engine::{
     ConsumerId, MarketDataLeaseId, MarketEngine, MarketStream, StreamRequirements,
 };
 use std::{

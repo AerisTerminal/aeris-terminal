@@ -108,7 +108,6 @@ mod order_templates;
 mod prop_firm_rules;
 mod property;
 mod publication;
-mod workflows;
 
 #[test]
 fn simulated_currency_mismatch_is_typed_before_an_order_fact() {
@@ -4630,16 +4629,16 @@ fn consistency_rule_tracks_completed_trades_atomically_across_restart() {
             snapshot.risk_rule_states[0].largest_winning_trade_pnl,
             FixedPoint::try_new(5_000, 2).expect("largest winner")
         );
+        let consistency = snapshot.risk_meters[0]
+            .consistency
+            .expect("consistency meter");
         assert_eq!(
-            snapshot.risk_meters[0].consistency_current_percent,
-            Some(if sequence == 1 { 100 } else { 50 })
+            consistency.current_percent,
+            if sequence == 1 { 100 } else { 50 }
         );
         assert_eq!(
-            snapshot.risk_meters[0].consistency_additional_profit_required,
-            Some(
-                FixedPoint::try_new(if sequence == 1 { 5_000 } else { 0 }, 2)
-                    .expect("required profit")
-            )
+            consistency.additional_profit_required,
+            FixedPoint::try_new(if sequence == 1 { 5_000 } else { 0 }, 2).expect("required profit")
         );
     }
     let before_restart = service.snapshot().expect("snapshot").risk_rule_states;

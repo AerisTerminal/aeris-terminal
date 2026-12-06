@@ -82,6 +82,94 @@ fn highlighter_theme_key(theme: &AerisTheme) -> HighlighterThemeKey {
     )
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum StudyEditorDrawer {
+    #[default]
+    Closed,
+    Open(StudyEditorBottomTab),
+}
+
+impl StudyEditorDrawer {
+    fn toggle(&mut self, tab: StudyEditorBottomTab) {
+        *self = if *self == Self::Open(tab) {
+            Self::Closed
+        } else {
+            Self::Open(tab)
+        };
+    }
+
+    const fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    const fn is_tab(self, tab: StudyEditorBottomTab) -> bool {
+        match self {
+            Self::Open(active) => matches!(
+                (active, tab),
+                (StudyEditorBottomTab::Console, StudyEditorBottomTab::Console)
+                    | (
+                        StudyEditorBottomTab::StrategyTester,
+                        StudyEditorBottomTab::StrategyTester
+                    )
+            ),
+            Self::Closed => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct EditorViewFlags(u8);
+
+impl EditorViewFlags {
+    const MINIMAP: u8 = 1 << 0;
+    const LINE_NUMBERS: u8 = 1 << 1;
+    const WORD_WRAP: u8 = 1 << 2;
+    const FIND: u8 = 1 << 3;
+    const SNIPPETS: u8 = 1 << 4;
+
+    const fn default_enabled() -> Self {
+        Self(Self::MINIMAP | Self::LINE_NUMBERS)
+    }
+
+    const fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    fn toggle(&mut self, flag: u8) -> bool {
+        self.0 ^= flag;
+        self.has(flag)
+    }
+
+    fn set(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.0 |= flag;
+        } else {
+            self.0 &= !flag;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum StudyPublishStatus {
+    #[default]
+    Editing,
+    Publishing,
+    Failed(String),
+}
+
+impl StudyPublishStatus {
+    const fn is_publishing(&self) -> bool {
+        matches!(self, Self::Publishing)
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(message) => Some(message.as_str()),
+            Self::Editing | Self::Publishing => None,
+        }
+    }
+}
+
 pub(super) struct StudyPublishDialogState {
     pub(super) project_id: String,
     pub(super) existing_cloud_id: Option<String>,
@@ -93,11 +181,9 @@ pub(super) struct StudyPublishDialogState {
     pub(super) description_input: Entity<InputState>,
     pub(super) changelog_input: Entity<InputState>,
     pub(super) visibility: aeris_study_sdk::CloudStudyVisibility,
-    pub(super) publishing: bool,
-    pub(super) error: Option<String>,
+    pub(super) status: StudyPublishStatus,
 }
 
-#[allow(clippy::struct_excessive_bools)]
 pub(super) struct StudyEditorDialogState {
     pub(super) store: StudyProjectStore,
     pub(super) library: StudyProjectLibrary,
@@ -122,18 +208,13 @@ pub(super) struct StudyEditorDialogState {
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) maximized: bool,
-    pub(super) minimap: bool,
+    pub(super) view_flags: EditorViewFlags,
     pub(super) popover: StudyEditorPopover,
-    pub(super) find_open: bool,
-    pub(super) snippets_open: bool,
-    pub(super) console_open: bool,
-    pub(super) bottom_tab: StudyEditorBottomTab,
+    pub(super) drawer: StudyEditorDrawer,
     pub(super) strategy_subtab: StrategyTesterSubtab,
     pub(super) strategy_report_key: Option<StrategyReportKey>,
     pub(super) strategy_equity_chart: Entity<aeris_chart_integration::GeneralCurveChart>,
     pub(super) strategy_drawdown_chart: Entity<aeris_chart_integration::GeneralCurveChart>,
-    pub(super) line_numbers: bool,
-    pub(super) word_wrap: bool,
     pub(super) font_size: f32,
     pub(super) active_job_id: u64,
     pub(super) active_task: Option<gpui::Task<()>>,
@@ -383,18 +464,13 @@ impl StudyEditorDialogState {
             width: 560.0,
             height: 340.0,
             maximized: false,
-            minimap: true,
+            view_flags: EditorViewFlags::default_enabled(),
             popover: StudyEditorPopover::None,
-            find_open: false,
-            snippets_open: false,
-            console_open: false,
-            bottom_tab: StudyEditorBottomTab::Console,
+            drawer: StudyEditorDrawer::Closed,
             strategy_subtab: StrategyTesterSubtab::Overview,
             strategy_report_key: None,
             strategy_equity_chart,
             strategy_drawdown_chart,
-            line_numbers: true,
-            word_wrap: false,
             font_size: 13.0,
             active_job_id: 0,
             active_task: None,
@@ -737,7 +813,7 @@ impl StudyEditorDialogState {
                         dialog.active_task = None;
                         dialog.finish_build_and_save(&identifier, build_result, surface_cx);
                         if !dialog.diagnostics.is_empty() {
-                            dialog.console_open = true;
+                            dialog.drawer = StudyEditorDrawer::Open(StudyEditorBottomTab::Console);
                         }
                         surface_cx.notify();
                     }
@@ -857,15 +933,15 @@ impl StudyEditorDialogState {
                             .is_some_and(|t| !t.logs.is_empty() || t.strategy_report.is_some());
                         dialog.busy_label = None;
                         dialog.active_task = None;
-                        if !diagnostics.is_empty() {
-                            dialog.bottom_tab = StudyEditorBottomTab::Console;
-                            dialog.console_open = true;
+                        dialog.drawer = if !diagnostics.is_empty() {
+                            StudyEditorDrawer::Open(StudyEditorBottomTab::Console)
                         } else if has_strategy {
-                            dialog.bottom_tab = StudyEditorBottomTab::StrategyTester;
-                            dialog.console_open = true;
+                            StudyEditorDrawer::Open(StudyEditorBottomTab::StrategyTester)
+                        } else if has_console_output {
+                            StudyEditorDrawer::Open(StudyEditorBottomTab::Console)
                         } else {
-                            dialog.console_open = has_console_output;
-                        }
+                            StudyEditorDrawer::Closed
+                        };
                         dialog.diagnostics = diagnostics;
                         dialog.sync_diagnostics_handle();
                         dialog.preview_telemetry = telemetry;
@@ -1013,7 +1089,7 @@ impl StudyEditorDialogState {
                             let count = diagnostics.len();
                             dialog.diagnostics = diagnostics;
                             dialog.sync_diagnostics_handle();
-                            dialog.console_open = true;
+                            dialog.drawer = StudyEditorDrawer::Open(StudyEditorBottomTab::Console);
                             dialog.status_message = Some(format!(
                                 "Build failed ({count} diagnostic(s)) and no last-good WASM exists"
                             ));
@@ -1263,7 +1339,8 @@ impl StudyEditorDialogState {
                             Err(error) => {
                                 let detail = error.clone();
                                 dialog.status_message = Some(error);
-                                dialog.console_open = true;
+                                dialog.drawer =
+                                    StudyEditorDrawer::Open(StudyEditorBottomTab::Console);
                                 Some(toolchain_failure_notice(
                                     surface_cx.entity_id().as_u64(),
                                     "Rust Dev Pack install failed",
@@ -1311,7 +1388,8 @@ impl StudyEditorDialogState {
                             Err(error) => {
                                 let detail = error.clone();
                                 dialog.status_message = Some(error);
-                                dialog.console_open = true;
+                                dialog.drawer =
+                                    StudyEditorDrawer::Open(StudyEditorBottomTab::Console);
                                 Some(toolchain_failure_notice(
                                     surface_cx.entity_id().as_u64(),
                                     "WASM target install failed",
@@ -1567,7 +1645,9 @@ fn editor_action_bar(
         } else {
             gpui::transparent_black()
         })
-        .hover(|el| el.bg(gpui_color(colors.hover_bg)))
+        .when(!scripts_open, |el| {
+            el.hover(move |el| el.bg(gpui_color(colors.hover_bg)))
+        })
         .text_sm()
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(gpui_color(colors.text_default))
@@ -1995,7 +2075,7 @@ fn more_menu_panel(
     .child(
         MenuRow::compact(
             "se_more_find",
-            if editor.find_open {
+            if editor.view_flags.has(EditorViewFlags::FIND) {
                 "Hide Find bar"
             } else {
                 "Find in code"
@@ -2010,7 +2090,7 @@ fn more_menu_panel(
     .child(
         MenuRow::compact(
             "se_more_snippets",
-            if editor.snippets_open {
+            if editor.view_flags.has(EditorViewFlags::SNIPPETS) {
                 "Hide API & Snippets"
             } else {
                 "Show API & Snippets"
@@ -2045,7 +2125,7 @@ fn more_menu_panel(
     .child(
         MenuRow::compact(
             "se_more_console",
-            if editor.console_open {
+            if editor.drawer.is_open() {
                 "Hide Diagnostics console"
             } else {
                 "Show Diagnostics console"
@@ -2061,14 +2141,14 @@ fn more_menu_panel(
     .child(menu_section_heading("EDITOR SETTINGS", theme))
     .child(
         MenuRow::compact("se_more_ln", "Line numbers", theme)
-            .checked(editor.line_numbers)
+            .checked(editor.view_flags.has(EditorViewFlags::LINE_NUMBERS))
             .on_click(move |_, _, cx| {
                 ln_app.update(cx, TerminalApp::toggle_study_editor_line_numbers);
             }),
     )
     .child(
         MenuRow::compact("se_more_wrap", "Word wrap", theme)
-            .checked(editor.word_wrap)
+            .checked(editor.view_flags.has(EditorViewFlags::WORD_WRAP))
             .on_click(move |_, window, cx| {
                 wrap_app.update(cx, |surface, surface_cx| {
                     surface.toggle_study_editor_word_wrap(window, surface_cx);
@@ -2077,7 +2157,7 @@ fn more_menu_panel(
     )
     .child(
         MenuRow::compact("se_more_minimap", "Minimap", theme)
-            .checked(editor.minimap)
+            .checked(editor.view_flags.has(EditorViewFlags::MINIMAP))
             .on_click(move |_, _, cx| {
                 mini_app.update(cx, TerminalApp::toggle_study_editor_minimap);
             }),
@@ -2218,7 +2298,8 @@ fn publish_dialog_strip(
     } else {
         "Publish to Aeris Cloud (v1)".to_string()
     };
-    let submit_label = if publish.publishing {
+    let is_publishing = publish.status.is_publishing();
+    let submit_label = if is_publishing {
         format!("Publishing v{}…", publish.next_version)
     } else if is_update {
         format!("Publish v{}", publish.next_version)
@@ -2322,7 +2403,7 @@ fn publish_dialog_strip(
                         })
                         .button_size(ButtonSize::Sm)
                         .label("Public (Community)")
-                        .disabled(publish.publishing)
+                        .disabled(is_publishing)
                         .on_click(move |_, _, cx| {
                             pub_vis_app.update(cx, |surface, surface_cx| {
                                 surface.set_study_publish_visibility(
@@ -2341,7 +2422,7 @@ fn publish_dialog_strip(
                         })
                         .button_size(ButtonSize::Sm)
                         .label("Private (My Account)")
-                        .disabled(publish.publishing)
+                        .disabled(is_publishing)
                         .on_click(move |_, _, cx| {
                             priv_vis_app.update(cx, |surface, surface_cx| {
                                 surface.set_study_publish_visibility(
@@ -2385,12 +2466,12 @@ fn publish_dialog_strip(
                     .flex_1(),
             ),
         )
-        .when_some(publish.error.as_ref(), |el, err| {
+        .when_some(publish.status.error(), |el, err| {
             el.child(
                 div()
                     .text_xs()
                     .text_color(gpui_color(colors.danger))
-                    .child(err.clone()),
+                    .child(err.to_string()),
             )
         })
         .when(!publish.signed_in, |el| {
@@ -2408,7 +2489,7 @@ fn publish_dialog_strip(
                     .button_size(ButtonSize::Default)
                     .icon(header_icon(HugeIcon::ArrowUp))
                     .label(submit_label)
-                    .disabled(!publish.signed_in || publish.publishing)
+                    .disabled(!publish.signed_in || is_publishing)
                     .on_click(move |_, _, cx| {
                         submit_app.update(cx, TerminalApp::submit_study_editor_publish);
                     }),
@@ -2845,10 +2926,7 @@ fn editor_status_bar(
                         .variant(ButtonVariant::Ghost)
                         .button_size(ButtonSize::Sm)
                         .label(console_label)
-                        .selected(
-                            editor.console_open
-                                && editor.bottom_tab == StudyEditorBottomTab::Console,
-                        )
+                        .selected(editor.drawer.is_tab(StudyEditorBottomTab::Console))
                         .tooltip(
                             TooltipSpec::new("Toggle Diagnostics console", theme)
                                 .show_delay(TOOLTIP_OPEN_DELAY),
@@ -2863,10 +2941,7 @@ fn editor_status_bar(
                             .variant(ButtonVariant::Ghost)
                             .button_size(ButtonSize::Sm)
                             .label(strategy_label)
-                            .selected(
-                                editor.console_open
-                                    && editor.bottom_tab == StudyEditorBottomTab::StrategyTester,
-                            )
+                            .selected(editor.drawer.is_tab(StudyEditorBottomTab::StrategyTester))
                             .tooltip(
                                 TooltipSpec::new("Toggle Strategy Tester", theme)
                                     .show_delay(TOOLTIP_OPEN_DELAY),
@@ -3000,7 +3075,7 @@ pub(super) fn study_editor_docked_panel(
 ) -> AnyElement {
     let colors = theme.colors;
     let has_selection = editor.selected_id.is_some();
-    let show_console = editor.console_open;
+    let drawer = editor.drawer;
 
     let code_canvas = if has_selection {
         let key_app = app.clone();
@@ -3052,7 +3127,9 @@ pub(super) fn study_editor_docked_panel(
                             aeris_design_system::RadiusToken::Df.logical_pixels(),
                         )))
                         .when(selected, |el| el.bg(gpui_color(colors.active_bg_secondary)))
-                        .hover(|s| s.bg(gpui_color(colors.hover_bg_secondary)))
+                        .when(!selected, |el| {
+                            el.hover(move |s| s.bg(gpui_color(colors.hover_bg_secondary)))
+                        })
                         .on_click(move |_, window, cx| {
                             click_app.update(cx, |surface, surface_cx| {
                                 if let Some(ed) = surface.study_editor.as_mut() {
@@ -3210,7 +3287,7 @@ pub(super) fn study_editor_docked_panel(
             .child(
                 TextArea::code_editor(&editor.source_input, theme)
                     .syntax_highlighter(editor.highlighter_for(theme))
-                    .line_numbers(editor.line_numbers)
+                    .line_numbers(editor.view_flags.has(EditorViewFlags::LINE_NUMBERS))
                     .font_size(px(editor.font_size)),
             )
             .children(ac_popup)
@@ -3274,16 +3351,16 @@ pub(super) fn study_editor_docked_panel(
         .publish_dialog
         .as_ref()
         .map(|publish| publish_dialog_strip(app, publish, theme));
-    let minimap_source =
-        (has_selection && editor.minimap).then(|| editor.source_input.read(cx).value().to_string());
+    let minimap_source = (has_selection && editor.view_flags.has(EditorViewFlags::MINIMAP))
+        .then(|| editor.source_input.read(cx).value().to_string());
     panel
         .child(editor_action_bar(app, editor, theme, cx))
         .children(setup_banner)
         .children(publish_strip)
-        .when(editor.find_open, |el| {
+        .when(editor.view_flags.has(EditorViewFlags::FIND), |el| {
             el.child(find_strip(app, editor, theme))
         })
-        .when(editor.snippets_open, |el| {
+        .when(editor.view_flags.has(EditorViewFlags::SNIPPETS), |el| {
             el.child(snippets_strip(app, theme))
         })
         .child(
@@ -3309,8 +3386,8 @@ pub(super) fn study_editor_docked_panel(
                     row.child(code_minimap(&src, theme))
                 }),
         )
-        .when(show_console, |el| {
-            if editor.bottom_tab == StudyEditorBottomTab::StrategyTester {
+        .when(drawer.is_open(), |el| {
+            if drawer.is_tab(StudyEditorBottomTab::StrategyTester) {
                 let report = editor
                     .telemetry_sink
                     .lock()
@@ -3507,8 +3584,7 @@ impl TerminalApp {
                 description_input,
                 changelog_input,
                 visibility: initial_vis,
-                publishing: false,
-                error: None,
+                status: StudyPublishStatus::Editing,
             });
         }
         cx.notify();
@@ -3544,12 +3620,12 @@ impl TerminalApp {
         let Some(publish) = dialog.publish_dialog.as_mut() else {
             return;
         };
-        if !publish.signed_in || publish.publishing {
+        if !publish.signed_in || publish.status.is_publishing() {
             return;
         }
         let name = publish.name_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            publish.error = Some("Script name is required.".to_string());
+            publish.status = StudyPublishStatus::Failed("Script name is required.".to_string());
             cx.notify();
             return;
         }
@@ -3579,8 +3655,7 @@ impl TerminalApp {
         let store = dialog.store.clone();
         let client = self.lifecycle.community_scripts().clone();
 
-        publish.publishing = true;
-        publish.error = None;
+        publish.status = StudyPublishStatus::Publishing;
         dialog.busy_label = Some(format!("Building & publishing `{name}`…"));
         cx.notify();
 
@@ -3705,8 +3780,7 @@ impl TerminalApp {
                         if let Some(dialog) = surface.study_editor.as_mut() {
                             dialog.busy_label = None;
                             if let Some(publish) = dialog.publish_dialog.as_mut() {
-                                publish.publishing = false;
-                                publish.error = Some(err);
+                                publish.status = StudyPublishStatus::Failed(err);
                             }
                         }
                     }
@@ -3750,7 +3824,7 @@ impl TerminalApp {
 
     pub(super) fn toggle_study_editor_minimap(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.minimap = !editor.minimap;
+            editor.view_flags.toggle(EditorViewFlags::MINIMAP);
             cx.notify();
         }
     }
@@ -3793,7 +3867,7 @@ impl TerminalApp {
 
     pub(super) fn toggle_study_editor_find(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.find_open = !editor.find_open;
+            editor.view_flags.toggle(EditorViewFlags::FIND);
             editor.popover = StudyEditorPopover::None;
             cx.notify();
         }
@@ -3801,14 +3875,14 @@ impl TerminalApp {
 
     pub(super) fn close_study_editor_find(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.find_open = false;
+            editor.view_flags.set(EditorViewFlags::FIND, false);
             cx.notify();
         }
     }
 
     pub(super) fn toggle_study_editor_snippets(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.snippets_open = !editor.snippets_open;
+            editor.view_flags.toggle(EditorViewFlags::SNIPPETS);
             editor.popover = StudyEditorPopover::None;
             cx.notify();
         }
@@ -3816,19 +3890,14 @@ impl TerminalApp {
 
     pub(super) fn close_study_editor_snippets(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.snippets_open = false;
+            editor.view_flags.set(EditorViewFlags::SNIPPETS, false);
             cx.notify();
         }
     }
 
     pub(super) fn toggle_study_editor_console(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            if editor.console_open && editor.bottom_tab == StudyEditorBottomTab::Console {
-                editor.console_open = false;
-            } else {
-                editor.bottom_tab = StudyEditorBottomTab::Console;
-                editor.console_open = true;
-            }
+            editor.drawer.toggle(StudyEditorBottomTab::Console);
             editor.popover = StudyEditorPopover::None;
             cx.notify();
         }
@@ -3837,12 +3906,7 @@ impl TerminalApp {
     pub(super) fn toggle_study_editor_strategy_tester(&mut self, cx: &mut Context<Self>) {
         self.sync_strategy_tester_charts(false, cx);
         if let Some(editor) = self.study_editor.as_mut() {
-            if editor.console_open && editor.bottom_tab == StudyEditorBottomTab::StrategyTester {
-                editor.console_open = false;
-            } else {
-                editor.bottom_tab = StudyEditorBottomTab::StrategyTester;
-                editor.console_open = true;
-            }
+            editor.drawer.toggle(StudyEditorBottomTab::StrategyTester);
             editor.popover = StudyEditorPopover::None;
             cx.notify();
         }
@@ -3881,8 +3945,7 @@ impl TerminalApp {
                 editor.strategy_report_key = Some(key);
             }
             if auto_open && editor.diagnostics.is_empty() {
-                editor.bottom_tab = StudyEditorBottomTab::StrategyTester;
-                editor.console_open = true;
+                editor.drawer = StudyEditorDrawer::Open(StudyEditorBottomTab::StrategyTester);
             }
             (
                 report,
@@ -3907,7 +3970,7 @@ impl TerminalApp {
 
     pub(super) fn close_study_editor_console(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.console_open = false;
+            editor.drawer = StudyEditorDrawer::Closed;
             cx.notify();
         }
     }
@@ -3978,7 +4041,7 @@ impl TerminalApp {
 
     pub(super) fn toggle_study_editor_line_numbers(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.line_numbers = !editor.line_numbers;
+            editor.view_flags.toggle(EditorViewFlags::LINE_NUMBERS);
             cx.notify();
         }
     }
@@ -3989,8 +4052,7 @@ impl TerminalApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.word_wrap = !editor.word_wrap;
-            let wrap = editor.word_wrap;
+            let wrap = editor.view_flags.toggle(EditorViewFlags::WORD_WRAP);
             editor.source_input.update(cx, |input, input_cx| {
                 input.set_soft_wrap(wrap, window, input_cx);
             });

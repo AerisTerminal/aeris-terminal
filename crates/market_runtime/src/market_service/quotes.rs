@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use aeris_instruments::SessionPhase;
 use aeris_market_data::TopOfBookQuote;
-use aeris_market_engine::InstrumentStreamKey;
+use crate::engine::InstrumentStreamKey;
 use aeris_trading::{
     FixedPoint,
     market::{MarketRoute, TradingQuote},

@@ -1,7 +1,7 @@
 //! Shared candle history window sizing for cryptocurrency exchanges.
 
 use aeris_market_data::BarPeriod;
-use aeris_provider_history::HistoryRange;
+use aeris_provider_spi::HistoryRange;
 
 use crate::error::{CryptoError, CryptoResult};
 

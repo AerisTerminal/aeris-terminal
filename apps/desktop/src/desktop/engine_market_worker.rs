@@ -15,8 +15,8 @@ use std::{
 };
 
 #[cfg(test)]
-use aeris_application::ReplayStreamUpdate;
-use aeris_application::{
+use aeris_chart_integration::feed::ReplayStreamUpdate;
+use aeris_chart_integration::feed::{
     MarketEventProvenance, Provenanced, ReplayProvenance, ReplayRecoveryCommand, ReplaySnapshot,
     ReplayTailOperation, ReplayTailUpdate,
 };
@@ -101,6 +101,140 @@ impl EndpointRole {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplacementOrigin {
+    Direct,
+    Catalog { browser_generation: u64 },
+}
+
+/// Discriminated union for a pane's in-flight selection lifecycle.
+/// Replaces four coupled `Option`/`bool` fields so buffered provider states and
+/// catalog-switch tickets can never outlive the selection that requested them.
+enum SelectionState {
+    Settled,
+    AwaitingInitial {
+        buffered_provider_state: Option<aeris_market_runtime::MarketConsumerEvent>,
+    },
+    Replacing {
+        sequence: u64,
+        interval: ChartInterval,
+        origin: ReplacementOrigin,
+        initial_still_pending: bool,
+        buffered_provider_state: Option<aeris_market_runtime::MarketConsumerEvent>,
+    },
+}
+
+impl SelectionState {
+    const fn initial(pending: bool) -> Self {
+        if pending {
+            Self::AwaitingInitial {
+                buffered_provider_state: None,
+            }
+        } else {
+            Self::Settled
+        }
+    }
+
+    const fn is_initial_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingInitial { .. }
+                | Self::Replacing {
+                    initial_still_pending: true,
+                    ..
+                }
+        )
+    }
+
+    const fn requested_interval(&self, fallback: ChartInterval) -> ChartInterval {
+        match self {
+            Self::Replacing { interval, .. } => *interval,
+            Self::Settled | Self::AwaitingInitial { .. } => fallback,
+        }
+    }
+
+    fn buffer_provider_state(&mut self, event: aeris_market_runtime::MarketConsumerEvent) {
+        match self {
+            Self::AwaitingInitial {
+                buffered_provider_state,
+            }
+            | Self::Replacing {
+                buffered_provider_state,
+                ..
+            } => *buffered_provider_state = Some(event),
+            Self::Settled => {}
+        }
+    }
+
+    fn start_replacement(
+        &mut self,
+        sequence: u64,
+        interval: ChartInterval,
+        origin: ReplacementOrigin,
+    ) {
+        let (initial_still_pending, buffered_provider_state) =
+            match std::mem::replace(self, Self::Settled) {
+                Self::Settled => (false, None),
+                Self::AwaitingInitial {
+                    buffered_provider_state,
+                } => (true, buffered_provider_state),
+                Self::Replacing {
+                    initial_still_pending,
+                    buffered_provider_state,
+                    ..
+                } => (initial_still_pending, buffered_provider_state),
+            };
+        *self = Self::Replacing {
+            sequence,
+            interval,
+            origin,
+            initial_still_pending,
+            buffered_provider_state,
+        };
+    }
+
+    fn finish_selected(
+        &mut self,
+    ) -> (
+        Option<(u64, ChartInterval, ReplacementOrigin)>,
+        Option<aeris_market_runtime::MarketConsumerEvent>,
+    ) {
+        match std::mem::replace(self, Self::Settled) {
+            Self::Settled => (None, None),
+            Self::AwaitingInitial {
+                buffered_provider_state,
+            } => (None, buffered_provider_state),
+            Self::Replacing {
+                sequence,
+                interval,
+                origin,
+                buffered_provider_state,
+                ..
+            } => (Some((sequence, interval, origin)), buffered_provider_state),
+        }
+    }
+
+    fn finish_failed(&mut self) -> Option<(u64, ReplacementOrigin)> {
+        match std::mem::replace(self, Self::Settled) {
+            Self::Settled | Self::AwaitingInitial { .. } => None,
+            Self::Replacing {
+                sequence,
+                origin,
+                initial_still_pending,
+                buffered_provider_state,
+                ..
+            } => {
+                if initial_still_pending {
+                    *self = Self::AwaitingInitial {
+                        buffered_provider_state,
+                    };
+                }
+                Some((sequence, origin))
+            }
+        }
+    }
+}
+
 struct EndpointRecord {
     workspace_id: u64,
     product: InstallProviderInstrument,
@@ -108,16 +242,9 @@ struct EndpointRecord {
     initial_instrument: aeris_market_runtime::InstrumentRequest,
     interval: ChartInterval,
     role: EndpointRole,
-    pending_selection: Option<(u64, InstallProviderInstrument, ChartInterval)>,
-    pending_catalog_selection: Option<(u64, u64)>,
-    /// The initial runtime selection has one reply, even when a replacement
-    /// request arrives before that reply or the runtime repeats an outcome.
-    initial_selection_pending: bool,
+    selection: SelectionState,
     /// Instrument of the last session status sent to the chart.
     session_status_sent: Option<String>,
-    /// The runtime publishes provider state for its current demand, which can
-    /// name a pending selection's provider before its outcome is adopted.
-    pending_provider_state: Option<aeris_market_runtime::MarketConsumerEvent>,
     endpoint: WorkerEndpoint,
 }
 
@@ -614,15 +741,13 @@ fn worker_endpoint_with_wake(
     (restored_viewport, initial_generation): (Option<(i64, i64)>, u64),
 ) -> (WorkspaceMarketPane, EndpointRecord) {
     let (subscription_id, worker_label) = runtime_presentation(product.provider.as_str());
-    let startup = MarketWorkerStartup::Loading(Box::new(
-        aeris_desktop::market_worker::EngineWorkerStartup {
-            product: product.clone(),
-            interval,
-            restored_viewport,
-            subscription_id,
-            worker_label,
-        },
-    ));
+    let startup = MarketWorkerStartup {
+        product: product.clone(),
+        interval,
+        restored_viewport,
+        subscription_id,
+        worker_label,
+    };
     let (message_tx, message_rx) =
         market_projection_channel(NonZeroUsize::new(MESSAGE_CAPACITY).unwrap_or(NonZeroUsize::MIN));
     let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
@@ -652,11 +777,8 @@ fn worker_endpoint_with_wake(
         product,
         interval,
         role: EndpointRole::Market,
-        pending_selection: None,
-        pending_catalog_selection: None,
-        initial_selection_pending: initial_generation != 0,
+        selection: SelectionState::initial(initial_generation != 0),
         session_status_sent: None,
-        pending_provider_state: None,
         endpoint: WorkerEndpoint {
             consumer_id,
             messages: message_tx,
@@ -1023,7 +1145,7 @@ mod tests {
             None,
             7,
         );
-        assert!(record.initial_selection_pending);
+        assert!(record.selection.is_initial_pending());
 
         // The restored generation has no demand until `select_and_demand` replies, so
         // the intent must be retained for `apply_order_book_detail` instead of being
@@ -1245,7 +1367,7 @@ mod tests {
         );
         record.role = EndpointRole::Catalog;
 
-        assert!(matches!(pane.startup, MarketWorkerStartup::Loading(_)));
+        assert_eq!(pane.startup.interval, ChartInterval::Minute1);
         assert!(!record.role.demands_series());
         assert_eq!(record.endpoint.active_generation, 0);
 
@@ -1330,7 +1452,7 @@ mod tests {
         let product = fixture_futures_contracts().remove(0);
         let (mut pane, mut record) =
             worker_endpoint(2, 9, product.clone(), 41, ChartInterval::Minute5, None, 7);
-        let MarketWorkerStartup::Loading(startup) = &pane.startup;
+        let startup = &pane.startup;
         assert_eq!(startup.product, product);
         assert_eq!(startup.interval, ChartInterval::Minute5);
 
@@ -1524,7 +1646,7 @@ mod tests {
                     query: Some(expected.provider_symbol.clone()),
                 })
             );
-            assert!(record.initial_selection_pending);
+            assert!(record.selection.is_initial_pending());
             requests.push(assert_restored_pane_dispatch_and_reply(
                 pane, expected, worker, record,
             ));
@@ -1553,7 +1675,7 @@ mod tests {
             .instrument
             .as_ref()
             .map_or(InstrumentRequest::Default, InstrumentRequest::restored);
-        assert!(matches!(worker.startup, MarketWorkerStartup::Loading(_)));
+        assert_eq!(worker.startup.interval, ChartInterval::Minute1);
         let mut requests = Vec::new();
         selection_commands::dispatch_initial_selection(
             &record,
@@ -1639,7 +1761,7 @@ mod tests {
             )]
                 if *generation == pane.generation && *descriptor_generation == pane.generation && instrument == expected
         ));
-        assert!(!record.initial_selection_pending);
+        assert!(!record.selection.is_initial_pending());
         requests.pop().expect("one dispatched request")
     }
 
@@ -2175,7 +2297,7 @@ mod tests {
             worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
         record.endpoint.pending_recovery = Some(ReplayRecoveryCommand {
             request_id: 9,
-            reason: aeris_application::ResnapshotReason::QueueOverflow,
+            reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
         });
         let snapshot = MarketRuntimeEvent::SeriesSnapshot(runtime_snapshot(
             41,
@@ -2228,7 +2350,7 @@ mod tests {
             worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
         let pending = ReplayRecoveryCommand {
             request_id: 9,
-            reason: aeris_application::ResnapshotReason::QueueOverflow,
+            reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
         };
         record.endpoint.pending_recovery = Some(pending);
         let sender = record.endpoint.messages.clone();
@@ -2321,7 +2443,7 @@ mod tests {
             worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
         record.endpoint.pending_recovery = Some(ReplayRecoveryCommand {
             request_id: 9,
-            reason: aeris_application::ResnapshotReason::QueueOverflow,
+            reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
         });
 
         cancel_pending_recovery(&mut record.endpoint).expect("selection cancels old recovery");
@@ -2378,7 +2500,7 @@ mod tests {
         pane.worker
             .try_send_recovery(ReplayRecoveryCommand {
                 request_id: 10,
-                reason: aeris_application::ResnapshotReason::QueueOverflow,
+                reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
             })
             .expect("recovery queues under generation seven");
         assert_eq!(
@@ -2434,7 +2556,7 @@ mod tests {
 
         let current = ReplayRecoveryCommand {
             request_id: 11,
-            reason: aeris_application::ResnapshotReason::QueueOverflow,
+            reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
         };
         assert_eq!(
             selection_commands::fence_recovery_command(&record.endpoint, Some(8), current)
@@ -3207,7 +3329,7 @@ mod tests {
             worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
         record.endpoint.pending_recovery = Some(ReplayRecoveryCommand {
             request_id: 9,
-            reason: aeris_application::ResnapshotReason::QueueOverflow,
+            reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
         });
         let error = MarketDemandError {
             consumer_id: MarketConsumerId(NonZeroU64::new(41).expect("consumer validates")),

@@ -23,9 +23,9 @@ pub(crate) struct Input {
     state: Entity<InputState>,
     presentation: u8,
     fill: Option<Hsla>,
-    /// Field fill on hover and while focused.
-    hover_fill: Option<Hsla>,
     border_color: Option<Hsla>,
+    /// Stronger field border on hover when neither focused nor invalid.
+    hover_border_color: Option<Hsla>,
     focus_ring_color: Option<Hsla>,
     invalid_border_color: Option<Hsla>,
     invalid_ring_color: Option<Hsla>,
@@ -40,15 +40,14 @@ impl Input {
     const FOCUS_BORDERED: u8 = 1 << 2;
     const GROW: u8 = 1 << 3;
     const INVALID: u8 = 1 << 4;
-    const ROUNDED_FULL: u8 = 1 << 5;
 
     pub(crate) fn new(state: &Entity<InputState>) -> Self {
         Self {
             state: state.clone(),
             presentation: Self::APPEARANCE | Self::BORDERED | Self::FOCUS_BORDERED,
             fill: None,
-            hover_fill: None,
             border_color: None,
+            hover_border_color: None,
             focus_ring_color: None,
             invalid_border_color: None,
             invalid_ring_color: None,
@@ -62,8 +61,8 @@ impl Input {
     pub(crate) fn platform(mut self, theme: &AerisTheme) -> Self {
         let appearance = input_appearance(theme);
         self.fill = Some(gpui_color(appearance.fill));
-        self.hover_fill = Some(gpui_color(appearance.hover_fill));
         self.border_color = Some(gpui_color(appearance.border));
+        self.hover_border_color = Some(gpui_color(appearance.hover_border));
         self.focus_ring_color = Some(gpui_color(appearance.focus_ring));
         self.invalid_border_color = Some(gpui_color(appearance.invalid_border));
         self.invalid_ring_color = Some(gpui_color(appearance.invalid_ring));
@@ -97,12 +96,6 @@ impl Input {
 
     pub(crate) fn flex_1(mut self) -> Self {
         self.set_presentation(Self::GROW, true);
-        self
-    }
-
-    /// Uses the full pill corner radius (`RadiusToken::Full`).
-    pub(crate) fn rounded_full(mut self) -> Self {
-        self.set_presentation(Self::ROUNDED_FULL, true);
         self
     }
 
@@ -141,7 +134,9 @@ impl RenderOnce for Input {
             None
         };
         let fill = self.fill;
-        let hover_fill = self.hover_fill;
+        let hover_border = self
+            .hover_border_color
+            .filter(|_| !invalid && !focus_shown && self.has_presentation(Self::BORDERED));
         let muted_text_color = self.muted_text_color.unwrap_or_else(|| color.opacity(0.74));
 
         self.state.update(cx, |state, _| {
@@ -154,12 +149,7 @@ impl RenderOnce for Input {
             });
         });
 
-        let radius_token = if self.has_presentation(Self::ROUNDED_FULL) {
-            RadiusToken::Full
-        } else {
-            RadiusToken::Df
-        };
-        let rounded_full = self.has_presentation(Self::ROUNDED_FULL);
+        let radius_token = RadiusToken::Df;
 
         div()
             .h_full()
@@ -169,23 +159,16 @@ impl RenderOnce for Input {
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
             .when(self.has_presentation(Self::GROW), gpui::Styled::flex_1)
-            .when(
-                self.has_presentation(Self::APPEARANCE) && !rounded_full,
-                gpui::Styled::px_2,
-            )
-            .when(
-                self.has_presentation(Self::APPEARANCE) && rounded_full,
-                gpui::Styled::px_3,
-            )
+            .when(self.has_presentation(Self::APPEARANCE), gpui::Styled::px_2)
             .when_some(fill, gpui::Styled::bg)
-            .when_some(hover_fill, |element, hover_fill| {
-                element.hover(move |style| style.bg(hover_fill))
-            })
             .when(self.has_presentation(Self::BORDERED), |element| {
                 element
                     .border(self.border_width.unwrap_or(px(1.0)))
                     .rounded(px(f32::from(radius_token.logical_pixels())))
                     .border_color(border_color)
+                    .when_some(hover_border, |element, hover_border| {
+                        element.hover(move |style| style.border_color(hover_border))
+                    })
             })
             .when_some(ring, |element, (ring_color, width)| {
                 element.shadow(vec![
@@ -305,7 +288,7 @@ impl RenderOnce for TextArea {
         } else {
             appearance.border
         });
-        let hover_fill = gpui_color(appearance.hover_fill);
+        let hover_border = gpui_color(appearance.hover_border);
         let mut root = div()
             .w_full()
             .flex()
@@ -314,10 +297,12 @@ impl RenderOnce for TextArea {
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
             .bg(gpui_color(appearance.fill))
-            .hover(move |style| style.bg(hover_fill))
             .border(platform_border_width(&self.theme))
             .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-            .border_color(border);
+            .border_color(border)
+            .when(!focused, |element| {
+                element.hover(move |style| style.border_color(hover_border))
+            });
         if let Some(h) = self.height {
             root = root.h(h);
         } else {

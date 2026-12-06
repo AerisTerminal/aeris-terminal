@@ -20,7 +20,7 @@ use aeris_binance_market_adapter::{
 };
 use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDedupRing};
 use aeris_market_data::BarPeriod;
-use aeris_market_engine::{
+use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
 };
 use aeris_market_runtime::{
@@ -1111,8 +1111,8 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(16);
         let events = CryptoEventSender::new(tx, "binance");
         let sink = ProviderEventSink {
-            epoch: aeris_market_engine::fence::EpochSequence::<
-                aeris_market_engine::fence::ProviderTag,
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<
+                aeris_market_runtime::engine::fence::ProviderTag,
             >::default()
             .next(),
         };

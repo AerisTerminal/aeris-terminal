@@ -297,7 +297,7 @@ impl SignInGate {
         let instance_lock = self.instance_lock.take();
         cx.background_executor().spawn(async move {
             if let Some(started) = started {
-                stop_signed_in_owners(Some(&started.services.market), &started.context);
+                stop_signed_in_owners(Some(&started.services.market));
             }
             if let Err(error) =
                 retain_account_refresh_quiesce_for_exit(account_refresh, "desktop exit")
@@ -481,9 +481,8 @@ fn finish_signed_in_start(
             let SignedInRuntime {
                 configured,
                 services,
-                context,
             } = started;
-            let lifecycle = DesktopLifecycle::new(services, context, instance_lock);
+            let lifecycle = DesktopLifecycle::new(services, instance_lock);
             gate.borrow_mut().instance_lock = None;
             if let Err(error) = gate_window.update(cx, |_, window, _| window.remove_window()) {
                 diagnostic!("Aeris sign-in window could not close: {error}");

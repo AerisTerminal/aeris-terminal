@@ -614,7 +614,7 @@ impl Button {
         );
         if self.flags.has(ButtonFlags::ON_SECONDARY_SURFACE)
             && !self.flags.has(ButtonFlags::DANGER_ON_HOVER)
-            && matches!(self.variant, ButtonVariant::Ghost | ButtonVariant::Default)
+            && self.variant == ButtonVariant::Ghost
         {
             appearance.hover_fill = self.theme.colors.hover_bg_secondary;
             appearance.selected_fill = self.theme.colors.active_bg_secondary;

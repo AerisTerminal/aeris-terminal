@@ -74,14 +74,14 @@ pub(super) const fn engine_install_failure_stage(error: &EngineError) -> Failure
 
 pub(super) fn publish_ready(
     events: &mut ConsumerEvents,
-    publication: &aeris_market_engine::ConsumerPublication,
+    publication: &crate::engine::ConsumerPublication,
 ) {
     publish_state(events, publication, SeriesLoadState::Ready, None);
 }
 
 pub(super) fn publish_state(
     events: &mut ConsumerEvents,
-    publication: &aeris_market_engine::ConsumerPublication,
+    publication: &crate::engine::ConsumerPublication,
     state: SeriesLoadState,
     detail: Option<&str>,
 ) {
@@ -96,13 +96,13 @@ pub(super) fn publish_state(
 }
 
 pub(super) fn snapshot_message(
-    publication: &aeris_market_engine::ConsumerPublication,
+    publication: &crate::engine::ConsumerPublication,
 ) -> MarketRuntimeEvent {
     MarketRuntimeEvent::SeriesSnapshot(publication.clone())
 }
 
 pub(super) fn series_update_message(
-    publication: &aeris_market_engine::ConsumerSeriesUpdate,
+    publication: &crate::engine::ConsumerSeriesUpdate,
 ) -> MarketRuntimeEvent {
     MarketRuntimeEvent::SeriesUpdate(publication.clone())
 }
@@ -191,13 +191,13 @@ pub(super) fn order_book_snapshot(
     })
 }
 
-fn demands_order_levels(demand: &aeris_market_engine::ConsumerDemand) -> bool {
+fn demands_order_levels(demand: &crate::engine::ConsumerDemand) -> bool {
     demand
         .streams
         .is_some_and(|streams| streams.contains(crate::MarketStream::OrderLevels))
 }
 
-fn demands_order_book(demand: &aeris_market_engine::ConsumerDemand) -> bool {
+fn demands_order_book(demand: &crate::engine::ConsumerDemand) -> bool {
     demand.streams.is_some_and(|streams| {
         streams.contains(crate::MarketStream::Quotes)
             || streams.contains(crate::MarketStream::Depth)
@@ -682,7 +682,7 @@ impl Coordinator<'_> {
 
     pub(super) fn publish_current_snapshot(
         &mut self,
-        publication: &aeris_market_engine::ConsumerPublication,
+        publication: &crate::engine::ConsumerPublication,
     ) {
         let state =
             self.canonical_series_load_state(publication.consumer_id, &publication.snapshot.series);
@@ -809,7 +809,7 @@ impl Coordinator<'_> {
                 };
                 batch.push((
                     consumer_id.0.get(),
-                    aeris_market_engine::fence::Fenced {
+                    crate::engine::fence::Fenced {
                         epoch,
                         value: event,
                     },
@@ -846,7 +846,7 @@ impl Coordinator<'_> {
                     .selection_generation()
                     .is_none_or(|generation| current == Some(generation))
                 {
-                    return Some(aeris_market_engine::fence::Fenced {
+                    return Some(crate::engine::fence::Fenced {
                         epoch,
                         value: event,
                     });
@@ -862,7 +862,7 @@ impl Coordinator<'_> {
         series: &BarSeriesKey,
         provider_generation: ProviderGeneration,
         waiter: &DemandWaiter,
-        publication: &aeris_market_engine::ConsumerPublication,
+        publication: &crate::engine::ConsumerPublication,
     ) -> Result<(), String> {
         let needs_covering_repair =
             self.prepare_cached_demand(series, provider_generation, &publication.snapshot)?;

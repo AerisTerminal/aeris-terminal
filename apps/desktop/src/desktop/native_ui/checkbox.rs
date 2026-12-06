@@ -27,6 +27,7 @@ struct CheckboxInk {
     fill: ThemeColor,
     border: ThemeColor,
     hover_fill: Option<ThemeColor>,
+    hover_border: Option<ThemeColor>,
     tick: Option<ThemeColor>,
     label: ThemeColor,
 }
@@ -38,6 +39,7 @@ fn checkbox_ink(theme: &AerisTheme, checked: bool, disabled: bool) -> CheckboxIn
             fill: colors.accent,
             border: colors.accent,
             hover_fill: Some(colors.accent_hover),
+            hover_border: Some(colors.accent_hover),
             tick: Some(colors.text_inverse),
             label: colors.text_default,
         },
@@ -45,13 +47,15 @@ fn checkbox_ink(theme: &AerisTheme, checked: bool, disabled: bool) -> CheckboxIn
             fill: colors.accent_disabled,
             border: colors.accent_disabled,
             hover_fill: None,
+            hover_border: None,
             tick: Some(colors.accent_disabled_foreground),
             label: colors.text_tertiary,
         },
         (false, false) => CheckboxInk {
             fill: colors.surface_primary,
             border: colors.border_primary,
-            hover_fill: Some(colors.hover_bg),
+            hover_fill: Some(colors.hover_bg_subtle),
+            hover_border: Some(colors.border_primary_hover),
             tick: None,
             label: colors.text_default,
         },
@@ -59,6 +63,7 @@ fn checkbox_ink(theme: &AerisTheme, checked: bool, disabled: bool) -> CheckboxIn
             fill: colors.disabled_bg,
             border: colors.border_secondary,
             hover_fill: None,
+            hover_border: None,
             tick: None,
             label: colors.text_tertiary,
         },
@@ -147,8 +152,13 @@ impl RenderOnce for CheckboxRow {
             .border_color(gpui_color(ink.border))
             .bg(gpui_color(ink.fill))
             .when_some(ink.hover_fill, |check_box, hover_fill| {
+                let hover_border = ink.hover_border;
                 check_box.group_hover(CHECKBOX_GROUP, move |style| {
-                    style.bg(gpui_color(hover_fill))
+                    let style = style.bg(gpui_color(hover_fill));
+                    match hover_border {
+                        Some(border) => style.border_color(gpui_color(border)),
+                        None => style,
+                    }
                 })
             })
             .children(ink.tick.map(|tick| {
@@ -222,7 +232,8 @@ mod tests {
 
         let unchecked = checkbox_ink(&theme, false, false);
         assert_eq!(unchecked.tick, None);
-        assert_eq!(unchecked.hover_fill, Some(colors.hover_bg));
+        assert_eq!(unchecked.hover_fill, Some(colors.hover_bg_subtle));
+        assert_eq!(unchecked.hover_border, Some(colors.border_primary_hover));
 
         for checked in [true, false] {
             let disabled = checkbox_ink(&theme, checked, true);

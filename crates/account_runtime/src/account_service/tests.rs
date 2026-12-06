@@ -10,7 +10,7 @@ use super::{
     reconcile_profile_photo, signed_in_view,
 };
 use crate::{AccountDetail, AccountSessionState, AccountView, ProfilePhoto, ProfilePhotoStatus};
-use aeris_account::AccountId;
+use crate::model::AccountId;
 use aeris_platform_runtime::CredentialVault;
 use std::{
     collections::HashMap,
@@ -947,14 +947,14 @@ fn login_cancelled_during_its_vault_commit_leaves_nothing_restorable() {
 fn profile_cache_beyond_the_vault_limit_is_rejected_before_the_vault() {
     let vault = MemoryVault::default();
     let bounded = AccountProfile {
-        display_name: "n".repeat(aeris_account::MAXIMUM_PROFILE_NAME_BYTES),
-        email: "e".repeat(aeris_account::MAXIMUM_PROFILE_EMAIL_BYTES),
+        display_name: "n".repeat(crate::model::MAXIMUM_PROFILE_NAME_BYTES),
+        email: "e".repeat(crate::model::MAXIMUM_PROFILE_EMAIL_BYTES),
         photo_url: "https://auth.example.test/photo/ada.png".to_string(),
     };
     super::store_profile_material(&vault, &account("acct_01"), &bounded)
         .expect("a profile with maximum name and email fits the vault");
     let oversized = AccountProfile {
-        photo_url: "p".repeat(aeris_account::MAXIMUM_PROFILE_PHOTO_URL_BYTES),
+        photo_url: "p".repeat(crate::model::MAXIMUM_PROFILE_PHOTO_URL_BYTES),
         ..bounded
     };
     assert!(super::store_profile_material(&vault, &account("acct_01"), &oversized).is_err());
@@ -1653,11 +1653,11 @@ fn complete_with_tokens_omits_oversized_photo_url_from_vault_cache_instead_of_fa
     let vault = MemoryVault::default();
     service.begin_login(21).expect("login starts");
     let mut long_profile = profile("ada", "ada@example.test");
-    long_profile.display_name = "a".repeat(aeris_account::MAXIMUM_PROFILE_NAME_BYTES);
-    long_profile.email = "e".repeat(aeris_account::MAXIMUM_PROFILE_EMAIL_BYTES);
+    long_profile.display_name = "a".repeat(crate::model::MAXIMUM_PROFILE_NAME_BYTES);
+    long_profile.email = "e".repeat(crate::model::MAXIMUM_PROFILE_EMAIL_BYTES);
     long_profile.photo_url = format!(
         "https://cdn.example.test/{}",
-        "p".repeat(aeris_account::MAXIMUM_PROFILE_PHOTO_URL_BYTES - 25)
+        "p".repeat(crate::model::MAXIMUM_PROFILE_PHOTO_URL_BYTES - 25)
     );
     assert!(service.complete_with_tokens(
         21,

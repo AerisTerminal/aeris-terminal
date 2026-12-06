@@ -5,7 +5,7 @@ use crate::market_service::{
     HistoryRequest, ProviderDemand,
     provider_session::{ProviderEventSink, ProviderSession, ProviderSessionError},
 };
-use aeris_market_engine::{
+use crate::engine::{
     MarketStream, StreamRequirements,
     fence::{Epoch, ProviderTag},
 };
@@ -152,10 +152,10 @@ fn cme_day_bar_rolls_at_chicago_session_boundary_on_both_sides_of_dst() {
         assert!(
             updates.iter().any(|update| update.bar.exchange_timestamp_unix_nanos
                 == utc_minute(open) * 60_000_000_000
-                && update.operation == aeris_market_engine::SeriesTailOperation::Revise)
+                && update.operation == crate::engine::SeriesTailOperation::Revise)
                 && updates.iter().any(|update| update.bar.exchange_timestamp_unix_nanos
                     == utc_minute(next_open) * 60_000_000_000
-                    && update.operation == aeris_market_engine::SeriesTailOperation::Append),
+                    && update.operation == crate::engine::SeriesTailOperation::Append),
             "{open}: published prior bar must give way to the next 17:00 CT session bar: {events:?}"
         );
     }
@@ -229,7 +229,7 @@ fn scripted_hyperliquid_coordinator(
     transcript: &Arc<Mutex<DemandTranscript>>,
 ) -> (
     Coordinator<'static>,
-    mpsc::SyncSender<aeris_market_engine::fence::Fenced<ProviderTag, crate::hyperliquid_realtime::HyperliquidRealtimeEvent>>,
+    mpsc::SyncSender<crate::engine::fence::Fenced<ProviderTag, crate::hyperliquid_realtime::HyperliquidRealtimeEvent>>,
 ) {
     use crate::market_service::reconnect::ReconnectPolicy;
     let (history, _history_receiver) = mpsc::sync_channel(8);
@@ -341,7 +341,7 @@ fn hyperliquid_coordinator_retries_at_bounded_jittered_deadlines() {
             HyperliquidRealtimeEvent::Connected(wire),
             HyperliquidRealtimeEvent::Disconnected(wire),
         ] {
-            events.send(aeris_market_engine::fence::Fenced { epoch, value: event })
+            events.send(crate::engine::fence::Fenced { epoch, value: event })
                 .expect("provider event");
         }
         turn(&mut coordinator);

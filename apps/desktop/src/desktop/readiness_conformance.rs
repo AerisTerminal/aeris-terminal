@@ -9,7 +9,7 @@
 
 use crate::desktop::frame_poll_gate::FramePollGate;
 
-use aeris_application::{
+use aeris_chart_integration::feed::{
     EmbeddedReplaySource, LoadEmbeddedReplay, MarketBarClientModel, MarketBarModelOutcome,
     ReplayStreamUpdate, ResnapshotReason,
 };

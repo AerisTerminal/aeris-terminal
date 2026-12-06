@@ -19,7 +19,7 @@ use crate::{
     NORMALIZED_QUANTITY_SCALE, hyperliquid_interval_for_period,
 };
 use aeris_market_data::{BarPeriod, BarSeriesKey};
-use aeris_provider_history::HistoryRange;
+use aeris_provider_spi::HistoryRange;
 use aeris_provider_spi::{
     FormingBar, HistoryFetchWindow, HistoryInstrument, ProviderHistorySnapshot,
 };

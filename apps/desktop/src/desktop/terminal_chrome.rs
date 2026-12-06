@@ -711,12 +711,9 @@ pub(super) const PANEL_SIDEBAR_WIDTH: f32 = 36.0;
 
 /// What the panel sidebar shows for the active workspace surface.
 #[derive(Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
 pub(super) struct PanelSidebarState {
     pub(super) side_panels: SidePanelVisibility,
-    pub(super) context_visible: bool,
     pub(super) study_editor_open: bool,
-    pub(super) assistant_open: bool,
     /// Order book, order entry and Time & Sales need a selected market.
     pub(super) market_selected: bool,
     /// Announcements the notifications bell marks as unread.
@@ -727,14 +724,11 @@ impl PanelSidebarState {
     pub(super) fn of(
         surface: &WorkspaceSurface,
         study_editor_open: bool,
-        assistant_open: bool,
         unread_notifications: usize,
     ) -> Self {
         Self {
             side_panels: surface.chrome.side_panels(),
-            context_visible: surface.context_panel.is_visible(),
             study_editor_open,
-            assistant_open,
             market_selected: surface.has_market_selection(),
             unread_notifications,
         }
@@ -760,38 +754,6 @@ pub(super) fn panel_sidebar(
             state.side_panels.contains(panel),
         )
     };
-    let context_command = aeris_desktop::command_registry::command(
-        aeris_desktop::command_registry::CommandId::ToggleContext,
-    );
-    let context = sidebar_toggle(
-        &PanelToggleState {
-            id: "context_panel_toggle",
-            icon: HugeIcon::Info,
-            enabled: true,
-            selected: state.context_visible,
-            tooltip: tr!(context_command.title),
-            toggle: WorkspaceSurface::toggle_context_panel,
-        },
-        theme,
-        app.clone(),
-    );
-    let assistant_terminal = terminal.clone();
-    let assistant_toggle = Button::new("assistant_rail_toggle", theme)
-        .variant(ButtonVariant::Ghost)
-        .button_size(ButtonSize::Default)
-        .leading(assistant_glyph(px(20.0)))
-        .aria_label("Aeris AI Assistant")
-        .tooltip(
-            TooltipSpec::new("Aeris AI Assistant", theme)
-                .show_delay(TOOLTIP_OPEN_DELAY)
-                .placement(TooltipPlacement::Left),
-        )
-        .selected(state.assistant_open)
-        .on_click(move |_, window, cx| {
-            assistant_terminal.update(cx, |terminal, terminal_cx| {
-                terminal.toggle_assistant_panel(window, terminal_cx);
-            });
-        });
     let editor_terminal = terminal.clone();
     let study_editor_toggle = Button::new("study_editor_rail_toggle", theme)
         .variant(ButtonVariant::Ghost)
@@ -825,11 +787,7 @@ pub(super) fn panel_sidebar(
         .child(side_panel(SidePanel::OrderBook))
         .child(side_panel(SidePanel::OrderEntry))
         .child(side_panel(SidePanel::TimeSales))
-        .child(context)
         .child(div().flex_1())
-        .when(super::assistant_panel::ASSISTANT_FEATURE_ENABLED, |rail| {
-            rail.child(assistant_toggle)
-        })
         .child(study_editor_toggle)
         .child(notifications_bell(
             terminal,
@@ -1303,13 +1261,6 @@ pub(super) fn colored_svg_element(
             .flex_none()
             .object_fit(ObjectFit::Fill)
             .into_any_element(),
-    }
-}
-
-pub(super) fn assistant_glyph(size: Pixels) -> impl IntoElement {
-    ColoredSvgMark {
-        path: HugeIcon::Assistant.path(),
-        size,
     }
 }
 

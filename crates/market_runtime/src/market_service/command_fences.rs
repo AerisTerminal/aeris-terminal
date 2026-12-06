@@ -1,7 +1,7 @@
 //! Bounded command-response identity for one consumer and provider.
 
 use super::ConsumerId;
-use aeris_market_engine::fence::{CommandTag, Epoch, EpochSequence};
+use crate::engine::fence::{CommandTag, Epoch, EpochSequence};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},

@@ -236,9 +236,18 @@ fn an_intraday_maximum_drawdown_peak_persists_and_its_lock_outlasts_the_session(
     quote_at(&service, &feed, &clock, "2026-10-16T12:00:03Z", 3, 10_300);
     assert_eq!(equity_peak(&service), Some(money(5_015_000)));
     let raised = meter(&service);
-    assert_eq!(raised.maximum_drawdown_peak, Some(money(5_015_000)));
-    assert_eq!(raised.maximum_drawdown_floor, Some(money(4_995_000)));
-    assert_eq!(raised.maximum_drawdown_remaining, Some(money(20_000)));
+    assert_eq!(
+        raised.maximum_drawdown.map(|m| m.peak),
+        Some(money(5_015_000))
+    );
+    assert_eq!(
+        raised.maximum_drawdown.map(|m| m.floor),
+        Some(money(4_995_000))
+    );
+    assert_eq!(
+        raised.maximum_drawdown.map(|m| m.remaining),
+        Some(money(20_000))
+    );
 
     quote_at(&service, &feed, &clock, "2026-10-16T12:00:04Z", 4, 9_950);
     assert!(
@@ -273,7 +282,7 @@ fn an_intraday_maximum_drawdown_peak_persists_and_its_lock_outlasts_the_session(
     let locked = restarted.snapshot().expect("locked snapshot");
     assert_eq!(locked.risk_locks[0].reason, "maximum drawdown reached");
     assert_eq!(
-        locked.risk_meters[0].maximum_drawdown_remaining,
+        locked.risk_meters[0].maximum_drawdown.map(|m| m.remaining),
         Some(money(0))
     );
 
@@ -322,7 +331,7 @@ fn an_end_of_day_maximum_drawdown_moves_only_at_rollovers_and_stops_trailing() {
         ))
         .expect("profile registers");
     assert_eq!(
-        meter(&service).maximum_drawdown_floor,
+        meter(&service).maximum_drawdown.map(|m| m.floor),
         Some(money(4_980_000))
     );
     buy_one_at_one_hundred(&service, &feed, &clock);
@@ -344,7 +353,7 @@ fn an_end_of_day_maximum_drawdown_moves_only_at_rollovers_and_stops_trailing() {
         "the rollover raises the peak to the boundary equity"
     );
     assert_eq!(
-        meter(&service).maximum_drawdown_floor,
+        meter(&service).maximum_drawdown.map(|m| m.floor),
         Some(money(4_995_000))
     );
 
@@ -356,9 +365,12 @@ fn an_end_of_day_maximum_drawdown_moves_only_at_rollovers_and_stops_trailing() {
         rollover_wall_nanos("2026-10-18T00:00:01Z"),
     );
     let stopped = meter(&service);
-    assert_eq!(stopped.maximum_drawdown_peak, Some(money(5_025_000)));
     assert_eq!(
-        stopped.maximum_drawdown_floor,
+        stopped.maximum_drawdown.map(|m| m.peak),
+        Some(money(5_025_000))
+    );
+    assert_eq!(
+        stopped.maximum_drawdown.map(|m| m.floor),
         Some(money(5_000_000)),
         "the floor stops trailing at the starting balance instead of $50,050.00"
     );

@@ -34,14 +34,14 @@ use aeris_market_data::{
     OrderLevelApplyOutcome, OrderLevelBook, OrderLevelEvent, OrderLevelInterruption,
     OrderLevelState, TopOfBookQuote, merge_live_candle,
 };
-use aeris_market_engine::{
+use crate::engine::{
     ClientId, ConsumerId, ConsumerIdentity, ConsumerResourceClass, EngineError, GenerationId,
     InstrumentStreamKey, LeaseOwner, MarketDataLeaseId, MarketEngine, MarketEngineConfig,
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, ProviderConfig,
     ProviderGeneration, ProviderHealth, ProviderRequest, SeriesSnapshot, SeriesTailOperation,
     StreamRequirements, Viewport, WorkspaceId,
 };
-use aeris_provider_history::HistoryRange;
+use aeris_provider_spi::HistoryRange;
 
 mod alerts;
 pub mod descriptors;
@@ -628,7 +628,7 @@ impl HistoryRequest {
 
 #[cfg(test)]
 fn fixture_history_ticket(series: &BarSeriesKey) -> history::tracker::HistoryTicket {
-    use aeris_market_engine::fence::{DemandTag, EpochSequence, ProviderTag};
+    use crate::engine::fence::{DemandTag, EpochSequence, ProviderTag};
     history::tracker::HistoryTicket {
         series: series.clone(),
         provider: EpochSequence::<ProviderTag>::default().next(),

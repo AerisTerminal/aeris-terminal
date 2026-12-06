@@ -21,8 +21,6 @@ pub(super) enum AppSource {
     Summaries,
     /// The market-screener worker.
     Screener,
-    /// The Workflows page's market-search worker.
-    WorkflowMarkets,
     /// The trading subscription published a newer working set.
     Trading,
     /// Trading requests completed, and their outcomes become notices.
@@ -108,12 +106,6 @@ impl DirtySet {
     pub(super) fn pane_wake(self: &Arc<Self>, pane: u64) -> Arc<dyn Fn() + Send + Sync> {
         let set = Arc::clone(self);
         Arc::new(move || set.mark_pane(pane))
-    }
-
-    /// A producer callback that marks every pane.
-    pub(super) fn all_panes_wake(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
-        let set = Arc::clone(self);
-        Arc::new(move || set.mark_all_panes())
     }
 
     #[cfg(test)]
@@ -273,16 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn a_shared_producer_marks_every_pane() {
-        let mut frames = FrameScheduler::default();
-        (frames.dirty().all_panes_wake())();
-        let work = frames.begin_frame();
-        assert!(work.includes_pane(1));
-        assert!(work.includes_pane(64));
-        assert!(!work.contains(AppSource::Account));
-    }
-
-    #[test]
     fn a_burst_of_marks_requests_one_frame_until_it_runs() {
         let mut frames = FrameScheduler::default();
         assert!(frames.try_request_frame());
@@ -316,7 +298,6 @@ mod tests {
         for source in [
             AppSource::Summaries,
             AppSource::Screener,
-            AppSource::WorkflowMarkets,
             AppSource::Trading,
             AppSource::Notices,
             AppSource::PersistenceReceipts,

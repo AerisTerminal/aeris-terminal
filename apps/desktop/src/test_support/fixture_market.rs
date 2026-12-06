@@ -1,6 +1,6 @@
 //! Disconnected replay source for desktop tests and explicit diagnostics.
 
-use aeris_application::{
+use aeris_chart_integration::feed::{
     EmbeddedReplaySource, LoadEmbeddedReplay, MarketBarClientModel, MarketBarModelOutcome,
     ReplayStreamUpdate,
 };

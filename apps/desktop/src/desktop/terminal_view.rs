@@ -75,65 +75,6 @@ fn active_header_state(
     }
 }
 
-fn due_economic_event_triggers(
-    snapshot: &ContextSnapshot,
-    maximum_lead_seconds: u32,
-    observed_unix_nanos: i64,
-    prior_dispatches: &BTreeMap<String, i64>,
-    redispatch_interval_nanos: i64,
-    event_grace_nanos: i64,
-    limit: usize,
-) -> Vec<(String, aeris_trading_runtime::EconomicEventRiskTrigger)> {
-    let lead_nanos = i64::from(maximum_lead_seconds).saturating_mul(1_000_000_000);
-    snapshot
-        .economic_events
-        .iter()
-        .take(128)
-        .filter_map(|event| {
-            let scheduled = event.scheduled_unix_seconds.checked_mul(1_000_000_000)?;
-            if observed_unix_nanos < scheduled.saturating_sub(lead_nanos)
-                || observed_unix_nanos > scheduled.saturating_add(event_grace_nanos)
-            {
-                return None;
-            }
-            let key = format!("{}:{scheduled}", event.id);
-            if prior_dispatches.get(&key).is_some_and(|last| {
-                observed_unix_nanos.saturating_sub(*last) < redispatch_interval_nanos
-            }) {
-                return None;
-            }
-            let importance = match event.importance {
-                aeris_context_runtime::EventImportance::Low => {
-                    aeris_trading_runtime::EconomicEventRiskImportance::Low
-                }
-                aeris_context_runtime::EventImportance::Medium => {
-                    aeris_trading_runtime::EconomicEventRiskImportance::Medium
-                }
-                aeris_context_runtime::EventImportance::High => {
-                    aeris_trading_runtime::EconomicEventRiskImportance::High
-                }
-            };
-            let source_release_unix_nanos = event
-                .provenance
-                .release_unix_seconds
-                .checked_mul(1_000_000_000)?;
-            Some((
-                key,
-                aeris_trading_runtime::EconomicEventRiskTrigger {
-                    event_id: event.id.clone(),
-                    title: event.title.clone(),
-                    source: event.provenance.source.label().to_string(),
-                    importance,
-                    scheduled_unix_nanos: scheduled,
-                    source_release_unix_nanos,
-                    observed_unix_nanos,
-                },
-            ))
-        })
-        .take(limit)
-        .collect()
-}
-
 impl TerminalApp {
     fn refresh_broker_connections(
         &mut self,
@@ -181,7 +122,6 @@ impl TerminalApp {
         let surface = self.active_surface();
         match command {
             CommandId::OpenPalette => self.open_command_palette(&OpenCommandPalette, window, cx),
-            CommandId::ToggleContext => surface.update(cx, WorkspaceSurface::toggle_context_panel),
             CommandId::ToggleOrderBook => surface.update(cx, WorkspaceSurface::toggle_order_book),
             CommandId::ToggleOrderEntry => surface.update(cx, WorkspaceSurface::toggle_order_entry),
             CommandId::ToggleTimeSales => surface.update(cx, WorkspaceSurface::toggle_time_sales),
@@ -325,85 +265,6 @@ impl TerminalApp {
         self.close_command_palette(window, cx);
     }
 
-    fn dispatch_due_economic_event_rules(&mut self, cx: &mut Context<Self>) {
-        const CHECK_INTERVAL: Duration = Duration::from_secs(5);
-        const REDISPATCH_INTERVAL_NANOS: i64 = 15_000_000_000;
-        const EVENT_GRACE_NANOS: i64 = 15 * 60 * 1_000_000_000;
-        const MAXIMUM_EVENTS_PER_CHECK: usize = 16;
-        if !self
-            .services
-            .event_risk_mut()
-            .claim_check(Instant::now(), CHECK_INTERVAL)
-        {
-            return;
-        }
-        let surface = self.active_surface();
-        let (snapshot, maximum_lead_seconds) = {
-            let surface = surface.read(cx);
-            let maximum_lead_seconds = self
-                .services
-                .trading_store()
-                .read(cx)
-                .current()
-                .and_then(|set| {
-                    set.risk_profiles
-                        .iter()
-                        .filter(|profile| profile.enabled)
-                        .filter_map(|profile| profile.economic_event_rule)
-                        .map(|rule| rule.lead_seconds)
-                        .max()
-                })
-                .unwrap_or(0);
-            (
-                Arc::clone(surface.context_panel.snapshot()),
-                maximum_lead_seconds,
-            )
-        };
-        if maximum_lead_seconds == 0 {
-            return;
-        }
-        let observed_unix_nanos = self.lifecycle.clock().wall_unix_nanos();
-        self.services
-            .event_risk_mut()
-            .expire(observed_unix_nanos, EVENT_GRACE_NANOS);
-        let due = due_economic_event_triggers(
-            &snapshot,
-            maximum_lead_seconds,
-            observed_unix_nanos,
-            self.services.event_risk().dispatched(),
-            REDISPATCH_INTERVAL_NANOS,
-            EVENT_GRACE_NANOS,
-            MAXIMUM_EVENTS_PER_CHECK,
-        );
-        let service = self.lifecycle.trading().clone();
-        for (key, _) in &due {
-            self.services
-                .event_risk_mut()
-                .record(key.clone(), observed_unix_nanos);
-        }
-        if due.is_empty() {
-            return;
-        }
-        let dispatch = cx.background_executor().spawn(async move {
-            for (_, event) in due {
-                service.apply_economic_event_risk(event)?;
-            }
-            Ok::<_, String>(())
-        });
-        cx.spawn(async move |_, cx| {
-            let result = dispatch.await;
-            surface.update(cx, |surface, surface_cx| {
-                surface.context_panel.set_risk_message(
-                    result
-                        .err()
-                        .map(|error| tr!(panels::CONTEXT_ACTION_UNAVAILABLE, error = error)),
-                );
-                surface_cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn absorb_render_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.absorb_pane_activate_requests(cx);
         self.absorb_watchlist_requests(cx);
@@ -425,7 +286,6 @@ impl TerminalApp {
         self.synchronize_linked_charts(cx);
         self.sync_layout_drawings(cx);
         self.sync_drawing_context_toolbar(cx);
-        self.dispatch_due_economic_event_rules(cx);
         self.sync_market_summaries(cx);
         if self.study_editor.is_some() {
             self.sync_strategy_tester_charts(true, cx);
@@ -562,7 +422,6 @@ impl TerminalApp {
             WorkspaceMarketArea {
                 terminal,
                 trading_store: self.services.trading_store(),
-                workflows: &self.pages.workflows,
                 workspace: self.tabs.active(),
                 active_surface: active,
                 expanded_drawing_toolbar: self
@@ -576,7 +435,6 @@ impl TerminalApp {
                         drawings: self.chrome.preferences().drawings,
                     }),
                 study_editor: self.study_editor.as_ref(),
-                assistant: &self.assistant,
                 watchlist,
                 toaster: self.notices.toaster(),
                 unread_notifications: self.unread_notifications(),
@@ -630,9 +488,6 @@ impl Render for TerminalApp {
             }
             market_screener::AppView::Screener => {
                 self.rendered_screener_page(&terminal, window, cx)
-            }
-            market_screener::AppView::Workflows => {
-                self.rendered_workflows_page(&terminal, window, cx)
             }
         };
         let execution_glow = self
@@ -734,37 +589,6 @@ impl TerminalApp {
                     &self.theme,
                 )
             }))
-            .children(fullscreen_hint_layer(
-                self.window.fullscreen_hint(),
-                &self.theme,
-            ))
-            .children(frameless_reveal_zone)
-            .children(self.platform_menu_overlay(terminal, window.viewport_size(), cx))
-            .children(self.app_navigation_overlay(terminal, window.viewport_size()))
-            .children(self.keyboard_shortcuts_layer(terminal))
-            .children(self.market_recording_layer(terminal, cx))
-            .children(self.rendered_command_palette(terminal, cx))
-            .children(self.trading_confirmation_layer(terminal))
-            .children(self.layouts_dialog_layer(terminal, cx))
-    }
-
-    /// The Workflows page under the title bar. Only shell-level overlays apply on this page.
-    fn rendered_workflows_page(&self, terminal: &Entity<Self>, window: &Window, cx: &App) -> Div {
-        let placement = title_bar_placement(
-            window.is_fullscreen(),
-            self.chrome.preferences().window_frame,
-        );
-        let (title_bar, frameless_reveal_zone) =
-            self.rendered_title_bars(terminal, window, placement, Instant::now(), cx);
-        let store = self.services.trading_store().read(cx);
-        self.page_root()
-            .children(title_bar)
-            .child(workflow_canvas::workflows_page(
-                terminal,
-                &self.pages.workflows,
-                store.current(),
-                &self.theme,
-            ))
             .children(fullscreen_hint_layer(
                 self.window.fullscreen_hint(),
                 &self.theme,
@@ -1943,7 +1767,7 @@ mod tests {
     fn a_tab_on_another_page_names_that_page_without_a_change() {
         use super::super::market_screener::AppView;
         let theme = AerisTheme::dark();
-        for page in [AppView::Workflows, AppView::Screener] {
+        for page in [AppView::Screener] {
             let (label, aria_label, _, change) = workspace_tab_page_content(page, true, &theme);
             assert_eq!(label, page.label());
             assert_eq!(

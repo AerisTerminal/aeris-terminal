@@ -5,7 +5,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use aeris_account::MAXIMUM_PROFILE_PHOTO_URL_BYTES;
+use crate::model::MAXIMUM_PROFILE_PHOTO_URL_BYTES;
 
 use crate::ProfilePhoto;
 
@@ -57,7 +57,7 @@ fn fetch_profile_photo(agent: &ureq::Agent, url: &str) -> Result<ProfilePhoto, S
 #[cfg(test)]
 mod tests {
     use super::{https_photo_fetcher, is_fetchable_photo_url};
-    use aeris_account::MAXIMUM_PROFILE_PHOTO_URL_BYTES;
+    use crate::model::MAXIMUM_PROFILE_PHOTO_URL_BYTES;
     use std::{io::ErrorKind, net::TcpListener};
 
     #[test]

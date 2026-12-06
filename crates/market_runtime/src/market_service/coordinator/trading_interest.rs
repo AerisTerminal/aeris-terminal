@@ -49,7 +49,7 @@ impl Coordinator<'_> {
             .collect::<BTreeSet<_>>();
         self.engine
             .set_instrument_leases(
-                aeris_market_engine::LeaseOwner::Trading,
+                crate::engine::LeaseOwner::Trading,
                 keys,
                 StreamRequirements::NONE.with(MarketStream::Quotes),
             )

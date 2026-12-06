@@ -1,5 +1,5 @@
 use super::{StudyInstanceId, StudyOutputId};
-use aeris_market_engine::EngineError;
+use crate::engine::EngineError;
 use std::{error::Error, fmt};
 
 /// Validation or bounded-runtime failure.

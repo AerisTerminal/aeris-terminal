@@ -427,12 +427,10 @@ pub(super) fn workspace_pane_element(
 pub(super) struct WorkspaceMarketArea<'a> {
     pub(super) terminal: &'a Entity<TerminalApp>,
     pub(super) trading_store: &'a Entity<trading_store::TradingStore>,
-    pub(super) workflows: &'a super::workflows_page::WorkflowsPage,
     pub(super) workspace: &'a WorkspaceTab,
     pub(super) active_surface: &'a Entity<WorkspaceSurface>,
     pub(super) expanded_drawing_toolbar: Option<DrawingSidebar<'a>>,
     pub(super) study_editor: Option<&'a StudyEditorDialogState>,
-    pub(super) assistant: &'a super::assistant_panel::AssistantPanelState,
     pub(super) watchlist: WatchlistPanelState,
     pub(super) toaster: &'a Toaster,
     pub(super) unread_notifications: usize,
@@ -447,12 +445,10 @@ pub(super) fn workspace_market_area(
     let WorkspaceMarketArea {
         terminal,
         trading_store,
-        workflows,
         workspace,
         active_surface,
         expanded_drawing_toolbar,
         study_editor,
-        assistant,
         watchlist,
         toaster,
         unread_notifications,
@@ -489,7 +485,6 @@ pub(super) fn workspace_market_area(
             order_entry: TradingOrderControlsState {
                 app: active_surface,
                 terminal,
-                workflows,
                 frame: order_book_frame.as_deref(),
                 product: surface.product.as_ref(),
                 store,
@@ -522,13 +517,10 @@ pub(super) fn workspace_market_area(
         super::terminal_chrome::PanelSidebarState::of(
             surface,
             study_editor.is_some(),
-            assistant.open,
             unread_notifications,
         ),
         theme,
     );
-    let assistant_right = (super::assistant_panel::ASSISTANT_FEATURE_ENABLED && assistant.open)
-        .then(|| super::assistant_panel::assistant_docked_panel(terminal, assistant, theme));
     let symbol_timeframe = surface.study_editor_symbol_timeframe();
     let study_editor_bottom = study_editor
         .filter(|editor| editor.dock == StudyEditorDock::Bottom)
@@ -581,13 +573,10 @@ pub(super) fn workspace_market_area(
         });
     let below = [
         docked_replay_panel(active_surface, theme, cx),
-        workspace_context_panel(surface, active_surface, theme),
         study_editor_bottom,
     ];
-    let center =
-        workspace_center_column(grid, below, center_edges, terminal, active_surface, theme);
+    let center = workspace_center_column(grid, below, center_edges, terminal, theme);
     let editor_width_drag_terminal = terminal.clone();
-    let assistant_width_drag_terminal = terminal.clone();
     div()
         .relative()
         .flex()
@@ -604,20 +593,10 @@ pub(super) fn workspace_market_area(
                 terminal.set_study_editor_width(width, terminal_cx);
             });
         })
-        .on_drag_move::<super::assistant_panel::AssistantWidthDrag>(move |event, _, cx| {
-            let right = f32::from(event.bounds.right())
-                - super::terminal_chrome::PANEL_SIDEBAR_WIDTH
-                - PANEL_GAP;
-            let width = right - f32::from(event.event.position.x);
-            assistant_width_drag_terminal.update(cx, |terminal, terminal_cx| {
-                terminal.set_assistant_width(width, terminal_cx);
-            });
-        })
         .when(!study_editor_maximized, |el| {
             el.child(center).children(side_panel)
         })
         .children(study_editor_right)
-        .children(assistant_right)
         .child(panel_sidebar)
         .when_some(expanded_drawing_toolbar, |market, sidebar| {
             market.child(drawing_toolbar(
@@ -662,15 +641,14 @@ pub(super) fn workspace_cloud_toolchain_dialog(
     })
 }
 
-/// Chart grid plus the panels docked below it (bar replay, then market context). Its left
+/// Chart grid plus the panels docked below it (bar replay, study editor). Its left
 /// side faces a gap only beside the drawing toolbar, which it is then inset past; without
 /// the toolbar it meets the window's left edge.
 fn workspace_center_column(
     grid: impl IntoElement,
-    below: [Option<AnyElement>; 3],
+    below: [Option<AnyElement>; 2],
     edges: PanelEdges,
     terminal: &Entity<TerminalApp>,
-    active_surface: &Entity<WorkspaceSurface>,
     theme: &AerisTheme,
 ) -> Div {
     let grid = div().flex_1().min_w_0().min_h_0().child(grid);
@@ -683,10 +661,9 @@ fn workspace_center_column(
             .child(panel)
             .children(panel_corners(theme, edges))
     });
-    let context_drag_app = active_surface.clone();
     let editor_height_drag_terminal = terminal.clone();
     // The drawing toolbar overlays the left edge of the whole center column, so
-    // the chart grid and the context panel beneath it share one inset.
+    // the chart grid and any docked bottom panel share one inset.
     div()
         .h_full()
         .flex_1()
@@ -700,19 +677,9 @@ fn workspace_center_column(
         })
         .child(grid)
         .children(below)
-        .on_drag_move::<ContextPanelHeightDrag>(move |event, _, cx| {
-            let bottom = f32::from(event.bounds.bottom());
-            let available =
-                f32::from(event.bounds.size.height) - CONTEXT_PANEL_MINIMUM_CHART_HEIGHT;
-            let height = (bottom - f32::from(event.event.position.y)).min(available);
-            context_drag_app.update(cx, |surface, surface_cx| {
-                surface.set_context_panel_height(height, surface_cx);
-            });
-        })
         .on_drag_move::<StudyEditorHeightDrag>(move |event, _, cx| {
             let bottom = f32::from(event.bounds.bottom());
-            let available =
-                f32::from(event.bounds.size.height) - CONTEXT_PANEL_MINIMUM_CHART_HEIGHT;
+            let available = f32::from(event.bounds.size.height) - BOTTOM_PANEL_MINIMUM_CHART_HEIGHT;
             let height = (bottom - f32::from(event.event.position.y)).min(available);
             editor_height_drag_terminal.update(cx, |terminal, terminal_cx| {
                 terminal.set_study_editor_height(height, terminal_cx);
@@ -728,33 +695,6 @@ fn docked_replay_panel(
 ) -> Option<AnyElement> {
     super::recording_replay::recording_replay_panel(active_surface, theme, cx)
         .or_else(|| super::bar_replay::bar_replay_panel(active_surface, theme, cx))
-}
-
-fn workspace_context_panel(
-    surface: &WorkspaceSurface,
-    entity: &Entity<WorkspaceSurface>,
-    theme: &AerisTheme,
-) -> Option<AnyElement> {
-    let panel = &surface.context_panel;
-    panel.is_visible().then(|| {
-        context_panel(ContextPanelState {
-            app: entity.clone(),
-            height: panel.height(),
-            snapshot: panel.snapshot(),
-            tab: panel.tab(),
-            now_unix_seconds: surface
-                .lifecycle
-                .clock()
-                .wall_unix_nanos()
-                .div_euclid(1_000_000_000),
-            scroll: surface.scrolls.context.clone(),
-            credential_dialog: panel.credential_dialog(),
-            credential_message: panel.credential_message(),
-            risk_message: panel.risk_message(),
-            theme,
-        })
-        .into_any_element()
-    })
 }
 
 fn project_working_order_markers(
@@ -965,7 +905,6 @@ impl TerminalApp {
             self.request_history_page(cx);
         }
         self.post_trading_announcements(&announcements, &snapshot, cx);
-        self.observe_workflow_publication(cx);
         for workspace in self.tabs.iter() {
             for pane in &workspace.panes {
                 let state = pane.surface.read(cx);

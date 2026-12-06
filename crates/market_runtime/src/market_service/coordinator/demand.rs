@@ -17,7 +17,7 @@ impl Coordinator<'_> {
         let keys = replacement.active_keys()?;
         self.engine
             .set_instrument_leases(
-                aeris_market_engine::LeaseOwner::PriceAlerts,
+                crate::engine::LeaseOwner::PriceAlerts,
                 keys,
                 StreamRequirements::NONE
                     .with(MarketStream::Trades)
@@ -33,7 +33,7 @@ impl Coordinator<'_> {
     pub(in super::super) fn reconcile_price_alert_leases(&mut self) -> Result<(), String> {
         self.engine
             .set_instrument_leases(
-                aeris_market_engine::LeaseOwner::PriceAlerts,
+                crate::engine::LeaseOwner::PriceAlerts,
                 self.price_alerts.active_keys()?,
                 StreamRequirements::NONE
                     .with(MarketStream::Trades)
@@ -295,7 +295,7 @@ impl Coordinator<'_> {
     ) -> Result<
         (
             ProviderGeneration,
-            Option<aeris_market_engine::ConsumerPublication>,
+            Option<crate::engine::ConsumerPublication>,
         ),
         String,
     > {

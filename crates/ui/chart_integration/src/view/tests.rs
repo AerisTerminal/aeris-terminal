@@ -2,7 +2,7 @@
 
 use super::legend::{LegendControl, legend_control_element_id, legend_palette};
 use super::*;
-use aeris_application::{Provenanced, ReplayTailOperation, ReplayTailUpdate};
+use crate::feed::{Provenanced, ReplayTailOperation, ReplayTailUpdate};
 use aeris_charts_engine::ChartTheme;
 use aeris_charts_engine::{
     AppearanceColor, AxisTextMidpoint, ChartCursor, ChartKey, DrawingKind, DrawingModifiers,

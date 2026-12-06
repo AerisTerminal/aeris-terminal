@@ -5,7 +5,7 @@ use super::{
     StudyMarketInput, StudyMarketSeries, StudyOutputId, StudySceneState, StudySettingSpec,
     StudySettings,
 };
-use aeris_market_engine::SeriesView;
+use crate::engine::SeriesView;
 use std::{
     array,
     collections::BTreeMap,

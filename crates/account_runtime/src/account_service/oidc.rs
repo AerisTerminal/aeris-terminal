@@ -425,15 +425,15 @@ fn verified_tokens(
         profile: AccountProfile {
             display_name: clip_profile(
                 display_name.trim(),
-                aeris_account::MAXIMUM_PROFILE_NAME_BYTES,
+                crate::model::MAXIMUM_PROFILE_NAME_BYTES,
             ),
             email: clip_profile(
                 claims.email.trim(),
-                aeris_account::MAXIMUM_PROFILE_EMAIL_BYTES,
+                crate::model::MAXIMUM_PROFILE_EMAIL_BYTES,
             ),
             photo_url: clip_profile(
                 claims.picture.trim(),
-                aeris_account::MAXIMUM_PROFILE_PHOTO_URL_BYTES,
+                crate::model::MAXIMUM_PROFILE_PHOTO_URL_BYTES,
             ),
         },
         refresh,
@@ -533,7 +533,7 @@ fn validate_claims(
     if expected_nonce.is_some_and(|expected| claims.nonce != expected) {
         return Err(claim_failure());
     }
-    if claims.sub.trim().is_empty() || claims.sub.len() > aeris_account::MAXIMUM_ACCOUNT_ID_BYTES {
+    if claims.sub.trim().is_empty() || claims.sub.len() > crate::model::MAXIMUM_ACCOUNT_ID_BYTES {
         return Err(claim_failure());
     }
     Ok(())

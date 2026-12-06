@@ -71,7 +71,7 @@ jobs:
         run: rustup show
       - name: Measure market engine baseline
         run: |
-          cargo run -p aeris_market_engine --release --example market_data_performance --locked -- "$env:RUNNER_TEMP\market_data_performance.json"
+          cargo run -p aeris_market_runtime --release --example market_data_performance --locked -- "$env:RUNNER_TEMP\market_data_performance.json"
           Get-Content "$env:RUNNER_TEMP\market_data_performance.json"
       - name: Measure offline market coordinator baseline
         run: cargo run -p aeris_market_runtime --release --example coordinator_performance --locked

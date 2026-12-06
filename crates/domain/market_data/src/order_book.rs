@@ -1,7 +1,16 @@
 use crate::{
-    BookSide, DepthDelta, DepthLevel, DepthSnapshot, MarketDataValidationError, QuoteLevel,
+    BookSide, DepthDelta, DepthLevel, DepthSnapshot, EventMetadata, MarketDataValidationError,
+    QuoteLevel,
 };
 use std::{collections::BTreeMap, num::NonZeroUsize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GenerationCheck {
+    Unbound,
+    Stale,
+    Current,
+    Advances,
+}
 
 /// Recent real aggressor-side traded quantity accumulated at one price.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -222,6 +231,23 @@ impl OrderBook {
         self.asks.values().copied()
     }
 
+    fn classify_generation(&self, metadata: &EventMetadata) -> GenerationCheck {
+        let Some(current) = &self.identity else {
+            return GenerationCheck::Unbound;
+        };
+        if metadata.provider_id != current.0
+            || metadata.instrument_id != current.1
+            || metadata.entitlement_id != current.2
+            || metadata.session_generation < current.3
+        {
+            GenerationCheck::Stale
+        } else if metadata.session_generation > current.3 {
+            GenerationCheck::Advances
+        } else {
+            GenerationCheck::Current
+        }
+    }
+
     /// Installs a complete bounded snapshot, replacing all candidate state.
     ///
     /// # Errors
@@ -231,57 +257,33 @@ impl OrderBook {
         &mut self,
         snapshot: &DepthSnapshot,
     ) -> Result<OrderBookApplyOutcome, MarketDataValidationError> {
+        let gen_check = self.classify_generation(&snapshot.metadata);
+        match gen_check {
+            GenerationCheck::Stale => return Ok(OrderBookApplyOutcome::IgnoredStale),
+            GenerationCheck::Unbound => snapshot.metadata.validate()?,
+            GenerationCheck::Current
+                if snapshot.metadata.source_sequence < self.required_snapshot_watermark
+                    || snapshot.metadata.source_sequence <= self.source_watermark =>
+            {
+                return Ok(OrderBookApplyOutcome::IgnoredStale);
+            }
+            GenerationCheck::Current | GenerationCheck::Advances => {}
+        }
         let identity = (
             snapshot.metadata.provider_id.clone(),
             snapshot.metadata.instrument_id.clone(),
             snapshot.metadata.entitlement_id.clone(),
             snapshot.metadata.session_generation,
         );
-        if self.identity.is_none() {
-            snapshot.metadata.validate()?;
-        }
-        let mut advances_generation = false;
-        if let Some(current) = &self.identity {
-            if identity.0 != current.0 || identity.1 != current.1 || identity.2 != current.2 {
-                return Ok(OrderBookApplyOutcome::IgnoredStale);
-            }
-            if snapshot.metadata.session_generation < current.3 {
-                return Ok(OrderBookApplyOutcome::IgnoredStale);
-            }
-            if snapshot.metadata.session_generation > current.3 {
-                advances_generation = true;
-            }
-        }
-        if !advances_generation {
-            if self.identity.as_ref().is_some_and(|current| {
-                current == &identity
-                    && snapshot.metadata.source_sequence < self.required_snapshot_watermark
-            }) {
-                return Ok(OrderBookApplyOutcome::IgnoredStale);
-            }
-            if self.identity.as_ref().is_some_and(|current| {
-                current == &identity && snapshot.metadata.source_sequence <= self.source_watermark
-            }) {
-                return Ok(OrderBookApplyOutcome::IgnoredStale);
-            }
-        }
         if let Err(error) = snapshot.validate(self.maximum_levels.get()) {
-            if !advances_generation {
-                if self.identity.is_none() {
-                    self.identity = Some(identity);
-                }
+            if !matches!(gen_check, GenerationCheck::Advances) {
+                self.identity.get_or_insert(identity);
                 self.require_recovery(
                     OrderBookRecoveryReason::InvalidUpdate,
                     snapshot.metadata.source_sequence,
                 );
             }
             return Err(error);
-        }
-        if advances_generation {
-            self.bids.clear();
-            self.asks.clear();
-            self.source_watermark = 0;
-            self.required_snapshot_watermark = 0;
         }
         self.bids = snapshot
             .bids
@@ -311,22 +313,13 @@ impl OrderBook {
         &mut self,
         delta: &DepthDelta,
     ) -> Result<OrderBookApplyOutcome, MarketDataValidationError> {
-        let Some(identity) = &self.identity else {
-            delta.validate()?;
-            return Ok(self.await_snapshot_after(delta));
-        };
-        if delta.metadata.provider_id != identity.0
-            || delta.metadata.instrument_id != identity.1
-            || delta.metadata.entitlement_id != identity.2
-        {
-            return Ok(OrderBookApplyOutcome::IgnoredStale);
-        }
-        if delta.metadata.session_generation < identity.3 {
-            return Ok(OrderBookApplyOutcome::IgnoredStale);
-        }
-        if delta.metadata.session_generation > identity.3 {
-            delta.validate()?;
-            return Ok(self.await_snapshot_after(delta));
+        match self.classify_generation(&delta.metadata) {
+            GenerationCheck::Stale => return Ok(OrderBookApplyOutcome::IgnoredStale),
+            GenerationCheck::Unbound | GenerationCheck::Advances => {
+                delta.validate()?;
+                return Ok(self.await_snapshot_after(delta));
+            }
+            GenerationCheck::Current => {}
         }
         if !self.snapshot_ready {
             delta.validate()?;
@@ -353,6 +346,21 @@ impl OrderBook {
             self.require_recovery(OrderBookRecoveryReason::SequenceGap, actual);
             return Err(MarketDataValidationError::DepthGap { expected, actual });
         }
+        if let Some(reason) = self.apply_validated_delta_level(delta) {
+            self.require_recovery(reason, delta.metadata.source_sequence);
+            return Ok(OrderBookApplyOutcome::RecoveryRequired(reason));
+        }
+        self.source_watermark = delta.metadata.source_sequence;
+        self.revision = self.revision.saturating_add(1).max(1);
+        self.state = OrderBookState::Ready;
+        self.snapshot_ready = true;
+        Ok(OrderBookApplyOutcome::Published)
+    }
+
+    fn apply_validated_delta_level(
+        &mut self,
+        delta: &DepthDelta,
+    ) -> Option<OrderBookRecoveryReason> {
         let levels = match delta.side {
             BookSide::Bid => &mut self.bids,
             BookSide::Ask => &mut self.asks,
@@ -361,13 +369,7 @@ impl OrderBook {
             && levels.contains_key(&delta.level.price)
             && levels.len() >= self.maximum_levels.get()
         {
-            self.require_recovery(
-                OrderBookRecoveryReason::InvalidUpdate,
-                delta.metadata.source_sequence,
-            );
-            return Ok(OrderBookApplyOutcome::RecoveryRequired(
-                OrderBookRecoveryReason::InvalidUpdate,
-            ));
+            return Some(OrderBookRecoveryReason::InvalidUpdate);
         } else if delta.level.quantity == 0 {
             levels.remove(&delta.level.price);
         } else if !levels.contains_key(&delta.level.price)
@@ -377,25 +379,12 @@ impl OrderBook {
         } else {
             levels.insert(delta.level.price, delta.level);
         }
-        if self
+        let crossed = self
             .bids
             .last_key_value()
             .zip(self.asks.first_key_value())
-            .is_some_and(|((bid, _), (ask, _))| bid >= ask)
-        {
-            self.require_recovery(
-                OrderBookRecoveryReason::CrossedBook,
-                delta.metadata.source_sequence,
-            );
-            return Ok(OrderBookApplyOutcome::RecoveryRequired(
-                OrderBookRecoveryReason::CrossedBook,
-            ));
-        }
-        self.source_watermark = delta.metadata.source_sequence;
-        self.revision = self.revision.saturating_add(1).max(1);
-        self.state = OrderBookState::Ready;
-        self.snapshot_ready = true;
-        Ok(OrderBookApplyOutcome::Published)
+            .is_some_and(|((bid, _), (ask, _))| bid >= ask);
+        crossed.then_some(OrderBookRecoveryReason::CrossedBook)
     }
 
     /// Marks a valid book stale and fails closed until a fresh covering snapshot arrives.

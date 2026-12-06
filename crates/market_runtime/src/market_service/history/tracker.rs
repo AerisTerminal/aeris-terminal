@@ -10,8 +10,8 @@ use std::{
 };
 
 use aeris_market_data::BarSeriesKey;
-use aeris_market_engine::fence::{DemandTag, Epoch, EpochSequence, ProviderTag};
-use aeris_provider_history::HistoryRange;
+use crate::engine::fence::{DemandTag, Epoch, EpochSequence, ProviderTag};
+use aeris_provider_spi::HistoryRange;
 
 use crate::market_service::{
     clock::Clock,
@@ -577,7 +577,7 @@ mod tests {
     use super::*;
     use crate::market_service::clock::ScriptedClock;
     use aeris_market_data::BarPeriod;
-    use aeris_market_engine::fence::EpochSequence;
+    use crate::engine::fence::EpochSequence;
 
     fn series() -> BarSeriesKey {
         BarSeriesKey {

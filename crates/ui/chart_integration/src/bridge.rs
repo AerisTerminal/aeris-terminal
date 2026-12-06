@@ -1,6 +1,6 @@
 //! Bounded replay-to-Aeris Charts data bridge with correlated recovery commands.
 
-use aeris_application::{
+use crate::feed::{
     ProvenancedMarketBar, ReplayRecoveryCommand, ReplaySession, ReplaySnapshot, ReplayStreamUpdate,
     ReplayValidationError, ResnapshotReason, SequenceDecision,
 };
@@ -564,7 +564,7 @@ fn snapshot_may_replace(
 }
 
 fn delta_matches_snapshot(
-    delta: &aeris_application::StreamDelta<ProvenancedMarketBar>,
+    delta: &crate::feed::StreamDelta<ProvenancedMarketBar>,
     snapshot: &ReplaySnapshot,
 ) -> bool {
     let provenance = delta.item().provenance();
@@ -576,7 +576,7 @@ fn delta_matches_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aeris_application::{EmbeddedReplaySource, LoadEmbeddedReplay};
+    use crate::feed::{EmbeddedReplaySource, LoadEmbeddedReplay};
 
     fn snapshot() -> ReplaySnapshot {
         EmbeddedReplaySource

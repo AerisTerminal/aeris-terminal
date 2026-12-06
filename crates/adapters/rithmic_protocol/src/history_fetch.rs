@@ -21,7 +21,7 @@ use aeris_market_data::{
     RithmicDailyAggregation,
 };
 use aeris_platform_runtime::{CredentialVault, NativeCredentialVault};
-use aeris_provider_history::HistoryRange;
+use aeris_provider_spi::HistoryRange;
 use aeris_provider_spi::{
     FormingBar, HistoryFetchWindow, HistoryInstrument, ProviderHistorySnapshot,
 };

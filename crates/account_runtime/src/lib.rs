@@ -6,6 +6,7 @@
 
 mod account_service;
 mod community_scripts;
+mod model;
 mod view;
 
 pub use account_service::{

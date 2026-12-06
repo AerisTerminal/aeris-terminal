@@ -7,13 +7,13 @@ use gpui_base::{ColorTokens, RadiusTokens, Theme, ThemeAppearance};
 
 /// Text-field tokens (`platform-CSS.md` base rules): a `border-secondary` field on
 /// `surface-secondary` in every theme, placed on `surface` panels and dialogs,
-/// taking `hover-bg-secondary` on hover, the shared 1px `ring-primary` focus outline, and a
-/// `danger` border with a 3px `danger-ring` halo while invalid.
+/// strengthening its border to `border-secondary-hover` on hover (Rule 4), the shared 1px
+/// `ring-primary` focus outline, and a `danger` border with a 3px `danger-ring` halo while invalid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InputAppearance {
     pub(crate) fill: ThemeColor,
-    pub(crate) hover_fill: ThemeColor,
     pub(crate) border: ThemeColor,
+    pub(crate) hover_border: ThemeColor,
     pub(crate) focus_ring: ThemeColor,
     pub(crate) invalid_border: ThemeColor,
     pub(crate) invalid_ring: ThemeColor,
@@ -23,8 +23,8 @@ pub(crate) fn input_appearance(theme: &AerisTheme) -> InputAppearance {
     let colors = &theme.colors;
     InputAppearance {
         fill: field_surface(theme),
-        hover_fill: colors.hover_bg_secondary,
         border: field_border(theme),
+        hover_border: colors.border_secondary_hover,
         focus_ring: colors.ring_primary,
         invalid_border: colors.danger,
         invalid_ring: colors.danger_ring,
@@ -291,8 +291,8 @@ mod tests {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let field = input_appearance(&theme);
             assert_eq!(field.fill, theme.colors.surface_secondary);
-            assert_eq!(field.hover_fill, theme.colors.hover_bg_secondary);
             assert_eq!(field.border, theme.colors.border_secondary);
+            assert_eq!(field.hover_border, theme.colors.border_secondary_hover);
             assert_eq!(field.focus_ring, theme.colors.ring_primary);
             assert_eq!(field.invalid_border, theme.colors.danger);
             assert_eq!(field.invalid_ring, theme.colors.danger_ring);

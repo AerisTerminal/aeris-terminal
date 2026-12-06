@@ -593,7 +593,7 @@ impl Coordinator<'_> {
         &mut self,
         consumer_id: ConsumerId,
         generation: super::GenerationId,
-        previous_demand: Option<aeris_market_engine::ConsumerDemand>,
+        previous_demand: Option<crate::engine::ConsumerDemand>,
         previous_events: Option<super::ConsumerEvents>,
     ) {
         let Some(previous) = previous_demand else {

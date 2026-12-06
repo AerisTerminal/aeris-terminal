@@ -13,10 +13,8 @@ probe = []
 [dependencies]
 aeris_contracts = { path = "../contracts" }
 aeris_market_data = { path = "../domain/market_data" }
-aeris_market_engine = { path = "../market_engine" }
 aeris_observability = { path = "../observability" }
 aeris_platform_runtime = { path = "../platform_runtime" }
-aeris_provider_history = { path = "../provider_history" }
 aeris_provider_spi = { path = "../provider_spi" }
 aeris_instruments = { path = "../domain/instruments" }
 aeris_trading = { path = "../domain/trading" }

@@ -545,7 +545,7 @@ impl Coordinator<'_> {
                     let canonical = self
                         .engine
                         .series_segments(series)
-                        .and_then(aeris_market_engine::SeriesSegments::last);
+                        .and_then(crate::engine::SeriesSegments::last);
                     return Err(format!(
                         "{error}; handoff bar sequence={} time={} canonical_tail={canonical:?}",
                         bar.source_sequence, bar.exchange_timestamp_unix_nanos
@@ -2301,7 +2301,7 @@ impl Coordinator<'_> {
 mod tests {
     use super::*;
     use aeris_market_data::{AggressorTradeVolumes, DepthLevel, EventMetadata, QualifiedTimestamp};
-    use aeris_market_engine::StreamRequirements;
+    use crate::engine::StreamRequirements;
     use std::num::NonZeroU64;
 
     fn generation() -> ProviderGeneration {

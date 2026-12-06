@@ -483,7 +483,7 @@ impl TradingCore {
                     .exact_rescale(target_scale)
                     .map_err(|error| error.to_string())?;
                 let contracts_remaining = remaining_limit(scaled_limit, projected_contracts)?;
-                let (consistency_current_percent, consistency_additional_profit_required) = profile
+                let consistency = profile
                     .consistency_max_single_trade_percent
                     .map(|limit| {
                         let state = self
@@ -491,11 +491,15 @@ impl TradingCore {
                             .risk_rule_states
                             .get(&profile.account_id)
                             .ok_or_else(|| "risk rule state is unavailable".to_string())?;
-                        let (current, additional) = consistency_projection(state, limit)?;
-                        Ok::<_, String>((Some(current), Some(additional)))
+                        let (current_percent, additional_profit_required) =
+                            consistency_projection(state, limit)?;
+                        Ok::<_, String>(crate::ConsistencyMeter {
+                            max_single_trade_percent: limit,
+                            current_percent,
+                            additional_profit_required,
+                        })
                     })
-                    .transpose()?
-                    .unwrap_or((None, None));
+                    .transpose()?;
                 let profit_target_remaining = profile
                     .daily_profit_target
                     .map(|target| nonnegative_difference(target, current_session_pnl))
@@ -505,9 +509,16 @@ impl TradingCore {
                     .map(|rule| self.maximum_drawdown_standing(&profile.account_id, rule))
                     .transpose()
                     .map_err(|error| error.to_string())?
-                    .flatten();
-                let maximum_drawdown_remaining = maximum_drawdown
-                    .map(|standing| nonnegative_difference(standing.equity, standing.floor))
+                    .flatten()
+                    .map(|standing| {
+                        nonnegative_difference(standing.equity, standing.floor).map(|remaining| {
+                            crate::MaximumDrawdownMeter {
+                                peak: standing.peak,
+                                floor: standing.floor,
+                                remaining,
+                            }
+                        })
+                    })
                     .transpose()?;
                 Ok(Some(RiskMeter {
                     account_id: profile.account_id.clone(),
@@ -518,15 +529,10 @@ impl TradingCore {
                     daily_loss_remaining,
                     trailing_drawdown_remaining,
                     contracts_remaining,
-                    consistency_max_single_trade_percent: profile
-                        .consistency_max_single_trade_percent,
-                    consistency_current_percent,
-                    consistency_additional_profit_required,
+                    consistency,
                     restricted_until_unix_nanos: profile.restricted_until_unix_nanos,
                     profit_target_remaining,
-                    maximum_drawdown_peak: maximum_drawdown.map(|standing| standing.peak),
-                    maximum_drawdown_floor: maximum_drawdown.map(|standing| standing.floor),
-                    maximum_drawdown_remaining,
+                    maximum_drawdown,
                     lock_reason: self
                         .state
                         .risk_locks
