@@ -176,446 +176,93 @@ fn legacy_chart_legend_shows_everything_and_explicit_choices_round_trip() {
 }
 
 #[test]
-fn legacy_default_on_order_flow_studies_migrate_to_opt_in() {
-    let legacy = WorkspaceOrderFlowSettingsState {
-        display_mode: 0,
-        show_cumulative_delta: true,
-        show_delta_histogram: true,
-        ticks_per_row: 0,
-        study_visibility_revision: 0,
-        big_trades: None,
-        order_book_depth: None,
-        cumulative_delta_style: 0,
-        cumulative_delta: None,
-        delta_histogram: None,
-        order_book_depth_options: None,
-        depth_heatmap: None,
-        open_interest: None,
-        open_interest_options: None,
-        liquidations: None,
-        liquidations_options: None,
-    };
-    let restored = restored_order_flow_settings(&legacy).expect("legacy settings restore");
-    assert!(!restored.show_cumulative_delta);
-    assert!(!restored.show_delta_histogram);
-
-    let persisted = persisted_order_flow_settings(OrderFlowSettings {
-        show_cumulative_delta: true,
-        show_delta_histogram: true,
-        ..OrderFlowSettings::default()
-    });
-    assert_eq!(persisted.study_visibility_revision, 1);
-    let restored = restored_order_flow_settings(&persisted).expect("current settings restore");
-    assert!(restored.show_cumulative_delta);
-    assert!(restored.show_delta_histogram);
-    assert_eq!(restored.depth_heatmap, None, "the depth heatmap is opt-in");
-
-    for visible in [true, false] {
-        let heatmap = Some(DepthHeatmapSettings { visible });
-        let persisted = persisted_order_flow_settings(OrderFlowSettings {
-            depth_heatmap: heatmap,
-            ..OrderFlowSettings::default()
-        });
-        assert_eq!(persisted.depth_heatmap, Some(visible));
-        let restored = restored_order_flow_settings(&persisted).expect("heatmap restores");
-        assert_eq!(restored.depth_heatmap, heatmap);
-    }
-    for visible in [true, false] {
-        let oi = Some(OpenInterestSettings {
-            visible,
-            style: OpenInterestStyle::Bars,
-            line_color: ChartColor::from_hex("#2962FF"),
-            up_color: ChartColor::from_hex("#00C853"),
-            down_color: None,
-        });
-        let persisted = persisted_order_flow_settings(OrderFlowSettings {
-            open_interest: oi,
-            ..OrderFlowSettings::default()
-        });
-        assert_eq!(persisted.open_interest, Some(visible));
-        let restored = restored_order_flow_settings(&persisted).expect("open interest restores");
-        assert_eq!(restored.open_interest, oi);
-    }
-    for visible in [true, false] {
-        let liq = Some(LiquidationsSettings {
-            visible,
-            style: LiquidationStyle::Stacked,
-            unit: LiquidationUnit::Contracts,
-            long_color: ChartColor::from_hex("#FF1744"),
-            short_color: ChartColor::from_hex("#00C853"),
-        });
-        let persisted = persisted_order_flow_settings(OrderFlowSettings {
-            liquidations: liq,
-            ..OrderFlowSettings::default()
-        });
-        assert_eq!(persisted.liquidations, Some(visible));
-        let restored = restored_order_flow_settings(&persisted).expect("liquidations restores");
-        assert_eq!(restored.liquidations, liq);
-    }
-}
-
-#[test]
-fn retired_footprint_trade_bubbles_restore_without_big_trades() {
-    use prost::Message as _;
-    let mut legacy = WorkspaceOrderFlowSettingsState {
-        display_mode: 0,
-        show_cumulative_delta: false,
-        show_delta_histogram: false,
-        ticks_per_row: 0,
-        study_visibility_revision: 1,
-        big_trades: None,
-        order_book_depth: None,
-        cumulative_delta_style: 0,
-        cumulative_delta: None,
-        delta_histogram: None,
-        order_book_depth_options: None,
-        depth_heatmap: None,
-        open_interest: None,
-        open_interest_options: None,
-        liquidations: None,
-        liquidations_options: None,
-    }
-    .encode_to_vec();
-    // Tag 4 (varint) enabled the footprint trade bubbles; tag 5 (fixed64) held their threshold.
-    legacy.extend_from_slice(&[0x20, 0x01, 0x29]);
-    legacy.extend_from_slice(&25.0_f64.to_bits().to_le_bytes());
-    let decoded = WorkspaceOrderFlowSettingsState::decode(legacy.as_slice())
-        .expect("a workspace saved with trade bubbles still decodes");
-    let restored = restored_order_flow_settings(&decoded).expect("legacy settings restore");
-    assert_eq!(restored.big_trades, None, "big trades is opt-in");
-}
-
-#[test]
-fn big_trades_settings_round_trip_and_invalid_state_is_rejected() {
-    let filters = [
-        BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Weak,
-        },
-        BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Medium,
-        },
-        BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Strong,
-        },
-        BigTradesFilter::Fixed {
-            minimum_volume: 12.5,
-        },
-    ];
-    for filter in filters {
-        for size in [
-            BigTradesSize::Small,
-            BigTradesSize::Medium,
-            BigTradesSize::Large,
-        ] {
-            let settings = OrderFlowSettings {
-                big_trades: Some(BigTradesSettings {
-                    filter,
-                    size,
-                    show_volume: false,
-                    visible: false,
-                }),
-                ..OrderFlowSettings::default()
-            };
-            let persisted = persisted_order_flow_settings(settings);
-            assert_eq!(restored_order_flow_settings(&persisted), Some(settings));
-        }
-    }
-    assert_eq!(
-        persisted_order_flow_settings(OrderFlowSettings::default()).big_trades,
-        None
-    );
-    let defaults = persisted_order_flow_settings(OrderFlowSettings {
-        big_trades: Some(BigTradesSettings::default()),
-        ..OrderFlowSettings::default()
-    });
-    assert!(
-        !defaults.big_trades.expect("added").hidden,
-        "an indicator is visible unless the trader hid it"
-    );
-
-    let valid = WorkspaceBigTradesState {
-        filter: 3,
-        minimum_volume_bits: 10.0_f64.to_bits(),
-        size: 1,
-        show_volume: true,
-        hidden: false,
-    };
-    for invalid in [
-        WorkspaceBigTradesState {
-            filter: 4,
-            ..valid.clone()
-        },
-        WorkspaceBigTradesState {
-            size: 3,
-            ..valid.clone()
-        },
-        WorkspaceBigTradesState {
-            minimum_volume_bits: 0.0_f64.to_bits(),
-            ..valid.clone()
-        },
-        WorkspaceBigTradesState {
-            minimum_volume_bits: (-5.0_f64).to_bits(),
-            ..valid.clone()
-        },
-        WorkspaceBigTradesState {
-            minimum_volume_bits: f64::NAN.to_bits(),
-            ..valid.clone()
-        },
+fn footprint_settings_round_trip_for_every_display_mode() {
+    for (number, display_mode) in [
+        (0, FootprintDisplayMode::BidAskProfile),
+        (1, FootprintDisplayMode::VolumeProfile),
+        (2, FootprintDisplayMode::DeltaProfile),
+        (3, FootprintDisplayMode::DeltaVolumeSplit),
+        (4, FootprintDisplayMode::BidAskBox),
+        (5, FootprintDisplayMode::VolumeBox),
     ] {
-        let state = WorkspaceOrderFlowSettingsState {
-            study_visibility_revision: 1,
-            big_trades: Some(invalid.clone()),
-            ..WorkspaceOrderFlowSettingsState::default()
+        let settings = OrderFlowSettings {
+            display_mode,
+            ticks_per_row: 7,
+            ..OrderFlowSettings::default()
         };
-        assert_eq!(restored_order_flow_settings(&state), None, "{invalid:?}");
+        let persisted = persisted_order_flow_settings(settings);
+        assert_eq!(persisted.display_mode, number);
+        assert_eq!(restored_order_flow_settings(&persisted), Some(settings));
     }
 }
 
 #[test]
-fn order_flow_indicator_settings_round_trip() {
-    let color = ChartColor::from_hex;
-    let books = [
-        None,
-        Some(OrderBookDepthSettings::default()),
-        Some(OrderBookDepthSettings {
-            visible: false,
-            levels_per_side: 200,
-            max_width: 20,
-            opacity_percent: 100,
-            show_sizes: false,
-            bid_color: color("#112233"),
-            ask_color: color("#44556680"),
-        }),
-    ];
-    let cumulative = [
-        CumulativeDeltaSettings::default(),
-        CumulativeDeltaSettings {
-            style: CumulativeDeltaStyle::Candles,
-            reset: CumulativeDeltaReset::Continuous,
-            line_color: color("#ABCDEF"),
-            up_color: color("#00FF0080"),
-            down_color: None,
-        },
-    ];
-    for order_book_depth in books {
-        for cumulative_delta in cumulative {
-            let settings = OrderFlowSettings {
-                show_cumulative_delta: true,
-                cumulative_delta,
-                show_delta_histogram: true,
-                delta_histogram: DeltaHistogramSettings {
-                    up_color: color("#26A69A"),
-                    down_color: None,
-                },
-                order_book_depth,
-                ..OrderFlowSettings::default()
-            };
-            let persisted = persisted_order_flow_settings(settings);
-            assert_eq!(restored_order_flow_settings(&persisted), Some(settings));
-        }
-    }
+fn footprint_switches_and_live_only_mode_survive_a_save() {
+    let mut settings = OrderFlowSettings {
+        show_extended_summary: true,
+        live_only: true,
+        ..OrderFlowSettings::default()
+    };
+    settings.footprint_extensions.show_naked_pocs = true;
+    settings.footprint_extensions.show_stacked_imbalance_zones = true;
+    settings.footprint_extensions.show_unfinished_auctions = true;
+    let bytes = prost::Message::encode_to_vec(&persisted_order_flow_settings(settings));
+    let decoded: WorkspaceOrderFlowSettingsState =
+        prost::Message::decode(bytes.as_slice()).expect("saved settings decode");
+    assert_eq!(restored_order_flow_settings(&decoded), Some(settings));
+    // A document written before the switches were saved opens with history and no extensions.
+    assert_eq!(
+        restored_order_flow_settings(&WorkspaceOrderFlowSettingsState::default()),
+        Some(OrderFlowSettings::default())
+    );
 }
 
 #[test]
-fn older_order_flow_settings_restore_indicator_defaults() {
-    let older = WorkspaceOrderFlowSettingsState {
+fn released_order_flow_options_of_removed_features_are_ignored_on_restore() {
+    let released = WorkspaceOrderFlowSettingsState {
+        display_mode: 6,
+        show_cumulative_delta: true,
+        show_delta_histogram: true,
+        ticks_per_row: 3,
         study_visibility_revision: 1,
-        order_book_depth: Some(false),
-        cumulative_delta_style: 1,
+        big_trades: Some(aeris_contracts::WorkspaceBigTradesState::default()),
+        order_book_depth: Some(true),
+        depth_heatmap: Some(true),
+        open_interest: Some(true),
+        liquidations: Some(true),
         ..WorkspaceOrderFlowSettingsState::default()
     };
-    let restored = restored_order_flow_settings(&older).expect("older settings restore");
     assert_eq!(
-        restored.cumulative_delta,
-        CumulativeDeltaSettings {
-            style: CumulativeDeltaStyle::Candles,
-            ..CumulativeDeltaSettings::default()
-        }
-    );
-    assert_eq!(restored.delta_histogram, DeltaHistogramSettings::default());
-    assert_eq!(
-        restored.order_book_depth,
-        Some(OrderBookDepthSettings {
-            visible: false,
-            ..OrderBookDepthSettings::default()
+        restored_order_flow_settings(&released),
+        Some(OrderFlowSettings {
+            display_mode: FootprintDisplayMode::BidAskProfile,
+            ticks_per_row: 3,
+            ..OrderFlowSettings::default()
         })
     );
-    let without_book = WorkspaceOrderFlowSettingsState {
-        order_book_depth: None,
-        ..older
+    let unknown_mode = WorkspaceOrderFlowSettingsState {
+        display_mode: 7,
+        ..WorkspaceOrderFlowSettingsState::default()
     };
-    let restored = restored_order_flow_settings(&without_book).expect("older settings restore");
-    assert_eq!(restored.order_book_depth, None);
+    assert_eq!(restored_order_flow_settings(&unknown_mode), None);
 }
 
 #[test]
-fn damaged_order_flow_indicator_settings_are_rejected() {
-    let valid = persisted_order_flow_settings(OrderFlowSettings {
-        order_book_depth: Some(OrderBookDepthSettings::default()),
-        ..OrderFlowSettings::default()
+fn saved_indicators_of_removed_kinds_are_skipped() {
+    let states = ["rsi", "volume", "bollinger", "sma"].map(|kind| WorkspaceChartIndicatorState {
+        kind: kind.to_string(),
+        visible: true,
+        volume: None,
+        session_profile: None,
     });
-    assert!(restored_order_flow_settings(&valid).is_some());
-    let cumulative = valid.cumulative_delta.clone().expect("persisted CVD");
-    let delta = valid.delta_histogram.clone().expect("persisted delta");
-    let book = valid
-        .order_book_depth_options
-        .clone()
-        .expect("persisted book");
-    let damaged_books = [
-        WorkspaceOrderBookDepthState {
-            levels_per_side: 0,
-            ..book.clone()
-        },
-        WorkspaceOrderBookDepthState {
-            levels_per_side: 1_025,
-            ..book.clone()
-        },
-        WorkspaceOrderBookDepthState {
-            max_width: 19,
-            ..book.clone()
-        },
-        WorkspaceOrderBookDepthState {
-            opacity_percent: 101,
-            ..book.clone()
-        },
-        WorkspaceOrderBookDepthState {
-            opacity_percent: 70_000,
-            ..book.clone()
-        },
-        WorkspaceOrderBookDepthState {
-            bid_color: "not a color".to_string(),
-            ..book
-        },
-    ];
-    let damaged = [
-        WorkspaceOrderFlowSettingsState {
-            cumulative_delta_style: 2,
-            ..valid.clone()
-        },
-        WorkspaceOrderFlowSettingsState {
-            cumulative_delta: Some(WorkspaceCumulativeDeltaState {
-                reset: 2,
-                ..cumulative.clone()
-            }),
-            ..valid.clone()
-        },
-        WorkspaceOrderFlowSettingsState {
-            cumulative_delta: Some(WorkspaceCumulativeDeltaState {
-                line_color: "not a color".to_string(),
-                ..cumulative
-            }),
-            ..valid.clone()
-        },
-        WorkspaceOrderFlowSettingsState {
-            delta_histogram: Some(WorkspaceDeltaHistogramState {
-                down_color: "not a color".to_string(),
-                ..delta
-            }),
-            ..valid.clone()
-        },
-    ]
-    .into_iter()
-    .chain(
-        damaged_books
-            .into_iter()
-            .map(|book| WorkspaceOrderFlowSettingsState {
-                order_book_depth_options: Some(book),
-                ..valid.clone()
-            }),
-    );
-    for state in damaged {
-        assert_eq!(restored_order_flow_settings(&state), None, "{state:?}");
-    }
-}
-
-#[test]
-fn order_book_frame_projects_resting_levels_onto_the_price_grid() {
-    use aeris_market_data::{OrderBookColumnLevel, OrderBookFrame, OrderBookRow, OrderBookState};
-    let level = |price, quantity: Option<i64>, order_count| OrderBookColumnLevel {
-        price,
-        quantity,
-        order_count,
-        price_text: String::new(),
-        quantity_text: String::new(),
-        traded_volume: 0,
-        traded_volume_text: String::new(),
-        relative_size_bps: 0,
-    };
-    let mut frame = OrderBookFrame {
-        provider_id: "rithmic".to_string(),
-        instrument_id: "ESZ6".to_string(),
-        entitlement_id: "test".to_string(),
-        session_generation: 1,
-        selection_generation: 1,
-        revision: 1,
-        source_watermark: 1,
-        bbo_source_watermark: 1,
-        state: OrderBookState::Ready,
-        price_scale: 2,
-        quantity_scale: 0,
-        price_increment: Some(25),
-        best_bid: Some(level(500_000, Some(4), None)),
-        best_ask: Some(level(500_025, None, None)),
-        traded_volumes: std::collections::BTreeMap::new(),
-        trade_source_watermark: 0,
-        top_of_book_only: false,
-        rows: vec![
-            OrderBookRow {
-                bid: Some(level(500_000, Some(12), Some(3))),
-                ask: Some(level(500_025, Some(7), Some(0))),
-            },
-            OrderBookRow {
-                bid: Some(level(499_975, Some(0), None)),
-                ask: None,
-            },
-        ],
-        order_queues: None,
-    };
-    let (tick_size, bids, asks) = chart_order_book_depth(&frame).expect("ready book");
-    assert!((tick_size - 0.25).abs() < f64::EPSILON);
+    let restored = restored_legacy_indicator_states(&states);
     assert_eq!(
-        bids,
-        vec![ChartDepthLevel {
-            price: 5_000.0,
-            size: 12.0,
-            order_count: Some(3),
-        }],
-        "an empty level is not drawn"
+        restored
+            .iter()
+            .map(|state| state.indicator)
+            .collect::<Vec<_>>(),
+        vec![ChartIndicator::Volume]
     );
-    assert_eq!(
-        asks,
-        vec![ChartDepthLevel {
-            price: 5_000.25,
-            size: 7.0,
-            order_count: None,
-        }],
-        "a zero order count means the provider published none"
-    );
-
-    frame.top_of_book_only = true;
-    let (_, bids, asks) = chart_order_book_depth(&frame).expect("top of book");
-    assert_eq!(bids.len(), 1);
-    assert!(asks.is_empty(), "a best offer without a size has no bar");
-
-    frame.state =
-        OrderBookState::Recovering(aeris_market_data::OrderBookRecoveryReason::AwaitingSnapshot);
-    assert_eq!(chart_order_book_depth(&frame), None);
-}
-
-#[test]
-fn big_trades_minimum_volume_text_is_validated_and_readable() {
-    assert_eq!(parse_big_trades_minimum_volume(" 50 "), Ok(50.0));
-    assert_eq!(parse_big_trades_minimum_volume("12.5"), Ok(12.5));
-    for invalid in ["", "abc", "0", "-3", "NaN", "inf"] {
-        assert!(
-            parse_big_trades_minimum_volume(invalid).is_err(),
-            "{invalid:?} is rejected"
-        );
-    }
-    assert_eq!(big_trades_volume_text(37.0), "37");
-    assert_eq!(big_trades_volume_text(12.5), "12.5");
-    assert_eq!(big_trades_volume_text(0.1 + 0.2), "0.3");
-    assert_eq!(big_trades_volume_text(0.000_000_01), "0.00000001");
 }
 
 fn custom_package_calculate(
@@ -1192,89 +839,42 @@ fn migrated_chart_studies(chart: WorkspaceChartState) -> WorkspaceChartState {
 
 #[test]
 fn persisted_runtime_managed_indicators_are_restored_by_the_runtime_owner_only() {
+    let indicator = |kind: &str, visible| WorkspaceChartIndicatorState {
+        kind: kind.to_string(),
+        visible,
+        volume: None,
+        session_profile: None,
+    };
     let state = WorkspaceChartState {
         indicators: vec![
-            WorkspaceChartIndicatorState {
-                kind: "sma".to_string(),
-                visible: false,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "ema".to_string(),
-                visible: true,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "bollinger".to_string(),
-                visible: false,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "vwap".to_string(),
-                visible: true,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "atr".to_string(),
-                visible: false,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "rsi".to_string(),
-                visible: true,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "macd".to_string(),
-                visible: false,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "stochastic".to_string(),
-                visible: true,
-                volume: None,
-                session_profile: None,
-            },
+            indicator("sma", false),
+            indicator("ema", true),
+            indicator("bollinger", false),
+            indicator("rsi", true),
         ],
         ..WorkspaceChartState::default()
     };
     let state = migrated_chart_studies(state);
-    assert!(
-        state.indicators.is_empty(),
-        "the migration materialized every legacy entry into the study graph"
+    assert_eq!(
+        state
+            .indicators
+            .iter()
+            .map(|item| item.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bollinger", "rsi"],
+        "kinds the chart no longer offers stay in the saved list without becoming studies"
     );
     let restored = persisted_runtime_studies(Some(&state));
-    assert_eq!(restored.len(), 8);
+    assert_eq!(restored.len(), 2);
     let expected = [
         (aeris_study_sdk::BUILTIN_SMA_IDENTIFIER, false),
         (aeris_study_sdk::BUILTIN_EMA_IDENTIFIER, true),
-        (aeris_study_sdk::BUILTIN_BOLLINGER_IDENTIFIER, false),
-        (aeris_study_sdk::BUILTIN_VWAP_IDENTIFIER, true),
-        (aeris_study_sdk::BUILTIN_ATR_IDENTIFIER, false),
-        (aeris_study_sdk::BUILTIN_RSI_IDENTIFIER, true),
-        (aeris_study_sdk::BUILTIN_MACD_IDENTIFIER, false),
-        (aeris_study_sdk::BUILTIN_STOCHASTIC_IDENTIFIER, true),
     ];
     for (index, (state, (identifier, visible))) in restored.iter().zip(expected).enumerate() {
         assert_eq!(state.persisted.identifier, identifier);
         assert_eq!(state.persisted.visible, visible);
         assert_eq!(state.persisted.local_id, index as u64 + 1);
     }
-    assert_eq!(
-        restored[2].persisted.output_identifiers,
-        vec![
-            aeris_study_sdk::BUILTIN_BOLLINGER_UPPER_OUTPUT_IDENTIFIER.to_string(),
-            aeris_study_sdk::BUILTIN_BOLLINGER_MIDDLE_OUTPUT_IDENTIFIER.to_string(),
-            aeris_study_sdk::BUILTIN_BOLLINGER_LOWER_OUTPUT_IDENTIFIER.to_string(),
-        ]
-    );
     assert!(restored.iter().all(|state| {
         runtime_study_uses_current_chart(&state.persisted)
             && state.resolved_chart_series.is_none()
@@ -1333,77 +933,56 @@ fn retired_legacy_indicator_kinds_are_dropped_without_affecting_other_indicators
 
 #[test]
 fn durable_study_graph_merges_missing_legacy_runtime_indicators_without_duplicates() {
-    let durable_ema = default_runtime_study(7, ChartIndicator::Ema, true).expect("EMA study");
-    let durable_rsi = default_runtime_study(8, ChartIndicator::Rsi, true).expect("RSI study");
+    let saved_exponential = default_runtime_study(7, ChartIndicator::Ema, true).expect("EMA study");
+    let saved_simple = default_runtime_study(8, ChartIndicator::Sma, true).expect("SMA study");
+    let indicator = |kind: &str, visible| WorkspaceChartIndicatorState {
+        kind: kind.to_string(),
+        visible,
+        volume: None,
+        session_profile: None,
+    };
     let state = WorkspaceChartState {
-        studies: vec![durable_ema.clone(), durable_rsi.clone()],
+        studies: vec![saved_exponential.clone(), saved_simple.clone()],
         indicators: vec![
-            WorkspaceChartIndicatorState {
-                kind: "ema".to_string(),
-                visible: false,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "rsi".to_string(),
-                visible: true,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "rsi".to_string(),
-                visible: false,
-                volume: None,
-                session_profile: None,
-            },
-            WorkspaceChartIndicatorState {
-                kind: "bollinger".to_string(),
-                visible: false,
-                volume: None,
-                session_profile: None,
-            },
+            indicator("ema", false),
+            indicator("sma", true),
+            indicator("sma", false),
+            indicator("bollinger", false),
         ],
         ..WorkspaceChartState::default()
     };
 
     let state = migrated_chart_studies(state);
-    assert!(
-        state.indicators.is_empty(),
-        "the migration materialized every legacy entry into the study graph"
+    assert_eq!(
+        state
+            .indicators
+            .iter()
+            .map(|item| item.kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["bollinger"],
+        "only the kind the chart no longer offers stays in the saved list"
     );
 
     let restored = persisted_runtime_studies(Some(&state));
 
-    assert_eq!(restored.len(), 4);
-    assert_eq!(restored[0].persisted, durable_ema);
-    assert_eq!(restored[1].persisted, durable_rsi);
+    assert_eq!(restored.len(), 3);
+    assert_eq!(restored[0].persisted, saved_exponential);
+    assert_eq!(restored[1].persisted, saved_simple);
     assert_eq!(
         restored[2].persisted.local_id, 9,
         "materialized studies take fresh identities above the durable graph"
     );
     assert_eq!(
         restored[2].persisted.identifier,
-        aeris_study_sdk::BUILTIN_RSI_IDENTIFIER
+        aeris_study_sdk::BUILTIN_SMA_IDENTIFIER
     );
     assert!(!restored[2].persisted.visible);
-    assert_eq!(restored[3].persisted.local_id, 10);
-    assert_eq!(
-        restored[3].persisted.identifier,
-        aeris_study_sdk::BUILTIN_BOLLINGER_IDENTIFIER
-    );
-    assert!(!restored[3].persisted.visible);
 }
 
 #[test]
 fn migrated_picker_indicators_are_runtime_managed() {
     assert!(runtime_managed_indicator(ChartIndicator::Sma));
     assert!(runtime_managed_indicator(ChartIndicator::Ema));
-    assert!(runtime_managed_indicator(ChartIndicator::Bollinger));
-    assert!(runtime_managed_indicator(ChartIndicator::Vwap));
-    assert!(runtime_managed_indicator(ChartIndicator::Rsi));
-    assert!(runtime_managed_indicator(ChartIndicator::Macd));
-    assert!(runtime_managed_indicator(ChartIndicator::Stochastic));
-    assert!(runtime_managed_indicator(ChartIndicator::Atr));
     assert!(!runtime_managed_indicator(ChartIndicator::Volume));
 }
 
@@ -1571,42 +1150,6 @@ fn runtime_managed_indicators_are_not_written_to_the_legacy_indicator_field() {
             session_profile: None,
         },
         ChartIndicatorState {
-            indicator: ChartIndicator::Bollinger,
-            visible: true,
-            volume: None,
-            session_profile: None,
-        },
-        ChartIndicatorState {
-            indicator: ChartIndicator::Vwap,
-            visible: true,
-            volume: None,
-            session_profile: None,
-        },
-        ChartIndicatorState {
-            indicator: ChartIndicator::Atr,
-            visible: true,
-            volume: None,
-            session_profile: None,
-        },
-        ChartIndicatorState {
-            indicator: ChartIndicator::Rsi,
-            visible: false,
-            volume: None,
-            session_profile: None,
-        },
-        ChartIndicatorState {
-            indicator: ChartIndicator::Macd,
-            visible: true,
-            volume: None,
-            session_profile: None,
-        },
-        ChartIndicatorState {
-            indicator: ChartIndicator::Stochastic,
-            visible: false,
-            volume: None,
-            session_profile: None,
-        },
-        ChartIndicatorState {
             indicator: ChartIndicator::Volume,
             visible: true,
             volume: None,
@@ -1698,8 +1241,7 @@ fn runtime_study_plan_count_excludes_removing_and_cancelled_pending_instances() 
     });
     studies.activate(RuntimeStudyState {
         study_id: removing,
-        persisted: default_runtime_study(2, ChartIndicator::Bollinger, true)
-            .expect("Bollinger study"),
+        persisted: default_runtime_study(2, ChartIndicator::Sma, true).expect("SMA study"),
         resolved_chart_series: None,
     });
     studies.mark_removing(removing);
@@ -1716,8 +1258,7 @@ fn runtime_study_plan_count_excludes_removing_and_cancelled_pending_instances() 
     studies.insert_pending(
         4,
         PendingRuntimeStudyState {
-            persisted: default_runtime_study(4, ChartIndicator::Bollinger, true)
-                .expect("Bollinger study"),
+            persisted: default_runtime_study(4, ChartIndicator::Sma, true).expect("SMA study"),
             resolved_chart_series: None,
             remove_on_registration: true,
             persist_on_registration: true,
@@ -1725,8 +1266,7 @@ fn runtime_study_plan_count_excludes_removing_and_cancelled_pending_instances() 
         },
     );
     studies.push_deferred(PendingRuntimeStudyState {
-        persisted: default_runtime_study(5, ChartIndicator::Bollinger, true)
-            .expect("Bollinger study"),
+        persisted: default_runtime_study(5, ChartIndicator::Sma, true).expect("SMA study"),
         resolved_chart_series: None,
         remove_on_registration: false,
         persist_on_registration: false,
@@ -1824,8 +1364,7 @@ fn clearing_unregistered_runtime_studies_cancels_pending_and_drops_deferred_work
         },
     );
     studies.push_deferred(PendingRuntimeStudyState {
-        persisted: default_runtime_study(2, ChartIndicator::Bollinger, true)
-            .expect("Bollinger study"),
+        persisted: default_runtime_study(2, ChartIndicator::Sma, true).expect("SMA study"),
         resolved_chart_series: None,
         remove_on_registration: false,
         persist_on_registration: false,
@@ -2138,7 +1677,7 @@ mod instrument_drawings {
         appearance.grid_visible = !appearance.grid_visible;
         std::mem::swap(&mut appearance.up_color, &mut appearance.down_color);
         original.order_flow = Some(persisted_order_flow_settings(OrderFlowSettings {
-            show_cumulative_delta: true,
+            display_mode: FootprintDisplayMode::DeltaProfile,
             ..OrderFlowSettings::default()
         }));
         original.studies =

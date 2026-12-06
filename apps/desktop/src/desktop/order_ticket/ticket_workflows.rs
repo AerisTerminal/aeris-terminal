@@ -118,7 +118,7 @@ pub(super) fn workflow_section(
     state: &TradingOrderControlsState<'_>,
     view: &TicketView<'_>,
 ) -> Div {
-    let muted = state.theme.colors.text_muted;
+    let muted = state.theme.colors.text_tertiary;
     let section = div().flex().flex_col().gap(px(GAP)).child(
         div()
             .p(px(2.0))
@@ -221,14 +221,14 @@ fn run_button(
             "ticket_workflow_arm",
             tr!(workflows::ARM),
             tr!(workflows::ARM_ARIA, name = name),
-            ButtonVariant::Primary,
+            ButtonVariant::Accent,
         )
     } else {
         (
             "ticket_workflow_pause",
             tr!(workflows::PAUSE),
             tr!(workflows::PAUSE_ARIA, name = name),
-            ButtonVariant::Outline,
+            ButtonVariant::Default,
         )
     };
     let app = state.app.clone();
@@ -282,7 +282,7 @@ fn new_button(
 ) -> Button {
     let terminal = state.terminal.clone();
     Button::new("ticket_workflow_new", state.theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .button_size(ButtonSize::Sm)
         .full_width()
         .label(tr!(workflows::NEW_BUTTON))

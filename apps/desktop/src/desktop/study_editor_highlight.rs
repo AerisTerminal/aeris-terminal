@@ -488,12 +488,12 @@ impl RustPalette {
         let colors = theme.colors;
         Self {
             keyword: gpui_color(colors.purple),
-            function: gpui_color(colors.primary),
+            function: gpui_color(colors.accent),
             sdk: gpui_color(colors.indigo),
             ty: gpui_color(colors.positive),
             number: gpui_color(colors.text_warning),
             string: gpui_color(colors.positive),
-            comment: gpui_color(colors.text_muted),
+            comment: gpui_color(colors.text_tertiary),
         }
     }
 }

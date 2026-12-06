@@ -11,9 +11,11 @@ use analytics::{
 pub use columns::{
     OrderBookColumn, OrderBookColumnVisibility, OrderBookConnectionState, OrderBookHighlights,
 };
+#[cfg(test)]
+use layout::grouped_level_at_price;
 use layout::{
-    LadderItemIndex, LadderLayout, PriceGridItem, PriceGridLayout, display_best_ask,
-    display_best_bid, grouped_level_at_price, grouped_trade_volumes_at_price, ladder_item_index,
+    GroupedBookLevels, LadderItemIndex, LadderLayout, PriceGridItem, PriceGridLayout,
+    display_best_ask, display_best_bid, grouped_trade_volumes_at_price, ladder_item_index,
     ladder_layout, ladder_recenter_index, ladder_visible_max_quantity,
     ladder_visible_max_trade_quantity, price_grid_item, price_grid_layout,
     price_grid_visible_max_quantity, price_grid_visible_max_trade_quantity,
@@ -197,6 +199,13 @@ impl ReadOnlyOrderBookView {
     #[must_use]
     pub fn frame(&self) -> Option<&OrderBookFrame> {
         self.frame.as_deref()
+    }
+
+    /// The installed frame as a shared handle, for a caller that must keep it past this
+    /// view's borrow without copying the book.
+    #[must_use]
+    pub fn shared_frame(&self) -> Option<Arc<OrderBookFrame>> {
+        self.frame.clone()
     }
 
     pub fn set_working_orders(
@@ -428,7 +437,7 @@ impl Render for ReadOnlyOrderBookView {
             .flex_col()
             .size_full()
             .overflow_hidden()
-            .bg(gpui_color(colors.surface))
+            .bg(gpui_color(colors.surface_primary))
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
             .text_color(gpui_color(colors.text_default))
@@ -551,11 +560,11 @@ fn render_header(
         .flex()
         .flex_col()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(theme.colors.border))
+        .border_color(gpui_color(theme.colors.border_primary))
         .text_size(px(HEADER_TEXT_SIZE))
         .font_weight(platform_font_weight(TypographyRole::Emphasis))
         .text_color(gpui_color(theme.colors.text_secondary))
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .children(top_of_book_only.then(|| {
             div()
                 .h(px(LEVEL_ONE_NOTE_HEIGHT))
@@ -563,7 +572,7 @@ fn render_header(
                 .items_center()
                 .px_2()
                 .border_b(px(theme.dimensions.border_width))
-                .border_color(gpui_color(theme.colors.border))
+                .border_color(gpui_color(theme.colors.border_primary))
                 .text_color(gpui_color(theme.colors.text_secondary))
                 .truncate()
                 .child(tr!(chart_ui::BOOK_LEVEL_ONE_NOTE))
@@ -587,8 +596,8 @@ fn render_depth_footer(
             .gap_2()
             .px_2()
             .border_t(px(theme.dimensions.border_width))
-            .border_color(gpui_color(colors.border))
-            .bg(gpui_color(colors.surface))
+            .border_color(gpui_color(colors.border_primary))
+            .bg(gpui_color(colors.surface_primary))
             .font_family(platform_numeric_font_family())
             .font_features(platform_tabular_numerals())
             .text_size(px(HEADER_TEXT_SIZE))
@@ -601,7 +610,7 @@ fn render_depth_footer(
                     .child(
                         div()
                             .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                            .text_color(gpui_color(colors.book_bid_text))
+                            .text_color(gpui_color(colors.text_positive))
                             .child(format!("{}%", totals.bid_pct)),
                     )
                     .child(
@@ -626,14 +635,14 @@ fn render_depth_footer(
                             .h_full()
                             .w(relative(totals.bid_ratio))
                             .rounded_l(px(f32::from(RadiusToken::Full.logical_pixels())))
-                            .bg(gpui_color(colors.book_bid_fill))
+                            .bg(gpui_color(colors.positive))
                     }))
                     .children((totals.ask_ratio > 0.0).then(|| {
                         div()
                             .h_full()
                             .w(relative(totals.ask_ratio))
                             .rounded_r(px(f32::from(RadiusToken::Full.logical_pixels())))
-                            .bg(gpui_color(colors.book_ask_fill))
+                            .bg(gpui_color(theme.book_ask()))
                     })),
             )
             .child(
@@ -650,7 +659,7 @@ fn render_depth_footer(
                     .child(
                         div()
                             .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                            .text_color(gpui_color(colors.book_ask_text))
+                            .text_color(gpui_color(colors.text_negative))
                             .child(format!("{}%", totals.ask_pct)),
                     ),
             ),
@@ -741,14 +750,16 @@ fn render_virtualized_ladder_list(
             "read_only_order_book_ladder",
             grid.item_count(),
             move |range, _, _| {
+                let levels = GroupedBookLevels::new(list_frame.as_ref(), grid.tick);
                 let maximum_quantity =
-                    price_grid_visible_max_quantity(list_frame.as_ref(), grid, range.clone());
+                    price_grid_visible_max_quantity(&levels, grid, range.clone());
                 let maximum_trade_quantity =
                     price_grid_visible_max_trade_quantity(list_frame.as_ref(), grid, range.clone());
                 range
                     .filter_map(|index| {
                         render_price_grid_item(
                             list_frame.as_ref(),
+                            &levels,
                             grid,
                             index,
                             columns,
@@ -818,8 +829,10 @@ fn render_virtualized_ladder_list(
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)] // one ladder row; the grouped levels are shared per render
 fn render_price_grid_item(
     frame: &OrderBookFrame,
+    levels: &GroupedBookLevels,
     layout: PriceGridLayout,
     index: usize,
     columns: OrderBookColumnVisibility,
@@ -829,8 +842,8 @@ fn render_price_grid_item(
 ) -> Option<AnyElement> {
     let theme = interaction.theme;
     match price_grid_item(layout, index)? {
-        PriceGridItem::Ask(price) => Some(
-            grouped_level_at_price(frame, BookColumnSide::Ask, price, layout.tick).map_or_else(
+        PriceGridItem::Ask(price) => {
+            Some(levels.level(frame, BookColumnSide::Ask, price).map_or_else(
                 || {
                     render_empty_price_tick(
                         frame,
@@ -862,11 +875,11 @@ fn render_price_grid_item(
                     )
                     .into_any_element()
                 },
-            ),
-        ),
+            ))
+        }
         PriceGridItem::Spread => Some(price_grid_center_row(frame, theme)),
-        PriceGridItem::Bid(price) => Some(
-            grouped_level_at_price(frame, BookColumnSide::Bid, price, layout.tick).map_or_else(
+        PriceGridItem::Bid(price) => {
+            Some(levels.level(frame, BookColumnSide::Bid, price).map_or_else(
                 || {
                     render_empty_price_tick(
                         frame,
@@ -898,8 +911,8 @@ fn render_price_grid_item(
                     )
                     .into_any_element()
                 },
-            ),
-        ),
+            ))
+        }
     }
 }
 
@@ -954,24 +967,31 @@ enum BookColumnSide {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OrderBookSideAppearance {
+    /// The bar's flat fill: the side color at 0.8 opacity.
     fill: ThemeColor,
+    /// The bar's 1px edge: the side color at full opacity.
+    edge: ThemeColor,
+    edge_width: f32,
     text: ThemeColor,
 }
 
-/// A side's fill and text always travel together: the side's price and quantity text
-/// use its text token, including over its own depth fill, and fills are painted opaque.
+/// A side's bar is its bid or ask color: flat fill at 0.8 opacity inside a full-opacity 1px
+/// edge. Every number on a bar is `--text-primary`.
 fn order_book_side_appearance(theme: &AerisTheme, side: BookColumnSide) -> OrderBookSideAppearance {
-    match side {
-        BookColumnSide::Bid => OrderBookSideAppearance {
-            fill: theme.colors.book_bid_fill,
-            text: theme.colors.book_bid_text,
-        },
-        BookColumnSide::Ask => OrderBookSideAppearance {
-            fill: theme.colors.book_ask_fill,
-            text: theme.colors.book_ask_text,
-        },
+    let bar = match side {
+        BookColumnSide::Bid => theme.book_bid(),
+        BookColumnSide::Ask => theme.book_ask(),
+    };
+    OrderBookSideAppearance {
+        fill: bar.with_alpha(BAR_FILL_OPACITY),
+        edge: bar,
+        edge_width: theme.dimensions.border_width,
+        text: theme.colors.text_primary,
     }
 }
+
+/// The depth bar fill opacity of the platform order book style.
+const BAR_FILL_OPACITY: f32 = 0.8;
 
 const fn order_book_level_side(side: BookColumnSide) -> OrderBookLevelSide {
     match side {
@@ -1004,8 +1024,8 @@ impl Render for OrderBookLevelDrag {
         let colors = self.theme.colors;
         // Buy reads as the bid color and sell as the ask color, whichever row it rests on.
         let color = match self.order_side {
-            OrderSide::Buy => colors.book_bid_text,
-            OrderSide::Sell => colors.book_ask_text,
+            OrderSide::Buy => colors.text_positive,
+            OrderSide::Sell => colors.text_negative,
         };
         div()
             .h(px(ROW_HEIGHT + 4.0))
@@ -1164,7 +1184,7 @@ fn render_level_row(
         .overflow_hidden()
         .cursor_pointer()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .font_family(platform_numeric_font_family())
         .font_weight(platform_font_weight(TypographyRole::Normal))
         .font_features(platform_tabular_numerals())
@@ -1242,7 +1262,7 @@ fn render_empty_price_tick(
         .overflow_hidden()
         .cursor_pointer()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .font_family(platform_numeric_font_family())
         .font_weight(platform_font_weight(TypographyRole::Normal))
         .font_features(platform_tabular_numerals())
@@ -1400,7 +1420,7 @@ fn price_grid_center_row(frame: &OrderBookFrame, theme: &AerisTheme) -> AnyEleme
         .h(px(ROW_HEIGHT))
         .flex_none()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(theme.colors.border))
+        .border_color(gpui_color(theme.colors.border_primary))
         .bg(gpui_color(theme.colors.surface_secondary))
         .into_any_element()
 }
@@ -1476,11 +1496,11 @@ fn price_spine_cell(
 ) -> Div {
     let colors = theme.colors;
     let accent = if position_marker.is_some() {
-        Some(colors.primary)
+        Some(colors.accent)
     } else if let Some(order) = working_order {
         Some(match order.order_side {
-            OrderSide::Buy => colors.book_bid_text,
-            OrderSide::Sell => colors.book_ask_text,
+            OrderSide::Buy => colors.text_positive,
+            OrderSide::Sell => colors.text_negative,
         })
     } else if is_inside_market {
         Some(price_color)
@@ -1493,12 +1513,12 @@ fn price_spine_cell(
         .justify_center()
         .text_center()
         .bg(gpui_color(if position_marker.is_some() {
-            colors.primary_subtle
+            colors.accent_subtle
         } else {
             colors.surface_secondary
         }))
         .text_color(gpui_color(if position_marker.is_some() {
-            colors.primary
+            colors.accent
         } else {
             price_color
         }));
@@ -1581,7 +1601,7 @@ fn working_order_cell(
         .text_right()
         .text_color(gpui_color(
             if working_order.is_some() || position_marker.is_some() {
-                theme.colors.primary
+                theme.colors.accent
             } else {
                 theme.colors.text_secondary
             },
@@ -1633,8 +1653,8 @@ fn pnl_at_price(
 fn pnl_color(pnl: Option<FixedPoint>, theme: &AerisTheme) -> ThemeColor {
     pnl.map_or(theme.colors.text_secondary, |value| {
         match value.units().cmp(&0) {
-            std::cmp::Ordering::Greater => theme.colors.book_bid_text,
-            std::cmp::Ordering::Less => theme.colors.book_ask_text,
+            std::cmp::Ordering::Greater => theme.colors.text_positive,
+            std::cmp::Ordering::Less => theme.colors.text_negative,
             std::cmp::Ordering::Equal => theme.colors.text_secondary,
         }
     })
@@ -1805,11 +1825,11 @@ fn delta_cell(width: f32, row: TradedRow<'_>) -> AnyElement {
     let colors = row.theme.colors;
     let (color, text) = match delta.cmp(&0) {
         std::cmp::Ordering::Greater => (
-            colors.book_bid_text,
+            colors.text_positive,
             format!("+{}", compact_quantity_text(delta, row.quantity_scale)),
         ),
         std::cmp::Ordering::Less => (
-            colors.book_ask_text,
+            colors.text_negative,
             compact_quantity_text(delta, row.quantity_scale),
         ),
         std::cmp::Ordering::Equal if price_volume(row.volumes) > 0 => (
@@ -1835,7 +1855,7 @@ fn volume_cell(width: f32, row: TradedRow<'_>) -> AnyElement {
     let (fill, text_color) = if point_of_control {
         (colors.warning_subtle, colors.text_warning)
     } else {
-        (colors.primary_subtle, colors.text_default)
+        (colors.accent_subtle, colors.text_default)
     };
     let bar_width = visible_quantity_width(total, row.volume_peak.map_or(0, |peak| peak.total));
     let text = if total > 0 {
@@ -1879,6 +1899,8 @@ fn trade_volume_cell(
         .top(px(BAR_INSET_Y))
         .bottom(px(BAR_INSET_Y))
         .w(relative(width))
+        .border(px(appearance.edge_width))
+        .border_color(gpui_color(appearance.edge))
         .bg(gpui_color(appearance.fill));
     let text = if quantity > 0 {
         compact_quantity_text(quantity, quantity_scale)
@@ -1917,6 +1939,8 @@ fn quantity_cell(
         .top(px(BAR_INSET_Y))
         .bottom(px(BAR_INSET_Y))
         .w(relative(width))
+        .border(px(appearance.edge_width))
+        .border_color(gpui_color(appearance.edge))
         .bg(gpui_color(appearance.fill));
     let cell = table_cell(column_width)
         .relative()
@@ -1960,7 +1984,7 @@ fn column_rails(
     columns: OrderBookColumnVisibility,
     theme: &AerisTheme,
 ) -> impl Iterator<Item = gpui::AnyElement> + use<> {
-    let border = gpui_color(theme.colors.border);
+    let border = gpui_color(theme.colors.border_primary);
     let border_width = theme.dimensions.border_width;
     let mut edge = 0.0;
     OrderBookColumn::ALL
@@ -2009,7 +2033,7 @@ fn spread_row(
             .gap_2()
             .px_2()
             .border_b(px(theme.dimensions.border_width))
-            .border_color(gpui_color(colors.border))
+            .border_color(gpui_color(colors.border_primary))
             .bg(gpui_color(colors.surface_secondary))
             .font_family(platform_numeric_font_family())
             .font_features(platform_tabular_numerals())
@@ -2017,7 +2041,7 @@ fn spread_row(
             .child(
                 div()
                     .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                    .text_color(gpui_color(colors.book_bid_text))
+                    .text_color(gpui_color(colors.text_positive))
                     .child(bid.price_text.clone()),
             )
             .children(spread_text.map(|spread| {
@@ -2033,7 +2057,7 @@ fn spread_row(
             .child(
                 div()
                     .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                    .text_color(gpui_color(colors.book_ask_text))
+                    .text_color(gpui_color(colors.text_negative))
                     .child(ask.price_text.clone()),
             ),
     )
@@ -2074,7 +2098,7 @@ fn banner_row(label: String, tone: BannerTone, theme: &AerisTheme) -> Div {
         .items_center()
         .px_2()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(theme.colors.border))
+        .border_color(gpui_color(theme.colors.border_primary))
         .bg(gpui_color(fill))
         .text_size(px(TEXT_SIZE))
         .text_color(gpui_color(text))
@@ -2151,33 +2175,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn order_book_sides_pair_each_book_text_token_with_its_own_opaque_fill() {
+    fn order_book_bars_are_a_flat_fill_inside_a_full_opacity_edge_with_primary_text() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
-            assert_eq!(
-                order_book_side_appearance(&theme, BookColumnSide::Bid),
-                OrderBookSideAppearance {
-                    fill: theme.colors.book_bid_fill,
-                    text: theme.colors.book_bid_text,
-                }
-            );
-            assert_eq!(
-                order_book_side_appearance(&theme, BookColumnSide::Ask),
-                OrderBookSideAppearance {
-                    fill: theme.colors.book_ask_fill,
-                    text: theme.colors.book_ask_text,
-                }
-            );
-            assert!((theme.colors.book_bid_fill.alpha() - 1.0).abs() < f32::EPSILON);
-            assert!((theme.colors.book_ask_fill.alpha() - 1.0).abs() < f32::EPSILON);
+            for (side, bar) in [
+                (BookColumnSide::Bid, theme.colors.positive),
+                (BookColumnSide::Ask, theme.book_ask()),
+            ] {
+                let appearance = order_book_side_appearance(&theme, side);
+                assert_eq!(appearance.edge, bar);
+                assert!((appearance.edge.alpha() - 1.0).abs() < f32::EPSILON);
+                assert!((appearance.fill.alpha() - BAR_FILL_OPACITY).abs() < f32::EPSILON);
+                assert_eq!(appearance.text, theme.colors.text_primary);
+            }
         }
+        assert_eq!(
+            AerisTheme::light().book_ask(),
+            ThemeColor::from_rgb8(255, 172, 191)
+        );
+        assert_eq!(
+            AerisTheme::dark().book_ask(),
+            AerisTheme::dark().colors.negative
+        );
     }
 
     #[test]
     fn ladder_pnl_uses_book_text_tokens_instead_of_status_colors() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let at = |units| Some(FixedPoint::try_new(units, 2).expect("valid P/L"));
-            assert_eq!(pnl_color(at(125), &theme), theme.colors.book_bid_text);
-            assert_eq!(pnl_color(at(-125), &theme), theme.colors.book_ask_text);
+            assert_eq!(pnl_color(at(125), &theme), theme.colors.text_positive);
+            assert_eq!(pnl_color(at(-125), &theme), theme.colors.text_negative);
             assert_eq!(pnl_color(at(0), &theme), theme.colors.text_secondary);
             assert_eq!(pnl_color(None, &theme), theme.colors.text_secondary);
         }
@@ -3101,6 +3127,29 @@ mod tests {
     }
 
     #[test]
+    fn grouped_levels_sum_per_tick_and_an_ungroupable_level_empties_only_its_side() {
+        let mut frame = price_grid_frame();
+        let ask = frame.rows[0].ask.clone().expect("ask");
+        let grouped = GroupedBookLevels::new(&frame, 50);
+        assert_eq!(
+            grouped.quantity(BookColumnSide::Ask, ask.price),
+            ask.quantity,
+            "one pass finds the level the per-row scan found"
+        );
+
+        // A bid that cannot be grouped onto the tick leaves every bid empty, as the scan
+        // did, while asks still resolve.
+        frame.rows[1].bid.as_mut().expect("bid").price = 0;
+        let grouped = GroupedBookLevels::new(&frame, 50);
+        let bid_price = frame.rows[0].bid.as_ref().expect("bid").price;
+        assert_eq!(grouped.quantity(BookColumnSide::Bid, bid_price), None);
+        assert_eq!(
+            grouped.quantity(BookColumnSide::Ask, ask.price),
+            ask.quantity
+        );
+    }
+
+    #[test]
     fn sparse_real_level_lookup_handles_descending_bids_and_ascending_asks() {
         let mut frame = price_grid_frame();
         frame.rows[1].ask.as_mut().expect("ask").quantity = Some(99);
@@ -3122,7 +3171,11 @@ mod tests {
         // The 99-lot ask at 201.50 is one row outside this visible slice, so
         // the visible 7-lot ask scales to full width like Flowsurface.
         assert_eq!(
-            price_grid_visible_max_quantity(&frame, grid, center - 5..center + 2),
+            price_grid_visible_max_quantity(
+                &GroupedBookLevels::new(&frame, grid.tick),
+                grid,
+                center - 5..center + 2
+            ),
             7
         );
         assert!((visible_quantity_width(7, 7) - 1.0).abs() < f32::EPSILON);

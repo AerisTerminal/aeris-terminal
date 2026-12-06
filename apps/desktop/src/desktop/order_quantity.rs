@@ -283,8 +283,17 @@ impl WorkspaceSurface {
 
     fn show_chart_trade_bar(&self, chart: &Entity<AerisChartView>, cx: &mut Context<Self>) {
         let trade_bar = self.chart_chrome.chart_trade_buttons.shown().then(|| {
-            let surface = cx.weak_entity();
-            gpui::AnyView::from(cx.new(|_| ChartTradeBar { surface }))
+            let surface = cx.entity();
+            gpui::AnyView::from(cx.new(|bar_cx| {
+                // The bar draws from surface state inside the chart's cached view, so it
+                // repaints whenever that surface changes.
+                bar_cx
+                    .observe(&surface, |_, _, bar_cx| bar_cx.notify())
+                    .detach();
+                ChartTradeBar {
+                    surface: surface.downgrade(),
+                }
+            }))
         });
         chart.update(cx, |chart, chart_cx| {
             chart.set_legend_accessory(trade_bar);
@@ -445,7 +454,7 @@ fn quantity_trigger(
         )
         .child(
             Button::new("chart_trade_quantity", theme)
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::Default)
                 .button_size(ButtonSize::Sm)
                 .trigger()
                 .open(open)
@@ -499,7 +508,7 @@ pub(super) fn order_quantity_menu_layer(
             )
             .child(
                 Button::new("chart_trade_quantity_apply", theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .label(tr!(trading::SET_QUANTITY))
                     .on_click(move |_, window, cx| {
                         submit.update(cx, |surface, surface_cx| {

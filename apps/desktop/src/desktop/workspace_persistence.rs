@@ -710,7 +710,7 @@ mod tests {
             conditions: vec![aeris_contracts::WorkspaceScanConditionState {
                 left: Some(aeris_contracts::WorkspaceScanOperandState {
                     kind: aeris_contracts::WorkspaceScanOperandKind::Study as i32,
-                    study: "rsi".to_string(),
+                    study: "ema".to_string(),
                     study_parameters: vec![aeris_contracts::WorkspaceScanStudyParameterState {
                         name: "period".to_string(),
                         units: 14,

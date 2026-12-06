@@ -136,7 +136,6 @@ section_theme = थीम
 section_about = परिचय
 theme_mode_light = लाइट
 theme_mode_dark = डार्क
-preset_aria = {preset} पैलेट
 window_frameless = फ़्रेमलेस मोड
 window_drawing_toolbar = ड्रॉइंग टूलबार
 keyboard_shortcuts = कीबोर्ड शॉर्टकट

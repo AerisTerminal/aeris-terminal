@@ -19,7 +19,6 @@ pub(super) enum IndicatorMenuSection {
     MyTemplates,
     #[default]
     Technicals,
-    OrderFlow,
     Community,
 }
 

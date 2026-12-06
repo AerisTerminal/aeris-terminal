@@ -792,7 +792,7 @@ fn tpo_series_options(
             TpoCells::Blocks => TpoCellMode::Blocks,
         },
         color: colors.text_secondary.css_rgba(),
-        value_area_color: colors.primary.css_rgba(),
+        value_area_color: colors.accent.css_rgba(),
         single_print_color: colors.negative.css_rgba(),
         poc_color: colors.warning.css_rgba(),
         initial_balance_color: colors.purple.css_rgba(),
@@ -807,11 +807,11 @@ fn session_volume_profile_options(
     PeriodicProfilePresentationOptions {
         // Candle volume has no aggressor side, so the profile shows total volume.
         mode: ProfileDisplayMode::Total,
-        bid_color: colors.bearish.css_rgba(),
-        ask_color: colors.bullish.css_rgba(),
-        unknown_color: colors.text_muted.css_rgba(),
+        bid_color: colors.negative.css_rgba(),
+        ask_color: colors.positive.css_rgba(),
+        unknown_color: colors.text_tertiary.css_rgba(),
         poc_color: colors.warning.css_rgba(),
-        value_area_color: colors.primary.css_rgba(),
+        value_area_color: colors.accent.css_rgba(),
         extend_naked_levels: settings.extend_naked_levels,
         show_developing: settings.show_developing,
         ..PeriodicProfilePresentationOptions::default()

@@ -4,7 +4,7 @@
 use super::{
     App, ChartIndicatorState, Context, OrderFlowSettings, WorkspaceIndicatorTemplateState,
     WorkspaceSurface, persisted_legacy_indicator_states, persisted_order_flow_settings,
-    provider_trades_available, restored_legacy_indicator_states, restored_order_flow_settings,
+    restored_legacy_indicator_states, restored_order_flow_settings,
 };
 use aeris_localization::{tr, workspace};
 
@@ -67,16 +67,11 @@ impl WorkspaceSurface {
             .and_then(restored_order_flow_settings)
             && let Some(current) = self.chart_order_flow_settings(cx)
         {
-            let mut settings = OrderFlowSettings {
+            let settings = OrderFlowSettings {
                 display_mode: current.display_mode,
                 ticks_per_row: current.ticks_per_row,
                 ..saved
             };
-            if !provider_trades_available(self.provider) {
-                settings.show_cumulative_delta = false;
-                settings.show_delta_histogram = false;
-                settings.big_trades = None;
-            }
             self.set_chart_order_flow_settings(settings, cx);
         }
         chart.update(cx, |chart, _| chart.end_history_group());

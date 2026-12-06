@@ -216,8 +216,8 @@ const fn row_ink(theme: &AerisTheme, destructive: bool, enabled: bool) -> RowInk
             hover: None,
         },
         (false, false) => RowInk {
-            label: colors.text_muted,
-            icon: colors.text_muted,
+            label: colors.text_tertiary,
+            icon: colors.text_tertiary,
             hover: None,
         },
     }
@@ -308,7 +308,7 @@ impl MenuRow {
             theme: *theme,
             resting_fill: match kind {
                 RowKind::Compact => theme.colors.surface_secondary,
-                RowKind::SearchResult => theme.colors.surface,
+                RowKind::SearchResult => theme.colors.surface_primary,
             },
             label: label.into(),
             leading_icon: None,
@@ -428,7 +428,7 @@ impl MenuRow {
         // A highlighted row is already in its hover look, so it takes the hover ink outright; an
         // enabled row switches to it only while the pointer is over the row.
         let (label_ink, icon_ink) = if self.behavior.tone == MenuRowTone::Accent && enabled {
-            (colors.primary, colors.primary)
+            (colors.accent, colors.accent)
         } else {
             match ink.hover.filter(|_| highlighted) {
                 Some(hover) => (hover, hover),
@@ -524,7 +524,7 @@ impl RenderOnce for MenuRow {
             })
             .child(self.label.clone());
 
-        let radius = px(f32::from(RadiusToken::Sm.logical_pixels()));
+        let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
         let focus_border = platform_border_width(&self.theme);
         // The visible pill: inset inside the row so neighbouring fills and dividers never touch.
         let fill = div()
@@ -551,7 +551,7 @@ impl RenderOnce for MenuRow {
             )
             .children(
                 self.detail
-                    .map(|detail| row_detail(detail, scale, colors.text_muted)),
+                    .map(|detail| row_detail(detail, scale, colors.text_tertiary)),
             )
             .children(check_mark)
             .children(self.trailing);
@@ -766,7 +766,8 @@ impl RenderOnce for MenuPanel {
                 body.flex_1().min_h_0().overflow_y_scroll()
             })
             .when_some(self.scroll, |body, scroll| body.track_scroll(&scroll));
-        let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
+        // Dropdown and context menus take the default radius, like every control.
+        let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
         let frame = div().id(self.id.clone()).occlude().flex().flex_col();
         let panel = popover_surface(frame, &self.theme, radius)
             .font_family(platform_font_family())
@@ -957,7 +958,7 @@ mod tests {
             assert_eq!(highlighted.label_ink, c.danger_hover);
             assert_eq!(highlighted.icon_ink, c.danger_hover);
             assert_eq!(highlighted.hover_ink, None);
-            assert_eq!(row_ink(&theme, false, false).label, c.text_muted);
+            assert_eq!(row_ink(&theme, false, false).label, c.text_tertiary);
             assert_eq!(row_ink(&theme, false, true).icon, c.text_secondary);
             assert_eq!(row_ink(&theme, false, true).hover, None);
         }
@@ -983,10 +984,11 @@ mod tests {
     fn panel_inset_keeps_square_row_corners_inside_the_rounded_border() {
         // A row corner at (inset, inset) from the panel's inner edge must lie inside the corner
         // circle of the inner radius, whatever row is highlighted or scrolled to the edge.
-        let inner_radius = f32::from(RadiusToken::Default.logical_pixels())
+        let inner_radius = f32::from(RadiusToken::Df.logical_pixels())
             - AerisTheme::light().dimensions.border_width;
         let inset = PANEL_INSET.0 * ROOT_REM_PX;
-        let offset = inner_radius - inset;
+        // An inset at least the radius clears the curve entirely.
+        let offset = (inner_radius - inset).max(0.0);
         assert!(
             (offset * offset * 2.0).sqrt() <= inner_radius,
             "a {inset}px inset leaves row corners outside the {inner_radius}px corner"

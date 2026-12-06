@@ -530,14 +530,14 @@ fn price_alert_dialog_body(
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(tr!(drawing::CONDITION)),
         )
         .child(condition_dropdown(app, dialog, theme))
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(tr!(drawing::FREQUENCY)),
         )
         .child(frequency_dropdown(app, dialog, theme))
@@ -545,7 +545,7 @@ fn price_alert_dialog_body(
             div()
                 .px_3()
                 .py_2()
-                .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
                 .bg(gpui_color(field_surface(theme)))
                 .text_sm()
                 .text_color(gpui_color(colors.text_secondary))
@@ -584,7 +584,7 @@ pub(super) fn price_alert_dialog_layer(
     )
     .action(
         Button::new("price_alert_create", theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .icon(header_icon(HugeIcon::Add))
             .label(tr!(drawing::CREATE_ALERT))
             .disabled(alerts.len() >= MAXIMUM_PRICE_ALERTS_PER_CONSUMER)

@@ -451,7 +451,7 @@ pub(super) fn recording_replay_panel(
             .gap_1()
             .px_2()
             .overflow_hidden()
-            .bg(gpui_color(theme.colors.surface))
+            .bg(gpui_color(theme.colors.surface_primary))
             .children(controls)
             .into_any_element(),
     )
@@ -597,7 +597,7 @@ fn seek_bar(
                 .h_full()
                 .w(px(filled))
                 .rounded_full()
-                .bg(gpui_color(theme.colors.primary)),
+                .bg(gpui_color(theme.colors.accent)),
         )
         .child(
             canvas(

@@ -11,10 +11,9 @@ pub(super) use chart_state_codecs::{
     runtime_managed_indicator,
 };
 use chart_state_codecs::{
-    big_trades_filter_draft, big_trades_volume_text, chart_order_book_depth,
     chart_study_input_requirements, chart_study_pane, chart_study_plot, chart_study_point_style,
-    chart_study_scale, chart_study_threshold, parse_big_trades_minimum_volume,
-    parse_volume_average_length, persisted_legacy_indicator_states, persisted_order_flow_settings,
+    chart_study_scale, chart_study_threshold, parse_volume_average_length,
+    persisted_legacy_indicator_states, persisted_order_flow_settings,
     restored_legacy_indicator_states, restored_order_flow_settings, tpo_period_interval,
     tpo_period_minutes,
 };
@@ -24,7 +23,7 @@ use chart_state_codecs::{
     restored_session_profile_settings, restored_volume_settings,
 };
 pub(super) use indicator_menu::{
-    IndicatorMenuEntry, IndicatorMenuGroup, OrderFlowMenuStudy, indicator_menu_scroll_item,
+    IndicatorMenuEntry, IndicatorMenuGroup, indicator_menu_scroll_item,
 };
 pub(super) use study_codecs::{
     default_large_trades_runtime_study, default_runtime_study, persisted_output_colors,
@@ -197,8 +196,6 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         chart: init.startup.chart,
         order_book: init.order_book,
         order_flow: OrderFlowPresenter::default(),
-        open_interest_refresh: OpenInterestRefreshState::default(),
-        liquidations_refresh: OpenInterestRefreshState::default(),
         context_panel: init.context_panel,
         chart_time_zone: init.chart_time_zone,
         pending_chart_sync_events: VecDeque::new(),
@@ -405,18 +402,6 @@ fn volume_dialog_settings(dialog: &VolumeDialogState, cx: &App) -> Result<Volume
     Ok(settings)
 }
 
-/// The filter a big-trades dialog shows, or why its typed minimum cannot be used.
-fn big_trades_dialog_filter(
-    dialog: &BigTradesDialogState,
-    cx: &App,
-) -> Result<BigTradesFilter, String> {
-    match dialog.intensity {
-        Some(intensity) => Ok(BigTradesFilter::Auto { intensity }),
-        None => parse_big_trades_minimum_volume(dialog.minimum_volume.read(cx).value().as_ref())
-            .map(|minimum_volume| BigTradesFilter::Fixed { minimum_volume }),
-    }
-}
-
 /// Runs a settings dialog's `preview` each time `input`'s text changes, so typed values reach
 /// the chart while they are typed.
 pub(super) fn preview_on_change(
@@ -542,7 +527,8 @@ impl PanePresentation {
             .as_ref()
             .and_then(restored_tpo_settings)
             .unwrap_or_default();
-        chart.update(cx, |chart, _| {
+        chart.update(cx, |chart, chart_cx| {
+            chart_cx.notify();
             let mut failed = chart.set_time_zone(&state.time_zone).is_err();
             failed |= chart
                 .set_order_lines_extend_left(state.extend_order_lines_left.unwrap_or(false))
@@ -552,7 +538,7 @@ impl PanePresentation {
             }
             chart.set_legend_options(legend);
             if let Some(order_flow) = order_flow {
-                failed |= chart.set_order_flow_settings(order_flow).is_err();
+                chart.set_order_flow_settings(order_flow);
             }
             // Before the chart type, so a restored TPO chart is drawn once with its settings.
             chart.set_tpo_settings(tpo);
@@ -2052,9 +2038,6 @@ impl WorkspaceSurface {
         if self.order_flow.tape().is_some() {
             self.apply_trade_tape_to_chart(TapeApply::Reset, cx);
         }
-        self.apply_order_book_to_chart(cx);
-        self.sync_open_interest(cx);
-        self.sync_liquidations(cx);
         self.synchronize_runtime_studies(cx);
         self.replay_retained_studies_to_chart(cx);
         self.sync_cloud_study_update_badges(cx);
@@ -2067,21 +2050,10 @@ impl WorkspaceSurface {
         if super::provider_trades_available(self.provider) {
             return;
         }
-        chart.update(cx, |chart, _| {
+        chart.update(cx, |chart, chart_cx| {
             if chart.chart_type() == ChartType::Footprint {
                 chart.set_chart_type(ChartType::Candles);
-            }
-            let settings = chart.order_flow_settings();
-            let without_tape = OrderFlowSettings {
-                show_cumulative_delta: false,
-                show_delta_histogram: false,
-                big_trades: None,
-                ..settings
-            };
-            if without_tape != settings
-                && let Err(error) = chart.set_order_flow_settings(without_tape)
-            {
-                diagnostic!("Aeris tape studies could not be removed: {error}");
+                chart_cx.notify();
             }
         });
     }
@@ -2109,8 +2081,9 @@ impl WorkspaceSurface {
         if let (Some(chart), ReplayStreamUpdate::Snapshot(snapshot), Some(name)) =
             (&self.chart, &update, &self.provider_display_name)
         {
-            chart.update(cx, |chart, _| {
+            chart.update(cx, |chart, chart_cx| {
                 chart.set_provider_display_name(name, snapshot);
+                chart_cx.notify();
             });
         }
         self.worker_label = worker_label;
@@ -2137,13 +2110,16 @@ impl WorkspaceSurface {
                 return;
             }
             (Some(chart), update) => {
-                let (accepted, recovery_pending) = chart.update(cx, |chart, _| {
+                let (accepted, recovery_pending) = chart.update(cx, |chart, chart_cx| {
                     let accepted = chart.try_queue_replay_update(update).is_ok();
                     if !accepted {
                         diagnostic!(
                             "chart rejected a market update; canonical resnapshot required"
                         );
                     }
+                    // The chart applies queued bars when it renders, and a cached chart
+                    // renders only when notified.
+                    chart_cx.notify();
                     (accepted, chart.replay_bridge_metrics().recovery_pending)
                 });
                 publication_chart_state(accepted, recovery_pending)
@@ -3037,73 +3013,8 @@ impl WorkspaceSurface {
             .chart_pane_controller
             .accept_publication(frame.selection_generation)
         {
-            let installed = self.order_book.update(cx, |order_book, order_book_cx| {
+            self.order_book.update(cx, |order_book, order_book_cx| {
                 order_book.replace_frame(frame, order_book_cx)
-            });
-            if installed {
-                self.apply_order_book_to_chart(cx);
-            }
-        }
-    }
-
-    /// Projects the pane's current book, owned by its order-book view, into the chart's
-    /// right-edge depth bars and depth heatmap while either indicator is shown. The heatmap
-    /// records each book at the moment it reaches the pane.
-    fn apply_order_book_to_chart(&self, cx: &mut Context<Self>) {
-        let Some(chart) = &self.chart else {
-            return;
-        };
-        let settings = chart.read(cx).order_flow_settings();
-        let bars = settings.order_book_depth.is_some_and(|book| book.visible);
-        let heatmap = settings
-            .depth_heatmap
-            .is_some_and(|heatmap| heatmap.visible);
-        if !bars && !heatmap {
-            return;
-        }
-        let Some((identity, depth)) = self
-            .order_book
-            .read(cx)
-            .frame()
-            .map(|frame| (frame.instrument_id.clone(), chart_order_book_depth(frame)))
-        else {
-            return;
-        };
-        let timestamp_micros = self.lifecycle.clock().wall_unix_nanos().div_euclid(1_000);
-        let drawn = chart.update(cx, |chart, chart_cx| {
-            let drawn = if let Some((tick_size, bids, asks)) = depth {
-                let bars = if bars {
-                    chart.apply_order_book_depth(&identity, tick_size, bids.clone(), asks.clone())
-                } else {
-                    Ok(())
-                };
-                let heatmap = if heatmap {
-                    chart.apply_depth_heatmap(&identity, tick_size, timestamp_micros, bids, asks)
-                } else {
-                    Ok(())
-                };
-                bars.and(heatmap)
-            } else {
-                chart.clear_order_book_depth();
-                chart.clear_depth_heatmap();
-                Ok(())
-            };
-            chart_cx.notify();
-            drawn
-        });
-        if let Err(error) = drawn {
-            diagnostic!("Aeris order book could not be drawn on the chart: {error}");
-        }
-    }
-
-    /// Removes the chart's drawn book and recorded book history when the pane's book stops or
-    /// changes instrument.
-    fn clear_chart_order_book_depth(&self, cx: &mut Context<Self>) {
-        if let Some(chart) = &self.chart {
-            chart.update(cx, |chart, chart_cx| {
-                chart.clear_order_book_depth();
-                chart.clear_depth_heatmap();
-                chart_cx.notify();
             });
         }
     }
@@ -3400,7 +3311,6 @@ impl WorkspaceSurface {
         }
         Self::clear_indicator_failure("study", cx);
         self.synchronize_runtime_studies(cx);
-        self.sync_open_interest(cx);
         self.sync_cloud_study_update_badges(cx);
         cx.notify();
     }
@@ -3869,7 +3779,6 @@ impl WorkspaceSurface {
                 .retain(|identifier, _| self.studies.references_identifier(identifier));
             self.persistence.mark_dirty();
             Self::clear_indicator_failure("study", cx);
-            self.sync_open_interest(cx);
         }
         if self
             .study_settings_dialog()
@@ -4351,15 +4260,12 @@ impl WorkspaceSurface {
                 self.order_book.update(cx, |order_book, order_book_cx| {
                     order_book.clear(order_book_cx);
                 });
-                self.clear_chart_order_book_depth(cx);
                 self.order_flow.clear_instrument();
             }
         }
         self.persistence.forget_viewports();
         self.chart_state = ChartState::Loading;
         self.sync_order_book_demand(cx);
-        self.open_interest_refresh.cancel();
-        self.liquidations_refresh.cancel();
         cx.notify();
     }
 
@@ -4406,7 +4312,6 @@ impl WorkspaceSurface {
         self.order_book.update(cx, |order_book, order_book_cx| {
             order_book.clear(order_book_cx);
         });
-        self.clear_chart_order_book_depth(cx);
         self.order_flow.clear_instrument();
         let restored = product.and_then(|product| {
             self.market_worker
@@ -4528,7 +4433,6 @@ impl WorkspaceSurface {
                         order_book_cx,
                     );
                 });
-                self.clear_chart_order_book_depth(cx);
             }
             FeedConnectionState::Discovering
             | FeedConnectionState::Authenticating
@@ -4552,7 +4456,6 @@ impl WorkspaceSurface {
                 self.order_book.update(cx, |order_book, order_book_cx| {
                     order_book.mark_unavailable(order_book_cx);
                 });
-                self.clear_chart_order_book_depth(cx);
             }
         }
         cx.notify();
@@ -4591,7 +4494,8 @@ impl WorkspaceSurface {
     }
 
     fn apply_chart_chrome_to_chart(&self, chart: &Entity<AerisChartView>, cx: &mut Context<Self>) {
-        chart.update(cx, |chart, _| {
+        chart.update(cx, |chart, chart_cx| {
+            chart_cx.notify();
             chart.apply_indicator_chrome_preferences(
                 self.chart_chrome.indicator_name_labels_visible,
                 self.chart_chrome.indicator_value_labels_visible,
@@ -4694,7 +4598,10 @@ impl WorkspaceSurface {
             return;
         }
         let states = self.retained_chart_presentation.indicators.clone();
-        let result = chart.update(cx, |chart, _| chart.restore_indicator_states(&states));
+        let result = chart.update(cx, |chart, chart_cx| {
+            chart_cx.notify();
+            chart.restore_indicator_states(&states)
+        });
         if let Err(error) = result {
             diagnostic!("Aeris chart indicators could not be restored: {error}");
         }
@@ -4891,31 +4798,9 @@ impl WorkspaceSurface {
     pub(super) fn indicator_menu_entries(&self, cx: &App) -> Vec<IndicatorMenuEntry> {
         let query = self.indicator_input.read(cx).value().to_string();
         let query_key = chart_chrome::indicator_search_key(&query);
-        let trades = super::provider_trades_available(self.provider);
-        let order_flow = self
-            .chart
-            .is_some()
-            .then_some(OrderFlowMenuStudy::ALL)
-            .into_iter()
-            .flatten()
-            .filter(|study| trades || !study.needs_trades())
-            .filter(|study| chart_chrome::indicator_search_key(study.label()).contains(&query_key))
-            .map(IndicatorMenuEntry::OrderFlow);
         let indicators = chart_chrome::filter_indicator_specs(&query)
             .into_iter()
             .map(IndicatorMenuEntry::Indicator);
-        let builtins = BuiltinIndicator::ALL
-            .into_iter()
-            .filter(|indicator| {
-                [
-                    indicator.identifier(),
-                    indicator.label(),
-                    indicator.parameters(),
-                ]
-                .into_iter()
-                .any(|value| chart_chrome::indicator_search_key(value).contains(&query_key))
-            })
-            .map(IndicatorMenuEntry::Builtin);
         let user_scripts = self
             .cached_user_scripts
             .iter()
@@ -4932,11 +4817,7 @@ impl WorkspaceSurface {
                 favorite: manifest.favorite,
             });
         let favorites = self.chart_chrome.indicator_favorites;
-        let mut entries: Vec<IndicatorMenuEntry> = user_scripts
-            .chain(order_flow)
-            .chain(indicators)
-            .chain(builtins)
-            .collect();
+        let mut entries: Vec<IndicatorMenuEntry> = user_scripts.chain(indicators).collect();
         entries.sort_by_key(|entry| entry.group(favorites));
         entries
     }
@@ -4969,12 +4850,8 @@ impl WorkspaceSurface {
         cx: &mut Context<Self>,
     ) -> bool {
         match entry {
-            IndicatorMenuEntry::OrderFlow(study) => self.add_order_flow_study(study, cx),
             IndicatorMenuEntry::Indicator(spec) => {
                 self.add_indicator(super::native_indicator(spec.kind), cx)
-            }
-            IndicatorMenuEntry::Builtin(indicator) => {
-                self.add_indicator(ChartIndicator::Builtin(indicator), cx)
             }
             IndicatorMenuEntry::UserScript { identifier, .. } => {
                 Self::add_user_script_from_menu(&identifier, cx)
@@ -5142,55 +5019,31 @@ impl WorkspaceSurface {
         true
     }
 
-    /// Adds a tape-derived order-flow indicator through the order-flow settings owner.
-    pub(super) fn add_order_flow_study(
+    /// Applies `settings` through the chart, returning whether the chart holds them now.
+    pub(super) fn set_chart_order_flow_settings(
         &mut self,
-        study: OrderFlowMenuStudy,
+        settings: OrderFlowSettings,
         cx: &mut Context<Self>,
     ) -> bool {
-        if study.needs_trades() && !super::provider_trades_available(self.provider) {
-            return false;
-        }
-        if study == OrderFlowMenuStudy::BigTrades {
-            return self.add_large_trades_runtime_study(cx);
-        }
-        let Some(mut settings) = self.chart_order_flow_settings(cx) else {
+        let Some(chart) = &self.chart else {
             return false;
         };
-        match study {
-            OrderFlowMenuStudy::CumulativeDelta => settings.show_cumulative_delta = true,
-            OrderFlowMenuStudy::Delta => settings.show_delta_histogram = true,
-            OrderFlowMenuStudy::BigTrades => unreachable!(),
-            OrderFlowMenuStudy::OrderBookDepth => {
-                settings.order_book_depth = Some(OrderBookDepthSettings {
-                    visible: true,
-                    ..settings.order_book_depth.unwrap_or_default()
-                });
+        let changed = chart.update(cx, |chart, chart_cx| {
+            let changed = chart.set_order_flow_settings(settings);
+            if changed {
+                chart_cx.notify();
             }
-            OrderFlowMenuStudy::DepthHeatmap => {
-                settings.depth_heatmap = Some(DepthHeatmapSettings { visible: true });
-            }
-            OrderFlowMenuStudy::OpenInterest => {
-                settings.open_interest = Some(OpenInterestSettings {
-                    visible: true,
-                    ..settings.open_interest.unwrap_or_default()
-                });
-            }
-            OrderFlowMenuStudy::Liquidations => {
-                settings.liquidations = Some(LiquidationsSettings {
-                    visible: true,
-                    ..settings.liquidations.unwrap_or_default()
-                });
-            }
+            changed
+        });
+        if changed {
+            self.order_flow_settings_applied(cx);
         }
-        self.set_chart_order_flow_settings(settings, cx);
         true
     }
 
-    /// Follows order-flow settings the chart now holds: persists them and feeds the tape and
-    /// order book the indicators they show.
-    pub(super) fn order_flow_settings_applied(&mut self, cx: &mut Context<Self>) {
-        Self::clear_indicator_failure("order_flow", cx);
+    /// Follows the footprint settings the chart now holds: persists them and refreshes the tape
+    /// window the footprint draws from.
+    fn order_flow_settings_applied(&mut self, cx: &mut Context<Self>) {
         self.retained_chart_presentation.rejected_saved.order_flow = false;
         self.persistence.mark_dirty();
         if self.order_flow.tape().is_some()
@@ -5202,253 +5055,7 @@ impl WorkspaceSurface {
             self.apply_trade_tape_to_chart(TapeApply::Reset, cx);
         }
         self.sync_order_book_demand(cx);
-        self.apply_order_book_to_chart(cx);
-        self.sync_open_interest(cx);
-        self.sync_liquidations(cx);
         cx.notify();
-    }
-
-    /// Starts, updates, or cancels the pane's bounded background Open Interest refresh loop so
-    /// the sub-pane stays synced across symbol switches, timeframe changes, and live updates.
-    #[allow(clippy::too_many_lines)]
-    pub(super) fn sync_open_interest(&mut self, cx: &mut Context<Self>) {
-        const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
-        // A user script's registration fills its cached spec before it becomes active, and
-        // registration and removal both re-run this sync, so the UI thread never reads a
-        // project from disk here.
-        let active_study_needs_oi = self.studies.active().iter().any(|active| {
-            self.cached_user_wasm_studies
-                .get(&active.persisted.identifier)
-                .is_some_and(|cached| cached.spec.requires_open_interest)
-        });
-        let enabled = self
-            .chart
-            .as_ref()
-            .is_some_and(|chart| chart.read(cx).order_flow_settings().open_interest.is_some())
-            || active_study_needs_oi;
-        let Some(product) = self.product.clone().filter(|_| enabled) else {
-            self.open_interest_refresh.cancel();
-            return;
-        };
-        let market = self.lifecycle.market().clone();
-        if !market.supports_open_interest(&product.provider) {
-            self.open_interest_refresh.cancel();
-            if let Some(chart) = &self.chart {
-                chart.update(cx, |chart, chart_cx| {
-                    if chart.clear_open_interest() {
-                        chart_cx.notify();
-                    }
-                });
-            }
-            return;
-        }
-        let interval = self.interval;
-        let key = (
-            product.provider.clone(),
-            product.instrument_id.clone(),
-            interval,
-        );
-        if self.open_interest_refresh.active_key.as_ref() == Some(&key) {
-            return;
-        }
-        self.open_interest_refresh.cancel();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let loop_stop = Arc::clone(&stop);
-        let task = cx.spawn(async move |this, cx| {
-            loop {
-                if loop_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                let fetch_market = market.clone();
-                let fetch_product = product.clone();
-                let fetch_stop = Arc::clone(&loop_stop);
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fetch_market.fetch_open_interest(
-                            &fetch_product,
-                            interval,
-                            aeris_market_runtime::MAXIMUM_OPEN_INTEREST_POINTS,
-                            &fetch_stop,
-                        )
-                    })
-                    .await;
-                if loop_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                if let Ok(samples) = result {
-                    let points: Vec<aeris_chart_integration::ChartOpenInterestBar> = samples
-                        .into_iter()
-                        .map(|sample| aeris_chart_integration::ChartOpenInterestBar {
-                            timestamp_unix_nanos: sample.timestamp_unix_nanos,
-                            open: None,
-                            high: sample.high_contracts,
-                            low: sample.low_contracts,
-                            close: sample.contracts,
-                        })
-                        .collect();
-                    let still_open = this.update(cx, |surface, surface_cx| {
-                        let Some(chart) = surface.chart.clone() else {
-                            return false;
-                        };
-                        let still_same = surface.product.as_ref().is_some_and(|current| {
-                            current.provider == product.provider
-                                && current.instrument_id == product.instrument_id
-                                && surface.interval == interval
-                        });
-                        if !still_same {
-                            return false;
-                        }
-                        chart.update(surface_cx, |chart, chart_cx| {
-                            if chart.apply_open_interest(&points) {
-                                chart_cx.notify();
-                            }
-                        });
-                        true
-                    });
-                    if !matches!(still_open, Ok(true)) {
-                        break;
-                    }
-                }
-                cx.background_executor().timer(REFRESH_INTERVAL).await;
-            }
-        });
-        self.open_interest_refresh.active_key = Some(key);
-        self.open_interest_refresh.stop = Some(stop);
-        self.open_interest_refresh.task = Some(task);
-    }
-
-    /// Starts, updates, or cancels the pane's bounded background Liquidations refresh loop so the
-    /// sub-pane stays synced across symbol switches, timeframe changes, and live exchange updates.
-    pub(super) fn sync_liquidations(&mut self, cx: &mut Context<Self>) {
-        const REFRESH_INTERVAL: Duration = Duration::from_secs(5);
-        let enabled = self
-            .chart
-            .as_ref()
-            .is_some_and(|chart| chart.read(cx).order_flow_settings().liquidations.is_some());
-        let Some(product) = self.product.clone().filter(|_| enabled) else {
-            self.liquidations_refresh.cancel();
-            return;
-        };
-        let market = self.lifecycle.market().clone();
-        if !market.supports_liquidations(&product.provider) {
-            self.liquidations_refresh.cancel();
-            if let Some(chart) = &self.chart {
-                chart.update(cx, |chart, chart_cx| {
-                    if chart.clear_liquidations() {
-                        chart_cx.notify();
-                    }
-                });
-            }
-            return;
-        }
-        let interval = self.interval;
-        let key = (
-            product.provider.clone(),
-            product.instrument_id.clone(),
-            interval,
-        );
-        if self.liquidations_refresh.active_key.as_ref() == Some(&key) {
-            return;
-        }
-        self.liquidations_refresh.cancel();
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let loop_stop = Arc::clone(&stop);
-        let task = cx.spawn(async move |this, cx| {
-            loop {
-                if loop_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                let fetch_market = market.clone();
-                let fetch_product = product.clone();
-                let fetch_stop = Arc::clone(&loop_stop);
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        fetch_market.fetch_liquidations(
-                            &fetch_product,
-                            interval,
-                            aeris_market_runtime::MAXIMUM_LIQUIDATION_POINTS,
-                            &fetch_stop,
-                        )
-                    })
-                    .await;
-                if loop_stop.load(std::sync::atomic::Ordering::Acquire) {
-                    break;
-                }
-                if let Ok(samples) = result {
-                    let points: Vec<aeris_chart_integration::ChartLiquidationSample> = samples
-                        .into_iter()
-                        .map(|sample| aeris_chart_integration::ChartLiquidationSample {
-                            timestamp_unix_nanos: sample.timestamp_unix_nanos,
-                            long_usd: sample.long_usd,
-                            short_usd: sample.short_usd,
-                            long_contracts: sample.long_contracts,
-                            short_contracts: sample.short_contracts,
-                        })
-                        .collect();
-                    let still_open = this.update(cx, |surface, surface_cx| {
-                        let Some(chart) = surface.chart.clone() else {
-                            return false;
-                        };
-                        let still_same = surface.product.as_ref().is_some_and(|current| {
-                            current.provider == product.provider
-                                && current.instrument_id == product.instrument_id
-                                && surface.interval == interval
-                        });
-                        if !still_same {
-                            return false;
-                        }
-                        chart.update(surface_cx, |chart, chart_cx| {
-                            if chart.apply_liquidations(&points) {
-                                chart_cx.notify();
-                            }
-                        });
-                        true
-                    });
-                    if !matches!(still_open, Ok(true)) {
-                        break;
-                    }
-                }
-                cx.background_executor().timer(REFRESH_INTERVAL).await;
-            }
-        });
-        self.liquidations_refresh.active_key = Some(key);
-        self.liquidations_refresh.stop = Some(stop);
-        self.liquidations_refresh.task = Some(task);
-    }
-
-    /// Applies `settings` through the chart, returning whether the chart holds them now.
-    pub(super) fn set_chart_order_flow_settings(
-        &mut self,
-        settings: OrderFlowSettings,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(chart) = &self.chart else {
-            return false;
-        };
-        match chart.update(cx, |chart, chart_cx| {
-            let changed = chart.edit_order_flow_settings(settings)?;
-            if changed {
-                chart_cx.notify();
-            }
-            Ok::<_, aeris_chart_integration::InvalidOrderFlowSettings>(changed)
-        }) {
-            Ok(true) => {
-                self.order_flow_settings_applied(cx);
-                true
-            }
-            Ok(false) => true,
-            Err(_) => {
-                Self::post_indicator_failure(
-                    "order_flow",
-                    tr!(workspace::ORDER_FLOW_UNAVAILABLE),
-                    tr!(workspace::ORDER_FLOW_SETTINGS_FAILED),
-                    cx,
-                );
-                false
-            }
-        }
     }
 
     pub(super) fn cycle_time_sales_side_filter(&mut self, cx: &mut Context<Self>) {
@@ -5474,13 +5081,19 @@ impl WorkspaceSurface {
 
     pub(super) fn suspend_chart_pointer(&mut self, cx: &mut Context<Self>) {
         if let Some(chart) = &self.chart {
-            chart.update(cx, |chart, _| chart.suspend_pointer_interaction());
+            chart.update(cx, |chart, chart_cx| {
+                chart.suspend_pointer_interaction();
+                chart_cx.notify();
+            });
         }
     }
 
     pub(super) fn resume_chart_pointer(&mut self, cx: &mut Context<Self>) {
         if let Some(chart) = &self.chart {
-            chart.update(cx, |chart, _| chart.resume_pointer_interaction());
+            chart.update(cx, |chart, chart_cx| {
+                chart.resume_pointer_interaction();
+                chart_cx.notify();
+            });
         }
     }
 
@@ -6188,19 +5801,10 @@ impl WorkspaceSurface {
         cx.notify();
     }
 
-    /// How much of the book this pane's shown consumers need: a docked panel, the chart's
-    /// right-edge book or its depth heatmap need depth, and the docked book's queue column
-    /// also needs each price's resting orders.
+    /// How much of the book this pane's shown consumers need: a docked panel needs depth, and
+    /// the docked book's queue column also needs each price's resting orders.
     fn order_book_detail(&self, cx: &App) -> OrderBookDetail {
-        let depth = self.chrome.side_panels().needs_order_book()
-            || self.chart.as_ref().is_some_and(|chart| {
-                let settings = chart.read(cx).order_flow_settings();
-                settings.order_book_depth.is_some_and(|book| book.visible)
-                    || settings
-                        .depth_heatmap
-                        .is_some_and(|heatmap| heatmap.visible)
-            });
-        if !depth {
+        if !self.chrome.side_panels().needs_order_book() {
             OrderBookDetail::Hidden
         } else if self.chrome.side_panels().contains(SidePanel::OrderBook)
             && self
@@ -6478,7 +6082,13 @@ impl WorkspaceSurface {
         let Some(chart) = self.chart.as_ref() else {
             return false;
         };
-        let changed = chart.update(cx, |chart, _| chart.apply_external_sync_event(kind));
+        let changed = chart.update(cx, |chart, chart_cx| {
+            let changed = chart.apply_external_sync_event(kind);
+            if changed {
+                chart_cx.notify();
+            }
+            changed
+        });
         if changed {
             cx.notify();
         }
@@ -6755,9 +6365,7 @@ impl WorkspaceSurface {
     pub(super) fn cancel_indicator_settings_dialog(&mut self, cx: &mut Context<Self>) {
         match &self.indicator_settings_dialog {
             Some(IndicatorSettingsDialog::Study(_)) => self.close_study_settings_dialog(cx),
-            Some(IndicatorSettingsDialog::BigTrades(_)) => self.close_big_trades_dialog(cx),
             Some(IndicatorSettingsDialog::Volume(_)) => self.close_volume_dialog(cx),
-            Some(IndicatorSettingsDialog::OrderFlow(_)) => self.close_order_flow_dialog(cx),
             Some(IndicatorSettingsDialog::SessionProfile(_)) => {
                 self.close_session_profile_dialog(cx);
             }
@@ -6778,8 +6386,6 @@ impl WorkspaceSurface {
         let kind = match &dialog {
             IndicatorSettingsDialog::Study(_) => "study",
             IndicatorSettingsDialog::Volume(_) => "volume_settings",
-            IndicatorSettingsDialog::BigTrades(_) => "big_trades_settings",
-            IndicatorSettingsDialog::OrderFlow(_) => "order_flow_settings",
             IndicatorSettingsDialog::SessionProfile(_) => "session_profile_settings",
             IndicatorSettingsDialog::Drawing(_) => "drawing",
         };
@@ -6804,20 +6410,6 @@ impl WorkspaceSurface {
         }
     }
 
-    pub(super) const fn big_trades_dialog(&self) -> Option<&BigTradesDialogState> {
-        match &self.indicator_settings_dialog {
-            Some(IndicatorSettingsDialog::BigTrades(dialog)) => Some(dialog),
-            _ => None,
-        }
-    }
-
-    const fn big_trades_dialog_mut(&mut self) -> Option<&mut BigTradesDialogState> {
-        match &mut self.indicator_settings_dialog {
-            Some(IndicatorSettingsDialog::BigTrades(dialog)) => Some(dialog),
-            _ => None,
-        }
-    }
-
     pub(super) const fn volume_dialog(&self) -> Option<&VolumeDialogState> {
         match &self.indicator_settings_dialog {
             Some(IndicatorSettingsDialog::Volume(dialog)) => Some(dialog),
@@ -6836,9 +6428,7 @@ impl WorkspaceSurface {
     const fn indicator_settings_menu_mut(&mut self) -> Option<&mut Option<String>> {
         match &mut self.indicator_settings_dialog {
             Some(IndicatorSettingsDialog::Study(dialog)) => Some(&mut dialog.menu),
-            Some(IndicatorSettingsDialog::BigTrades(dialog)) => Some(&mut dialog.menu),
             Some(IndicatorSettingsDialog::Volume(dialog)) => Some(&mut dialog.menu),
-            Some(IndicatorSettingsDialog::OrderFlow(dialog)) => Some(&mut dialog.menu),
             Some(IndicatorSettingsDialog::SessionProfile(dialog)) => Some(&mut dialog.menu),
             Some(IndicatorSettingsDialog::Drawing(_)) | None => None,
         }
@@ -6851,9 +6441,6 @@ impl WorkspaceSurface {
             dialog.color_picker = None;
         }
         if let Some(dialog) = self.study_settings_dialog_mut() {
-            dialog.color_picker = None;
-        }
-        if let Some(dialog) = self.order_flow_dialog_mut() {
             dialog.color_picker = None;
         }
         if let Some(open) = self.indicator_settings_menu_mut() {
@@ -7193,8 +6780,9 @@ impl WorkspaceSurface {
                 {
                     if let Some(chart) = &self.chart {
                         let fmt = spec.value_format;
-                        chart.update(cx, |chart, _| {
+                        chart.update(cx, |chart, chart_cx| {
                             chart.set_study_value_format(study_id.get(), fmt);
+                            chart_cx.notify();
                         });
                     }
                     self.apply_study_style(study_id, spec.line_width, &output_colors, cx);
@@ -7577,205 +7165,6 @@ impl WorkspaceSurface {
         cx.notify();
     }
 
-    /// Opens the chart's big-trades settings; every valid edit previews on the chart. An
-    /// automatic filter seeds the fixed minimum with the volume it currently applies, so
-    /// switching to a fixed filter starts there.
-    pub(super) fn open_big_trades_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(active) = self.studies.active().iter().find(|active| {
-            active.persisted.identifier == aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER
-        }) {
-            self.open_study_settings_dialog(active.study_id, window, cx);
-            return;
-        }
-        let Some((settings, threshold)) = self.chart.as_ref().map(|chart| {
-            let chart = chart.read(cx);
-            (
-                chart.order_flow_settings().big_trades,
-                chart.big_trades_threshold(),
-            )
-        }) else {
-            return;
-        };
-        let Some(settings) = settings else {
-            Self::post_indicator_failure(
-                "big_trades_settings",
-                tr!(workspace::ORDER_FLOW_UNAVAILABLE),
-                tr!(workspace::BIG_TRADES_REMOVED),
-                cx,
-            );
-            return;
-        };
-        let (intensity, fixed_minimum) = big_trades_filter_draft(settings.filter);
-        let minimum_volume = cx.new(|input_cx| {
-            InputState::new(window, input_cx).placeholder(tr!(workspace::ORDER_VOLUME))
-        });
-        if let Some(volume) = fixed_minimum.or(threshold) {
-            minimum_volume.update(cx, |input, input_cx| {
-                input.set_value(big_trades_volume_text(volume), window, input_cx);
-            });
-        }
-        let subscriptions = vec![preview_on_change(
-            &minimum_volume,
-            window,
-            cx,
-            Self::preview_big_trades_dialog,
-        )];
-        self.open_indicator_settings_dialog(
-            IndicatorSettingsDialog::BigTrades(BigTradesDialogState {
-                original: settings,
-                intensity,
-                size: settings.size,
-                show_volume: settings.show_volume,
-                minimum_volume,
-                menu: None,
-                message: None,
-                _subscriptions: subscriptions,
-            }),
-            cx,
-        );
-    }
-
-    /// Cancel: closes the dialog and restores the settings it opened with.
-    pub(super) fn close_big_trades_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(original) = self.big_trades_dialog().map(|dialog| dialog.original) else {
-            return;
-        };
-        self.indicator_settings_dialog = None;
-        // Big trades removed while the dialog was open has nothing left to restore.
-        if let Err(error) =
-            self.apply_big_trades_settings(original.filter, original.size, original.show_volume, cx)
-        {
-            aeris_observability::diagnostic!("Big trades dialog restore skipped: {error}");
-        }
-        cx.notify();
-    }
-
-    /// Shows the dialog's settings on the chart, or why they cannot be shown.
-    fn preview_big_trades_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = self.big_trades_dialog() else {
-            return;
-        };
-        let (size, show_volume) = (dialog.size, dialog.show_volume);
-        let result = big_trades_dialog_filter(dialog, cx)
-            .and_then(|filter| self.apply_big_trades_settings(filter, size, show_volume, cx));
-        if let Some(dialog) = self.big_trades_dialog_mut() {
-            dialog.message = result.err();
-        }
-        cx.notify();
-    }
-
-    /// Hands the big-trades settings to the order-flow settings owner. Visibility stays with the
-    /// legend.
-    fn apply_big_trades_settings(
-        &mut self,
-        filter: BigTradesFilter,
-        size: BigTradesSize,
-        show_volume: bool,
-        cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let Some(mut settings) = self.chart_order_flow_settings(cx) else {
-            return Err(tr!(workspace::CHART_UNAVAILABLE_DIALOG).to_string());
-        };
-        let Some(current) = settings.big_trades else {
-            return Err(tr!(workspace::BIG_TRADES_REMOVED_DIALOG).to_string());
-        };
-        let replacement = BigTradesSettings {
-            filter,
-            size,
-            show_volume,
-            visible: current.visible,
-        };
-        if replacement == current {
-            return Ok(());
-        }
-        settings.big_trades = Some(replacement);
-        if self.set_chart_order_flow_settings(settings, cx) {
-            Ok(())
-        } else {
-            Err(tr!(workspace::CHART_APPLY_SETTINGS_FAILED).to_string())
-        }
-    }
-
-    pub(super) fn set_big_trades_dialog_filter(
-        &mut self,
-        intensity: Option<BigTradesIntensity>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.big_trades_dialog_mut()
-            && dialog.intensity != intensity
-        {
-            dialog.intensity = intensity;
-            self.preview_big_trades_dialog(cx);
-        }
-    }
-
-    pub(super) fn set_big_trades_dialog_size(
-        &mut self,
-        size: BigTradesSize,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.big_trades_dialog_mut()
-            && dialog.size != size
-        {
-            dialog.size = size;
-            self.preview_big_trades_dialog(cx);
-        }
-    }
-
-    pub(super) fn set_big_trades_dialog_show_volume(
-        &mut self,
-        show_volume: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(dialog) = self.big_trades_dialog_mut()
-            && dialog.show_volume != show_volume
-        {
-            dialog.show_volume = show_volume;
-            self.preview_big_trades_dialog(cx);
-        }
-    }
-
-    pub(super) fn reset_big_trades_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = self.big_trades_dialog_mut() else {
-            return;
-        };
-        let defaults = BigTradesSettings::default();
-        let (intensity, fixed_minimum) = big_trades_filter_draft(defaults.filter);
-        if let Some(volume) = fixed_minimum {
-            dialog.minimum_volume.update(cx, |input, input_cx| {
-                input.set_value(big_trades_volume_text(volume), window, input_cx);
-            });
-        }
-        dialog.intensity = intensity;
-        dialog.size = defaults.size;
-        dialog.show_volume = defaults.show_volume;
-        self.preview_big_trades_dialog(cx);
-    }
-
-    /// Apply: keeps the settings the chart already shows, closing only when they are valid.
-    pub(super) fn apply_big_trades_dialog(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = self.big_trades_dialog() else {
-            return;
-        };
-        let (size, show_volume) = (dialog.size, dialog.show_volume);
-        let applied = big_trades_dialog_filter(dialog, cx)
-            .and_then(|filter| self.apply_big_trades_settings(filter, size, show_volume, cx));
-        match applied {
-            Ok(()) => {
-                self.indicator_settings_dialog = None;
-                cx.notify();
-            }
-            Err(message) => self.show_big_trades_message(message, cx),
-        }
-    }
-
-    fn show_big_trades_message(&mut self, message: String, cx: &mut Context<Self>) {
-        if let Some(dialog) = self.big_trades_dialog_mut() {
-            dialog.message = Some(message);
-        }
-        cx.notify();
-    }
-
     /// Opens the chart's volume settings; every valid edit previews on the chart.
     pub(super) fn open_volume_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((settings, defaults)) = self.chart.as_ref().map(|chart| {
@@ -8140,64 +7529,6 @@ impl WorkspaceSurface {
             Self::clear_indicator_failure("volume_settings", cx);
         }
         self.retain_chart_presentation(cx);
-        true
-    }
-
-    fn add_large_trades_runtime_study(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Some(existing) = self.studies.active().iter().find(|active| {
-            active.persisted.identifier == aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER
-        }) {
-            // The chart owns a study's shown state (the legend hides it there), so choosing a
-            // hidden Big Trades shows it again on the chart rather than in the registration.
-            let study_id = existing.study_id.get();
-            if let Some(chart) = &self.chart
-                && chart.update(cx, |chart, chart_cx| {
-                    let shown = chart.set_study_visible(study_id, true);
-                    if shown {
-                        chart_cx.notify();
-                    }
-                    shown
-                })
-            {
-                self.persistence.mark_dirty();
-                cx.notify();
-            }
-            return true;
-        }
-        let Some(chart) = self.chart.clone() else {
-            Self::post_study_failure(tr!(workspace::CHART_DATA_UNAVAILABLE_YET), cx);
-            return false;
-        };
-        if let Some(maximum) = aeris_desktop::account::plan_policy().studies_per_chart
-            && chart.read(cx).indicator_states().len() + self.studies.count() >= maximum
-        {
-            Self::post_study_failure(tr!(workspace::INDICATOR_LIMIT_REACHED), cx);
-            return false;
-        }
-        if self.current_runtime_series().is_err() {
-            Self::post_study_failure(tr!(workspace::CHART_DATA_UNAVAILABLE_FOR_STUDY), cx);
-            return false;
-        }
-        let Some(local_id) = self.studies.allocate_local_id() else {
-            Self::post_study_failure(tr!(workspace::STUDY_IDENTITY_EXHAUSTED), cx);
-            return false;
-        };
-        let persisted = default_large_trades_runtime_study(local_id, true);
-        let state = PendingRuntimeStudyState {
-            persisted: persisted.clone(),
-            resolved_chart_series: None,
-            remove_on_registration: false,
-            persist_on_registration: true,
-            blocked: false,
-        };
-        if self.dispatch_runtime_study(state, cx).is_err() {
-            Self::post_study_failure(tr!(workspace::STUDY_QUEUE_FAILED), cx);
-            return false;
-        }
-        self.record_runtime_study_edit(true, vec![persisted], cx);
-        Self::clear_indicator_failure("study", cx);
-        self.persistence.mark_dirty();
-        cx.notify();
         true
     }
 

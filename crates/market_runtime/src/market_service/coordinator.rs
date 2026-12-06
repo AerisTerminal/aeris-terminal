@@ -406,20 +406,21 @@ fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> usize {
         .wake
         .map_or(0, |wake| wake.drain_cursor.load(Ordering::Relaxed));
     let lane_count = coordinator.providers.lanes.len();
+    // A pass that takes no event from any lane ends the drain: the lanes are empty, and a
+    // provider that queues more wakes the coordinator again. The time budget is checked
+    // after each taken event, not on every empty lane probe.
     'drain: for _ in 0..REALTIME_DRAIN_BUDGET {
+        let mut took_event = false;
         for offset in 0..lane_count {
             let lane = (first_lane + offset) % lane_count;
             if let Some(wake) = coordinator.providers.wake {
                 wake.drain_cursor
                     .store((lane + 1) % lane_count, Ordering::Relaxed);
-                if started.elapsed() >= Duration::from_millis(4) {
-                    wake.notify();
-                    break 'drain;
-                }
             }
             let Some(event) = coordinator.providers.take_event(lane) else {
                 continue;
             };
+            took_event = true;
             if event.metadata().is_some_and(|metadata| {
                 coordinator
                     .providers
@@ -442,8 +443,24 @@ fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> usize {
                     coordinator.handle_provider_catalog(provider, event);
                 }
             }
+            if let Some(wake) = coordinator.providers.wake
+                && started.elapsed() >= Duration::from_millis(4)
+            {
+                wake.notify();
+                break 'drain;
+            }
+        }
+        if !took_event {
+            break;
         }
     }
+    apply_reported_provider_faults(coordinator);
+    drained
+}
+
+/// Marks each provider whose event queue overflowed as recovering and each provider whose
+/// transport retries ran out as failed, once per reported generation.
+fn apply_reported_provider_faults(coordinator: &mut Coordinator<'_>) {
     if let Some(wake) = coordinator.providers.wake {
         for (provider, slot) in wake.slots.iter() {
             let generation = slot.pending_overflow.swap(0, Ordering::AcqRel);
@@ -487,7 +504,6 @@ fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> usize {
             }
         }
     }
-    drained
 }
 
 /// Drains only work already bounded by provider event lanes before stopping

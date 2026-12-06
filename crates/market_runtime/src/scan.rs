@@ -152,8 +152,6 @@ pub enum ScanDefinitionError {
     TooManyConditions,
     /// A study parameter is outside its descriptor's bounds, or set where the study has none.
     ParameterOutOfRange,
-    /// A study with fast and slow periods needs the fast one shorter.
-    FastPeriodNotBelowSlow,
     /// A study operand reads a line its study does not draw.
     OutputOutOfRange,
     /// A number's scale is above [`MAXIMUM_SCAN_NUMBER_SCALE`].
@@ -170,9 +168,6 @@ impl std::fmt::Display for ScanDefinitionError {
             Self::NoConditions => "a scan needs at least one condition",
             Self::TooManyConditions => "a scan has too many conditions",
             Self::ParameterOutOfRange => "a scan study parameter is out of range",
-            Self::FastPeriodNotBelowSlow => {
-                "a scan study's fast period must be below its slow period"
-            }
             Self::OutputOutOfRange => "a scan study has no such line",
             Self::NumberOutOfRange => "a scan number is out of range",
             Self::ConstantLeftOperand => "a scan condition cannot start with a number",
@@ -755,12 +750,7 @@ mod tests {
             definition(vec![condition(CLOSE, ScanComparison::Between, number(1))]).validate(),
             Err(ScanDefinitionError::UpperBoundMismatch)
         );
-        let macd = study(ScanStudy::Macd, &[26, 12, 9], 0);
-        assert_eq!(
-            definition(vec![condition(macd, ScanComparison::Above, number(0))]).validate(),
-            Err(ScanDefinitionError::FastPeriodNotBelowSlow)
-        );
-        let missing_line = study(ScanStudy::Macd, &[12, 26, 9], 3);
+        let missing_line = study(ScanStudy::Sma, &[20], 1);
         assert_eq!(
             definition(vec![condition(
                 missing_line,
@@ -770,7 +760,7 @@ mod tests {
             .validate(),
             Err(ScanDefinitionError::OutputOutOfRange)
         );
-        let mut stray = ScanStudyOperand::new(ScanStudy::Rsi);
+        let mut stray = ScanStudyOperand::new(ScanStudy::Sma);
         stray.parameters[1] = ScanNumber { units: 3, scale: 0 };
         assert_eq!(
             definition(vec![condition(
@@ -797,21 +787,6 @@ mod tests {
             Err(ScanDefinitionError::ParameterOutOfRange),
             "a period must be whole"
         );
-        let mut wide = ScanStudyOperand::new(ScanStudy::Bollinger);
-        wide.parameters[1] = ScanNumber {
-            units: 105,
-            scale: 1,
-        };
-        assert_eq!(
-            definition(vec![condition(
-                CLOSE,
-                ScanComparison::Above,
-                ScanOperand::Study(wide)
-            )])
-            .validate(),
-            Err(ScanDefinitionError::ParameterOutOfRange),
-            "a deviation above 10"
-        );
         let too_many = vec![condition(CLOSE, ScanComparison::Above, number(1)); 9];
         assert_eq!(
             definition(too_many).validate(),
@@ -834,10 +809,10 @@ mod tests {
             definition(vec![condition(CLOSE, ScanComparison::Above, number(1))]).history_bars(),
             MINIMUM_SCAN_HISTORY_BARS
         );
-        let adx = study(ScanStudy::AdxDmi, &[250], 2);
+        let deepest = study(ScanStudy::Ema, &[250], 0);
         assert_eq!(
-            definition(vec![condition(adx, ScanComparison::Above, number(25))]).history_bars(),
-            MAXIMUM_SCAN_HISTORY_BARS
+            definition(vec![condition(deepest, ScanComparison::Above, number(25))]).history_bars(),
+            2_501
         );
     }
 }

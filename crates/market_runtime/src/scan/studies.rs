@@ -1,16 +1,14 @@
-//! The chart's study library as scan operands.
+//! The scan's study operands: the chart's built-in moving averages, the prior highest high and
+//! lowest low, and relative volume.
 //!
 //! Each study is one descriptor: its parameters (kind, default, bounds), its output lines and
-//! its calculation, which for every chart study builds the same `aeris_charts_indicators`
-//! incremental state the chart builds over the same bars, so the scan's value is the chart's
-//! value. The evaluator, the desktop builder and saved-scan persistence all read this table, so
-//! adding a study is one entry here. Identifiers are the Aeris Charts schema names of the study
-//! and its parameters, and saved scans store them.
+//! its calculation. The moving averages build the same `aeris_charts_indicators` incremental
+//! state the chart builds over the same bars, so the scan's value is the chart's value. The
+//! evaluator, the desktop builder and saved-scan persistence all read this table, so adding a
+//! study is one entry here. Identifiers are the study names saved scans store; a saved scan
+//! naming a study this build no longer offers is dropped on load.
 //!
-//! Not listed: studies whose value depends on where loaded history starts (on balance volume,
-//! accumulation/distribution, price volume trend), which a scan cannot match to the chart until
-//! operands can read a change over N bars, and studies that need a session calendar (VWAP and
-//! its bands, pivots, session levels).
+//! Every other indicator is an Aeris Script, not a scan operand.
 
 use aeris_charts_indicators::IncrementalState;
 
@@ -26,39 +24,18 @@ pub const MAXIMUM_SCAN_STUDY_PARAMETERS: usize = 9;
 /// periods of warm-up bring their current value within display precision of a chart that
 /// loaded longer history.
 const RECURSIVE_WARMUP_PERIODS: usize = 10;
-/// Parabolic SAR has no period and restarts at every reversal; this many bars span several.
-const PARABOLIC_SAR_HISTORY_BARS: usize = 250;
-/// Ichimoku's longest window, leading span B's 52 bars.
-const ICHIMOKU_HISTORY_BARS: usize = 52;
 
 /// One study a scan operand can read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScanStudy {
     Sma,
     Ema,
-    Vwma,
-    Rsi,
-    Macd,
-    Stochastic,
-    StochasticRsi,
-    Cci,
-    SqueezeMomentum,
-    AdxDmi,
-    ParabolicSar,
-    SuperTrend,
-    Ichimoku,
-    Atr,
-    Bollinger,
-    Donchian,
-    Keltner,
     /// Highest high of the `period` bars before the current bar.
     HighestHigh,
     /// Lowest low of the `period` bars before the current bar.
     LowestLow,
     /// Current volume divided by the mean volume of the previous `period` bars.
     RelativeVolume,
-    Cmf,
-    Mfi,
 }
 
 impl ScanStudy {
@@ -87,22 +64,12 @@ pub fn scan_studies() -> &'static [ScanStudyDescriptor] {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ScanStudyFamily {
     MovingAverages,
-    Oscillators,
-    Trend,
-    Volatility,
     BandsAndChannels,
     Volume,
 }
 
 impl ScanStudyFamily {
-    pub const ALL: [Self; 6] = [
-        Self::MovingAverages,
-        Self::Oscillators,
-        Self::Trend,
-        Self::Volatility,
-        Self::BandsAndChannels,
-        Self::Volume,
-    ];
+    pub const ALL: [Self; 3] = [Self::MovingAverages, Self::BandsAndChannels, Self::Volume];
 }
 
 /// How a parameter's value is entered and checked.
@@ -327,6 +294,8 @@ enum Calculation {
     /// The extreme of the bars before the current one, which no chart study draws.
     PriorHighest,
     PriorLowest,
+    /// The bar's volume over the mean volume of the `period` bars before it.
+    RelativeVolume,
 }
 
 /// One study of the table.
@@ -403,13 +372,6 @@ impl ScanStudyOperand {
                 return Err(ScanDefinitionError::ParameterOutOfRange);
             }
         }
-        let fast = descriptor.parameter_index(ScanStudyParameterName::Fast);
-        let slow = descriptor.parameter_index(ScanStudyParameterName::Slow);
-        if let (Some(fast), Some(slow)) = (fast, slow)
-            && self.parameters[fast].value() >= self.parameters[slow].value()
-        {
-            return Err(ScanDefinitionError::FastPeriodNotBelowSlow);
-        }
         Ok(())
     }
 
@@ -444,8 +406,26 @@ impl ScanStudyOperand {
                 vec![prior_extreme(&bars.high, values.whole(0), f64::max)]
             }
             Calculation::PriorLowest => vec![prior_extreme(&bars.low, values.whole(0), f64::min)],
+            Calculation::RelativeVolume => vec![relative_volume(&bars.volume, values.whole(0))],
         }
     }
+}
+
+/// Each row's volume divided by the mean of the `period` rows before it; absent until
+/// `period` rows precede it or while that mean is not positive.
+fn relative_volume(volumes: &[f64], period: usize) -> Vec<Option<f64>> {
+    (0..volumes.len())
+        .map(|row| {
+            if period == 0 || row < period {
+                return None;
+            }
+            let mean = volumes[row - period..row].iter().sum::<f64>()
+                / f64::from(u32::try_from(period).unwrap_or(u32::MAX));
+            (mean > 0.0)
+                .then(|| volumes[row] / mean)
+                .filter(|value| value.is_finite())
+        })
+        .collect()
 }
 
 /// The extreme of the `period` values before each row; absent until `period` rows precede it.
@@ -470,10 +450,6 @@ impl Values<'_> {
             .and_then(|whole| usize::try_from(whole).ok())
             .unwrap_or(0)
     }
-
-    fn real(self, index: usize) -> f64 {
-        self.0[index].value()
-    }
 }
 
 const fn recursive(period: usize) -> usize {
@@ -482,10 +458,6 @@ const fn recursive(period: usize) -> usize {
 
 const fn whole(units: i64) -> ScanNumber {
     ScanNumber { units, scale: 0 }
-}
-
-const fn decimal(units: i64, scale: u8) -> ScanNumber {
-    ScanNumber { units, scale }
 }
 
 const fn period_named(name: ScanStudyParameterName, default: i64) -> ScanStudyParameter {
@@ -502,58 +474,18 @@ const fn period(default: i64) -> ScanStudyParameter {
     period_named(ScanStudyParameterName::Period, default)
 }
 
-const fn decimal_named(
-    name: ScanStudyParameterName,
-    default: ScanNumber,
-    (minimum, maximum): (ScanNumber, ScanNumber),
-) -> ScanStudyParameter {
-    ScanStudyParameter {
-        name,
-        kind: ScanStudyParameterKind::Decimal,
-        default,
-        minimum,
-        maximum,
-    }
-}
-
-/// Standard deviations or ATR multiples of a band, from 0.1 to 10.
-const BAND_WIDTH: (ScanNumber, ScanNumber) = (decimal(1, 1), whole(10));
-
-const fn deviation(default: i64) -> ScanStudyParameter {
-    decimal_named(
-        ScanStudyParameterName::Deviation,
-        whole(default),
-        BAND_WIDTH,
-    )
-}
-
-const fn multiplier(default: i64) -> ScanStudyParameter {
-    decimal_named(
-        ScanStudyParameterName::Multiplier,
-        whole(default),
-        BAND_WIDTH,
-    )
-}
-
 const fn line(name: ScanStudyOutputName, unit: ScanValueUnit) -> ScanStudyOutput {
     ScanStudyOutput { name, unit }
 }
 
 use ScanStudyFamily as Family;
 use ScanStudyOutputName as Output;
-use ScanStudyParameterName as Name;
 use ScanValueUnit as Unit;
 
 const PRICE: &[ScanStudyOutput] = &[line(Output::Value, Unit::Price)];
-const NUMBER: &[ScanStudyOutput] = &[line(Output::Value, Unit::Number)];
-const PRICE_BANDS: &[ScanStudyOutput] = &[
-    line(Output::Upper, Unit::Price),
-    line(Output::Basis, Unit::Price),
-    line(Output::Lower, Unit::Price),
-];
 
 /// Indexed by [`ScanStudy`]; `the_table_is_indexed_by_study` checks the order.
-static SCAN_STUDIES: [ScanStudyDescriptor; 22] = [
+static SCAN_STUDIES: [ScanStudyDescriptor; 5] = [
     ScanStudyDescriptor {
         study: ScanStudy::Sma,
         identifier: "sma",
@@ -570,195 +502,6 @@ static SCAN_STUDIES: [ScanStudyDescriptor; 22] = [
         parameters: &[period(20)],
         outputs: PRICE,
         calculation: Calculation::Chart(|values| IncrementalState::ema(values.whole(0))),
-        history: |values| recursive(values.whole(0)),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Vwma,
-        identifier: "vwma",
-        family: Family::MovingAverages,
-        parameters: &[period(20)],
-        outputs: PRICE,
-        calculation: Calculation::Chart(|values| IncrementalState::vwma(values.whole(0))),
-        history: |values| values.whole(0),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Rsi,
-        identifier: "rsi",
-        family: Family::Oscillators,
-        parameters: &[period(14)],
-        outputs: NUMBER,
-        calculation: Calculation::Chart(|values| IncrementalState::rsi(values.whole(0))),
-        history: |values| recursive(values.whole(0)),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Macd,
-        identifier: "macd",
-        family: Family::Oscillators,
-        parameters: &[
-            period_named(Name::Fast, 12),
-            period_named(Name::Slow, 26),
-            period_named(Name::Signal, 9),
-        ],
-        outputs: &[
-            line(Output::Macd, Unit::Price),
-            line(Output::Signal, Unit::Price),
-            line(Output::Histogram, Unit::Price),
-        ],
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::macd(values.whole(0), values.whole(1), values.whole(2))
-        }),
-        history: |values| recursive(values.whole(1)) + values.whole(2),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Stochastic,
-        identifier: "stochastic",
-        family: Family::Oscillators,
-        parameters: &[
-            period_named(Name::KPeriod, 14),
-            period_named(Name::DPeriod, 3),
-        ],
-        outputs: &[
-            line(Output::PercentK, Unit::Number),
-            line(Output::PercentD, Unit::Number),
-        ],
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::stochastic(values.whole(0), values.whole(1))
-        }),
-        history: |values| values.whole(0) + values.whole(1),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::StochasticRsi,
-        identifier: "stochastic_rsi",
-        family: Family::Oscillators,
-        parameters: &[
-            period_named(Name::RsiPeriod, 14),
-            period_named(Name::StochasticPeriod, 14),
-        ],
-        outputs: NUMBER,
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::stochastic_rsi(values.whole(0), values.whole(1))
-        }),
-        history: |values| recursive(values.whole(0)) + values.whole(1),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Cci,
-        identifier: "cci",
-        family: Family::Oscillators,
-        parameters: &[period(20)],
-        outputs: NUMBER,
-        calculation: Calculation::Chart(|values| IncrementalState::cci(values.whole(0))),
-        history: |values| values.whole(0),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::SqueezeMomentum,
-        identifier: "squeeze_momentum",
-        family: Family::Oscillators,
-        parameters: &[
-            period_named(Name::BbPeriod, 20),
-            decimal_named(Name::BbMult, whole(2), BAND_WIDTH),
-            period_named(Name::KcPeriod, 20),
-            decimal_named(Name::KcMult, decimal(15, 1), BAND_WIDTH),
-        ],
-        // Output 1 is the zero-line squeeze dot anchor; only momentum is a numeric line.
-        outputs: NUMBER,
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::squeeze_momentum(
-                values.whole(0),
-                values.real(1),
-                values.whole(2),
-                values.real(3),
-            )
-        }),
-        history: |values| values.whole(0).max(values.whole(2)) * 2,
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::AdxDmi,
-        identifier: "adx_dmi",
-        family: Family::Trend,
-        parameters: &[period(14)],
-        outputs: &[
-            line(Output::PlusDi, Unit::Number),
-            line(Output::MinusDi, Unit::Number),
-            line(Output::Adx, Unit::Number),
-        ],
-        calculation: Calculation::Chart(|values| IncrementalState::adx_dmi(values.whole(0))),
-        // ADX smooths a Wilder-smoothed directional index a second time.
-        history: |values| 2 * recursive(values.whole(0)),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::ParabolicSar,
-        identifier: "parabolic_sar",
-        family: Family::Trend,
-        parameters: &[],
-        outputs: PRICE,
-        calculation: Calculation::Chart(|_| IncrementalState::parabolic_sar()),
-        history: |_| PARABOLIC_SAR_HISTORY_BARS,
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::SuperTrend,
-        identifier: "supertrend",
-        family: Family::Trend,
-        parameters: &[period(10), multiplier(3)],
-        outputs: PRICE,
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::supertrend(values.whole(0), values.real(1))
-        }),
-        history: |values| recursive(values.whole(0)),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Ichimoku,
-        identifier: "ichimoku",
-        family: Family::Trend,
-        parameters: &[],
-        // Values are aligned to their source bar, as the chart draws them. The lagging line
-        // is the close itself, so it is not offered.
-        outputs: &[
-            line(Output::Conversion, Unit::Price),
-            line(Output::Base, Unit::Price),
-            line(Output::LeadingA, Unit::Price),
-            line(Output::LeadingB, Unit::Price),
-        ],
-        calculation: Calculation::Chart(|_| IncrementalState::ichimoku()),
-        history: |_| ICHIMOKU_HISTORY_BARS,
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Atr,
-        identifier: "atr",
-        family: Family::Volatility,
-        parameters: &[period(14)],
-        outputs: PRICE,
-        calculation: Calculation::Chart(|values| IncrementalState::atr(values.whole(0))),
-        history: |values| recursive(values.whole(0)),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Bollinger,
-        identifier: "bollinger",
-        family: Family::BandsAndChannels,
-        parameters: &[period(20), deviation(2)],
-        outputs: PRICE_BANDS,
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::bollinger(values.whole(0), values.real(1))
-        }),
-        history: |values| values.whole(0),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Donchian,
-        identifier: "donchian",
-        family: Family::BandsAndChannels,
-        parameters: &[period(20)],
-        outputs: PRICE_BANDS,
-        calculation: Calculation::Chart(|values| IncrementalState::donchian(values.whole(0))),
-        history: |values| values.whole(0),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Keltner,
-        identifier: "keltner",
-        family: Family::BandsAndChannels,
-        parameters: &[period(20), multiplier(2)],
-        outputs: PRICE_BANDS,
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::keltner(values.whole(0), values.real(1))
-        }),
         history: |values| recursive(values.whole(0)),
     },
     ScanStudyDescriptor {
@@ -785,27 +528,7 @@ static SCAN_STUDIES: [ScanStudyDescriptor; 22] = [
         family: Family::Volume,
         parameters: &[period(20)],
         outputs: &[line(Output::Value, Unit::Multiple)],
-        calculation: Calculation::Chart(|values| {
-            IncrementalState::relative_volume(values.whole(0))
-        }),
-        history: |values| values.whole(0) + 1,
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Cmf,
-        identifier: "cmf",
-        family: Family::Volume,
-        parameters: &[period(20)],
-        outputs: NUMBER,
-        calculation: Calculation::Chart(|values| IncrementalState::cmf(values.whole(0))),
-        history: |values| values.whole(0),
-    },
-    ScanStudyDescriptor {
-        study: ScanStudy::Mfi,
-        identifier: "mfi",
-        family: Family::Volume,
-        parameters: &[period(14)],
-        outputs: NUMBER,
-        calculation: Calculation::Chart(|values| IncrementalState::mfi(values.whole(0))),
+        calculation: Calculation::RelativeVolume,
         history: |values| values.whole(0) + 1,
     },
 ];
@@ -813,7 +536,6 @@ static SCAN_STUDIES: [ScanStudyDescriptor; 22] = [
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aeris_charts_indicators as indicators;
 
     /// A deterministic random walk with ranges and volumes, `length` bars long.
     fn fixture(length: usize) -> ScanBars {
@@ -841,15 +563,9 @@ mod tests {
         bars
     }
 
-    fn line<T: Copy>(points: Vec<T>, pick: impl Fn(T) -> Option<f64>) -> Vec<Option<f64>> {
-        points.into_iter().map(pick).collect()
-    }
-
-    /// The library's batch formula for `study`'s line `output` at the table's defaults, written
-    /// out by hand so a wrong parameter order, default or line index in the table fails.
-    #[allow(clippy::too_many_lines)]
-    fn reference(study: ScanStudy, output: usize, bars: &ScanBars) -> Vec<Option<f64>> {
-        let (high, low, close, volume) = (&bars.high, &bars.low, &bars.close, &bars.volume);
+    /// The library's batch formula for `study` at the table's defaults, written out by hand
+    /// so a wrong parameter, default or line index in the table fails.
+    fn reference(study: ScanStudy, bars: &ScanBars) -> Vec<Option<f64>> {
         let prior = |values: &[f64], pick: fn(f64, f64) -> f64| {
             (0..values.len())
                 .map(|row| {
@@ -858,52 +574,18 @@ mod tests {
                 .collect()
         };
         match study {
-            ScanStudy::Sma => indicators::sma(close, 20),
-            ScanStudy::Ema => indicators::ema(close, 20),
-            ScanStudy::Vwma => indicators::vwma(close, volume, 20),
-            ScanStudy::Rsi => indicators::rsi(close, 14),
-            ScanStudy::Macd => line(indicators::macd(close, 12, 26, 9), |point| {
-                [point.macd, point.signal, point.histogram][output]
-            }),
-            ScanStudy::Stochastic => {
-                line(indicators::stochastic(high, low, close, 14, 3), |point| {
-                    [point.k, point.d][output]
+            ScanStudy::Sma => aeris_charts_indicators::sma(&bars.close, 20),
+            ScanStudy::Ema => aeris_charts_indicators::ema(&bars.close, 20),
+            ScanStudy::HighestHigh => prior(&bars.high, f64::max),
+            ScanStudy::LowestLow => prior(&bars.low, f64::min),
+            ScanStudy::RelativeVolume => (0..bars.len())
+                .map(|row| {
+                    (row >= 20).then(|| {
+                        let mean = bars.volume[row - 20..row].iter().sum::<f64>() / 20.0;
+                        bars.volume[row] / mean
+                    })
                 })
-            }
-            ScanStudy::StochasticRsi => indicators::stochastic_rsi(close, 14, 14),
-            ScanStudy::Cci => indicators::cci(high, low, close, 20),
-            ScanStudy::SqueezeMomentum => line(
-                indicators::squeeze_momentum(high, low, close, 20, 2.0, 20, 1.5),
-                |point| point.momentum,
-            ),
-            ScanStudy::AdxDmi => line(indicators::adx_dmi(high, low, close, 14), |point| {
-                [point.plus_di, point.minus_di, point.adx][output]
-            }),
-            ScanStudy::ParabolicSar => indicators::parabolic_sar(high, low),
-            ScanStudy::SuperTrend => indicators::supertrend(high, low, close, 10, 3.0),
-            ScanStudy::Ichimoku => line(indicators::ichimoku(high, low, close), |point| {
-                [
-                    point.conversion,
-                    point.base,
-                    point.leading_a,
-                    point.leading_b,
-                ][output]
-            }),
-            ScanStudy::Atr => indicators::atr(high, low, close, 14),
-            ScanStudy::Bollinger => line(indicators::bollinger(close, 20, 2.0), |point| {
-                [point.upper, point.middle, point.lower][output]
-            }),
-            ScanStudy::Donchian => line(indicators::donchian(high, low, 20), |point| {
-                [point.upper, point.middle, point.lower][output]
-            }),
-            ScanStudy::Keltner => line(indicators::keltner(high, low, close, 20, 2.0), |point| {
-                [point.upper, point.middle, point.lower][output]
-            }),
-            ScanStudy::HighestHigh => prior(high, f64::max),
-            ScanStudy::LowestLow => prior(low, f64::min),
-            ScanStudy::RelativeVolume => indicators::relative_volume(volume, 20),
-            ScanStudy::Cmf => indicators::cmf(high, low, close, volume, 20),
-            ScanStudy::Mfi => indicators::mfi(high, low, close, volume, 14),
+                .collect(),
         }
     }
 
@@ -931,24 +613,8 @@ mod tests {
             );
             assert!(descriptor.parameters.len() <= MAXIMUM_SCAN_STUDY_PARAMETERS);
             assert_ne!(descriptor.outputs.len(), 0);
-            let names = descriptor
-                .parameters
-                .iter()
-                .map(|parameter| parameter.name.identifier())
-                .collect::<std::collections::HashSet<_>>();
-            assert_eq!(names.len(), descriptor.parameters.len());
-            let lines = descriptor
-                .outputs
-                .iter()
-                .map(|output| output.name)
-                .collect::<std::collections::HashSet<_>>();
-            assert_eq!(lines.len(), descriptor.outputs.len());
             for parameter in descriptor.parameters {
-                assert!(
-                    parameter.admits(parameter.default),
-                    "{}",
-                    descriptor.identifier
-                );
+                assert!(parameter.admits(parameter.default));
                 assert!(parameter.admits(parameter.minimum));
                 assert!(parameter.admits(parameter.maximum));
             }
@@ -960,63 +626,32 @@ mod tests {
                 assert_eq!(operand.validate(), Ok(()), "{}", descriptor.identifier);
             }
         }
-        assert_eq!(ScanStudy::from_identifier("obv"), None);
+        assert_eq!(ScanStudy::from_identifier("rsi"), None);
         for family in ScanStudyFamily::ALL {
             assert!(scan_studies().iter().any(|study| study.family == family));
         }
     }
 
     #[test]
-    fn every_chart_line_is_offered_except_the_lagging_close() {
-        for descriptor in scan_studies() {
-            let Calculation::Chart(build) = descriptor.calculation else {
-                continue;
-            };
-            let operand = ScanStudyOperand::new(descriptor.study);
-            let drawn = build(Values(&operand.parameters)).output_count();
-            let dropped = usize::from(matches!(
-                descriptor.study,
-                ScanStudy::Ichimoku | ScanStudy::SqueezeMomentum
-            ));
-            assert_eq!(
-                descriptor.outputs.len() + dropped,
-                drawn,
-                "{}",
-                descriptor.identifier
-            );
-        }
-    }
-
-    #[test]
-    fn every_line_equals_the_library_formula_on_the_same_bars() {
+    fn every_study_equals_the_library_formula_on_the_same_bars() {
         let bars = fixture(400);
         for descriptor in scan_studies() {
-            for output in 0..descriptor.outputs.len() {
-                let operand = ScanStudyOperand {
-                    output,
-                    ..ScanStudyOperand::new(descriptor.study)
-                };
-                let scanned = operand.series(&bars).swap_remove(output);
-                let expected = reference(descriptor.study, output, &bars);
-                assert_eq!(scanned.len(), expected.len());
-                assert!(
-                    expected.last().copied().flatten().is_some(),
-                    "{} line {output} settles within the fixture",
-                    descriptor.identifier
-                );
-                for (row, (scanned, expected)) in scanned.iter().zip(&expected).enumerate() {
-                    match (scanned, expected) {
-                        (Some(scanned), Some(expected)) => assert!(
-                            close_to(*scanned, *expected, 1e-9),
-                            "{} line {output} row {row}: {scanned} against {expected}",
-                            descriptor.identifier
-                        ),
-                        (None, None) => {}
-                        _ => panic!(
-                            "{} line {output} row {row}: {scanned:?} against {expected:?}",
-                            descriptor.identifier
-                        ),
-                    }
+            let operand = ScanStudyOperand::new(descriptor.study);
+            let scanned = operand.series(&bars).swap_remove(0);
+            let expected = reference(descriptor.study, &bars);
+            assert_eq!(scanned.len(), expected.len());
+            for (row, (scanned, expected)) in scanned.iter().zip(&expected).enumerate() {
+                match (scanned, expected) {
+                    (Some(scanned), Some(expected)) => assert!(
+                        close_to(*scanned, *expected, 1e-9),
+                        "{} row {row}: {scanned} against {expected}",
+                        descriptor.identifier
+                    ),
+                    (None, None) => {}
+                    _ => panic!(
+                        "{} row {row}: {scanned:?} against {expected:?}",
+                        descriptor.identifier
+                    ),
                 }
             }
         }
@@ -1028,30 +663,26 @@ mod tests {
         for descriptor in scan_studies() {
             let operand = ScanStudyOperand::new(descriptor.study);
             let history = operand.history_bars() + 1;
-            let mut recent = ScanBars::default();
             let start = long.len() - history;
-            recent.times = long.times[start..].to_vec();
-            recent.open = long.open[start..].to_vec();
-            recent.high = long.high[start..].to_vec();
-            recent.low = long.low[start..].to_vec();
-            recent.close = long.close[start..].to_vec();
-            recent.volume = long.volume[start..].to_vec();
-            for (output, (full, short)) in operand
-                .series(&long)
-                .into_iter()
-                .zip(operand.series(&recent))
-                .enumerate()
-            {
-                let full = full.last().copied().flatten().expect("long history value");
-                let short = short.last().copied().flatten().unwrap_or_else(|| {
-                    panic!("{} line {output} has no value", descriptor.identifier)
-                });
-                assert!(
-                    close_to(full, short, 1e-4),
-                    "{} line {output}: {short} from {history} bars against {full}",
-                    descriptor.identifier
-                );
-            }
+            let recent = ScanBars {
+                times: long.times[start..].to_vec(),
+                open: long.open[start..].to_vec(),
+                high: long.high[start..].to_vec(),
+                low: long.low[start..].to_vec(),
+                close: long.close[start..].to_vec(),
+                volume: long.volume[start..].to_vec(),
+            };
+            let full = operand.series(&long)[0].last().copied().flatten();
+            let short = operand.series(&recent)[0].last().copied().flatten();
+            let (full, short) = (
+                full.expect("long history value"),
+                short.expect("short value"),
+            );
+            assert!(
+                close_to(full, short, 1e-4),
+                "{}: {short} from {history} bars against {full}",
+                descriptor.identifier
+            );
         }
     }
 }

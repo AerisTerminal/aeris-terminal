@@ -180,7 +180,7 @@ pub(super) fn unsaved_layout_dot(theme: &AerisTheme) -> Div {
         .flex_none()
         .size(px(UNSAVED_LAYOUT_DOT_SIZE))
         .rounded_full()
-        .bg(gpui_color(theme.colors.primary))
+        .bg(gpui_color(theme.colors.accent))
 }
 
 fn menu_section_heading(label: &'static str, theme: &AerisTheme) -> Div {
@@ -188,7 +188,7 @@ fn menu_section_heading(label: &'static str, theme: &AerisTheme) -> Div {
         .px_2()
         .py_1()
         .text_xs()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(label)
 }
 
@@ -601,7 +601,7 @@ impl TerminalApp {
         let empty = (layouts.is_empty() && !query.trim().is_empty()).then(|| {
             div()
                 .text_sm()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(tr!(shell::NO_LAYOUTS_MATCH, query = query.trim()))
         });
         let cards = layouts
@@ -641,7 +641,7 @@ impl TerminalApp {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
-                .bg(gpui_color(colors.surface))
+                .bg(gpui_color(colors.surface_primary))
                 .child(
                     div()
                         .mx_auto()
@@ -1030,7 +1030,7 @@ impl TerminalApp {
         )
         .action(
             Button::new("layout_close_discard", &theme)
-                .variant(ButtonVariant::Destructive)
+                .variant(ButtonVariant::Danger)
                 .label(tr!(shell::DISCARD_AND_CLOSE))
                 .on_press(move |_, window, cx| {
                     discard.update(cx, |terminal, cx| {
@@ -1040,7 +1040,7 @@ impl TerminalApp {
         )
         .action(
             Button::new("layout_close_save", &theme)
-                .variant(ButtonVariant::Primary)
+                .variant(ButtonVariant::Accent)
                 .label(tr!(shell::SAVE_AND_CLOSE))
                 .on_press(move |_, window, cx| {
                     save.update(cx, |terminal, cx| {
@@ -1059,7 +1059,7 @@ fn layout_card_frame(id: (&'static str, u64), theme: &AerisTheme) -> Stateful<Di
         .w_full()
         .flex()
         .items_center()
-        .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
         .border(platform_border_width(theme))
         .border_color(gpui_color(colors.border_secondary))
         .bg(gpui_color(colors.surface_secondary))
@@ -1090,8 +1090,8 @@ fn layout_card_body(
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
-                .bg(gpui_color(colors.surface))
+                .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
+                .bg(gpui_color(colors.surface_primary))
                 .child(header_icon(icon)),
         )
         .child(

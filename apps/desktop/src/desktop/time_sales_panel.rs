@@ -95,7 +95,7 @@ fn trades_unavailable_panel(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .child(side_panel_header(
             SidePanel::TimeSales,
             app,
@@ -137,7 +137,7 @@ fn trade_tape_panel(state: TimeSalesPanelState<'_>, theme: &AerisTheme) -> State
     });
     let symbol = div()
         .pr_1()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(product.map_or_else(String::new, |product| product.display_symbol.clone()))
         .into_any_element();
     let filters = time_sales_filters(&app, filter, theme);
@@ -148,7 +148,7 @@ fn trade_tape_panel(state: TimeSalesPanelState<'_>, theme: &AerisTheme) -> State
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .child(side_panel_header(
             SidePanel::TimeSales,
             app,
@@ -218,7 +218,7 @@ fn time_sales_filters(
         ))
         .child(
             Button::new("time_sales_reset", theme)
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::Default)
                 .button_size(ButtonSize::Sm)
                 .icon(header_icon(HugeIcon::Refresh))
                 .aria_label(tr!(panels::TIME_SALES_RESET_ARIA))
@@ -334,7 +334,7 @@ fn time_sales_row(
     let tone = match trade.aggressor {
         aeris_market_data::AggressorSide::Buy => theme.colors.positive,
         aeris_market_data::AggressorSide::Sell => theme.colors.danger,
-        aeris_market_data::AggressorSide::Unknown => theme.colors.text_muted,
+        aeris_market_data::AggressorSide::Unknown => theme.colors.text_tertiary,
     };
     let sweep_fill = trade_ordinal_is_in_sweep(sweeps, retained.ingestion_ordinal)
         .then_some(trade.aggressor)
@@ -392,7 +392,7 @@ fn time_sales_filter_button(
     theme: &AerisTheme,
 ) -> Button {
     Button::new(id, theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .button_size(ButtonSize::Sm)
         .label(label)
         .whitespace_nowrap()

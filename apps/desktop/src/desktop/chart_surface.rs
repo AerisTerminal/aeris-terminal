@@ -9,7 +9,7 @@ use super::{
     Role, StatefulInteractiveElement, Styled, WeakEntity, Window, WorkspaceSurface, div,
     gpui_color, px,
 };
-use gpui::{AnyView, AppContext};
+use gpui::{AnyView, AppContext, StyleRefinement};
 
 /// Matches the exchange logo the watchlist draws beside each symbol.
 const LEGEND_SYMBOL_MARK_SIZE: f32 = 16.0;
@@ -35,7 +35,7 @@ pub(super) fn market_workspace(state: MarketWorkspaceState<'_>) -> impl IntoElem
     } = state;
     let chart_surface = chart_pane_host(chart)
         .id(("primary_chart", pane_id))
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .children(
             notice
                 .filter(|notice| notice.placement == ChartNoticePlacement::Center)
@@ -54,7 +54,14 @@ pub(super) fn chart_pane_host(chart: Option<&Entity<AerisChartView>>) -> Div {
         .flex_1()
         .min_h_0()
         .overflow_hidden()
-        .children(chart.cloned())
+        // Cached: a repaint caused by another pane, the order book or the chrome replays
+        // this chart's last frame. The chart renders again only when it is notified, its
+        // trade bar or symbol mark is (both follow their surface), or its bounds change.
+        .children(
+            chart
+                .cloned()
+                .map(|chart| chart.cached(StyleRefinement::default().size_full())),
+        )
 }
 
 fn opaque_status_overlay(
@@ -73,7 +80,7 @@ fn opaque_status_overlay(
         // A centered status surface is deliberately opaque. On first launch
         // there is no chart to read, and during a switch the retained chart
         // belongs to the previous selection.
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .gap_2()
         .children(leading)
         .child(
@@ -139,9 +146,21 @@ pub(super) fn attach_chart_legend_symbol_mark(
     chart: &Entity<AerisChartView>,
     cx: &mut Context<WorkspaceSurface>,
 ) {
-    let surface = cx.weak_entity();
-    let mark = AnyView::from(cx.new(|_| ChartLegendSymbolMark { surface }));
-    chart.update(cx, |chart, _| chart.set_legend_symbol_mark(Some(mark)));
+    let surface = cx.entity();
+    let mark = AnyView::from(cx.new(|mark_cx| {
+        // The mark draws from surface state inside the chart's cached view, so it repaints
+        // whenever that surface changes.
+        mark_cx
+            .observe(&surface, |_, _, mark_cx| mark_cx.notify())
+            .detach();
+        ChartLegendSymbolMark {
+            surface: surface.downgrade(),
+        }
+    }));
+    chart.update(cx, |chart, chart_cx| {
+        chart.set_legend_symbol_mark(Some(mark));
+        chart_cx.notify();
+    });
 }
 
 impl Render for ChartLegendSymbolMark {

@@ -319,7 +319,7 @@ impl TerminalApp {
             )
             .action(
                 Button::new("trading_report_generate", &theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .label(tr!(panels::REPORT_GENERATE))
                     .disabled(self.pages.bottom_panel.report_running)
                     .on_press(move |_, _, cx| {
@@ -361,7 +361,7 @@ fn report_period_choices(
                 .map(|(index, period)| {
                     let select = terminal.clone();
                     Button::new(("trading_report_period", index), theme)
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Default)
                         .button_size(ButtonSize::Sm)
                         .selected(selected == period)
                         .label(period.label())
@@ -393,7 +393,7 @@ fn report_account_picker(
             .map_or_else(|| key.clone(), |account| account.display_name.clone()),
     };
     let trigger = Button::new("trading_report_account", theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .button_size(ButtonSize::Sm)
         .open(dialog.account_menu_open)
         .aria_label(tr!(panels::REPORT_ACCOUNTS_ARIA))

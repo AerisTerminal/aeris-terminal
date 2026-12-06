@@ -5,18 +5,6 @@
 ## 内置指标设置
 study_setting_period = 周期
 study_setting_period_description = 计算所用的输入 K 线数量。
-study_setting_deviation = 标准差
-study_setting_deviation_description = 应用于通道的标准差倍数。
-study_setting_fast_period = 快线周期
-study_setting_fast_period_description = 快速 EMA 周期。
-study_setting_slow_period = 慢线周期
-study_setting_slow_period_description = 慢速 EMA 周期。
-study_setting_signal_period = 信号周期
-study_setting_signal_period_description = 信号 EMA 周期。
-study_setting_k_period = %K 周期
-study_setting_k_period_description = 快速震荡线的回溯窗口。
-study_setting_d_period = %D 周期
-study_setting_d_period_description = 信号线的平滑窗口。
 
 ## 市场背景数据来源、事件和统计
 context_source_federal_reserve = 美联储

@@ -107,7 +107,7 @@ impl TerminalApp {
 
 fn hint_chip(theme: &AerisTheme) -> Div {
     let colors = theme.colors;
-    let radius = px(f32::from(RadiusToken::Full.logical_pixels()));
+    let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
     popover_surface(div(), theme, radius)
         .h(px(CHIP_HEIGHT))
         .flex()

@@ -1,63 +1,14 @@
 //! The chart's one undo history. Aeris Charts records drawings and its own indicators itself;
-//! this module records the order-flow indicators the product owns, follows every undo and redo
-//! step into product state, and forwards edits the desktop recorded back to it.
+//! this module follows every undo and redo step into product state and forwards edits the
+//! desktop recorded back to it.
 
-use super::{
-    AerisChartView, ChartHostEvent, Context, InvalidOrderFlowSettings, OrderFlowSettings,
-    VolumeIndicator,
-};
+use super::{AerisChartView, ChartHostEvent, Context, VolumeIndicator};
 use aeris_charts_engine::{ChartHistoryChange, HostEditId};
 use std::any::Any;
 
 /// Volume settings kept for removed volume indicators the history can bring back, newest last.
 /// Matches the engine's bound on recorded edits, so every reachable removal keeps its settings.
 const RETIRED_VOLUME_LIMIT: usize = 100;
-
-/// Order-flow indicators one edit added or removed. Undo and redo set only those indicators, so
-/// settings changed in between stay as they are.
-#[derive(Clone, Copy)]
-struct OrderFlowIndicatorEdit {
-    before: OrderFlowSettings,
-    after: OrderFlowSettings,
-}
-
-impl OrderFlowIndicatorEdit {
-    fn new(before: OrderFlowSettings, after: OrderFlowSettings) -> Option<Self> {
-        let edit = Self { before, after };
-        (edit.apply(before, after) != before).then_some(edit)
-    }
-
-    /// `current` with every indicator this edit added or removed taken from `target`.
-    const fn apply(
-        self,
-        mut current: OrderFlowSettings,
-        target: OrderFlowSettings,
-    ) -> OrderFlowSettings {
-        let (before, after) = (self.before, self.after);
-        if before.show_cumulative_delta != after.show_cumulative_delta {
-            current.show_cumulative_delta = target.show_cumulative_delta;
-        }
-        if before.show_delta_histogram != after.show_delta_histogram {
-            current.show_delta_histogram = target.show_delta_histogram;
-        }
-        if before.big_trades.is_some() != after.big_trades.is_some() {
-            current.big_trades = target.big_trades;
-        }
-        if before.order_book_depth.is_some() != after.order_book_depth.is_some() {
-            current.order_book_depth = target.order_book_depth;
-        }
-        if before.depth_heatmap.is_some() != after.depth_heatmap.is_some() {
-            current.depth_heatmap = target.depth_heatmap;
-        }
-        if before.open_interest.is_some() != after.open_interest.is_some() {
-            current.open_interest = target.open_interest;
-        }
-        if before.liquidations.is_some() != after.liquidations.is_some() {
-            current.liquidations = target.liquidations;
-        }
-        current
-    }
-}
 
 impl AerisChartView {
     /// Whether the chart has an edit to undo: a drawing, an indicator or a host-recorded edit.
@@ -113,23 +64,6 @@ impl AerisChartView {
         self.engine.host_edit_mut(edit)?.downcast_mut()
     }
 
-    /// Sets the durable order-flow presentation as a trader's edit: adding or removing an
-    /// order-flow indicator becomes one undo step.
-    ///
-    /// # Errors
-    /// Returns the error of [`Self::set_order_flow_settings`].
-    pub fn edit_order_flow_settings(
-        &mut self,
-        settings: OrderFlowSettings,
-    ) -> Result<bool, InvalidOrderFlowSettings> {
-        let before = self.order_flow_settings;
-        let changed = self.set_order_flow_settings(settings)?;
-        if let Some(edit) = OrderFlowIndicatorEdit::new(before, self.order_flow_settings) {
-            self.engine.record_host_edit(Box::new(edit));
-        }
-        Ok(changed)
-    }
-
     fn step_history(&mut self, undo: bool, cx: &mut Context<Self>) -> bool {
         let stepped = self.apply_history_step(undo);
         if stepped {
@@ -168,33 +102,16 @@ impl AerisChartView {
                 }
                 ChartHistoryChange::VolumeProfileRemoved(id) => self.volume_profile_removed(id),
                 ChartHistoryChange::HostEditUndone(edit) => {
-                    host_events.extend(self.follow_host_edit(edit, true));
+                    host_events.push(ChartHostEvent::HostEdit { edit, undo: true });
                 }
                 ChartHistoryChange::HostEditRedone(edit) => {
-                    host_events.extend(self.follow_host_edit(edit, false));
+                    host_events.push(ChartHostEvent::HostEdit { edit, undo: false });
                 }
             }
         }
         self.invalidate_series_layout();
         self.mark_user_state_changed();
         host_events
-    }
-
-    /// Applies an order-flow edit this chart recorded; any other edit belongs to the host.
-    fn follow_host_edit(&mut self, edit: HostEditId, undo: bool) -> Option<ChartHostEvent> {
-        let Some(order_flow) = self.host_edit::<OrderFlowIndicatorEdit>(edit).copied() else {
-            return Some(ChartHostEvent::HostEdit { edit, undo });
-        };
-        let target = if undo {
-            order_flow.before
-        } else {
-            order_flow.after
-        };
-        let settings = order_flow.apply(self.order_flow_settings, target);
-        self.set_order_flow_settings(settings)
-            .ok()
-            .filter(|changed| *changed)
-            .map(|_| ChartHostEvent::OrderFlowSettingsChanged)
     }
 
     /// Forgets the volume indicator drawn by `binding`, keeping its settings for the history.

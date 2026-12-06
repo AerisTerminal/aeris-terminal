@@ -978,31 +978,32 @@ The sibling website is at `C:\Users\devraj\Downloads\Softwares\aeris-website`. I
 ## Design system coordination
 
 `crates/ui/design_system/platform.css` and the Rust tokens in `crates/ui/design_system/src/lib.rs` are
-the native platform design-system source. The website keeps a mirrored portable stylesheet at
-`src/styles/platform.css` in the sibling repo.
+the native platform design-system source. Platform design-system changes are made in this
+repository only; the website keeps its own stylesheet and needs no update. When changing platform
+tokens such as colors, typography, radii, or interaction states, update the native source and Rust
+token mapping together.
 
-When changing shared platform tokens such as colors, typography, radii, or interaction states:
-
-1. update the native source and Rust token mapping together;
-2. update the website mirror in the same coordinated task;
-3. run the website sync/tests so auth receives the same stylesheet;
-4. do not reintroduce one-off duplicate platform tokens in landing/auth/account CSS.
-
-Theme presets are the `[data-theme="<id>"]` blocks in `platform.css`, compiled into `ThemePreset` and
-`AerisTheme::resolve`; the desktop opens in `AerisTheme::initial()` (Aeris, dark), the stylesheet's
-`:root` palette; the blocks in `platform.css` are the palette source. Floating
-layers, dropdown and context menus included, sit on `surface-secondary` with a `border-secondary`
-edge through the one `popover_surface`. Presets are platform-only:
-`crates/ui/chart_integration` projects every preset, Aeris included, onto Aeris Charts through its
-existing appearance and options APIs, and Aeris Charts never receives a preset identity.
-`--surface-backdrop` is the workspace page backdrop: every theme block, presets included, carries
-its own value, and it paints only the page background behind the workspace panel gaps and the
-rounded panel corner rings (`terminal_view.rs`, `theme.rs`), never a component fill. The website
-mirror declares it for parity and never uses it, and chart integration never projects it onto Aeris
-Charts.
+There are two themes, light (`:root`) and dark (`.dark`); the desktop opens dark through
+`AerisTheme::initial()`, and `AerisTheme::for_mode` resolves either. There are no theme presets, no
+`data-theme` blocks and no legacy token names: tokens are the `--group-role[-state]` names in
+`platform-CSS.md` (`surface-primary`, `border-primary`, `text-tertiary`, `accent`, `danger`, `positive`,
+`negative`, and so on), and the build fails on anything else. Floating layers, dropdown and context
+menus included, sit on `surface-secondary` with a `border-secondary` edge through the one
+`popover_surface`. `crates/ui/chart_integration` projects the active mode onto Aeris Charts
+through its existing appearance and options APIs (`PlatformPalette`); candles rise in
+`positive` and fall in `negative`. `--surface-backdrop` is the workspace page backdrop and paints only
+the page background behind the workspace panel gaps and the rounded panel corner rings
+(`terminal_view.rs`, `theme.rs`), never a component fill, and chart integration never projects it onto Aeris Charts. Radii are the scale `xs` 1px, `sm` 2px,
+`df` 3px, `lg` 4px, `xl` 6px, `2xl` 10px and `full` (`RadiusToken`); the default radius `df` is used almost everywhere (buttons, inputs, chips, segmented controls, dropdown and context menus, menu rows) and `full` only for pills, toggle tracks and track tabs (the track and each tab).
+Buttons have six variants (default, secondary, inverse, accent, danger, ghost); Buy is accent and Sell
+is danger on every order type. Order book and footprint bars draw `AerisTheme::book_bid` (the
+`positive` token) and `AerisTheme::book_ask` (the `negative` token in dark, the single literal `#ffacbf`
+in light) at 0.8 fill opacity inside a full-opacity 1px border, with `text-primary` numbers. The
+workspace schema keeps tag 23 of the former `theme_preset` field retired: it is ignored on read and
+never reused.
 The color choices (`--swatch-*` picker swatches, `--swatch-default` and `--session-plan-level`) are
 Aeris-owned, not Theme System palette entries. A user's choice is stored as its value, so they are
-declared once in their own `:root` block and the build rejects them in `.dark` and every preset.
+declared once in their own `:root` block and the build rejects them in `.dark`.
 `colors_come_from_tokens` in `tools/naming_check` rejects quoted CSS hex values and all-numeric
 `rgb`/`rgba`/`hsl`/`hsla`/`from_rgb8`/`from_rgba8` constructors in production `apps/desktop`,
 `chart_integration` and `terminal_ui` source; files compiled only through a `#[cfg(test)]` module
@@ -1011,10 +1012,10 @@ and the retired Aeris Charts colors the workspace migration chain recognizes: th
 fallbacks (schema 3) and the former market up/down pair with its tints (schema 5), which then
 follow the theme.
 
-`CSS.md` holds the exact theme CSS from the Theme System and the rules for using it. Read it before
+`platform-CSS.md` holds the exact platform CSS (identical to the design system's `platform-CSS.md`) and the rules for using it. Read it before
 any UI work and always follow it: every color, radius and border width comes from a token, never a
-hardcoded value or an ad-hoc alpha tint. Keep `CSS.md`, `platform.css` and the Theme System identical;
-the Aeris-owned color choices live only in `CSS.md`, `platform.css` and the website mirror.
+hardcoded value or an ad-hoc alpha tint. Keep `platform-CSS.md`, `platform.css` and the design system identical;
+the Aeris-owned color choices live only in `platform-CSS.md` and `platform.css`. The spec leaves typography to the app, so `platform.css` alone adds the bundled Inter and Manrope faces (see the Localization section).
 
 ## Verification
 
@@ -1069,9 +1070,9 @@ output only as a 14-day workflow artifact. The `Live market gates` workflow stay
 Cargo never removes superseded artifacts. Every distinct command, profile and feature set adds a full
 new copy under `target/`, and GPUI debug builds have grown it past 70 GB in a few hours. Keep it bounded:
 
-- Before building a new desktop binary (`cargo build` or `cargo run`, debug or release), run
-  `cargo clean` so the old `target/` is removed completely and only the new build remains.
-- Before each verification batch, check the size of `target/`; above 25 GB, run `cargo clean` first.
+- Before building a desktop binary (`cargo build` or `cargo run`, debug or release) and before each
+  verification batch, check the size of `target/`; run `cargo clean` first only when it is above
+  30 GB. Below that, keep the cache so builds stay incremental.
 - Never run `cargo clean` while another Cargo process is building in this workspace.
 - Delete each validation root under `%LOCALAPPDATA%\Temp\aeris_validation\` once its run is finished
   and its evidence is recorded; do not leave per-attempt roots behind.

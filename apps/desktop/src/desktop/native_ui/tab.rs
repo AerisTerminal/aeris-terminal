@@ -34,9 +34,6 @@ const TRACK_TAB_GAP: Pixels = px(2.0);
 const TRACK_TAB_HEIGHT: Pixels = px(24.0);
 const TRACK_TAB_PADDING_X: Pixels = px(10.0);
 const TRACK_TAB_LINE_HEIGHT: Pixels = px(14.0);
-const TRACK_SURFACE_ALPHA: f32 = 0.6;
-const TRACK_BORDER_ALPHA: f32 = 0.7;
-const TRACK_SELECTED_BORDER_ALPHA: f32 = 0.7;
 /// Sidebar sections are spaced like the former segmented track inset.
 const SIDEBAR_TAB_GAP: Pixels = px(2.0);
 /// Sidebar sections are a comfortable 36 px click target that grows with a scaled panel.
@@ -56,12 +53,16 @@ const CHROME_TAB_GROUP: &str = "aeris_chrome_tab";
 /// Cubic Bezier handle length for a true quarter-circle arc: `4/3 * (sqrt(2) - 1)`.
 const QUARTER_CIRCLE_KAPPA: f32 = 0.552_284_8;
 
+const SEGMENT_GAP: f32 = 2.0;
+const SEGMENT_FRAME_PADDING: f32 = 4.0;
+const SEGMENT_HEIGHT: f32 = 20.0;
+
 fn tab_radius() -> Pixels {
     px(f32::from(RadiusToken::Full.logical_pixels()))
 }
 
 fn sidebar_tab_radius() -> Pixels {
-    px(f32::from(RadiusToken::Default.logical_pixels()))
+    px(f32::from(RadiusToken::Df.logical_pixels()))
 }
 
 /// The `.ui-tabs` list: [`Tab`]s side by side over a 1px `border` baseline.
@@ -87,12 +88,12 @@ impl TabList {
                 .h(TAB_LIST_HEIGHT)
                 .gap(TAB_GAP)
                 .border_b(platform_border_width(theme))
-                .border_color(gpui_color(theme.colors.border)),
+                .border_color(gpui_color(theme.colors.border_primary)),
         }
     }
 
-    /// The `.ui-tabs-normal` pill track: 60%-alpha `surface` fill, 70%-alpha `border` edge,
-    /// `2px` padding and `2px` gap. Pair it with [`Tab::track`] tabs.
+    /// The pill track: a `surface-primary` fill with its `border-primary` edge, `2px` padding
+    /// and `2px` gap. Pair it with [`Tab::track`] tabs.
     pub(crate) fn track(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -109,13 +110,30 @@ impl TabList {
                 .gap(TRACK_TAB_GAP)
                 .p(TRACK_PADDING)
                 .border(platform_border_width(theme))
-                .border_color(gpui_color(
-                    theme.colors.border.with_alpha(TRACK_BORDER_ALPHA),
-                ))
+                .border_color(gpui_color(theme.colors.border_primary))
                 .rounded(tab_radius())
-                .bg(gpui_color(
-                    theme.colors.surface.with_alpha(TRACK_SURFACE_ALPHA),
-                )),
+                .bg(gpui_color(theme.colors.surface_primary)),
+        }
+    }
+
+    /// The Theme System segmented control (the trading panel's order-type picker): a
+    /// `--border-primary` frame with 4px padding and `--radius-df`, holding [`Tab::segment`]s.
+    pub(crate) fn segmented(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        theme: &AerisTheme,
+    ) -> Self {
+        Self {
+            base: div()
+                .id(id)
+                .role(gpui::Role::TabList)
+                .aria_label(label)
+                .flex()
+                .gap(px(SEGMENT_GAP))
+                .p(px(SEGMENT_FRAME_PADDING))
+                .border(platform_border_width(theme))
+                .border_color(gpui_color(theme.colors.border_primary))
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels()))),
         }
     }
 
@@ -169,6 +187,8 @@ enum TabSurface {
         resting: ThemeColor,
         selected: ThemeColor,
     },
+    /// A segment of a [`TabList::segmented`] control.
+    Segment,
     /// A full-width section in a [`TabList::sidebar`].
     Sidebar,
 }
@@ -189,10 +209,10 @@ fn segmented_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColor
     if selected {
         SegmentedTabColors {
             fill: None,
-            border: Some(colors.primary),
-            text: colors.primary,
-            hover_text: colors.primary,
-            active_text: colors.primary,
+            border: Some(colors.accent),
+            text: colors.accent,
+            hover_text: colors.accent,
+            active_text: colors.accent,
         }
     } else {
         SegmentedTabColors {
@@ -205,26 +225,26 @@ fn segmented_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColor
     }
 }
 
-/// Theme System `.ui-tab-normal` colors: transparent while resting, `--surface-secondary` with a
-/// 70%-alpha `--text-default` border while selected; inactive tabs brighten to `--text-default`
-/// on hover and press.
+/// Track tab colors: a selected tab is the `secondary` button look (`surface-secondary` with
+/// its `border-secondary` edge and `text-primary`); the others rest transparent in `text-dim`
+/// and turn `text-primary` on hover and press.
 fn track_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColors {
     let colors = theme.colors;
     if selected {
         SegmentedTabColors {
             fill: Some(colors.surface_secondary),
-            border: Some(colors.text_default.with_alpha(TRACK_SELECTED_BORDER_ALPHA)),
-            text: colors.text_default,
-            hover_text: colors.text_default,
-            active_text: colors.text_default,
+            border: Some(colors.border_secondary),
+            text: colors.text_primary,
+            hover_text: colors.text_primary,
+            active_text: colors.text_primary,
         }
     } else {
         SegmentedTabColors {
             fill: None,
             border: None,
-            text: colors.text_secondary,
-            hover_text: colors.text_default,
-            active_text: colors.text_default,
+            text: colors.text_dim,
+            hover_text: colors.text_primary,
+            active_text: colors.text_primary,
         }
     }
 }
@@ -286,6 +306,14 @@ impl Tab {
     /// Renders a `.ui-tab-normal` pill tab inside a [`TabList::track`].
     pub(crate) const fn track(mut self) -> Self {
         self.surface = TabSurface::Track;
+        self
+    }
+
+    /// Renders a segment of a [`TabList::segmented`] control: the selected segment is
+    /// `--surface-control` with `--text-primary`, the others `--text-dim`, turning
+    /// `--text-primary` on hover.
+    pub(crate) const fn segment(mut self) -> Self {
+        self.surface = TabSurface::Segment;
         self
     }
 
@@ -368,6 +396,7 @@ impl RenderOnce for Tab {
                     .focus_visible(move |tab| tab.border_color(gpui_color(colors.ring_primary)))
             }
             TabSurface::Track => render_track_tab(tab, &self.theme, selected, border_width),
+            TabSurface::Segment => render_segment_tab(tab, &self.theme, selected),
             TabSurface::Sidebar => {
                 let state = sidebar_tab_colors(&self.theme, selected);
                 // The base button centers its content; section labels read from the leading edge.
@@ -410,6 +439,7 @@ impl RenderOnce for Tab {
         match self.surface {
             TabSurface::Segmented => tab.rounded(px(0.0)),
             TabSurface::Track => tab.rounded(tab_radius()),
+            TabSurface::Segment => tab.rounded(px(f32::from(RadiusToken::Df.logical_pixels()))),
             TabSurface::Sidebar => tab.rounded(sidebar_tab_radius()),
             TabSurface::Chrome { .. } if selected => tab
                 .rounded_tl(px(CHROME_TAB_TOP_RADIUS))
@@ -419,6 +449,25 @@ impl RenderOnce for Tab {
             TabSurface::Chrome { .. } => tab.rounded(px(CHROME_TAB_INACTIVE_RADIUS)),
         }
     }
+}
+
+fn render_segment_tab(tab: BaseButton, theme: &AerisTheme, selected: bool) -> BaseButton {
+    let colors = theme.colors;
+    tab.flex()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .h(px(SEGMENT_HEIGHT))
+        .text_xs()
+        .whitespace_nowrap()
+        .text_color(gpui_color(if selected {
+            colors.text_primary
+        } else {
+            colors.text_dim
+        }))
+        .when(selected, |tab| tab.bg(gpui_color(colors.surface_control)))
+        .hover(move |tab| tab.text_color(gpui_color(colors.text_primary)))
+        .focus_visible(move |tab| tab.border_color(gpui_color(colors.ring_primary)))
 }
 
 fn render_chrome_tab(
@@ -445,7 +494,7 @@ fn render_chrome_tab(
             .child(attached_chrome_tab_backdrop(
                 resting,
                 selected_fill,
-                colors.border,
+                colors.border_primary,
                 border_width,
             ))
     } else {
@@ -651,35 +700,32 @@ mod tests {
     use gpui::px;
 
     use super::{
-        TRACK_SELECTED_BORDER_ALPHA, Tab, TabSurface, segmented_tab_colors, sidebar_tab_colors,
-        sidebar_tab_radius, tab_radius, track_tab_colors,
+        Tab, TabSurface, segmented_tab_colors, sidebar_tab_colors, sidebar_tab_radius, tab_radius,
+        track_tab_colors,
     };
 
     #[test]
-    fn track_tabs_follow_the_theme_system_ui_tab_normal_contract() {
+    fn track_tabs_pair_the_secondary_surface_with_its_border() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let colors = theme.colors;
             let resting = track_tab_colors(&theme, false);
             assert_eq!(resting.fill, None);
             assert_eq!(resting.border, None);
-            assert_eq!(resting.text, colors.text_secondary);
-            assert_eq!(resting.hover_text, colors.text_default);
-            assert_eq!(resting.active_text, colors.text_default);
+            assert_eq!(resting.text, colors.text_dim);
+            assert_eq!(resting.hover_text, colors.text_primary);
+            assert_eq!(resting.active_text, colors.text_primary);
 
             let selected = track_tab_colors(&theme, true);
             assert_eq!(selected.fill, Some(colors.surface_secondary));
-            assert_eq!(
-                selected.border,
-                Some(colors.text_default.with_alpha(TRACK_SELECTED_BORDER_ALPHA))
-            );
-            assert_eq!(selected.text, colors.text_default);
+            assert_eq!(selected.border, Some(colors.border_secondary));
+            assert_eq!(selected.text, colors.text_primary);
         }
     }
 
     #[test]
     fn shared_tabs_use_the_platform_radius_tokens() {
-        assert_eq!(tab_radius(), px(999.0));
-        assert_eq!(sidebar_tab_radius(), px(6.0));
+        assert_eq!(tab_radius(), px(9999.0));
+        assert_eq!(sidebar_tab_radius(), px(3.0));
     }
 
     #[test]
@@ -695,8 +741,8 @@ mod tests {
 
             let selected = segmented_tab_colors(&theme, true);
             assert_eq!(selected.fill, None);
-            assert_eq!(selected.border, Some(colors.primary));
-            assert_eq!(selected.text, colors.primary);
+            assert_eq!(selected.border, Some(colors.accent));
+            assert_eq!(selected.text, colors.accent);
         }
     }
 
@@ -718,12 +764,12 @@ mod tests {
         let theme = AerisTheme::dark();
         assert_eq!(Tab::new("tab", &theme).surface, TabSurface::Segmented);
         let chrome = Tab::new("workspace", &theme)
-            .chrome(theme.colors.surface_secondary, theme.colors.surface);
+            .chrome(theme.colors.surface_secondary, theme.colors.surface_primary);
         assert_eq!(
             chrome.surface,
             TabSurface::Chrome {
                 resting: theme.colors.surface_secondary,
-                selected: theme.colors.surface,
+                selected: theme.colors.surface_primary,
             }
         );
     }
@@ -765,7 +811,7 @@ mod tests {
                 let horizontal_bleed = px(super::CHROME_TAB_FLARE_RADIUS) + border_width;
                 div().w(px(400.0)).h(px(42.0)).flex().items_end().child(
                     Tab::new("probe_tab", &theme)
-                        .chrome(theme.colors.surface_secondary, theme.colors.surface)
+                        .chrome(theme.colors.surface_secondary, theme.colors.surface_primary)
                         .selected(true)
                         .w(px(180.0))
                         .child(
@@ -838,7 +884,7 @@ mod tests {
                      selected: bool,
                      slot: Rc<RefCell<Option<Bounds<Pixels>>>>| {
                         Tab::new(id, &theme)
-                            .chrome(theme.colors.surface_secondary, theme.colors.surface)
+                            .chrome(theme.colors.surface_secondary, theme.colors.surface_primary)
                             .selected(selected)
                             .w(px(180.0))
                             .flex()

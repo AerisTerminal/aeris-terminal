@@ -3,9 +3,6 @@
 use super::*;
 use aeris_localization::{chart_ui, tr};
 
-const CVD_LEGEND_IDENTITY: u64 = 2;
-const DELTA_LEGEND_IDENTITY: u64 = 3;
-
 impl AerisChartView {
     /// Adds an indicator with the defaults shown by the legacy native catalog. Volume already on
     /// the chart is shown again with its settings.
@@ -52,16 +49,7 @@ impl AerisChartView {
             let Some(kind) = indicator.engine_kind() else {
                 return Err(ChartIndicatorError::CreationRejected(indicator));
             };
-            let reads_volume = match indicator {
-                ChartIndicator::Vwap => true,
-                ChartIndicator::Builtin(builtin) => builtin.reads_volume(),
-                _ => false,
-            };
-            self.engine.add_indicator_kind(
-                0,
-                kind,
-                reads_volume.then_some(self.product_series.volume),
-            )
+            self.engine.add_indicator_kind(0, kind, None)
         };
         if ids.is_empty() {
             return Err(ChartIndicatorError::CreationRejected(indicator));
@@ -179,14 +167,6 @@ impl AerisChartView {
             || self.volume_profile.is_some()
             || self.engine.has_indicator_bindings()
             || self.engine.has_external_studies()
-            || [OrderFlowStudy::CumulativeDelta, OrderFlowStudy::Delta]
-                .into_iter()
-                .any(|study| self.has_order_flow_study(study))
-            || self.order_flow_settings.big_trades.is_some()
-            || self.order_flow_settings.order_book_depth.is_some()
-            || self.order_flow_settings.depth_heatmap.is_some()
-            || self.order_flow_settings.open_interest.is_some()
-            || self.order_flow_settings.liquidations.is_some()
             || self.has_session_profiles()
     }
     /// Removes every indicator as one undo step. The product-owned price and volume series stay
@@ -212,16 +192,6 @@ impl AerisChartView {
             cleared = true;
         }
         cleared |= self.remove_volume_profile();
-        for study in [OrderFlowStudy::CumulativeDelta, OrderFlowStudy::Delta] {
-            if self.has_order_flow_study(study) {
-                cleared |= self.remove_order_flow_study(study);
-            }
-        }
-        cleared |= self.remove_big_trades();
-        cleared |= self.remove_order_book_depth();
-        cleared |= self.remove_depth_heatmap();
-        cleared |= self.remove_open_interest();
-        cleared |= self.remove_liquidations();
         cleared |= self.remove_every_session_profile();
         cleared
     }
@@ -231,13 +201,46 @@ impl AerisChartView {
         self.legend_presentation().rows
     }
 
-    /// The legend at the crosshair, or at the latest bar without one.
+    /// The legend at the crosshair's bar, at the last bar the crosshair crossed while it is over
+    /// empty space, or at the latest bar without a crosshair.
     pub(super) fn legend_presentation(&self) -> LegendPresentation {
-        self.legend_presentation_at(
-            self.engine
-                .crosshair
-                .map(|(x, _)| self.engine.time_scale.coordinate_to_index(x)),
-        )
+        self.legend_presentation_at(self.legend_readout_index())
+    }
+
+    /// The logical index the legend reads out. Over a bar it is that bar, remembered with its
+    /// time key; over empty space it stays on the remembered bar while that index still holds
+    /// the same bar, so history loaded in front of it never shows another bar's values.
+    fn legend_readout_index(&self) -> Option<i64> {
+        let Some((x, _)) = self.engine.crosshair else {
+            self.legend_bar.set(None);
+            return None;
+        };
+        let index = self.engine.time_scale.coordinate_to_index(x);
+        if let Some(time) = self.legend_bar_time(index) {
+            self.legend_bar.set(Some((index, time)));
+            return Some(index);
+        }
+        match self.legend_bar.get() {
+            Some((remembered, time)) if self.legend_bar_time(remembered) == Some(time) => {
+                Some(remembered)
+            }
+            _ => {
+                self.legend_bar.set(None);
+                Some(index)
+            }
+        }
+    }
+
+    /// The time key of the bar the legend's values series holds at `index`, or `None` when
+    /// that index is empty space.
+    fn legend_bar_time(&self, index: i64) -> Option<i64> {
+        let values_series = self.footprint_series_id().unwrap_or(0);
+        self.engine
+            .value_snapshot(Some(index))
+            .into_iter()
+            .find(|snapshot| snapshot.series_id == values_series)
+            .filter(|snapshot| snapshot.close.is_some() || snapshot.value.is_some())
+            .and_then(|snapshot| snapshot.time)
     }
 
     /// Legend rows reading out `logical_index`, or the latest bar when `None`.
@@ -261,26 +264,6 @@ impl AerisChartView {
     }
 
     fn build_legend_rows_at(&self, logical_index: Option<i64>) -> Vec<LegendRow> {
-        let trailing = self
-            .order_flow_state
-            .iter()
-            .flat_map(|state| {
-                [
-                    (OrderFlowStudy::CumulativeDelta, CVD_LEGEND_IDENTITY),
-                    (OrderFlowStudy::Delta, DELTA_LEGEND_IDENTITY),
-                ]
-                .into_iter()
-                .filter_map(|(study, identity)| {
-                    state.study_series(study).map(|series_id| HostLegendSeries {
-                        identity,
-                        series_id,
-                        title: study.title(),
-                        settings_available: true,
-                        tone_from_primary: false,
-                    })
-                })
-            })
-            .collect::<Vec<_>>();
         let mut rows = self
             .engine
             .financial_legend(FinancialLegendRequest {
@@ -290,7 +273,7 @@ impl AerisChartView {
                 // The footprint carries the bar values over its whitespace price series.
                 primary_values_series: self.footprint_series_id(),
                 leading_series: &[],
-                trailing_series: &trailing,
+                trailing_series: &[],
             })
             .into_iter()
             .filter_map(|row| {
@@ -324,57 +307,6 @@ impl AerisChartView {
                 false,
             );
         }
-        // The row follows the durable settings rather than the drawn indicator, so a chart whose
-        // tape is unavailable can still edit or remove it.
-        if let Some(big_trades) = self.order_flow_settings.big_trades {
-            insert_price_pane_legend_row(
-                rows,
-                LegendItem::BigTrades,
-                tr!(chart_ui::LEGEND_BIG_TRADES),
-                big_trades.visible,
-                true,
-            );
-        }
-        if let Some(book) = self.order_flow_settings.order_book_depth {
-            insert_price_pane_legend_row(
-                rows,
-                LegendItem::OrderBookDepth,
-                tr!(chart_ui::LEGEND_ORDER_BOOK),
-                book.visible,
-                true,
-            );
-        }
-        if let Some(heatmap) = self.order_flow_settings.depth_heatmap {
-            insert_price_pane_legend_row(
-                rows,
-                LegendItem::DepthHeatmap,
-                tr!(chart_ui::LEGEND_DEPTH_HEATMAP),
-                heatmap.visible,
-                false,
-            );
-        }
-        if let Some(oi) = self.order_flow_settings.open_interest
-            && !self.has_open_interest_series()
-        {
-            insert_price_pane_legend_row(
-                rows,
-                LegendItem::OpenInterest,
-                tr!(chart_ui::LEGEND_OPEN_INTEREST),
-                oi.visible,
-                true,
-            );
-        }
-        if let Some(liq) = self.order_flow_settings.liquidations
-            && !self.has_liquidations_series()
-        {
-            insert_price_pane_legend_row(
-                rows,
-                LegendItem::Liquidations,
-                tr!(chart_ui::LEGEND_LIQUIDATIONS),
-                liq.visible,
-                true,
-            );
-        }
         let session_profiles = self.session_profile_legend_rows().collect::<Vec<_>>();
         for (item, title, visible) in session_profiles {
             insert_price_pane_legend_row(rows, item, title, visible, true);
@@ -394,28 +326,6 @@ impl AerisChartView {
     pub(super) fn set_legend_item_visible(&mut self, item: LegendItem, visible: bool) -> bool {
         if let LegendItem::Study { study_id, .. } = item {
             return self.set_study_visible(study_id, visible);
-        }
-        if let LegendItem::OrderFlow(study) = item {
-            let changed = self.set_order_flow_study_visible(study, visible);
-            if changed {
-                self.mark_user_state_changed();
-            }
-            return changed;
-        }
-        if item == LegendItem::BigTrades {
-            return self.set_big_trades_visible(visible);
-        }
-        if item == LegendItem::OrderBookDepth {
-            return self.set_order_book_depth_visible(visible);
-        }
-        if item == LegendItem::DepthHeatmap {
-            return self.set_depth_heatmap_visible(visible);
-        }
-        if item == LegendItem::OpenInterest {
-            return self.set_open_interest_visible(visible);
-        }
-        if item == LegendItem::Liquidations {
-            return self.set_liquidations_visible(visible);
         }
         if let LegendItem::SessionProfile(kind) = item {
             return self.set_session_profile_visible(kind, visible);
@@ -463,15 +373,8 @@ impl AerisChartView {
                 }
                 return changed;
             }
-            LegendItem::Study { .. }
-            | LegendItem::OrderFlow(_)
-            | LegendItem::BigTrades
-            | LegendItem::OrderBookDepth
-            | LegendItem::DepthHeatmap
-            | LegendItem::OpenInterest
-            | LegendItem::Liquidations
-            | LegendItem::SessionProfile(_) => {
-                unreachable!("study, order-flow and session profile visibility handled above")
+            LegendItem::Study { .. } | LegendItem::SessionProfile(_) => {
+                unreachable!("study and session profile visibility handled above")
             }
         };
         if ids.is_empty() {
@@ -494,12 +397,6 @@ impl AerisChartView {
     pub(super) fn remove_legend_indicator(&mut self, item: LegendItem) -> bool {
         let removed = match item {
             LegendItem::Volume => self.remove_volume(),
-            LegendItem::OrderFlow(study) => return self.remove_order_flow_study(study),
-            LegendItem::BigTrades => return self.remove_big_trades(),
-            LegendItem::OrderBookDepth => return self.remove_order_book_depth(),
-            LegendItem::DepthHeatmap => return self.remove_depth_heatmap(),
-            LegendItem::OpenInterest => return self.remove_open_interest(),
-            LegendItem::Liquidations => return self.remove_liquidations(),
             LegendItem::SessionProfile(kind) => return self.remove_session_profile(kind),
             LegendItem::VolumeProfile => self.remove_volume_profile(),
             LegendItem::Asset | LegendItem::Study { .. } => false,
@@ -770,20 +667,8 @@ fn legend_row(
         FinancialLegendIdentity::Indicator(binding) if Some(binding) == volume_binding => {
             LegendItem::Volume
         }
-        FinancialLegendIdentity::Host(CVD_LEGEND_IDENTITY) => {
-            LegendItem::OrderFlow(OrderFlowStudy::CumulativeDelta)
-        }
-        FinancialLegendIdentity::Host(DELTA_LEGEND_IDENTITY) => {
-            LegendItem::OrderFlow(OrderFlowStudy::Delta)
-        }
         FinancialLegendIdentity::Host(_) => return None,
         FinancialLegendIdentity::Indicator(binding) => LegendItem::Indicator(binding),
-        FinancialLegendIdentity::ExternalStudy(study_id) if study_id == OPEN_INTEREST_STUDY_ID => {
-            LegendItem::OpenInterest
-        }
-        FinancialLegendIdentity::ExternalStudy(study_id) if study_id == LIQUIDATIONS_STUDY_ID => {
-            LegendItem::Liquidations
-        }
         FinancialLegendIdentity::ExternalStudy(study_id) => LegendItem::Study {
             study_id,
             series_id: row.first_series_id,

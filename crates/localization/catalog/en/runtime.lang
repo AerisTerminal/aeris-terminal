@@ -5,18 +5,6 @@
 ## Built-in study settings
 study_setting_period = Period
 study_setting_period_description = Number of input bars used by the calculation.
-study_setting_deviation = Deviation
-study_setting_deviation_description = Standard-deviation multiplier applied to the bands.
-study_setting_fast_period = Fast period
-study_setting_fast_period_description = Fast EMA period.
-study_setting_slow_period = Slow period
-study_setting_slow_period_description = Slow EMA period.
-study_setting_signal_period = Signal period
-study_setting_signal_period_description = Signal EMA period.
-study_setting_k_period = %K period
-study_setting_k_period_description = Lookback window for the fast oscillator.
-study_setting_d_period = %D period
-study_setting_d_period_description = Smoothing window for the signal line.
 
 ## Market context sources, events and statistics
 context_source_federal_reserve = Federal Reserve

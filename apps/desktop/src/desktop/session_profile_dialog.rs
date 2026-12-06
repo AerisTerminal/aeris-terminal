@@ -3,7 +3,7 @@
 //! session profile owner; Apply keeps what the chart shows and Cancel restores the settings the
 //! dialog opened with. The TPO is a chart type whose settings live in the chart settings panel.
 
-use super::big_trades_dialog::{
+use super::settings_layout::{
     DropdownChoice, SettingDropdown, setting_row, settings_group, settings_groups,
 };
 use super::*;
@@ -389,7 +389,7 @@ pub(super) fn session_profile_dialog_layer(
     .child(
         div()
             .text_xs()
-            .text_color(gpui_color(colors.text_muted))
+            .text_color(gpui_color(colors.text_tertiary))
             .child(tr!(chart_menu::SESSION_PROFILE_NOTE)),
     )
     .children(dialog.message.map(|message| {
@@ -400,7 +400,7 @@ pub(super) fn session_profile_dialog_layer(
     }))
     .footer_leading(
         Button::new("session_profile_reset", theme)
-            .variant(ButtonVariant::Destructive)
+            .variant(ButtonVariant::Danger)
             .label(tr!(chart_menu::RESET_TO_DEFAULTS))
             .on_click(move |_, _, cx| {
                 reset.update(cx, WorkspaceSurface::reset_session_profile_dialog);
@@ -416,7 +416,7 @@ pub(super) fn session_profile_dialog_layer(
     )
     .action(
         Button::new("session_profile_apply", theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .label(tr!(chart_menu::APPLY))
             .on_click(move |_, _, cx| {
                 apply.update(cx, WorkspaceSurface::apply_session_profile_dialog);

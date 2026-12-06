@@ -1,6 +1,6 @@
 use super::native_ui::input::{SyntaxHighlighter, TextArea, TextareaState};
 use super::native_ui::menu::{MenuAlign, MenuAnchor, MenuPanel, MenuPlacement, MenuRow, MenuSide};
-use super::native_ui::theme::platform_border_width;
+use super::native_ui::theme::{platform_border_width, popover_surface};
 use super::strategy_tester_panel::{
     StrategyReportKey, StrategyTesterSubtab, empty_curve_chart, strategy_tester_drawer,
 };
@@ -75,8 +75,8 @@ type HighlighterThemeKey = (ThemeColor, ThemeColor, ThemeColor, ThemeColor);
 fn highlighter_theme_key(theme: &AerisTheme) -> HighlighterThemeKey {
     let colors = theme.colors;
     (
-        colors.surface,
-        colors.primary,
+        colors.surface_primary,
+        colors.accent,
         colors.purple,
         colors.text_default,
     )
@@ -1461,7 +1461,7 @@ fn menu_section_heading(title: &'static str, theme: &AerisTheme) -> AnyElement {
         .pb_0p5()
         .text_xs()
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(title)
         .into_any_element()
 }
@@ -1500,7 +1500,7 @@ fn editor_action_bar(
         );
 
     let (dot_color, toolchain_tip) = if let Some(busy) = &editor.busy_label {
-        (gpui_color(colors.primary), busy.clone())
+        (gpui_color(colors.accent), busy.clone())
     } else {
         match &editor.dev_pack_status {
             Some(StudyDevPackStatus::Ready { rustc_version, .. }) => (
@@ -1516,7 +1516,7 @@ fn editor_action_bar(
                 "Rust Dev Pack not installed — click to inspect Console".to_string(),
             ),
             None => (
-                gpui_color(colors.text_muted),
+                gpui_color(colors.text_tertiary),
                 "Checking Rust toolchain...".to_string(),
             ),
         }
@@ -1556,7 +1556,9 @@ fn editor_action_bar(
         .h(px(32.0))
         .px_2p5()
         .max_w(px(260.0))
-        .rounded_md()
+        .rounded(px(f32::from(
+            aeris_design_system::RadiusToken::Df.logical_pixels(),
+        )))
         .flex()
         .items_center()
         .gap_2()
@@ -1620,14 +1622,13 @@ fn editor_action_bar(
         .flex()
         .items_center()
         .gap_2()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             Button::new("study_editor_dev_dot", theme)
                 .variant(ButtonVariant::Ghost)
                 .button_size(ButtonSize::Sm)
-                .round()
                 .aria_label(toolchain_tip.clone())
                 .tooltip(TooltipSpec::new(toolchain_tip, theme).show_delay(TOOLTIP_OPEN_DELAY))
                 .on_click(move |_, _, cx| {
@@ -1650,7 +1651,7 @@ fn editor_action_bar(
         .child(
             Button::new("study_editor_publish", theme)
                 .variant(if publish_open {
-                    ButtonVariant::Primary
+                    ButtonVariant::Accent
                 } else {
                     ButtonVariant::Secondary
                 })
@@ -1667,7 +1668,7 @@ fn editor_action_bar(
         .child(div().flex_1())
         .child(
             Button::new("study_editor_save", theme)
-                .variant(ButtonVariant::Primary)
+                .variant(ButtonVariant::Accent)
                 .button_size(ButtonSize::Default)
                 .icon(header_icon(HugeIcon::CheckIcon))
                 .label(if is_dirty { "Save*" } else { "Save" })
@@ -1810,7 +1811,9 @@ fn scripts_menu_panel(
                         div()
                             .px_1p5()
                             .py_0p5()
-                            .rounded_sm()
+                            .rounded(px(f32::from(
+                                aeris_design_system::RadiusToken::Df.logical_pixels(),
+                            )))
                             .bg(gpui_color(colors.active_bg))
                             .text_size(px(10.0))
                             .text_color(gpui_color(colors.text_secondary))
@@ -1943,7 +1946,7 @@ fn more_menu_panel(
         font_sizes = font_sizes.child(
             Button::new(("se_font_sz", px_label), theme)
                 .variant(if active {
-                    ButtonVariant::Primary
+                    ButtonVariant::Accent
                 } else {
                     ButtonVariant::Secondary
                 })
@@ -2168,7 +2171,7 @@ fn dev_pack_setup_banner(
             .gap_3()
             .bg(gpui_color(colors.warning_subtle))
             .border_b(platform_border_width(theme))
-            .border_color(gpui_color(colors.border))
+            .border_color(gpui_color(colors.border_primary))
             .child(
                 div()
                     .flex_1()
@@ -2179,7 +2182,7 @@ fn dev_pack_setup_banner(
             )
             .child(
                 Button::new("study_editor_setup_dev_pack_btn", theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .button_size(ButtonSize::Sm)
                     .icon(header_icon(HugeIcon::Download))
                     .label(action_label)
@@ -2226,10 +2229,10 @@ fn publish_dialog_strip(
     let open_source_warning = div()
         .px_2p5()
         .py_2()
-        .rounded_md()
-        .bg(gpui_color(colors.warning).opacity(0.12))
+        .rounded(px(f32::from(aeris_design_system::RadiusToken::Df.logical_pixels())))
+        .bg(gpui_color(colors.warning_subtle))
         .border_1()
-        .border_color(gpui_color(colors.warning).opacity(0.45))
+        .border_color(gpui_color(colors.warning))
         .flex()
         .flex_col()
         .gap_0p5()
@@ -2237,7 +2240,7 @@ fn publish_dialog_strip(
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.warning))
+                .text_color(gpui_color(colors.text_warning))
                 .child("Open-Source Notice"),
         )
         .child(
@@ -2258,7 +2261,7 @@ fn publish_dialog_strip(
         .gap_2p5()
         .bg(gpui_color(colors.surface_secondary))
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .flex()
@@ -2279,7 +2282,7 @@ fn publish_dialog_strip(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(gpui_color(colors.text_muted))
+                                .text_color(gpui_color(colors.text_tertiary))
                                 .child(format!("Publisher: {}", publish.publisher_name)),
                         )
                         .child(
@@ -2313,7 +2316,7 @@ fn publish_dialog_strip(
                 .child(
                     Button::new("study_publish_vis_public", theme)
                         .variant(if is_public {
-                            ButtonVariant::Primary
+                            ButtonVariant::Accent
                         } else {
                             ButtonVariant::Secondary
                         })
@@ -2334,7 +2337,7 @@ fn publish_dialog_strip(
                         .variant(if is_public {
                             ButtonVariant::Secondary
                         } else {
-                            ButtonVariant::Primary
+                            ButtonVariant::Accent
                         })
                         .button_size(ButtonSize::Sm)
                         .label("Private (My Account)")
@@ -2401,7 +2404,7 @@ fn publish_dialog_strip(
         .child(
             div().flex().items_center().justify_end().gap_2().child(
                 Button::new("study_publish_submit", theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .button_size(ButtonSize::Default)
                     .icon(header_icon(HugeIcon::ArrowUp))
                     .label(submit_label)
@@ -2429,9 +2432,9 @@ fn find_strip(
         .flex()
         .items_center()
         .gap_2()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .flex_1()
@@ -2508,7 +2511,7 @@ fn snippets_strip(app: &Entity<TerminalApp>, theme: &AerisTheme) -> AnyElement {
         .flex_col()
         .bg(gpui_color(colors.surface_secondary))
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .h(px(30.0))
@@ -2517,7 +2520,7 @@ fn snippets_strip(app: &Entity<TerminalApp>, theme: &AerisTheme) -> AnyElement {
                 .items_center()
                 .justify_between()
                 .border_b(platform_border_width(theme))
-                .border_color(gpui_color(colors.border))
+                .border_color(gpui_color(colors.border_primary))
                 .child(
                     div()
                         .text_xs()
@@ -2546,7 +2549,7 @@ fn snippets_strip(app: &Entity<TerminalApp>, theme: &AerisTheme) -> AnyElement {
                     div()
                         .text_xs()
                         .truncate()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(STUDY_API_QUICK_REF),
                 ),
         )
@@ -2618,7 +2621,7 @@ fn diagnostics_drawer(
             div()
                 .px_1()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(summary_line),
         );
         if let Some(report) = &telemetry.strategy_report {
@@ -2717,7 +2720,7 @@ fn diagnostics_drawer(
         .flex_col()
         .bg(gpui_color(colors.surface_secondary))
         .border_t(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .h(px(32.0))
@@ -2726,7 +2729,7 @@ fn diagnostics_drawer(
                 .items_center()
                 .justify_between()
                 .border_b(platform_border_width(theme))
-                .border_color(gpui_color(colors.border))
+                .border_color(gpui_color(colors.border_primary))
                 .child(
                     div()
                         .text_xs()
@@ -2829,9 +2832,9 @@ fn editor_status_bar(
         .items_center()
         .justify_between()
         .gap_3()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .border_t(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .flex()
@@ -2882,7 +2885,7 @@ fn editor_status_bar(
                 .items_center()
                 .gap_3()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(numeric_text(div()).child(format!("Line {line}, Col {col}")))
                 .child(format!("Aeris Script v{script_version}")),
         )
@@ -2890,7 +2893,7 @@ fn editor_status_bar(
 }
 
 fn editor_resize_handle(dock: StudyEditorDock, theme: &AerisTheme) -> AnyElement {
-    let accent = gpui_color(theme.colors.primary);
+    let accent = gpui_color(theme.colors.accent);
     match dock {
         StudyEditorDock::Right => div()
             .id("study_editor_width_handle")
@@ -2951,7 +2954,7 @@ fn code_minimap(source: &str, theme: &AerisTheme) -> AnyElement {
         .flex_col()
         .gap(px(1.0))
         .overflow_hidden()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .border_l(platform_border_width(theme))
         .border_color(gpui_color(colors.border_secondary));
 
@@ -2970,15 +2973,17 @@ fn code_minimap(source: &str, theme: &AerisTheme) -> AnyElement {
             || trimmed.starts_with("library!")
             || trimmed.starts_with("pub fn");
         let bar_color = if is_accent {
-            gpui_color(colors.primary).opacity(0.45)
+            gpui_color(colors.accent_subtle)
         } else {
-            gpui_color(colors.text_muted).opacity(0.32)
+            gpui_color(colors.border_divider_strong)
         };
         column = column.child(
             div()
                 .h(px(2.0))
                 .w(px(width_px))
-                .rounded(px(1.0))
+                .rounded(px(f32::from(
+                    aeris_design_system::RadiusToken::Xs.logical_pixels(),
+                )))
                 .bg(bar_color),
         );
     }
@@ -3018,23 +3023,23 @@ pub(super) fn study_editor_docked_panel(
                 } else {
                     (px(16.0), px(28.0))
                 };
-            let mut list = div()
-                .id("study_editor_autocomplete_popup")
-                .absolute()
-                .left(caret_left)
-                .top(caret_top)
-                .w(px(340.0))
-                .max_h(px(210.0))
-                .overflow_y_scroll()
-                .p_1()
-                .rounded_md()
-                .bg(gpui_color(colors.surface_secondary))
-                .border_1()
-                .border_color(gpui_color(colors.border))
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .gap_0p5();
+            let mut list = popover_surface(
+                div().id("study_editor_autocomplete_popup"),
+                theme,
+                px(f32::from(
+                    aeris_design_system::RadiusToken::Df.logical_pixels(),
+                )),
+            )
+            .absolute()
+            .left(caret_left)
+            .top(caret_top)
+            .w(px(340.0))
+            .max_h(px(210.0))
+            .overflow_y_scroll()
+            .p_1()
+            .flex()
+            .flex_col()
+            .gap_0p5();
             for (idx, item) in editor.autocomplete_items.iter().enumerate() {
                 let selected = idx == editor.autocomplete_selection;
                 let click_app = app.clone();
@@ -3043,11 +3048,11 @@ pub(super) fn study_editor_docked_panel(
                         .id(("study_ac_item", idx))
                         .px_2()
                         .py_1()
-                        .rounded_sm()
-                        .when(selected, |el| {
-                            el.bg(gpui_color(colors.primary).opacity(0.16))
-                        })
-                        .hover(|s| s.bg(gpui_color(colors.surface)))
+                        .rounded(px(f32::from(
+                            aeris_design_system::RadiusToken::Df.logical_pixels(),
+                        )))
+                        .when(selected, |el| el.bg(gpui_color(colors.active_bg_secondary)))
+                        .hover(|s| s.bg(gpui_color(colors.hover_bg_secondary)))
                         .on_click(move |_, window, cx| {
                             click_app.update(cx, |surface, surface_cx| {
                                 if let Some(ed) = surface.study_editor.as_mut() {
@@ -3072,7 +3077,7 @@ pub(super) fn study_editor_docked_panel(
                                 .child(
                                     div()
                                         .text_xs()
-                                        .text_color(gpui_color(colors.text_muted))
+                                        .text_color(gpui_color(colors.text_tertiary))
                                         .truncate()
                                         .child(item.doc),
                                 ),
@@ -3086,38 +3091,38 @@ pub(super) fn study_editor_docked_panel(
             let input_bounds = editor.source_input.read(cx).input_bounds();
             let left = (pos.x - input_bounds.left() + px(8.0)).max(px(8.0));
             let top = (pos.y - input_bounds.top() + px(18.0)).max(px(8.0));
-            div()
-                .id("study_editor_hover_tooltip")
-                .absolute()
-                .left(left)
-                .top(top)
-                .max_w(px(380.0))
-                .px_2p5()
-                .py_1p5()
-                .rounded_md()
-                .bg(gpui_color(colors.surface_secondary))
-                .border_1()
-                .border_color(gpui_color(colors.border))
-                .shadow_md()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
+            popover_surface(
+                div().id("study_editor_hover_tooltip"),
+                theme,
+                px(f32::from(
+                    aeris_design_system::RadiusToken::Xl.logical_pixels(),
+                )),
+            )
+            .absolute()
+            .left(left)
+            .top(top)
+            .max_w(px(380.0))
+            .px_2p5()
+            .py_1p5()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui_color(colors.text_default))
+                    .child(title.clone()),
+            )
+            .when_some(detail.clone(), |el, doc| {
+                el.child(
                     div()
                         .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui_color(colors.text_default))
-                        .child(title.clone()),
+                        .text_color(gpui_color(colors.text_secondary))
+                        .child(doc),
                 )
-                .when_some(detail.clone(), |el, doc| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(gpui_color(colors.text_secondary))
-                            .child(doc),
-                    )
-                })
-                .into_any_element()
+            })
+            .into_any_element()
         });
 
         div()
@@ -3222,13 +3227,13 @@ pub(super) fn study_editor_docked_panel(
             .items_center()
             .justify_center()
             .gap_3()
-            .bg(gpui_color(colors.surface))
+            .bg(gpui_color(colors.surface_primary))
             .text_sm()
             .text_color(gpui_color(colors.text_secondary))
             .child(tr!(panels::STUDY_EDITOR_NO_PROJECTS))
             .child(
                 Button::new("study_editor_empty_create", theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .button_size(ButtonSize::Sm)
                     .icon(header_icon(HugeIcon::Add))
                     .label("New study")
@@ -3251,7 +3256,7 @@ pub(super) fn study_editor_docked_panel(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(colors.surface));
+        .bg(gpui_color(colors.surface_primary));
 
     panel = match editor.dock {
         StudyEditorDock::Right => {

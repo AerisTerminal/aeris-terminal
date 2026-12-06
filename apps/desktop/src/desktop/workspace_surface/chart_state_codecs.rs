@@ -1,20 +1,15 @@
 use super::super::{
-    BigTradesFilter, BigTradesIntensity, BigTradesSettings, BigTradesSize, ChartAppearanceColor,
-    ChartAppearanceSettings, ChartAxisAppearance, ChartColor, ChartDepthLevel, ChartIndicator,
+    ChartAppearanceColor, ChartAppearanceSettings, ChartAxisAppearance, ChartIndicator,
     ChartIndicatorState, ChartInterval, ChartLegendOptions, ChartStudyInputRequirements,
     ChartStudyInputStream, ChartStudyPaneTarget, ChartStudyPlotKind, ChartStudyPointStyle,
-    ChartStudyScaleTarget, ChartStudyThresholdRegion, CumulativeDeltaReset,
-    CumulativeDeltaSettings, CumulativeDeltaStyle, DeltaHistogramSettings, DepthHeatmapSettings,
-    FootprintDisplayMode, LiquidationStyle, LiquidationUnit, LiquidationsSettings, MarketStream,
-    OpenInterestSettings, OpenInterestStyle, OrderBookDepthSettings, OrderFlowSettings,
-    RejectedSavedPresentation, SessionProfileKind, SessionProfileSettings,
+    ChartStudyScaleTarget, ChartStudyThresholdRegion, FootprintDisplayMode, MarketStream,
+    OrderFlowSettings, RejectedSavedPresentation, SessionProfileKind, SessionProfileSettings,
     SessionVolumeProfileSettings, StreamRequirements, StudyPaneTarget, StudyPlotKind,
     StudyPointStyle, StudyScaleTarget, StudyThresholdRegion, ToPrimitive, TpoCells, TpoSettings,
     VolumeAverageKind, VolumeAverageSettings, VolumePlacement, VolumeSettings,
-    WorkspaceBigTradesState, WorkspaceChartAppearanceState, WorkspaceChartIndicatorState,
-    WorkspaceChartLegendState, WorkspaceChartState, WorkspaceCumulativeDeltaState,
-    WorkspaceDeltaHistogramState, WorkspaceOrderBookDepthState, WorkspaceOrderFlowSettingsState,
-    WorkspaceSessionProfileState, WorkspaceVolumeSettingsState, chart_color_hex,
+    WorkspaceChartAppearanceState, WorkspaceChartIndicatorState, WorkspaceChartLegendState,
+    WorkspaceChartState, WorkspaceOrderFlowSettingsState, WorkspaceSessionProfileState,
+    WorkspaceVolumeSettingsState,
 };
 use aeris_localization::{tr, workspace};
 
@@ -161,81 +156,6 @@ fn restored_theme_color(color: &str) -> ChartAppearanceColor {
     }
 }
 
-pub(super) fn persisted_big_trades(settings: BigTradesSettings) -> WorkspaceBigTradesState {
-    let (filter, minimum_volume) = match settings.filter {
-        BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Weak,
-        } => (0, 0.0),
-        BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Medium,
-        } => (1, 0.0),
-        BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Strong,
-        } => (2, 0.0),
-        BigTradesFilter::Fixed { minimum_volume } => (3, minimum_volume),
-    };
-    WorkspaceBigTradesState {
-        filter,
-        minimum_volume_bits: minimum_volume.to_bits(),
-        size: match settings.size {
-            BigTradesSize::Small => 0,
-            BigTradesSize::Medium => 1,
-            BigTradesSize::Large => 2,
-        },
-        show_volume: settings.show_volume,
-        hidden: !settings.visible,
-    }
-}
-
-pub(super) fn restored_big_trades(state: &WorkspaceBigTradesState) -> Option<BigTradesSettings> {
-    let filter = match state.filter {
-        0 => BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Weak,
-        },
-        1 => BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Medium,
-        },
-        2 => BigTradesFilter::Auto {
-            intensity: BigTradesIntensity::Strong,
-        },
-        3 => BigTradesFilter::Fixed {
-            minimum_volume: Some(f64::from_bits(state.minimum_volume_bits))
-                .filter(|volume| volume.is_finite() && *volume > 0.0)?,
-        },
-        _ => return None,
-    };
-    let size = match state.size {
-        0 => BigTradesSize::Small,
-        1 => BigTradesSize::Medium,
-        2 => BigTradesSize::Large,
-        _ => return None,
-    };
-    Some(BigTradesSettings {
-        filter,
-        size,
-        show_volume: state.show_volume,
-        visible: !state.hidden,
-    })
-}
-
-/// The automatic intensity of a filter, or its fixed minimum volume.
-pub(super) const fn big_trades_filter_draft(
-    filter: BigTradesFilter,
-) -> (Option<BigTradesIntensity>, Option<f64>) {
-    match filter {
-        BigTradesFilter::Auto { intensity } => (Some(intensity), None),
-        BigTradesFilter::Fixed { minimum_volume } => (None, Some(minimum_volume)),
-    }
-}
-
-pub(super) fn parse_big_trades_minimum_volume(text: &str) -> Result<f64, String> {
-    text.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|volume| volume.is_finite() && *volume > 0.0)
-        .ok_or_else(|| tr!(workspace::MINIMUM_VOLUME_INVALID).to_string())
-}
-
 pub(super) fn parse_volume_average_length(text: &str) -> Result<u16, String> {
     text.trim()
         .parse::<u16>()
@@ -250,343 +170,58 @@ pub(super) fn parse_volume_average_length(text: &str) -> Result<u16, String> {
         })
 }
 
-/// Editable text for an order volume. Sums of fractional prints carry binary rounding noise, so
-/// the text is rounded unless that would erase a tiny but valid volume.
-pub(super) fn big_trades_volume_text(volume: f64) -> String {
-    let rounded = format!("{volume:.6}");
-    let trimmed = rounded.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.parse::<f64>().is_ok_and(|value| value > 0.0) {
-        trimmed.to_string()
-    } else {
-        volume.to_string()
-    }
-}
-
-/// Chart depth levels drawn from an order-book frame, with the tick size their prices lie on,
-/// or `None` while the book is recovering and has no trustworthy levels.
-pub(super) fn chart_order_book_depth(
-    frame: &aeris_market_data::OrderBookFrame,
-) -> Option<(f64, Vec<ChartDepthLevel>, Vec<ChartDepthLevel>)> {
-    use num_traits::ToPrimitive;
-    if matches!(
-        frame.state,
-        aeris_market_data::OrderBookState::Recovering(_)
-    ) {
-        return None;
-    }
-    let price_divisor = 10_f64.powi(i32::from(frame.price_scale));
-    let quantity_divisor = 10_f64.powi(i32::from(frame.quantity_scale));
-    // Without a published increment every fixed-point price still lies on its scale's grid.
-    let tick_size = frame.price_increment.unwrap_or(1).to_f64()? / price_divisor;
-    let level = |level: &aeris_market_data::OrderBookColumnLevel| {
-        let quantity = level.quantity.filter(|quantity| *quantity > 0)?;
-        Some(ChartDepthLevel {
-            price: level.price.to_f64()? / price_divisor,
-            size: quantity.to_f64()? / quantity_divisor,
-            order_count: level.order_count.filter(|count| *count > 0),
-        })
-    };
-    let (bids, asks) = if frame.top_of_book_only {
-        (
-            frame.best_bid.iter().filter_map(level).collect(),
-            frame.best_ask.iter().filter_map(level).collect(),
-        )
-    } else {
-        (
-            frame
-                .rows
-                .iter()
-                .filter_map(|row| row.bid.as_ref())
-                .filter_map(level)
-                .collect(),
-            frame
-                .rows
-                .iter()
-                .filter_map(|row| row.ask.as_ref())
-                .filter_map(level)
-                .collect(),
-        )
-    };
-    Some((tick_size, bids, asks))
-}
-
+/// Display-mode numbers are stable. The first three keep the meaning of the released bid/ask,
+/// total and delta modes; the retired ladder, imbalance and histogram modes restore as the bid/ask
+/// profile.
 pub(super) fn persisted_order_flow_settings(
     settings: OrderFlowSettings,
 ) -> WorkspaceOrderFlowSettingsState {
     WorkspaceOrderFlowSettingsState {
         display_mode: match settings.display_mode {
-            FootprintDisplayMode::BidAsk => 0,
-            FootprintDisplayMode::Total => 1,
-            FootprintDisplayMode::Delta => 2,
-            FootprintDisplayMode::ProfileInBar => 3,
-            FootprintDisplayMode::VolumeLadder => 4,
-            FootprintDisplayMode::HorizontalImbalance => 5,
-            FootprintDisplayMode::BidAskHistogram => 6,
+            FootprintDisplayMode::BidAskProfile => 0,
+            FootprintDisplayMode::VolumeProfile => 1,
+            FootprintDisplayMode::DeltaProfile => 2,
+            FootprintDisplayMode::DeltaVolumeSplit => 3,
+            FootprintDisplayMode::BidAskBox => 4,
+            FootprintDisplayMode::VolumeBox => 5,
         },
-        show_cumulative_delta: settings.show_cumulative_delta,
-        show_delta_histogram: settings.show_delta_histogram,
         ticks_per_row: settings.ticks_per_row,
-        study_visibility_revision: 1,
-        big_trades: settings.big_trades.map(persisted_big_trades),
-        order_book_depth: settings.order_book_depth.map(|book| book.visible),
-        depth_heatmap: settings.depth_heatmap.map(|heatmap| heatmap.visible),
-        open_interest: settings.open_interest.map(|oi| oi.visible),
-        open_interest_options: settings.open_interest.map(|oi| {
-            aeris_contracts::WorkspaceOpenInterestState {
-                style: match oi.style {
-                    OpenInterestStyle::Candles => 0,
-                    OpenInterestStyle::Bars => 1,
-                    OpenInterestStyle::Line => 2,
-                    OpenInterestStyle::Area => 3,
-                },
-                line_color: persisted_chart_color(oi.line_color),
-                up_color: persisted_chart_color(oi.up_color),
-                down_color: persisted_chart_color(oi.down_color),
-            }
-        }),
-        liquidations: settings.liquidations.map(|liq| liq.visible),
-        liquidations_options: settings.liquidations.map(|liq| {
-            aeris_contracts::WorkspaceLiquidationsState {
-                style: match liq.style {
-                    LiquidationStyle::Split => 0,
-                    LiquidationStyle::Stacked => 1,
-                    LiquidationStyle::Net => 2,
-                },
-                unit: match liq.unit {
-                    LiquidationUnit::Usd => 0,
-                    LiquidationUnit::Contracts => 1,
-                },
-                long_color: persisted_chart_color(liq.long_color),
-                short_color: persisted_chart_color(liq.short_color),
-            }
-        }),
-        cumulative_delta_style: match settings.cumulative_delta.style {
-            CumulativeDeltaStyle::Line => 0,
-            CumulativeDeltaStyle::Candles => 1,
-        },
-        cumulative_delta: Some(WorkspaceCumulativeDeltaState {
-            reset: match settings.cumulative_delta.reset {
-                CumulativeDeltaReset::Session => 0,
-                CumulativeDeltaReset::Continuous => 1,
-            },
-            line_color: persisted_chart_color(settings.cumulative_delta.line_color),
-            up_color: persisted_chart_color(settings.cumulative_delta.up_color),
-            down_color: persisted_chart_color(settings.cumulative_delta.down_color),
-        }),
-        delta_histogram: Some(WorkspaceDeltaHistogramState {
-            up_color: persisted_chart_color(settings.delta_histogram.up_color),
-            down_color: persisted_chart_color(settings.delta_histogram.down_color),
-        }),
-        order_book_depth_options: settings.order_book_depth.map(|book| {
-            WorkspaceOrderBookDepthState {
-                levels_per_side: u32::from(book.levels_per_side),
-                max_width: u32::from(book.max_width),
-                opacity_percent: u32::from(book.opacity_percent),
-                hide_sizes: !book.show_sizes,
-                bid_color: persisted_chart_color(book.bid_color),
-                ask_color: persisted_chart_color(book.ask_color),
-            }
-        }),
+        show_naked_pocs: settings.footprint_extensions.show_naked_pocs,
+        show_stacked_imbalance_zones: settings.footprint_extensions.show_stacked_imbalance_zones,
+        show_unfinished_auctions: settings.footprint_extensions.show_unfinished_auctions,
+        show_extended_summary: settings.show_extended_summary,
+        live_only: settings.live_only,
+        ..WorkspaceOrderFlowSettingsState::default()
     }
 }
 
-/// An unset color persists as an empty string.
-fn persisted_chart_color(color: Option<ChartColor>) -> String {
-    color.map_or_default(chart_color_hex)
-}
-
-/// A saved color that does not parse. The saved settings are rejected rather than guessed.
-struct DamagedChartColor;
-
-/// An empty string restores an unset color.
-fn restored_chart_color(value: &str) -> Result<Option<ChartColor>, DamagedChartColor> {
-    if value.is_empty() {
-        return Ok(None);
-    }
-    ChartColor::parse_css(value)
-        .map(Some)
-        .ok_or(DamagedChartColor)
-}
-
-/// Older workspaces without CVD options restore the session reset in default colors.
-fn restored_cumulative_delta(
-    style: u32,
-    state: Option<&WorkspaceCumulativeDeltaState>,
-) -> Option<CumulativeDeltaSettings> {
-    let style = match style {
-        0 => CumulativeDeltaStyle::Line,
-        1 => CumulativeDeltaStyle::Candles,
-        _ => return None,
-    };
-    let Some(state) = state else {
-        return Some(CumulativeDeltaSettings {
-            style,
-            ..CumulativeDeltaSettings::default()
-        });
-    };
-    Some(CumulativeDeltaSettings {
-        style,
-        reset: match state.reset {
-            0 => CumulativeDeltaReset::Session,
-            1 => CumulativeDeltaReset::Continuous,
-            _ => return None,
-        },
-        line_color: restored_chart_color(&state.line_color).ok()?,
-        up_color: restored_chart_color(&state.up_color).ok()?,
-        down_color: restored_chart_color(&state.down_color).ok()?,
-    })
-}
-
-fn restored_delta_histogram(
-    state: Option<&WorkspaceDeltaHistogramState>,
-) -> Option<DeltaHistogramSettings> {
-    let Some(state) = state else {
-        return Some(DeltaHistogramSettings::default());
-    };
-    Some(DeltaHistogramSettings {
-        up_color: restored_chart_color(&state.up_color).ok()?,
-        down_color: restored_chart_color(&state.down_color).ok()?,
-    })
-}
-
-/// Older workspaces carry no bar options and restore the defaults.
-fn restored_order_book_depth(
-    visible: bool,
-    state: Option<&WorkspaceOrderBookDepthState>,
-) -> Option<OrderBookDepthSettings> {
-    let Some(state) = state else {
-        return Some(OrderBookDepthSettings {
-            visible,
-            ..OrderBookDepthSettings::default()
-        });
-    };
-    let settings = OrderBookDepthSettings {
-        visible,
-        levels_per_side: u16::try_from(state.levels_per_side).ok()?,
-        max_width: u16::try_from(state.max_width).ok()?,
-        opacity_percent: u8::try_from(state.opacity_percent).ok()?,
-        show_sizes: !state.hide_sizes,
-        bid_color: restored_chart_color(&state.bid_color).ok()?,
-        ask_color: restored_chart_color(&state.ask_color).ok()?,
-    };
-    settings.is_valid().then_some(settings)
-}
-
-/// Older workspaces carry no open-interest style/color options and restore candles in default colors.
-fn restored_open_interest(
-    visible: bool,
-    state: Option<&aeris_contracts::WorkspaceOpenInterestState>,
-) -> Option<OpenInterestSettings> {
-    let Some(state) = state else {
-        return Some(OpenInterestSettings {
-            visible,
-            ..OpenInterestSettings::default()
-        });
-    };
-    Some(OpenInterestSettings {
-        visible,
-        style: match state.style {
-            0 => OpenInterestStyle::Candles,
-            1 => OpenInterestStyle::Bars,
-            2 => OpenInterestStyle::Line,
-            3 => OpenInterestStyle::Area,
-            _ => return None,
-        },
-        line_color: restored_chart_color(&state.line_color).ok()?,
-        up_color: restored_chart_color(&state.up_color).ok()?,
-        down_color: restored_chart_color(&state.down_color).ok()?,
-    })
-}
-
-/// Older workspaces carry no liquidations style/unit/color options and restore split USD histograms.
-fn restored_liquidations(
-    visible: bool,
-    state: Option<&aeris_contracts::WorkspaceLiquidationsState>,
-) -> Option<LiquidationsSettings> {
-    let Some(state) = state else {
-        return Some(LiquidationsSettings {
-            visible,
-            ..LiquidationsSettings::default()
-        });
-    };
-    Some(LiquidationsSettings {
-        visible,
-        style: match state.style {
-            0 => LiquidationStyle::Split,
-            1 => LiquidationStyle::Stacked,
-            2 => LiquidationStyle::Net,
-            _ => return None,
-        },
-        unit: match state.unit {
-            0 => LiquidationUnit::Usd,
-            1 => LiquidationUnit::Contracts,
-            _ => return None,
-        },
-        long_color: restored_chart_color(&state.long_color).ok()?,
-        short_color: restored_chart_color(&state.short_color).ok()?,
-    })
-}
-
+/// The footprint settings of a saved document. Options of removed features (big trades, book on
+/// chart, heatmap, open interest, liquidations, cumulative delta and delta histogram) stay
+/// decoded in the document and are ignored.
 pub(super) fn restored_order_flow_settings(
     settings: &WorkspaceOrderFlowSettingsState,
 ) -> Option<OrderFlowSettings> {
     let display_mode = match settings.display_mode {
-        0 => FootprintDisplayMode::BidAsk,
-        1 => FootprintDisplayMode::Total,
-        2 => FootprintDisplayMode::Delta,
-        3 => FootprintDisplayMode::ProfileInBar,
-        4 => FootprintDisplayMode::VolumeLadder,
-        5 => FootprintDisplayMode::HorizontalImbalance,
-        6 => FootprintDisplayMode::BidAskHistogram,
+        0 | 6 => FootprintDisplayMode::BidAskProfile,
+        1 => FootprintDisplayMode::VolumeProfile,
+        2 => FootprintDisplayMode::DeltaProfile,
+        3 => FootprintDisplayMode::DeltaVolumeSplit,
+        4 => FootprintDisplayMode::BidAskBox,
+        5 => FootprintDisplayMode::VolumeBox,
         _ => return None,
     };
-    let big_trades = match &settings.big_trades {
-        Some(state) => Some(restored_big_trades(state)?),
-        None => None,
-    };
-    // Tag 9 records whether the order book is added and, when it is, whether it is shown.
-    let order_book_depth = match settings.order_book_depth {
-        Some(visible) => Some(restored_order_book_depth(
-            visible,
-            settings.order_book_depth_options.as_ref(),
-        )?),
-        None => None,
-    };
-    let open_interest = match settings.open_interest {
-        Some(visible) => Some(restored_open_interest(
-            visible,
-            settings.open_interest_options.as_ref(),
-        )?),
-        None => None,
-    };
-    let liquidations = match settings.liquidations {
-        Some(visible) => Some(restored_liquidations(
-            visible,
-            settings.liquidations_options.as_ref(),
-        )?),
-        None => None,
-    };
-    Some(OrderFlowSettings {
+    let mut restored = OrderFlowSettings {
         display_mode,
-        show_cumulative_delta: settings.study_visibility_revision >= 1
-            && settings.show_cumulative_delta,
-        cumulative_delta: restored_cumulative_delta(
-            settings.cumulative_delta_style,
-            settings.cumulative_delta.as_ref(),
-        )?,
-        show_delta_histogram: settings.study_visibility_revision >= 1
-            && settings.show_delta_histogram,
-        delta_histogram: restored_delta_histogram(settings.delta_histogram.as_ref())?,
-        big_trades,
-        order_book_depth,
-        depth_heatmap: settings
-            .depth_heatmap
-            .map(|visible| DepthHeatmapSettings { visible }),
-        open_interest,
-        liquidations,
         ticks_per_row: settings.ticks_per_row,
+        show_extended_summary: settings.show_extended_summary,
+        live_only: settings.live_only,
         ..OrderFlowSettings::default()
-    })
+    };
+    let extensions = &mut restored.footprint_extensions;
+    extensions.show_naked_pocs = settings.show_naked_pocs;
+    extensions.show_stacked_imbalance_zones = settings.show_stacked_imbalance_zones;
+    extensions.show_unfinished_auctions = settings.show_unfinished_auctions;
+    Some(restored)
 }
 
 impl RejectedSavedPresentation {
@@ -1024,17 +659,7 @@ pub(super) fn chart_study_threshold(
 }
 
 pub(in crate::desktop) const fn runtime_managed_indicator(indicator: ChartIndicator) -> bool {
-    matches!(
-        indicator,
-        ChartIndicator::Sma
-            | ChartIndicator::Ema
-            | ChartIndicator::Bollinger
-            | ChartIndicator::Vwap
-            | ChartIndicator::Rsi
-            | ChartIndicator::Macd
-            | ChartIndicator::Stochastic
-            | ChartIndicator::Atr
-    )
+    matches!(indicator, ChartIndicator::Sma | ChartIndicator::Ema)
 }
 
 pub(super) fn persisted_legacy_indicator_states(
@@ -1078,7 +703,7 @@ pub(super) fn restored_legacy_indicator_states(
             })
         })
         .filter(|state| !runtime_managed_indicator(state.indicator))
-        .take(ChartIndicator::CATALOG_LEN)
+        .take(ChartIndicator::ALL.len())
         .collect()
 }
 

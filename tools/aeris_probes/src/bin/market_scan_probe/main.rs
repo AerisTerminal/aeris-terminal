@@ -40,11 +40,9 @@ const SCAN_RETRY_DELAY: Duration = Duration::from_secs(5);
 const MAXIMUM_CHART_BARS: usize = 20_000;
 const SPOT_CHECK_SYMBOL: &str = "ETH";
 const SPOT_PERIOD: usize = 20;
-const BOLLINGER_DEVIATION: i64 = 2;
-const WILDER_PERIOD: usize = 14;
 /// Wilder averages forget their seed geometrically; past this many periods the scan's shorter
 /// history and the chart's longer one agree far inside the tolerances below.
-const WILDER_HISTORY_PERIODS: usize = 10;
+const WARMUP_PERIODS: usize = 10;
 
 /// An interval no provider offers for scans, which every scan request must refuse.
 const UNOFFERED_INTERVAL: ChartInterval = ChartInterval::Second5;
@@ -410,19 +408,6 @@ fn definition(interval: ChartInterval) -> ScanDefinition {
         upper: None,
     };
     let above_zero = |left| compared(left, ScanComparison::Above, number(0));
-    let between = |left, lower, upper| ScanCondition {
-        left,
-        comparison: ScanComparison::Between,
-        right: number(lower),
-        upper: Some(number(upper)),
-    };
-    let bollinger = |line| {
-        study(
-            ScanStudy::Bollinger,
-            line,
-            &[whole(SPOT_PERIOD), BOLLINGER_DEVIATION],
-        )
-    };
     ScanDefinition {
         timeframe: interval,
         conditions: vec![
@@ -433,27 +418,17 @@ fn definition(interval: ChartInterval) -> ScanDefinition {
                 &[whole(SPOT_PERIOD)],
             )),
             above_zero(study(ScanStudy::Sma, Line::Value, &[whole(SPOT_PERIOD)])),
-            between(
-                study(ScanStudy::Rsi, Line::Value, &[whole(WILDER_PERIOD)]),
-                0,
-                100,
-            ),
-            compared(
-                bollinger(Line::Upper),
-                ScanComparison::Above,
-                bollinger(Line::Lower),
-            ),
+            above_zero(study(ScanStudy::Ema, Line::Value, &[whole(SPOT_PERIOD)])),
             above_zero(study(
-                ScanStudy::AdxDmi,
-                Line::PlusDi,
-                &[whole(WILDER_PERIOD)],
+                ScanStudy::RelativeVolume,
+                Line::Value,
+                &[whole(SPOT_PERIOD)],
             )),
-            above_zero(study(ScanStudy::Atr, Line::Value, &[whole(WILDER_PERIOD)])),
-            between(
-                study(ScanStudy::Cmf, Line::Value, &[whole(SPOT_PERIOD)]),
-                -1,
-                1,
-            ),
+            above_zero(study(
+                ScanStudy::LowestLow,
+                Line::Value,
+                &[whole(SPOT_PERIOD)],
+            )),
         ],
         ..ScanDefinition::default()
     }
@@ -535,14 +510,6 @@ impl Columns {
     fn len(&self) -> usize {
         self.close.len()
     }
-
-    /// The true range of bar `index`, which needs the bar before it.
-    fn true_range(&self, index: usize) -> f64 {
-        let previous = self.close[index - 1];
-        (self.high[index] - self.low[index])
-            .max((self.high[index] - previous).abs())
-            .max((self.low[index] - previous).abs())
-    }
 }
 
 fn count(length: usize) -> f64 {
@@ -566,92 +533,30 @@ fn prior_highest(columns: &Columns, period: usize) -> f64 {
         .fold(f64::MIN, f64::max)
 }
 
-/// The bands `deviation` population standard deviations around the trailing mean.
-fn bollinger_bands(close: &[f64], period: usize, deviation: f64) -> (f64, f64) {
-    let window = trailing(close, period);
-    let middle = mean(window);
-    let spread = (window
+/// The lowest low of the `period` bars before the current one.
+fn prior_lowest(columns: &Columns, period: usize) -> f64 {
+    let end = columns.len() - 1;
+    columns.low[end - period..end]
         .iter()
-        .map(|value| (value - middle).powi(2))
-        .sum::<f64>()
-        / count(period))
-    .sqrt()
-        * deviation;
-    (middle + spread, middle - spread)
+        .copied()
+        .fold(f64::MAX, f64::min)
 }
 
-/// Wilder's average: the mean of the first `period` samples, then each later sample
-/// weighted one `period`th.
-fn wilder(samples: impl Iterator<Item = f64>, period: usize) -> Option<f64> {
-    let weight = count(period);
-    let mut seed_sum = 0.0;
-    let mut seed_samples = 0;
-    let mut average = None;
-    for sample in samples {
-        average = if let Some(average) = average {
-            Some((average * (weight - 1.0) + sample) / weight)
-        } else {
-            seed_sum += sample;
-            seed_samples += 1;
-            (seed_samples == period).then(|| seed_sum / weight)
-        };
-    }
-    average
-}
-
-fn rsi(close: &[f64], period: usize) -> Option<f64> {
-    let gain = wilder(
-        close.windows(2).map(|pair| (pair[1] - pair[0]).max(0.0)),
-        period,
-    )?;
-    let loss = wilder(
-        close.windows(2).map(|pair| (pair[0] - pair[1]).max(0.0)),
-        period,
-    )?;
-    Some(if loss == 0.0 {
-        if gain == 0.0 { 50.0 } else { 100.0 }
-    } else {
-        100.0 - 100.0 / (1.0 + gain / loss)
-    })
-}
-
-fn atr(columns: &Columns, period: usize) -> Option<f64> {
-    wilder(
-        (1..columns.len()).map(|index| columns.true_range(index)),
-        period,
+/// The exponential average of `close`, seeded with the simple mean of its first `period` values.
+fn ema(close: &[f64], period: usize) -> Option<f64> {
+    let weight = 2.0 / (count(period) + 1.0);
+    let seed = mean(close.get(..period)?);
+    Some(
+        close[period..]
+            .iter()
+            .fold(seed, |average, value| average + weight * (value - average)),
     )
 }
 
-/// The positive vortex indicator: upward movement over true range across `period` bars.
-fn vortex_plus(columns: &Columns, period: usize) -> f64 {
-    let rows = columns.len() - period..columns.len();
-    let movement = rows
-        .clone()
-        .map(|index| (columns.high[index] - columns.low[index - 1]).abs())
-        .sum::<f64>();
-    movement / rows.map(|index| columns.true_range(index)).sum::<f64>()
-}
-
-/// Chaikin money flow: volume-weighted close location within each bar's range.
-fn cmf(columns: &Columns, period: usize) -> f64 {
-    let rows = columns.len() - period..columns.len();
-    let flow = rows
-        .clone()
-        .map(|index| {
-            let (high, low, close) = (
-                columns.high[index],
-                columns.low[index],
-                columns.close[index],
-            );
-            let location = if high > low {
-                ((close - low) - (high - close)) / (high - low)
-            } else {
-                0.0
-            };
-            location * columns.volume[index]
-        })
-        .sum::<f64>();
-    flow / rows.map(|index| columns.volume[index]).sum::<f64>()
+/// The current volume over the mean volume of the `period` bars before it.
+fn relative_volume(columns: &Columns, period: usize) -> f64 {
+    let end = columns.len() - 1;
+    columns.volume[end] / mean(&columns.volume[end - period..end])
 }
 
 /// One scan value beside the probe's own computation of it.
@@ -698,7 +603,7 @@ fn spot_check(
         .iter()
         .find(|row| row.instrument.symbol == SPOT_CHECK_SYMBOL);
     let bars = &probe.chart.bars;
-    let needed = (WILDER_PERIOD * WILDER_HISTORY_PERIODS).max(SPOT_PERIOD) + 1;
+    let needed = (SPOT_PERIOD * WARMUP_PERIODS).max(SPOT_PERIOD) + 1;
     let (Some(row), true) = (found, bars.len() > needed) else {
         return evidence.check(
             "spot_check_matches_reference_math",
@@ -715,15 +620,10 @@ fn spot_check(
     let current = bars[bars.len() - 1];
     let same_bar = current.exchange_timestamp_unix_nanos / 1_000_000 == row.bar_open_unix_millis;
     let left = |condition: usize| row.values.get(condition).and_then(|values| values.left);
-    let (upper, lower) = bollinger_bands(
-        &columns.close,
-        SPOT_PERIOD,
-        f64::from(u8::try_from(BOLLINGER_DEVIATION).unwrap_or(u8::MAX)),
-    );
     // Closed bars and the forming close agree exactly, so close-only studies match to
     // rounding. The forming bar's high and low can still widen between the two reads, which
-    // moves range-based studies slightly; Wilder averages also keep a trace of where each
-    // side's history started.
+    // moves range-based studies slightly; the EMA keeps a trace of where its
+    // history started.
     let agreements = [
         Agreement::price(
             "highest_high_20",
@@ -738,36 +638,23 @@ fn spot_check(
             1e-9,
         ),
         Agreement {
-            name: "rsi_14",
+            name: "ema_20",
             scan: left(3),
-            reference: rsi(&columns.close, WILDER_PERIOD),
-            tolerance: 0.05,
+            reference: ema(&columns.close, SPOT_PERIOD),
+            tolerance: ema(&columns.close, SPOT_PERIOD).map_or(0.0, |value| value.abs() * 1e-3),
         },
-        Agreement::price("bollinger_20_2_upper", left(4), upper, 1e-9),
         Agreement::price(
-            "bollinger_20_2_lower",
-            row.values.get(4).and_then(|values| values.right),
-            lower,
+            "relative_volume_20",
+            left(4),
+            relative_volume(&columns, SPOT_PERIOD),
             1e-9,
         ),
-        Agreement {
-            name: "vortex_14_plus",
-            scan: left(5),
-            reference: Some(vortex_plus(&columns, WILDER_PERIOD)),
-            tolerance: 0.01,
-        },
-        Agreement {
-            name: "atr_14",
-            scan: left(6),
-            reference: atr(&columns, WILDER_PERIOD),
-            tolerance: atr(&columns, WILDER_PERIOD).map_or(0.0, |value| value * 5e-3),
-        },
-        Agreement {
-            name: "cmf_20",
-            scan: left(7),
-            reference: Some(cmf(&columns, SPOT_PERIOD)),
-            tolerance: 0.01,
-        },
+        Agreement::price(
+            "lowest_low_20",
+            left(5),
+            prior_lowest(&columns, SPOT_PERIOD),
+            1e-12,
+        ),
     ];
     let mut values = serde_json::Map::new();
     for agreement in &agreements {

@@ -142,7 +142,7 @@ fn empty_state(text: &'static str, theme: &AerisTheme) -> AnyElement {
         .px_2()
         .py_3()
         .text_sm()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(text)
         .into_any_element()
 }
@@ -152,7 +152,7 @@ fn row_time(time: String, theme: &AerisTheme) -> Div {
         .flex_none()
         .text_xs()
         .line_height(px(ROW_TITLE_LINE_HEIGHT))
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .map(numeric_text)
         .child(time)
 }
@@ -290,7 +290,7 @@ fn alert_row(index: usize, listed: ListedAlert, theme: &AerisTheme) -> AnyElemen
                 .children(trigger.map(|trigger| {
                     div()
                         .text_xs()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .map(numeric_text)
                         .child(trigger)
                 })),

@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use aeris_market_data::AggressorTradeVolumes;
 
@@ -313,43 +314,123 @@ pub(super) fn real_level_at_price(
     }
 }
 
+/// One side's book levels summed onto a ladder tick.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct GroupedLevel {
+    /// `None` when any level grouped here has no quantity.
+    quantity: Option<i64>,
+    order_count: Option<u32>,
+}
+
+/// The frame's levels grouped onto the ladder tick in one pass over the book, so each
+/// ladder row reads its level instead of scanning every row of the book. A ladder builds
+/// this once per render.
+pub(super) struct GroupedBookLevels {
+    bids: HashMap<i64, GroupedLevel>,
+    asks: HashMap<i64, GroupedLevel>,
+    /// A level whose price cannot be grouped onto the tick leaves every price of its side
+    /// empty: bids first, asks second.
+    ungroupable: [bool; 2],
+}
+
+impl GroupedBookLevels {
+    pub(super) fn new(frame: &OrderBookFrame, tick: i64) -> Self {
+        let mut grouped = Self {
+            bids: HashMap::with_capacity(frame.rows.len()),
+            asks: HashMap::with_capacity(frame.rows.len()),
+            ungroupable: [false; 2],
+        };
+        for row in &frame.rows {
+            for (side, level) in [
+                (BookColumnSide::Bid, row.bid.as_ref()),
+                (BookColumnSide::Ask, row.ask.as_ref()),
+            ] {
+                let Some(level) = level else {
+                    continue;
+                };
+                let (price, levels) = match side {
+                    BookColumnSide::Bid => {
+                        (floor_price_to_tick(level.price, tick), &mut grouped.bids)
+                    }
+                    BookColumnSide::Ask => {
+                        (ceil_price_to_tick(level.price, tick), &mut grouped.asks)
+                    }
+                };
+                let Some(price) = price else {
+                    grouped.ungroupable[Self::side_index(side)] = true;
+                    continue;
+                };
+                let entry = levels.entry(price).or_insert(GroupedLevel {
+                    quantity: Some(0),
+                    order_count: Some(0),
+                });
+                entry.quantity = entry
+                    .quantity
+                    .zip(level.quantity)
+                    .map(|(total, quantity)| total.saturating_add(quantity));
+                entry.order_count = entry
+                    .order_count
+                    .zip(level.order_count)
+                    .map(|(total, count)| total.saturating_add(count));
+            }
+        }
+        grouped
+    }
+
+    const fn side_index(side: BookColumnSide) -> usize {
+        match side {
+            BookColumnSide::Bid => 0,
+            BookColumnSide::Ask => 1,
+        }
+    }
+
+    fn grouped(&self, side: BookColumnSide, price: i64) -> Option<GroupedLevel> {
+        if self.ungroupable[Self::side_index(side)] {
+            return None;
+        }
+        match side {
+            BookColumnSide::Bid => self.bids.get(&price),
+            BookColumnSide::Ask => self.asks.get(&price),
+        }
+        .copied()
+        .filter(|level| level.quantity.is_some())
+    }
+
+    /// The summed quantity at `price`, without formatting its text.
+    pub(super) fn quantity(&self, side: BookColumnSide, price: i64) -> Option<i64> {
+        self.grouped(side, price)?.quantity
+    }
+
+    /// The grouped level drawn at `price`.
+    pub(super) fn level(
+        &self,
+        frame: &OrderBookFrame,
+        side: BookColumnSide,
+        price: i64,
+    ) -> Option<OrderBookColumnLevel> {
+        let level = self.grouped(side, price)?;
+        let quantity = level.quantity?;
+        Some(OrderBookColumnLevel {
+            price,
+            quantity: Some(quantity),
+            order_count: level.order_count,
+            price_text: grouped_fixed_point_text(price, frame.price_scale),
+            quantity_text: compact_quantity_text(quantity, frame.quantity_scale),
+            traded_volume: 0,
+            traded_volume_text: String::new(),
+            relative_size_bps: 0,
+        })
+    }
+}
+
+#[cfg(test)]
 pub(super) fn grouped_level_at_price(
     frame: &OrderBookFrame,
     side: BookColumnSide,
     price: i64,
     tick: i64,
 ) -> Option<OrderBookColumnLevel> {
-    let mut quantity = 0i64;
-    let mut order_count = Some(0u32);
-    let mut found = false;
-    for level in frame.rows.iter().filter_map(|row| match side {
-        BookColumnSide::Bid => row.bid.as_ref(),
-        BookColumnSide::Ask => row.ask.as_ref(),
-    }) {
-        let grouped_price = match side {
-            BookColumnSide::Bid => floor_price_to_tick(level.price, tick),
-            BookColumnSide::Ask => ceil_price_to_tick(level.price, tick),
-        }?;
-        if grouped_price != price {
-            continue;
-        }
-        found = true;
-        quantity = quantity.saturating_add(level.quantity?);
-        order_count = match (order_count, level.order_count) {
-            (Some(total), Some(count)) => Some(total.saturating_add(count)),
-            _ => None,
-        };
-    }
-    found.then(|| OrderBookColumnLevel {
-        price,
-        quantity: Some(quantity),
-        order_count,
-        price_text: grouped_fixed_point_text(price, frame.price_scale),
-        quantity_text: compact_quantity_text(quantity, frame.quantity_scale),
-        traded_volume: 0,
-        traded_volume_text: String::new(),
-        relative_size_bps: 0,
-    })
+    GroupedBookLevels::new(frame, tick).level(frame, side, price)
 }
 
 pub(super) fn grouped_trade_volumes_at_price(
@@ -386,18 +467,14 @@ pub(super) fn grouped_trade_volumes_at_price(
 }
 
 pub(super) fn price_grid_visible_max_quantity(
-    frame: &OrderBookFrame,
+    levels: &GroupedBookLevels,
     layout: PriceGridLayout,
     range: std::ops::Range<usize>,
 ) -> i64 {
     range
         .filter_map(|index| match price_grid_item(layout, index)? {
-            PriceGridItem::Ask(price) => {
-                grouped_level_at_price(frame, BookColumnSide::Ask, price, layout.tick)?.quantity
-            }
-            PriceGridItem::Bid(price) => {
-                grouped_level_at_price(frame, BookColumnSide::Bid, price, layout.tick)?.quantity
-            }
+            PriceGridItem::Ask(price) => levels.quantity(BookColumnSide::Ask, price),
+            PriceGridItem::Bid(price) => levels.quantity(BookColumnSide::Bid, price),
             PriceGridItem::Spread => None,
         })
         .max()

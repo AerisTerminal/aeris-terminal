@@ -213,7 +213,9 @@ fn kpi_card(
         .min_w(px(110.0))
         .px_2p5()
         .py_1p5()
-        .rounded(px(6.0))
+        .rounded(px(f32::from(
+            aeris_design_system::RadiusToken::Xl.logical_pixels(),
+        )))
         .bg(gpui_color(colors.surface_secondary))
         .border_1()
         .border_color(gpui_color(colors.border_secondary))
@@ -223,7 +225,7 @@ fn kpi_card(
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(label.to_string()),
         )
         .child(
@@ -287,8 +289,10 @@ pub(super) fn strategy_tester_drawer(
                         div()
                             .px_1p5()
                             .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(gpui_color(colors.surface))
+                            .rounded(px(f32::from(
+                                aeris_design_system::RadiusToken::Lg.logical_pixels(),
+                            )))
+                            .bg(gpui_color(colors.surface_primary))
                             .border_1()
                             .border_color(gpui_color(colors.border_secondary))
                             .text_xs()
@@ -300,7 +304,7 @@ pub(super) fn strategy_tester_drawer(
                     row.child(
                         numeric_text(div())
                             .text_xs()
-                            .text_color(gpui_color(colors.text_muted))
+                            .text_color(gpui_color(colors.text_tertiary))
                             .child(format!("Capital {}", format_money(rep.initial_capital))),
                     )
                 }),
@@ -458,7 +462,9 @@ pub(super) fn strategy_tester_drawer(
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .rounded(px(6.0))
+                            .rounded(px(f32::from(
+                                aeris_design_system::RadiusToken::Xl.logical_pixels(),
+                            )))
                             .border_1()
                             .border_color(gpui_color(colors.border_secondary))
                             .bg(gpui_color(colors.surface_secondary))
@@ -487,7 +493,9 @@ pub(super) fn strategy_tester_drawer(
                             .flex_1()
                             .h_full()
                             .min_w_0()
-                            .rounded(px(6.0))
+                            .rounded(px(f32::from(
+                                aeris_design_system::RadiusToken::Xl.logical_pixels(),
+                            )))
                             .border_1()
                             .border_color(gpui_color(colors.border_secondary))
                             .bg(gpui_color(colors.surface_secondary))
@@ -540,14 +548,16 @@ pub(super) fn strategy_tester_drawer(
                         .w_full()
                         .px_2()
                         .py_1()
-                        .rounded(px(4.0))
+                        .rounded(px(f32::from(
+                            aeris_design_system::RadiusToken::Lg.logical_pixels(),
+                        )))
                         .bg(gpui_color(colors.surface_secondary))
                         .flex()
                         .items_center()
                         .gap_2()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(div().w(px(36.0)).child("#"))
                         .child(div().w(px(54.0)).child("Side"))
                         .child(div().w(px(120.0)).child("Entry Time"))
@@ -584,7 +594,7 @@ pub(super) fn strategy_tester_drawer(
                             .child(
                                 div()
                                     .w(px(36.0))
-                                    .text_color(gpui_color(colors.text_muted))
+                                    .text_color(gpui_color(colors.text_tertiary))
                                     .child(format!("#{}", idx + 1)),
                             )
                             .child(
@@ -612,7 +622,7 @@ pub(super) fn strategy_tester_drawer(
                             .child(
                                 div()
                                     .w(px(72.0))
-                                    .text_color(gpui_color(colors.text_muted))
+                                    .text_color(gpui_color(colors.text_tertiary))
                                     .child(format!("{:.2}", trade.commission)),
                             )
                             .child(
@@ -637,7 +647,7 @@ pub(super) fn strategy_tester_drawer(
             .items_center()
             .justify_center()
             .text_xs()
-            .text_color(gpui_color(colors.text_muted))
+            .text_color(gpui_color(colors.text_tertiary))
             .child("Run Preview or Add to Chart on a strategy!(...) script to view equity curve, drawdown, and trade metrics.")
             .into_any_element()
     };
@@ -647,9 +657,9 @@ pub(super) fn strategy_tester_drawer(
         .flex_none()
         .flex()
         .flex_col()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .border_t(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(header)
         .child(body)
         .into_any_element()

@@ -1263,7 +1263,7 @@ fn section_title(title: impl Into<SharedString>, theme: &AerisTheme) -> Div {
         .pt_2()
         .text_xs()
         .font_weight(platform_font_weight(TypographyRole::Strong))
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(title.into().to_uppercase())
 }
 
@@ -1854,7 +1854,7 @@ fn intervals_editor(ui: DialogUi<'_>) -> AnyElement {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(gpui_color(theme.colors.text_muted))
+                        .text_color(gpui_color(theme.colors.text_tertiary))
                         .child(tr!(drawing::TO)),
                 )
                 .child(input_control(&inputs.max, INTERVAL_FIELD_WIDTH, theme))
@@ -1906,7 +1906,7 @@ fn anchors_editor(ui: DialogUi<'_>) -> impl IntoElement + use<> {
                 div()
                     .pt_1()
                     .text_xs()
-                    .text_color(gpui_color(theme.colors.text_muted))
+                    .text_color(gpui_color(theme.colors.text_tertiary))
                     .child(tr!(drawing::TIMES_HINT)),
             )
         })
@@ -1995,7 +1995,7 @@ pub(super) fn drawing_settings_dialog_layer(
         )
         .action(
             Button::new("drawing_settings_ok", theme)
-                .variant(ButtonVariant::Primary)
+                .variant(ButtonVariant::Accent)
                 .label(tr!(drawing::OK))
                 .on_click(move |_, window, cx| {
                     confirm.update(cx, |surface, surface_cx| {

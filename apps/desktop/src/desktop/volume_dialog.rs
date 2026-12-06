@@ -1,4 +1,4 @@
-use super::big_trades_dialog::{
+use super::settings_layout::{
     SettingDropdown, control_strip, dropdown_choices, setting_input, setting_row, settings_group,
     settings_groups,
 };
@@ -239,7 +239,7 @@ pub(super) fn volume_dialog_layer(
     }))
     .footer_leading(
         Button::new("volume_reset", theme)
-            .variant(ButtonVariant::Destructive)
+            .variant(ButtonVariant::Danger)
             .label(tr!(panels::RESET_TO_DEFAULTS))
             .on_click(move |_, window, cx| {
                 reset.update(cx, |surface, surface_cx| {
@@ -257,7 +257,7 @@ pub(super) fn volume_dialog_layer(
     )
     .action(
         Button::new("volume_apply", theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .label(tr!(panels::APPLY))
             .on_click(move |_, _, cx| {
                 apply.update(cx, WorkspaceSurface::apply_volume_dialog);

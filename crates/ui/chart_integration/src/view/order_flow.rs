@@ -1,34 +1,18 @@
 use super::{
-    AerisChartView, BigTradesFilter, BigTradesSettings, CumulativeDeltaReset,
-    CumulativeDeltaSettings, FootprintDisplayMode, InvalidOrderFlowSettings, OrderFlowAggregation,
-    OrderFlowApplyError, OrderFlowDefaultColors, OrderFlowSettings, OrderFlowTapeChange,
-    OrderFlowTrade, chart_color_hex,
+    AerisChartView, FootprintDisplayMode, OrderFlowAggregation, OrderFlowApplyError,
+    OrderFlowDefaultColors, OrderFlowSettings, OrderFlowTapeChange, OrderFlowTrade,
+    chart_color_hex,
 };
-use aeris_design_system::AerisTheme;
-use aeris_localization::{chart_ui, tr};
 use num_traits::ToPrimitive;
 
 use aeris_charts_engine::{
-    BigTradesOptions, FootprintAggregationOptions, FootprintBarAggregation, FootprintCellMode,
+    FootprintAggregationOptions, FootprintBarAggregation, FootprintCellMode,
     FootprintImbalanceOptions, FootprintTrade, FootprintVisualOptions, OrderFlowPresentation,
-    OrderFlowPresentationOptions, TradeStudyOptions,
+    OrderFlowPresentationOptions,
 };
 
-/// Tape-derived study panes backed by the chart's shared order-flow stream.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum OrderFlowStudy {
-    CumulativeDelta,
-    Delta,
-}
-
-impl OrderFlowStudy {
-    pub(super) fn title(self) -> &'static str {
-        match self {
-            Self::CumulativeDelta => tr!(chart_ui::ORDER_FLOW_CVD),
-            Self::Delta => tr!(chart_ui::ORDER_FLOW_DELTA),
-        }
-    }
-}
+/// The product price series, the engine's first series, which the footprint replaces.
+const PRODUCT_PRICE_SERIES: u32 = 0;
 
 pub(super) struct OrderFlowChartState {
     identity: String,
@@ -43,15 +27,6 @@ pub(super) struct OrderFlowChartState {
     pub(super) presentation: OrderFlowPresentation,
 }
 
-impl OrderFlowChartState {
-    pub(super) const fn study_series(&self, study: OrderFlowStudy) -> Option<u32> {
-        match study {
-            OrderFlowStudy::CumulativeDelta => self.presentation.cumulative_delta_series(),
-            OrderFlowStudy::Delta => self.presentation.delta_series(),
-        }
-    }
-}
-
 impl AerisChartView {
     #[must_use]
     pub fn order_flow_settings(&self) -> OrderFlowSettings {
@@ -59,84 +34,26 @@ impl AerisChartView {
     }
 
     /// Sets the durable order-flow presentation. The drawn presentation is reconfigured in
-    /// place, so its footprint history survives row, display, study, and big-trades changes.
-    ///
-    /// # Errors
-    /// Returns an error when a fixed big-trades minimum volume is not finite and positive or the
-    /// order-book depth settings are out of range.
-    pub fn set_order_flow_settings(
-        &mut self,
-        settings: OrderFlowSettings,
-    ) -> Result<bool, InvalidOrderFlowSettings> {
-        if let Some(BigTradesSettings {
-            filter: BigTradesFilter::Fixed { minimum_volume },
-            ..
-        }) = settings.big_trades
-            && !(minimum_volume.is_finite() && minimum_volume > 0.0)
-        {
-            return Err(InvalidOrderFlowSettings::BigTradesMinimumVolume);
-        }
-        if settings
-            .order_book_depth
-            .is_some_and(|book| !book.is_valid())
-        {
-            return Err(InvalidOrderFlowSettings::OrderBookDepth);
-        }
+    /// place, so its footprint history survives row and display changes. Returns whether the
+    /// settings changed.
+    pub fn set_order_flow_settings(&mut self, settings: OrderFlowSettings) -> bool {
         if self.order_flow_settings == settings {
-            return Ok(false);
+            return false;
         }
-        let book_changed = self.order_flow_settings.order_book_depth != settings.order_book_depth;
-        let previous_liquidations = self.order_flow_settings.liquidations;
         self.order_flow_settings = settings;
-        if settings.order_book_depth.is_some_and(|book| book.visible) {
-            if book_changed {
-                self.sync_order_book_depth_options();
-            }
-        } else {
-            self.clear_order_book_depth();
-        }
-        if !settings
-            .depth_heatmap
-            .is_some_and(|heatmap| heatmap.visible)
-        {
-            self.clear_depth_heatmap();
-        }
-        if let Some(oi) = settings.open_interest {
-            self.sync_open_interest_settings(oi);
-        } else {
-            self.clear_open_interest();
-        }
-        if let Some(liq) = settings.liquidations {
-            self.sync_liquidations_settings(previous_liquidations, liq);
-        } else {
-            self.clear_liquidations();
-        }
         self.reconfigure_order_flow();
         self.mark_user_state_changed();
-        Ok(true)
+        true
     }
 
-    /// The colors the order-flow indicators draw where their settings leave a color unset.
+    /// The colors the footprint draws where its settings leave a color unset, as `#RRGGBB`.
     #[must_use]
     pub fn order_flow_default_colors(&self) -> OrderFlowDefaultColors {
-        let layout = &self.engine.options.get().layout;
-        let hex = |css: &str| super::drawing_color_hex(css).unwrap_or_else(|| css.to_string());
         let footprint = FootprintVisualOptions::default();
         OrderFlowDefaultColors {
-            cumulative_delta_line: chart_color_hex(aeris_charts_engine::DEFAULT_LINE_COLOR),
-            bullish: hex(&layout.bullish_color),
-            bearish: hex(&layout.bearish_color),
             delta_positive: chart_color_hex(footprint.positive_delta_color),
             delta_negative: chart_color_hex(footprint.negative_delta_color),
         }
-    }
-
-    /// The minimum order volume the drawn big-trades indicator applies; `None` before it is
-    /// drawn and while its automatic filter is still sampling.
-    #[must_use]
-    pub fn big_trades_threshold(&self) -> Option<f64> {
-        let id = self.drawn_big_trades()?;
-        self.engine.big_trades_snapshot(id)?.threshold
     }
 
     /// Instrument ticks per footprint row currently drawn, resolving the automatic size.
@@ -275,12 +192,12 @@ impl AerisChartView {
                 ),
             };
         }
-        // The engine re-lays out on its own series revision; a covering window
-        // lays out once, while a tip append only repaints the frame so the
-        // price axis does not shrink and jitter while the tape streams.
-        match change {
-            OrderFlowTapeChange::ReplaceWindow => self.invalidate_series_layout(),
-            OrderFlowTapeChange::Append => self.invalidate_series_frame(),
+        // A covering window lays out once. A tip append needs nothing here: the
+        // engine invalidates the footprint series it re-projected, so the next
+        // frame rebuilds that layer alone and keeps the frame's buffers and the
+        // price axis width while the tape streams.
+        if change == OrderFlowTapeChange::ReplaceWindow {
+            self.invalidate_series_layout();
         }
         Ok(())
     }
@@ -323,7 +240,7 @@ impl AerisChartView {
         });
         let presentation = self
             .engine
-            .add_order_flow_presentation(identity, 0, options)
+            .add_order_flow_presentation(identity, PRODUCT_PRICE_SERIES, options)
             .map_err(|error| error.to_string())?;
         self.order_flow_state = Some(OrderFlowChartState {
             identity: identity.to_string(),
@@ -334,7 +251,32 @@ impl AerisChartView {
             window_installed: false,
             presentation,
         });
+        self.link_footprint_history();
         Ok(())
+    }
+
+    /// Presents the product bars as placeholder clusters wherever the footprint has no tape, so
+    /// history older than the retained trade tape stays a continuous candle-and-row grid instead
+    /// of an empty pane. The engine owns the placeholder drawing; it draws them from the hidden
+    /// product bars, because the shown price series is whitespace under a footprint. In
+    /// live-only mode the footprint draws just the bars its tape covers.
+    fn link_footprint_history(&mut self) {
+        let Some(footprint) = self.footprint_series_id() else {
+            return;
+        };
+        let history =
+            (!self.order_flow_settings.live_only).then_some(self.product_series.price_bars);
+        if self.engine.footprint_history_series(footprint) == history {
+            return;
+        }
+        // An engine that cannot link the series simply draws no placeholders.
+        if self
+            .engine
+            .set_footprint_history_series(footprint, history)
+            .is_ok()
+        {
+            self.invalidate_series_frame();
+        }
     }
 
     /// Brings the drawn presentation to the durable settings and chart type on its existing
@@ -366,6 +308,7 @@ impl AerisChartView {
                 .is_ok()
         });
         if reconfigured {
+            self.link_footprint_history();
             self.invalidate_series_layout();
         } else {
             self.teardown_order_flow();
@@ -380,18 +323,6 @@ impl AerisChartView {
             aggregation,
             visual: footprint_visual_options(self.order_flow_settings),
             show_footprint: self.chart_type == super::ChartType::Footprint,
-            show_cumulative_delta: self.order_flow_settings.show_cumulative_delta,
-            cumulative_delta: cumulative_delta_options(self.order_flow_settings.cumulative_delta),
-            show_delta_histogram: self.order_flow_settings.show_delta_histogram,
-            delta_histogram: TradeStudyOptions {
-                up_color: self.order_flow_settings.delta_histogram.up_color,
-                down_color: self.order_flow_settings.delta_histogram.down_color,
-                ..TradeStudyOptions::default()
-            },
-            big_trades: self
-                .order_flow_settings
-                .big_trades
-                .map(|settings| big_trades_options(settings, &self.platform)),
         }
     }
 
@@ -419,148 +350,10 @@ impl AerisChartView {
             .is_some()
     }
 
-    /// Whether a tape-derived study pane is currently drawn.
-    pub(super) fn has_order_flow_study(&self, study: OrderFlowStudy) -> bool {
-        self.order_flow_state
-            .as_ref()
-            .is_some_and(|state| state.study_series(study).is_some())
-    }
-
-    /// Order-flow study owning a chart series, if any.
-    pub(super) fn order_flow_study_for_series(&self, series: u32) -> Option<OrderFlowStudy> {
-        let state = self.order_flow_state.as_ref()?;
-        [OrderFlowStudy::CumulativeDelta, OrderFlowStudy::Delta]
-            .into_iter()
-            .find(|study| state.study_series(*study) == Some(series))
-    }
-
-    pub(super) fn set_order_flow_study_visible(
-        &mut self,
-        study: OrderFlowStudy,
-        visible: bool,
-    ) -> bool {
-        let Some(series) = self
-            .order_flow_state
-            .as_ref()
-            .and_then(|state| state.study_series(study))
-        else {
-            return false;
-        };
-        let changed = self
-            .engine
-            .series_visible(series)
-            .is_some_and(|value| value != visible);
-        if changed {
-            self.engine.set_series_visible(series, visible);
-            self.invalidate_series_layout();
-        }
-        changed
-    }
-
-    /// Removes a study pane through the durable order-flow settings owner, so the
-    /// removal persists and the indicator menu can add it back.
-    pub(super) fn remove_order_flow_study(&mut self, study: OrderFlowStudy) -> bool {
-        let mut settings = self.order_flow_settings;
-        match study {
-            OrderFlowStudy::CumulativeDelta => settings.show_cumulative_delta = false,
-            OrderFlowStudy::Delta => settings.show_delta_histogram = false,
-        }
-        self.edit_order_flow_settings(settings).unwrap_or(false)
-    }
-
-    /// Removes the big-trades indicator through the durable order-flow settings owner, so the
-    /// removal persists and the indicator menu can add it back.
-    pub(super) fn remove_big_trades(&mut self) -> bool {
-        if self.order_flow_settings.big_trades.is_none() {
-            return false;
-        }
-        self.edit_order_flow_settings(OrderFlowSettings {
-            big_trades: None,
-            ..self.order_flow_settings
-        })
-        .unwrap_or(false)
-    }
-
-    pub(super) fn set_big_trades_visible(&mut self, visible: bool) -> bool {
-        let Some(big_trades) = self
-            .order_flow_settings
-            .big_trades
-            .filter(|big_trades| big_trades.visible != visible)
-        else {
-            return false;
-        };
-        self.set_order_flow_settings(OrderFlowSettings {
-            big_trades: Some(BigTradesSettings {
-                visible,
-                ..big_trades
-            }),
-            ..self.order_flow_settings
-        })
-        .unwrap_or(false)
-    }
-
-    /// Restyles the drawn big-trades indicator from the durable settings and current theme.
-    pub(super) fn sync_big_trades_options(&mut self) {
-        let (Some(settings), Some(id)) =
-            (self.order_flow_settings.big_trades, self.drawn_big_trades())
-        else {
-            return;
-        };
-        let options = big_trades_options(settings, &self.platform);
-        if self.engine.big_trades_options(id) != Some(&options)
-            && self.engine.set_big_trades_options(id, options).is_ok()
-        {
-            self.invalidate_series_frame();
-        }
-    }
-
-    pub(super) fn drawn_big_trades(&self) -> Option<aeris_charts_engine::NativePrimitiveId> {
-        self.order_flow_state
-            .as_ref()
-            .and_then(|state| state.presentation.big_trades())
-    }
-
-    /// Whether the chart shows anything drawn from the trade tape: a footprint, a delta study
-    /// or big trades.
+    /// Whether the chart shows the footprint, the one presentation drawn from the trade tape.
     #[must_use]
     pub fn order_flow_presentation_requested(&self) -> bool {
         self.chart_type == super::ChartType::Footprint
-            || self.order_flow_settings.show_cumulative_delta
-            || self.order_flow_settings.show_delta_histogram
-            || self.order_flow_settings.big_trades.is_some()
-    }
-}
-
-const fn cumulative_delta_options(settings: CumulativeDeltaSettings) -> TradeStudyOptions {
-    TradeStudyOptions {
-        cumulative_delta_reset: match settings.reset {
-            CumulativeDeltaReset::Session => aeris_charts_engine::CumulativeDeltaReset::Session,
-            CumulativeDeltaReset::Continuous => {
-                aeris_charts_engine::CumulativeDeltaReset::Continuous
-            }
-        },
-        anchor_timestamp_micros: None,
-        style: settings.style,
-        line_color: settings.line_color,
-        up_color: settings.up_color,
-        down_color: settings.down_color,
-    }
-}
-
-/// Engine options for durable big-trades settings: translucent token fills outlined with the
-/// chart direction colors, labelled in the chart's own text color.
-fn big_trades_options(settings: BigTradesSettings, theme: &AerisTheme) -> BigTradesOptions {
-    let colors = theme.colors;
-    BigTradesOptions {
-        filter: settings.filter,
-        size: settings.size,
-        show_volume: settings.show_volume,
-        visible: settings.visible,
-        buy_color: colors.buy_bubble.css_rgba(),
-        sell_color: colors.sell_bubble.css_rgba(),
-        buy_border_color: colors.bullish.css_rgba(),
-        sell_border_color: colors.bearish.css_rgba(),
-        ..BigTradesOptions::default()
     }
 }
 
@@ -606,13 +399,12 @@ fn chart_aggregation(
 
 const fn cell_mode(mode: FootprintDisplayMode) -> FootprintCellMode {
     match mode {
-        FootprintDisplayMode::BidAsk => FootprintCellMode::BidAsk,
-        FootprintDisplayMode::Total => FootprintCellMode::Total,
-        FootprintDisplayMode::Delta => FootprintCellMode::Delta,
-        FootprintDisplayMode::ProfileInBar => FootprintCellMode::ProfileInBar,
-        FootprintDisplayMode::VolumeLadder => FootprintCellMode::VolumeLadder,
-        FootprintDisplayMode::HorizontalImbalance => FootprintCellMode::HorizontalImbalance,
-        FootprintDisplayMode::BidAskHistogram => FootprintCellMode::BidAskHistogram,
+        FootprintDisplayMode::VolumeProfile => FootprintCellMode::VolumeProfile,
+        FootprintDisplayMode::BidAskProfile => FootprintCellMode::BidAskProfile,
+        FootprintDisplayMode::DeltaProfile => FootprintCellMode::DeltaProfile,
+        FootprintDisplayMode::DeltaVolumeSplit => FootprintCellMode::DeltaVolumeSplit,
+        FootprintDisplayMode::BidAskBox => FootprintCellMode::BidAskBox,
+        FootprintDisplayMode::VolumeBox => FootprintCellMode::VolumeBox,
     }
 }
 
@@ -641,18 +433,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_footprint_display_mode_is_profile() {
+    fn default_footprint_display_mode_is_bid_ask_profile() {
         assert_eq!(
             FootprintDisplayMode::default(),
-            FootprintDisplayMode::ProfileInBar
+            FootprintDisplayMode::BidAskProfile
         );
         assert_eq!(
             OrderFlowSettings::default().display_mode,
-            FootprintDisplayMode::ProfileInBar
+            FootprintDisplayMode::BidAskProfile
         );
         assert_eq!(
             cell_mode(OrderFlowSettings::default().display_mode),
-            FootprintCellMode::ProfileInBar
+            FootprintCellMode::BidAskProfile
         );
     }
 

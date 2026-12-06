@@ -353,7 +353,7 @@ pub(super) fn bar_replay_panel(
             .gap_1()
             .px_2()
             .overflow_hidden()
-            .bg(gpui_color(theme.colors.surface))
+            .bg(gpui_color(theme.colors.surface_primary))
             .children(controls)
             .into_any_element(),
     )

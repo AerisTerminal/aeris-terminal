@@ -1,18 +1,5 @@
 use super::*;
-use aeris_localization::{Text, common, panels, tr};
-
-const FILTER_CHOICES: [(Text, Option<BigTradesIntensity>); 4] = [
-    (panels::CHOICE_WEAK, Some(BigTradesIntensity::Weak)),
-    (panels::CHOICE_MEDIUM, Some(BigTradesIntensity::Medium)),
-    (panels::CHOICE_STRONG, Some(BigTradesIntensity::Strong)),
-    (panels::CHOICE_FIXED, None),
-];
-
-const SIZE_CHOICES: [(Text, BigTradesSize); 3] = [
-    (panels::CHOICE_SMALL, BigTradesSize::Small),
-    (panels::CHOICE_MEDIUM, BigTradesSize::Medium),
-    (panels::CHOICE_LARGE, BigTradesSize::Large),
-];
+use aeris_localization::Text;
 
 /// A titled group of related settings with no lines between its rows. Stack groups with
 /// [`settings_groups`], which divides them; the chart settings panel and the indicator
@@ -50,7 +37,7 @@ pub(super) fn settings_groups(
                 div()
                     .flex_none()
                     .h(platform_border_width(theme))
-                    .bg(gpui_color(theme.colors.border)),
+                    .bg(gpui_color(theme.colors.border_primary)),
             );
         }
         stack = stack.child(group);
@@ -80,7 +67,7 @@ fn setting_label(
         .children(details.into_iter().map(|detail| {
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(detail)
         }))
 }
@@ -301,156 +288,6 @@ pub(super) fn dropdown_choices<T: Copy, L: ChoiceLabel>(
             selected: selected(value),
         })
         .collect()
-}
-
-fn filter_row(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &BigTradesDialogState,
-    theme: &AerisTheme,
-) -> AnyElement {
-    let choices = SettingDropdown {
-        menu: "big_trades_filter",
-        label: tr!(panels::BIG_TRADES_FILTER),
-        open_menu: dialog.menu.as_deref(),
-        enabled: true,
-        choices: dropdown_choices(&FILTER_CHOICES, |intensity| dialog.intensity == intensity),
-    }
-    .render(app, WorkspaceSurface::set_big_trades_dialog_filter, theme);
-    let description = if dialog.intensity.is_some() {
-        tr!(panels::BIG_TRADES_FILTER_ADAPTIVE)
-    } else {
-        tr!(panels::BIG_TRADES_FILTER_FIXED)
-    };
-    setting_row(tr!(panels::BIG_TRADES_FILTER), description, choices, theme)
-}
-
-fn minimum_volume_row(dialog: &BigTradesDialogState, theme: &AerisTheme) -> AnyElement {
-    setting_row(
-        tr!(panels::BIG_TRADES_MINIMUM_VOLUME),
-        tr!(panels::BIG_TRADES_MINIMUM_VOLUME_DESCRIPTION),
-        setting_input(&dialog.minimum_volume, theme),
-        theme,
-    )
-}
-
-fn size_row(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &BigTradesDialogState,
-    theme: &AerisTheme,
-) -> AnyElement {
-    let choices = SettingDropdown {
-        menu: "big_trades_size",
-        label: tr!(panels::BIG_TRADES_BUBBLE_SIZE),
-        open_menu: dialog.menu.as_deref(),
-        enabled: true,
-        choices: dropdown_choices(&SIZE_CHOICES, |size| dialog.size == size),
-    }
-    .render(app, WorkspaceSurface::set_big_trades_dialog_size, theme);
-    setting_row(
-        tr!(panels::BIG_TRADES_BUBBLE_SIZE),
-        tr!(panels::BIG_TRADES_BUBBLE_SIZE_DESCRIPTION),
-        choices,
-        theme,
-    )
-}
-
-fn show_volume_row(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &BigTradesDialogState,
-    theme: &AerisTheme,
-) -> AnyElement {
-    let update = app.clone();
-    div()
-        .py_1()
-        .child(
-            SwitchRow::new(
-                "big_trades_show_volume",
-                tr!(panels::BIG_TRADES_SHOW_VOLUME),
-                dialog.show_volume,
-                theme,
-            )
-            .description(tr!(panels::BIG_TRADES_SHOW_VOLUME_DESCRIPTION))
-            .on_change(move |show_volume, _, _, cx| {
-                update.update(cx, |surface, surface_cx| {
-                    surface.set_big_trades_dialog_show_volume(show_volume, surface_cx);
-                });
-            }),
-        )
-        .into_any_element()
-}
-
-pub(super) fn big_trades_dialog_layer(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &BigTradesDialogState,
-    theme: &AerisTheme,
-) -> AnyElement {
-    let colors = theme.colors;
-    let dismiss = app.clone();
-    let reset = app.clone();
-    let cancel = app.clone();
-    let apply = app.clone();
-    Dialog::new("big_trades_dialog", DialogSize::Md, theme, move |_, cx| {
-        dismiss.update(cx, WorkspaceSurface::close_big_trades_dialog);
-    })
-    .title(tr!(panels::INDICATOR_SETTINGS))
-    .subtitle(tr!(panels::BIG_TRADES))
-    .max_height(px(640.0))
-    .child(settings_groups(
-        [
-            settings_group(
-                tr!(panels::BIG_TRADES_FILTER),
-                std::iter::once(filter_row(app, dialog, theme)).chain(
-                    dialog
-                        .intensity
-                        .is_none()
-                        .then(|| minimum_volume_row(dialog, theme)),
-                ),
-                theme,
-            ),
-            settings_group(
-                tr!(panels::BIG_TRADES_GROUP_BUBBLES),
-                [
-                    size_row(app, dialog, theme),
-                    show_volume_row(app, dialog, theme),
-                ],
-                theme,
-            ),
-        ],
-        theme,
-    ))
-    .children(dialog.message.as_ref().map(|message| {
-        div()
-            .text_sm()
-            .text_color(gpui_color(colors.danger))
-            .child(message.clone())
-    }))
-    .footer_leading(
-        Button::new("big_trades_reset", theme)
-            .variant(ButtonVariant::Destructive)
-            .label(tr!(panels::RESET_TO_DEFAULTS))
-            .on_click(move |_, window, cx| {
-                reset.update(cx, |surface, surface_cx| {
-                    surface.reset_big_trades_dialog(window, surface_cx);
-                });
-            }),
-    )
-    .action(
-        Button::new("big_trades_cancel", theme)
-            .variant(ButtonVariant::Secondary)
-            .label(tr!(common::CANCEL))
-            .on_click(move |_, _, cx| {
-                cancel.update(cx, WorkspaceSurface::close_big_trades_dialog);
-            }),
-    )
-    .action(
-        Button::new("big_trades_apply", theme)
-            .variant(ButtonVariant::Primary)
-            .label(tr!(panels::APPLY))
-            .on_click(move |_, _, cx| {
-                apply.update(cx, WorkspaceSurface::apply_big_trades_dialog);
-            }),
-    )
-    .into_any_element()
 }
 
 #[cfg(test)]

@@ -136,7 +136,6 @@ section_theme = Tema
 section_about = Sobre
 theme_mode_light = Claro
 theme_mode_dark = Escuro
-preset_aria = Paleta {preset}
 window_frameless = Modo sem moldura
 window_drawing_toolbar = Barra de desenho
 keyboard_shortcuts = Atalhos de teclado

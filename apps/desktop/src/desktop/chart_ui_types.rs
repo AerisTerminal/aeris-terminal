@@ -280,6 +280,8 @@ pub(super) enum ChartSettingsAction {
     ToggleFootprintStackedImbalanceZones,
     ToggleFootprintUnfinishedAuctions,
     ToggleFootprintExtendedSummary,
+    /// Between drawing older bars as candles with an empty row grid and only the live tape.
+    ToggleFootprintHistory,
     TpoCells(TpoCells),
     /// Minutes each TPO letter covers.
     TpoPeriod(u16),

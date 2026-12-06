@@ -301,13 +301,7 @@ fn pane_settings_dialog(
         IndicatorSettingsDialog::Study(dialog) => {
             Some(study_settings_dialog_layer(entity, dialog, theme, cx))
         }
-        IndicatorSettingsDialog::BigTrades(dialog) => {
-            Some(big_trades_dialog_layer(entity, dialog, theme))
-        }
         IndicatorSettingsDialog::Volume(dialog) => Some(volume_dialog_layer(entity, dialog, theme)),
-        IndicatorSettingsDialog::OrderFlow(dialog) => {
-            Some(order_flow_dialog_layer(entity, dialog, theme))
-        }
         IndicatorSettingsDialog::SessionProfile(dialog) => {
             Some(session_profile_dialog_layer(entity, dialog, theme))
         }
@@ -368,7 +362,7 @@ pub(super) fn workspace_pane_element(
         .size_full()
         .min_w_0()
         .min_h_0()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         // Keep the chart canvas flush with the pane's right edge. Aeris draws structural
         // indicator separators across its complete viewport; host padding here would shorten
         // every separator and leave a visible break before the workspace boundary.
@@ -472,7 +466,8 @@ pub(super) fn workspace_market_area(
     let drawing_state = surface.drawing_toolbar_state(cx);
     let drawing_scroll = surface.scrolls.drawing.clone();
     let chrome_focus = surface.chrome_focus.clone();
-    let order_book_frame = surface.order_book.read(cx).frame().cloned();
+    // Shared, not copied: this runs on every window frame.
+    let order_book_frame = surface.order_book.read(cx).shared_frame();
     let replay_ticket = surface.bar_replay_ticket(cx);
     let side_panels = surface.chrome.side_panels();
     let side_panel = side_panels.any().then(|| {
@@ -495,7 +490,7 @@ pub(super) fn workspace_market_area(
                 app: active_surface,
                 terminal,
                 workflows,
-                frame: order_book_frame.as_ref(),
+                frame: order_book_frame.as_deref(),
                 product: surface.product.as_ref(),
                 store,
                 trading: &surface.trading_pnl,
@@ -511,7 +506,7 @@ pub(super) fn workspace_market_area(
                 rows_cache: surface.order_flow.time_sales_rows(),
                 sweeps: surface.order_flow.sweeps(),
                 product: surface.product.as_ref(),
-                book: order_book_frame.as_ref(),
+                book: order_book_frame.as_deref(),
                 filter: surface.order_flow.time_sales_filter(),
                 scroll: &surface.scrolls.time_sales,
                 trades_unavailable_from: (!super::provider_trades_available(surface.provider))
@@ -555,7 +550,7 @@ pub(super) fn workspace_market_area(
                 container
                     .flex_none()
                     .border_l(super::native_ui::theme::platform_border_width(theme))
-                    .border_color(gpui_color(theme.colors.border))
+                    .border_color(gpui_color(theme.colors.border_primary))
             };
             let edges = if editor.maximized {
                 center_edges

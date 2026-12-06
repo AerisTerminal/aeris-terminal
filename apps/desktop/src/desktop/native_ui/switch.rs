@@ -71,7 +71,7 @@ impl RenderOnce for Switch {
         let track = if disabled {
             colors.disabled_bg
         } else if self.checked {
-            colors.primary
+            colors.accent
         } else {
             colors.border_secondary
         };
@@ -114,7 +114,7 @@ impl RenderOnce for Switch {
                         SwitchThumb::new(self.checked)
                             .size(design_rems(THUMB_SIZE))
                             .rounded_full()
-                            .bg(gpui_color(colors.primary_foreground)),
+                            .bg(gpui_color(colors.text_inverse)),
                     ),
             )
     }
@@ -185,7 +185,7 @@ impl RenderOnce for SwitchRow {
                     .children(self.description.map(|description| {
                         div()
                             .text_xs()
-                            .text_color(gpui_color(colors.text_muted))
+                            .text_color(gpui_color(colors.text_tertiary))
                             .child(description)
                     })),
             )

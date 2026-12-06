@@ -9,7 +9,7 @@ pub(crate) use gpui_base::input::{InputEvent, InputState, SyntaxHighlighter, Tex
 
 use super::{
     platform_font_weight,
-    theme::{gpui_color, input_appearance, platform_border_width},
+    theme::{gpui_color, input_appearance, platform_border_width, selection_color},
 };
 
 /// The invalid halo, Theme System `Input` `aria-invalid:ring-[3px]` in `danger-ring`.
@@ -30,6 +30,7 @@ pub(crate) struct Input {
     invalid_border_color: Option<Hsla>,
     invalid_ring_color: Option<Hsla>,
     muted_text_color: Option<Hsla>,
+    selection_color: Option<Hsla>,
     border_width: Option<Pixels>,
 }
 
@@ -52,6 +53,7 @@ impl Input {
             invalid_border_color: None,
             invalid_ring_color: None,
             muted_text_color: None,
+            selection_color: None,
             border_width: None,
         }
     }
@@ -66,6 +68,7 @@ impl Input {
         self.invalid_border_color = Some(gpui_color(appearance.invalid_border));
         self.invalid_ring_color = Some(gpui_color(appearance.invalid_ring));
         self.muted_text_color = Some(gpui_color(theme.colors.text_secondary));
+        self.selection_color = Some(selection_color(theme));
         self.border_width = Some(platform_border_width(theme));
         self
     }
@@ -145,7 +148,7 @@ impl RenderOnce for Input {
             state.set_editor_style(InputEditorStyle {
                 foreground: color,
                 muted_foreground: muted_text_color,
-                selection: color.opacity(0.22),
+                selection: self.selection_color.unwrap_or_else(|| color.opacity(0.22)),
                 caret: color,
                 ..Default::default()
             });
@@ -154,7 +157,7 @@ impl RenderOnce for Input {
         let radius_token = if self.has_presentation(Self::ROUNDED_FULL) {
             RadiusToken::Full
         } else {
-            RadiusToken::Default
+            RadiusToken::Df
         };
         let rounded_full = self.has_presentation(Self::ROUNDED_FULL);
 
@@ -255,19 +258,19 @@ impl RenderOnce for TextArea {
         let appearance = input_appearance(&self.theme);
         let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
         let color = gpui_color(colors.text_default);
-        let selection = gpui_color(colors.primary_subtle);
+        let selection = selection_color(&self.theme);
         self.state.update(cx, |state, _| {
             state.set_editor_style(InputEditorStyle {
                 foreground: color,
-                muted_foreground: gpui_color(colors.text_muted),
+                muted_foreground: gpui_color(colors.text_tertiary),
                 selection,
                 caret: if self.code_editor {
-                    gpui_color(colors.primary)
+                    gpui_color(colors.accent)
                 } else {
                     color
                 },
-                gutter_background: gpui_color(colors.surface),
-                gutter_border: gpui_color(colors.surface),
+                gutter_background: gpui_color(colors.surface_primary),
+                gutter_border: gpui_color(colors.surface_primary),
                 gutter_foreground: gpui_color(colors.text_secondary),
                 active_line_background: gpui_color(colors.button_fill_subtle),
             });
@@ -293,7 +296,7 @@ impl RenderOnce for TextArea {
                 .text_size(font_size)
                 .line_height(px(f32::from(font_size) * 1.55))
                 .text_color(color)
-                .bg(gpui_color(self.theme.colors.surface))
+                .bg(gpui_color(self.theme.colors.surface_primary))
                 .child(BaseTextarea::new(&self.state));
         }
 
@@ -313,7 +316,7 @@ impl RenderOnce for TextArea {
             .bg(gpui_color(appearance.fill))
             .hover(move |style| style.bg(hover_fill))
             .border(platform_border_width(&self.theme))
-            .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+            .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
             .border_color(border);
         if let Some(h) = self.height {
             root = root.h(h);

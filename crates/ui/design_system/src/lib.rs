@@ -208,54 +208,6 @@ impl ThemeMode {
     }
 }
 
-/// A named platform palette. High Contrast (`Aeris`) is the `:root`/`.dark` default; `Normal`
-/// is the `[data-theme="normal"]` preset with light and dark modes.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ThemePreset {
-    #[default]
-    Aeris,
-    Normal,
-}
-
-const _: () = assert!(ThemePreset::ALL.len() == PRESET_COUNT + 1);
-
-impl ThemePreset {
-    /// Every preset in picker order, High Contrast (default) first.
-    pub const ALL: [Self; 2] = [Self::Aeris, Self::Normal];
-
-    /// The stable identifier: the `data-theme` attribute value, or `aeris` for the default.
-    #[must_use]
-    pub const fn id(self) -> &'static str {
-        match self.generated_index() {
-            None => "aeris",
-            Some(index) => PRESET_IDS[index],
-        }
-    }
-
-    /// The display name used by the theme picker.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Aeris => "High Contrast",
-            Self::Normal => "Normal",
-        }
-    }
-
-    /// Looks a preset up by its stable identifier.
-    #[must_use]
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|preset| preset.id() == id)
-    }
-
-    /// Index into the generated `PRESET_*` tables; `None` for the `:root` default.
-    const fn generated_index(self) -> Option<usize> {
-        match self {
-            Self::Aeris => None,
-            Self::Normal => Some(0),
-        }
-    }
-}
-
 /// A resolved sRGB color with an independent alpha channel.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeColor {
@@ -266,6 +218,9 @@ pub struct ThemeColor {
 }
 
 impl ThemeColor {
+    /// Fully transparent: the fill a button state empties to.
+    pub const TRANSPARENT: Self = Self::from_rgba8(0, 0, 0, 0);
+
     /// Resolves an eight-bit sRGB color.
     #[must_use]
     pub const fn from_rgb8(red: u8, green: u8, blue: u8) -> Self {
@@ -502,24 +457,20 @@ pub struct ThemeDimensions {
 /// A fully resolved `Aeris` theme suitable for a single paint revision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AerisTheme {
-    pub preset: ThemePreset,
     pub mode: ThemeMode,
     pub colors: ThemeColors,
     pub dimensions: ThemeDimensions,
 }
 
 impl AerisTheme {
-    /// Resolves all foundational tokens of one preset in one mode.
+    /// Resolves all foundational tokens in one mode.
     #[must_use]
-    pub fn resolve(preset: ThemePreset, mode: ThemeMode) -> Self {
-        let generated = match (preset.generated_index(), mode) {
-            (None, ThemeMode::Light) => LIGHT_COLORS,
-            (None, ThemeMode::Dark) => DARK_COLORS,
-            (Some(index), ThemeMode::Light) => PRESET_LIGHT_COLORS[index],
-            (Some(index), ThemeMode::Dark) => PRESET_DARK_COLORS[index],
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        let generated = match mode {
+            ThemeMode::Light => LIGHT_COLORS,
+            ThemeMode::Dark => DARK_COLORS,
         };
         Self {
-            preset,
             mode,
             colors: ThemeColors::from_generated(generated),
             dimensions: ThemeDimensions {
@@ -529,19 +480,13 @@ impl AerisTheme {
         }
     }
 
-    /// Resolves all foundational tokens of the default Aeris preset for a mode.
-    #[must_use]
-    pub fn for_mode(mode: ThemeMode) -> Self {
-        Self::resolve(ThemePreset::Aeris, mode)
-    }
-
-    /// Resolves the theme the desktop opens with: Aeris in dark mode.
+    /// Resolves the theme the desktop opens with: dark mode.
     #[must_use]
     pub fn initial() -> Self {
         Self::dark()
     }
 
-    /// Resolves the dark mode of the Aeris preset.
+    /// Resolves the dark theme.
     #[must_use]
     pub fn dark() -> Self {
         Self::for_mode(ThemeMode::Dark)
@@ -553,21 +498,35 @@ impl AerisTheme {
         Self::for_mode(ThemeMode::Light)
     }
 
-    /// Resolves the opposite mode of the same preset as one complete theme value.
+    /// The bid and buy bar color: `--positive` in both modes.
+    #[must_use]
+    pub const fn book_bid(self) -> ThemeColor {
+        self.colors.positive
+    }
+
+    /// The ask and sell bar color: the one `#ffacbf` literal of the platform stylesheet in light
+    /// mode, `--negative` in dark mode.
+    #[must_use]
+    pub const fn book_ask(self) -> ThemeColor {
+        match self.mode {
+            ThemeMode::Light => ThemeColor::from_rgb8(0xff, 0xac, 0xbf),
+            ThemeMode::Dark => self.colors.negative,
+        }
+    }
+
+    /// Resolves the opposite mode as one complete theme value.
     #[must_use]
     pub fn toggled(self) -> Self {
-        Self::resolve(self.preset, self.mode.toggled())
+        Self::for_mode(self.mode.toggled())
     }
 
     /// Returns canonical source metadata for every color token resolved here.
     #[must_use]
     pub fn color_tokens(self) -> [ColorToken; PLATFORM_COLOR_COUNT] {
         let colors = self.colors.in_registry_order();
-        let sources = match (self.preset.generated_index(), self.mode) {
-            (None, ThemeMode::Light) => LIGHT_COLOR_SOURCES,
-            (None, ThemeMode::Dark) => DARK_COLOR_SOURCES,
-            (Some(index), ThemeMode::Light) => PRESET_LIGHT_COLOR_SOURCES[index],
-            (Some(index), ThemeMode::Dark) => PRESET_DARK_COLOR_SOURCES[index],
+        let sources = match self.mode {
+            ThemeMode::Light => LIGHT_COLOR_SOURCES,
+            ThemeMode::Dark => DARK_COLOR_SOURCES,
         };
         std::array::from_fn(|index| {
             ColorToken::new(COLOR_IDENTIFIERS[index], sources[index], colors[index])
@@ -581,11 +540,23 @@ impl Default for AerisTheme {
     }
 }
 
-/// The complete set of concrete radius tokens. No additional radius is valid.
+/// The complete set of concrete radius tokens. No additional radius is valid;
+/// `--radius-circle` (`50%`) is drawn by sizing, not by a pixel token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RadiusToken {
+    /// `--radius-xs`: 1px.
+    Xs,
+    /// `--radius-sm`: 2px.
     Sm,
-    Default,
+    /// `--radius-df`: 3px, the button and field radius.
+    Df,
+    /// `--radius-lg`: 4px.
+    Lg,
+    /// `--radius-xl`: 6px.
+    Xl,
+    /// `--radius-2xl`: 10px.
+    Xxl,
+    /// `--radius-full`: a pill.
     Full,
 }
 
@@ -594,9 +565,13 @@ impl RadiusToken {
     #[must_use]
     pub const fn canonical_identifier(self) -> &'static str {
         match self {
-            Self::Sm => "radius-small",
-            Self::Default => "radius-default",
-            Self::Full => "radius-large",
+            Self::Xs => "radius-xs",
+            Self::Sm => "radius-sm",
+            Self::Df => "radius-df",
+            Self::Lg => "radius-lg",
+            Self::Xl => "radius-xl",
+            Self::Xxl => "radius-2xl",
+            Self::Full => "radius-full",
         }
     }
 
@@ -610,9 +585,13 @@ impl RadiusToken {
     #[must_use]
     pub const fn logical_pixels(self) -> u16 {
         match self {
-            Self::Sm => RADIUS_SMALL,
-            Self::Default => RADIUS_DEFAULT,
-            Self::Full => RADIUS_LARGE,
+            Self::Xs => RADIUS_XS,
+            Self::Sm => RADIUS_SM,
+            Self::Df => RADIUS_DF,
+            Self::Lg => RADIUS_LG,
+            Self::Xl => RADIUS_XL,
+            Self::Xxl => RADIUS_2XL,
+            Self::Full => RADIUS_FULL,
         }
     }
 }
@@ -621,7 +600,7 @@ impl RadiusToken {
 mod tests {
     use super::{
         AerisTheme, ColorToken, PLATFORM_FONT_FACES, RadiusToken, ThemeColor, ThemeMode,
-        ThemePreset, TypographyRole, brand_font_family, platform_date_label, platform_font_family,
+        TypographyRole, brand_font_family, platform_date_label, platform_font_family,
         platform_font_stack, platform_numeric_font_family, platform_numeric_font_stack,
         platform_typography,
     };
@@ -645,128 +624,93 @@ mod tests {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;
 
-        assert_eq!(light.surface, ThemeColor::from_rgb8(255, 255, 255));
+        assert_eq!(light.surface_primary, ThemeColor::from_rgb8(255, 255, 255));
         assert_eq!(
             light.surface_secondary,
-            ThemeColor::from_rgb8(0xf7, 0xf7, 0xf7)
+            ThemeColor::from_rgb8(0xf0, 0xf2, 0xf4)
         );
-        assert_eq!(light.border, ThemeColor::from_rgb8(0xce, 0xce, 0xce));
+        assert_eq!(
+            light.surface_control,
+            ThemeColor::from_rgb8(0xf5, 0xf6, 0xf7)
+        );
+        assert_eq!(
+            light.border_primary,
+            ThemeColor::from_rgb8(0xe5, 0xe6, 0xe8)
+        );
         assert_eq!(
             light.border_secondary,
-            ThemeColor::from_rgb8(0xce, 0xce, 0xce)
+            ThemeColor::from_rgb8(0xe4, 0xe7, 0xe9)
         );
         assert_eq!(
-            light.danger_foreground,
-            ThemeColor::from_rgb8(255, 255, 255)
+            light.border_divider,
+            ThemeColor::from_rgb8(0xdd, 0xdd, 0xdd)
         );
-        assert_eq!(dark.surface, ThemeColor::from_rgb8(0, 0, 0));
-        assert_eq!(dark.surface_secondary, ThemeColor::from_rgb8(35, 35, 36));
-        assert_eq!(dark.border, ThemeColor::from_rgb8(60, 60, 60));
-        assert_eq!(dark.border_secondary, ThemeColor::from_rgb8(64, 64, 64));
-        assert_eq!(light.text_default, ThemeColor::from_rgb8(10, 10, 10));
-        assert_eq!(dark.text_default, ThemeColor::from_rgb8(193, 193, 193));
-        assert_eq!(dark.text_muted, ThemeColor::from_rgb8(0x57, 0x57, 0x57));
-        assert_eq!(
-            light.text_secondary,
-            ThemeColor::from_rgb8(0x71, 0x71, 0x71)
-        );
-        assert_eq!(light.text_muted, ThemeColor::from_rgb8(0xc2, 0xc2, 0xc2));
-        assert_eq!(dark.text_secondary, ThemeColor::from_rgb8(0x89, 0x89, 0x89));
-        assert_eq!(light.primary, ThemeColor::from_rgb8(0, 110, 221));
-        assert_eq!(dark.primary, light.primary);
-        assert_eq!(light.warning, ThemeColor::from_rgb8(255, 105, 0));
-        assert_eq!(dark.warning, light.warning);
-        assert_eq!(light.positive, ThemeColor::from_rgb8(8, 153, 129));
-        assert_eq!(dark.positive, light.positive);
-        assert_eq!(light.negative, ThemeColor::from_rgb8(247, 82, 95));
-        assert_eq!(dark.negative, light.negative);
-        assert_eq!(
-            light.primary_foreground,
-            ThemeColor::from_rgb8(255, 255, 255)
-        );
-        // The chart pair is its own literal, apart from the status pair.
-        for colors in [&light, &dark] {
-            assert_eq!(colors.bullish, ThemeColor::from_rgb8(11, 153, 129));
-            assert_eq!(colors.bearish, ThemeColor::from_rgb8(242, 54, 69));
-            assert_ne!(colors.bullish, colors.positive);
-        }
+        assert_eq!(light.text_primary, ThemeColor::from_rgb8(0x26, 0x25, 0x21));
+        assert_eq!(light.text_inverse, ThemeColor::from_rgb8(255, 255, 255));
+        assert_eq!(light.accent, ThemeColor::from_rgb8(0, 0x66, 0xff));
+        assert_eq!(light.danger, ThemeColor::from_rgb8(0xf7, 0x52, 0x5f));
+        assert_eq!(light.positive, ThemeColor::from_rgb8(0x55, 0xb8, 0x91));
+        assert_eq!(light.negative, ThemeColor::from_rgb8(0xb9, 0x5d, 0x6f));
+        assert_eq!(light.text_positive, ThemeColor::from_rgb8(0x1f, 0x8a, 0x5e));
+        assert_eq!(light.text_negative, ThemeColor::from_rgb8(0xf2, 0x36, 0x45));
 
-        let light_tokens = AerisTheme::light().color_tokens();
-        let dark_tokens = AerisTheme::dark().color_tokens();
-        assert_eq!(token_source(&light_tokens, "surface"), "#ffffff");
-        assert_eq!(token_source(&light_tokens, "border"), "#cecece");
-        assert_eq!(token_source(&dark_tokens, "surface"), "#000000");
-        assert_eq!(token_source(&dark_tokens, "hover-bg"), "#1e1e1e");
-        assert_eq!(token_source(&light_tokens, "text-muted"), "#c2c2c2");
-        assert_eq!(token_source(&light_tokens, "text-secondary"), "#717171");
-        assert_eq!(token_source(&dark_tokens, "text-secondary"), "#898989");
-        assert_eq!(token_source(&dark_tokens, "danger"), "#f7525f");
-        assert_eq!(token_source(&dark_tokens, "warning"), "#ff6900");
-        assert_eq!(token_source(&dark_tokens, "positive"), "#089981");
-        assert_eq!(token_source(&light_tokens, "negative"), "#f7525f");
-        assert_eq!(token_source(&dark_tokens, "primary"), "#006EDD");
-        assert_eq!(token_source(&light_tokens, "button-fill"), "#161616");
-        assert_eq!(token_source(&dark_tokens, "button-fill"), "#d5d5d5");
-        assert_eq!(token_source(&light_tokens, "danger-foreground"), "#ffffff");
-        for tokens in [&light_tokens, &dark_tokens] {
-            assert_eq!(token_source(tokens, "bullish"), "#0b9981");
-            assert_eq!(token_source(tokens, "bearish"), "#f23645");
-        }
+        assert_eq!(dark.surface_primary, ThemeColor::from_rgb8(0, 0, 0));
+        assert_eq!(dark.surface_secondary, ThemeColor::from_rgb8(12, 12, 12));
         assert_eq!(
-            token_source(&light_tokens, "ring-primary"),
-            "var(--primary)"
+            dark.surface_control,
+            ThemeColor::from_rgb8(0x19, 0x19, 0x17)
         );
-        for theme in [AerisTheme::light(), AerisTheme::dark()] {
-            assert_eq!(theme.colors.ring_primary, theme.colors.primary);
-        }
+        assert_eq!(dark.border_primary, ThemeColor::from_rgb8(0x33, 0x33, 0x33));
+        assert_eq!(
+            dark.border_secondary,
+            ThemeColor::from_rgb8(0x55, 0x55, 0x55)
+        );
+        assert_eq!(dark.text_primary, ThemeColor::from_rgb8(0xee, 0xee, 0xee));
+        assert_eq!(dark.text_default, ThemeColor::from_rgb8(0xc1, 0xc1, 0xc1));
+        assert_eq!(dark.text_positive, ThemeColor::from_rgb8(0x3c, 0xc9, 0x81));
+        // The accent, danger, positive and negative fills are one value in both modes.
+        assert_eq!(dark.accent, light.accent);
+        assert_eq!(dark.danger, light.danger);
+        assert_eq!(dark.positive, light.positive);
+        assert_eq!(dark.negative, light.negative);
+        assert_eq!(dark.text_negative, light.text_negative);
     }
 
     #[test]
-    fn interaction_fills_composite_to_opaque_neutral_grays() {
+    fn interaction_fills_step_from_hover_to_pressed() {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;
-        assert_eq!(light.hover_bg, ThemeColor::from_rgb8(0xec, 0xec, 0xec));
-        assert_eq!(light.active_bg, ThemeColor::from_rgb8(0xe1, 0xe1, 0xe1));
-        assert_eq!(
-            light.hover_bg_secondary,
-            ThemeColor::from_rgb8(0xe7, 0xe7, 0xe7)
-        );
-        assert_eq!(
-            light.active_bg_secondary,
-            ThemeColor::from_rgb8(0xdc, 0xdc, 0xdc)
-        );
-        assert_eq!(dark.hover_bg, ThemeColor::from_rgb8(0x1e, 0x1e, 0x1e));
-        assert_eq!(dark.active_bg, ThemeColor::from_rgb8(0x25, 0x25, 0x25));
+        assert_eq!(light.hover_bg, ThemeColor::from_rgb8(0xf2, 0xf2, 0xf2));
+        assert_eq!(light.active_bg, ThemeColor::from_rgb8(0xeb, 0xeb, 0xeb));
+        assert_eq!(dark.hover_bg, ThemeColor::from_rgb8(0x27, 0x27, 0x27));
+        assert_eq!(dark.active_bg, ThemeColor::from_rgb8(0x2e, 0x2e, 0x2e));
         assert_eq!(
             dark.hover_bg_secondary,
-            ThemeColor::from_rgb8(0x3d, 0x3d, 0x3e)
+            ThemeColor::from_rgb8(0x42, 0x42, 0x42)
         );
         assert_eq!(
             dark.active_bg_secondary,
-            ThemeColor::from_rgb8(0x43, 0x43, 0x44)
+            ThemeColor::from_rgb8(0x48, 0x48, 0x48)
         );
         // The pressed fill reads a step stronger than hover in both modes.
         assert!(light.active_bg.red() < light.hover_bg.red());
         assert!(dark.active_bg.red() > dark.hover_bg.red());
-        let (_, hover_saturation, _, _) = light.hover_bg.hsla_components();
-        assert!(hover_saturation.abs() < f32::EPSILON);
-
-        for composited in [
-            light.hover_bg.over(light.surface),
-            light.active_bg.over(light.surface),
-            dark.hover_bg.over(dark.surface),
-            dark.active_bg.over(dark.surface),
-            light.hover_bg.over(light.surface_secondary),
-            light.active_bg.over(light.surface_secondary),
-            dark.hover_bg.over(dark.surface_secondary),
-            dark.active_bg.over(dark.surface_secondary),
+        for color in [
+            light.hover_bg,
+            light.active_bg,
+            dark.hover_bg,
+            dark.active_bg,
         ] {
-            assert!((composited.alpha() - 1.0).abs() < f32::EPSILON);
-            assert!((composited.red() - composited.green()).abs() < f32::EPSILON);
-            assert!((composited.green() - composited.blue()).abs() < f32::EPSILON);
+            let (_, saturation, _, _) = color.hsla_components();
+            assert!(saturation.abs() < f32::EPSILON);
         }
-        assert!((light.hover_bg.over(light.surface).red() - light.surface.red()).abs() > 0.01);
-        assert!((dark.hover_bg.over(dark.surface).red() - dark.surface.red()).abs() > 0.01);
+        // The subtle hover is the hover fill halfway to the surface.
+        let tokens = AerisTheme::light().color_tokens();
+        assert_eq!(
+            token_source(&tokens, "hover-bg-subtle"),
+            "color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary))"
+        );
+        assert!(light.hover_bg_subtle.red() > light.hover_bg.red());
     }
 
     #[test]
@@ -786,42 +730,45 @@ mod tests {
     }
 
     #[test]
-    fn button_fill_tokens_match_the_platform_contract() {
+    fn button_tokens_match_the_platform_contract() {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;
 
         assert_eq!(light.button_fill, ThemeColor::from_rgb8(0x16, 0x16, 0x16));
-        assert_eq!(dark.button_fill, ThemeColor::from_rgb8(0xd5, 0xd5, 0xd5));
-        assert_eq!(
-            dark.button_fill_hover,
-            ThemeColor::from_rgb8(0xbf, 0xbf, 0xbf)
-        );
-        assert_eq!(
-            dark.button_fill_active,
-            ThemeColor::from_rgb8(0xaa, 0xaa, 0xaa)
-        );
-        assert_eq!(
-            light.button_fill_foreground,
-            ThemeColor::from_rgb8(0xee, 0xee, 0xee)
-        );
+        assert_eq!(dark.button_fill, ThemeColor::from_rgb8(0xd6, 0xd6, 0xd6));
         assert_eq!(
             dark.button_fill_foreground,
             ThemeColor::from_rgb8(0x28, 0x28, 0x28)
         );
+        assert_eq!(
+            light.button_inverse_bg,
+            ThemeColor::from_rgb8(0x0b, 0x11, 0x0d)
+        );
+        assert_eq!(dark.button_inverse_bg, ThemeColor::from_rgb8(255, 255, 255));
+        assert_eq!(dark.button_inverse_text, ThemeColor::from_rgb8(0, 0, 0));
+        assert_eq!(light.accent_active, ThemeColor::from_rgb8(0, 0x50, 0xb2));
+        assert_eq!(light.danger_hover, ThemeColor::from_rgb8(0xe5, 0x40, 0x4d));
+        assert_eq!(dark.danger_hover, ThemeColor::from_rgb8(0xf9, 0x6a, 0x75));
+
+        // Accent buttons draw translucent hover; the stored value keeps its alpha.
+        let hover = light.accent_hover;
+        assert!((hover.alpha() - 0.8).abs() < 0.01);
+        assert_eq!(light.ring_primary, light.accent);
+        assert_eq!(dark.ring_primary, dark.accent);
     }
 
     #[test]
-    fn color_choices_keep_their_stored_values_in_every_mode_and_preset() {
-        let aeris = AerisTheme::dark().colors;
+    fn color_choices_keep_their_stored_values_in_every_mode() {
+        let colors = AerisTheme::dark().colors;
         let swatches = [
-            aeris.swatch_gray,
-            aeris.swatch_blue,
-            aeris.swatch_orange,
-            aeris.swatch_red,
-            aeris.swatch_green,
-            aeris.swatch_amber,
-            aeris.swatch_violet,
-            aeris.swatch_sky,
+            colors.swatch_gray,
+            colors.swatch_blue,
+            colors.swatch_orange,
+            colors.swatch_red,
+            colors.swatch_green,
+            colors.swatch_amber,
+            colors.swatch_violet,
+            colors.swatch_sky,
         ]
         .map(ThemeColor::css_hex);
         // Released versions stored these exact values in user documents.
@@ -832,27 +779,23 @@ mod tests {
                 "#45B8F2",
             ]
         );
-        assert_eq!(aeris.swatch_default.css_hex(), "#335CFF");
-        assert_eq!(aeris.session_plan_level.css_hex(), "#F5A623");
-        for preset in ThemePreset::ALL {
-            for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                let theme = AerisTheme::resolve(preset, mode);
-                let tokens = theme.color_tokens();
-                for identifier in crate::token_compiler::MODE_INVARIANT_COLORS {
-                    let resolved = |tokens: &[ColorToken]| {
-                        tokens
-                            .iter()
-                            .find(|token| token.canonical_identifier == identifier)
-                            .map(|token| token.resolved)
-                    };
-                    assert_eq!(
-                        resolved(&tokens),
-                        resolved(&AerisTheme::dark().color_tokens()),
-                        "--{identifier} changed in {} {}",
-                        preset.id(),
-                        mode.label()
-                    );
-                }
+        assert_eq!(colors.swatch_default.css_hex(), "#335CFF");
+        assert_eq!(colors.session_plan_level.css_hex(), "#F5A623");
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let tokens = AerisTheme::for_mode(mode).color_tokens();
+            for identifier in crate::token_compiler::MODE_INVARIANT_COLORS {
+                let resolved = |tokens: &[ColorToken]| {
+                    tokens
+                        .iter()
+                        .find(|token| token.canonical_identifier == identifier)
+                        .map(|token| token.resolved)
+                };
+                assert_eq!(
+                    resolved(&tokens),
+                    resolved(&AerisTheme::dark().color_tokens()),
+                    "--{identifier} changed in {}",
+                    mode.label()
+                );
             }
         }
     }
@@ -866,147 +809,82 @@ mod tests {
         );
     }
 
-    /// `--ring-primary` is the only focus style; the retired neutral and per-action rings must
-    /// not return.
+    /// `--ring-primary` is the only focus style; retired focus and trade tokens must not return.
     #[test]
-    fn ring_primary_is_the_only_focus_token() {
+    fn retired_tokens_are_gone() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
-            for retired in ["ring", "primary-ring", "buy-ring", "sell-ring"] {
+            for retired in [
+                "ring",
+                "primary",
+                "primary-ring",
+                "surface",
+                "border",
+                "text-muted",
+                "buy",
+                "sell",
+                "buy-ring",
+                "sell-ring",
+                "book-bid-fill",
+                "book-ask-fill",
+                "bullish",
+                "bearish",
+            ] {
                 assert!(
                     theme
                         .color_tokens()
                         .iter()
                         .all(|token| token.canonical_identifier != retired),
-                    "retired focus token --{retired} is back"
+                    "retired token --{retired} is back"
                 );
             }
         }
     }
 
     #[test]
-    fn big_trade_bubbles_are_translucent_chart_direction_colors() {
-        let light = AerisTheme::light().colors;
-        let dark = AerisTheme::dark().colors;
-        assert_eq!(light.buy_bubble, ThemeColor::from_rgba8(11, 153, 129, 89));
-        assert_eq!(light.sell_bubble, ThemeColor::from_rgba8(242, 54, 69, 89));
-        assert_eq!(dark.buy_bubble, light.buy_bubble);
-        assert_eq!(dark.sell_bubble, light.sell_bubble);
-        assert_eq!(light.buy_bubble.css_rgba(), "rgba(11, 153, 129, 0.3490)");
-        assert_eq!(light.bearish.css_rgba(), "rgba(242, 54, 69, 1.0000)");
-        assert_eq!(
-            token_source(&AerisTheme::light().color_tokens(), "buy-bubble"),
-            "color-mix(in srgb, #0b9981 35%, transparent)"
-        );
-        assert_eq!(
-            token_source(&AerisTheme::dark().color_tokens(), "sell-bubble"),
-            "color-mix(in srgb, #f23645 35%, transparent)"
-        );
-    }
-
-    #[test]
-    fn trade_button_tokens_match_the_platform_contract() {
-        let light = AerisTheme::light().colors;
-        let dark = AerisTheme::dark().colors;
-        // Buy follows the primary action color in every preset and mode.
-        for preset in ThemePreset::ALL {
-            for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                let colors = AerisTheme::resolve(preset, mode).colors;
-                assert_eq!(colors.buy, colors.primary);
-                assert_eq!(colors.buy_hover, colors.primary_hover);
-                assert_eq!(colors.buy_active, colors.primary_active);
-                assert_eq!(colors.buy_foreground, colors.primary_foreground);
-            }
-        }
-        assert_eq!(light.buy, ThemeColor::from_rgb8(0, 110, 221));
-        assert_eq!(light.buy_active, ThemeColor::from_rgb8(0, 80, 178));
-        assert_eq!(light.sell, ThemeColor::from_rgb8(247, 82, 95));
-        assert_eq!(light.sell_hover, ThemeColor::from_rgb8(229, 64, 77));
-        assert_eq!(light.sell_active, ThemeColor::from_rgb8(201, 48, 60));
-        assert_eq!(dark.sell_hover, ThemeColor::from_rgb8(249, 106, 117));
-        assert_eq!(dark.sell_active, ThemeColor::from_rgb8(251, 131, 140));
-
-        let light_tokens = AerisTheme::light().color_tokens();
-        let dark_tokens = AerisTheme::dark().color_tokens();
-        assert_eq!(token_source(&light_tokens, "buy"), "var(--primary)");
-        assert_eq!(
-            token_source(&dark_tokens, "buy-hover"),
-            "var(--primary-hover)"
-        );
-        assert_eq!(token_source(&light_tokens, "sell"), "#f7525f");
-        assert_eq!(token_source(&light_tokens, "sell-hover"), "#e5404d");
-        assert_eq!(token_source(&dark_tokens, "sell-hover"), "#f96a75");
-    }
-
-    #[test]
-    fn order_book_tokens_match_the_platform_contract() {
-        let light = AerisTheme::light().colors;
-        let dark = AerisTheme::dark().colors;
-        assert_eq!(light.book_bid_fill, ThemeColor::from_rgb8(153, 197, 241));
-        assert_eq!(light.book_bid_text, light.primary);
-        assert_eq!(light.book_ask_fill, ThemeColor::from_rgb8(255, 172, 191));
-        assert_eq!(light.book_ask_text, ThemeColor::from_rgb8(191, 35, 71));
-        assert_eq!(light.book_fill_text, ThemeColor::from_rgb8(0, 0, 0));
-        assert_eq!(dark.book_bid_fill, ThemeColor::from_rgb8(0, 39, 77));
-        assert_eq!(dark.book_bid_text, ThemeColor::from_rgb8(51, 139, 228));
-        assert_eq!(dark.book_ask_fill, ThemeColor::from_rgb8(89, 16, 33));
-        assert_eq!(dark.book_ask_text, ThemeColor::from_rgb8(255, 78, 118));
-        assert_eq!(dark.book_fill_text, ThemeColor::from_rgb8(255, 255, 255));
-
-        let light_tokens = AerisTheme::light().color_tokens();
-        let dark_tokens = AerisTheme::dark().color_tokens();
-        assert_eq!(
-            token_source(&light_tokens, "book-bid-fill"),
-            "color-mix(in srgb, var(--primary) 40%, var(--surface))"
-        );
-        assert_eq!(
-            token_source(&light_tokens, "book-ask-text"),
-            "color-mix(in srgb, #ff2f5e 75%, #000000)"
-        );
-        assert_eq!(
-            token_source(&dark_tokens, "book-bid-text"),
-            "color-mix(in srgb, var(--primary) 80%, #ffffff)"
-        );
-        assert_eq!(
-            token_source(&dark_tokens, "book-ask-fill"),
-            "color-mix(in srgb, #ff2f5e 35%, var(--surface))"
-        );
-        assert_eq!(token_source(&dark_tokens, "book-fill-text"), "#ffffff");
-    }
-
-    #[test]
     fn semantic_status_tokens_match_the_platform_contract() {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;
-        assert_eq!(light.text_positive, ThemeColor::from_rgb8(11, 153, 129));
-        assert_eq!(dark.text_positive, light.text_positive);
-        assert_eq!(light.text_negative, ThemeColor::from_rgb8(242, 54, 69));
-        assert_eq!(dark.text_negative, light.text_negative);
-        assert_eq!(light.positive_subtle, ThemeColor::from_rgb8(220, 245, 240));
-        assert_eq!(dark.positive_subtle, ThemeColor::from_rgb8(25, 60, 55));
-        assert_eq!(light.negative_subtle, ThemeColor::from_rgb8(255, 226, 226));
-        assert_eq!(dark.negative_subtle, ThemeColor::from_rgb8(83, 43, 46));
+        assert_eq!(
+            light.positive_subtle,
+            ThemeColor::from_rgb8(0xe5, 0xf8, 0xef)
+        );
+        assert_eq!(
+            dark.positive_subtle,
+            ThemeColor::from_rgb8(0x14, 0x2a, 0x21)
+        );
+        assert_eq!(
+            light.negative_subtle,
+            ThemeColor::from_rgb8(0xf6, 0xe3, 0xe7)
+        );
+        assert_eq!(
+            dark.negative_subtle,
+            ThemeColor::from_rgb8(0x2e, 0x17, 0x1c)
+        );
 
         let light_tokens = AerisTheme::light().color_tokens();
         let dark_tokens = AerisTheme::dark().color_tokens();
-        assert_eq!(token_source(&light_tokens, "text-positive"), "#0b9981");
-        assert_eq!(token_source(&dark_tokens, "text-negative"), "#f23645");
-        assert_eq!(token_source(&light_tokens, "positive-subtle"), "#dcf5f0");
-        assert_eq!(token_source(&dark_tokens, "positive-subtle"), "#193c37");
-        assert_eq!(token_source(&light_tokens, "negative-subtle"), "#ffe2e2");
-        assert_eq!(token_source(&dark_tokens, "negative-subtle"), "#532b2e");
+        assert_eq!(token_source(&light_tokens, "text-positive"), "#1f8a5e");
+        assert_eq!(token_source(&dark_tokens, "text-positive"), "#3cc981");
+        assert_eq!(token_source(&dark_tokens, "positive-subtle"), "#142a21");
+        assert_eq!(token_source(&light_tokens, "negative-subtle"), "#f6e3e7");
     }
 
     #[test]
     fn radius_tokens_match_the_platform_contract() {
-        assert_eq!(RadiusToken::Sm.logical_pixels(), 4);
-        assert_eq!(RadiusToken::Default.logical_pixels(), 6);
-        assert_eq!(RadiusToken::Full.logical_pixels(), 999);
-        assert_eq!(RadiusToken::Sm.css_custom_property(), "--radius-small");
-        assert_eq!(
-            RadiusToken::Default.css_custom_property(),
-            "--radius-default"
-        );
-        assert_eq!(RadiusToken::Full.css_custom_property(), "--radius-large");
+        let scale = [
+            (RadiusToken::Xs, 1, "--radius-xs"),
+            (RadiusToken::Sm, 2, "--radius-sm"),
+            (RadiusToken::Df, 3, "--radius-df"),
+            (RadiusToken::Lg, 4, "--radius-lg"),
+            (RadiusToken::Xl, 6, "--radius-xl"),
+            (RadiusToken::Xxl, 10, "--radius-2xl"),
+            (RadiusToken::Full, 9999, "--radius-full"),
+        ];
+        for (token, pixels, property) in scale {
+            assert_eq!(token.logical_pixels(), pixels);
+            assert_eq!(token.css_custom_property(), property);
+        }
+        assert!(include_str!("../platform.css").contains("--radius-circle: 50%;"));
     }
 
     #[test]
@@ -1021,21 +899,12 @@ mod tests {
     }
 
     #[test]
-    fn presets_follow_the_stylesheet_and_keep_their_mode() {
-        assert_eq!(ThemePreset::ALL.map(ThemePreset::id), ["aeris", "normal"]);
-        for preset in ThemePreset::ALL {
-            assert_eq!(ThemePreset::from_id(preset.id()), Some(preset));
-            let light = AerisTheme::resolve(preset, ThemeMode::Light);
-            let dark = light.toggled();
-            assert_eq!((dark.preset, dark.mode), (preset, ThemeMode::Dark));
-            assert_ne!(light.colors.surface, dark.colors.surface);
-            assert_eq!(light.dimensions, AerisTheme::light().dimensions);
-            if preset != ThemePreset::Aeris {
-                assert_ne!(light.colors, AerisTheme::light().colors);
-                assert_ne!(dark.colors, AerisTheme::dark().colors);
-            }
-        }
-        assert_eq!(ThemePreset::from_id("missing"), None);
+    fn modes_toggle_and_the_desktop_opens_dark() {
+        let light = AerisTheme::light();
+        let dark = light.toggled();
+        assert_eq!(dark.mode, ThemeMode::Dark);
+        assert_ne!(light.colors.surface_primary, dark.colors.surface_primary);
+        assert_eq!(light.dimensions, dark.dimensions);
         assert_eq!(ThemeMode::from_label("light"), Some(ThemeMode::Light));
         assert_eq!(ThemeMode::from_label("dark"), Some(ThemeMode::Dark));
         assert_eq!(ThemeMode::from_label(" light "), Some(ThemeMode::Light));
@@ -1043,48 +912,13 @@ mod tests {
         let initial = AerisTheme::initial();
         assert_eq!(initial, AerisTheme::dark());
         assert_eq!(AerisTheme::default(), initial);
-        assert_eq!(initial.colors.surface, ThemeColor::from_rgb8(0, 0, 0));
         assert_eq!(
-            initial.colors.surface_secondary,
-            ThemeColor::from_rgb8(0x23, 0x23, 0x24)
-        );
-        assert_eq!(
-            initial.colors.border,
-            ThemeColor::from_rgb8(0x3c, 0x3c, 0x3c)
+            initial.colors.surface_primary,
+            ThemeColor::from_rgb8(0, 0, 0)
         );
         assert_eq!(
             token_source(&initial.color_tokens(), "border-secondary"),
-            "#404040"
-        );
-        let normal_light = AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Light);
-        assert_eq!(
-            normal_light.colors.border,
-            ThemeColor::from_rgb8(0xd9, 0xd9, 0xd9)
-        );
-        assert_eq!(
-            normal_light.colors.hover_bg,
-            ThemeColor::from_rgb8(0xf2, 0xf2, 0xf2)
-        );
-        let normal_dark = AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Dark);
-        assert_eq!(
-            normal_dark.colors.surface,
-            ThemeColor::from_rgb8(0x0a, 0x0a, 0x0a)
-        );
-        assert_eq!(
-            normal_dark.colors.surface_secondary,
-            ThemeColor::from_rgb8(0x29, 0x29, 0x29)
-        );
-        assert_eq!(
-            normal_dark.colors.border,
-            ThemeColor::from_rgb8(0x40, 0x40, 0x40)
-        );
-        assert_eq!(
-            normal_dark.colors.border_secondary,
-            ThemeColor::from_rgb8(0x4c, 0x4c, 0x4c)
-        );
-        assert_eq!(
-            token_source(&normal_dark.color_tokens(), "surface"),
-            "#0a0a0a"
+            "#555555"
         );
     }
 
@@ -1131,10 +965,7 @@ mod tests {
     #[test]
     fn css_manifest_contains_every_rust_color_token_and_mode_value() {
         let css = include_str!("../platform.css");
-
-        for theme in ThemePreset::ALL.into_iter().flat_map(|preset| {
-            [ThemeMode::Light, ThemeMode::Dark].map(|mode| AerisTheme::resolve(preset, mode))
-        }) {
+        for theme in [AerisTheme::light(), AerisTheme::dark()] {
             for token in theme.color_tokens() {
                 let declaration = format!(
                     "{}: {};",
@@ -1147,52 +978,28 @@ mod tests {
                 );
             }
         }
-
+        // The retired palette names and theme presets must not return.
         for retired in [
-            "--background:",
-            "--foreground:",
-            "--card:",
-            "--card-foreground",
-            "--muted:",
-            "--muted-foreground",
-            "--disabled-foreground",
-            "--accent:",
-            "--muted-border",
-            "--overlay",
-            "--destructive",
-            "--radius-sm:",
-            "--radius-df",
-            "--radius-lg",
-            "--surface_",
-            "--primary_",
-            "--card_",
-            "--muted_",
-            "--text_",
-            "--icon_",
-            "--border_",
-            "--chart_",
-            "--chart-1",
-            "--input-fill",
-            "--input-border",
-            "--success",
-            "--profit",
-            "--loss",
-            "--radius_",
-            "--text-interactive",
-            "--text-hover",
-            "--text-active",
-            "--icon:",
-            "--icon-active",
-            "--surface-popover",
-            "--border-popover",
-            "high-contrast",
+            "--surface:",
+            "--border:",
+            "--text-muted:",
+            "--primary:",
+            "--buy",
+            "--sell",
+            "--book-",
+            "--bullish",
+            "--bearish",
+            "--radius-small",
+            "--radius-default",
+            "--radius-large",
+            "data-theme",
         ] {
             assert!(!css.contains(retired), "retired token `{retired}` returned");
         }
     }
 
     #[test]
-    fn css_manifest_carries_the_portable_interaction_contract() {
+    fn css_manifest_carries_the_order_book_and_button_contract() {
         let css = include_str!("../platform.css");
         for required in [
             "--font-sans: \"Inter\", sans-serif;",
@@ -1201,37 +1008,19 @@ mod tests {
             "--font-weight-emphasis: 700;",
             "--font-weight-strong: 800;",
             "--font-feature-tabular-numerals: \"tnum\";",
-            "inter_regular.ttf",
-            "inter_medium.ttf",
-            "inter_bold.ttf",
-            "inter_extrabold.ttf",
-            "manrope_variable.ttf",
-            "font-weight: 200 800;",
-            "font-family: var(--font-numeric);",
-            "font-weight: var(--font-weight-normal);",
-            "font-weight: var(--font-weight-strong);",
-            "font-variant-numeric: tabular-nums;",
-            "-webkit-font-smoothing: antialiased;",
-            "font-synthesis: none;",
-            "transition: background-color 150ms ease, color 150ms ease;",
-            "outline: 1px solid var(--ring-primary);",
-            "outline-offset: -1px;",
-            "input:focus-visible",
-            "outline-color: var(--ring-primary);",
-            "cursor: not-allowed;",
+            "outline: var(--border-width) solid var(--ring-primary);",
             "@media (prefers-reduced-motion: reduce)",
+            ".button-default",
+            ".button-secondary",
+            ".button-inverse",
+            ".button-accent",
+            ".button-danger",
+            ".button-ghost",
+            "[data-book-side=\"ask\"] .book-bar { border-color: #ffacbf; }",
+            ".dark :is(.order-book, .footprint) [data-book-side=\"ask\"] .book-bar",
         ] {
             assert!(css.contains(required), "CSS is missing `{required}`");
         }
-        assert!(!css.contains("HK Grotesk"));
-        assert!(!css.contains("--font-mono"));
-        assert!(!css.contains("border-color: var(--primary);"));
-        assert!(!css.contains("transform: scale("));
-        assert!(css.contains("/* Chart */"));
-        assert!(css.contains("--bullish: #0b9981;"));
-        assert!(css.contains("--bearish: #f23645;"));
-        assert!(css.contains("--buy-bubble: color-mix(in srgb, #0b9981 35%, transparent);"));
-        assert!(css.contains("--sell-bubble: color-mix(in srgb, #f23645 35%, transparent);"));
         assert_eq!(platform_font_family(), "Inter");
         assert_eq!(platform_font_stack(), "\"Inter\", sans-serif");
         assert_eq!(platform_numeric_font_family(), "Manrope");

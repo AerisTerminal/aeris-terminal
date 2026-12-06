@@ -4,7 +4,7 @@
 //! The sidebar rail entry and docked panel are gated off by [`ASSISTANT_FEATURE_ENABLED`]
 //! (`false`) until a model backend is configured.
 //!
-//! Styled strictly with `CSS.md` tokens and `native_ui` components. Owns only
+//! Styled strictly with `platform-CSS.md` tokens and `native_ui` components. Owns only
 //! presentation state (transcript rows, input field, scroll handle, active
 //! toolchain-install future) while `aeris_assistant_runtime::AssistantService`
 //! owns the network session and `TerminalApp` / `WorkspaceSurface` own every
@@ -589,9 +589,9 @@ fn status_label(status: &AssistantStatus) -> Option<String> {
 fn thinking_bubble(label: String, theme: &AerisTheme) -> impl IntoElement + use<> {
     let colors = theme.colors;
     let border_w = platform_border_width(theme);
-    let radius_default = px(f32::from(RadiusToken::Default.logical_pixels()));
+    let radius_default = px(f32::from(RadiusToken::Xl.logical_pixels()));
     let radius_full = px(f32::from(RadiusToken::Full.logical_pixels()));
-    let dot_color = gpui_color(colors.primary);
+    let dot_color = gpui_color(colors.accent);
 
     let dot = |phase: f32, id: &'static str| {
         div()
@@ -615,7 +615,7 @@ fn thinking_bubble(label: String, theme: &AerisTheme) -> impl IntoElement + use<
         .rounded(radius_default)
         .bg(gpui_color(colors.surface_secondary))
         .border(border_w)
-        .border_color(gpui_color(colors.border_subtle))
+        .border_color(gpui_color(colors.border_divider))
         .flex()
         .items_center()
         .gap_2()
@@ -636,7 +636,7 @@ fn thinking_bubble(label: String, theme: &AerisTheme) -> impl IntoElement + use<
         )
 }
 
-/// Renders the docked right-side AI Assistant chat panel using `CSS.md` tokens.
+/// Renders the docked right-side AI Assistant chat panel using `platform-CSS.md` tokens.
 #[allow(clippy::too_many_lines)]
 pub(super) fn assistant_docked_panel(
     terminal: &Entity<TerminalApp>,
@@ -645,7 +645,7 @@ pub(super) fn assistant_docked_panel(
 ) -> impl IntoElement + use<> {
     let colors = theme.colors;
     let border_w = platform_border_width(theme);
-    let radius_default = px(f32::from(RadiusToken::Default.logical_pixels()));
+    let radius_default = px(f32::from(RadiusToken::Xl.logical_pixels()));
     let radius_sm = px(f32::from(RadiusToken::Sm.logical_pixels()));
 
     let clear_terminal = terminal.clone();
@@ -663,7 +663,7 @@ pub(super) fn assistant_docked_panel(
         .items_center()
         .justify_between()
         .border_b(border_w)
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .flex()
@@ -686,7 +686,6 @@ pub(super) fn assistant_docked_panel(
                     Button::new("assistant_clear_chat", theme)
                         .variant(ButtonVariant::Ghost)
                         .button_size(ButtonSize::Sm)
-                        .round()
                         .icon(header_icon(HugeIcon::Trash))
                         .aria_label("Clear chat")
                         .tooltip(
@@ -741,13 +740,13 @@ pub(super) fn assistant_docked_panel(
             } else if msg.is_error {
                 (
                     gpui_color(colors.negative_subtle),
-                    gpui_color(colors.border_subtle),
+                    gpui_color(colors.border_divider),
                     gpui_color(colors.text_negative),
                 )
             } else {
                 (
-                    gpui_color(colors.surface),
-                    gpui_color(colors.border_subtle),
+                    gpui_color(colors.surface_primary),
+                    gpui_color(colors.border_divider),
                     gpui_color(colors.text_default),
                 )
             };
@@ -781,7 +780,7 @@ pub(super) fn assistant_docked_panel(
                     .rounded(radius_sm)
                     .bg(gpui_color(colors.surface_secondary))
                     .border(border_w)
-                    .border_color(gpui_color(colors.border_subtle))
+                    .border_color(gpui_color(colors.border_divider))
                     .text_xs()
                     .text_color(badge_color)
                     .child(format!("{}: {}", tool.tool_name, tool.summary)),
@@ -824,7 +823,7 @@ pub(super) fn assistant_docked_panel(
                     )
                     .child(
                         Button::new(("assistant_action_card", idx * 32 + card_idx), theme)
-                            .variant(ButtonVariant::Primary)
+                            .variant(ButtonVariant::Accent)
                             .button_size(ButtonSize::Sm)
                             .label(card.button_label.clone())
                             .on_click(move |_, window, cx| {
@@ -845,9 +844,8 @@ pub(super) fn assistant_docked_panel(
 
     let action_button = if is_busy {
         Button::new("assistant_cancel_btn", theme)
-            .variant(ButtonVariant::Destructive)
+            .variant(ButtonVariant::Danger)
             .button_size(ButtonSize::Lg)
-            .round()
             .icon(header_icon(HugeIcon::StopSquare))
             .aria_label("Stop")
             .tooltip(TooltipSpec::new("Stop", theme).show_delay(TOOLTIP_OPEN_DELAY))
@@ -858,9 +856,8 @@ pub(super) fn assistant_docked_panel(
             })
     } else {
         Button::new("assistant_send_btn", theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .button_size(ButtonSize::Lg)
-            .round()
             .icon(header_icon(HugeIcon::ArrowUp))
             .aria_label("Send")
             .tooltip(TooltipSpec::new("Send", theme).show_delay(TOOLTIP_OPEN_DELAY))
@@ -877,7 +874,7 @@ pub(super) fn assistant_docked_panel(
         .px_3()
         .py_2p5()
         .border_t(border_w)
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .flex()
         .items_center()
         .gap_2()
@@ -908,7 +905,7 @@ pub(super) fn assistant_docked_panel(
         })
         .child(action_button);
 
-    let resize_accent = gpui_color(colors.primary);
+    let resize_accent = gpui_color(colors.accent);
     let resize_handle = div()
         .id("assistant_width_handle")
         .group("assistant_resize_x")
@@ -934,9 +931,9 @@ pub(super) fn assistant_docked_panel(
         .flex_none()
         .h_full()
         .w(px(state.width))
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .border_l(border_w)
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .flex()
         .flex_col()
         .overflow_hidden()

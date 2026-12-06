@@ -250,7 +250,7 @@ pub(super) fn workspace_side_panel(state: WorkspaceSidePanelState<'_>) -> impl I
     let split_ratio = geometry
         .split()
         .then(|| side_panel_horizontal_ratio(width, split_basis_points));
-    let surface = gpui_color(theme.colors.surface);
+    let surface = gpui_color(theme.colors.surface_primary);
     let split_drag_app = app.clone();
     let width_drag_app = app.clone();
     let mut contents = DockContents {
@@ -328,9 +328,9 @@ pub(super) fn side_panel_header(
         .when(panel != SidePanel::Watchlist, |header| {
             header
                 .border_b(super::native_ui::theme::platform_border_width(theme))
-                .border_color(gpui_color(colors.border))
+                .border_color(gpui_color(colors.border_primary))
         })
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))
         .child(div().flex_1().min_w_0().child(panel.title().to_uppercase()))
@@ -359,7 +359,6 @@ pub(super) fn side_panel_header_button<F: Fn(&mut gpui::App) + 'static>(
     Button::new(id, theme)
         .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Sm)
-        .round()
         .icon(header_icon(icon))
         .aria_label(label)
         .selected(active)

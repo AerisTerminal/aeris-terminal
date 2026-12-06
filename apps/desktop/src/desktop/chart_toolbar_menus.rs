@@ -386,7 +386,8 @@ pub(super) fn chrome_overlay_panel(
     animation_origin: PopupAnimationOrigin,
 ) -> impl IntoElement {
     let enter_offset = animation_origin.enter_offset();
-    let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
+    // Toolbar dropdowns take the default radius, like every menu.
+    let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
     let frameless = style.surface == ChromeOverlaySurface::Frameless;
     div()
         .id("chrome_overlay_panel")
@@ -749,13 +750,13 @@ fn time_zone_badge(label: String, theme: &AerisTheme) -> impl IntoElement {
         .px(px(6.0))
         .flex()
         .items_center()
-        .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .border_1()
         .border_color(gpui_color(colors.border_secondary))
         .bg(gpui_color(colors.surface_secondary))
         .map(numeric_text)
         .text_xs()
-        .text_color(gpui_color(colors.text_muted))
+        .text_color(gpui_color(colors.text_tertiary))
         .child(label)
 }
 

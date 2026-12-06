@@ -86,7 +86,7 @@ fn sign_in_surface(theme: &AerisTheme) -> Div {
         .flex()
         .flex_col()
         .size_full()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .text_color(gpui_color(colors.text_default))
         .font_family(aeris_design_system::platform_font_family())
         .font_weight(platform_font_weight(TypographyRole::Normal))
@@ -157,7 +157,7 @@ fn sign_in_body(account: &DesktopAccount, notice: StartupNotice, theme: &AerisTh
                     .text_color(gpui_color(if failed {
                         colors.danger
                     } else {
-                        colors.text_muted
+                        colors.text_tertiary
                     }))
                     .children(status),
             ),
@@ -212,13 +212,13 @@ fn sign_in_actions(
             action(
                 "sign_in_reopen",
                 tr!(shell::SIGN_IN_REOPEN),
-                ButtonVariant::Primary,
+                ButtonVariant::Accent,
                 DesktopAccount::reopen_browser,
             ),
             action(
                 "sign_in_cancel",
                 tr!(common::CANCEL),
-                ButtonVariant::Outline,
+                ButtonVariant::Default,
                 DesktopAccount::request_cancel,
             ),
         ],
@@ -230,14 +230,14 @@ fn sign_in_actions(
                 } else {
                     tr!(shell::SIGN_IN_WITH_BROWSER)
                 },
-                ButtonVariant::Primary,
+                ButtonVariant::Accent,
                 DesktopAccount::request_sign_in,
             )];
             if menu.retry_sign_out {
                 actions.push(action(
                     "sign_in_retry_sign_out",
                     tr!(shell::ACTION_RETRY_SIGN_OUT),
-                    ButtonVariant::Outline,
+                    ButtonVariant::Default,
                     DesktopAccount::request_sign_out,
                 ));
             }

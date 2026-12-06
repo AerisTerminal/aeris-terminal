@@ -7,7 +7,7 @@
 //! `trading_runtime` owns practice accounts. This panel dispatches their commands and shows the
 //! last observed state.
 
-use super::big_trades_dialog::{
+use super::settings_layout::{
     control_strip, described_setting_row, settings_group, settings_groups,
 };
 use super::*;
@@ -229,7 +229,7 @@ fn panel_title_bar(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> impl I
         .pl_4()
         .pr_2()
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .cursor(FLOATING_PANEL_MOVE_CURSOR)
         .on_drag(AccountsPanelMoveDrag, move |drag, offset, _, cx| {
             grab.update(cx, |surface, _| {
@@ -305,7 +305,7 @@ fn panel_sidebar(
         .flex_col()
         .p_2()
         .border_r(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .child(tabs)
         .child(
             div()
@@ -317,11 +317,11 @@ fn panel_sidebar(
                 .pt_3()
                 .pb_1()
                 .border_t(platform_border_width(theme))
-                .border_color(gpui_color(colors.border))
+                .border_color(gpui_color(colors.border_primary))
                 .child(
                     div()
                         .text_xs()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(tr!(trading::TRADING_ON)),
                 )
                 .child(
@@ -331,7 +331,7 @@ fn panel_sidebar(
                         .text_color(gpui_color(if active.is_some() {
                             colors.text_default
                         } else {
-                            colors.text_muted
+                            colors.text_tertiary
                         }))
                         .child(active.map_or_else(
                             || tr!(trading::NO_ACCOUNT_CHOSEN).to_string(),
@@ -397,7 +397,7 @@ fn public_feeds_group(providers: &[ProviderId], theme: &AerisTheme) -> Option<An
                 label,
                 theme.colors.surface_secondary,
                 theme.colors.text_secondary,
-                Some(theme.colors.border_subtle),
+                Some(theme.colors.border_divider),
                 theme,
             )
         })
@@ -405,7 +405,7 @@ fn public_feeds_group(providers: &[ProviderId], theme: &AerisTheme) -> Option<An
             tr!(trading::NO_API_KEY_REQUIRED),
             theme.colors.surface_secondary,
             theme.colors.text_secondary,
-            Some(theme.colors.border_subtle),
+            Some(theme.colors.border_divider),
             theme,
         )));
     Some(settings_group(
@@ -437,7 +437,7 @@ fn feed_level_pill(provider: ProviderId, theme: &AerisTheme) -> Option<AnyElemen
         label,
         theme.colors.surface_secondary,
         theme.colors.text_secondary,
-        Some(theme.colors.border_subtle),
+        Some(theme.colors.border_divider),
         theme,
     ))
 }
@@ -468,7 +468,7 @@ fn credential_group(
                 })
         } else {
             Button::new(("accounts_provider_connect", index), theme)
-                .variant(ButtonVariant::Default)
+                .variant(ButtonVariant::Inverse)
                 .label(tr!(trading::CONNECT))
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(Box::new(ConnectProvider(provider)), cx);
@@ -491,7 +491,7 @@ fn credential_group(
             tr!(trading::NOT_CONNECTED),
             colors.surface_secondary,
             colors.text_secondary,
-            Some(colors.border_subtle),
+            Some(colors.border_divider),
             theme,
         )
     };
@@ -579,7 +579,7 @@ pub(super) fn pill(
         .px(px(8.0))
         .flex()
         .items_center()
-        .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .bg(gpui_color(background))
         .text_xs()
         .text_color(gpui_color(text))
@@ -599,7 +599,7 @@ pub(super) fn environment_badge(
             tr!(trading::ENV_SIMULATED),
             colors.surface_secondary,
             colors.text_secondary,
-            Some(colors.border_subtle),
+            Some(colors.border_divider),
             theme,
         ),
         aeris_trading::AccountEnvironment::Demo => pill(
@@ -679,7 +679,7 @@ fn practice_accounts(
                 trading::NEW_PRACTICE_ACCOUNT_DESCRIPTION
             ))],
             Button::new("accounts_new_practice_account", theme)
-                .variant(ButtonVariant::Default)
+                .variant(ButtonVariant::Inverse)
                 .icon(header_icon(HugeIcon::Add))
                 .label(tr!(trading::NEW_ACCOUNT))
                 .on_click(move |_, window, cx| {
@@ -855,7 +855,7 @@ fn delete_confirmation(
                 })
                 .into_any_element(),
             Button::new("accounts_delete_confirm", theme)
-                .variant(ButtonVariant::Destructive)
+                .variant(ButtonVariant::Danger)
                 .label(tr!(trading::DELETE_BUTTON))
                 .on_click(move |_, _, cx| {
                     let service = confirm.read(cx).lifecycle.trading().clone();
@@ -952,7 +952,7 @@ fn practice_account_form(
             )
             .child(
                 Button::new("accounts_create_confirm", theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .label(tr!(trading::CREATE_ACCOUNT))
                     .on_click(move |_, _, cx| {
                         let name = name.read(cx).value().to_string();

@@ -2750,13 +2750,7 @@ fn open_with_seeded_tape(
     );
     harness.publish_snapshot(12, cx);
     harness.pane.update(cx, |pane, cx| {
-        assert!(pane.set_chart_order_flow_settings(
-            OrderFlowSettings {
-                show_cumulative_delta: true,
-                ..OrderFlowSettings::default()
-            },
-            cx,
-        ));
+        pane.set_chart_type(ChartType::Footprint, cx);
     });
     let seed_product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     harness
@@ -4864,7 +4858,7 @@ fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_field
     harness.pane.update(cx, |pane, cx| {
         pane.set_chart_order_flow_settings(
             OrderFlowSettings {
-                show_cumulative_delta: true,
+                show_extended_summary: true,
                 ..OrderFlowSettings::default()
             },
             cx,
@@ -5536,13 +5530,7 @@ fn pane_harness_verified_terms_draw_the_tape_the_provisional_descriptor_could_no
     assert_eq!(provisional.price_increment, None);
     let instrument_id = provisional.instrument_id.clone();
     harness.pane.update(cx, |pane, cx| {
-        assert!(pane.set_chart_order_flow_settings(
-            OrderFlowSettings {
-                show_cumulative_delta: true,
-                ..OrderFlowSettings::default()
-            },
-            cx,
-        ));
+        pane.set_chart_type(ChartType::Footprint, cx);
     });
     harness
         .publications
@@ -5652,13 +5640,7 @@ fn pane_harness_a_candle_chart_without_a_price_increment_posts_no_order_flow_not
     );
 
     harness.pane.update(cx, |pane, cx| {
-        assert!(pane.set_chart_order_flow_settings(
-            OrderFlowSettings {
-                show_cumulative_delta: true,
-                ..OrderFlowSettings::default()
-            },
-            cx,
-        ));
+        pane.set_chart_type(ChartType::Footprint, cx);
     });
     cx.run_until_parked();
     assert_eq!(

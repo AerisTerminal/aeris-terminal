@@ -72,7 +72,7 @@ pub(super) fn order_book_side_panel(state: &OrderBookPanelState<'_>) -> Div {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .size_full()
         .child(side_panel_header(
             SidePanel::OrderBook,

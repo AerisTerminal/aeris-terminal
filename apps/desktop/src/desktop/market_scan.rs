@@ -67,26 +67,9 @@ pub(super) fn study_label(study: ScanStudy) -> &'static str {
     tr!(match study {
         ScanStudy::Sma => panels::SCAN_STUDY_SMA,
         ScanStudy::Ema => panels::SCAN_STUDY_EMA,
-        ScanStudy::Vwma => panels::SCAN_STUDY_VWMA,
-        ScanStudy::Rsi => panels::SCAN_STUDY_RSI,
-        ScanStudy::Macd => panels::SCAN_STUDY_MACD,
-        ScanStudy::Stochastic => panels::SCAN_STUDY_STOCHASTIC,
-        ScanStudy::StochasticRsi => panels::SCAN_STUDY_STOCHASTIC_RSI,
-        ScanStudy::Cci => panels::SCAN_STUDY_CCI,
-        ScanStudy::SqueezeMomentum => panels::SCAN_STUDY_SQUEEZE_MOMENTUM,
-        ScanStudy::AdxDmi => panels::SCAN_STUDY_ADX_DMI,
-        ScanStudy::ParabolicSar => panels::SCAN_STUDY_PARABOLIC_SAR,
-        ScanStudy::SuperTrend => panels::SCAN_STUDY_SUPERTREND,
-        ScanStudy::Ichimoku => panels::SCAN_STUDY_ICHIMOKU,
-        ScanStudy::Atr => panels::SCAN_STUDY_ATR,
-        ScanStudy::Bollinger => panels::SCAN_STUDY_BOLLINGER,
-        ScanStudy::Donchian => panels::SCAN_STUDY_DONCHIAN,
-        ScanStudy::Keltner => panels::SCAN_STUDY_KELTNER,
         ScanStudy::HighestHigh => panels::SCAN_OPERAND_HIGHEST_HIGH,
         ScanStudy::LowestLow => panels::SCAN_OPERAND_LOWEST_LOW,
         ScanStudy::RelativeVolume => panels::SCAN_STUDY_RELATIVE_VOLUME,
-        ScanStudy::Cmf => panels::SCAN_STUDY_CMF,
-        ScanStudy::Mfi => panels::SCAN_STUDY_MFI,
     })
 }
 
@@ -190,9 +173,6 @@ pub(super) fn family_label(family: Option<ScanStudyFamily>) -> &'static str {
     tr!(match family {
         None => panels::SCAN_FAMILY_BAR,
         Some(ScanStudyFamily::MovingAverages) => panels::SCAN_FAMILY_MOVING_AVERAGES,
-        Some(ScanStudyFamily::Oscillators) => panels::SCAN_FAMILY_OSCILLATORS,
-        Some(ScanStudyFamily::Trend) => panels::SCAN_FAMILY_TREND,
-        Some(ScanStudyFamily::Volatility) => panels::SCAN_FAMILY_VOLATILITY,
         Some(ScanStudyFamily::BandsAndChannels) => panels::SCAN_FAMILY_BANDS,
         Some(ScanStudyFamily::Volume) => panels::SCAN_FAMILY_VOLUME,
     })
@@ -743,9 +723,6 @@ pub(super) enum ScanDraftProblem {
     Number {
         condition: usize,
     },
-    FastNotBelowSlow {
-        condition: usize,
-    },
     Invalid {
         condition: usize,
     },
@@ -755,7 +732,6 @@ impl ScanDraftProblem {
     const fn of_condition(error: ScanDefinitionError, condition: usize) -> Self {
         match error {
             ScanDefinitionError::NoConditions => Self::NoConditions,
-            ScanDefinitionError::FastPeriodNotBelowSlow => Self::FastNotBelowSlow { condition },
             ScanDefinitionError::NumberOutOfRange => Self::Number { condition },
             ScanDefinitionError::ParameterOutOfRange
             | ScanDefinitionError::OutputOutOfRange
@@ -786,9 +762,6 @@ impl ScanDraftProblem {
                 )
             }
             Self::Number { condition } => tr!(panels::SCAN_PROBLEM_NUMBER, number = condition + 1),
-            Self::FastNotBelowSlow { condition } => {
-                tr!(panels::SCAN_PROBLEM_FAST_SLOW, number = condition + 1)
-            }
             Self::Invalid { condition } => {
                 tr!(panels::SCAN_PROBLEM_INVALID, number = condition + 1)
             }
@@ -1832,17 +1805,6 @@ mod tests {
         );
         assert!(draft.set_field(value, "100".to_string()));
 
-        assert!(draft.set_operand_kind(1, ScanSide::Left, OperandKind::Study(ScanStudy::Macd)));
-        let fast = ScanField::Operand {
-            condition: 1,
-            side: ScanSide::Left,
-            part: OperandPart::Parameter(0),
-        };
-        assert!(draft.set_field(fast, "30".to_string()));
-        assert_eq!(
-            draft.definition(),
-            Err(ScanDraftProblem::FastNotBelowSlow { condition: 1 })
-        );
         assert!(
             !draft.set_operand_kind(0, ScanSide::Left, OperandKind::Number),
             "a constant is never measured"
@@ -1852,7 +1814,11 @@ mod tests {
     #[test]
     fn between_reads_the_upper_bound_only_while_chosen() {
         let mut draft = ScanDraft::default();
-        assert!(draft.set_operand_kind(0, ScanSide::Left, OperandKind::Study(ScanStudy::Rsi)));
+        assert!(draft.set_operand_kind(
+            0,
+            ScanSide::Left,
+            OperandKind::Study(ScanStudy::RelativeVolume)
+        ));
         assert!(draft.set_operand_kind(0, ScanSide::Right, OperandKind::Number));
         assert!(draft.set_comparison(0, ScanComparison::Between));
         let lower = ScanField::Operand {
@@ -1866,14 +1832,14 @@ mod tests {
             part: OperandPart::Value,
         };
         assert!(draft.fields().contains(&upper));
-        assert!(draft.set_field(lower, "30".to_string()));
-        assert!(draft.set_field(upper, "70".to_string()));
+        assert!(draft.set_field(lower, "1".to_string()));
+        assert!(draft.set_field(upper, "3".to_string()));
         let condition = draft.definition().expect("range runs").conditions[0];
         assert_eq!(
             condition.left,
-            ScanOperand::Study(ScanStudyOperand::new(ScanStudy::Rsi))
+            ScanOperand::Study(ScanStudyOperand::new(ScanStudy::RelativeVolume))
         );
-        assert_eq!(condition.upper, Some(ScanOperand::Number(number(70, 0))));
+        assert_eq!(condition.upper, Some(ScanOperand::Number(number(3, 0))));
 
         assert!(draft.set_comparison(0, ScanComparison::Above));
         assert!(!draft.fields().contains(&upper));
@@ -1881,62 +1847,39 @@ mod tests {
             draft.definition().expect("above runs").conditions[0].upper,
             None
         );
-        assert_eq!(
-            draft.field(upper),
-            Some("70"),
-            "the bound is kept for later"
-        );
+        assert_eq!(draft.field(upper), Some("3"), "the bound is kept for later");
     }
 
     #[test]
-    fn a_line_choice_keeps_the_parameters_and_another_study_resets_them() {
+    fn another_study_resets_the_parameters_and_a_single_line_study_has_no_line_choice() {
         let mut draft = ScanDraft::default();
         let field = |part| ScanField::Operand {
             condition: 0,
             side: ScanSide::Left,
             part,
         };
-        let macd = OperandKind::Study(ScanStudy::Macd);
-        assert!(draft.set_operand_kind(0, ScanSide::Left, macd));
-        assert_eq!(
-            macd.parts(),
-            [0, 1, 2].map(OperandPart::Parameter),
-            "fast, slow and signal"
-        );
-        assert_eq!(draft.field(field(OperandPart::Parameter(0))), Some("12"));
-        assert!(draft.set_field(field(OperandPart::Parameter(1)), "30".to_string()));
-        let signal = ScanStudy::Macd
-            .descriptor()
-            .output_index(ScanStudyOutputName::Signal)
-            .expect("MACD has a signal line");
-        assert!(draft.set_operand_output(0, ScanSide::Left, signal));
+        let ema = OperandKind::Study(ScanStudy::Ema);
+        assert!(draft.set_operand_kind(0, ScanSide::Left, ema));
+        assert_eq!(ema.parts(), [OperandPart::Parameter(0)], "the period");
+        assert_eq!(draft.field(field(OperandPart::Parameter(0))), Some("20"));
+        assert!(draft.set_field(field(OperandPart::Parameter(0)), "30".to_string()));
         assert!(
-            !draft.set_operand_output(0, ScanSide::Left, signal),
-            "unchanged"
+            !draft.set_operand_output(0, ScanSide::Left, 1),
+            "an average has one line"
         );
-        assert!(
-            !draft.set_operand_output(0, ScanSide::Left, 3),
-            "MACD has three lines"
-        );
-        assert_eq!(draft.field(field(OperandPart::Parameter(1))), Some("30"));
         let ScanOperand::Study(operand) = draft.definition().expect("runs").conditions[0].left
         else {
             panic!("a study operand");
         };
-        assert_eq!(operand.output, signal);
-        assert_eq!(operand.parameters[..3], [12, 30, 9].map(ScanNumber::from));
+        assert_eq!(operand.parameters[0], ScanNumber::from(30));
 
         assert!(
-            !draft.set_operand_kind(0, ScanSide::Left, macd),
+            !draft.set_operand_kind(0, ScanSide::Left, ema),
             "the same study"
         );
-        assert!(draft.set_operand_kind(0, ScanSide::Left, OperandKind::Study(ScanStudy::Rsi)));
-        assert_eq!(draft.field(field(OperandPart::Parameter(0))), Some("14"));
+        assert!(draft.set_operand_kind(0, ScanSide::Left, OperandKind::Study(ScanStudy::Sma)));
+        assert_eq!(draft.field(field(OperandPart::Parameter(0))), Some("20"));
         assert_eq!(draft.conditions[0].left.output, 0);
-        assert!(
-            !draft.set_operand_output(0, ScanSide::Right, 1),
-            "SMA has one line"
-        );
         assert!(
             !draft.set_operand_output(0, ScanSide::Upper, 0),
             "a constant has none"
@@ -1985,16 +1928,11 @@ mod tests {
                 .flat_map(|group| group.kinds)
                 .collect::<Vec<_>>()
         };
-        assert!(kinds("  RSI ").contains(&OperandKind::Study(ScanStudy::Rsi)));
-        assert!(kinds("rsi").contains(&OperandKind::Study(ScanStudy::StochasticRsi)));
+        assert!(kinds("  EMA ").contains(&OperandKind::Study(ScanStudy::Ema)));
         assert_eq!(
-            kinds("relative strength"),
-            [OperandKind::Study(ScanStudy::Rsi)],
-            "the chart's full name"
-        );
-        assert_eq!(
-            kinds("supertrend"),
-            [OperandKind::Study(ScanStudy::SuperTrend)]
+            kinds("relative_volume"),
+            [OperandKind::Study(ScanStudy::RelativeVolume)],
+            "the identifier matches in every language"
         );
         assert_eq!(kinds("no such study"), []);
         assert_eq!(operand_groups(ScanSide::Left, "no such study"), []);
@@ -2009,10 +1947,14 @@ mod tests {
             scans.first_operand_match(),
             Some((0, ScanSide::Right, OperandKind::Number))
         );
-        scans.operand_query = "macd".to_string();
+        scans.operand_query = "relative_volume".to_string();
         assert_eq!(
             scans.first_operand_match(),
-            Some((0, ScanSide::Right, OperandKind::Study(ScanStudy::Macd)))
+            Some((
+                0,
+                ScanSide::Right,
+                OperandKind::Study(ScanStudy::RelativeVolume)
+            ))
         );
         scans.toggle_menu(ScanMenu::Timeframe);
         assert_eq!(
@@ -2030,10 +1972,7 @@ mod tests {
             let chart = ChartIndicator::from_identifier(descriptor.identifier);
             assert_eq!(
                 chart.is_some(),
-                !matches!(
-                    descriptor.study,
-                    ScanStudy::HighestHigh | ScanStudy::LowestLow
-                ),
+                matches!(descriptor.study, ScanStudy::Sma | ScanStudy::Ema),
                 "{} shares the chart's identifier",
                 descriptor.identifier
             );
@@ -2061,23 +2000,14 @@ mod tests {
             ..ScanDraft::default()
         };
         assert!(draft.add_condition());
-        assert!(draft.set_operand_kind(
-            1,
-            ScanSide::Left,
-            OperandKind::Study(ScanStudy::Bollinger)
-        ));
-        let lower = ScanStudy::Bollinger
-            .descriptor()
-            .output_index(ScanStudyOutputName::Lower)
-            .expect("Bollinger has a lower band");
-        assert!(draft.set_operand_output(1, ScanSide::Left, lower));
+        assert!(draft.set_operand_kind(1, ScanSide::Left, OperandKind::Study(ScanStudy::Ema)));
         assert!(draft.set_field(
             ScanField::Operand {
                 condition: 1,
                 side: ScanSide::Left,
-                part: OperandPart::Parameter(1),
+                part: OperandPart::Parameter(0),
             },
-            "2.5".to_string(),
+            "50".to_string(),
         ));
         assert!(draft.set_operand_kind(1, ScanSide::Right, OperandKind::Number));
         assert!(draft.set_field(
@@ -2094,14 +2024,13 @@ mod tests {
         let saved = SavedScan::from_state(&scans.saved_states()[0]).expect("saved scan reloads");
         let reopened = ScanDraft::from_saved(&saved);
         assert_eq!(reopened.definition(), draft.definition());
-        assert_eq!(reopened.conditions[1].left.output, lower);
         assert_eq!(
             reopened.field(ScanField::Operand {
                 condition: 1,
                 side: ScanSide::Left,
-                part: OperandPart::Parameter(1),
+                part: OperandPart::Parameter(0),
             }),
-            Some("2.5")
+            Some("50")
         );
         assert_eq!(reopened.name, draft.name);
         assert_eq!(reopened.universe_limit, 200);
@@ -2109,46 +2038,13 @@ mod tests {
 
     #[test]
     fn condition_labels_name_the_measured_study() {
-        let study = |study: ScanStudy, output: ScanStudyOutputName| {
-            let mut operand = ScanStudyOperand::new(study);
-            operand.output = study
-                .descriptor()
-                .output_index(output)
-                .expect("the study draws the line");
-            operand
-        };
         assert_eq!(
-            operand_label(ScanOperand::Study(ScanStudyOperand::new(ScanStudy::Rsi))),
-            "RSI(14)"
+            operand_label(ScanOperand::Study(ScanStudyOperand::new(ScanStudy::Sma))),
+            "SMA(20)"
         );
-        assert_eq!(
-            operand_label(ScanOperand::Study(study(
-                ScanStudy::Macd,
-                ScanStudyOutputName::Histogram
-            ))),
-            "MACD Histogram(12, 26, 9)"
-        );
-        assert_eq!(
-            operand_label(ScanOperand::Study(study(
-                ScanStudy::Macd,
-                ScanStudyOutputName::Macd
-            ))),
-            "MACD(12, 26, 9)",
-            "the MACD line is the study's own name"
-        );
-        let mut bollinger = study(ScanStudy::Bollinger, ScanStudyOutputName::Upper);
-        bollinger.parameters[1] = number(25, 1);
-        assert_eq!(
-            operand_label(ScanOperand::Study(bollinger)),
-            "Bollinger Upper(20, 2.5)"
-        );
-        assert_eq!(
-            operand_label(ScanOperand::Study(ScanStudyOperand::new(
-                ScanStudy::ParabolicSar
-            ))),
-            OperandKind::Study(ScanStudy::ParabolicSar).label(),
-            "a study without parameters"
-        );
+        let mut ema = ScanStudyOperand::new(ScanStudy::Ema);
+        ema.parameters[0] = number(50, 0);
+        assert_eq!(operand_label(ScanOperand::Study(ema)), "EMA(50)");
         assert_eq!(
             operand_label(ScanOperand::Price(ScanPriceField::Close)),
             OperandKind::Price(ScanPriceField::Close).label()
@@ -2243,10 +2139,10 @@ mod tests {
         }
     }
 
-    fn rsi_definition() -> ScanDefinition {
+    fn sma_definition() -> ScanDefinition {
         ScanDefinition {
             conditions: vec![ScanCondition {
-                left: ScanOperand::Study(ScanStudyOperand::new(ScanStudy::Rsi)),
+                left: ScanOperand::Study(ScanStudyOperand::new(ScanStudy::Sma)),
                 comparison: ScanComparison::Below,
                 right: ScanOperand::Number(number(30, 0)),
                 upper: None,
@@ -2262,7 +2158,7 @@ mod tests {
             scan_match("ETH", 300_050, Some(-1.25), Some(21.456)),
             scan_match("SOL", 15_000, None, None),
         ];
-        let definition = rsi_definition();
+        let definition = sma_definition();
         let symbols = |rows: &[ScanResultRow]| {
             rows.iter()
                 .map(|row| row.symbol.clone())

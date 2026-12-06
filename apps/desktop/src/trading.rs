@@ -1192,13 +1192,15 @@ pub enum TicketProtection {
 }
 
 /// One order-ticket instruction. A market order carries no price; a resting order carries
-/// its exact price on the instrument's grid.
+/// its exact price on the instrument's grid (a stop limit's stop price).
 pub struct TicketOrder {
     pub side: aeris_trading::OrderSide,
     pub order_type: aeris_trading::OrderType,
     pub account_key: Option<String>,
     pub quantity: OrderQuantity,
     pub price_units: Option<i64>,
+    /// A stop limit's own limit price; `None` sets its limit at its stop price.
+    pub limit_units: Option<i64>,
     pub protection: TicketProtection,
 }
 
@@ -1257,6 +1259,16 @@ pub fn dispatch_ticket_order(
             return;
         };
         (entry.limit_price, entry.stop_price) = price_fields(order.order_type, price);
+        if let Some(limit_units) = order
+            .limit_units
+            .filter(|_| order.order_type == aeris_trading::OrderType::StopLimit)
+        {
+            let Ok(limit) = aeris_trading::FixedPoint::try_new(limit_units, scale) else {
+                feedback.record_for_pane(pane, Err(tr!(trading::ORDER_PRICE_INVALID).to_string()));
+                return;
+            };
+            entry.limit_price = Some(limit);
+        }
     }
     let at_touch = order.price_units.is_none();
     let Some(request_id) = feedback.begin_request(pane) else {

@@ -5,18 +5,6 @@
 ## 標準搭載スタディの設定
 study_setting_period = 期間
 study_setting_period_description = 計算に使用する入力バーの数です。
-study_setting_deviation = 偏差
-study_setting_deviation_description = バンドに適用する標準偏差の乗数です。
-study_setting_fast_period = 短期期間
-study_setting_fast_period_description = 短期 EMA の期間です。
-study_setting_slow_period = 長期期間
-study_setting_slow_period_description = 長期 EMA の期間です。
-study_setting_signal_period = シグナル期間
-study_setting_signal_period_description = シグナル EMA の期間です。
-study_setting_k_period = %K 期間
-study_setting_k_period_description = 短期オシレーターの参照期間です。
-study_setting_d_period = %D 期間
-study_setting_d_period_description = シグナルラインの平滑化期間です。
 
 ## 市場の参考情報のソース、イベント、統計
 context_source_federal_reserve = 米連邦準備制度理事会（FRB）

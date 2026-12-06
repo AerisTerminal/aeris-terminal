@@ -1391,8 +1391,8 @@ pub(super) trait ToastHost: 'static {
 pub(super) fn tone_icon(tone: ToastTone, theme: &AerisTheme) -> (HugeIcon, ThemeColor) {
     let colors = theme.colors;
     match tone {
-        ToastTone::Buy => (HugeIcon::CheckIcon, colors.buy),
-        ToastTone::Sell => (HugeIcon::CheckIcon, colors.sell),
+        ToastTone::Buy => (HugeIcon::CheckIcon, colors.accent),
+        ToastTone::Sell => (HugeIcon::CheckIcon, colors.danger),
         ToastTone::Warning => (HugeIcon::Info, colors.warning),
         ToastTone::Loss => (HugeIcon::Failure, colors.danger),
         ToastTone::Muted => (HugeIcon::Info, colors.text_secondary),
@@ -1400,7 +1400,7 @@ pub(super) fn tone_icon(tone: ToastTone, theme: &AerisTheme) -> (HugeIcon, Theme
 }
 
 fn toast_radius() -> Pixels {
-    px(f32::from(RadiusToken::Default.logical_pixels()))
+    px(f32::from(RadiusToken::Xl.logical_pixels()))
 }
 
 /// The card every toast is drawn on. Its first child must stay the measured content; the

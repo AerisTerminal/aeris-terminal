@@ -8,7 +8,7 @@ use aeris_charts_engine::{
     AppearanceColor, AxisTextMidpoint, ChartCursor, ChartKey, DrawingKind, DrawingModifiers,
     InputModifiers, PointerInput, WheelSample,
 };
-use aeris_design_system::{ThemeMode, ThemePreset};
+
 use gpui::CursorStyle;
 use std::collections::HashSet;
 
@@ -133,6 +133,39 @@ fn study_output(
         .expect("study output is tracked by Aeris Charts")
 }
 
+/// Installs one runtime study output in its own pane and returns its series identity. The native
+/// catalog has no separate-pane indicator, so panes come from runtime studies.
+fn install_dedicated_pane_study(chart: &mut AerisChartView, study_id: u64) -> u32 {
+    let times: Vec<i64> = chart
+        .engine
+        .data_layer()
+        .series_data(0)
+        .map(|(times, _)| times.iter().map(|second| second * 1_000_000_000).collect())
+        .expect("price data");
+    let values = vec![Some(1.0); times.len()];
+    chart
+        .install_study_output(
+            study_id,
+            0,
+            ChartStudyOutputDescriptor {
+                title: "Study",
+                legend_label: Some("Study"),
+                plot: ChartStudyPlotKind::Line,
+                pane: ChartStudyPaneTarget::Dedicated { group: 1 },
+                scale: ChartStudyScaleTarget::Primary,
+                settings_available: true,
+                threshold_region: None,
+                point_style: ChartStudyPointStyle::Uniform,
+                input_requirements: ChartStudyInputRequirements::NONE,
+            },
+            1,
+            &times,
+            &values,
+        )
+        .expect("the study installs");
+    study_output(chart, study_id, 0).series_id
+}
+
 fn study_series_ids(chart: &AerisChartView, study_id: u64) -> Vec<u32> {
     chart
         .engine
@@ -192,6 +225,84 @@ fn footprint_total_volume(chart: &AerisChartView) -> f64 {
         .iter()
         .map(|bar| bar.total_volume)
         .sum()
+}
+
+#[test]
+fn footprint_presents_the_product_bars_where_the_tape_does_not_reach() {
+    let replay = EmbeddedReplaySource
+        .load_snapshot(LoadEmbeddedReplay { bar_count: 8 })
+        .expect("embedded replay validates");
+    let mut chart = AerisChartView::with_replay(&replay);
+    chart.set_chart_type(ChartType::Footprint);
+    chart
+        .apply_order_flow_trades(
+            "instrument:test",
+            7,
+            OrderFlowAggregation::TimeMicros(60_000_000),
+            0.25,
+            &[order_flow_trade(1, 1_000_000, 2.0)],
+            OrderFlowTapeChange::ReplaceWindow,
+        )
+        .unwrap();
+    let footprint = chart.footprint_series_id().expect("footprint");
+    let history = chart
+        .engine
+        .footprint_history_series(footprint)
+        .expect("the footprint draws placeholder history");
+    assert_eq!(history, chart.product_series.price_bars);
+    // The shown price series is whitespace under a footprint, so the history source must be
+    // the product bars that keep every bar's OHLC.
+    let (times, columns) = chart
+        .engine
+        .data_layer()
+        .series_data(history)
+        .expect("product bars");
+    assert_eq!(times.len(), 8);
+    assert!(
+        columns
+            .iter()
+            .all(|column| column.iter().all(|value| value.is_finite())),
+        "every bar older than the tape has a candle to draw"
+    );
+}
+
+#[test]
+fn live_only_footprint_draws_no_history_bars_and_switches_back() {
+    let replay = EmbeddedReplaySource
+        .load_snapshot(LoadEmbeddedReplay { bar_count: 8 })
+        .expect("embedded replay validates");
+    let mut chart = AerisChartView::with_replay(&replay);
+    chart.set_chart_type(ChartType::Footprint);
+    assert!(chart.set_order_flow_settings(OrderFlowSettings {
+        live_only: true,
+        ..OrderFlowSettings::default()
+    }));
+    chart
+        .apply_order_flow_trades(
+            "instrument:test",
+            7,
+            OrderFlowAggregation::TimeMicros(60_000_000),
+            0.25,
+            &[order_flow_trade(1, 1_000_000, 2.0)],
+            OrderFlowTapeChange::ReplaceWindow,
+        )
+        .unwrap();
+    let footprint = chart.footprint_series_id().expect("footprint");
+    assert_eq!(chart.engine.footprint_history_series(footprint), None);
+
+    assert!(chart.set_order_flow_settings(OrderFlowSettings::default()));
+    let footprint = chart.footprint_series_id().expect("footprint");
+    assert_eq!(
+        chart.engine.footprint_history_series(footprint),
+        Some(chart.product_series.price_bars)
+    );
+
+    assert!(chart.set_order_flow_settings(OrderFlowSettings {
+        live_only: true,
+        ..OrderFlowSettings::default()
+    }));
+    let footprint = chart.footprint_series_id().expect("footprint");
+    assert_eq!(chart.engine.footprint_history_series(footprint), None);
 }
 
 #[test]
@@ -358,6 +469,45 @@ fn a_restarted_tape_in_the_same_session_keeps_older_footprint_bars() {
 }
 
 #[test]
+fn a_footprint_append_rebuilds_the_frame_without_a_host_reset() {
+    let mut chart = AerisChartView::empty();
+    chart.set_chart_type(ChartType::Footprint);
+    let aggregation = OrderFlowAggregation::TimeMicros(60_000_000);
+    let apply = |chart: &mut AerisChartView, trades: &[OrderFlowTrade], change| {
+        chart.apply_order_flow_trades("instrument:test", 7, aggregation, 0.25, trades, change)
+    };
+    let prepare = |chart: &mut AerisChartView| {
+        chart.prepare_frame((800.0, 600.0, 1.0), false, false, |_, _| 8.0, |_, _| 8.0)
+    };
+    apply(
+        &mut chart,
+        &[order_flow_trade(1, 1_000_000, 2.0)],
+        OrderFlowTapeChange::ReplaceWindow,
+    )
+    .unwrap();
+    assert!(prepare(&mut chart).frame_built);
+    assert!(
+        !prepare(&mut chart).frame_built,
+        "an unchanged chart keeps its frame, so its plan can be replayed"
+    );
+
+    apply(
+        &mut chart,
+        &[order_flow_trade(2, 2_000_000, 3.0)],
+        OrderFlowTapeChange::Append,
+    )
+    .unwrap();
+    assert!(
+        !chart.frame.panes.is_empty(),
+        "an append keeps the frame's buffers"
+    );
+    assert!(
+        prepare(&mut chart).frame_built,
+        "the engine invalidates the re-projected footprint itself"
+    );
+}
+
+#[test]
 fn order_flow_settings_and_chart_type_changes_keep_footprint_history() {
     let mut chart = AerisChartView::empty();
     chart.set_chart_type(ChartType::Footprint);
@@ -398,19 +548,14 @@ fn order_flow_settings_and_chart_type_changes_keep_footprint_history() {
 
     let mut settings = chart.order_flow_settings();
     settings.ticks_per_row = 4;
-    settings.display_mode = FootprintDisplayMode::Delta;
-    settings.show_cumulative_delta = true;
-    settings.big_trades = Some(BigTradesSettings::default());
-    assert!(chart.set_order_flow_settings(settings).unwrap());
+    settings.display_mode = FootprintDisplayMode::DeltaProfile;
+    assert!(chart.set_order_flow_settings(settings));
     assert_eq!(chart.footprint_ticks_per_row(), Some(4));
-    assert!(chart.has_order_flow_study(OrderFlowStudy::CumulativeDelta));
-    assert!(chart.drawn_big_trades().is_some());
     assert!((footprint_total_volume(&chart) - 10.0).abs() < f64::EPSILON);
 
-    settings.show_cumulative_delta = false;
-    settings.big_trades = None;
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    // Candles with no tape study still follow the stream, so the footprint returns whole.
+    settings.display_mode = FootprintDisplayMode::BidAskProfile;
+    assert!(chart.set_order_flow_settings(settings));
+    // Candles still follow the stream, so the footprint returns whole.
     chart.set_chart_type(ChartType::Candles);
     assert!(chart.footprint_series_id().is_none());
     let window = [order_flow_trade(4, 122_000_000, 1.0)];
@@ -435,280 +580,6 @@ fn order_flow_settings_and_chart_type_changes_keep_footprint_history() {
             .presentation
             .trade_stream(),
         stream
-    );
-}
-
-#[test]
-fn cumulative_delta_style_converts_the_drawn_cvd_in_place() {
-    let mut chart = AerisChartView::empty();
-    let mut settings = chart.order_flow_settings();
-    settings.show_cumulative_delta = true;
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    let aggregation = OrderFlowAggregation::TimeMicros(60_000_000);
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            &[order_flow_trade(1, 60_000_000, 2.0)],
-            OrderFlowTapeChange::ReplaceWindow,
-        )
-        .unwrap();
-    let cvd = |chart: &AerisChartView| {
-        chart
-            .order_flow_state
-            .as_ref()
-            .and_then(|state| state.study_series(OrderFlowStudy::CumulativeDelta))
-            .and_then(|series| chart.engine.series_kind(series))
-    };
-    // Aeris Charts draws CVD as candles by default.
-    assert_eq!(
-        cvd(&chart),
-        Some(aeris_charts_engine::SeriesKind::Candlestick)
-    );
-
-    settings.cumulative_delta.style = CumulativeDeltaStyle::Line;
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    assert_eq!(cvd(&chart), Some(aeris_charts_engine::SeriesKind::Line));
-
-    settings.cumulative_delta.style = CumulativeDeltaStyle::Candles;
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    assert_eq!(
-        cvd(&chart),
-        Some(aeris_charts_engine::SeriesKind::Candlestick)
-    );
-}
-
-#[test]
-fn order_flow_study_reset_and_colors_restyle_the_drawn_series_in_place() {
-    let mut chart = AerisChartView::empty();
-    let mut settings = chart.order_flow_settings();
-    settings.show_cumulative_delta = true;
-    settings.show_delta_histogram = true;
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            OrderFlowAggregation::TimeMicros(60_000_000),
-            0.25,
-            &[order_flow_trade(1, 60_000_000, 2.0)],
-            OrderFlowTapeChange::ReplaceWindow,
-        )
-        .unwrap();
-    let series = |chart: &AerisChartView, study| {
-        chart
-            .order_flow_state
-            .as_ref()
-            .and_then(|state| state.study_series(study))
-            .expect("study drawn")
-    };
-    let cvd = series(&chart, OrderFlowStudy::CumulativeDelta);
-    let delta = series(&chart, OrderFlowStudy::Delta);
-    assert_eq!(series_entry(&chart, cvd).line_color, None);
-
-    let line = ChartColor::rgb(0x12, 0x34, 0x56);
-    let up = ChartColor::rgba(0x00, 0xff, 0x00, 0x80);
-    settings.cumulative_delta = CumulativeDeltaSettings {
-        reset: CumulativeDeltaReset::Continuous,
-        line_color: Some(line),
-        up_color: Some(up),
-        ..settings.cumulative_delta
-    };
-    settings.delta_histogram = DeltaHistogramSettings {
-        up_color: Some(up),
-        down_color: None,
-    };
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    assert_eq!(series(&chart, OrderFlowStudy::CumulativeDelta), cvd);
-    assert_eq!(series(&chart, OrderFlowStudy::Delta), delta);
-    let entry = series_entry(&chart, cvd);
-    assert_eq!(entry.line_color.as_deref(), Some(line.to_css().as_str()));
-    assert_eq!(entry.up_color.as_deref(), Some(up.to_css().as_str()));
-    assert_eq!(entry.down_color, None);
-
-    let defaults = chart.order_flow_default_colors();
-    assert_eq!(
-        defaults.cumulative_delta_line,
-        chart_color_hex(aeris_charts_engine::DEFAULT_LINE_COLOR)
-    );
-    assert_eq!(chart_color_hex(up), "#00FF0080");
-}
-
-#[test]
-fn order_flow_indicator_legend_rows_offer_settings() {
-    let mut chart = AerisChartView::empty();
-    let mut settings = chart.order_flow_settings();
-    settings.show_cumulative_delta = true;
-    settings.show_delta_histogram = true;
-    settings.order_book_depth = Some(OrderBookDepthSettings::default());
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            OrderFlowAggregation::TimeMicros(60_000_000),
-            0.25,
-            &[order_flow_trade(1, 60_000_000, 2.0)],
-            OrderFlowTapeChange::ReplaceWindow,
-        )
-        .unwrap();
-    let rows = chart.legend_rows();
-    for item in [
-        LegendItem::OrderFlow(OrderFlowStudy::CumulativeDelta),
-        LegendItem::OrderFlow(OrderFlowStudy::Delta),
-        LegendItem::OrderBookDepth,
-    ] {
-        assert!(
-            rows.iter()
-                .any(|row| row.item == item && row.settings_available),
-            "{item:?} offers its settings"
-        );
-    }
-}
-
-#[test]
-fn order_book_settings_restyle_the_drawn_bars_in_place_and_reject_out_of_range_values() {
-    let level = |price, size| ChartDepthLevel {
-        price,
-        size,
-        order_count: None,
-    };
-    let mut chart = AerisChartView::empty();
-    let mut settings = chart.order_flow_settings();
-    settings.order_book_depth = Some(OrderBookDepthSettings::default());
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    chart
-        .apply_order_book_depth(
-            "instrument:test",
-            0.25,
-            vec![level(100.0, 3.0)],
-            vec![level(100.25, 2.0)],
-        )
-        .unwrap();
-    let drawn = |chart: &AerisChartView| {
-        chart
-            .order_book_depth_state
-            .as_ref()
-            .map(|state| (state.stream, state.profile))
-    };
-    let before = drawn(&chart).expect("bars drawn");
-
-    settings.order_book_depth = Some(OrderBookDepthSettings {
-        levels_per_side: 10,
-        max_width: 200,
-        opacity_percent: 80,
-        show_sizes: false,
-        bid_color: Some(ChartColor::rgb(0x11, 0x22, 0x33)),
-        ..OrderBookDepthSettings::default()
-    });
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    assert_eq!(
-        drawn(&chart),
-        Some(before),
-        "the drawn book is restyled in place"
-    );
-    assert!(chart.engine.depth_book(before.0).is_some());
-
-    for invalid in [
-        OrderBookDepthSettings {
-            levels_per_side: 0,
-            ..OrderBookDepthSettings::default()
-        },
-        OrderBookDepthSettings {
-            max_width: 401,
-            ..OrderBookDepthSettings::default()
-        },
-        OrderBookDepthSettings {
-            opacity_percent: 5,
-            ..OrderBookDepthSettings::default()
-        },
-    ] {
-        let mut rejected = settings;
-        rejected.order_book_depth = Some(invalid);
-        assert!(chart.set_order_flow_settings(rejected).is_err());
-    }
-    assert_eq!(chart.order_flow_settings(), settings);
-}
-
-#[test]
-fn order_book_depth_follows_the_indicator_and_its_legend_row() {
-    let level = |price, size| ChartDepthLevel {
-        price,
-        size,
-        order_count: None,
-    };
-    let book = || {
-        (
-            vec![level(100.0, 3.0), level(99.75, 5.0)],
-            vec![level(100.25, 2.0)],
-        )
-    };
-    let drawn = |chart: &AerisChartView| {
-        chart
-            .order_book_depth_state
-            .as_ref()
-            .and_then(|state| chart.engine.depth_book(state.stream))
-            .map(|book| book.ladder(10, 0.0, None).len())
-    };
-    let mut chart = AerisChartView::empty();
-    let (bids, asks) = book();
-    chart
-        .apply_order_book_depth("instrument:test", 0.25, bids, asks)
-        .unwrap();
-    assert_eq!(
-        drawn(&chart),
-        None,
-        "the book is ignored until the indicator is added"
-    );
-
-    let mut settings = chart.order_flow_settings();
-    settings.order_book_depth = Some(OrderBookDepthSettings::default());
-    assert!(chart.set_order_flow_settings(settings).unwrap());
-    let (bids, asks) = book();
-    chart
-        .apply_order_book_depth("instrument:test", 0.25, bids, asks)
-        .unwrap();
-    assert_eq!(drawn(&chart), Some(3));
-    assert!(
-        chart
-            .legend_rows()
-            .iter()
-            .any(|row| row.item == LegendItem::OrderBookDepth && row.visible)
-    );
-
-    // A crossed book is rejected and leaves no stale bars behind.
-    let crossed = chart.apply_order_book_depth(
-        "instrument:test",
-        0.25,
-        vec![level(100.5, 1.0)],
-        vec![level(100.25, 1.0)],
-    );
-    assert!(crossed.is_err());
-    assert_eq!(drawn(&chart), None);
-
-    assert!(chart.set_legend_item_visible(LegendItem::OrderBookDepth, false));
-    assert_eq!(
-        chart
-            .order_flow_settings()
-            .order_book_depth
-            .map(|book| book.visible),
-        Some(false)
-    );
-    let (bids, asks) = book();
-    chart
-        .apply_order_book_depth("instrument:test", 0.25, bids, asks)
-        .unwrap();
-    assert_eq!(drawn(&chart), None, "a hidden indicator draws nothing");
-
-    assert!(chart.remove_legend_indicator(LegendItem::OrderBookDepth));
-    assert_eq!(chart.order_flow_settings().order_book_depth, None);
-    assert!(
-        !chart
-            .legend_rows()
-            .iter()
-            .any(|row| row.item == LegendItem::OrderBookDepth)
     );
 }
 
@@ -872,123 +743,6 @@ fn order_flow_tape_apply_100k_measurement() {
     println!("10 single-print revision appends: {:?}", start.elapsed());
 }
 
-fn enable_cvd_and_delta(
-    chart: &mut AerisChartView,
-    aggregation: OrderFlowAggregation,
-    trades: &[OrderFlowTrade],
-) -> u32 {
-    let mut settings = chart.order_flow_settings();
-    settings.show_cumulative_delta = true;
-    settings.show_delta_histogram = true;
-    assert!(
-        chart
-            .set_order_flow_settings(settings)
-            .expect("settings apply")
-    );
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            trades,
-            OrderFlowTapeChange::ReplaceWindow,
-        )
-        .expect("selected studies are added");
-    chart
-        .footprint_series_id()
-        .expect("reconfigured footprint series")
-}
-
-#[test]
-fn cvd_and_delta_run_on_every_primary_chart_presentation() {
-    let mut chart = AerisChartView::empty();
-    let aggregation = OrderFlowAggregation::TimeMicros(60_000_000);
-    let mut trades = vec![
-        order_flow_trade(1, 1_000_000, 2.0),
-        order_flow_trade(2, 2_000_000, 3.0),
-    ];
-    let mut settings = chart.order_flow_settings();
-    settings.show_cumulative_delta = true;
-    settings.show_delta_histogram = true;
-    assert!(
-        chart
-            .set_order_flow_settings(settings)
-            .expect("settings apply")
-    );
-
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            &trades,
-            OrderFlowTapeChange::ReplaceWindow,
-        )
-        .expect("candlestick chart accepts order-flow studies");
-    assert!(chart.footprint_series_id().is_none());
-    assert!(chart.has_order_flow_study(OrderFlowStudy::CumulativeDelta));
-    assert!(chart.has_order_flow_study(OrderFlowStudy::Delta));
-    assert_eq!(series_entry(&chart, 0).render_before_time, None);
-    assert!(chart.order_flow_state.is_some());
-
-    chart.set_chart_type(ChartType::Line);
-    assert!(
-        chart.order_flow_state.is_some(),
-        "switching between ordinary price presentations preserves the shared stream"
-    );
-    assert!(chart.has_order_flow_study(OrderFlowStudy::CumulativeDelta));
-    assert!(chart.has_order_flow_study(OrderFlowStudy::Delta));
-    trades.push(order_flow_trade(3, 3_000_000, 5.0));
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            &trades[2..],
-            OrderFlowTapeChange::Append,
-        )
-        .expect("line chart advances order-flow studies");
-
-    chart.set_chart_type(ChartType::Footprint);
-    assert!(
-        chart.footprint_series_id().is_some(),
-        "the footprint joins the existing stream"
-    );
-    assert!(chart.has_footprint_bars());
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            &[],
-            OrderFlowTapeChange::Append,
-        )
-        .expect("footprint advances on the shared presentation");
-    assert!(chart.has_order_flow_study(OrderFlowStudy::CumulativeDelta));
-    assert!(chart.has_order_flow_study(OrderFlowStudy::Delta));
-
-    chart.set_chart_type(ChartType::Bars);
-    assert!(chart.order_flow_state.is_some());
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            &[],
-            OrderFlowTapeChange::Append,
-        )
-        .expect("bars keep only the study panes");
-    assert!(chart.footprint_series_id().is_none());
-    assert!(chart.has_order_flow_study(OrderFlowStudy::CumulativeDelta));
-    assert!(chart.has_order_flow_study(OrderFlowStudy::Delta));
-    assert_eq!(series_entry(&chart, 0).render_before_time, None);
-}
-
 #[test]
 fn footprint_keeps_bars_after_runtime_prefix_eviction_and_across_a_gap() {
     let mut chart = AerisChartView::empty();
@@ -1137,159 +891,6 @@ fn footprint_rebuilds_rows_when_refreshed_metadata_corrects_the_tick_size() {
     assert_eq!(bars[0].levels.len(), 2);
 }
 
-fn apply_two_print_tape(chart: &mut AerisChartView) {
-    let trades = [
-        order_flow_trade(1, 1_000_000, 2.0),
-        order_flow_trade(2, 2_000_000, 3.0),
-    ];
-    let aggregation = OrderFlowAggregation::TimeMicros(60_000_000);
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            &trades,
-            OrderFlowTapeChange::ReplaceWindow,
-        )
-        .expect("tape applies");
-}
-
-fn candle_chart_with_big_trades(
-    big_trades: BigTradesSettings,
-) -> (AerisChartView, aeris_charts_engine::NativePrimitiveId) {
-    let mut chart = AerisChartView::empty();
-    let mut settings = chart.order_flow_settings();
-    settings.big_trades = Some(big_trades);
-    assert!(
-        chart
-            .set_order_flow_settings(settings)
-            .expect("settings apply")
-    );
-    apply_two_print_tape(&mut chart);
-    let id = chart.drawn_big_trades().expect("big trades over candles");
-    (chart, id)
-}
-
-#[test]
-fn big_trades_follow_durable_settings_on_every_price_presentation() {
-    let mut chart = AerisChartView::empty();
-    apply_two_print_tape(&mut chart);
-    assert!(
-        chart.order_flow_state.is_none(),
-        "a candle chart requests no tape before big trades are added"
-    );
-
-    let (mut chart, id) = candle_chart_with_big_trades(BigTradesSettings {
-        size: BigTradesSize::Large,
-        ..BigTradesSettings::default()
-    });
-    assert!(chart.has_indicators());
-    assert!(chart.footprint_series_id().is_none());
-    let colors = AerisTheme::dark().colors;
-    let options = chart.engine.big_trades_options(id).expect("options");
-    assert_eq!(options.buy_color, colors.buy_bubble.css_rgba());
-    assert_eq!(options.sell_color, colors.sell_bubble.css_rgba());
-    assert_eq!(options.buy_border_color, colors.bullish.css_rgba());
-    assert_eq!(options.sell_border_color, colors.bearish.css_rgba());
-    let row = chart
-        .legend_rows()
-        .into_iter()
-        .find(|row| row.item == LegendItem::BigTrades)
-        .expect("big trades legend row");
-    assert_eq!(row.title, "Big Trades");
-    assert!(row.visible && row.settings_available);
-
-    // The footprint rebuild keeps the bubbles over the shared product price series.
-    chart.set_chart_type(ChartType::Footprint);
-    apply_two_print_tape(&mut chart);
-    assert!(chart.footprint_series_id().is_some());
-    let id = chart
-        .drawn_big_trades()
-        .expect("big trades over the footprint");
-    assert_eq!(
-        chart.engine.big_trades_options(id).expect("options").size,
-        BigTradesSize::Large
-    );
-
-    assert!(chart.remove_legend_indicator(LegendItem::BigTrades));
-    assert_eq!(chart.order_flow_settings().big_trades, None);
-    assert!(
-        !chart
-            .legend_rows()
-            .iter()
-            .any(|row| row.item == LegendItem::BigTrades)
-    );
-    apply_two_print_tape(&mut chart);
-    assert_eq!(chart.drawn_big_trades(), None);
-    assert!(!chart.has_indicators());
-}
-
-#[test]
-fn big_trades_settings_restyle_the_drawn_indicator_in_place() {
-    let (mut chart, id) = candle_chart_with_big_trades(BigTradesSettings::default());
-    assert!(chart.set_legend_item_visible(LegendItem::BigTrades, false));
-    assert!(
-        !chart
-            .order_flow_settings()
-            .big_trades
-            .expect("added")
-            .visible
-    );
-    assert_eq!(chart.drawn_big_trades(), Some(id));
-    assert!(
-        !chart
-            .engine
-            .big_trades_options(id)
-            .expect("options")
-            .visible
-    );
-    let mut settings = chart.order_flow_settings();
-    settings.big_trades = Some(BigTradesSettings {
-        filter: BigTradesFilter::Fixed {
-            minimum_volume: 2.0,
-        },
-        size: BigTradesSize::Large,
-        show_volume: false,
-        visible: true,
-    });
-    assert!(chart.set_order_flow_settings(settings).expect("restyle"));
-    assert_eq!(chart.drawn_big_trades(), Some(id));
-    let options = chart.engine.big_trades_options(id).expect("options");
-    assert_eq!(options.size, BigTradesSize::Large);
-    assert!(!options.show_volume && options.visible);
-    assert_eq!(chart.big_trades_threshold(), Some(2.0));
-    assert_eq!(
-        chart
-            .engine
-            .big_trades_snapshot(id)
-            .expect("snapshot")
-            .bubbles
-            .len(),
-        2
-    );
-    let mut invalid = settings;
-    invalid.big_trades = Some(BigTradesSettings {
-        filter: BigTradesFilter::Fixed {
-            minimum_volume: 0.0,
-        },
-        ..BigTradesSettings::default()
-    });
-    assert!(chart.set_order_flow_settings(invalid).is_err());
-    assert_eq!(chart.order_flow_settings(), settings);
-
-    chart.set_theme(AerisTheme::light());
-    assert_eq!(chart.drawn_big_trades(), Some(id));
-    assert_eq!(
-        chart
-            .engine
-            .big_trades_options(id)
-            .expect("options")
-            .buy_color,
-        AerisTheme::light().colors.buy_bubble.css_rgba()
-    );
-}
-
 #[test]
 #[ignore = "manual release-mode order-flow burst frame measurement"]
 fn measured_order_flow_burst_frame_work_stays_inside_one_frame() {
@@ -1369,7 +970,7 @@ fn assert_platform_chart_theme(chart: &AerisChartView, platform: &AerisTheme) {
     let mut reference = ChartEngine::new(1.0, 1.0, 1.0);
     reference.set_theme(chart_theme(platform.mode));
     let expected = reference.options.get();
-    let palette = PresetPalette::for_platform(platform);
+    let palette = PlatformPalette::for_platform(platform);
     let defaults = palette.defaults();
     let layout = palette.layout_patch();
     let options = chart.engine.options.get();
@@ -2319,11 +1920,7 @@ fn aeris_charts_theme_owns_chart_cosmetics_and_series_defaults() {
 
 #[test]
 fn chart_legend_text_colors_project_platform_chrome() {
-    for platform in [
-        AerisTheme::light(),
-        AerisTheme::dark(),
-        AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Light),
-    ] {
+    for platform in [AerisTheme::light(), AerisTheme::dark()] {
         let palette = legend_palette(&platform);
         let colors = platform.colors;
         assert_eq!(palette.text, gpui_theme_color(colors.text_default));
@@ -2463,117 +2060,6 @@ fn indicator_clusters_never_carry_the_candle_close_countdown() {
 }
 
 #[test]
-fn every_builtin_indicator_is_created_restored_and_persisted_by_identifier() {
-    for builtin in BuiltinIndicator::ALL {
-        let indicator = ChartIndicator::Builtin(builtin);
-        assert_eq!(
-            ChartIndicator::from_identifier(indicator.identifier()),
-            Some(indicator),
-            "{builtin:?} identifier must round-trip"
-        );
-        let mut chart = interactive_chart();
-        let ids = chart
-            .add_indicator(indicator)
-            .unwrap_or_else(|error| panic!("{builtin:?} is rejected: {error}"));
-        assert!(!ids.is_empty(), "{builtin:?} creates no outputs");
-        let states = chart.indicator_states();
-        assert_eq!(
-            states
-                .iter()
-                .map(|state| state.indicator)
-                .collect::<Vec<_>>(),
-            vec![indicator],
-            "{builtin:?} must be reported as itself"
-        );
-
-        let mut restored = interactive_chart();
-        let hidden = ChartIndicatorState {
-            visible: false,
-            ..states[0].clone()
-        };
-        restored
-            .restore_indicator_states(std::slice::from_ref(&hidden))
-            .unwrap_or_else(|error| panic!("{builtin:?} does not restore: {error}"));
-        assert_eq!(restored.indicator_states(), vec![hidden]);
-    }
-    assert_eq!(ChartIndicator::from_identifier("not_an_indicator"), None);
-    for retired in [
-        "ema_ribbon",
-        "market_structure",
-        "fair_value_gaps",
-        "order_blocks",
-    ] {
-        assert_eq!(ChartIndicator::from_identifier(retired), None, "{retired}");
-    }
-}
-
-#[test]
-fn depth_heatmap_records_book_history_and_follows_the_touch() {
-    let mut chart = interactive_chart();
-    let book = |mid: f64, size: f64| {
-        (
-            vec![ChartDepthLevel {
-                price: mid - 0.5,
-                size,
-                order_count: None,
-            }],
-            vec![ChartDepthLevel {
-                price: mid + 0.5,
-                size: size + 2.0,
-                order_count: None,
-            }],
-        )
-    };
-    let (bids, asks) = book(100.0, 4.0);
-    chart
-        .apply_depth_heatmap("BTC", 0.5, 1_000_000, bids.clone(), asks.clone())
-        .expect("an absent heatmap ignores the book");
-    assert_eq!(chart.depth_heatmap_window(), None);
-
-    assert!(
-        chart
-            .set_order_flow_settings(OrderFlowSettings {
-                depth_heatmap: Some(DepthHeatmapSettings::default()),
-                ..chart.order_flow_settings()
-            })
-            .expect("valid settings")
-    );
-    chart
-        .apply_depth_heatmap("BTC", 0.5, 1_000_000, bids, asks)
-        .expect("book recorded");
-    assert_eq!(chart.depth_heatmap_window(), Some((200, 6.0)));
-    assert!(
-        chart
-            .legend_rows()
-            .iter()
-            .any(|row| row.item == LegendItem::DepthHeatmap && !row.settings_available)
-    );
-
-    // A small drift and a backwards clock keep the window; a size twice the scale rebuilds it.
-    let (bids, asks) = book(110.0, 4.0);
-    chart
-        .apply_depth_heatmap("BTC", 0.5, 500_000, bids, asks)
-        .expect("held timestamp");
-    assert_eq!(chart.depth_heatmap_window(), Some((200, 6.0)));
-    let (bids, asks) = book(110.0, 20.0);
-    chart
-        .apply_depth_heatmap("BTC", 0.5, 2_000_000, bids, asks)
-        .expect("larger book");
-    assert_eq!(chart.depth_heatmap_window(), Some((220, 22.0)));
-    let (bids, asks) = book(500.0, 20.0);
-    chart
-        .apply_depth_heatmap("BTC", 0.5, 3_000_000, bids, asks)
-        .expect("moved touch");
-    assert_eq!(chart.depth_heatmap_window(), Some((1_000, 22.0)));
-
-    assert!(chart.set_legend_item_visible(LegendItem::DepthHeatmap, false));
-    assert_eq!(chart.depth_heatmap_window(), None);
-    assert!(chart.remove_legend_indicator(LegendItem::DepthHeatmap));
-    assert_eq!(chart.order_flow_settings().depth_heatmap, None);
-    assert!(!chart.has_indicators());
-}
-
-#[test]
 fn price_axis_menu_controls_aeris_charts_series_chrome_and_scale() {
     let mut chart = interactive_chart();
     let sma = chart
@@ -2655,8 +2141,8 @@ fn price_axis_menu_controls_aeris_charts_series_chrome_and_scale() {
     );
 
     let bands = chart
-        .add_indicator(ChartIndicator::Bollinger)
-        .expect("Bollinger Bands are available after selecting an explicit precision");
+        .add_indicator(ChartIndicator::Ema)
+        .expect("an EMA is available after selecting an explicit precision");
     assert!(
         bands
             .iter()
@@ -2724,11 +2210,10 @@ fn indicator_label_preference_applies_to_every_indicator_and_later_additions() {
     let sma = chart
         .add_indicator(ChartIndicator::Sma)
         .expect("sma is available");
-    let rsi = chart
-        .add_indicator(ChartIndicator::Rsi)
-        .expect("rsi is available");
-    assert_ne!(series_entry(&chart, rsi[0]).pane_index, 0);
-    for id in sma.iter().chain(rsi.iter()).copied() {
+    let ema = chart
+        .add_indicator(ChartIndicator::Ema)
+        .expect("ema is available");
+    for id in sma.iter().chain(ema.iter()).copied() {
         let series = series_entry(&chart, id);
         assert!(!series.last_value_visible, "labels stayed on {id}");
         assert!(!series.title_visible, "title stayed on {id}");
@@ -2743,7 +2228,7 @@ fn indicator_label_preference_applies_to_every_indicator_and_later_additions() {
         false,
         PriceAxisMenuAction::ToggleIndicatorNameLabels
     ));
-    for id in sma.iter().chain(rsi.iter()).copied() {
+    for id in sma.iter().chain(ema.iter()).copied() {
         let series = series_entry(&chart, id);
         assert!(!series.last_value_visible);
         assert!(series.title_visible);
@@ -2753,7 +2238,7 @@ fn indicator_label_preference_applies_to_every_indicator_and_later_additions() {
         false,
         PriceAxisMenuAction::ToggleIndicatorValueLabels
     ));
-    for id in sma.iter().chain(rsi.iter()).copied() {
+    for id in sma.iter().chain(ema.iter()).copied() {
         let series = series_entry(&chart, id);
         assert!(series.last_value_visible);
         assert!(series.title_visible);
@@ -2820,20 +2305,9 @@ fn indicator_price_line_preference_applies_to_every_plot() {
     let ema_slow = chart
         .add_indicator(ChartIndicator::Ema)
         .expect("second ema is available");
-    let macd = chart
-        .add_indicator(ChartIndicator::Macd)
-        .expect("macd is available");
     assert_eq!(ema_fast.len(), 1);
     assert_eq!(ema_slow.len(), 1);
-    assert_eq!(macd.len(), 3);
-    let macd_pane = series_entry(&chart, macd[0]).pane_index;
-    assert_ne!(macd_pane, 0);
-    let indicator_ids: Vec<u32> = ema_fast
-        .iter()
-        .chain(ema_slow.iter())
-        .chain(macd.iter())
-        .copied()
-        .collect();
+    let indicator_ids: Vec<u32> = ema_fast.iter().chain(ema_slow.iter()).copied().collect();
     assert!(!chart.indicator_price_lines_visible());
     for id in &indicator_ids {
         assert!(
@@ -2865,23 +2339,12 @@ fn indicator_price_line_preference_applies_to_every_plot() {
     for id in &indicator_ids {
         assert!(
             series_entry(&chart, *id).price_line_visible,
-            "overlay or oscillator plot {id} followed the symbol price line"
+            "overlay plot {id} followed the symbol price line"
         );
     }
 
-    assert!(chart.apply_price_axis_menu_action(
-        macd_pane,
-        false,
-        PriceAxisMenuAction::TogglePriceLine
-    ));
+    assert!(chart.apply_price_axis_menu_action(0, false, PriceAxisMenuAction::TogglePriceLine));
     assert!(series_entry(&chart, 0).price_line_visible);
-    for id in &macd {
-        assert!(
-            series_entry(&chart, *id).price_line_visible,
-            "macd plot {id} followed the symbol price line"
-        );
-    }
-
     assert!(chart.apply_price_axis_menu_action(
         0,
         false,
@@ -2956,9 +2419,9 @@ fn aeris_charts_theme_switch_is_atomic_for_data_viewport_drawings_and_indicators
     let volume = chart
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is available");
-    let vwap = chart
-        .add_indicator(ChartIndicator::Vwap)
-        .expect("vwap is available");
+    let sma = chart
+        .add_indicator(ChartIndicator::Sma)
+        .expect("sma is available");
     assert!(
         chart
             .engine
@@ -3025,9 +2488,9 @@ fn aeris_charts_theme_switch_is_atomic_for_data_viewport_drawings_and_indicators
     assert_eq!(
         chart
             .engine
-            .indicator_info(vwap[0])
+            .indicator_info(sma[0])
             .map(|info| info.kind.into_owned()),
-        Some("vwap".to_owned())
+        Some("sma".to_owned())
     );
 }
 
@@ -3259,20 +2722,10 @@ fn fixed_time_chart_projects_future_axis_times_without_synthetic_bars() {
 }
 
 #[test]
-fn indicator_catalog_maps_to_aeris_charts_with_legacy_defaults() {
+fn indicator_catalog_maps_to_aeris_charts_defaults() {
     let cases = [
         (ChartIndicator::Sma, 1, "sma", "SMA 20"),
         (ChartIndicator::Ema, 1, "ema", "EMA 20"),
-        (ChartIndicator::Bollinger, 3, "bollinger", "Bollinger 20 2"),
-        (ChartIndicator::Rsi, 1, "rsi", "RSI 14"),
-        (ChartIndicator::Macd, 3, "macd", "MACD 12 26 9"),
-        (
-            ChartIndicator::Stochastic,
-            2,
-            "stochastic",
-            "Stochastic 14 3",
-        ),
-        (ChartIndicator::Atr, 1, "atr", "ATR 14"),
     ];
 
     for (indicator, output_count, kind, title) in cases {
@@ -3299,9 +2752,7 @@ fn indicator_catalog_maps_to_aeris_charts_with_legacy_defaults() {
 #[test]
 fn legend_pane_layout_tracks_the_plot_width_so_legends_stay_off_the_price_axis() {
     let mut chart = interactive_chart();
-    chart
-        .add_indicator(ChartIndicator::Macd)
-        .expect("MACD binds to Aeris Charts");
+    install_dedicated_pane_study(&mut chart, 11);
     for width in [1280.0_f32, 420.0] {
         chart.engine.css_width = f64::from(width);
         chart.engine.css_height = 720.0;
@@ -3312,7 +2763,7 @@ fn legend_pane_layout_tracks_the_plot_width_so_legends_stay_off_the_price_axis()
         let plot_width = chart.engine.pane_w.to_f32().expect("plot width");
         assert!(
             chart.legend_panes.len() > 1,
-            "MACD adds its own pane at {width}"
+            "a study adds its own pane at {width}"
         );
         for pane in &chart.legend_panes {
             assert!(
@@ -3330,12 +2781,10 @@ fn legend_pane_layout_tracks_the_plot_width_so_legends_stay_off_the_price_axis()
 #[test]
 fn chart_legends_group_outputs_and_follow_native_indicator_panes() {
     let mut chart = interactive_chart();
-    let bollinger = chart
-        .add_indicator(ChartIndicator::Bollinger)
-        .expect("Bollinger is created");
-    let macd = chart
-        .add_indicator(ChartIndicator::Macd)
-        .expect("MACD is created");
+    let sma = chart
+        .add_indicator(ChartIndicator::Sma)
+        .expect("SMA is created");
+    let study_series = install_dedicated_pane_study(&mut chart, 11);
     chart
         .engine
         .recompute_layout_with_measure(true, |_, _| 48.0, |_, _| 48.0);
@@ -3358,19 +2807,16 @@ fn chart_legends_group_outputs_and_follow_native_indicator_panes() {
     );
     assert_eq!(
         rows.iter()
-            .filter(|row| row.item == LegendItem::Indicator(bollinger[0]))
+            .filter(|row| row.item == LegendItem::Indicator(sma[0]))
             .count(),
         1
     );
-    let macd_row = rows
+    let study_row = rows
         .iter()
-        .find(|row| row.item == LegendItem::Indicator(macd[0]))
-        .expect("grouped MACD legend");
-    assert!(macd_row.pane > 0);
-    let macd_values = legend_text(macd_row);
-    assert!(macd_values.contains("MACD"));
-    assert!(macd_values.contains("Signal"));
-    assert!(macd_values.contains("Histogram"));
+        .find(|row| matches!(row.item, LegendItem::Study { series_id, .. } if series_id == study_series))
+        .expect("study legend row");
+    assert!(study_row.pane > 0);
+    assert!(legend_text(study_row).contains("Study"));
 }
 
 #[test]
@@ -3660,8 +3106,8 @@ fn persisted_light_aeris_charts_market_defaults_stay_unpinned_on_a_dark_chart() 
 
     // The dark chart paints its own palette's pair; wicks and frames follow the body.
     let dark_defaults = dark.theme_defaults();
-    assert_eq!(dark_defaults.bullish.to_ascii_lowercase(), "#0b9981");
-    assert_eq!(dark_defaults.bearish.to_ascii_lowercase(), "#f23645");
+    assert_eq!(dark_defaults.bullish.to_ascii_lowercase(), "#55b891");
+    assert_eq!(dark_defaults.bearish.to_ascii_lowercase(), "#b95d6f");
     let series = series_entry(&dark, 0);
     assert_eq!(
         series.up_color.as_deref(),
@@ -3704,18 +3150,18 @@ fn the_default_theme_and_volume_paint_the_current_market_pair() {
             initial.theme_defaults().bullish.to_ascii_lowercase(),
             initial.theme_defaults().bearish.to_ascii_lowercase()
         ),
-        ("#0b9981".to_string(), "#f23645".to_string()),
+        ("#55b891".to_string(), "#b95d6f".to_string()),
         "the default Aeris dark theme paints its own chart pair"
     );
     let light_volume = light.volume_default_colors();
     assert_eq!(
         (light_volume.up.as_str(), light_volume.down.as_str()),
-        ("#0B998180", "#F2364580")
+        ("#55B89180", "#B95D6F80")
     );
     let dark_volume = dark.volume_default_colors();
     assert_eq!(
         (dark_volume.up.as_str(), dark_volume.down.as_str()),
-        ("#0B998180", "#F2364580")
+        ("#55B89180", "#B95D6F80")
     );
     assert_eq!(initial.volume_default_colors(), dark_volume);
     let unset = VolumeSettings::default();
@@ -3794,8 +3240,8 @@ fn custom_market_and_crosshair_colors_stay_pinned_across_theme_switches() {
 fn custom_canvas_background_adapts_overlay_theme_and_theme_following_chart_colors() {
     let dark = AerisTheme::dark();
     let light = AerisTheme::light();
-    let light_defaults = PresetPalette::for_platform(&light).defaults().clone();
-    let dark_defaults = PresetPalette::for_platform(&dark).defaults().clone();
+    let light_defaults = PlatformPalette::for_platform(&light).defaults().clone();
+    let dark_defaults = PlatformPalette::for_platform(&dark).defaults().clone();
 
     // Dark platform with a light custom chart canvas: legends, toggle, trade bar, and
     // theme-following canvas text/grid/crosshair adapt to Light contrast.
@@ -3816,7 +3262,7 @@ fn custom_canvas_background_adapts_overlay_theme_and_theme_following_chart_color
     );
     assert_eq!(
         legend::legend_palette(&chart.canvas_overlay_theme()).surface,
-        gpui_theme_color(light.colors.surface)
+        gpui_theme_color(light.colors.surface_primary)
     );
 
     // Resetting appearance returns on-canvas chrome to the dark platform theme.
@@ -3862,8 +3308,8 @@ fn legend_values_follow_volume_direction_and_indicator_series_colors() {
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is created");
     let bands = chart
-        .add_indicator(ChartIndicator::Bollinger)
-        .expect("Bollinger Bands are created");
+        .add_indicator(ChartIndicator::Ema)
+        .expect("EMA is created");
     let rows = chart.legend_rows();
     let asset = rows
         .iter()
@@ -3898,14 +3344,11 @@ fn legend_values_follow_volume_direction_and_indicator_series_colors() {
     let bands_row = rows
         .iter()
         .find(|row| row.item == LegendItem::Indicator(bands[0]))
-        .expect("Bollinger Bands legend");
-    assert_eq!(bands_row.title, "Bollinger 20 2");
+        .expect("EMA legend");
+    assert_eq!(bands_row.title, "EMA 20");
     assert_eq!(bands_row.values.len(), bands.len());
     for (value, id) in bands_row.values.iter().zip(bands) {
-        assert!(
-            value.color.is_some(),
-            "every band value reads in a line color"
-        );
+        assert!(value.color.is_some(), "every value reads in a line color");
         if let Some(line_color) = &series_entry(&chart, id).line_color {
             assert_eq!(value.color.as_ref(), Some(line_color));
         }
@@ -4016,9 +3459,7 @@ fn collapsing_the_indicator_legend_folds_only_price_pane_rows_behind_its_toggle(
     let ema = chart
         .add_indicator(ChartIndicator::Ema)
         .expect("EMA is created");
-    let macd = chart
-        .add_indicator(ChartIndicator::Macd)
-        .expect("MACD is created");
+    let study_series = install_dedicated_pane_study(&mut chart, 11);
     chart
         .engine
         .recompute_layout_with_measure(true, |_, _| 48.0, |_, _| 48.0);
@@ -4048,7 +3489,9 @@ fn collapsing_the_indicator_legend_folds_only_price_pane_rows_behind_its_toggle(
     assert!(shown.contains(&LegendItem::Asset), "the symbol row stays");
     assert!(!shown.contains(&LegendItem::Indicator(ema[0])));
     assert!(
-        shown.contains(&LegendItem::Indicator(macd[0])),
+        shown.iter().any(
+            |item| matches!(item, LegendItem::Study { series_id, .. } if *series_id == study_series)
+        ),
         "a separate pane keeps its only label"
     );
     assert!(
@@ -4385,10 +3828,8 @@ fn a_resized_volume_pane_keeps_its_height_on_a_rebuilt_chart() {
 fn pane_content_identifiers_round_trip() {
     for content in [
         ChartPaneContent::Volume,
-        ChartPaneContent::CumulativeDelta,
-        ChartPaneContent::Delta,
         ChartPaneContent::Indicator {
-            indicator: ChartIndicator::Rsi,
+            indicator: ChartIndicator::Ema,
             occurrence: 1,
         },
         ChartPaneContent::Study(7),
@@ -4403,6 +3844,11 @@ fn pane_content_identifiers_round_trip() {
         None
     );
     assert_eq!(ChartPaneContent::from_identifier("study.x"), None);
+    assert_eq!(
+        ChartPaneContent::from_identifier("order_flow.cumulative_delta"),
+        None,
+        "a retired pane content restores as nothing"
+    );
     assert_eq!(ChartPaneContent::from_identifier(""), None);
 }
 
@@ -4437,11 +3883,11 @@ fn native_indicator_hover_selection_and_delete_reach_aeris_charts() {
 }
 
 #[test]
-fn grouped_indicator_delete_removes_every_native_output() {
+fn grouped_indicator_delete_removes_every_volume_output() {
     let mut chart = interactive_chart();
     let outputs = chart
-        .add_indicator(ChartIndicator::Macd)
-        .expect("MACD is created");
+        .add_indicator(ChartIndicator::Volume)
+        .expect("volume is created");
     chart.engine.set_selected_series(Some(outputs[1]));
 
     assert_eq!(chart.remove_selection(), SelectionRemoval::Removed);
@@ -4463,15 +3909,15 @@ fn clear_indicators_removes_every_native_output_including_volume() {
     let volume = chart
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is shown");
-    let macd = chart
-        .add_indicator(ChartIndicator::Macd)
-        .expect("MACD is created");
+    let sma = chart
+        .add_indicator(ChartIndicator::Sma)
+        .expect("SMA is created");
     assert!(chart.has_indicators());
 
     assert!(chart.clear_indicators());
     assert!(!chart.has_indicators());
     assert_eq!(chart.volume_settings(), None);
-    for output in volume.into_iter().chain(macd) {
+    for output in volume.into_iter().chain(sma) {
         assert!(
             chart
                 .engine
@@ -4532,7 +3978,7 @@ fn product_series_are_protected_and_volume_remains_reusable() {
 }
 
 #[test]
-fn replay_volume_drives_histogram_and_vwap_with_real_weights() {
+fn replay_volume_drives_the_histogram_with_real_weights() {
     let replay = EmbeddedReplaySource
         .load_snapshot(LoadEmbeddedReplay { bar_count: 16 })
         .expect("embedded replay validates");
@@ -4571,25 +4017,6 @@ fn replay_volume_drives_histogram_and_vwap_with_real_weights() {
         .expect("volume columns");
     assert_eq!(columns[3], expected_volume);
     assert!(series_entry(&chart, volume[0]).visible);
-
-    let vwap = chart
-        .add_indicator(ChartIndicator::Vwap)
-        .expect("volume-weighted average");
-    assert_eq!(vwap.len(), 1);
-    assert_eq!(
-        chart
-            .engine
-            .indicator_info(vwap[0])
-            .map(|info| info.kind.into_owned()),
-        Some("vwap".to_owned())
-    );
-    let (_, vwap_columns) = chart
-        .engine
-        .data_layer()
-        .series_data(vwap[0])
-        .expect("vwap output data");
-    assert_eq!(vwap_columns[3].len(), replay.bars().len());
-    assert!(vwap_columns[3].iter().all(|value| value.is_finite()));
 }
 
 #[test]
@@ -5223,29 +4650,18 @@ fn study_outputs_share_declared_dedicated_pane_with_independent_plot_and_scale_k
 }
 
 #[test]
-fn indicator_metadata_matches_the_legacy_picker_copy() {
-    assert_eq!(ChartIndicator::ALL.len(), 11);
-    assert_eq!(ChartIndicator::from_identifier("wma"), None);
-    assert_eq!(ChartIndicator::from_identifier("dema"), None);
+fn indicator_metadata_matches_the_picker_copy() {
+    assert_eq!(ChartIndicator::ALL.len(), 5);
+    assert_eq!(ChartIndicator::from_identifier("rsi"), None);
+    assert_eq!(ChartIndicator::from_identifier("macd"), None);
     assert_eq!(ChartIndicator::Volume.label(), "Volume");
     assert_eq!(
         ChartIndicator::VolumeProfile.label(),
         "Volume Profile (Visible Range)"
     );
-    assert_eq!(ChartIndicator::Vwap.parameters(), "Session anchored");
     assert_eq!(ChartIndicator::Sma.label(), "Simple Moving Average");
     assert_eq!(ChartIndicator::Ema.label(), "Exponential Moving Average");
     assert_eq!(ChartIndicator::Sma.parameters(), "Period 20");
-    assert_eq!(
-        ChartIndicator::Bollinger.parameters(),
-        "Period 20 · Deviation 2"
-    );
-    assert_eq!(
-        ChartIndicator::Macd.parameters(),
-        "Fast 12 · Slow 26 · Signal 9"
-    );
-    assert_eq!(ChartIndicator::Stochastic.parameters(), "%K 14 · %D 3");
-    assert_eq!(ChartIndicator::Atr.parameters(), "Period 14");
     assert_eq!(ChartType::Tpo.label(), "TPO (market profile)");
     assert_eq!(
         ChartIndicator::SessionVolumeProfile.label(),
@@ -5405,9 +4821,7 @@ fn icon_stamps_place_the_chosen_registered_stamp() {
 #[test]
 fn drawings_document_round_trips_after_indicator_panes_are_recreated() {
     let mut source = interactive_chart();
-    source
-        .add_indicator(ChartIndicator::Rsi)
-        .expect("RSI creates its oscillator pane");
+    install_dedicated_pane_study(&mut source, 11);
     source.set_drawing_tool(Some(DrawingKind::HorizontalLine));
     click(&mut source, 300.0, 180.0);
     assert!(source.set_selected_drawing_locked(true));
@@ -5428,9 +4842,7 @@ fn drawings_document_round_trips_after_indicator_panes_are_recreated() {
     let json = source.export_drawings_json().expect("drawings export");
 
     let mut restored = interactive_chart();
-    restored
-        .add_indicator(ChartIndicator::Rsi)
-        .expect("RSI recreates its oscillator pane");
+    install_dedicated_pane_study(&mut restored, 11);
     restored
         .import_drawings_json(&json)
         .expect("drawings restore");
@@ -6226,44 +5638,14 @@ fn undoing_a_volume_profile_removal_tracks_the_restored_profile() {
 }
 
 #[test]
-fn order_flow_indicator_removal_is_undone_through_the_durable_settings() {
-    let (mut chart, _) = candle_chart_with_big_trades(BigTradesSettings {
-        size: BigTradesSize::Large,
-        ..BigTradesSettings::default()
-    });
-    assert!(chart.remove_legend_indicator(LegendItem::BigTrades));
-    assert_eq!(chart.order_flow_settings().big_trades, None);
-
-    let (stepped, events) = step_chart_history(&mut chart, true);
-    assert!(stepped);
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, ChartHostEvent::OrderFlowSettingsChanged)),
-        "the host follows the restored order-flow settings"
-    );
-    assert_eq!(
-        chart.order_flow_settings().big_trades.map(|big| big.size),
-        Some(BigTradesSize::Large)
-    );
-    apply_two_print_tape(&mut chart);
-    assert!(chart.drawn_big_trades().is_some());
-
-    assert!(redo_chart(&mut chart));
-    assert_eq!(chart.order_flow_settings().big_trades, None);
-    apply_two_print_tape(&mut chart);
-    assert_eq!(chart.drawn_big_trades(), None);
-}
-
-#[test]
 fn clearing_indicators_is_one_undo_step() {
     let mut chart = interactive_chart();
     chart
         .add_indicator(ChartIndicator::Volume)
         .expect("volume is shown");
     chart
-        .add_indicator(ChartIndicator::Macd)
-        .expect("MACD is created");
+        .add_indicator(ChartIndicator::Sma)
+        .expect("SMA is created");
     chart
         .add_indicator(ChartIndicator::VolumeProfile)
         .expect("volume profile is created");
@@ -6385,6 +5767,48 @@ fn host_modal_suspension_clears_crosshair_and_active_pointer_gestures() {
     chart.resume_pointer_interaction();
     assert_eq!(chart.pointer_interaction, PointerInteractionState::Active);
     assert_eq!(chart.cursor_style(), CursorStyle::Crosshair);
+}
+
+#[test]
+fn the_legend_keeps_the_last_hovered_bar_over_empty_space() {
+    let mut chart = interactive_chart();
+    let bars = chart.engine.series_data(0);
+    let hovered_time = bars
+        .get(bars.len() / 2)
+        .and_then(|bar| bar.time.to_f64())
+        .expect("replay has a middle bar");
+    let last_time = bars
+        .last()
+        .and_then(|bar| bar.time.to_f64())
+        .expect("replay has a last bar");
+    let hovered_x = chart
+        .engine
+        .time_to_coordinate(hovered_time)
+        .expect("middle bar is visible");
+    let last_x = chart
+        .engine
+        .time_to_coordinate(last_time)
+        .expect("last bar is visible");
+
+    chart.engine.crosshair = Some((hovered_x, 100.0));
+    let hovered = chart.legend_presentation();
+    chart.engine.crosshair = Some((last_x, 100.0));
+    let newest = chart.legend_presentation();
+    assert_ne!(
+        hovered, newest,
+        "the fixture bars must read out differently"
+    );
+
+    chart.engine.crosshair = Some((hovered_x, 100.0));
+    assert_eq!(chart.legend_presentation(), hovered);
+    // Past the newest bar there is no data; the legend keeps the bar it last read out.
+    chart.engine.crosshair = Some((last_x + 400.0, 100.0));
+    assert_eq!(chart.legend_presentation(), hovered);
+
+    // Leaving the chart drops the remembered bar.
+    chart.engine.crosshair = None;
+    chart.legend_presentation();
+    assert_eq!(chart.legend_bar.get(), None);
 }
 
 #[test]
@@ -6532,9 +5956,7 @@ fn second_bars_show_seconds_on_the_time_axis_across_theme_changes() {
 #[test]
 fn indicator_separator_resize_has_bounded_native_pointer_state() {
     let mut chart = interactive_chart();
-    chart
-        .add_indicator(ChartIndicator::Rsi)
-        .expect("RSI creates its indicator pane");
+    install_dedicated_pane_study(&mut chart, 11);
     chart
         .engine
         .recompute_layout_with_measure(true, |_, _| 48.0, |_, _| 48.0);
@@ -6753,7 +6175,7 @@ fn footprint_draws_only_bars_the_trade_tape_covers() {
 }
 
 #[test]
-fn footprint_legend_keeps_one_price_row_and_order_flow_rows_follow_settings() {
+fn footprint_legend_keeps_one_price_row_and_clearing_indicators_keeps_the_footprint() {
     let mut chart = footprint_chart();
     let (aggregation, trades) = apply_last_bar_tape(&mut chart);
     let rows = chart.legend_rows();
@@ -6763,52 +6185,16 @@ fn footprint_legend_keeps_one_price_row_and_order_flow_rows_follow_settings() {
         .collect::<Vec<_>>();
     assert_eq!(price_rows.len(), 1);
     assert!(price_rows[0].visible);
-    assert!(
-        !rows
-            .iter()
-            .any(|row| matches!(row.item, LegendItem::OrderFlow(_)))
-    );
     assert!(!chart.has_indicators());
 
-    let footprint = enable_cvd_and_delta(&mut chart, aggregation, &trades);
-    let rows = chart.legend_rows();
-    assert!(rows.iter().any(|row| {
-        row.item == LegendItem::OrderFlow(OrderFlowStudy::CumulativeDelta) && row.title == "CVD"
-    }));
-    assert!(
-        rows.iter()
-            .any(|row| row.item == LegendItem::OrderFlow(OrderFlowStudy::Delta))
-    );
-
+    let footprint = chart.footprint_series_id().expect("footprint is drawn");
     assert!(chart.set_legend_item_visible(LegendItem::Asset, false));
     assert!(!series_entry(&chart, 0).visible);
     assert!(!series_entry(&chart, footprint).visible);
     assert!(chart.set_legend_item_visible(LegendItem::Asset, true));
 
-    assert!(chart.set_legend_item_visible(LegendItem::OrderFlow(OrderFlowStudy::Delta), false));
-    assert!(chart.remove_legend_indicator(LegendItem::OrderFlow(OrderFlowStudy::Delta)));
-    assert!(!chart.order_flow_settings().show_delta_histogram);
-    chart
-        .apply_order_flow_trades(
-            "instrument:test",
-            7,
-            aggregation,
-            0.25,
-            &trades,
-            OrderFlowTapeChange::ReplaceWindow,
-        )
-        .expect("tape rebuilds after the settings change");
-    let rows = chart.legend_rows();
-    assert!(
-        !rows
-            .iter()
-            .any(|row| row.item == LegendItem::OrderFlow(OrderFlowStudy::Delta))
-    );
-
-    // Clearing indicators turns order-flow studies off through settings and never
-    // deletes the footprint itself.
-    assert!(chart.clear_indicators());
-    assert!(!chart.order_flow_settings().show_cumulative_delta);
+    // Clearing indicators never deletes the footprint itself.
+    assert!(!chart.clear_indicators());
     chart
         .apply_order_flow_trades(
             "instrument:test",
@@ -7032,16 +6418,16 @@ fn bars_report_their_span_in_the_largest_whole_drawing_interval_unit() {
 }
 
 #[test]
-fn a_platform_preset_paints_its_palette_and_keeps_theme_provenance() {
-    let normal = AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Dark);
-    let mut chart = AerisChartView::empty_with_theme(AerisTheme::dark());
+fn a_theme_switch_paints_the_palette_and_keeps_theme_provenance() {
+    let dark = AerisTheme::dark();
+    let mut chart = AerisChartView::empty_with_theme(AerisTheme::light());
     let aeris = chart.appearance_settings();
     let mut custom = aeris.clone();
     custom.grid_color = custom_color("#334155");
     assert!(chart.set_appearance_settings(&custom));
-
-    chart.set_theme(normal);
-    let palette = PresetPalette::for_platform(&normal);
+    chart.set_theme(dark);
+    let palette = PlatformPalette::for_platform(&dark);
+    chart.set_theme(dark);
     let options = chart.engine.options.get();
     assert_eq!(
         options.layout.background.color,
@@ -7064,7 +6450,7 @@ fn a_platform_preset_paints_its_palette_and_keeps_theme_provenance() {
         "readback and persistence keep theme-following colors semantic"
     );
 
-    // A series edit under the preset keeps the canvas intent and its provenance.
+    // A series edit under the dark theme keeps the canvas intent and its provenance.
     let mut thinner = custom.clone();
     thinner.line_width = 1;
     assert!(chart.set_series_appearance_settings(&thinner));
@@ -7072,7 +6458,7 @@ fn a_platform_preset_paints_its_palette_and_keeps_theme_provenance() {
 
     // Back on Aeris, the chart paints the Aeris palette and keeps the same intent.
     chart.set_theme(AerisTheme::dark());
-    let aeris_palette = PresetPalette::for_platform(&AerisTheme::dark());
+    let aeris_palette = PlatformPalette::for_platform(&AerisTheme::dark());
     let options = chart.engine.options.get();
     assert_eq!(
         options.layout.background.color,
@@ -7132,7 +6518,7 @@ fn axis_colors_survive_theme_switches_and_canvas_edits_until_reset() {
     canvas.text_color = custom_color("#ABCDEF");
     assert!(chart.set_canvas_appearance_settings(&canvas));
     assert_axis_painted(&chart);
-    chart.set_theme(AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Light));
+    chart.set_theme(AerisTheme::light());
     assert_axis_painted(&chart);
     assert_eq!(chart.axis_appearance(), axis);
 
@@ -7551,13 +6937,8 @@ fn chart_type_switches_reuse_installed_order_flow_window_and_ohlc_bars() {
     assert!(chart.has_footprint_bars());
 
     let mut settings = chart.order_flow_settings();
-    settings.show_cumulative_delta = true;
     settings.ticks_per_row = 4;
-    assert!(
-        chart
-            .set_order_flow_settings(settings)
-            .expect("valid settings")
-    );
+    assert!(chart.set_order_flow_settings(settings));
     assert!(!chart.needs_order_flow_tape_window());
 
     // Clearing order-flow trades tears down the stream so a covering window is requested again.

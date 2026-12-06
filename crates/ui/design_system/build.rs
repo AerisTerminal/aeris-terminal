@@ -3,8 +3,8 @@ mod token_compiler;
 
 use std::{env, fmt::Write as _, fs, path::PathBuf};
 use token_compiler::{
-    Declarations, cascade, parse_color, parse_preset_blocks, parse_theme_blocks, preset_ids,
-    reject_mode_invariant_tokens, resolve, source,
+    Declarations, cascade, parse_color, parse_theme_blocks, reject_mode_invariant_tokens, resolve,
+    source,
 };
 
 #[macro_use]
@@ -19,12 +19,16 @@ macro_rules! color_identifiers {
 
 platform_color_registry!(color_identifiers);
 
-/// Shape tokens a preset may restate but never change: presets only recolor the platform.
-const PRESET_INVARIANT_TOKENS: &[&str] = &[
-    "border-width",
-    "radius-small",
-    "radius-default",
-    "radius-large",
+/// The pixel radius scale of the Theme System, smallest first. `--radius-circle` (`50%`) has no
+/// pixel value and is checked separately.
+const RADII: &[(&str, &str)] = &[
+    ("RADIUS_XS", "radius-xs"),
+    ("RADIUS_SM", "radius-sm"),
+    ("RADIUS_DF", "radius-df"),
+    ("RADIUS_LG", "radius-lg"),
+    ("RADIUS_XL", "radius-xl"),
+    ("RADIUS_2XL", "radius-2xl"),
+    ("RADIUS_FULL", "radius-full"),
 ];
 
 /// Non-color custom properties the token contract owns outside the color registry.
@@ -59,7 +63,9 @@ fn compile_tokens() -> Result<(), String> {
     reject_mode_invariant_tokens(&dark_overrides, ".dark")?;
     require_registered_colors(&root)?;
     require_registered_colors(&dark)?;
-    let presets = compile_presets(&css, &root, &dark)?;
+    if resolve(&root, "radius-circle")? != "50%" {
+        return Err("--radius-circle must be 50%".into());
+    }
     let mut output = String::new();
 
     let stack = resolve(&root, "font-sans")?;
@@ -105,22 +111,9 @@ pub const PLATFORM_COLOR_COUNT: usize = {};",
     emit_colors(&mut output, "DARK_COLORS", &dark)?;
     emit_sources(&mut output, "LIGHT_COLOR_SOURCES", &root)?;
     emit_sources(&mut output, "DARK_COLOR_SOURCES", &dark)?;
-    emit_presets(&mut output, &presets)?;
-    emit_pixel_u16(
-        &mut output,
-        "RADIUS_SMALL",
-        &resolve(&root, "radius-small")?,
-    )?;
-    emit_pixel_u16(
-        &mut output,
-        "RADIUS_DEFAULT",
-        &resolve(&root, "radius-default")?,
-    )?;
-    emit_pixel_u16(
-        &mut output,
-        "RADIUS_LARGE",
-        &resolve(&root, "radius-large")?,
-    )?;
+    for (constant, token) in RADII {
+        emit_pixel_u16(&mut output, constant, &resolve(&root, token)?)?;
+    }
     emit_pixel_u16(
         &mut output,
         "BORDER_WIDTH",
@@ -133,42 +126,6 @@ pub const PLATFORM_COLOR_COUNT: usize = {};",
     let path = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is unavailable")?)
         .join("platform_tokens.rs");
     fs::write(path, output).map_err(|error| error.to_string())
-}
-
-/// One `[data-theme]` preset resolved through the stylesheet cascade.
-struct Preset {
-    id: String,
-    light: Declarations,
-    dark: Declarations,
-}
-
-/// Resolves each preset the way the CSS cascade does: the preset's light block overrides
-/// `:root` (and `.dark`, which has the same specificity but appears earlier), and its
-/// `.dark` block overrides that.
-fn compile_presets(
-    css: &str,
-    root: &Declarations,
-    dark: &Declarations,
-) -> Result<Vec<Preset>, String> {
-    preset_ids(css)?
-        .into_iter()
-        .map(|id| {
-            let (light_overrides, dark_overrides) = parse_preset_blocks(css, &id)?;
-            reject_mode_invariant_tokens(&light_overrides, &id)?;
-            reject_mode_invariant_tokens(&dark_overrides, &id)?;
-            let light = cascade(root, &light_overrides);
-            let dark = cascade(&cascade(dark, &light_overrides), &dark_overrides);
-            for declarations in [&light, &dark] {
-                require_registered_colors(declarations)?;
-                for token in PRESET_INVARIANT_TOKENS {
-                    if resolve(declarations, token)? != resolve(root, token)? {
-                        return Err(format!("preset {id} must not change --{token}"));
-                    }
-                }
-            }
-            Ok(Preset { id, light, dark })
-        })
-        .collect()
 }
 
 /// Every color the stylesheet declares must be projected natively, and every
@@ -258,64 +215,5 @@ fn emit_sources(
         source_rows(declarations)?
     )
     .expect("writing generated tokens to a String cannot fail");
-    Ok(())
-}
-
-fn emit_presets(output: &mut String, presets: &[Preset]) -> Result<(), String> {
-    writeln!(
-        output,
-        "pub(crate) const PRESET_COUNT: usize = {};
-pub(crate) const PRESET_IDS: [&str; PRESET_COUNT] = {:?};",
-        presets.len(),
-        presets
-            .iter()
-            .map(|preset| preset.id.as_str())
-            .collect::<Vec<_>>()
-    )
-    .expect("writing generated tokens to a String cannot fail");
-    emit_preset_rows(
-        output,
-        "PRESET_LIGHT_COLORS",
-        COLOR_ROW,
-        presets,
-        |preset| color_rows(&preset.light),
-    )?;
-    emit_preset_rows(output, "PRESET_DARK_COLORS", COLOR_ROW, presets, |preset| {
-        color_rows(&preset.dark)
-    })?;
-    emit_preset_rows(
-        output,
-        "PRESET_LIGHT_COLOR_SOURCES",
-        SOURCE_ROW,
-        presets,
-        |preset| source_rows(&preset.light),
-    )?;
-    emit_preset_rows(
-        output,
-        "PRESET_DARK_COLOR_SOURCES",
-        SOURCE_ROW,
-        presets,
-        |preset| source_rows(&preset.dark),
-    )
-}
-
-/// One row per preset, in `PRESET_IDS` order.
-fn emit_preset_rows(
-    output: &mut String,
-    name: &str,
-    row_type: &str,
-    presets: &[Preset],
-    rows: impl Fn(&Preset) -> Result<String, String>,
-) -> Result<(), String> {
-    writeln!(
-        output,
-        "pub(crate) const {name}: [{row_type}; PRESET_COUNT] = ["
-    )
-    .expect("writing generated tokens to a String cannot fail");
-    for preset in presets {
-        writeln!(output, "{},", rows(preset)?)
-            .expect("writing generated tokens to a String cannot fail");
-    }
-    output.push_str("];\n");
     Ok(())
 }

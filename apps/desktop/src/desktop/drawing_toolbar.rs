@@ -864,7 +864,7 @@ pub(super) fn drawing_toolbar(
         .flex_col()
         .items_center()
         .overflow_hidden()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .child(
             div()
                 .relative()
@@ -903,7 +903,7 @@ pub(super) fn drawing_toolbar(
                 .justify_center()
                 .py_1()
                 .border_t_1()
-                .border_color(gpui_color(colors.border))
+                .border_color(gpui_color(colors.border_primary))
                 .child(drawing_favorites_toggle(terminal, sidebar.favorites, theme)),
         )
         .children(panel_corners(
@@ -1128,7 +1128,7 @@ pub(super) fn clamp_floating_toolbar_origin(
 }
 
 fn floating_toolbar_radius() -> Pixels {
-    px(f32::from(RadiusToken::Default.logical_pixels()))
+    px(f32::from(RadiusToken::Lg.logical_pixels()))
 }
 
 /// The panel of a floating toolbar at `origin`. It keeps presses to itself so the chart under
@@ -1170,7 +1170,7 @@ where
         div()
             .size(px(FLOATING_TOOLBAR_GRIP_DOT))
             .rounded_full()
-            .bg(gpui_color(theme.colors.text_muted))
+            .bg(gpui_color(theme.colors.text_tertiary))
     };
     let column = || {
         div()
@@ -1334,7 +1334,7 @@ fn drawing_tool_menu_title(title: &'static str, theme: &AerisTheme) -> impl Into
         // Lines the title up with the row labels inside the panel inset.
         .px(gpui::rems(0.5))
         .text_xs()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(title)
 }
 
@@ -1457,7 +1457,7 @@ fn drawing_toolbar_actions(
         .py_2()
         .w_full()
         .border_t_1()
-        .border_color(gpui_color(theme.colors.border))
+        .border_color(gpui_color(theme.colors.border_primary))
         .child(drawing_action_control(
             DrawingActionSpec::new(
                 "drawing_delete_selected",

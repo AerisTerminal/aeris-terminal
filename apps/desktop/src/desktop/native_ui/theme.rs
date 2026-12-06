@@ -5,8 +5,8 @@ use aeris_design_system::{
 use gpui::{Div, FontWeight, Hsla, Pixels, Styled, div, px};
 use gpui_base::{ColorTokens, RadiusTokens, Theme, ThemeAppearance};
 
-/// Text-field tokens, matching Theme Studio: a `border` (`border-secondary` in
-/// dark) field on `surface-secondary` in every theme, placed on `surface` panels and dialogs,
+/// Text-field tokens (`platform-CSS.md` base rules): a `border-secondary` field on
+/// `surface-secondary` in every theme, placed on `surface` panels and dialogs,
 /// taking `hover-bg-secondary` on hover, the shared 1px `ring-primary` focus outline, and a
 /// `danger` border with a 3px `danger-ring` halo while invalid.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -37,13 +37,17 @@ pub(crate) const fn field_surface(theme: &AerisTheme) -> ThemeColor {
     theme.colors.surface_secondary
 }
 
-/// The Theme System `border dark:border-border-secondary` pair for fields: `border` in light
-/// mode, `border-secondary` in dark mode so the edge stays visible on `surface-secondary`.
+/// The field edge: `border-secondary` in both modes, the border that pairs with the field's
+/// `surface-secondary` fill.
 pub(crate) const fn field_border(theme: &AerisTheme) -> ThemeColor {
-    match theme.mode {
-        ThemeMode::Light => theme.colors.border,
-        ThemeMode::Dark => theme.colors.border_secondary,
-    }
+    theme.colors.border_secondary
+}
+
+/// Text selection: `accent` at 30% opacity, the platform `::selection` rule.
+pub(crate) fn selection_color(theme: &AerisTheme) -> Hsla {
+    let mut selection = gpui_color(theme.colors.accent);
+    selection.a *= 0.30;
+    selection
 }
 
 /// The sides of a docked workspace panel that face a `PANEL_GAP` to another panel. A side
@@ -138,7 +142,7 @@ pub(crate) fn panel_focus_border(theme: &AerisTheme, edges: PanelEdges) -> Div {
         .rounded_br(bottom_right)
         .rounded_bl(bottom_left)
         .border(platform_border_width(theme) + px(reach))
-        .border_color(gpui_color(theme.colors.primary))
+        .border_color(gpui_color(theme.colors.accent))
 }
 
 pub(crate) fn gpui_color(color: ThemeColor) -> Hsla {
@@ -173,8 +177,8 @@ pub(crate) fn primary_overlay_surface<E: Styled>(
     element
         .rounded(radius)
         .border(platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
-        .bg(gpui_color(colors.surface))
+        .border_color(gpui_color(colors.border_primary))
+        .bg(gpui_color(colors.surface_primary))
 }
 
 /// Projects `Aeris`'s semantic design contract into the unstyled Base
@@ -189,24 +193,23 @@ pub(crate) fn base_theme(theme: &AerisTheme) -> Theme {
         },
         ..Theme::default()
     };
-    let mut selection = gpui_color(colors.primary);
-    selection.a = 0.30;
+    let selection = selection_color(theme);
     base.tokens.colors = ColorTokens {
-        background: gpui_color(colors.surface),
+        background: gpui_color(colors.surface_primary),
         foreground: gpui_color(colors.text_default),
-        surface: gpui_color(colors.surface),
+        surface: gpui_color(colors.surface_primary),
         surface_foreground: gpui_color(colors.text_default),
-        primary: gpui_color(colors.primary),
-        primary_foreground: gpui_color(colors.primary_foreground),
+        primary: gpui_color(colors.accent),
+        primary_foreground: gpui_color(colors.text_inverse),
         secondary: gpui_color(colors.surface_secondary),
         secondary_foreground: gpui_color(colors.text_default),
         muted: gpui_color(colors.surface_secondary),
         muted_foreground: gpui_color(colors.text_secondary),
-        accent: gpui_color(colors.primary),
-        accent_foreground: gpui_color(colors.primary_foreground),
+        accent: gpui_color(colors.accent),
+        accent_foreground: gpui_color(colors.text_inverse),
         destructive: gpui_color(colors.danger),
         destructive_foreground: gpui_color(colors.danger_foreground),
-        border: gpui_color(colors.border),
+        border: gpui_color(colors.border_primary),
         input: gpui_color(colors.border_secondary),
         ring: gpui_color(colors.ring_primary),
         selection,
@@ -214,9 +217,9 @@ pub(crate) fn base_theme(theme: &AerisTheme) -> Theme {
     base.tokens.radius = RadiusTokens {
         none: px(0.0),
         sm: px(f32::from(RadiusToken::Sm.logical_pixels())),
-        md: px(f32::from(RadiusToken::Default.logical_pixels())),
-        lg: px(f32::from(RadiusToken::Default.logical_pixels())),
-        xl: px(f32::from(RadiusToken::Default.logical_pixels())),
+        md: px(f32::from(RadiusToken::Df.logical_pixels())),
+        lg: px(f32::from(RadiusToken::Lg.logical_pixels())),
+        xl: px(f32::from(RadiusToken::Xl.logical_pixels())),
         full: px(f32::from(RadiusToken::Full.logical_pixels())),
     };
     base.tokens.typography.sans = platform_font_family().into();
@@ -237,7 +240,7 @@ pub(crate) fn base_theme(theme: &AerisTheme) -> Theme {
 
 #[cfg(test)]
 mod tests {
-    use aeris_design_system::{AerisTheme, ThemeMode};
+    use aeris_design_system::AerisTheme;
 
     use gpui::Styled;
 
@@ -289,13 +292,7 @@ mod tests {
             let field = input_appearance(&theme);
             assert_eq!(field.fill, theme.colors.surface_secondary);
             assert_eq!(field.hover_fill, theme.colors.hover_bg_secondary);
-            assert_eq!(
-                field.border,
-                match theme.mode {
-                    ThemeMode::Light => theme.colors.border,
-                    ThemeMode::Dark => theme.colors.border_secondary,
-                }
-            );
+            assert_eq!(field.border, theme.colors.border_secondary);
             assert_eq!(field.focus_ring, theme.colors.ring_primary);
             assert_eq!(field.invalid_border, theme.colors.danger);
             assert_eq!(field.invalid_ring, theme.colors.danger_ring);
@@ -310,7 +307,7 @@ mod tests {
                 base.tokens.colors.foreground,
                 gpui_color(theme.colors.text_default)
             );
-            assert_eq!(base.tokens.colors.accent, gpui_color(theme.colors.primary));
+            assert_eq!(base.tokens.colors.accent, gpui_color(theme.colors.accent));
             assert_eq!(
                 base.tokens.colors.ring,
                 gpui_color(theme.colors.ring_primary)
@@ -318,7 +315,7 @@ mod tests {
             assert_eq!(
                 base.tokens.radius.md,
                 gpui::px(f32::from(
-                    aeris_design_system::RadiusToken::Default.logical_pixels()
+                    aeris_design_system::RadiusToken::Df.logical_pixels()
                 ))
             );
             assert_eq!(

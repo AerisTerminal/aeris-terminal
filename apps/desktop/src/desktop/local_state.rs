@@ -670,7 +670,7 @@ fn sanitize_indicator_templates(templates: &mut Vec<WorkspaceIndicatorTemplateSt
     for template in templates {
         template
             .indicators
-            .truncate(aeris_chart_integration::ChartIndicator::CATALOG_LEN);
+            .truncate(aeris_chart_integration::ChartIndicator::ALL.len());
         template.studies = sanitize_studies(std::mem::take(&mut template.studies));
     }
 }
@@ -948,9 +948,8 @@ mod tests {
         WorkspaceCumulativeDeltaState, WorkspaceDeltaHistogramState,
         WorkspaceInstrumentDrawingsState, WorkspaceOrderBookDepthState,
         WorkspaceOrderFlowSettingsState, WorkspacePriceAlertState, WorkspacePriceAxisState,
-        WorkspaceStudyDecimalState, WorkspaceStudyDependencyKind, WorkspaceStudyDependencyState,
-        WorkspaceStudyMarketStream, WorkspaceStudySettingState, WorkspaceVolumeSettingsState,
-        workspace_study_setting_state,
+        WorkspaceStudyDependencyKind, WorkspaceStudyDependencyState, WorkspaceStudyMarketStream,
+        WorkspaceStudySettingState, WorkspaceVolumeSettingsState, workspace_study_setting_state,
     };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1089,42 +1088,6 @@ mod tests {
         }
     }
 
-    fn persisted_bollinger_study(local_id: u64, visible: bool) -> WorkspaceChartStudyState {
-        WorkspaceChartStudyState {
-            line_width: 0,
-            output_colors: Vec::new(),
-            local_id,
-            identifier: aeris_study_sdk::BUILTIN_BOLLINGER_IDENTIFIER.to_string(),
-            implementation_revision: aeris_study_sdk::BUILTIN_BOLLINGER_IMPLEMENTATION_REVISION,
-            settings: vec![
-                WorkspaceStudySettingState {
-                    identifier: aeris_study_sdk::BUILTIN_BOLLINGER_PERIOD_SETTING.to_string(),
-                    value: Some(workspace_study_setting_state::Value::Integer(20)),
-                },
-                WorkspaceStudySettingState {
-                    identifier: aeris_study_sdk::BUILTIN_BOLLINGER_DEVIATION_SETTING.to_string(),
-                    value: Some(workspace_study_setting_state::Value::Decimal(
-                        WorkspaceStudyDecimalState {
-                            mantissa: 2,
-                            scale: 0,
-                        },
-                    )),
-                },
-            ],
-            dependencies: vec![WorkspaceStudyDependencyState {
-                kind: WorkspaceStudyDependencyKind::CurrentChartSeries as i32,
-                streams: vec![WorkspaceStudyMarketStream::Bars as i32],
-                ..WorkspaceStudyDependencyState::default()
-            }],
-            visible,
-            output_identifiers: vec![
-                aeris_study_sdk::BUILTIN_BOLLINGER_UPPER_OUTPUT_IDENTIFIER.to_string(),
-                aeris_study_sdk::BUILTIN_BOLLINGER_MIDDLE_OUTPUT_IDENTIFIER.to_string(),
-                aeris_study_sdk::BUILTIN_BOLLINGER_LOWER_OUTPUT_IDENTIFIER.to_string(),
-            ],
-        }
-    }
-
     fn round_trip_order_flow() -> WorkspaceOrderFlowSettingsState {
         WorkspaceOrderFlowSettingsState {
             display_mode: 2,
@@ -1174,6 +1137,11 @@ mod tests {
                 long_color: "#FF1744".to_string(),
                 short_color: "#00C853".to_string(),
             }),
+            show_naked_pocs: true,
+            show_stacked_imbalance_zones: true,
+            show_unfinished_auctions: true,
+            show_extended_summary: true,
+            live_only: true,
         }
     }
 
@@ -1214,7 +1182,7 @@ mod tests {
             price_alerts: Vec::new(),
             studies: vec![
                 persisted_sma_study(1, 50, false),
-                persisted_bollinger_study(2, true),
+                persisted_sma_study(2, 20, true),
             ],
             appearance: Some(WorkspaceChartAppearanceState {
                 grid_visible: false,

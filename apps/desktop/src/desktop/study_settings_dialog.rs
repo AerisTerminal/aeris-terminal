@@ -1,4 +1,4 @@
-use super::big_trades_dialog::{
+use super::settings_layout::{
     DropdownChoice, SettingDropdown, described_setting_row, setting_block, setting_input,
     settings_group, settings_groups,
 };
@@ -12,36 +12,9 @@ fn builtin_setting_text(study: &str, setting: &str) -> Option<(Text, Text)> {
     let text = match (study, setting) {
         (sdk::BUILTIN_SMA_IDENTIFIER, sdk::BUILTIN_SMA_PERIOD_SETTING)
         | (sdk::BUILTIN_EMA_IDENTIFIER, sdk::BUILTIN_EMA_PERIOD_SETTING)
-        | (sdk::BUILTIN_WMA_IDENTIFIER, sdk::BUILTIN_WMA_PERIOD_SETTING)
-        | (sdk::BUILTIN_BOLLINGER_IDENTIFIER, sdk::BUILTIN_BOLLINGER_PERIOD_SETTING)
-        | (sdk::BUILTIN_ATR_IDENTIFIER, sdk::BUILTIN_ATR_PERIOD_SETTING)
-        | (sdk::BUILTIN_RSI_IDENTIFIER, sdk::BUILTIN_RSI_PERIOD_SETTING) => (
+        | (sdk::BUILTIN_WMA_IDENTIFIER, sdk::BUILTIN_WMA_PERIOD_SETTING) => (
             runtime::STUDY_SETTING_PERIOD,
             runtime::STUDY_SETTING_PERIOD_DESCRIPTION,
-        ),
-        (sdk::BUILTIN_BOLLINGER_IDENTIFIER, sdk::BUILTIN_BOLLINGER_DEVIATION_SETTING) => (
-            runtime::STUDY_SETTING_DEVIATION,
-            runtime::STUDY_SETTING_DEVIATION_DESCRIPTION,
-        ),
-        (sdk::BUILTIN_MACD_IDENTIFIER, sdk::BUILTIN_MACD_FAST_PERIOD_SETTING) => (
-            runtime::STUDY_SETTING_FAST_PERIOD,
-            runtime::STUDY_SETTING_FAST_PERIOD_DESCRIPTION,
-        ),
-        (sdk::BUILTIN_MACD_IDENTIFIER, sdk::BUILTIN_MACD_SLOW_PERIOD_SETTING) => (
-            runtime::STUDY_SETTING_SLOW_PERIOD,
-            runtime::STUDY_SETTING_SLOW_PERIOD_DESCRIPTION,
-        ),
-        (sdk::BUILTIN_MACD_IDENTIFIER, sdk::BUILTIN_MACD_SIGNAL_PERIOD_SETTING) => (
-            runtime::STUDY_SETTING_SIGNAL_PERIOD,
-            runtime::STUDY_SETTING_SIGNAL_PERIOD_DESCRIPTION,
-        ),
-        (sdk::BUILTIN_STOCHASTIC_IDENTIFIER, sdk::BUILTIN_STOCHASTIC_K_PERIOD_SETTING) => (
-            runtime::STUDY_SETTING_K_PERIOD,
-            runtime::STUDY_SETTING_K_PERIOD_DESCRIPTION,
-        ),
-        (sdk::BUILTIN_STOCHASTIC_IDENTIFIER, sdk::BUILTIN_STOCHASTIC_D_PERIOD_SETTING) => (
-            runtime::STUDY_SETTING_D_PERIOD,
-            runtime::STUDY_SETTING_D_PERIOD_DESCRIPTION,
         ),
         _ => return None,
     };
@@ -227,9 +200,9 @@ fn text_control(
                 .flex()
                 .items_center()
                 .px_2()
-                .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+                .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
                 .border_1()
-                .border_color(gpui_color(colors.border))
+                .border_color(gpui_color(colors.border_primary))
                 .text_sm()
                 .text_color(gpui_color(colors.danger))
                 .child(tr!(panels::STUDY_EDITOR_UNAVAILABLE))
@@ -746,7 +719,7 @@ pub(super) fn study_settings_dialog_layer(
     .child(study_settings_body(app, dialog, theme, cx))
     .footer_leading(
         Button::new("study_settings_reset", theme)
-            .variant(ButtonVariant::Destructive)
+            .variant(ButtonVariant::Danger)
             .label(tr!(panels::RESET_TO_DEFAULTS))
             .on_click(move |_, window, cx| {
                 reset.update(cx, |surface, surface_cx| {
@@ -764,7 +737,7 @@ pub(super) fn study_settings_dialog_layer(
     )
     .action(
         Button::new("study_settings_save", theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .label(tr!(panels::APPLY))
             .on_click(move |_, _, cx| {
                 save.update(cx, WorkspaceSurface::save_study_settings_dialog);
@@ -777,7 +750,7 @@ pub(super) fn study_settings_dialog_layer(
 mod tests {
     use super::builtin_setting_text;
     use aeris_localization::Language;
-    use aeris_study_sdk::{BarPeriod, BarSeriesKey, StudyDecimal, builtins};
+    use aeris_study_sdk::{BarPeriod, BarSeriesKey, builtins};
     use std::num::NonZeroUsize;
 
     #[test]
@@ -794,19 +767,6 @@ mod tests {
             builtins::sma(series(), period(20)),
             builtins::ema(series(), period(20)),
             builtins::wma(series(), period(20)),
-            builtins::bollinger(
-                series(),
-                period(20),
-                StudyDecimal {
-                    mantissa: 2,
-                    scale: 0,
-                },
-            ),
-            builtins::atr(series(), period(14)),
-            builtins::vwap(series()),
-            builtins::rsi(series(), period(14)),
-            builtins::macd(series(), period(12), period(26), period(9)),
-            builtins::stochastic(series(), period(14), period(3)),
         ];
         let mut settings = 0;
         for registration in registrations {
@@ -827,7 +787,7 @@ mod tests {
                 settings += 1;
             }
         }
-        assert_eq!(settings, 12);
+        assert_eq!(settings, 3);
         assert!(builtin_setting_text("vendor.study", "period").is_none());
     }
 }

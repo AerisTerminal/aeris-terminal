@@ -530,7 +530,7 @@ fn market_recording_dialog(
     .action(
         Button::new("market_recording_delete_all", theme)
             .variant(if view.confirming_delete_all {
-                ButtonVariant::Destructive
+                ButtonVariant::Danger
             } else {
                 ButtonVariant::Secondary
             })
@@ -571,7 +571,7 @@ fn current_instrument_row(
             .child(
                 div()
                     .text_xs()
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child(tr!(shell::MARKET_RECORDING_NOTE)),
             )
             .into_any_element();
@@ -621,7 +621,7 @@ fn recording_messages(view: &MarketRecordingView<'_>, theme: &AerisTheme) -> Vec
         messages.push(
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(tr!(
                     shell::MARKET_RECORDING_DROPPED,
                     events = view.status.dropped_events
@@ -636,7 +636,7 @@ fn section_heading(label: &'static str, theme: &AerisTheme) -> Div {
     div()
         .text_xs()
         .font_weight(platform_font_weight(TypographyRole::Strong))
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(label)
 }
 
@@ -678,7 +678,7 @@ fn capacity_section(
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(tr!(shell::MARKET_RECORDING_CAP_DESCRIPTION)),
         )
         .child(
@@ -715,7 +715,7 @@ fn recordings_section(
     let empty = entries.is_empty().then(|| {
         div()
             .text_xs()
-            .text_color(gpui_color(theme.colors.text_muted))
+            .text_color(gpui_color(theme.colors.text_tertiary))
             .child(tr!(shell::MARKET_RECORDING_NONE))
     });
     div()

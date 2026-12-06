@@ -20,13 +20,9 @@ use aeris_charts_engine::FinancialThemeColors;
 use aeris_charts_engine::{
     AlertCreateRequest, AlertRemoveRequest, AlertSnapshot, ChartEngine, ChartFrame,
     DeltaTooltipOptions, DrawingId, DrawingInterval, DrawingIntervalUnit, FinancialAppearance,
-    FinancialLegendIdentity, FinancialLegendRequest, FinancialSeriesColors, HostLegendSeries,
-    IndicatorChromeOptions, IndicatorKind, IndicatorPane, InteractionOptions, PriceScaleTarget,
-    TradingIntent, TradingSnapshot,
-};
-pub use aeris_charts_engine::{
-    BigTradesFilter, BigTradesIntensity, BigTradesSize, CumulativeDeltaStyle,
-    DepthLevel as ChartDepthLevel, LiquidationStyle, OpenInterestStyle,
+    FinancialLegendIdentity, FinancialLegendRequest, FinancialSeriesColors, IndicatorChromeOptions,
+    IndicatorKind, IndicatorPane, InteractionOptions, PriceScaleTarget, TradingIntent,
+    TradingSnapshot,
 };
 pub use aeris_charts_engine::{
     ExternalStudyCandleBar as ChartStudyCandleBar, ExternalStudyError as ChartStudyOutputError,
@@ -61,7 +57,9 @@ pub use aeris_charts_render::color::Color as ChartColor;
 use aeris_charts_render::draw_list::{LineStyle, Prim};
 use aeris_charts_render_gpui::backend::measure_text;
 use aeris_charts_render_gpui::input::{GpuiChartInput, install_text_metrics};
-use aeris_charts_render_gpui::{AerisViewport, GpuiChartRenderer, PreparedAerisFrame};
+use aeris_charts_render_gpui::{
+    AerisViewport, GpuiChartRenderer, GpuiFrameMetrics, PreparedAerisFrame,
+};
 use aeris_design_system::{
     AerisTheme, ThemeColor, TypographyRole, platform_date_label, platform_font_family,
     platform_font_stack, platform_numeric_font_stack, platform_typography,
@@ -74,7 +72,7 @@ use gpui::{
     SharedString, Task, Window, canvas, div, prelude::*, px,
 };
 use num_traits::ToPrimitive;
-use order_flow::{OrderFlowChartState, OrderFlowStudy};
+use order_flow::OrderFlowChartState;
 use std::fmt;
 #[cfg(feature = "diagnostics")]
 use std::time::Instant;
@@ -236,23 +234,16 @@ fn apply_replay_time_scale_defaults(engine: &mut ChartEngine, replay: &ReplaySna
         .expect("the platform time-scale defaults are valid");
 }
 
-/// A native indicator supported by the chart's current OHLCV data bridge.
+/// A native indicator supported by the chart's current OHLCV data bridge. Every other study is
+/// an Aeris Script.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChartIndicator {
     Volume,
-    Vwap,
     Sma,
     Ema,
-    Bollinger,
-    Rsi,
-    Macd,
-    Stochastic,
-    Atr,
     VolumeProfile,
     /// A volume profile per trading session, or per composite of sessions.
     SessionVolumeProfile,
-    /// An Aeris Charts built-in study beyond the legacy native catalog.
-    Builtin(BuiltinIndicator),
 }
 
 /// Host-portable state for one indicator instance on a chart surface.
@@ -269,137 +260,72 @@ pub struct ChartIndicatorState {
 }
 
 impl ChartIndicator {
-    /// All indicators that can be calculated truthfully from the installed OHLC columns.
-    pub const ALL: [Self; 11] = [
+    /// Every native indicator a chart can hold.
+    pub const ALL: [Self; 5] = [
         Self::Volume,
-        Self::Vwap,
         Self::Sma,
         Self::Ema,
-        Self::Bollinger,
-        Self::Rsi,
-        Self::Macd,
-        Self::Stochastic,
-        Self::Atr,
         Self::VolumeProfile,
         Self::SessionVolumeProfile,
     ];
-
-    /// Distinct indicator kinds a chart can hold: the legacy catalog plus every built-in.
-    pub const CATALOG_LEN: usize = Self::ALL.len() + BuiltinIndicator::ALL.len();
 
     /// Returns the durable workspace identifier for this indicator kind.
     #[must_use]
     pub const fn identifier(self) -> &'static str {
         match self {
             Self::Volume => "volume",
-            Self::Vwap => "vwap",
             Self::Sma => "sma",
             Self::Ema => "ema",
-            Self::Bollinger => "bollinger",
-            Self::Rsi => "rsi",
-            Self::Macd => "macd",
-            Self::Stochastic => "stochastic",
-            Self::Atr => "atr",
             Self::VolumeProfile => "volume_profile",
             Self::SessionVolumeProfile => "session_volume_profile",
-            Self::Builtin(indicator) => indicator.identifier(),
         }
     }
 
-    /// Parses a durable workspace indicator identifier.
+    /// Parses a durable workspace indicator identifier; a retired identifier is `None`.
     #[must_use]
     pub fn from_identifier(value: &str) -> Option<Self> {
-        Some(match value {
-            "volume" => Self::Volume,
-            "vwap" => Self::Vwap,
-            "sma" => Self::Sma,
-            "ema" => Self::Ema,
-            "bollinger" => Self::Bollinger,
-            "rsi" => Self::Rsi,
-            "macd" => Self::Macd,
-            "stochastic" => Self::Stochastic,
-            "atr" => Self::Atr,
-            "volume_profile" => Self::VolumeProfile,
-            "session_volume_profile" => Self::SessionVolumeProfile,
-            _ => return BuiltinIndicator::from_identifier(value).map(Self::Builtin),
-        })
+        Self::ALL
+            .into_iter()
+            .find(|indicator| indicator.identifier() == value)
     }
 
-    /// Returns the user-facing legacy catalog label.
+    /// Returns the user-facing catalog label.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
             Self::Volume => tr!(chart_ui::INDICATOR_VOLUME),
-            Self::Vwap => tr!(chart_ui::INDICATOR_VWAP),
             Self::Sma => tr!(chart_ui::INDICATOR_SMA),
             Self::Ema => tr!(chart_ui::INDICATOR_EMA),
-            Self::Bollinger => tr!(chart_ui::INDICATOR_BOLLINGER),
-            Self::Rsi => tr!(chart_ui::INDICATOR_RSI),
-            Self::Macd => tr!(chart_ui::INDICATOR_MACD),
-            Self::Stochastic => tr!(chart_ui::INDICATOR_STOCHASTIC),
-            Self::Atr => tr!(chart_ui::INDICATOR_ATR),
             Self::VolumeProfile => tr!(chart_ui::INDICATOR_VOLUME_PROFILE),
             Self::SessionVolumeProfile => tr!(chart_ui::INDICATOR_SESSION_VOLUME_PROFILE),
-            Self::Builtin(indicator) => indicator.label(),
         }
     }
 
-    /// Returns the fixed parameters shown by the legacy indicator catalog.
+    /// Returns the fixed parameters shown by the indicator catalog.
     #[must_use]
     pub fn parameters(self) -> &'static str {
         match self {
             Self::Volume => tr!(chart_ui::PARAMS_VOLUME),
-            Self::Vwap => tr!(chart_ui::PARAMS_SESSION_ANCHORED),
             Self::Sma | Self::Ema => tr!(chart_ui::PARAMS_PERIOD_20),
-            Self::Bollinger => tr!(chart_ui::PARAMS_PERIOD_20_DEVIATION_2),
-            Self::Rsi | Self::Atr => tr!(chart_ui::PARAMS_PERIOD_14),
-            Self::Macd => tr!(chart_ui::PARAMS_MACD),
-            Self::Stochastic => tr!(chart_ui::PARAMS_STOCHASTIC),
             Self::VolumeProfile => tr!(chart_ui::PARAMS_VOLUME_PROFILE),
             Self::SessionVolumeProfile => tr!(chart_ui::PARAMS_SESSION_VOLUME_PROFILE),
-            Self::Builtin(indicator) => indicator.parameters(),
         }
     }
 
     fn from_engine_kind(kind: &IndicatorKind) -> Option<Self> {
-        Some(match kind {
-            IndicatorKind::Vwap => Self::Vwap,
-            IndicatorKind::Sma { .. } => Self::Sma,
-            IndicatorKind::Ema { .. } => Self::Ema,
-            IndicatorKind::Bollinger { .. } => Self::Bollinger,
-            IndicatorKind::Rsi { .. } => Self::Rsi,
-            IndicatorKind::Macd { .. } => Self::Macd,
-            IndicatorKind::Stochastic { .. } => Self::Stochastic,
-            IndicatorKind::Atr { .. } => Self::Atr,
-            _ => return BuiltinIndicator::from_engine_kind(kind).map(Self::Builtin),
-        })
+        match kind {
+            IndicatorKind::Sma { .. } => Some(Self::Sma),
+            IndicatorKind::Ema { .. } => Some(Self::Ema),
+            _ => None,
+        }
     }
 
     fn engine_kind(self) -> Option<IndicatorKind> {
-        Some(match self {
-            Self::Volume | Self::VolumeProfile | Self::SessionVolumeProfile => {
-                return None;
-            }
-            Self::Vwap => IndicatorKind::Vwap,
-            Self::Sma => IndicatorKind::Sma { period: 20 },
-            Self::Ema => IndicatorKind::Ema { period: 20 },
-            Self::Bollinger => IndicatorKind::Bollinger {
-                period: 20,
-                deviation: 2.0,
-            },
-            Self::Rsi => IndicatorKind::Rsi { period: 14 },
-            Self::Macd => IndicatorKind::Macd {
-                fast: 12,
-                slow: 26,
-                signal: 9,
-            },
-            Self::Stochastic => IndicatorKind::Stochastic {
-                k_period: 14,
-                d_period: 3,
-            },
-            Self::Atr => IndicatorKind::Atr { period: 14 },
-            Self::Builtin(indicator) => return indicator.engine_kind(),
-        })
+        match self {
+            Self::Volume | Self::VolumeProfile | Self::SessionVolumeProfile => None,
+            Self::Sma => Some(IndicatorKind::Sma { period: 20 }),
+            Self::Ema => Some(IndicatorKind::Ema { period: 20 }),
+        }
     }
 }
 
@@ -455,17 +381,22 @@ pub enum ChartType {
     BrushableArea,
 }
 
-/// Renderer-neutral footprint variants persisted by the host.
+/// Footprint cell variants persisted by the host, one per Aeris Charts cell mode.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FootprintDisplayMode {
-    BidAsk,
-    Total,
-    Delta,
+    /// Left candle; one total-volume histogram per row tinted by row delta.
+    VolumeProfile,
+    /// Centered candle; bid histogram on the left, ask histogram on the right.
     #[default]
-    ProfileInBar,
-    VolumeLadder,
-    HorizontalImbalance,
-    BidAskHistogram,
+    BidAskProfile,
+    /// Left candle; one signed-delta histogram per row.
+    DeltaProfile,
+    /// Centered candle; delta histogram on the left, total volume on the right.
+    DeltaVolumeSplit,
+    /// Centered candle; full-width bid and ask boxes shaded by volume.
+    BidAskBox,
+    /// Left candle; one full-width box per row tinted by net delta.
+    VolumeBox,
 }
 
 /// Rightward extensions drawn behind footprint clusters (naked POCs, stacked imbalance zones,
@@ -480,26 +411,10 @@ pub struct FootprintExtensions {
     pub show_unfinished_auctions: bool,
 }
 
-/// Durable order-flow presentation settings. Market data and aggregation remain runtime-owned.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Durable footprint presentation settings. Market data and aggregation remain runtime-owned.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OrderFlowSettings {
     pub display_mode: FootprintDisplayMode,
-    pub show_cumulative_delta: bool,
-    pub cumulative_delta: CumulativeDeltaSettings,
-    pub show_delta_histogram: bool,
-    pub delta_histogram: DeltaHistogramSettings,
-    /// Big-trades bubbles over the price series; `None` while the indicator is not added.
-    pub big_trades: Option<BigTradesSettings>,
-    /// Current-book bars at the price pane's right edge; `None` while the indicator is not
-    /// added.
-    pub order_book_depth: Option<OrderBookDepthSettings>,
-    /// Recorded resting-book history drawn as a price by time heatmap under the price series;
-    /// `None` while the indicator is not added.
-    pub depth_heatmap: Option<DepthHeatmapSettings>,
-    /// Historical and live open-interest sub-pane; `None` while the indicator is not added.
-    pub open_interest: Option<OpenInterestSettings>,
-    /// Bar-aligned long/short liquidations sub-pane; `None` while the indicator is not added.
-    pub liquidations: Option<LiquidationsSettings>,
     /// Instrument ticks per footprint row. Zero selects an automatic row size from recent bar
     /// ranges so cells stay legible on every timeframe.
     pub ticks_per_row: u32,
@@ -507,207 +422,17 @@ pub struct OrderFlowSettings {
     pub footprint_extensions: FootprintExtensions,
     /// Expand the per-bar footprint summary footer from 2 lines (`Δ`, `V`) to 4 lines (`Δ`, `Δ%`, `V`, `Σ`).
     pub show_extended_summary: bool,
+    /// Draw only the bars the live trade tape covers. Off, bars older than the tape draw as
+    /// candles with an empty row grid.
+    pub live_only: bool,
 }
 
-impl Default for OrderFlowSettings {
-    fn default() -> Self {
-        Self {
-            display_mode: FootprintDisplayMode::ProfileInBar,
-            show_cumulative_delta: false,
-            cumulative_delta: CumulativeDeltaSettings::default(),
-            show_delta_histogram: false,
-            delta_histogram: DeltaHistogramSettings::default(),
-            big_trades: None,
-            order_book_depth: None,
-            depth_heatmap: None,
-            open_interest: None,
-            liquidations: None,
-            ticks_per_row: 0,
-            footprint_extensions: FootprintExtensions::default(),
-            show_extended_summary: false,
-        }
-    }
-}
-
-/// Where the cumulative delta starts again from zero.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum CumulativeDeltaReset {
-    /// At each trading session open.
-    #[default]
-    Session,
-    /// Never: the delta accumulates across every bar on the chart.
-    Continuous,
-}
-
-/// Durable CVD study settings. A color left at `None` follows the chart default: the series
-/// line color for lines and the chart's up and down colors for candles.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CumulativeDeltaSettings {
-    pub style: CumulativeDeltaStyle,
-    pub reset: CumulativeDeltaReset,
-    pub line_color: Option<ChartColor>,
-    pub up_color: Option<ChartColor>,
-    pub down_color: Option<ChartColor>,
-}
-
-/// Durable delta histogram settings. A color left at `None` follows the order-flow buy (positive)
-/// and sell (negative) colors.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DeltaHistogramSettings {
-    pub up_color: Option<ChartColor>,
-    pub down_color: Option<ChartColor>,
-}
-
-/// Durable order-book indicator settings. A color left at `None` follows the platform
-/// `--book-bid-fill` (bid) and `--book-ask-fill` (ask) tokens, which already carry their mix
-/// strength, so the default opacity leaves them unchanged.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OrderBookDepthSettings {
-    pub visible: bool,
-    pub levels_per_side: u16,
-    /// Length in logical pixels of the largest level's bar; every other bar scales against it.
-    pub max_width: u16,
-    pub opacity_percent: u8,
-    pub show_sizes: bool,
-    pub bid_color: Option<ChartColor>,
-    pub ask_color: Option<ChartColor>,
-}
-
-impl OrderBookDepthSettings {
-    /// Book levels drawn on each side the settings accept.
-    pub const LEVELS_PER_SIDE: std::ops::RangeInclusive<u16> = 1..=1_024;
-    /// Largest-bar lengths the settings accept, in logical pixels.
-    pub const MAX_WIDTHS: std::ops::RangeInclusive<u16> = 20..=400;
-    /// Bar opacities the settings accept, in percent.
-    pub const OPACITY_PERCENTS: std::ops::RangeInclusive<u8> = 10..=100;
-
-    /// Whether every bounded value is inside its accepted range.
-    #[must_use]
-    pub fn is_valid(&self) -> bool {
-        Self::LEVELS_PER_SIDE.contains(&self.levels_per_side)
-            && Self::MAX_WIDTHS.contains(&self.max_width)
-            && Self::OPACITY_PERCENTS.contains(&self.opacity_percent)
-    }
-}
-
-impl Default for OrderBookDepthSettings {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            levels_per_side: 200,
-            max_width: 120,
-            opacity_percent: 100,
-            show_sizes: true,
-            bid_color: None,
-            ask_color: None,
-        }
-    }
-}
-
-/// Durable depth heatmap settings. Aeris Charts draws the recorded book in the chart's up (bid)
-/// and down (ask) colors.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DepthHeatmapSettings {
-    pub visible: bool,
-}
-
-impl Default for DepthHeatmapSettings {
-    fn default() -> Self {
-        Self { visible: true }
-    }
-}
-
-/// Durable open-interest sub-pane settings. A color left at `None` follows the chart default:
-/// the chart's bullish/bearish colors for candles and bars, and the default line color for line
-/// and area.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OpenInterestSettings {
-    pub visible: bool,
-    pub style: OpenInterestStyle,
-    pub line_color: Option<ChartColor>,
-    pub up_color: Option<ChartColor>,
-    pub down_color: Option<ChartColor>,
-}
-
-impl Default for OpenInterestSettings {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            style: OpenInterestStyle::Line,
-            line_color: None,
-            up_color: None,
-            down_color: None,
-        }
-    }
-}
-
-/// Volume unit displayed by the Liquidations sub-pane.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LiquidationUnit {
-    /// Quote USD notional liquidated (`contracts * price`).
-    #[default]
-    Usd,
-    /// Base-asset contracts liquidated.
-    Contracts,
-}
-
-/// Durable liquidations sub-pane settings. Unset colors follow the active chart theme:
-/// bullish/up for short liquidations (forced buys) and bearish/down for long liquidations
-/// (forced sells).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LiquidationsSettings {
-    pub visible: bool,
-    pub style: LiquidationStyle,
-    pub unit: LiquidationUnit,
-    pub long_color: Option<ChartColor>,
-    pub short_color: Option<ChartColor>,
-}
-
-impl Default for LiquidationsSettings {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            style: LiquidationStyle::Split,
-            unit: LiquidationUnit::Usd,
-            long_color: None,
-            short_color: None,
-        }
-    }
-}
-
-/// The colors order-flow indicators draw where their settings leave a color unset, as
-/// `#RRGGBB` or `#RRGGBBAA` for the color picker.
+/// The colors the footprint draws where its settings leave a color unset, as `#RRGGBB` or
+/// `#RRGGBBAA` for the color picker.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OrderFlowDefaultColors {
-    pub cumulative_delta_line: String,
-    /// The chart's up color: rising CVD candles and order-book bids.
-    pub bullish: String,
-    /// The chart's down color: falling CVD candles and order-book asks.
-    pub bearish: String,
     pub delta_positive: String,
     pub delta_negative: String,
-}
-
-/// Durable big-trades indicator settings. Aeris Charts rebuilds and filters the orders; the
-/// bubble colors always follow the platform theme tokens.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BigTradesSettings {
-    pub filter: BigTradesFilter,
-    pub size: BigTradesSize,
-    pub show_volume: bool,
-    pub visible: bool,
-}
-
-impl Default for BigTradesSettings {
-    fn default() -> Self {
-        let defaults = aeris_charts_engine::BigTradesOptions::default();
-        Self {
-            filter: defaults.filter,
-            size: defaults.size,
-            show_volume: defaults.show_volume,
-            visible: defaults.visible,
-        }
-    }
 }
 
 /// Durable volume indicator settings. Aeris Charts computes and draws the columns and their
@@ -816,13 +541,7 @@ pub fn chart_color_hex(color: Color) -> String {
 pub enum ChartSettingsRequest {
     /// One runtime-managed study, by its runtime study identity.
     Study(u64),
-    BigTrades,
     Volume,
-    CumulativeDelta,
-    DeltaHistogram,
-    OrderBookDepth,
-    OpenInterest,
-    Liquidations,
     SessionProfile(SessionProfileKind),
     /// One drawing, by its Aeris Charts identity.
     Drawing(DrawingId),
@@ -880,26 +599,6 @@ impl std::fmt::Display for OrderFlowApplyError {
 }
 
 impl std::error::Error for OrderFlowApplyError {}
-
-/// Why order-flow settings were refused; the chart keeps its current settings.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InvalidOrderFlowSettings {
-    /// A fixed big-trades minimum volume is not finite and positive.
-    BigTradesMinimumVolume,
-    /// Order-book depth settings are out of range.
-    OrderBookDepth,
-}
-
-impl std::fmt::Display for InvalidOrderFlowSettings {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::BigTradesMinimumVolume => "big-trades minimum volume must be finite and positive",
-            Self::OrderBookDepth => "order-book settings are out of range",
-        })
-    }
-}
-
-impl std::error::Error for InvalidOrderFlowSettings {}
 
 /// Aeris Charts-owned typed financial appearance, re-exported under the Terminal API name.
 pub type ChartAppearanceSettings = FinancialAppearance;
@@ -1145,8 +844,8 @@ pub struct AerisChartView {
     engine: ChartEngine,
     /// The platform theme the chart paints in; its mode selects the Aeris Charts theme.
     platform: AerisTheme,
-    /// Chart colors of the platform preset, pinned over Aeris Charts' own theme.
-    palette: PresetPalette,
+    /// Chart colors of the platform theme, pinned over Aeris Charts' own theme.
+    palette: PlatformPalette,
     renderer: GpuiChartRenderer,
     data_bridge: Option<ChartDataBridge>,
     displayed_provenance: DisplayedProvenance,
@@ -1172,12 +871,19 @@ pub struct AerisChartView {
     legend_panes: Vec<LegendPaneLayout>,
     frame: ChartFrame,
     axis_prims: Vec<Prim>,
+    /// The renderer's metrics and scale factor for its plan of `frame` and `axis_prims`.
+    /// `None` once either changes, so a repaint of an unchanged chart replays the plan
+    /// instead of lowering the whole frame again.
+    planned_frame: Option<(GpuiFrameMetrics, f32)>,
     built_for: (f32, f32, f32),
     layout_dirty: bool,
     fitted: bool,
     /// Host-selected presentation per external study, kept for outputs installed later.
     study_styles: std::collections::BTreeMap<u64, studies::StudyStyle>,
     study_update_badges: std::collections::BTreeMap<u64, studies::ChartStudyUpdateBadge>,
+    /// The last bar the crosshair read out, as its logical index and time key, which the
+    /// legend keeps showing while the crosshair moves over empty space.
+    legend_bar: std::cell::Cell<Option<(i64, i64)>>,
     /// The color Aeris Charts gave each external study output when it was installed.
     study_default_colors: std::collections::BTreeMap<(u64, usize), Option<String>>,
     /// Separate-pane heights the user chose, restored onto panes as they appear.
@@ -1197,7 +903,7 @@ pub struct AerisChartView {
     chart_type: ChartType,
     /// The user's own appearance while Aeris Charts paints a derived one: the platform palette
     /// pins theme-following colors. This keeps what the user chose, with its theme
-    /// provenance, so readback, persistence and a preset switch never see the derivation.
+    /// provenance, so readback, persistence and a theme switch never see the derivation.
     /// `None` only until the next paint reads the engine's appearance after construction or
     /// a reset.
     appearance_intent: Option<ChartAppearanceSettings>,
@@ -1205,10 +911,6 @@ pub struct AerisChartView {
     axis_appearance: ChartAxisAppearance,
     order_flow_settings: OrderFlowSettings,
     order_flow_state: Option<OrderFlowChartState>,
-    order_book_depth_state: Option<OrderBookDepthState>,
-    depth_heatmap_state: Option<DepthHeatmapState>,
-    open_interest_state: OpenInterestChartState,
-    liquidations_state: LiquidationsChartState,
     product_bars: ProductPriceBars,
     legend_options: ChartLegendOptions,
     /// Legend row pinned open by clicking it, so its controls stay steadily visible and clickable
@@ -1284,7 +986,7 @@ impl AerisChartView {
         let mut chart = Self {
             engine,
             platform: theme,
-            palette: PresetPalette::for_platform(&theme),
+            palette: PlatformPalette::for_platform(&theme),
             renderer: GpuiChartRenderer::new(),
             data_bridge: None,
             displayed_provenance: DisplayedProvenance::empty(),
@@ -1300,11 +1002,13 @@ impl AerisChartView {
             legend_panes: Vec::new(),
             frame: ChartFrame::default(),
             axis_prims: Vec::new(),
+            planned_frame: None,
             built_for: (0.0, 0.0, 0.0),
             layout_dirty: true,
             fitted: false,
             study_styles: std::collections::BTreeMap::new(),
             study_update_badges: std::collections::BTreeMap::new(),
+            legend_bar: std::cell::Cell::new(None),
             study_default_colors: std::collections::BTreeMap::new(),
             pane_heights: pane_heights::PaneHeights::default(),
             volume_profile: None,
@@ -1323,10 +1027,6 @@ impl AerisChartView {
             axis_appearance: ChartAxisAppearance::default(),
             order_flow_settings: OrderFlowSettings::default(),
             order_flow_state: None,
-            order_book_depth_state: None,
-            depth_heatmap_state: None,
-            open_interest_state: OpenInterestChartState::default(),
-            liquidations_state: LiquidationsChartState::default(),
             product_bars: ProductPriceBars::default(),
             legend_options: ChartLegendOptions::default(),
             active_legend_item: None,
@@ -1403,7 +1103,7 @@ impl AerisChartView {
         let mut chart = Self {
             engine,
             platform: theme,
-            palette: PresetPalette::for_platform(&theme),
+            palette: PlatformPalette::for_platform(&theme),
             renderer: GpuiChartRenderer::new(),
             data_bridge,
             displayed_provenance: DisplayedProvenance::from_snapshot(replay),
@@ -1419,11 +1119,13 @@ impl AerisChartView {
             legend_panes: Vec::new(),
             frame: ChartFrame::default(),
             axis_prims: Vec::new(),
+            planned_frame: None,
             built_for: (0.0, 0.0, 0.0),
             layout_dirty: true,
             fitted: false,
             study_styles: std::collections::BTreeMap::new(),
             study_update_badges: std::collections::BTreeMap::new(),
+            legend_bar: std::cell::Cell::new(None),
             study_default_colors: std::collections::BTreeMap::new(),
             pane_heights: pane_heights::PaneHeights::default(),
             volume_profile: None,
@@ -1442,10 +1144,6 @@ impl AerisChartView {
             axis_appearance: ChartAxisAppearance::default(),
             order_flow_settings: OrderFlowSettings::default(),
             order_flow_state: None,
-            order_book_depth_state: None,
-            depth_heatmap_state: None,
-            open_interest_state: OpenInterestChartState::default(),
-            liquidations_state: LiquidationsChartState::default(),
             product_bars,
             legend_options: ChartLegendOptions::default(),
             active_legend_item: None,
@@ -1557,17 +1255,16 @@ impl AerisChartView {
         let time_labels = TimeAxisLabels::of(&self.engine);
         let prev_canvas = self.canvas_overlay_theme();
         self.platform = theme;
-        self.palette = PresetPalette::for_platform(&theme);
+        self.palette = PlatformPalette::for_platform(&theme);
         let next_canvas = self.canvas_overlay_theme();
-        if (prev_canvas.preset, prev_canvas.mode) != (next_canvas.preset, next_canvas.mode) {
+        if prev_canvas.mode != next_canvas.mode {
             // Re-registering issues fresh raster keys, so it happens only on a real change.
             register_drawing_stamps(&mut self.engine, &next_canvas);
         }
         self.engine.set_theme(chart_theme(next_canvas.mode));
-        // Preset colors are pinned to the theme, so they follow a switch.
+        // Platform colors are pinned to the theme, so they follow a switch.
         self.sync_painted_appearance();
         apply_platform_chrome_contract(&mut self.engine, time_labels);
-        self.sync_big_trades_options();
         self.redraw_session_profiles();
         self.invalidate_series_layout();
     }
@@ -1672,11 +1369,11 @@ impl AerisChartView {
                 &intent.background_color
             }) {
             aeris_charts_engine::AppearanceColor::Custom(css_color) => Color::parse_css(css_color)
-                .map_or(c.surface, |parsed| {
+                .map_or(c.surface_primary, |parsed| {
                     ThemeColor::from_rgba8(parsed.r(), parsed.g(), parsed.b(), parsed.a())
-                        .over(c.surface)
+                        .over(c.surface_primary)
                 }),
-            aeris_charts_engine::AppearanceColor::Theme => c.surface,
+            aeris_charts_engine::AppearanceColor::Theme => c.surface_primary,
         };
         ChartThemePalette {
             is_dark: overlay.mode == aeris_design_system::ThemeMode::Dark,
@@ -1684,10 +1381,10 @@ impl AerisChartView {
             surface_rgba: theme_color_rgba_u32(c.surface_secondary.over(bg_color)),
             fg_rgba: theme_color_rgba_u32(c.text_default),
             muted_fg_rgba: theme_color_rgba_u32(c.text_secondary.over(bg_color)),
-            grid_rgba: theme_color_rgba_u32(c.border.over(bg_color)),
-            bull_rgba: theme_color_rgba_u32(c.bullish),
-            bear_rgba: theme_color_rgba_u32(c.bearish),
-            accent_rgba: theme_color_rgba_u32(c.primary),
+            grid_rgba: theme_color_rgba_u32(c.border_primary.over(bg_color)),
+            bull_rgba: theme_color_rgba_u32(c.positive),
+            bear_rgba: theme_color_rgba_u32(c.negative),
+            accent_rgba: theme_color_rgba_u32(c.accent),
         }
     }
 
@@ -2033,6 +1730,7 @@ impl AerisChartView {
     fn invalidate_series_frame(&mut self) {
         self.frame = ChartFrame::default();
         self.axis_prims.clear();
+        self.planned_frame = None;
     }
 
     /// Wakes the surface once a second so the countdown to the next bar moves on
@@ -2206,12 +1904,12 @@ impl AerisChartView {
         canvas_overlay_theme(&self.platform, background)
     }
 
-    fn canvas_palette(&self, intent: &ChartAppearanceSettings) -> PresetPalette {
+    fn canvas_palette(&self, intent: &ChartAppearanceSettings) -> PlatformPalette {
         let canvas_theme = canvas_overlay_theme(&self.platform, &intent.background_color);
-        if (canvas_theme.preset, canvas_theme.mode) == (self.platform.preset, self.platform.mode) {
+        if canvas_theme.mode == self.platform.mode {
             self.palette.clone()
         } else {
-            PresetPalette::for_platform(&canvas_theme)
+            PlatformPalette::for_platform(&canvas_theme)
         }
     }
 
@@ -2220,8 +1918,7 @@ impl AerisChartView {
         let prev_canvas = self.canvas_overlay_theme();
         let intent = with_canvas_of(before.clone(), appearance);
         let next_canvas = canvas_overlay_theme(&self.platform, &intent.background_color);
-        let canvas_mode_changed =
-            (prev_canvas.preset, prev_canvas.mode) != (next_canvas.preset, next_canvas.mode);
+        let canvas_mode_changed = prev_canvas.mode != next_canvas.mode;
         let painted = self.painted_appearance(&intent);
         if canvas_mode_changed {
             let time_labels = TimeAxisLabels::of(&self.engine);
@@ -2232,7 +1929,6 @@ impl AerisChartView {
             self.appearance_intent = Some(intent);
             self.apply_platform_chart_colors();
             apply_platform_chrome_contract(&mut self.engine, time_labels);
-            self.sync_big_trades_options();
             self.redraw_session_profiles();
         } else {
             self.engine.apply_financial_canvas_appearance(&painted);
@@ -2261,7 +1957,7 @@ impl AerisChartView {
     }
 
     /// What Aeris Charts paints for the user's `intent`: theme-following colors pinned to
-    /// the canvas-adaptive preset palette. A hollow chart type is engine-owned (`CandleBody`)
+    /// the canvas-adaptive platform palette. A hollow chart type is engine-owned (`CandleBody`)
     /// and derives nothing here.
     fn painted_appearance(&self, intent: &ChartAppearanceSettings) -> ChartAppearanceSettings {
         self.canvas_palette(intent).pin(intent)
@@ -2292,7 +1988,7 @@ impl AerisChartView {
         self.appearance_intent = Some(intent);
     }
 
-    /// Paints the platform-owned chart colors the typed appearance does not carry: a preset's
+    /// Paints the platform-owned chart colors the typed appearance does not carry: the theme's
     /// layout colors and the axis colors. Aeris Charts resets them on every theme switch and
     /// canvas edit, so each of those repaints them.
     fn apply_platform_chart_colors(&mut self) {
@@ -2329,7 +2025,7 @@ impl AerisChartView {
         self.engine.reset_style_to_defaults();
         self.appearance_intent = None;
         self.axis_appearance = ChartAxisAppearance::default();
-        if (prev_canvas.preset, prev_canvas.mode) != (self.platform.preset, self.platform.mode) {
+        if prev_canvas.mode != self.platform.mode {
             register_drawing_stamps(&mut self.engine, &self.platform);
             self.engine.set_theme(chart_theme(self.platform.mode));
         }
@@ -2503,9 +2199,19 @@ impl AerisChartView {
         self.engine.trading_snapshot()
     }
 
-    /// Resolves one host command acknowledgement or rejection.
-    pub fn resolve_trading_intent(&mut self, sequence: u32, accepted: bool) -> bool {
-        self.engine.resolve_trading_intent(sequence, accepted)
+    /// Resolves one host command acknowledgement or rejection, repainting the chart when its
+    /// pending order line changed.
+    pub fn resolve_trading_intent(
+        &mut self,
+        sequence: u32,
+        accepted: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let resolved = self.engine.resolve_trading_intent(sequence, accepted);
+        if resolved {
+            cx.notify();
+        }
+        resolved
     }
 
     /// Replaces the chart-local alert indicators from host-authoritative state.
@@ -2911,6 +2617,7 @@ impl AerisChartView {
         if !preparation.frame_built {
             return false;
         }
+        self.planned_frame = None;
         if preparation.dpr_changed {
             self.renderer.invalidate_caches();
         }
@@ -2955,11 +2662,34 @@ impl AerisChartView {
         );
         let prepared = PreparedAerisFrame::from_engine(&self.frame, &self.engine)
             .with_axis(&self.axis_prims, &[]);
-        if let Err(error) =
-            self.renderer
-                .paint_frame(&prepared, viewport, window.scale_factor(), window, cx)
-        {
-            diagnostic!("Aeris Charts frame skipped: {error}");
+        let scale_factor = window.scale_factor();
+        // Another view's change repaints the whole window; this chart's frame is unchanged
+        // then, so the renderer replays the plan it already lowered.
+        let painted = match self.planned_frame {
+            Some((metrics, planned_scale)) if planned_scale.to_bits() == scale_factor.to_bits() => {
+                let metrics = GpuiFrameMetrics {
+                    plan_nanos: 0,
+                    ..metrics
+                };
+                self.renderer.paint_planned_frame(
+                    &prepared,
+                    viewport,
+                    scale_factor,
+                    window,
+                    cx,
+                    metrics,
+                )
+            }
+            _ => self
+                .renderer
+                .paint_frame(&prepared, viewport, scale_factor, window, cx),
+        };
+        match painted {
+            Ok(metrics) => self.planned_frame = Some((metrics, scale_factor)),
+            Err(error) => {
+                self.planned_frame = None;
+                diagnostic!("Aeris Charts frame skipped: {error}");
+            }
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -3101,8 +2831,6 @@ pub use bar_replay::{
     ChartReplayBar, ChartReplayCommand, ChartReplayError, ChartReplayResume, ChartReplaySession,
     ChartReplayState,
 };
-mod builtin_indicators;
-pub use builtin_indicators::BuiltinIndicator;
 mod export;
 mod history;
 mod host_events;
@@ -3116,21 +2844,12 @@ use legend::{
     LegendItem, LegendPaneLayout, LegendPresence, LegendPresentation, LegendRow, LegendValue,
     chart_legend_layers,
 };
-mod order_book_depth;
-use order_book_depth::OrderBookDepthState;
-mod depth_heatmap;
-use depth_heatmap::DepthHeatmapState;
-mod open_interest;
-use open_interest::{OPEN_INTEREST_STUDY_ID, OpenInterestChartState};
-mod liquidations;
-pub use liquidations::ChartLiquidationSample;
-use liquidations::{LIQUIDATIONS_STUDY_ID, LiquidationsChartState};
 mod order_flow;
 mod palette;
 pub use palette::{ChartAxisAppearance, ChartThemeDefaults};
 mod pane_heights;
 mod price_axis_menu;
-use palette::{PresetPalette, canvas_overlay_theme, chart_theme, effective_color};
+use palette::{PlatformPalette, canvas_overlay_theme, chart_theme, effective_color};
 pub use pane_heights::{ChartPaneContent, ChartPaneHeight};
 use price_axis_menu::price_format_min_move;
 pub use price_axis_menu::{PriceAxisMenuAction, PriceAxisMenuState};

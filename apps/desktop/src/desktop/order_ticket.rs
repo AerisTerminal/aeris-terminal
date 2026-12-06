@@ -1,13 +1,17 @@
-//! The order ticket in the order entry panel: the symbol and its position, the quantity, the
-//! broker and account, the buy and sell order grid, an optional stop-and-target bracket and
-//! the account's workflows. Market orders use the solid buy and sell fills, resting orders
-//! the tinted ones.
+//! The order ticket in the order entry panel: the symbol and its position, the broker and
+//! account, one order-type picker (Market, Limit, Stop, Stop limit) with the Stop and Limit
+//! price fields the selected type sends (each follows the market until the user sets a price,
+//! and Limit fills from the bid or ask), the quantity and the Ticks diff distance that measures
+//! prices from the touch instead, an optional stop-and-target bracket and the account's
+//! workflows. Two buttons send
+//! the order: Buy (accent) and Sell (danger), each naming its quantity and what it sends. Cancel
+//! all and Flatten are default buttons.
 
 mod ticket_workflows;
 
 use super::order_templates_view::{OrderTemplateChoice, OrderTemplateDraft};
 use super::*;
-use aeris_localization::{Text, common, order_templates, panels, tr, tr_count};
+use aeris_localization::{Text, chart_ui, order_templates, panels, tr, tr_count};
 use aeris_trading_runtime::{OrderTemplate, order_template_key};
 use gpui::ClickEvent;
 
@@ -22,9 +26,12 @@ const STOP_OFFSET_REQUIRED: Text = panels::TICKET_STOP_OFFSET_REQUIRED;
 /// The ticket's resting-order offset and bracket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct TicketSettings {
-    /// While on, LMT and STP orders rest `offset_ticks` away from the touch.
+    /// While on, limit and stop orders rest `offset_ticks` away from the touch on their own
+    /// side instead of at the stop and limit fields.
     pub(super) offset_enabled: bool,
     pub(super) offset_ticks: u32,
+    /// The order type Buy and Sell send.
+    order_type: TicketAction,
     /// While on, every ticket order carries a stop and a target.
     pub(super) bracket_enabled: bool,
     pub(super) stop_ticks: u32,
@@ -36,6 +43,7 @@ impl Default for TicketSettings {
         Self {
             offset_enabled: false,
             offset_ticks: 0,
+            order_type: TicketAction::Market,
             bracket_enabled: false,
             stop_ticks: 8,
             target_ticks: 16,
@@ -44,11 +52,13 @@ impl Default for TicketSettings {
 }
 
 impl TicketSettings {
-    const fn offset(self) -> u32 {
+    /// The Ticks diff distance while it is on; while it is off, orders send the ticket's stop
+    /// and limit price fields.
+    const fn ticks_diff(self) -> Option<u32> {
         if self.offset_enabled {
-            self.offset_ticks
+            Some(self.offset_ticks)
         } else {
-            0
+            None
         }
     }
 
@@ -115,6 +125,87 @@ impl TicketNumber {
     }
 }
 
+/// The ticket's typed prices: a stop's trigger and a limit's price. A stop limit sends both.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TicketPriceField {
+    Stop,
+    Limit,
+}
+
+impl TicketPriceField {
+    const ALL: [Self; 2] = [Self::Stop, Self::Limit];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Stop => 0,
+            Self::Limit => 1,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Stop => tr!(panels::TICKET_TYPE_STOP),
+            Self::Limit => tr!(panels::TICKET_TYPE_LIMIT),
+        }
+    }
+
+    /// Whether orders of `action` send this price.
+    const fn used_by(self, action: TicketAction) -> bool {
+        match self {
+            Self::Stop => matches!(action, TicketAction::Stop | TicketAction::StopLimit),
+            Self::Limit => matches!(action, TicketAction::Limit | TicketAction::StopLimit),
+        }
+    }
+}
+
+/// One price field: it follows the market until the user sets a price on this instrument.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum TicketPriceEntry {
+    /// The suggested price from the touch at the click.
+    #[default]
+    Market,
+    /// The user's price in price units; `None` while the typed text is not a price.
+    Typed(Option<i64>),
+}
+
+/// The prices the user set, for the one instrument and price scale they were set on. Another
+/// instrument's fields follow its own market again.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct TicketPrices {
+    instrument: Option<String>,
+    scale: u8,
+    entries: [TicketPriceEntry; 2],
+}
+
+impl TicketPrices {
+    fn entries(&self, instrument: &str, scale: u8) -> [TicketPriceEntry; 2] {
+        if self.instrument.as_deref() == Some(instrument) && self.scale == scale {
+            self.entries
+        } else {
+            [TicketPriceEntry::Market; 2]
+        }
+    }
+
+    /// Makes `instrument` the one the entries belong to, dropping another instrument's prices.
+    fn adopt(&mut self, instrument: &str, scale: u8) {
+        if self.instrument.as_deref() != Some(instrument) || self.scale != scale {
+            *self = Self {
+                instrument: Some(instrument.to_string()),
+                scale,
+                entries: [TicketPriceEntry::Market; 2],
+            };
+        }
+    }
+}
+
+/// The instrument the ticket prices, with the touch its prices are measured from.
+#[derive(Clone, Debug)]
+struct TicketMarket {
+    instrument: String,
+    scale: u8,
+    touch: TicketTouch,
+}
+
 /// The ticket's select menus; at most one is open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TicketMenu {
@@ -130,6 +221,9 @@ pub(super) enum TicketMenu {
 pub(super) struct OrderTicketControls {
     inputs: [Entity<InputState>; 3],
     invalid: [bool; 3],
+    /// The stop and limit price fields, shown while the user holds a price in them.
+    price_inputs: [Entity<InputState>; 2],
+    prices: TicketPrices,
     open_menu: Option<TicketMenu>,
     /// The workflow chosen in the Workflows section; while it is not among the account's
     /// workflows the section shows the first that applies here.
@@ -138,17 +232,22 @@ pub(super) struct OrderTicketControls {
 
 impl OrderTicketControls {
     pub(super) fn new(settings: TicketSettings, window: &mut Window, cx: &mut App) -> Self {
-        let inputs = TicketNumber::ALL.map(|number| {
+        let mut right_aligned = |value: String| {
             let input = cx.new(|input_cx| InputState::new(window, input_cx));
             input.update(cx, |input, input_cx| {
                 input.set_text_align(gpui::TextAlign::Right, input_cx);
-                input.set_value(number.value(&settings).to_string(), window, input_cx);
+                input.set_value(value, window, input_cx);
             });
             input
-        });
+        };
+        let inputs =
+            TicketNumber::ALL.map(|number| right_aligned(number.value(&settings).to_string()));
+        let price_inputs = TicketPriceField::ALL.map(|_| right_aligned(String::new()));
         Self {
             inputs,
             invalid: [false; 3],
+            price_inputs,
+            prices: TicketPrices::default(),
             open_menu: None,
             workflow: None,
         }
@@ -160,6 +259,10 @@ impl OrderTicketControls {
 
     const fn invalid(&self, number: TicketNumber) -> bool {
         self.invalid[number.index()]
+    }
+
+    const fn price_input(&self, field: TicketPriceField) -> &Entity<InputState> {
+        &self.price_inputs[field.index()]
     }
 }
 
@@ -188,6 +291,32 @@ pub(super) fn subscribe_order_ticket_inputs(
             })
             .detach();
     }
+    for field in TicketPriceField::ALL {
+        let input = surface.read(cx).order_ticket.price_input(field).clone();
+        let target = surface.downgrade();
+        window
+            .subscribe(&input, cx, move |_, event: &InputEvent, _, cx| {
+                let Some(target) = target.upgrade() else {
+                    return;
+                };
+                target.update(cx, |surface, surface_cx| match event {
+                    InputEvent::Change => surface.apply_ticket_price_text(field, surface_cx),
+                    InputEvent::PressEnter { .. } | InputEvent::Blur => {
+                        surface.settle_ticket_price(field, surface_cx);
+                    }
+                    InputEvent::Focus => {}
+                });
+            })
+            .detach();
+    }
+}
+
+/// Parses a typed price on the instrument's price scale; zero and negative prices are not
+/// prices.
+fn parse_ticket_price(text: &str, scale: u8) -> Option<i64> {
+    aeris_market_data::parse_decimal_to_fixed(text, u32::from(scale))
+        .ok()
+        .filter(|units| *units > 0)
 }
 
 impl WorkspaceSurface {
@@ -219,6 +348,88 @@ impl WorkspaceSurface {
             });
         }
         cx.notify();
+    }
+
+    fn apply_ticket_price_text(&mut self, field: TicketPriceField, cx: &mut Context<Self>) {
+        let prices = &mut self.order_ticket.prices;
+        if prices.instrument.is_none() {
+            return;
+        }
+        let text = self.order_ticket.price_inputs[field.index()]
+            .read(cx)
+            .value();
+        prices.entries[field.index()] =
+            TicketPriceEntry::Typed(parse_ticket_price(text.as_ref(), prices.scale));
+        cx.notify();
+    }
+
+    /// Leaving a price field: an emptied field follows the market again.
+    fn settle_ticket_price(&mut self, field: TicketPriceField, cx: &mut Context<Self>) {
+        let text = self.order_ticket.price_inputs[field.index()]
+            .read(cx)
+            .value();
+        if text.trim().is_empty() {
+            self.order_ticket.prices.entries[field.index()] = TicketPriceEntry::Market;
+            cx.notify();
+        }
+    }
+
+    /// Holds `units` in a price field of `market`'s instrument (an empty field while the
+    /// market offers no price), optionally to edit it next.
+    fn hold_ticket_price(
+        &mut self,
+        field: TicketPriceField,
+        market: &TicketMarket,
+        units: Option<i64>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prices = &mut self.order_ticket.prices;
+        prices.adopt(&market.instrument, market.scale);
+        prices.entries[field.index()] = TicketPriceEntry::Typed(units);
+        let input = self.order_ticket.price_input(field).clone();
+        let text = units.map_or_else(String::new, |units| {
+            market_price_text(units, u32::from(market.scale))
+        });
+        input.update(cx, |input, input_cx| {
+            input.set_value(text, window, input_cx);
+            if focus {
+                input.focus(window, input_cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Sends a Buy or Sell to the chart's replay, priced from its newest revealed close. The
+    /// replay rests one entry price: a stop limit's stop.
+    fn place_replay_ticket_order(
+        &mut self,
+        settings: TicketSettings,
+        side: aeris_trading::OrderSide,
+        quantity: aeris_desktop::trading::OrderQuantity,
+        entries: [TicketPriceEntry; 2],
+        cx: &mut Context<Self>,
+    ) {
+        let order = super::bar_replay_trading::ReplayTicketOrder {
+            side,
+            quantity,
+            bracket: settings.bracket(),
+        };
+        self.place_bar_replay_ticket_order(
+            order,
+            |touch| {
+                ticket_pricing(
+                    settings.order_type,
+                    side,
+                    settings.ticks_diff(),
+                    entries,
+                    TicketTouch::of_replay(touch),
+                )
+                .map(|pricing| pricing.price_units)
+            },
+            cx,
+        );
     }
 
     fn update_ticket(&mut self, change: impl FnOnce(&mut TicketSettings), cx: &mut Context<Self>) {
@@ -413,7 +624,7 @@ pub(super) fn trading_order_controls(
         .gap(px(GAP))
         .p_2()
         .text_xs()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .text_color(gpui_color(colors.text_default))
         .child(symbol_field(state))
         .when(view.replay.is_some(), |ticket| {
@@ -428,15 +639,25 @@ pub(super) fn trading_order_controls(
         })
         .child(position_stats(state, &view))
         .child(quantity_field(state))
-        .child(broker_field(state, &view))
-        .child(account_field(state, &view))
+        .child(
+            // `.ticket-pair`: broker and account side by side, sharing the row equally.
+            div()
+                .flex()
+                .gap(px(GAP))
+                .child(div().flex_1().min_w_0().child(broker_field(state, &view)))
+                .child(div().flex_1().min_w_0().child(account_field(state, &view))),
+        )
+        .child(div().my_1().h_px().bg(gpui_color(colors.border_divider)))
+        .child(type_picker(state))
+        .children(price_fields(state))
         .child(offset_field(state))
-        .child(order_grid(state, &view))
-        .child(div().my_1().h_px().bg(gpui_color(colors.border)))
+        .child(div().my_1().h_px().bg(gpui_color(colors.border_divider)))
         .child(order_template_field(state))
         .child(bracket_header(state))
         .child(bracket_fields(state, &view))
-        .child(div().my_1().h_px().bg(gpui_color(colors.border)))
+        .child(submit_buttons(state, &view))
+        .child(action_buttons(state, &view))
+        .child(div().my_1().h_px().bg(gpui_color(colors.border_divider)))
         .child(ticket_workflows::workflow_section(state, &view))
         .child(
             div()
@@ -474,7 +695,7 @@ fn field_frame(theme: &AerisTheme) -> Div {
         .gap_2()
         .border(platform_border_width(theme))
         .border_color(gpui_color(field_border(theme)))
-        .rounded(radius(RadiusToken::Default))
+        .rounded(radius(RadiusToken::Df))
         .bg(gpui_color(colors.surface_secondary))
 }
 
@@ -484,7 +705,7 @@ fn locked_field(theme: &AerisTheme) -> Div {
     field_frame(theme)
         .border_color(gpui::transparent_black())
         .bg(gpui_color(colors.disabled_bg))
-        .text_color(gpui_color(colors.text_muted))
+        .text_color(gpui_color(colors.text_tertiary))
 }
 
 fn field_label(label: &'static str, color: ThemeColor) -> Div {
@@ -656,8 +877,8 @@ fn position_stats(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
     let (currency, open_pnl, daily_pnl) = ticket_money(state, view);
     let net = view.net_quantity();
     let tint = match net.map(|net| net.units().signum()) {
-        Some(1) => Some((colors.buy_subtle, colors.buy_subtle_foreground)),
-        Some(-1) => Some((colors.sell_subtle, colors.sell_subtle_foreground)),
+        Some(1) => Some((colors.positive_subtle, colors.text_positive)),
+        Some(-1) => Some((colors.negative_subtle, colors.text_negative)),
         _ => None,
     };
     // A long or short position tints its row with the side's subtle fill.
@@ -708,7 +929,7 @@ fn money_stat(
     let color = match value.map(|value| value.units().signum()) {
         Some(1) => colors.text_positive,
         Some(-1) => colors.text_negative,
-        _ => colors.text_muted,
+        _ => colors.text_tertiary,
     };
     field_frame(theme)
         .justify_between()
@@ -923,7 +1144,7 @@ fn ticks_value(
             .into_any_element()
     } else {
         field_value(number.value(&state.trading.order_entry.ticket).to_string())
-            .text_color(gpui_color(state.theme.colors.text_muted))
+            .text_color(gpui_color(state.theme.colors.text_tertiary))
             .into_any_element()
     }
 }
@@ -953,100 +1174,153 @@ fn offset_field(state: &TradingOrderControlsState<'_>) -> Div {
         .child(ticks_value(state, TicketNumber::Offset, enabled))
 }
 
-/// The order a ticket button sends.
+/// The order type the ticket's picker selects; Buy and Sell send it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TicketAction {
     /// At the market.
     Market,
-    /// A limit order joining the touch: the bid for a buy, the ask for a sell.
-    Touch,
-    /// A limit order `offset` ticks behind the touch.
+    /// A limit order at the Limit field, or with Ticks diff on `offset` ticks behind the
+    /// touch (with no offset it joins the touch).
     Limit,
-    /// A stop `offset` ticks beyond the touch.
+    /// A stop at the Stop field, or with Ticks diff on `offset` ticks beyond the touch.
     Stop,
-    /// A stop limit whose limit is its stop price.
+    /// A stop limit at the Stop and Limit fields; with Ticks diff on its limit is its stop.
     StopLimit,
 }
 
 impl TicketAction {
-    const ROWS: [Self; 5] = [
-        Self::Market,
-        Self::Touch,
-        Self::Limit,
-        Self::Stop,
-        Self::StopLimit,
-    ];
+    const TYPES: [Self; 4] = [Self::Market, Self::Limit, Self::Stop, Self::StopLimit];
 
-    const fn label(self, side: aeris_trading::OrderSide) -> &'static str {
-        match (self, side) {
-            (Self::Market, _) => "MKT",
-            (Self::Touch, aeris_trading::OrderSide::Buy) => "BID",
-            (Self::Touch, aeris_trading::OrderSide::Sell) => "ASK",
-            (Self::Limit, _) => "LMT",
-            (Self::Stop, _) => "STP",
-            (Self::StopLimit, _) => "STP LMT",
+    fn label(self) -> Text {
+        match self {
+            Self::Market => panels::TICKET_TYPE_MARKET,
+            Self::Limit => panels::TICKET_TYPE_LIMIT,
+            Self::Stop => panels::TICKET_TYPE_STOP,
+            Self::StopLimit => panels::TICKET_TYPE_STOP_LIMIT,
         }
     }
 
     const fn order_type(self) -> aeris_trading::OrderType {
         match self {
             Self::Market => aeris_trading::OrderType::Market,
-            Self::Touch | Self::Limit => aeris_trading::OrderType::Limit,
+            Self::Limit => aeris_trading::OrderType::Limit,
             Self::Stop => aeris_trading::OrderType::Stop,
             Self::StopLimit => aeris_trading::OrderType::StopLimit,
         }
     }
-
-    const fn variant(self, side: aeris_trading::OrderSide) -> ButtonVariant {
-        match (self, side) {
-            (Self::Market, side) => trade_variant(side),
-            (_, aeris_trading::OrderSide::Buy) => ButtonVariant::BuySubtle,
-            (_, aeris_trading::OrderSide::Sell) => ButtonVariant::SellSubtle,
-        }
-    }
-}
-
-/// The exact price a ticket action rests at, on the book's price grid. A limit rests behind
-/// the touch (below the bid for a buy) and a stop beyond it (above the ask for a buy), each
-/// `offset_ticks` away; a stop at the touch would trigger at once, so it needs an offset.
-fn ticket_price(
-    action: TicketAction,
-    side: aeris_trading::OrderSide,
-    frame: &aeris_market_data::OrderBookFrame,
-    offset_ticks: u32,
-) -> Result<Option<i64>, &'static str> {
-    let touch = TicketTouch {
-        bid: frame.best_bid.as_ref().map(|level| level.price),
-        ask: frame.best_ask.as_ref().map(|level| level.price),
-        tick: frame.price_increment,
-    };
-    touch_price(action, side, touch, offset_ticks)
-}
-
-/// The same price on a replaying chart, where the newest revealed close is both the bid and
-/// the ask.
-fn replay_ticket_price(
-    action: TicketAction,
-    side: aeris_trading::OrderSide,
-    replay: super::bar_replay_trading::ReplayTouch,
-    offset_ticks: u32,
-) -> Result<Option<i64>, &'static str> {
-    let touch = TicketTouch {
-        bid: Some(replay.close_units),
-        ask: Some(replay.close_units),
-        tick: replay.tick_units,
-    };
-    touch_price(action, side, touch, offset_ticks)
 }
 
 /// The touch a ticket price is measured from, in price units.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct TicketTouch {
     bid: Option<i64>,
     ask: Option<i64>,
     tick: Option<i64>,
 }
 
+impl TicketTouch {
+    /// The book's best bid and ask on its price grid.
+    fn of_frame(frame: &aeris_market_data::OrderBookFrame) -> Self {
+        Self {
+            bid: frame.best_bid.as_ref().map(|level| level.price),
+            ask: frame.best_ask.as_ref().map(|level| level.price),
+            tick: frame.price_increment,
+        }
+    }
+
+    /// A replaying chart's touch: the newest revealed close is both the bid and the ask.
+    const fn of_replay(replay: super::bar_replay_trading::ReplayTouch) -> Self {
+        Self {
+            bid: Some(replay.close_units),
+            ask: Some(replay.close_units),
+            tick: replay.tick_units,
+        }
+    }
+
+    fn tick(self) -> Result<i64, &'static str> {
+        self.tick
+            .filter(|tick| *tick > 0)
+            .ok_or(tr!(panels::TICKET_PRICE_INCREMENT_UNKNOWN))
+    }
+}
+
+/// How far beyond the ask a stop field suggests its trigger while it follows the market.
+const SUGGESTED_STOP_TICKS: i64 = 4;
+
+/// The price a field shows and sends while it follows the market: a limit at the bid and a
+/// stop four ticks above the ask.
+fn suggested_price(field: TicketPriceField, touch: TicketTouch) -> Result<i64, &'static str> {
+    let waiting = tr!(panels::TICKET_PRICE_WAITING);
+    match field {
+        TicketPriceField::Limit => touch.bid.ok_or(waiting),
+        TicketPriceField::Stop => {
+            let ask = touch.ask.ok_or(waiting)?;
+            SUGGESTED_STOP_TICKS
+                .checked_mul(touch.tick()?)
+                .and_then(|distance| ask.checked_add(distance))
+                .ok_or(tr!(panels::TICKET_PRICE_INVALID))
+        }
+    }
+}
+
+fn field_price(
+    field: TicketPriceField,
+    entry: TicketPriceEntry,
+    touch: TicketTouch,
+) -> Result<i64, &'static str> {
+    match entry {
+        TicketPriceEntry::Market => suggested_price(field, touch),
+        TicketPriceEntry::Typed(Some(units)) => Ok(units),
+        TicketPriceEntry::Typed(None) => Err(tr!(panels::TICKET_PRICE_INVALID)),
+    }
+}
+
+/// The prices one ticket order sends: its limit or stop price (a stop limit's stop), and a
+/// stop limit's own limit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct TicketPricing {
+    price_units: Option<i64>,
+    limit_units: Option<i64>,
+}
+
+/// Prices a ticket order. With Ticks diff on, a resting order is measured from the touch on
+/// its own side; otherwise it sends the stop and limit fields, each the user's price or the
+/// market's suggestion.
+fn ticket_pricing(
+    action: TicketAction,
+    side: aeris_trading::OrderSide,
+    offset_ticks: Option<u32>,
+    entries: [TicketPriceEntry; 2],
+    touch: TicketTouch,
+) -> Result<TicketPricing, &'static str> {
+    if let Some(offset) = offset_ticks {
+        return touch_price(action, side, touch, offset).map(|price_units| TicketPricing {
+            price_units,
+            limit_units: None,
+        });
+    }
+    let price = |field: TicketPriceField| field_price(field, entries[field.index()], touch);
+    Ok(match action {
+        TicketAction::Market => TicketPricing::default(),
+        TicketAction::Limit => TicketPricing {
+            price_units: Some(price(TicketPriceField::Limit)?),
+            limit_units: None,
+        },
+        TicketAction::Stop => TicketPricing {
+            price_units: Some(price(TicketPriceField::Stop)?),
+            limit_units: None,
+        },
+        TicketAction::StopLimit => TicketPricing {
+            price_units: Some(price(TicketPriceField::Stop)?),
+            limit_units: Some(price(TicketPriceField::Limit)?),
+        },
+    })
+}
+
+/// The exact price a ticket action rests at with Ticks diff on, on the book's price grid. A
+/// limit rests behind the touch (below the bid for a buy) and a stop beyond it (above the ask
+/// for a buy), each `offset_ticks` away; a stop at the touch would trigger at once, so it
+/// needs an offset.
 fn touch_price(
     action: TicketAction,
     side: aeris_trading::OrderSide,
@@ -1056,17 +1330,15 @@ fn touch_price(
     use aeris_trading::OrderSide::{Buy, Sell};
     let (touch, below) = match (action, side) {
         (TicketAction::Market, _) => return Ok(None),
-        (TicketAction::Touch | TicketAction::Limit, Buy)
-        | (TicketAction::Stop | TicketAction::StopLimit, Sell) => (bid, true),
-        (TicketAction::Touch | TicketAction::Limit, Sell)
-        | (TicketAction::Stop | TicketAction::StopLimit, Buy) => (ask, false),
+        (TicketAction::Limit, Buy) | (TicketAction::Stop | TicketAction::StopLimit, Sell) => {
+            (bid, true)
+        }
+        (TicketAction::Limit, Sell) | (TicketAction::Stop | TicketAction::StopLimit, Buy) => {
+            (ask, false)
+        }
     };
     let touch = touch.ok_or(tr!(panels::TICKET_PRICE_WAITING))?;
-    let offset = if action == TicketAction::Touch {
-        0
-    } else {
-        offset_ticks
-    };
+    let offset = offset_ticks;
     if offset == 0 && matches!(action, TicketAction::Stop | TicketAction::StopLimit) {
         return Err(STOP_OFFSET_REQUIRED.get());
     }
@@ -1090,71 +1362,277 @@ fn touch_price(
     .ok_or(tr!(panels::TICKET_PRICE_INVALID))
 }
 
-fn order_grid(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -> Div {
-    let theme = state.theme;
-    let side_label = |label: &'static str| {
-        div()
-            .flex_1()
-            .py(px(2.0))
-            .flex()
-            .justify_center()
-            .text_size(px(11.0))
-            .font_weight(platform_font_weight(TypographyRole::Strong))
-            .text_color(gpui_color(theme.colors.text_secondary))
-            .child(label)
-    };
-    let row = |left: Button, right: Button| {
-        div()
-            .flex()
-            .gap(px(GAP))
-            .child(left.flex_1())
-            .child(right.flex_1())
-    };
-    let mut grid = div().mt_1().flex().flex_col().gap(px(GAP)).child(
-        div()
-            .flex()
-            .gap(px(GAP))
-            .child(side_label(tr!(panels::TICKET_SIDE_BUY)))
-            .child(side_label(tr!(panels::TICKET_SIDE_SELL))),
-    );
-    for action in TicketAction::ROWS {
-        grid = grid.child(row(
-            order_button(state, view, action, aeris_trading::OrderSide::Buy),
-            order_button(state, view, action, aeris_trading::OrderSide::Sell),
-        ));
+/// The order-type picker: a segmented control whose selected segment is the surface control.
+fn type_picker(state: &TradingOrderControlsState<'_>) -> TabList {
+    let selected = state.trading.order_entry.ticket.order_type;
+    let mut picker =
+        TabList::segmented("ticket_types", tr!(panels::TICKET_ORDER_TYPE), state.theme);
+    for action in TicketAction::TYPES {
+        let app = state.app.clone();
+        picker = picker.child(
+            Tab::new(("ticket_type", action as usize), state.theme)
+                .segment()
+                .selected(action == selected)
+                .on_click(move |_, _, cx| {
+                    app.update(cx, |surface, surface_cx| {
+                        surface.update_ticket(|ticket| ticket.order_type = action, surface_cx);
+                    });
+                })
+                .child(action.label().get()),
+        );
     }
-    grid.child(row(cancel_button(state, view), flat_button(state, view)))
+    picker
+}
+
+/// The instrument the ticket prices and its touch: the replay's newest close while the chart
+/// replays, else the book's best bid and ask.
+fn ticket_market(state: &TradingOrderControlsState<'_>) -> Option<TicketMarket> {
+    let product = state.product?;
+    let scale = u8::try_from(product.price_scale).ok()?;
+    let touch = match state.replay {
+        Some(replay) => replay.touch.map_or_default(TicketTouch::of_replay),
+        None => state
+            .frame
+            .filter(|frame| frame.instrument_id == product.instrument_id)
+            .map_or_default(TicketTouch::of_frame),
+    };
+    Some(TicketMarket {
+        instrument: product.instrument_id.clone(),
+        scale,
+        touch,
+    })
+}
+
+/// The Stop and Limit price rows the selected order type sends.
+fn price_fields(state: &TradingOrderControlsState<'_>) -> Vec<AnyElement> {
+    let action = state.trading.order_entry.ticket.order_type;
+    let market = ticket_market(state);
+    TicketPriceField::ALL
+        .into_iter()
+        .filter(|field| field.used_by(action))
+        .map(|field| price_field(state, market.as_ref(), field))
+        .collect()
+}
+
+/// One price row: the user's price while they hold one, else the market's suggestion, which a
+/// click takes over to edit. With Ticks diff on, the row only says where orders rest.
+fn price_field(
+    state: &TradingOrderControlsState<'_>,
+    market: Option<&TicketMarket>,
+    field: TicketPriceField,
+) -> AnyElement {
+    let theme = state.theme;
+    let colors = theme.colors;
+    let label = field_label(field.label(), colors.text_secondary);
+    if let Some(ticks) = state.trading.order_entry.ticket.ticks_diff() {
+        return locked_field(theme)
+            .child(label)
+            .child(field_value(tr!(
+                panels::TICKET_PRICE_FROM_MARKET,
+                ticks = ticks
+            )))
+            .into_any_element();
+    }
+    let entry = market.map_or(TicketPriceEntry::Market, |market| {
+        state
+            .controls
+            .prices
+            .entries(&market.instrument, market.scale)[field.index()]
+    });
+    let row = match entry {
+        TicketPriceEntry::Typed(units) => field_frame(theme)
+            .when(units.is_none(), |row| {
+                row.border_color(gpui_color(colors.danger))
+            })
+            .child(label)
+            .child(
+                Input::new(state.controls.price_input(field))
+                    .appearance(false)
+                    .bordered(false)
+                    .flex_1(),
+            ),
+        TicketPriceEntry::Market => {
+            let suggestion = market.and_then(|market| suggested_price(field, market.touch).ok());
+            let text = match (suggestion, market) {
+                (Some(units), Some(market)) => market_price_text(units, u32::from(market.scale)),
+                _ => "--".to_string(),
+            };
+            let app = state.app.clone();
+            let take_over = market.cloned();
+            field_frame(theme)
+                .cursor_text()
+                .child(label)
+                .child(field_value(text))
+                .when_some(take_over, |row, market| {
+                    row.on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                        app.update(cx, |surface, surface_cx| {
+                            surface.hold_ticket_price(
+                                field, &market, suggestion, true, window, surface_cx,
+                            );
+                        });
+                    })
+                })
+        }
+    };
+    match field {
+        TicketPriceField::Limit => row.child(fill_buttons(state, market)).into_any_element(),
+        TicketPriceField::Stop => row.into_any_element(),
+    }
+}
+
+/// Bid and Ask, which set the Limit field to that side of the touch.
+fn fill_buttons(state: &TradingOrderControlsState<'_>, market: Option<&TicketMarket>) -> Div {
+    let fill = |id: &'static str, label: &'static str, units: Option<i64>| {
+        let app = state.app.clone();
+        let target = market.cloned().zip(units);
+        Button::new(id, state.theme)
+            .variant(ButtonVariant::Ghost)
+            .button_size(ButtonSize::Sm)
+            .label(label)
+            .tab_stop(false)
+            .disabled(target.is_none())
+            .on_click(move |_, window, cx| {
+                let Some((market, units)) = target.as_ref() else {
+                    return;
+                };
+                app.update(cx, |surface, surface_cx| {
+                    surface.hold_ticket_price(
+                        TicketPriceField::Limit,
+                        market,
+                        Some(*units),
+                        false,
+                        window,
+                        surface_cx,
+                    );
+                });
+            })
+    };
+    let touch = market.map_or_default(|market| market.touch);
+    div()
+        .flex_none()
+        .flex()
+        .gap(px(2.0))
+        .mr(px(-4.0))
+        .child(fill(
+            "ticket_fill_bid",
+            tr!(chart_ui::BOOK_COLUMN_BID),
+            touch.bid,
+        ))
+        .child(fill(
+            "ticket_fill_ask",
+            tr!(chart_ui::BOOK_COLUMN_ASK),
+            touch.ask,
+        ))
+}
+
+/// What Buy and Sell send on `side`, as their buttons summarize it.
+fn order_summary(
+    state: &TradingOrderControlsState<'_>,
+    market: Option<&TicketMarket>,
+    side: aeris_trading::OrderSide,
+) -> String {
+    let settings = state.trading.order_entry.ticket;
+    let action = settings.order_type;
+    if action == TicketAction::Market {
+        return tr!(panels::TICKET_SUMMARY_MARKET).to_string();
+    }
+    if let Some(ticks) = settings.ticks_diff() {
+        return tr!(
+            panels::TICKET_SUMMARY_RESTING,
+            kind = action.label().get(),
+            ticks = ticks
+        );
+    }
+    let price = market.and_then(|market| {
+        let entries = state
+            .controls
+            .prices
+            .entries(&market.instrument, market.scale);
+        ticket_pricing(action, side, None, entries, market.touch)
+            .ok()
+            .and_then(|pricing| pricing.price_units)
+            .map(|units| market_price_text(units, u32::from(market.scale)))
+    });
+    tr!(
+        panels::TICKET_SUMMARY_PRICED,
+        kind = action.label().get(),
+        price = price.as_deref().unwrap_or("--")
+    )
+}
+
+/// Buy and Sell, the only order buttons: each names its side and quantity and what it sends.
+fn submit_buttons(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -> Div {
+    div()
+        .mt_1()
+        .grid()
+        .grid_cols(2)
+        .gap(px(GAP))
+        .child(order_button(state, view, aeris_trading::OrderSide::Buy))
+        .child(order_button(state, view, aeris_trading::OrderSide::Sell))
+}
+
+/// Cancel all and Flatten, the default buttons under the order buttons.
+fn action_buttons(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -> Div {
+    div()
+        .grid()
+        .grid_cols(2)
+        .gap(px(GAP))
+        .child(cancel_button(state, view).full_width())
+        .child(flat_button(state, view).full_width())
+}
+
+/// What a Buy or Sell button says: its side and quantity, and what it will send.
+fn order_button_face(
+    side: aeris_trading::OrderSide,
+    quantity: impl std::fmt::Display,
+    summary: String,
+) -> Div {
+    let quantity = quantity.to_string();
+    let title = match side {
+        aeris_trading::OrderSide::Buy => tr!(panels::TICKET_BUY_QUANTITY, quantity = quantity),
+        aeris_trading::OrderSide::Sell => tr!(panels::TICKET_SELL_QUANTITY, quantity = quantity),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(2.0))
+        .child(title)
+        .child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(12.0))
+                .child(summary),
+        )
 }
 
 fn order_button(
     state: &TradingOrderControlsState<'_>,
     view: &TicketView<'_>,
-    action: TicketAction,
     side: aeris_trading::OrderSide,
 ) -> Button {
-    let has_touch = state.frame.is_some_and(|frame| match side {
-        aeris_trading::OrderSide::Buy => frame.best_bid.is_some(),
-        aeris_trading::OrderSide::Sell => frame.best_ask.is_some(),
-    });
-    // A replaying chart prices every order at its newest revealed close, never the book.
+    let settings = state.trading.order_entry.ticket;
+    let action = settings.order_type;
+    // A replaying chart prices every order from its newest revealed close, never the book.
     let enabled = view.ready
-        && (view.replay.is_some()
-            || ((action == TicketAction::Market || state.frame.is_some())
-                && (action != TicketAction::Touch || has_touch)));
+        && (view.replay.is_some() || action == TicketAction::Market || state.frame.is_some());
+    let market = ticket_market(state);
+    let summary = order_summary(state, market.as_ref(), side);
     let app = state.app.clone();
     let frame = state.frame.cloned();
     let product = state.product.cloned();
     let account = view.account_key();
     let quantity = state.trading.order_entry.quantity;
-    let settings = state.trading.order_entry.ticket;
     let side_id = match side {
         aeris_trading::OrderSide::Buy => "ticket_buy",
         aeris_trading::OrderSide::Sell => "ticket_sell",
     };
-    Button::new((side_id, action as usize), state.theme)
-        .variant(action.variant(side))
-        .label(action.label(side))
+    Button::new(side_id, state.theme)
+        .variant(trade_variant(side))
+        .h(px(40.0))
+        .full_width()
         .disabled(!enabled)
+        .child(order_button_face(side, quantity, summary))
         .on_click(move |_, _, cx| {
             // Replay is checked at the click, so an order never reaches the account from a
             // chart that started replaying after the ticket was drawn.
@@ -1162,18 +1640,21 @@ fn order_button(
                 app.read(cx).refuse_recording_replay_order();
                 return;
             }
+            // The price fields are read at the click, so a price typed since the ticket was
+            // drawn is the one sent.
+            let entries = market
+                .as_ref()
+                .map_or([TicketPriceEntry::Market; 2], |market| {
+                    app.read(cx)
+                        .order_ticket
+                        .prices
+                        .entries(&market.instrument, market.scale)
+                });
+            let ticks_diff = settings.ticks_diff();
             if app.read(cx).bar_replay_on(cx) {
-                let order = super::bar_replay_trading::ReplayTicketOrder {
-                    side,
-                    quantity,
-                    bracket: settings.bracket(),
-                };
                 app.update(cx, |surface, surface_cx| {
-                    surface.place_bar_replay_ticket_order(
-                        order,
-                        |touch| replay_ticket_price(action, side, touch, settings.offset()),
-                        surface_cx,
-                    );
+                    surface
+                        .place_replay_ticket_order(settings, side, quantity, entries, surface_cx);
                 });
                 return;
             }
@@ -1183,15 +1664,23 @@ fn order_button(
             let service = app.read(cx).lifecycle.trading().clone();
             let feedback = app.read(cx).lifecycle.trading_feedback().clone();
             let pane = app.read(cx).trading_pane_token.clone();
-            let price_units = match (action, frame.as_ref()) {
-                (TicketAction::Market, _) => None,
-                (_, Some(frame)) => match ticket_price(action, side, frame, settings.offset()) {
-                    Ok(price_units) => price_units,
-                    Err(reason) => {
-                        feedback.record_for_pane(&pane, Err(reason.to_string()));
-                        return;
+            let pricing = match (action, frame.as_ref()) {
+                (TicketAction::Market, _) => TicketPricing::default(),
+                (_, Some(frame)) => {
+                    match ticket_pricing(
+                        action,
+                        side,
+                        ticks_diff,
+                        entries,
+                        TicketTouch::of_frame(frame),
+                    ) {
+                        Ok(pricing) => pricing,
+                        Err(reason) => {
+                            feedback.record_for_pane(&pane, Err(reason.to_string()));
+                            return;
+                        }
                     }
-                },
+                }
                 _ => return,
             };
             let protection = match app
@@ -1216,7 +1705,8 @@ fn order_button(
                     order_type: action.order_type(),
                     account_key: account.clone(),
                     quantity,
-                    price_units,
+                    price_units: pricing.price_units,
+                    limit_units: pricing.limit_units,
                     protection,
                 },
                 cx,
@@ -1230,8 +1720,8 @@ fn cancel_button(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -
     let app = state.app.clone();
     let account = view.account_key();
     Button::new("ticket_cancel", state.theme)
-        .variant(ButtonVariant::Destructive)
-        .label(tr!(common::CANCEL))
+        .variant(ButtonVariant::Default)
+        .label(tr!(panels::TICKET_CANCEL_ALL))
         .aria_label(tr!(panels::TICKET_CANCEL_WORKING))
         .disabled(view.replay.is_none() && account.is_none())
         .on_click(move |_, _, cx| {
@@ -1266,7 +1756,7 @@ fn flat_button(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -> 
         .or_else(|| state.frame.map(|frame| frame.instrument_id.clone()));
     let account = view.account_key();
     Button::new("ticket_flat", state.theme)
-        .variant(ButtonVariant::Warning)
+        .variant(ButtonVariant::Default)
         .label(tr!(panels::TICKET_FLAT))
         .aria_label(tr!(panels::TICKET_FLATTEN))
         .disabled((view.replay.is_none() && account.is_none()) || instrument.is_none())
@@ -1571,9 +2061,9 @@ fn bracket_fields(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
         .into_any_element()
     } else {
         locked_field(theme)
-            .child(field_label(tr!(panels::TICKET_MODE), colors.text_muted))
+            .child(field_label(tr!(panels::TICKET_MODE), colors.text_tertiary))
             .child(field_value(BRACKET_MODES[0].0.get()))
-            .child(chevron(colors.text_muted))
+            .child(chevron(colors.text_tertiary))
             .into_any_element()
     };
     let leg = |label: &'static str, number: TicketNumber| {
@@ -1590,7 +2080,7 @@ fn bracket_fields(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
                 if enabled {
                     colors.text_secondary
                 } else {
-                    colors.text_muted
+                    colors.text_tertiary
                 },
             ))
             .child(ticks_value(state, number, enabled))
@@ -1631,16 +2121,16 @@ fn bracket_fields(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
 fn held_by(label: &'static str, selected: bool, enabled: bool, theme: &AerisTheme) -> Div {
     let colors = theme.colors;
     let (ring, dot) = match (enabled, selected) {
-        (true, true) => (colors.primary, Some(colors.primary)),
-        (false, true) => (colors.border_secondary, Some(colors.text_muted)),
-        (_, false) => (colors.border, None),
+        (true, true) => (colors.accent, Some(colors.accent)),
+        (false, true) => (colors.border_secondary, Some(colors.text_tertiary)),
+        (_, false) => (colors.border_primary, None),
     };
     div()
         .flex()
         .items_center()
         .gap_1p5()
         .when(!enabled, |row| {
-            row.text_color(gpui_color(colors.text_muted))
+            row.text_color(gpui_color(colors.text_tertiary))
         })
         .child(
             div()
@@ -1719,8 +2209,8 @@ pub(super) fn format_money(currency: &str, value: aeris_trading::FixedPoint) -> 
 
 pub(super) const fn trade_variant(side: aeris_trading::OrderSide) -> ButtonVariant {
     match side {
-        aeris_trading::OrderSide::Buy => ButtonVariant::Buy,
-        aeris_trading::OrderSide::Sell => ButtonVariant::Sell,
+        aeris_trading::OrderSide::Buy => ButtonVariant::Accent,
+        aeris_trading::OrderSide::Sell => ButtonVariant::Danger,
     }
 }
 
@@ -1737,7 +2227,7 @@ fn status_rows(
                 .text_color(gpui_color(if feedback.is_error {
                     theme.colors.danger
                 } else {
-                    theme.colors.text_muted
+                    theme.colors.text_tertiary
                 }))
                 .child(feedback.message.clone())
         })
@@ -1814,16 +2304,137 @@ mod tests {
     fn market_buttons_use_the_dedicated_trade_variants() {
         // The variants' token ramps are covered in `native_ui::button`.
         use aeris_trading::OrderSide::{Buy, Sell};
-        assert_eq!(TicketAction::Market.variant(Buy), ButtonVariant::Buy);
-        assert_eq!(TicketAction::Market.variant(Sell), ButtonVariant::Sell);
-        for action in [
-            TicketAction::Touch,
-            TicketAction::Limit,
-            TicketAction::Stop,
-            TicketAction::StopLimit,
-        ] {
-            assert_eq!(action.variant(Buy), ButtonVariant::BuySubtle);
-            assert_eq!(action.variant(Sell), ButtonVariant::SellSubtle);
+        assert_eq!(trade_variant(Buy), ButtonVariant::Accent);
+        assert_eq!(trade_variant(Sell), ButtonVariant::Danger);
+    }
+
+    #[test]
+    fn the_picker_offers_the_four_order_types() {
+        use aeris_trading::OrderType::{Limit, Market, Stop, StopLimit};
+        assert_eq!(
+            TicketAction::TYPES.map(TicketAction::order_type),
+            [Market, Limit, Stop, StopLimit]
+        );
+        assert_eq!(TicketSettings::default().order_type, TicketAction::Market);
+    }
+
+    /// The price an order rests at with Ticks diff on `offset` ticks.
+    fn ticket_price(
+        action: TicketAction,
+        side: aeris_trading::OrderSide,
+        frame: &aeris_market_data::OrderBookFrame,
+        offset: u32,
+    ) -> Result<Option<i64>, &'static str> {
+        ticket_pricing(
+            action,
+            side,
+            Some(offset),
+            [TicketPriceEntry::Market; 2],
+            TicketTouch::of_frame(frame),
+        )
+        .map(|pricing| pricing.price_units)
+    }
+
+    fn replay_ticket_price(
+        action: TicketAction,
+        side: aeris_trading::OrderSide,
+        touch: super::super::bar_replay_trading::ReplayTouch,
+        offset: u32,
+    ) -> Result<Option<i64>, &'static str> {
+        ticket_pricing(
+            action,
+            side,
+            Some(offset),
+            [TicketPriceEntry::Market; 2],
+            TicketTouch::of_replay(touch),
+        )
+        .map(|pricing| pricing.price_units)
+    }
+
+    #[test]
+    fn price_fields_follow_the_market_until_the_user_sets_a_price() {
+        use aeris_trading::OrderSide::{Buy, Sell};
+        let touch = TicketTouch::of_frame(&book());
+        let market = [TicketPriceEntry::Market; 2];
+        let pricing = |action, side, entries| ticket_pricing(action, side, None, entries, touch);
+        // A following limit sits at the bid and a following stop four ticks above the ask.
+        assert_eq!(
+            pricing(TicketAction::Limit, Sell, market),
+            Ok(TicketPricing {
+                price_units: Some(10_000),
+                limit_units: None
+            })
+        );
+        assert_eq!(
+            pricing(TicketAction::Stop, Buy, market),
+            Ok(TicketPricing {
+                price_units: Some(10_125),
+                limit_units: None
+            })
+        );
+        // A stop limit sends its own stop and limit.
+        let typed = [
+            TicketPriceEntry::Typed(Some(10_200)),
+            TicketPriceEntry::Typed(Some(10_250)),
+        ];
+        assert_eq!(
+            pricing(TicketAction::StopLimit, Buy, typed),
+            Ok(TicketPricing {
+                price_units: Some(10_200),
+                limit_units: Some(10_250)
+            })
+        );
+        assert_eq!(
+            pricing(TicketAction::Market, Buy, typed),
+            Ok(TicketPricing::default())
+        );
+        // A field holding text that is not a price refuses the order it is used by only.
+        let broken_stop = [TicketPriceEntry::Typed(None), TicketPriceEntry::Market];
+        assert!(pricing(TicketAction::Stop, Buy, broken_stop).is_err());
+        assert!(pricing(TicketAction::StopLimit, Buy, broken_stop).is_err());
+        assert_eq!(
+            pricing(TicketAction::Limit, Buy, broken_stop).map(|p| p.price_units),
+            Ok(Some(10_000))
+        );
+        // Ticks diff measures from the touch and ignores the fields.
+        assert_eq!(
+            ticket_pricing(TicketAction::Limit, Buy, Some(2), typed, touch).map(|p| p.price_units),
+            Ok(Some(9_950))
+        );
+        // Without a quote a following field has nothing to send.
+        assert!(pricing(TicketAction::Limit, Buy, market).is_ok());
+        assert!(
+            ticket_pricing(
+                TicketAction::Limit,
+                Buy,
+                None,
+                market,
+                TicketTouch::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn typed_prices_belong_to_their_instrument_and_parse_on_its_scale() {
+        let mut prices = TicketPrices::default();
+        prices.adopt("test:a", 2);
+        prices.entries[TicketPriceField::Limit.index()] = TicketPriceEntry::Typed(Some(10_025));
+        assert_eq!(
+            prices.entries("test:a", 2)[TicketPriceField::Limit.index()],
+            TicketPriceEntry::Typed(Some(10_025))
+        );
+        assert_eq!(
+            prices.entries("test:b", 2),
+            [TicketPriceEntry::Market; 2],
+            "another instrument follows its own market"
+        );
+        prices.adopt("test:b", 2);
+        assert_eq!(prices.entries("test:a", 2), [TicketPriceEntry::Market; 2]);
+        assert_eq!(parse_ticket_price("100.25", 2), Some(10_025));
+        assert_eq!(parse_ticket_price(" 100 ", 2), Some(10_000));
+        for rejected in ["", "0", "-1", "abc"] {
+            assert_eq!(parse_ticket_price(rejected, 2), None, "{rejected:?}");
         }
     }
 
@@ -1832,15 +2443,6 @@ mod tests {
         use aeris_trading::OrderSide::{Buy, Sell};
         let frame = book();
         assert_eq!(ticket_price(TicketAction::Market, Buy, &frame, 4), Ok(None));
-        // Joining ignores the offset.
-        assert_eq!(
-            ticket_price(TicketAction::Touch, Buy, &frame, 4),
-            Ok(Some(10_000))
-        );
-        assert_eq!(
-            ticket_price(TicketAction::Touch, Sell, &frame, 4),
-            Ok(Some(10_025))
-        );
         assert_eq!(
             ticket_price(TicketAction::Limit, Buy, &frame, 0),
             Ok(Some(10_000))
@@ -1876,7 +2478,7 @@ mod tests {
         );
         let mut no_bid = book();
         no_bid.best_bid = None;
-        assert!(ticket_price(TicketAction::Touch, Buy, &no_bid, 0).is_err());
+        assert!(ticket_price(TicketAction::Limit, Buy, &no_bid, 0).is_err());
     }
 
     #[test]
@@ -1888,7 +2490,6 @@ mod tests {
         };
         let price = |action, side, offset| replay_ticket_price(action, side, touch, offset);
         assert_eq!(price(TicketAction::Market, Buy, 2), Ok(None));
-        assert_eq!(price(TicketAction::Touch, Sell, 2), Ok(Some(10_000)));
         assert_eq!(price(TicketAction::Limit, Buy, 2), Ok(Some(9_950)));
         assert_eq!(price(TicketAction::Limit, Sell, 2), Ok(Some(10_050)));
         assert_eq!(price(TicketAction::Stop, Buy, 2), Ok(Some(10_050)));
@@ -1911,12 +2512,12 @@ mod tests {
         let mut settings = TicketSettings::default();
         TicketNumber::Offset.set(&mut settings, 3);
         assert_eq!(
-            settings.offset(),
-            0,
-            "an offset that is off sends no distance"
+            settings.ticks_diff(),
+            None,
+            "with Ticks diff off orders send the price fields"
         );
         settings.offset_enabled = true;
-        assert_eq!(settings.offset(), 3);
+        assert_eq!(settings.ticks_diff(), Some(3));
         assert_eq!(settings.bracket(), None);
         settings.bracket_enabled = true;
         assert_eq!(

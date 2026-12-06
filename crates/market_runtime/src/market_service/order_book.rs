@@ -301,12 +301,17 @@ impl ProviderOrderBook {
             self.trade_sweeps = std::sync::Arc::from([]);
             return;
         };
-        self.trade_sweeps = super::trade_sweeps::classify_recent_trade_sweeps_with_scratch(
+        let sweeps = super::trade_sweeps::classify_recent_trade_sweeps_with_scratch(
             &self.recent_trades,
             price_scale,
             quantity_scale,
             &mut self.sweep_scratch,
         );
+        // Most prints leave the sweeps unchanged; keeping the shared list avoids a new
+        // allocation per trade.
+        if *sweeps != *self.trade_sweeps {
+            self.trade_sweeps = sweeps.into();
+        }
     }
 
     pub(super) fn accept_recent_trade(&mut self, trade: &MarketTrade) -> bool {

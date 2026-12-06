@@ -256,7 +256,7 @@ impl RenderOnce for ColorPicker {
             handler: self.on_select,
         };
 
-        let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
+        let radius = px(f32::from(RadiusToken::Xl.logical_pixels()));
         let panel = popover_surface(div().id(self.id), &theme, radius)
             .absolute()
             .top_full()
@@ -348,7 +348,7 @@ fn saturation_value_field(picking: &Picking, theme: &AerisTheme) -> impl IntoEle
 
     // GPUI clips children to a rectangle, not a rounded one, so every layer carries the
     // field's radius itself.
-    let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
+    let radius = px(f32::from(RadiusToken::Xl.logical_pixels()));
     div()
         .relative()
         .w_full()
@@ -449,7 +449,7 @@ fn alpha_slider(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
 
 /// The checkerboard every color preview sits on, so a translucent color reads as translucent.
 pub(crate) fn transparency_backdrop(theme: &AerisTheme) -> gpui::Background {
-    checkerboard(gpui_color(theme.colors.text_muted).opacity(0.35), 4.0)
+    checkerboard(gpui_color(theme.colors.border_divider_strong), 4.0)
 }
 
 fn slider_shell() -> gpui::Div {
@@ -486,7 +486,7 @@ fn handle_disc(color: Hsla, theme: &AerisTheme) -> gpui::Div {
         .rounded_full()
         .border(platform_border_width(theme))
         .border_color(gpui_color(theme.colors.border_secondary))
-        .bg(gpui_color(theme.colors.primary_foreground))
+        .bg(gpui_color(theme.colors.text_inverse))
         .child(div().size(px(HANDLE_HOLE)).rounded_full().bg(color))
 }
 
@@ -527,7 +527,7 @@ fn hex_input_row(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+                .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
                 .border(platform_border_width(theme))
                 .border_color(gpui_color(theme.colors.border_secondary))
                 .child(
@@ -547,7 +547,7 @@ fn hex_input_row(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
         )
         .child(
             Button::new("native_color_apply", theme)
-                .variant(ButtonVariant::Primary)
+                .variant(ButtonVariant::Accent)
                 .button_size(ButtonSize::Sm)
                 .label("Set")
                 .on_click(move |_, window, cx| {
@@ -563,7 +563,7 @@ fn recommended_colors(current: &str, picking: &Picking, theme: &AerisTheme) -> i
     for (index, color) in recommended_colors_of(&theme.colors).into_iter().enumerate() {
         let value = color.css_hex();
         let selected = same_hex_color(current, &value);
-        let fill = parse_hex_hsla(&value).unwrap_or_else(|| gpui_color(theme.colors.text_muted));
+        let fill = parse_hex_hsla(&value).unwrap_or_else(|| gpui_color(theme.colors.text_tertiary));
         let input = picking.input.clone();
         let handler = picking.handler.clone();
         row = row.child(
@@ -574,7 +574,7 @@ fn recommended_colors(current: &str, picking: &Picking, theme: &AerisTheme) -> i
                 .rounded_full()
                 .border(platform_border_width(theme))
                 .border_color(if selected {
-                    gpui_color(theme.colors.primary)
+                    gpui_color(theme.colors.accent)
                 } else {
                     gpui::transparent_black()
                 })

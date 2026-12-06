@@ -1,7 +1,7 @@
 //! Descriptor-driven provider login form. Credentials cross only the market runtime's
 //! provider-id-keyed API; the desktop never opens the vault or a provider adapter.
 
-use super::big_trades_dialog::described_setting_row;
+use super::settings_layout::described_setting_row;
 use super::*;
 use aeris_localization::{common, runtime, tr, trading};
 use aeris_market_runtime::{
@@ -718,7 +718,7 @@ fn form_actions(
         )
         .child(
             Button::new("provider_login_save", theme)
-                .variant(ButtonVariant::Primary)
+                .variant(ButtonVariant::Accent)
                 .label(if signing_in {
                     tr!(trading::SIGNING_IN_BUTTON)
                 } else {

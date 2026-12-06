@@ -35,22 +35,22 @@ fn checkbox_ink(theme: &AerisTheme, checked: bool, disabled: bool) -> CheckboxIn
     let colors = theme.colors;
     match (checked, disabled) {
         (true, false) => CheckboxInk {
-            fill: colors.primary,
-            border: colors.primary,
-            hover_fill: Some(colors.primary_hover),
-            tick: Some(colors.primary_foreground),
+            fill: colors.accent,
+            border: colors.accent,
+            hover_fill: Some(colors.accent_hover),
+            tick: Some(colors.text_inverse),
             label: colors.text_default,
         },
         (true, true) => CheckboxInk {
-            fill: colors.primary_disabled,
-            border: colors.primary_disabled,
+            fill: colors.accent_disabled,
+            border: colors.accent_disabled,
             hover_fill: None,
-            tick: Some(colors.primary_disabled_foreground),
-            label: colors.text_muted,
+            tick: Some(colors.accent_disabled_foreground),
+            label: colors.text_tertiary,
         },
         (false, false) => CheckboxInk {
-            fill: colors.surface,
-            border: colors.border,
+            fill: colors.surface_primary,
+            border: colors.border_primary,
             hover_fill: Some(colors.hover_bg),
             tick: None,
             label: colors.text_default,
@@ -60,7 +60,7 @@ fn checkbox_ink(theme: &AerisTheme, checked: bool, disabled: bool) -> CheckboxIn
             border: colors.border_secondary,
             hover_fill: None,
             tick: None,
-            label: colors.text_muted,
+            label: colors.text_tertiary,
         },
     }
 }
@@ -135,7 +135,7 @@ impl RenderOnce for CheckboxRow {
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
-        let radius = px(f32::from(RadiusToken::Sm.logical_pixels()));
+        let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
         let check_box = div()
             .flex_none()
             .size(design_rems(box_size))
@@ -216,9 +216,9 @@ mod tests {
         let theme = AerisTheme::dark();
         let colors = theme.colors;
         let checked = checkbox_ink(&theme, true, false);
-        assert_eq!(checked.fill, colors.primary);
-        assert_eq!(checked.tick, Some(colors.primary_foreground));
-        assert_eq!(checked.hover_fill, Some(colors.primary_hover));
+        assert_eq!(checked.fill, colors.accent);
+        assert_eq!(checked.tick, Some(colors.text_inverse));
+        assert_eq!(checked.hover_fill, Some(colors.accent_hover));
 
         let unchecked = checkbox_ink(&theme, false, false);
         assert_eq!(unchecked.tick, None);
@@ -227,11 +227,11 @@ mod tests {
         for checked in [true, false] {
             let disabled = checkbox_ink(&theme, checked, true);
             assert_eq!(disabled.hover_fill, None);
-            assert_eq!(disabled.label, colors.text_muted);
+            assert_eq!(disabled.label, colors.text_tertiary);
         }
         assert_eq!(
             checkbox_ink(&theme, true, true).tick,
-            Some(colors.primary_disabled_foreground)
+            Some(colors.accent_disabled_foreground)
         );
     }
 }

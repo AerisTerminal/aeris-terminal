@@ -384,10 +384,8 @@ pub struct WorkspaceChromeState {
     /// command without an entry keeps its default keys.
     #[prost(message, repeated, tag = "22")]
     pub shortcut_overrides: Vec<WorkspaceShortcutOverrideState>,
-    /// The platform theme preset identifier, such as `aeris` or `normal`. Empty or unknown
-    /// identifiers fall back to the default preset.
-    #[prost(string, tag = "23")]
-    pub theme_preset: String,
+    // Tag 23 held the retired platform theme preset; documents that still carry it keep it as
+    // an unknown field and never read it.
     /// The platform color mode: `light` or `dark`. Empty or unknown identifiers fall back
     /// to dark.
     #[prost(string, tag = "24")]
@@ -710,6 +708,7 @@ pub struct WorkspaceChartLegendState {
 }
 
 /// Tags 4 and 5 held the retired footprint trade-bubble toggle and threshold; never reuse them.
+#[allow(clippy::struct_excessive_bools)] // Protobuf mirrors independent persisted UI toggles.
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct WorkspaceOrderFlowSettingsState {
     #[prost(uint32, tag = "1")]
@@ -764,6 +763,22 @@ pub struct WorkspaceOrderFlowSettingsState {
     /// older workspaces, which default to split USD histograms in theme colors.
     #[prost(message, optional, tag = "18")]
     pub liquidations_options: Option<WorkspaceLiquidationsState>,
+    /// The footprint's naked points of control; absent in older workspaces, which drew none.
+    #[prost(bool, tag = "19")]
+    pub show_naked_pocs: bool,
+    /// The footprint's stacked imbalance zones; absent in older workspaces, which drew none.
+    #[prost(bool, tag = "20")]
+    pub show_stacked_imbalance_zones: bool,
+    /// The footprint's unfinished auction marks; absent in older workspaces, which drew none.
+    #[prost(bool, tag = "21")]
+    pub show_unfinished_auctions: bool,
+    /// The four-line bar summary; absent in older workspaces, which drew two lines.
+    #[prost(bool, tag = "22")]
+    pub show_extended_summary: bool,
+    /// Draws only the bars the live trade tape covers; absent in older workspaces, which drew
+    /// older bars as candles with an empty row grid.
+    #[prost(bool, tag = "23")]
+    pub live_only: bool,
 }
 
 /// An empty color follows the chart default.

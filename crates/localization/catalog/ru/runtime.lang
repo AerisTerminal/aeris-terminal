@@ -5,18 +5,6 @@
 ## Built-in study settings
 study_setting_period = Период
 study_setting_period_description = Количество баров, используемых в расчёте.
-study_setting_deviation = Отклонение
-study_setting_deviation_description = Множитель стандартного отклонения для границ полос.
-study_setting_fast_period = Быстрый период
-study_setting_fast_period_description = Период быстрой EMA.
-study_setting_slow_period = Медленный период
-study_setting_slow_period_description = Период медленной EMA.
-study_setting_signal_period = Сигнальный период
-study_setting_signal_period_description = Период сигнальной EMA.
-study_setting_k_period = Период %K
-study_setting_k_period_description = Окно расчёта быстрого осциллятора.
-study_setting_d_period = Период %D
-study_setting_d_period_description = Окно сглаживания сигнальной линии.
 
 ## Market context sources, events and statistics
 context_source_federal_reserve = ФРС

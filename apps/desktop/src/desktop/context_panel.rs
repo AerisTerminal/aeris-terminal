@@ -70,7 +70,7 @@ pub(super) fn context_panel(state: ContextPanelState<'_>) -> impl IntoElement + 
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .child(
             div()
                 .h(px(CONTEXT_PANEL_HEADER_HEIGHT))
@@ -80,7 +80,7 @@ pub(super) fn context_panel(state: ContextPanelState<'_>) -> impl IntoElement + 
                 .gap_1()
                 .px_2()
                 .border_b_1()
-                .border_color(gpui_color(theme.colors.border))
+                .border_color(gpui_color(theme.colors.border_primary))
                 .child(
                     TabList::new(
                         "context_panel_tabs",
@@ -183,7 +183,7 @@ fn credential_editor(
                 .flex_col()
                 .gap_1()
                 .text_xs()
-                .text_color(gpui_color(theme.colors.text_muted))
+                .text_color(gpui_color(theme.colors.text_tertiary))
                 .child(label)
                 .child(Input::new(input).platform(theme).flex_1())
         });
@@ -200,7 +200,7 @@ fn credential_editor(
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(theme.colors.text_muted))
+                .text_color(gpui_color(theme.colors.text_tertiary))
                 .child(tr!(panels::CONTEXT_KEYS_EXPLANATION)),
         )
         .child(div().flex().gap_2().children(fields))
@@ -208,7 +208,7 @@ fn credential_editor(
             editor.child(
                 div()
                     .text_xs()
-                    .text_color(gpui_color(theme.colors.text_muted))
+                    .text_color(gpui_color(theme.colors.text_tertiary))
                     .child(message.to_string()),
             )
         })
@@ -219,7 +219,7 @@ fn credential_editor(
                 .gap_2()
                 .child(
                     Button::new("cancel_context_credentials", theme)
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Default)
                         .button_size(ButtonSize::Sm)
                         .label(tr!(common::CANCEL))
                         .on_click(move |_, window, cx| {
@@ -230,7 +230,7 @@ fn credential_editor(
                 )
                 .child(
                     Button::new("save_context_credentials", theme)
-                        .variant(ButtonVariant::Primary)
+                        .variant(ButtonVariant::Accent)
                         .button_size(ButtonSize::Sm)
                         .label(tr!(panels::CONTEXT_SAVE))
                         .on_click(move |_, window, cx| {
@@ -423,7 +423,7 @@ fn context_row(
         .flex()
         .items_center()
         .border_b_1()
-        .border_color(gpui_color(theme.colors.border))
+        .border_color(gpui_color(theme.colors.border_primary))
         .child(
             div()
                 .flex_1()
@@ -439,7 +439,7 @@ fn context_row(
                 .child(
                     div()
                         .text_xs()
-                        .text_color(gpui_color(theme.colors.text_muted))
+                        .text_color(gpui_color(theme.colors.text_tertiary))
                         .map(numeric_text)
                         .child(detail),
                 ),
@@ -448,7 +448,7 @@ fn context_row(
             div()
                 .ml_2()
                 .text_xs()
-                .text_color(gpui_color(theme.colors.text_muted))
+                .text_color(gpui_color(theme.colors.text_tertiary))
                 .child(tr!(
                     panels::CONTEXT_KNOWN_AT,
                     source = source_label(provenance.source),
@@ -464,16 +464,17 @@ fn empty_row(theme: &AerisTheme) -> Div {
         .flex()
         .items_center()
         .text_sm()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(tr!(panels::CONTEXT_EMPTY))
 }
 
 fn source_status_bar(snapshot: &ContextSnapshot, theme: &AerisTheme) -> Div {
     let statuses = snapshot.source_statuses.iter().map(|status| {
         let (label, color) = match status.availability {
-            SourceAvailability::Pending => {
-                (tr!(panels::CONTEXT_STATUS_PENDING), theme.colors.text_muted)
-            }
+            SourceAvailability::Pending => (
+                tr!(panels::CONTEXT_STATUS_PENDING),
+                theme.colors.text_tertiary,
+            ),
             SourceAvailability::Available => (
                 tr!(panels::CONTEXT_STATUS_READY),
                 theme.colors.text_positive,
@@ -500,7 +501,7 @@ fn source_status_bar(snapshot: &ContextSnapshot, theme: &AerisTheme) -> Div {
         .gap_2()
         .px_2()
         .border_t_1()
-        .border_color(gpui_color(theme.colors.border))
+        .border_color(gpui_color(theme.colors.border_primary))
         .children(statuses)
 }
 

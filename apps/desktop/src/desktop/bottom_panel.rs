@@ -895,7 +895,7 @@ pub(super) fn bottom_panel(
         .when(open, |panel| panel.h(px(state.height)))
         .flex()
         .flex_col()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .child(trade_history_header(terminal, state, attribution, theme))
         .when(open, |panel| {
             let panel = panel
@@ -963,7 +963,7 @@ fn trade_history_header(
         .when(open, |header| {
             header
                 .border_b(px(theme.dimensions.border_width))
-                .border_color(gpui_color(colors.border))
+                .border_color(gpui_color(colors.border_primary))
         })
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))
@@ -1001,7 +1001,7 @@ fn account_stats(state: &BottomPanelState, theme: &AerisTheme) -> Option<Div> {
             .flex_none()
             .w(px(theme.dimensions.border_width))
             .h(px(ACCOUNT_STATS_DIVIDER_HEIGHT))
-            .bg(gpui_color(colors.border))
+            .bg(gpui_color(colors.border_primary))
     };
     let mut section = div()
         .flex_none()
@@ -1013,7 +1013,7 @@ fn account_stats(state: &BottomPanelState, theme: &AerisTheme) -> Option<Div> {
         .py_2()
         .overflow_hidden()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border));
+        .border_color(gpui_color(colors.border_primary));
     for (index, summary) in summaries.iter().enumerate() {
         if index > 0 {
             section = section.child(divider());
@@ -1102,7 +1102,7 @@ fn bottom_panel_tab_bar_frame(theme: &AerisTheme) -> Div {
         .gap_2()
         .px_2()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))
 }
@@ -1114,7 +1114,7 @@ fn trading_report_button(
 ) -> impl IntoElement {
     let open_terminal = terminal.clone();
     Button::new("trading_report_open", theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .button_size(ButtonSize::Sm)
         .label(tr!(trading::REPORT_BUTTON))
         .aria_label(tr!(trading::CREATE_REPORT))
@@ -1184,7 +1184,6 @@ fn trade_history_expand_button(
         Button::new("trade_history_expand", theme)
             .variant(ButtonVariant::Ghost)
             .button_size(ButtonSize::Sm)
-            .round()
             .icon(chevron)
             .aria_label(label)
             .on_click(move |_, _, cx| {
@@ -1202,7 +1201,7 @@ fn trade_history_account_filter(
     let toggle_terminal = terminal.clone();
     let dismiss_terminal = terminal.clone();
     let trigger = Button::new("trade_history_account_filter", theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .button_size(ButtonSize::Sm)
         .open(state.account_menu_open)
         .aria_label(tr!(trading::FILTER_TRADES_BY_ACCOUNT))
@@ -1859,9 +1858,9 @@ fn table_row_frame(theme: &AerisTheme) -> Div {
     let colors = theme.colors;
     table_frame(TABLE_ROW_HEIGHT)
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border_subtle))
+        .border_color(gpui_color(colors.border_divider))
         .text_color(gpui_color(colors.text_default))
-        .hover(move |row| row.bg(gpui_color(colors.hover_bg.over(colors.surface))))
+        .hover(move |row| row.bg(gpui_color(colors.hover_bg.over(colors.surface_primary))))
 }
 
 /// Rows span the full panel width; a virtualized list otherwise sizes rows to their content.
@@ -1887,7 +1886,7 @@ fn table_cell(width: f32, theme: &AerisTheme) -> Div {
         .overflow_hidden()
         .px(px(TABLE_CELL_PADDING_X))
         .border_r(px(theme.dimensions.border_width))
-        .border_color(gpui_color(theme.colors.border_subtle))
+        .border_color(gpui_color(theme.colors.border_divider))
 }
 
 fn text_cell(width: f32, content: impl IntoElement, theme: &AerisTheme) -> Div {
@@ -2734,7 +2733,7 @@ mod tests {
                         .when(self.report_button, |bar| {
                             bar.child(
                                 Button::new("report", &theme)
-                                    .variant(ButtonVariant::Outline)
+                                    .variant(ButtonVariant::Default)
                                     .button_size(ButtonSize::Sm)
                                     .label("Report"),
                             )

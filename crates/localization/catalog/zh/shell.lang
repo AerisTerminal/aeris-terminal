@@ -136,7 +136,6 @@ section_theme = 主题
 section_about = 关于
 theme_mode_light = 浅色
 theme_mode_dark = 深色
-preset_aria = {preset} 配色
 window_frameless = 无边框模式
 window_drawing_toolbar = 绘图工具栏
 keyboard_shortcuts = 键盘快捷键

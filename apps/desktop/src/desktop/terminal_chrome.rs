@@ -189,7 +189,7 @@ pub(super) fn terminal_header(
         .h(px(theme.dimensions.app_header_height))
         .flex()
         .items_center()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .child(header_brand(&theme))
         .child(div().h_full().min_w_0().flex_1().pr_3().child(controls))
 }
@@ -290,7 +290,10 @@ pub(super) fn workspace_window_drag_region(
 /// `surface-secondary` is a translucent tint, and the bar's tabs and caption controls derive
 /// their resting and hover fills from it, so they need the opaque colour actually on screen.
 pub(super) fn title_bar_fill(theme: &AerisTheme) -> ThemeColor {
-    theme.colors.surface_secondary.over(theme.colors.surface)
+    theme
+        .colors
+        .surface_secondary
+        .over(theme.colors.surface_primary)
 }
 
 pub(super) fn workspace_title_bar(
@@ -346,7 +349,7 @@ pub(super) fn workspace_title_bar(
                 .right_0()
                 .bottom_0()
                 .h(platform_border_width(&theme))
-                .bg(gpui_color(theme.colors.border)),
+                .bg(gpui_color(theme.colors.border_primary)),
         )
         .child(
             div()
@@ -817,7 +820,7 @@ pub(super) fn panel_sidebar(
         .gap_1()
         .py_2()
         .relative()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .child(side_panel(SidePanel::Watchlist))
         .child(side_panel(SidePanel::OrderBook))
         .child(side_panel(SidePanel::OrderEntry))
@@ -878,8 +881,8 @@ fn notifications_bell(
                     .size(px(8.0))
                     .rounded_full()
                     .border(px(theme.dimensions.border_width))
-                    .border_color(gpui_color(colors.surface))
-                    .bg(gpui_color(colors.primary)),
+                    .border_color(gpui_color(colors.surface_primary))
+                    .bg(gpui_color(colors.accent)),
             )
         })
 }
@@ -1034,7 +1037,7 @@ fn connection_tooltip_row(
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(theme.colors.text_muted))
+                .text_color(gpui_color(theme.colors.text_tertiary))
                 .child(label),
         )
         .child(if numeric {
@@ -1342,7 +1345,8 @@ fn mark_tile(size: Pixels, bordered: bool, colors: &aeris_design_system::ThemeCo
         .rounded_full()
         .overflow_hidden()
         .when(bordered, |mark| {
-            mark.border_1().border_color(gpui_color(colors.border))
+            mark.border_1()
+                .border_color(gpui_color(colors.border_primary))
         })
 }
 
@@ -1696,7 +1700,7 @@ fn market_dot_color(phase: MarketSessionPhase) -> Option<ConnectionColor> {
         MarketSessionPhase::PreMarket
         | MarketSessionPhase::PostMarket
         | MarketSessionPhase::Overnight => Some(|theme| theme.colors.warning),
-        MarketSessionPhase::Closed => Some(|theme| theme.colors.text_muted),
+        MarketSessionPhase::Closed => Some(|theme| theme.colors.text_tertiary),
         MarketSessionPhase::Unknown => None,
     }
 }

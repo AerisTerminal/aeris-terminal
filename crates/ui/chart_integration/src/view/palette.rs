@@ -1,6 +1,6 @@
-//! Chart colors projected from the platform theme. Every preset, Aeris included, pins the
-//! chart's theme-following colors to its platform tokens, so the engine never knows presets
-//! exist and the chart always matches the platform surfaces around it.
+//! Chart colors projected from the platform theme. The platform pins the chart's
+//! theme-following colors to its tokens, so the chart always matches the platform surfaces
+//! around it.
 
 use super::export::chart_color;
 use super::{ChartAppearanceSettings, chart_color_hex};
@@ -18,7 +18,7 @@ const LIGHT_CANVAS_LUMINANCE_THRESHOLD: f32 = 0.179;
 ///
 /// When the chart canvas background is customized (for example a white canvas inside
 /// a Dark terminal), its effective RGBA composited over the platform surface picks
-/// [`ThemeMode::Light`] or [`ThemeMode::Dark`] under the active platform preset so
+/// [`ThemeMode::Light`] or [`ThemeMode::Dark`] under the active platform theme so
 /// on-canvas chrome keeps full legibility. When the background follows the theme,
 /// the platform theme is returned unchanged.
 pub(super) fn canvas_overlay_theme(
@@ -32,7 +32,7 @@ pub(super) fn canvas_overlay_theme(
         return *platform;
     };
     let alpha = f32::from(parsed.a()) / 255.0;
-    let backdrop = platform.colors.surface;
+    let backdrop = platform.colors.surface_primary;
     let composite = |fg: u8, bg: f32| (f32::from(fg) / 255.0) * alpha + bg * (1.0 - alpha);
     let r = composite(parsed.r(), backdrop.red());
     let g = composite(parsed.g(), backdrop.green());
@@ -42,7 +42,7 @@ pub(super) fn canvas_overlay_theme(
     } else {
         ThemeMode::Dark
     };
-    AerisTheme::resolve(platform.preset, mode)
+    AerisTheme::for_mode(mode)
 }
 
 fn srgb_to_linear(channel: f32) -> f32 {
@@ -109,29 +109,29 @@ pub struct ChartThemeDefaults {
     pub axis_border: String,
 }
 
-/// Chart colors of a platform preset, derived from its tokens the way Aeris Charts derives
+/// Chart colors of the platform theme, derived from its tokens the way Aeris Charts derives
 /// its own theme from the Aeris tokens.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct PresetPalette {
+pub(super) struct PlatformPalette {
     defaults: ChartThemeDefaults,
     muted_text: String,
     separator_hover: String,
 }
 
-impl PresetPalette {
+impl PlatformPalette {
     pub(super) fn for_platform(theme: &AerisTheme) -> Self {
         let colors = theme.colors;
-        let opaque = |color: ThemeColor| css(color.over(colors.surface));
-        let border = opaque(colors.border);
+        let opaque = |color: ThemeColor| css(color.over(colors.surface_primary));
+        let border = opaque(colors.border_primary);
         Self {
             defaults: ChartThemeDefaults {
-                background: css(colors.surface),
+                background: css(colors.surface_primary),
                 text: css(colors.text_default),
                 grid: border.clone(),
                 // Aeris Charts' crosshair is a translucent ink over the canvas.
                 crosshair: css(colors.active_bg),
-                bullish: css(colors.bullish),
-                bearish: css(colors.bearish),
+                bullish: css(colors.positive),
+                bearish: css(colors.negative),
                 axis_border: border,
             },
             muted_text: opaque(colors.text_secondary),
@@ -182,26 +182,28 @@ fn css(color: ThemeColor) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aeris_design_system::ThemePreset;
 
     #[test]
-    fn the_aeris_preset_paints_its_own_platform_tokens() {
+    fn the_platform_theme_paints_its_own_tokens() {
         let theme = AerisTheme::dark();
-        let palette = PresetPalette::for_platform(&theme);
+        let palette = PlatformPalette::for_platform(&theme);
         let defaults = palette.defaults();
-        assert_eq!(defaults.background, css(theme.colors.surface));
+        assert_eq!(defaults.background, css(theme.colors.surface_primary));
         assert_eq!(defaults.background, "#000000");
-        assert_eq!(defaults.bullish.to_ascii_lowercase(), "#0b9981");
-        assert_eq!(defaults.bearish.to_ascii_lowercase(), "#f23645");
+        assert_eq!(defaults.bullish.to_ascii_lowercase(), "#55b891");
+        assert_eq!(defaults.bearish.to_ascii_lowercase(), "#b95d6f");
         assert_eq!(defaults.axis_border, defaults.grid);
     }
 
     #[test]
-    fn a_preset_pins_only_theme_following_colors_to_its_tokens() {
-        let theme = AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Dark);
-        let palette = PresetPalette::for_platform(&theme);
-        assert_eq!(palette.defaults().background, css(theme.colors.surface));
-        assert_eq!(palette.defaults().bullish, css(theme.colors.bullish));
+    fn the_palette_pins_only_theme_following_colors_to_its_tokens() {
+        let theme = AerisTheme::dark();
+        let palette = PlatformPalette::for_platform(&theme);
+        assert_eq!(
+            palette.defaults().background,
+            css(theme.colors.surface_primary)
+        );
+        assert_eq!(palette.defaults().bullish, css(theme.colors.positive));
         let custom = AppearanceColor::Custom("#123456".into());
         let appearance = ChartAppearanceSettings {
             grid_color: custom.clone(),
@@ -224,7 +226,6 @@ mod tests {
     fn canvas_overlay_theme_adapts_to_custom_background_rgba_luminance() {
         let dark = AerisTheme::dark();
         let light = AerisTheme::light();
-        let normal_dark = AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Dark);
 
         assert_eq!(
             canvas_overlay_theme(&dark, &AppearanceColor::Theme),
@@ -237,9 +238,9 @@ mod tests {
             "white canvas inside a dark platform switches on-canvas overlays to light mode"
         );
         assert_eq!(
-            canvas_overlay_theme(&normal_dark, &AppearanceColor::Custom("#F8FAFC".into())),
-            AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Light),
-            "light custom canvas preserves the active platform preset"
+            canvas_overlay_theme(&dark, &AppearanceColor::Custom("#F8FAFC".into())),
+            AerisTheme::light(),
+            "light custom canvas inside a dark platform switches overlays to light"
         );
         assert_eq!(
             canvas_overlay_theme(&light, &AppearanceColor::Custom("#0B1220".into())),

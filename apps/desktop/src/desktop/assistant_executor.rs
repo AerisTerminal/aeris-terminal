@@ -11,7 +11,7 @@ use super::study_editor_store::{
     ParsedStudySpec, StudyProjectStore, compile_study_source_to_wasm_with_store,
     parse_study_source_spec, probe_study_dev_pack,
 };
-use super::workspace_surface::{IndicatorMenuEntry, OrderFlowMenuStudy};
+use super::workspace_surface::IndicatorMenuEntry;
 use super::*;
 use aeris_assistant_runtime::{
     ActionCard, ActionCardKind, AssistantCommand, AssistantService, AssistantStatus,
@@ -20,7 +20,7 @@ use aeris_assistant_runtime::{
     STUDY_CODER_SYSTEM_PROMPT, SidePanelChoice, SplitOrientation, TabDirection, ToolCall,
     ToolExecutionResult, WorkspaceContextSnapshot, parse_and_validate_tool_call,
 };
-use aeris_design_system::{AerisTheme, ThemeMode, ThemePreset};
+use aeris_design_system::{AerisTheme, ThemeMode};
 use aeris_study_sdk::project::{StudyProject, StudyProjectManifest, StudyScriptKind};
 use aeris_study_sdk::sandbox::StudySandboxLimits;
 use aeris_study_sdk::toolchain::StudyDevPackStatus;
@@ -226,7 +226,7 @@ pub(super) fn build_workspace_context_snapshot(
         active_interval,
         active_chart_type,
         active_studies,
-        active_theme: format!("{:?} ({:?})", terminal.theme.preset, terminal.theme.mode),
+        active_theme: format!("{:?}", terminal.theme.mode),
         saved_layouts,
         study_toolchain_ready,
         study_toolchain_detail,
@@ -703,55 +703,10 @@ fn parse_chart_interval(raw: &str) -> Option<ChartInterval> {
     }
 }
 
-fn parse_order_flow_study(raw: &str) -> Option<OrderFlowMenuStudy> {
-    let key = raw.trim().to_ascii_lowercase();
-    if key.contains("order book")
-        || key.contains("orderbook")
-        || key.contains("book on chart")
-        || key == "dom"
-        || key.contains(" dom")
-        || key.starts_with("dom ")
-        || key.contains("book depth")
-        || key == "depth"
-    {
-        return Some(OrderFlowMenuStudy::OrderBookDepth);
-    }
-    if key.contains("heatmap") || key.contains("heat map") || key.contains("liquidity map") {
-        return Some(OrderFlowMenuStudy::DepthHeatmap);
-    }
-    if key.contains("big trade")
-        || key.contains("large trade")
-        || key.contains("whale")
-        || key.contains("bubble")
-    {
-        return Some(OrderFlowMenuStudy::BigTrades);
-    }
-    if key.contains("cumulative") || key == "cvd" || key.contains(" cvd") || key.starts_with("cvd ")
-    {
-        return Some(OrderFlowMenuStudy::CumulativeDelta);
-    }
-    if key.contains("delta") {
-        return Some(OrderFlowMenuStudy::Delta);
-    }
-    if key.contains("open interest") || key == "oi" {
-        return Some(OrderFlowMenuStudy::OpenInterest);
-    }
-    if key.contains("liquidation") || key == "liq" {
-        return Some(OrderFlowMenuStudy::Liquidations);
-    }
-    None
-}
-
 fn resolve_indicator_entry(
     surface: &WorkspaceSurface,
     raw: &str,
 ) -> Option<(IndicatorMenuEntry, String)> {
-    if let Some(of_study) = parse_order_flow_study(raw) {
-        return Some((
-            IndicatorMenuEntry::OrderFlow(of_study),
-            of_study.label().to_string(),
-        ));
-    }
     if let Some(native) = parse_builtin_indicator(raw)
         && let Some(spec) = aeris_desktop::chart_chrome::filter_indicator_specs(native.label())
             .into_iter()
@@ -766,20 +721,6 @@ fn resolve_indicator_entry(
             .next()
         {
             return Some((IndicatorMenuEntry::Indicator(spec), spec.label.to_string()));
-        }
-        if let Some(builtin) = BuiltinIndicator::ALL.into_iter().find(|indicator| {
-            [
-                indicator.identifier(),
-                indicator.label(),
-                indicator.parameters(),
-            ]
-            .into_iter()
-            .any(|v| aeris_desktop::chart_chrome::indicator_search_key(v).contains(&query_key))
-        }) {
-            return Some((
-                IndicatorMenuEntry::Builtin(builtin),
-                builtin.label().to_string(),
-            ));
         }
         if let Some(script) = surface.cached_user_scripts.iter().find(|m| {
             aeris_desktop::chart_chrome::indicator_search_key(&m.name).contains(&query_key)
@@ -802,14 +743,8 @@ fn resolve_indicator_entry(
 fn parse_builtin_indicator(raw: &str) -> Option<ChartIndicator> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "volume" | "vol" => Some(ChartIndicator::Volume),
-        "vwap" => Some(ChartIndicator::Vwap),
         "sma" | "simple moving average" => Some(ChartIndicator::Sma),
         "ema" | "exponential moving average" => Some(ChartIndicator::Ema),
-        "bollinger" | "bb" | "bollinger bands" => Some(ChartIndicator::Bollinger),
-        "rsi" | "relative strength index" => Some(ChartIndicator::Rsi),
-        "macd" => Some(ChartIndicator::Macd),
-        "stochastic" | "stoch" => Some(ChartIndicator::Stochastic),
-        "atr" | "average true range" => Some(ChartIndicator::Atr),
         "volume profile" | "vp" => Some(ChartIndicator::VolumeProfile),
         "session volume profile" | "svp" => Some(ChartIndicator::SessionVolumeProfile),
         _ => None,
@@ -1169,14 +1104,9 @@ impl TerminalApp {
                 } else {
                     ThemeMode::Dark
                 };
-                let preset = if lower.contains("normal") {
-                    ThemePreset::Normal
-                } else {
-                    ThemePreset::Aeris
-                };
-                let target = AerisTheme::resolve(preset, mode);
+                let target = AerisTheme::for_mode(mode);
                 self.set_theme(&target, window, cx);
-                ToolExecutionResult::ok(format!("Applied {preset:?} {mode:?} theme."))
+                ToolExecutionResult::ok(format!("Applied {mode:?} theme."))
             }
             AssistantCommand::SetChartSync(args) => {
                 let ws = self.tabs.active_mut();
@@ -1256,7 +1186,7 @@ impl TerminalApp {
                     ))
                 } else {
                     ToolExecutionResult::err(format!(
-                        "Unknown indicator `{}`. Supported studies include Order Book Depth (DOM), Depth Heatmap, Big Trades, Cumulative Volume Delta (CVD), Delta, Open Interest, Liquidations, Volume, VWAP, Volume Profile, Session Volume Profile, SMA, EMA, Bollinger, RSI, MACD, Stochastic, ATR, Supertrend, Ichimoku, and custom WASM studies via `create_custom_study`.",
+                        "Unknown indicator `{}`. Built-in studies are Volume, Volume Profile, Session Volume Profile, SMA and EMA; every other indicator is an Aeris Script (installed scripts, or custom WASM studies via `create_custom_study`).",
                         args.study_name
                     ))
                 }
@@ -1270,43 +1200,6 @@ impl TerminalApp {
                 let mut removed_panes = Vec::new();
                 for (pane_idx, surface) in targets {
                     let removed = surface.update(cx, |surface, surface_cx| {
-                        if let Some(of_study) = parse_order_flow_study(&args.study_name)
-                            && let Some(mut settings) =
-                                surface.chart_order_flow_settings(surface_cx)
-                        {
-                            match of_study {
-                                OrderFlowMenuStudy::CumulativeDelta => {
-                                    settings.show_cumulative_delta = false;
-                                }
-                                OrderFlowMenuStudy::Delta => {
-                                    settings.show_delta_histogram = false;
-                                }
-                                OrderFlowMenuStudy::BigTrades => {
-                                    settings.big_trades = None;
-                                    let ids: Vec<_> = surface
-                                        .studies
-                                        .active()
-                                        .iter()
-                                        .filter(|s| {
-                                            s.persisted.identifier
-                                                == aeris_study_sdk::BUILTIN_LARGE_TRADES_IDENTIFIER
-                                        })
-                                        .map(|s| s.study_id)
-                                        .collect();
-                                    for id in ids {
-                                        surface.remove_runtime_study(id, surface_cx);
-                                    }
-                                }
-                                OrderFlowMenuStudy::OrderBookDepth => {
-                                    settings.order_book_depth = None;
-                                }
-                                OrderFlowMenuStudy::DepthHeatmap => settings.depth_heatmap = None,
-                                OrderFlowMenuStudy::OpenInterest => settings.open_interest = None,
-                                OrderFlowMenuStudy::Liquidations => settings.liquidations = None,
-                            }
-                            surface.set_chart_order_flow_settings(settings, surface_cx);
-                            return true;
-                        }
                         let study_id = surface
                             .studies
                             .active()

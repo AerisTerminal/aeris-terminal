@@ -145,7 +145,7 @@ fn library(ui: Ui<'_>) -> Div {
         div()
             .px_3()
             .text_xs()
-            .text_color(gpui_color(colors.text_muted))
+            .text_color(gpui_color(colors.text_tertiary))
             .child(tr!(panels::SCAN_LIBRARY_EMPTY))
             .into_any_element()
     } else {
@@ -166,7 +166,7 @@ fn library(ui: Ui<'_>) -> Div {
                     div()
                         .flex_none()
                         .text_xs()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(scan.definition.timeframe.label()),
                 )
         });
@@ -176,7 +176,7 @@ fn library(ui: Ui<'_>) -> Div {
     };
     let count = div()
         .text_xs()
-        .text_color(gpui_color(colors.text_muted))
+        .text_color(gpui_color(colors.text_tertiary))
         .map(numeric_text)
         .child(format!("{}/{MAXIMUM_SAVED_SCANS}", scans.saved().len()));
     div()
@@ -228,7 +228,7 @@ fn edit_scan(
 fn menu_trigger(ui: Ui<'_>, id: &str, menu: ScanMenu) -> Button {
     let toggle = ui.terminal.clone();
     Button::new(SharedString::from(format!("{id}_button")), ui.theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .open(ui.scans.menu() == Some(menu))
         .on_press(move |_, window, cx| {
             toggle.update(cx, |terminal, terminal_cx| {
@@ -342,7 +342,7 @@ fn builder(ui: Ui<'_>) -> Div {
         .flex_col()
         .gap(px(BUILDER_GAP))
         .p_3()
-        .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
         .border(px(theme.dimensions.border_width))
         .border_color(gpui_color(colors.border_secondary))
         .child(builder_header(ui))
@@ -414,7 +414,7 @@ fn builder_header(ui: Ui<'_>) -> Div {
     );
     let run_terminal = ui.terminal.clone();
     let run = Button::new("scan_run", theme)
-        .variant(ButtonVariant::Primary)
+        .variant(ButtonVariant::Accent)
         .icon(header_icon(HugeIcon::Play))
         .label(tr!(panels::SCAN_RUN))
         .on_click(move |_, _, cx| {
@@ -422,7 +422,7 @@ fn builder_header(ui: Ui<'_>) -> Div {
         });
     let save_terminal = ui.terminal.clone();
     let save = Button::new("scan_save", theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .label(tr!(panels::SCAN_SAVE))
         .on_click(move |_, window, cx| {
             save_terminal.update(cx, |terminal, terminal_cx| {
@@ -525,7 +525,7 @@ fn condition_row(ui: Ui<'_>, index: usize, condition: &ConditionDraft) -> Div {
                 .w(px(CONDITION_NUMBER_WIDTH))
                 .flex_none()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .map(numeric_text)
                 .child(number.to_string()),
         )
@@ -575,7 +575,7 @@ fn operand_controls(ui: Ui<'_>, condition: usize, side: ScanSide, operand: &Oper
     let label = |text: &'static str| {
         div()
             .text_xs()
-            .text_color(gpui_color(colors.text_muted))
+            .text_color(gpui_color(colors.text_tertiary))
             .child(text)
     };
     let parts = operand.kind.parts().into_iter().map(|part| {
@@ -682,7 +682,7 @@ fn operand_menu(
                     .px_3()
                     .py_2()
                     .text_xs()
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child(tr!(panels::SCAN_STUDY_SEARCH_EMPTY, query = query.trim())),
             );
         }
@@ -806,7 +806,7 @@ fn results_frame(theme: &AerisTheme) -> Div {
         .w_full()
         .flex()
         .flex_col()
-        .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
         .border(px(theme.dimensions.border_width))
         .border_color(gpui_color(theme.colors.border_secondary))
         .overflow_hidden()
@@ -1001,7 +1001,7 @@ fn result_row(
             } else {
                 frame
                     .border_b(px(theme.dimensions.border_width))
-                    .border_color(gpui_color(colors.border_subtle))
+                    .border_color(gpui_color(colors.border_divider))
             }
         })
         .text_sm()
@@ -1009,7 +1009,7 @@ fn result_row(
         .cursor_pointer()
         .role(Role::Button)
         .aria_label(tr!(panels::SCREENER_OPEN_ROW, symbol = row.display_symbol))
-        .hover(move |row| row.bg(gpui_color(colors.hover_bg.over(colors.surface))))
+        .hover(move |row| row.bg(gpui_color(colors.hover_bg.over(colors.surface_primary))))
         .on_click(move |_, _, cx| {
             open_terminal.update(cx, |terminal, terminal_cx| {
                 terminal.open_market_scan_row(&open_row, terminal_cx);
@@ -1022,7 +1022,7 @@ fn result_row(
         .child(
             rank_cell(theme)
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child((index + 1).to_string()),
         )
         .children(market)
@@ -1043,7 +1043,7 @@ fn results_footer(screener: &MarketScreener, theme: &AerisTheme) -> Div {
         Some(ScanRunNotice::Retrying) => {
             (tr!(panels::SCAN_RETRYING).to_string(), colors.text_warning)
         }
-        None => (run_summary(run), colors.text_muted),
+        None => (run_summary(run), colors.text_tertiary),
     });
     let status = screener
         .pending_selection_status()
@@ -1070,7 +1070,7 @@ fn results_footer(screener: &MarketScreener, theme: &AerisTheme) -> Div {
         .justify_between()
         .gap_4()
         .text_xs()
-        .text_color(gpui_color(colors.text_muted))
+        .text_color(gpui_color(colors.text_tertiary))
         .map(numeric_text)
         .child(div().min_w_0().flex_1().children(summary.map(line)))
         .children(status.map(line))

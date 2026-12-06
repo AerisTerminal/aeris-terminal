@@ -1,7 +1,7 @@
 //! Separate-pane heights the user chose, kept by what each pane shows so a chart rebuilt for
 //! another interval or instrument, or restored from a workspace, opens them at the same size.
 
-use super::{AerisChartView, ChartIndicator, LegendItem, OrderFlowStudy};
+use super::{AerisChartView, ChartIndicator, LegendItem};
 use aeris_charts_engine::IndicatorBindingInfo;
 use std::collections::BTreeMap;
 
@@ -12,10 +12,6 @@ const MAX_PANE_HEIGHTS: usize = 32;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ChartPaneContent {
     Volume,
-    CumulativeDelta,
-    Delta,
-    OpenInterest,
-    Liquidations,
     /// The `occurrence`-th native indicator of this kind, in creation order.
     Indicator {
         indicator: ChartIndicator,
@@ -32,10 +28,6 @@ impl ChartPaneContent {
     pub fn identifier(self) -> String {
         match self {
             Self::Volume => "volume".to_string(),
-            Self::CumulativeDelta => "order_flow.cumulative_delta".to_string(),
-            Self::Delta => "order_flow.delta".to_string(),
-            Self::OpenInterest => "order_flow.open_interest".to_string(),
-            Self::Liquidations => "order_flow.liquidations".to_string(),
             Self::Indicator {
                 indicator,
                 occurrence,
@@ -47,13 +39,8 @@ impl ChartPaneContent {
     /// Parses a durable workspace pane content identifier.
     #[must_use]
     pub fn from_identifier(value: &str) -> Option<Self> {
-        match value {
-            "volume" => return Some(Self::Volume),
-            "order_flow.cumulative_delta" => return Some(Self::CumulativeDelta),
-            "order_flow.delta" => return Some(Self::Delta),
-            "order_flow.open_interest" => return Some(Self::OpenInterest),
-            "order_flow.liquidations" => return Some(Self::Liquidations),
-            _ => {}
+        if value == "volume" {
+            return Some(Self::Volume);
         }
         if let Some(key) = value.strip_prefix("study.") {
             return key.parse().ok().map(Self::Study);
@@ -194,12 +181,6 @@ impl AerisChartView {
             };
             *slot = match row.item {
                 LegendItem::Volume => Some(ChartPaneContent::Volume),
-                LegendItem::OrderFlow(OrderFlowStudy::CumulativeDelta) => {
-                    Some(ChartPaneContent::CumulativeDelta)
-                }
-                LegendItem::OrderFlow(OrderFlowStudy::Delta) => Some(ChartPaneContent::Delta),
-                LegendItem::OpenInterest => Some(ChartPaneContent::OpenInterest),
-                LegendItem::Liquidations => Some(ChartPaneContent::Liquidations),
                 LegendItem::Indicator(binding) => indicator_content(&bindings, binding),
                 LegendItem::Study { study_id, .. } => self
                     .pane_heights
@@ -207,12 +188,9 @@ impl AerisChartView {
                     .get(&study_id)
                     .copied()
                     .map(ChartPaneContent::Study),
-                LegendItem::Asset
-                | LegendItem::VolumeProfile
-                | LegendItem::BigTrades
-                | LegendItem::OrderBookDepth
-                | LegendItem::DepthHeatmap
-                | LegendItem::SessionProfile(_) => None,
+                LegendItem::Asset | LegendItem::VolumeProfile | LegendItem::SessionProfile(_) => {
+                    None
+                }
             };
         }
         contents

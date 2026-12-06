@@ -293,7 +293,7 @@ fn title_header(
                         .min_w_0()
                         .truncate()
                         .text_xs()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(subtitle)
                 })),
         )
@@ -323,7 +323,7 @@ fn footer(leading: Option<AnyElement>, actions: Vec<AnyElement>, theme: &AerisTh
         .border_t(platform_border_width(theme))
         .border_color(gpui_color(theme.colors.border_secondary))
         .text_xs()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(div().min_w_0().children(leading))
         .child(div().flex().flex_none().gap_2().children(actions))
 }
@@ -358,7 +358,7 @@ impl RenderOnce for Dialog {
             })
             .children(self.children);
         let movable = self.movable;
-        let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
+        let radius = px(f32::from(RadiusToken::Xl.logical_pixels()));
         let panel = primary_overlay_surface(div().id("dialog_panel"), &theme, radius)
             .w(self.size.width())
             .map(|panel| match (self.max_height, movable.is_some()) {
@@ -435,8 +435,8 @@ pub(crate) enum ConfirmationTone {
 impl ConfirmationTone {
     const fn button_variant(self) -> ButtonVariant {
         match self {
-            Self::Destructive => ButtonVariant::Destructive,
-            Self::Positive => ButtonVariant::Primary,
+            Self::Destructive => ButtonVariant::Danger,
+            Self::Positive => ButtonVariant::Accent,
         }
     }
 }
@@ -558,7 +558,7 @@ mod tests {
                     )
                     .action(
                         Button::new("delete", &self.0)
-                            .variant(ButtonVariant::Destructive)
+                            .variant(ButtonVariant::Danger)
                             .label("Delete")
                             .on_click(|_, _, _| {})
                             .debug_selector(|| "footer_delete".into()),
@@ -595,11 +595,11 @@ mod tests {
     fn confirmation_tones_use_destructive_and_brand_buttons() {
         assert_eq!(
             ConfirmationTone::Destructive.button_variant(),
-            ButtonVariant::Destructive
+            ButtonVariant::Danger
         );
         assert_eq!(
             ConfirmationTone::Positive.button_variant(),
-            ButtonVariant::Primary
+            ButtonVariant::Accent
         );
     }
 }

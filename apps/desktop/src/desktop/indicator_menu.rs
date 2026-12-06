@@ -65,11 +65,13 @@ fn official_script_chip(theme: &AerisTheme) -> Div {
         .flex_none()
         .px_1p5()
         .py_0p5()
-        .rounded_sm()
-        .bg(gpui_color(colors.primary_subtle))
+        .rounded(px(f32::from(
+            aeris_design_system::RadiusToken::Df.logical_pixels(),
+        )))
+        .bg(gpui_color(colors.accent_subtle))
         .text_size(px(10.0))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(gpui_color(colors.primary))
+        .text_color(gpui_color(colors.accent))
         .child("Aeris")
 }
 
@@ -102,10 +104,7 @@ fn entry_source_badge(
                 ("My script".to_string(), false)
             }
         }
-        IndicatorMenuEntry::OrderFlow(_) => ("Order flow".to_string(), false),
-        IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_) => {
-            ("Built-in".to_string(), false)
-        }
+        IndicatorMenuEntry::Indicator(_) => ("Built-in".to_string(), false),
     }
 }
 
@@ -129,7 +128,7 @@ fn indicator_menu_row(
     let add_entry = entry.clone();
     let script_id_for_edit = match entry {
         IndicatorMenuEntry::UserScript { identifier, .. } => Some(identifier.clone()),
-        _ => None,
+        IndicatorMenuEntry::Indicator(_) => None,
     };
     let script_id_for_star = script_id_for_edit.clone();
     let static_identifier = entry.static_favorite_identifier();
@@ -144,7 +143,7 @@ fn indicator_menu_row(
             div()
                 .px_1p5()
                 .text_size(px(11.0))
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(source),
         )
         .child(
@@ -242,7 +241,7 @@ fn indicator_template_row(
                 div()
                     .px_1p5()
                     .text_size(px(11.0))
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child("Template"),
             )
             .child(
@@ -285,7 +284,9 @@ fn sidebar_nav_item(
         .id(item.id)
         .h(px(34.0))
         .px_2p5()
-        .rounded_md()
+        .rounded(px(f32::from(
+            aeris_design_system::RadiusToken::Df.logical_pixels(),
+        )))
         .flex()
         .items_center()
         .justify_between()
@@ -326,7 +327,7 @@ fn sidebar_nav_item(
             el.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child(n.to_string()),
             )
         })
@@ -378,10 +379,12 @@ fn cloud_catalog_info_strip(
         .my_2()
         .px_2p5()
         .py_2()
-        .rounded_md()
+        .rounded(px(f32::from(
+            aeris_design_system::RadiusToken::Df.logical_pixels(),
+        )))
         .border_1()
-        .border_color(gpui_color(colors.border_subtle))
-        .bg(gpui_color(colors.primary).opacity(0.06))
+        .border_color(gpui_color(colors.border_divider))
+        .bg(gpui_color(colors.accent_subtle))
         .flex()
         .items_center()
         .justify_between()
@@ -435,7 +438,7 @@ fn cloud_script_action_button(
             .into_any_element()
     } else if has_update {
         Button::new((id_prefix, index + 20_000), theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .button_size(ButtonSize::Sm)
             .icon(header_icon(HugeIcon::Refresh))
             .label(format!("Update v{}", summary.latest_version))
@@ -454,7 +457,9 @@ fn cloud_script_action_button(
                 div()
                     .px_1p5()
                     .py_0p5()
-                    .rounded_sm()
+                    .rounded(px(f32::from(
+                        aeris_design_system::RadiusToken::Df.logical_pixels(),
+                    )))
                     .bg(gpui_color(colors.positive_subtle))
                     .text_size(px(10.0))
                     .text_color(gpui_color(colors.positive))
@@ -497,7 +502,9 @@ fn cloud_script_tags(
                 .flex_none()
                 .px_1p5()
                 .py_0p5()
-                .rounded_sm()
+                .rounded(px(f32::from(
+                    aeris_design_system::RadiusToken::Df.logical_pixels(),
+                )))
                 .bg(gpui_color(colors.active_bg))
                 .text_size(px(10.0))
                 .text_color(gpui_color(colors.text_secondary))
@@ -513,7 +520,7 @@ fn cloud_script_tags(
                         .max_w(px(110.0))
                         .truncate()
                         .text_size(px(11.0))
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(summary.publisher_name.clone()),
                 )
             },
@@ -580,10 +587,12 @@ fn cloud_toolchain_dialog_body(
         .child(
             div()
                 .p_3()
-                .rounded_md()
+                .rounded(px(f32::from(
+                    aeris_design_system::RadiusToken::Df.logical_pixels(),
+                )))
                 .border_1()
-                .border_color(gpui_color(colors.warning).opacity(0.45))
-                .bg(gpui_color(colors.warning).opacity(0.10))
+                .border_color(gpui_color(colors.warning))
+                .bg(gpui_color(colors.warning_subtle))
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -591,7 +600,7 @@ fn cloud_toolchain_dialog_body(
                     div()
                         .text_size(px(12.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui_color(colors.warning))
+                        .text_color(gpui_color(colors.text_warning))
                         .child("Local Rust compilation required"),
                 )
                 .child(
@@ -604,7 +613,7 @@ fn cloud_toolchain_dialog_body(
         .child(
             div()
                 .text_size(px(11.0))
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(format!(
                     "Once installation completes, Aeris will automatically compile and load `{}`.",
                     prompt.script_name
@@ -615,12 +624,13 @@ fn cloud_toolchain_dialog_body(
         body = body.child(
             div()
                 .p_2p5()
-                .rounded_md()
+                .rounded(px(f32::from(
+                    aeris_design_system::RadiusToken::Df.logical_pixels(),
+                )))
                 .border_1()
-                .border_color(gpui_color(colors.danger).opacity(0.45))
-                .bg(gpui_color(colors.danger).opacity(0.10))
+                .border_color(gpui_color(colors.danger))
                 .text_size(px(11.0))
-                .text_color(gpui_color(colors.danger))
+                .text_color(gpui_color(colors.text_danger))
                 .child(error.clone()),
         );
     }
@@ -674,7 +684,7 @@ pub(super) fn cloud_toolchain_dialog_layer(
     )
     .action(
         Button::new("cloud_toolchain_install", theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .icon(header_icon(HugeIcon::Download))
             .label(action_label)
             .disabled(prompt.installing)
@@ -762,7 +772,6 @@ pub(super) fn indicator_dialog_content(
                     let heading = match group {
                         IndicatorMenuGroup::Favorites => tr!(chart_menu::FAVORITES),
                         IndicatorMenuGroup::UserScripts => tr!(chart_menu::MY_SCRIPTS),
-                        IndicatorMenuGroup::OrderFlow => tr!(chart_menu::ORDER_FLOW),
                         IndicatorMenuGroup::Indicators => tr!(chart_menu::INDICATORS),
                     };
                     list = list.child(chrome_menu_group_heading(heading, &colors));
@@ -871,7 +880,7 @@ pub(super) fn indicator_dialog_content(
                         .child(
                             div().flex().justify_center().pb_4().child(
                                 Button::new("indicator_empty_open_editor", theme)
-                                    .variant(ButtonVariant::Primary)
+                                    .variant(ButtonVariant::Accent)
                                     .button_size(ButtonSize::Default)
                                     .icon(header_icon(HugeIcon::CodeSquare))
                                     .label(tr!(aeris_localization::panels::STUDY_EDITOR))
@@ -923,12 +932,7 @@ pub(super) fn indicator_dialog_content(
                 let tech_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
                     .iter()
                     .enumerate()
-                    .filter(|(_, e)| {
-                        matches!(
-                            e,
-                            IndicatorMenuEntry::Indicator(_) | IndicatorMenuEntry::Builtin(_)
-                        )
-                    })
+                    .filter(|(_, e)| matches!(e, IndicatorMenuEntry::Indicator(_)))
                     .collect();
                 if tech_entries.is_empty() {
                     list = list.child(chrome_menu_empty(
@@ -938,33 +942,6 @@ pub(super) fn indicator_dialog_content(
                     ));
                 } else {
                     for (index, entry) in tech_entries {
-                        let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
-                        list = list.child(indicator_menu_row(
-                            app,
-                            state.templates.terminal,
-                            index,
-                            entry,
-                            user_scripts,
-                            (highlighted == Some(index), is_fav),
-                            theme,
-                        ));
-                    }
-                }
-            }
-            IndicatorMenuSection::OrderFlow => {
-                let of_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| matches!(e, IndicatorMenuEntry::OrderFlow(_)))
-                    .collect();
-                if of_entries.is_empty() {
-                    list = list.child(chrome_menu_empty(
-                        "No order-flow studies available",
-                        "Open a chart with live trade or depth data to add order-flow studies.",
-                        &colors,
-                    ));
-                } else {
-                    for (index, entry) in of_entries {
                         let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
                         list = list.child(indicator_menu_row(
                             app,
@@ -1043,7 +1020,7 @@ pub(super) fn indicator_dialog_content(
         .flex_col()
         .gap_0p5()
         .border_r_1()
-        .border_color(gpui_color(colors.border_subtle))
+        .border_color(gpui_color(colors.border_divider))
         .child(chrome_menu_group_heading("CLOUD", &colors))
         .child(sidebar_nav_item(
             SidebarNavItem {
@@ -1115,18 +1092,6 @@ pub(super) fn indicator_dialog_content(
             app,
             theme,
         ))
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_order_flow",
-                label: tr!(chart_menu::ORDER_FLOW),
-                icon: HugeIcon::OrderBook,
-                count: None,
-                section: IndicatorMenuSection::OrderFlow,
-                active: !is_searching && state.section == IndicatorMenuSection::OrderFlow,
-            },
-            app,
-            theme,
-        ))
         .child(div().flex_1())
         .child(
             div().pt_2().child(
@@ -1172,13 +1137,7 @@ pub(super) const fn native_indicator(kind: chart_chrome::IndicatorKind) -> Chart
     match kind {
         chart_chrome::IndicatorKind::Sma => ChartIndicator::Sma,
         chart_chrome::IndicatorKind::Ema => ChartIndicator::Ema,
-        chart_chrome::IndicatorKind::BollingerBands => ChartIndicator::Bollinger,
-        chart_chrome::IndicatorKind::Vwap => ChartIndicator::Vwap,
         chart_chrome::IndicatorKind::Volume => ChartIndicator::Volume,
-        chart_chrome::IndicatorKind::Rsi => ChartIndicator::Rsi,
-        chart_chrome::IndicatorKind::Macd => ChartIndicator::Macd,
-        chart_chrome::IndicatorKind::Stochastic => ChartIndicator::Stochastic,
-        chart_chrome::IndicatorKind::Atr => ChartIndicator::Atr,
         chart_chrome::IndicatorKind::VolumeProfile => ChartIndicator::VolumeProfile,
         chart_chrome::IndicatorKind::SessionVolumeProfile => ChartIndicator::SessionVolumeProfile,
     }

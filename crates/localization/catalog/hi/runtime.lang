@@ -5,18 +5,6 @@
 ## Built-in study settings
 study_setting_period = पीरियड
 study_setting_period_description = गणना में उपयोग होने वाले इनपुट बार की संख्या।
-study_setting_deviation = डेविएशन
-study_setting_deviation_description = बैंड पर लागू स्टैंडर्ड-डेविएशन गुणक।
-study_setting_fast_period = फ़ास्ट पीरियड
-study_setting_fast_period_description = फ़ास्ट EMA पीरियड।
-study_setting_slow_period = स्लो पीरियड
-study_setting_slow_period_description = स्लो EMA पीरियड।
-study_setting_signal_period = सिग्नल पीरियड
-study_setting_signal_period_description = सिग्नल EMA पीरियड।
-study_setting_k_period = %K पीरियड
-study_setting_k_period_description = फ़ास्ट ऑसिलेटर के लिए लुकबैक विंडो।
-study_setting_d_period = %D पीरियड
-study_setting_d_period_description = सिग्नल लाइन के लिए स्मूदिंग विंडो।
 
 ## Market context sources, events and statistics
 context_source_federal_reserve = Federal Reserve

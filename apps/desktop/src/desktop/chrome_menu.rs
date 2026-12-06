@@ -58,7 +58,7 @@ pub(super) fn chrome_menu_surface(
         .h(px(extent.height()))
         .max_h(px(CHROME_MENU_MAX_HEIGHT))
         .max_h_full()
-        .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .overflow_hidden()
         .font_family(aeris_design_system::platform_font_family())
         .font_weight(platform_font_weight(TypographyRole::Normal))
@@ -80,7 +80,7 @@ pub(super) fn chrome_menu_group_heading(
         .pb(px(4.0))
         .text_size(px(10.0))
         .font_weight(platform_font_weight(TypographyRole::Normal))
-        .text_color(gpui_color(colors.text_muted))
+        .text_color(gpui_color(colors.text_tertiary))
         .child(label.to_ascii_uppercase())
 }
 
@@ -107,7 +107,7 @@ pub(super) fn chrome_menu_empty(
         .child(
             div()
                 .text_size(px(11.0))
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(detail.into()),
         )
 }
@@ -126,7 +126,7 @@ pub(super) fn chrome_menu_search_header(
         .gap_2()
         .px(px(8.0))
         .border_b_1()
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .text_sm()
         .text_color(gpui_color(colors.text_default))
         .child(chrome_menu_search_field(input, theme))
@@ -213,8 +213,8 @@ pub(super) fn scrollable_menu_body(
         .w_full()
         .h(px(extent.list_height))
         .max_h(px(extent.list_height))
-        .rounded_bl(px(f32::from(RadiusToken::Default.logical_pixels())))
-        .rounded_br(px(f32::from(RadiusToken::Default.logical_pixels())))
+        .rounded_bl(px(f32::from(RadiusToken::Df.logical_pixels())))
+        .rounded_br(px(f32::from(RadiusToken::Df.logical_pixels())))
         .overflow_hidden()
         .child(
             tracked_overflow_y_scrollbar(body, scroll)

@@ -137,7 +137,6 @@ section_theme = Thème
 section_about = À propos
 theme_mode_light = Clair
 theme_mode_dark = Sombre
-preset_aria = Palette {preset}
 window_frameless = Mode sans bordure
 window_drawing_toolbar = Barre d'outils de dessin
 keyboard_shortcuts = Raccourcis clavier

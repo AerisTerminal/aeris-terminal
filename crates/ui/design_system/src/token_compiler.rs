@@ -13,7 +13,7 @@ pub(crate) fn parse_theme_blocks(css: &str) -> Result<(Declarations, Declaration
 }
 
 /// Color choices declared once in a `:root` block. A user's choice is stored as its value, so
-/// dark mode and every preset inherit them and no other block may redeclare them.
+/// dark mode inherits them and no other block may redeclare them.
 pub(crate) const MODE_INVARIANT_COLORS: [&str; 10] = [
     "swatch-gray",
     "swatch-blue",
@@ -27,7 +27,7 @@ pub(crate) const MODE_INVARIANT_COLORS: [&str; 10] = [
     "session-plan-level",
 ];
 
-/// Color choices are declared once in `:root`; a mode or preset block must not restate them.
+/// Color choices are declared once in `:root`; the dark block must not restate them.
 pub(crate) fn reject_mode_invariant_tokens(
     declarations: &Declarations,
     block: &str,
@@ -41,46 +41,6 @@ pub(crate) fn reject_mode_invariant_tokens(
         )),
         None => Ok(()),
     }
-}
-
-/// The light `[data-theme="…"]` and dark `[data-theme="…"].dark` override blocks of one preset.
-pub(crate) fn parse_preset_blocks(
-    css: &str,
-    data_theme: &str,
-) -> Result<(Declarations, Declarations), String> {
-    let css = strip_comments(css)?;
-    let selector = format!("[data-theme=\"{data_theme}\"]");
-    let light = parse_blocks(&css, &selector)?;
-    let dark = parse_blocks(&css, &format!("{selector}.dark"))?;
-    if light.is_empty() || dark.is_empty() {
-        return Err(format!(
-            "platform.css must contain {selector} and {selector}.dark token blocks"
-        ));
-    }
-    Ok((light, dark))
-}
-
-/// Every `[data-theme="…"]` preset id, in stylesheet order.
-pub(crate) fn preset_ids(css: &str) -> Result<Vec<String>, String> {
-    const MARKER: &str = "[data-theme=\"";
-    let css = strip_comments(css)?;
-    let mut ids: Vec<String> = Vec::new();
-    let mut rest = css.as_str();
-    while let Some(start) = rest.find(MARKER) {
-        let after = &rest[start + MARKER.len()..];
-        let end = after
-            .find('"')
-            .ok_or("unterminated [data-theme] selector")?;
-        let id = &after[..end];
-        if id.is_empty() {
-            return Err("empty [data-theme] preset id".into());
-        }
-        if !ids.iter().any(|known| known == id) {
-            ids.push(id.to_owned());
-        }
-        rest = &after[end + 1..];
-    }
-    Ok(ids)
 }
 
 fn strip_comments(css: &str) -> Result<String, String> {
@@ -312,36 +272,17 @@ mod tests {
     }
 
     #[test]
-    fn preset_blocks_parse_separately_from_the_default_dark_block() {
-        let css = ":root { --a: #fff; } .dark { --a: #000; } \
-            [data-theme=\"x\"] { --a: #111; } [data-theme=\"x\"].dark { --a: #222; }";
-        let (root, dark) = parse_theme_blocks(css).unwrap();
-        assert_eq!(source(&root, "a").unwrap(), "#fff");
-        assert_eq!(source(&dark, "a").unwrap(), "#000");
-        let (light, preset_dark) = parse_preset_blocks(css, "x").unwrap();
-        assert_eq!(source(&light, "a").unwrap(), "#111");
-        assert_eq!(source(&preset_dark, "a").unwrap(), "#222");
-        assert!(parse_preset_blocks(css, "missing").is_err());
-        assert_eq!(preset_ids(css).unwrap(), ["x"]);
-        assert!(preset_ids("[data-theme=\"\"] {}").is_err());
-    }
-
-    #[test]
     fn color_choices_are_rejected_outside_root() {
-        let css = ":root { --a: #fff; --swatch-blue: #335cff; } .dark { --a: #000; } \
-            [data-theme=\"x\"] { --a: #111; } [data-theme=\"x\"].dark { --swatch-blue: #000; }";
-        let (root, dark) = parse_theme_blocks(css).unwrap();
+        let (root, dark) =
+            parse_theme_blocks(":root { --a: #fff; --swatch-blue: #335cff; } .dark { --a: #000; }")
+                .unwrap();
         assert!(root.contains_key("swatch-blue"));
         assert!(reject_mode_invariant_tokens(&dark, ".dark").is_ok());
-        let (light, preset_dark) = parse_preset_blocks(css, "x").unwrap();
-        assert!(reject_mode_invariant_tokens(&light, "x").is_ok());
-        assert!(reject_mode_invariant_tokens(&preset_dark, "x").is_err());
         let (_, dark) =
             parse_theme_blocks(":root { --a: #fff; } .dark { --session-plan-level: #000; }")
                 .unwrap();
         assert!(reject_mode_invariant_tokens(&dark, ".dark").is_err());
     }
-
     #[test]
     fn color_mix_with_transparency_resolves_to_rgba() {
         assert_eq!(

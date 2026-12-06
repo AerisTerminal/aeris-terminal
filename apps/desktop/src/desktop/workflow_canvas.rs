@@ -129,7 +129,7 @@ pub(super) fn workflows_page(
         .min_h_0()
         .w_full()
         .flex()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .children((page.open.is_none() || !page.list_hidden).then(|| sidebar(ui, page)))
         .child(body)
         .into_any_element()
@@ -153,7 +153,7 @@ fn border_width(theme: &AerisTheme) -> Pixels {
 }
 
 fn radius(scale: f32) -> Pixels {
-    px(f32::from(RadiusToken::Default.logical_pixels()) * scale)
+    px(f32::from(RadiusToken::Xl.logical_pixels()) * scale)
 }
 
 fn secondary_text(text: impl Into<SharedString>, theme: &AerisTheme) -> Div {
@@ -201,7 +201,7 @@ fn choices<T: Clone + PartialEq + 'static>(
                     let apply = Rc::clone(&apply);
                     let is_selected = selected == Some(&choice);
                     Button::new((id, index), ui.theme)
-                        .variant(ButtonVariant::Outline)
+                        .variant(ButtonVariant::Default)
                         .button_size(ButtonSize::Sm)
                         .selected(is_selected)
                         .label(label)
@@ -287,12 +287,10 @@ fn kind_icon(kind: BlockKind) -> HugeIcon {
 fn kind_accent(kind: Option<BlockKind>, theme: &AerisTheme) -> Hsla {
     let colors = theme.colors;
     gpui_color(match kind {
-        None => colors.primary,
+        None | Some(BlockKind::Buy) => colors.accent,
         Some(BlockKind::If(_)) => colors.warning,
-        Some(BlockKind::Buy) => colors.buy,
-        Some(BlockKind::Sell) => colors.sell,
+        Some(BlockKind::Sell | BlockKind::LockAccount) => colors.danger,
         Some(BlockKind::Flatten | BlockKind::CancelOrders) => colors.indigo,
-        Some(BlockKind::LockAccount) => colors.danger,
         Some(BlockKind::Notify) => colors.purple,
     })
 }
@@ -435,7 +433,7 @@ fn example_card(ui: Page<'_>, index: usize, example: WorkflowExample) -> Div {
 fn new_workflow_button(ui: Page<'_>, id: &'static str, full: bool) -> Button {
     let open = ui.terminal.clone();
     Button::new(id, ui.theme)
-        .variant(ButtonVariant::Primary)
+        .variant(ButtonVariant::Accent)
         .button_size(ButtonSize::Sm)
         .icon(header_icon(HugeIcon::Add))
         .label(tr!(workflows::NEW_BUTTON))
@@ -501,7 +499,7 @@ fn list_row(ui: Page<'_>, index: usize, view: &WorkflowView, shown: bool) -> Sta
                 .child(
                     div()
                         .flex_none()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(tr!(
                             workflows::FIRED_VALUE,
                             session = view.session_firings,
@@ -747,7 +745,7 @@ fn menu_button(
 ) -> Button {
     let toggle = ui.terminal.clone();
     let button = Button::new(id, ui.theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .button_size(ButtonSize::Sm)
         .open(open.header_menu == Some(menu))
         .aria_label(aria)
@@ -942,9 +940,9 @@ fn command_buttons(
     let save = ui.terminal.clone();
     let save_button = Button::new("workflow_save", theme)
         .variant(if saved {
-            ButtonVariant::Outline
+            ButtonVariant::Default
         } else {
-            ButtonVariant::Primary
+            ButtonVariant::Accent
         })
         .button_size(ButtonSize::Sm)
         .label(tr!(workflows::SAVE))
@@ -955,7 +953,7 @@ fn command_buttons(
     let remove = ui.terminal.clone();
     let delete_button = Button::new("workflow_delete", theme)
         .variant(if open.confirm_delete {
-            ButtonVariant::Destructive
+            ButtonVariant::Danger
         } else {
             ButtonVariant::Ghost
         })
@@ -998,14 +996,14 @@ fn run_button(ui: Page<'_>, view: &WorkflowView, saved: bool, pending: bool) -> 
             "workflow_arm",
             tr!(workflows::ARM),
             tr!(workflows::ARM_ARIA, name = name),
-            ButtonVariant::Primary,
+            ButtonVariant::Accent,
             true,
         ),
         WorkflowState::Armed => (
             "workflow_pause",
             tr!(workflows::PAUSE),
             tr!(workflows::PAUSE_ARIA, name = name),
-            ButtonVariant::Outline,
+            ButtonVariant::Default,
             false,
         ),
         WorkflowState::Completed | WorkflowState::Expired => return None,
@@ -1143,7 +1141,7 @@ fn board_wires(open: &OpenWorkflow, theme: &AerisTheme) -> Vec<Wire> {
         wires.push(Wire {
             from: camera.to_screen(from),
             to: camera.to_screen(cursor),
-            color: gpui_color(theme.colors.primary),
+            color: gpui_color(theme.colors.accent),
         });
     }
     wires
@@ -1226,12 +1224,12 @@ fn board(
             } else if problem == Some(*item) {
                 theme.colors.text_danger
             } else {
-                theme.colors.border
+                theme.colors.border_primary
             }),
         })
         .collect::<Vec<_>>();
-    let card_fill = gpui_color(theme.colors.surface);
-    let grid_color = gpui_color(theme.colors.border);
+    let card_fill = gpui_color(theme.colors.surface_primary);
+    let grid_color = gpui_color(theme.colors.border_primary);
     let edge_width = border_width(theme);
     let capture = open.gesture.is_some();
     let paint_terminal = ui.terminal.clone();
@@ -1319,7 +1317,7 @@ fn board_hint(theme: &AerisTheme) -> Div {
         .left_3()
         .right(px(ZOOM_CONTROLS_WIDTH))
         .text_xs()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(tr!(workflows::BOARD_HINT, key = ZOOM_KEY))
 }
 
@@ -1429,7 +1427,7 @@ fn zoom_controls(ui: Page<'_>, zoom: f32) -> Div {
     let zoom_button = |id: &'static str, icon: HugeIcon, aria: &'static str, zoom_in: bool| {
         let terminal = ui.terminal.clone();
         Button::new(id, theme)
-            .variant(ButtonVariant::Outline)
+            .variant(ButtonVariant::Default)
             .button_size(ButtonSize::Sm)
             .icon(header_icon(icon))
             .aria_label(aria)
@@ -1455,7 +1453,7 @@ fn zoom_controls(ui: Page<'_>, zoom: f32) -> Div {
         ))
         .child(
             Button::new("workflow_zoom_reset", theme)
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::Default)
                 .button_size(ButtonSize::Sm)
                 .tabular_numerals()
                 .label(format!("{:.0}%", zoom * 100.0))
@@ -1514,12 +1512,12 @@ fn trigger_badge(status: DraftStatus, view: Option<&WorkflowView>, theme: &Aeris
             ),
             WorkflowState::Completed => badge(
                 tr!(workflows::STATE_COMPLETED).into(),
-                colors.text_muted,
+                colors.text_tertiary,
                 colors.hover_bg,
             ),
             WorkflowState::Expired => badge(
                 tr!(workflows::STATE_EXPIRED).into(),
-                colors.text_muted,
+                colors.text_tertiary,
                 colors.hover_bg,
             ),
         },
@@ -1898,7 +1896,7 @@ fn card_inset(face: BlockFace, zoom: f32, theme: &AerisTheme) -> Div {
                 div()
                     .line_clamp(DETAIL_LINES)
                     .text_size(scaled(CARD_DETAIL_SIZE))
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child(detail),
             )
         })
@@ -1922,7 +1920,7 @@ fn ports(open: &OpenWorkflow, theme: &AerisTheme) -> Vec<Div> {
     let draft = &open.draft;
     let camera = open.camera;
     let zoom = camera.zoom;
-    let surface = gpui_color(theme.colors.surface);
+    let surface = gpui_color(theme.colors.surface_primary);
     let mut elements = Vec::new();
     for port in draft.output_ports() {
         let Some(anchor) = draft.output_anchor(port) else {
@@ -1957,7 +1955,7 @@ fn ports(open: &OpenWorkflow, theme: &AerisTheme) -> Vec<Div> {
             );
         }
     }
-    let edge = gpui_color(theme.colors.border);
+    let edge = gpui_color(theme.colors.border_primary);
     elements.extend(draft.nodes.iter().filter_map(|node| {
         let anchor = draft.input_anchor(node.id)?;
         Some(dot(
@@ -2132,7 +2130,7 @@ fn market_row(ui: Page<'_>, index: usize, entry: InstrumentMenuEntry) -> Statefu
             div()
                 .flex_none()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(detail)
         }))
 }
@@ -2247,7 +2245,7 @@ fn add_button(
     add: impl Fn(&mut OpenWorkflow) + 'static,
 ) -> Button {
     Button::new(id, ui.theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .button_size(ButtonSize::Sm)
         .icon(header_icon(HugeIcon::Add))
         .label(label)
@@ -2455,7 +2453,7 @@ fn node_settings(ui: Page<'_>, open: &OpenWorkflow, node: &NodeDraft) -> Vec<Any
     }
     sections.push(
         Button::new("workflow_remove_block", theme)
-            .variant(ButtonVariant::Outline)
+            .variant(ButtonVariant::Default)
             .button_size(ButtonSize::Sm)
             .danger_on_hover()
             .icon(header_icon(HugeIcon::Trash))
@@ -2743,7 +2741,7 @@ fn day_choices(ui: Page<'_>, check: CheckRef, days: WorkflowWeekdays) -> Div {
             .gap_1()
             .children((0..7_u8).map(|day| {
                 Button::new(("workflow_day", usize::from(day)), ui.theme)
-                    .variant(ButtonVariant::Outline)
+                    .variant(ButtonVariant::Default)
                     .button_size(ButtonSize::Sm)
                     .selected(days.contains(day))
                     .label(day_label(day))

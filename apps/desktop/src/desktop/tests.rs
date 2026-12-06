@@ -482,7 +482,6 @@ fn chrome_typeahead_opens_digits_as_intervals_and_letters_as_symbols() {
 
 mod timeframe_input {
     use super::super::layouts_view::{ClosePrompt, LayoutNamePurpose};
-    use super::super::order_flow_dialog::{OrderFlowColorTarget, OrderFlowDialogDraft};
     use super::super::*;
     use aeris_desktop::market_worker::{
         EngineWorkerStartup, MarketProjectionSender, MarketWorkerCommand, market_projection_channel,
@@ -510,31 +509,11 @@ mod timeframe_input {
                 .account_creator
                 .as_ref()
                 .map(|creator| creator.name.clone());
-            let big_trades_dialog = surface.big_trades_dialog().map(|dialog| {
-                div()
-                    .size_full()
-                    .debug_selector(|| "big_trades_dialog".into())
-                    .child(big_trades_dialog_layer(
-                        &self.0,
-                        dialog,
-                        &AerisTheme::dark(),
-                    ))
-            });
             let volume_dialog = surface.volume_dialog().map(|dialog| {
                 div()
                     .size_full()
                     .debug_selector(|| "volume_dialog".into())
                     .child(volume_dialog_layer(&self.0, dialog, &AerisTheme::dark()))
-            });
-            let order_flow_dialog = surface.order_flow_dialog().map(|dialog| {
-                div()
-                    .size_full()
-                    .debug_selector(|| "order_flow_dialog".into())
-                    .child(order_flow_dialog_layer(
-                        &self.0,
-                        dialog,
-                        &AerisTheme::dark(),
-                    ))
             });
             div()
                 .size_full()
@@ -552,9 +531,7 @@ mod timeframe_input {
                 .when(quick, |root| root.child(Input::new(&input)))
                 .when_some(symbol, |root, input| root.child(Input::new(&input)))
                 .when_some(practice_name, |root, input| root.child(Input::new(&input)))
-                .children(big_trades_dialog)
                 .children(volume_dialog)
-                .children(order_flow_dialog)
         }
     }
 
@@ -913,15 +890,7 @@ mod timeframe_input {
 
         cx.update(|_, cx| {
             surface.update(cx, |surface, cx| {
-                surface.set_chart_order_flow_settings(
-                    OrderFlowSettings {
-                        show_cumulative_delta: true,
-                        show_delta_histogram: true,
-                        big_trades: Some(BigTradesSettings::default()),
-                        ..OrderFlowSettings::default()
-                    },
-                    cx,
-                );
+                surface.set_chart_type(ChartType::Footprint, cx);
             });
         });
         deliver(tape_message(fixture_trade_tape(&product, 1, 1, 3)), cx);
@@ -1324,51 +1293,6 @@ mod timeframe_input {
             })
             .collect::<Vec<_>>();
         assert_eq!(selections, [ChartInterval::Day1]);
-    }
-
-    fn install_chart(
-        surface: &Entity<WorkspaceSurface>,
-        big_trades: Option<BigTradesSettings>,
-        cx: &mut VisualTestContext,
-    ) {
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.chart = Some(cx.new(|_| AerisChartView::empty()));
-                surface.set_chart_order_flow_settings(
-                    OrderFlowSettings {
-                        big_trades,
-                        ..OrderFlowSettings::default()
-                    },
-                    cx,
-                );
-            });
-        });
-    }
-
-    fn chart_big_trades(
-        surface: &Entity<WorkspaceSurface>,
-        cx: &VisualTestContext,
-    ) -> Option<BigTradesSettings> {
-        cx.read(|cx| {
-            surface
-                .read(cx)
-                .chart_order_flow_settings(cx)
-                .and_then(|settings| settings.big_trades)
-        })
-    }
-
-    fn big_trades_minimum_input(
-        surface: &Entity<WorkspaceSurface>,
-        cx: &VisualTestContext,
-    ) -> Entity<InputState> {
-        cx.read(|cx| {
-            surface
-                .read(cx)
-                .big_trades_dialog()
-                .expect("big trades dialog is open")
-                .minimum_volume
-                .clone()
-        })
     }
 
     fn publish_snapshot(surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext) {
@@ -2433,212 +2357,6 @@ mod timeframe_input {
         release(cx, "x");
     }
 
-    #[gpui::test]
-    fn big_trades_settings_open_only_while_the_indicator_is_on_the_chart(cx: &mut TestAppContext) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        install_chart(&surface, None, cx);
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.open_big_trades_dialog(window, cx);
-                assert!(surface.big_trades_dialog().is_none());
-                assert!(surface.study_settings_dialog().is_none());
-                assert!(
-                    surface
-                        .add_order_flow_study(workspace_surface::OrderFlowMenuStudy::BigTrades, cx)
-                );
-                assert_eq!(surface.studies.count(), 1);
-                let persisted = workspace_surface::default_large_trades_runtime_study(1, true);
-                surface.studies.activate(RuntimeStudyState {
-                    study_id: aeris_market_runtime::study::StudyInstanceId::try_from_u64(1)
-                        .expect("id"),
-                    persisted,
-                    resolved_chart_series: None,
-                });
-                surface.open_big_trades_dialog(window, cx);
-                assert!(surface.study_settings_dialog().is_some());
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn order_book_on_chart_holds_the_book_demand_until_removed(cx: &mut TestAppContext) {
-        let (surface, requests, _publications, cx) = harness(cx);
-        install_chart(&surface, None, cx);
-        let depth_demands = || order_book_demands(&requests);
-        depth_demands();
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                assert!(surface.add_order_flow_study(
-                    workspace_surface::OrderFlowMenuStudy::OrderBookDepth,
-                    cx
-                ));
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            depth_demands(),
-            vec![OrderBookDetail::Depth],
-            "the chart's book opens the demand"
-        );
-
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.set_side_panel_visible(SidePanel::OrderBook, true, cx);
-                surface.set_side_panel_visible(SidePanel::OrderBook, false, cx);
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            depth_demands(),
-            Vec::<OrderBookDetail>::new(),
-            "the order book panel shares the open demand"
-        );
-
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                let settings = surface.chart_order_flow_settings(cx).expect("chart");
-                surface.set_chart_order_flow_settings(
-                    OrderFlowSettings {
-                        order_book_depth: None,
-                        ..settings
-                    },
-                    cx,
-                );
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            depth_demands(),
-            vec![OrderBookDetail::Hidden],
-            "removing it releases the demand"
-        );
-    }
-
-    /// Stands in for the runtime's first publication of a registered study's output.
-    fn install_registered_study_output(chart: &mut AerisChartView, study_id: u64) {
-        chart
-            .install_study_output(
-                study_id,
-                0,
-                ChartStudyOutputDescriptor {
-                    title: "Big Trades",
-                    legend_label: None,
-                    plot: ChartStudyPlotKind::Line,
-                    pane: ChartStudyPaneTarget::Price,
-                    scale: ChartStudyScaleTarget::Primary,
-                    settings_available: true,
-                    threshold_region: None,
-                    point_style: ChartStudyPointStyle::Uniform,
-                    input_requirements: ChartStudyInputRequirements::BARS,
-                },
-                1,
-                &[60_i64 * 1_000_000_000],
-                &[None],
-            )
-            .expect("study presentation installs");
-    }
-
-    #[gpui::test]
-    fn order_flow_indicators_on_the_chart_stay_in_the_indicator_menu(cx: &mut TestAppContext) {
-        use workspace_surface::{IndicatorMenuEntry, OrderFlowMenuStudy};
-
-        let (surface, _requests, _publications, cx) = harness(cx);
-        install_chart(&surface, None, cx);
-        let listed = |study, cx: &mut VisualTestContext| {
-            cx.read(|cx| {
-                surface
-                    .read(cx)
-                    .indicator_menu_entries(cx)
-                    .contains(&IndicatorMenuEntry::OrderFlow(study))
-            })
-        };
-        let studies = [
-            OrderFlowMenuStudy::OrderBookDepth,
-            OrderFlowMenuStudy::BigTrades,
-        ];
-        // Big Trades is a runtime study: once registered, the chart owns whether it is shown.
-        let big_trades_id =
-            aeris_market_runtime::study::StudyInstanceId::try_from_u64(1).expect("id");
-        let big_trades_visible = |cx: &mut VisualTestContext| {
-            cx.read(|cx| {
-                surface
-                    .read(cx)
-                    .chart
-                    .as_ref()
-                    .and_then(|chart| chart.read(cx).study_visible(big_trades_id.get()))
-            })
-        };
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                for study in studies {
-                    assert!(surface.add_order_flow_study(study, cx));
-                }
-                surface.studies.activate(RuntimeStudyState {
-                    study_id: big_trades_id,
-                    persisted: workspace_surface::default_large_trades_runtime_study(1, true),
-                    resolved_chart_series: None,
-                });
-                let chart = surface.chart.clone().expect("chart");
-                chart.update(cx, |chart, _| {
-                    install_registered_study_output(chart, big_trades_id.get());
-                });
-            });
-        });
-        for study in studies {
-            assert!(
-                listed(study, cx),
-                "{study:?} stays listed once on the chart"
-            );
-        }
-        assert_eq!(big_trades_visible(cx), Some(true));
-
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                let settings = surface.chart_order_flow_settings(cx).expect("chart");
-                surface.set_chart_order_flow_settings(
-                    OrderFlowSettings {
-                        order_book_depth: settings.order_book_depth.map(|book| {
-                            OrderBookDepthSettings {
-                                visible: false,
-                                ..book
-                            }
-                        }),
-                        ..settings
-                    },
-                    cx,
-                );
-                let chart = surface.chart.clone().expect("chart");
-                chart.update(cx, |chart, _| {
-                    assert!(chart.set_study_visible(big_trades_id.get(), false));
-                });
-            });
-        });
-        assert_eq!(big_trades_visible(cx), Some(false));
-        for study in studies {
-            assert!(listed(study, cx), "{study:?} stays listed while hidden");
-        }
-
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                for study in studies {
-                    assert!(surface.add_order_flow_study(study, cx));
-                }
-            });
-        });
-        let settings = cx
-            .read(|cx| surface.read(cx).chart_order_flow_settings(cx))
-            .expect("chart");
-        assert!(
-            settings.order_book_depth.is_some_and(|book| book.visible),
-            "choosing the hidden order book shows it again"
-        );
-        assert_eq!(
-            big_trades_visible(cx),
-            Some(true),
-            "choosing the hidden big trades shows them again"
-        );
-    }
-
     fn order_book_demands(requests: &mpsc::Receiver<MarketWorkerCommand>) -> Vec<OrderBookDetail> {
         requests
             .try_iter()
@@ -2718,166 +2436,6 @@ mod timeframe_input {
             assert!(!columns.is_offered(OrderBookColumn::Queue));
             assert!(!columns.is_visible(OrderBookColumn::Queue));
         });
-    }
-
-    #[gpui::test]
-    fn big_trades_dialog_previews_valid_edits_and_keeps_visibility(cx: &mut TestAppContext) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        let hidden = BigTradesSettings {
-            visible: false,
-            ..BigTradesSettings::default()
-        };
-        install_chart(&surface, Some(hidden), cx);
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| surface.open_big_trades_dialog(window, cx));
-        });
-        assert!(cx.debug_bounds("big_trades_dialog").is_some());
-        let input = big_trades_minimum_input(&surface, cx);
-        cx.read(|cx| {
-            let dialog = surface.read(cx).big_trades_dialog().expect("dialog");
-            assert_eq!(
-                dialog
-                    .intensity
-                    .map(|intensity| BigTradesFilter::Auto { intensity }),
-                Some(hidden.filter)
-            );
-            assert_eq!(dialog.size, hidden.size);
-            assert_eq!(dialog.show_volume, hidden.show_volume);
-            assert_eq!(
-                input.read(cx).value(),
-                "",
-                "nothing is drawn yet, so no automatic threshold seeds the fixed minimum"
-            );
-        });
-
-        cx.update(|window, cx| {
-            input.update(cx, |input, cx| input.replace_all("0", window, cx));
-            surface.update(cx, |surface, cx| {
-                surface.persistence.discard_dirty();
-                surface.set_big_trades_dialog_filter(None, cx);
-                surface.set_big_trades_dialog_size(BigTradesSize::Large, cx);
-                surface.set_big_trades_dialog_show_volume(false, cx);
-                surface.apply_big_trades_dialog(cx);
-            });
-        });
-        cx.read(|cx| {
-            let surface = surface.read(cx);
-            let message = surface
-                .big_trades_dialog()
-                .and_then(|dialog| dialog.message.as_deref());
-            assert!(
-                message.is_some_and(|message| message.contains("greater than zero")),
-                "an invalid minimum keeps the dialog open: {message:?}"
-            );
-            assert!(!surface.persistence.is_dirty());
-        });
-        assert!(
-            cx.debug_bounds("big_trades_dialog").is_some(),
-            "the fixed draft renders its minimum volume input"
-        );
-        assert_eq!(
-            chart_big_trades(&surface, cx),
-            Some(hidden),
-            "settings with an unusable minimum are not shown"
-        );
-
-        // Typing a usable minimum shows every edit at once, before Apply.
-        cx.update(|window, cx| {
-            input.update(cx, |input, cx| input.replace_all(" 25.5 ", window, cx));
-        });
-        let edited = BigTradesSettings {
-            filter: BigTradesFilter::Fixed {
-                minimum_volume: 25.5,
-            },
-            size: BigTradesSize::Large,
-            show_volume: false,
-            visible: false,
-        };
-        assert_eq!(
-            chart_big_trades(&surface, cx),
-            Some(edited),
-            "the edits preview while the legend keeps owning visibility"
-        );
-        cx.read(|cx| {
-            let surface = surface.read(cx);
-            let dialog = surface.big_trades_dialog().expect("dialog stays open");
-            assert_eq!(dialog.message, None, "a usable minimum clears the message");
-            assert!(surface.persistence.is_dirty());
-        });
-
-        cx.update(|_, cx| surface.update(cx, WorkspaceSurface::apply_big_trades_dialog));
-        cx.read(|cx| assert!(surface.read(cx).big_trades_dialog().is_none()));
-        assert!(cx.debug_bounds("big_trades_dialog").is_none());
-        assert_eq!(
-            chart_big_trades(&surface, cx),
-            Some(edited),
-            "Apply keeps them"
-        );
-    }
-
-    #[gpui::test]
-    fn big_trades_dialog_reopens_on_the_fixed_minimum_and_cancel_restores_it(
-        cx: &mut TestAppContext,
-    ) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        let fixed = BigTradesSettings {
-            filter: BigTradesFilter::Fixed {
-                minimum_volume: 0.1 + 0.2,
-            },
-            size: BigTradesSize::Small,
-            show_volume: false,
-            visible: true,
-        };
-        install_chart(&surface, Some(fixed), cx);
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| surface.open_big_trades_dialog(window, cx));
-        });
-        let input = big_trades_minimum_input(&surface, cx);
-        cx.read(|cx| {
-            let dialog = surface.read(cx).big_trades_dialog().expect("dialog");
-            assert_eq!(dialog.intensity, None);
-            assert_eq!(dialog.size, BigTradesSize::Small);
-            assert!(!dialog.show_volume);
-            assert_eq!(
-                input.read(cx).value(),
-                "0.3",
-                "a fractional minimum reads without binary rounding noise"
-            );
-        });
-
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.reset_big_trades_dialog(window, cx);
-            });
-        });
-        cx.read(|cx| {
-            let defaults = BigTradesSettings::default();
-            let dialog = surface.read(cx).big_trades_dialog().expect("dialog");
-            assert_eq!(
-                dialog
-                    .intensity
-                    .map(|intensity| BigTradesFilter::Auto { intensity }),
-                Some(defaults.filter)
-            );
-            assert_eq!(dialog.size, defaults.size);
-            assert_eq!(dialog.show_volume, defaults.show_volume);
-        });
-        assert_eq!(
-            chart_big_trades(&surface, cx),
-            Some(BigTradesSettings {
-                visible: fixed.visible,
-                ..BigTradesSettings::default()
-            }),
-            "the reset shows on the chart at once"
-        );
-
-        cx.update(|_, cx| surface.update(cx, WorkspaceSurface::close_big_trades_dialog));
-        assert!(cx.debug_bounds("big_trades_dialog").is_none());
-        assert_eq!(
-            chart_big_trades(&surface, cx),
-            Some(fixed),
-            "Cancel restores the settings the dialog opened with"
-        );
     }
 
     fn chart_volume(
@@ -2971,7 +2529,7 @@ mod timeframe_input {
                         .expect("volume profile");
                 });
                 let settings = OrderFlowSettings {
-                    display_mode: aeris_chart_integration::FootprintDisplayMode::Delta,
+                    display_mode: aeris_chart_integration::FootprintDisplayMode::DeltaProfile,
                     ..surface.chart_order_flow_settings(cx).expect("settings")
                 };
                 surface.set_chart_order_flow_settings(settings, cx);
@@ -2989,7 +2547,7 @@ mod timeframe_input {
                     .read(cx)
                     .chart_order_flow_settings(cx)
                     .map(|settings| settings.display_mode),
-                Some(aeris_chart_integration::FootprintDisplayMode::Delta),
+                Some(aeris_chart_integration::FootprintDisplayMode::DeltaProfile),
                 "the chart keeps its footprint presentation"
             );
         });
@@ -3154,337 +2712,6 @@ mod timeframe_input {
         cx.update(|_, cx| surface.update(cx, WorkspaceSurface::close_volume_dialog));
         assert_eq!(
             chart_volume(&surface, cx),
-            Some(applied),
-            "Cancel restores the settings the dialog opened with"
-        );
-    }
-
-    fn chart_order_flow(
-        surface: &Entity<WorkspaceSurface>,
-        cx: &VisualTestContext,
-    ) -> OrderFlowSettings {
-        cx.read(|cx| {
-            surface
-                .read(cx)
-                .chart_order_flow_settings(cx)
-                .expect("chart is installed")
-        })
-    }
-
-    /// A chart showing CVD, the delta histogram and a hidden order book, with the CVD dialog
-    /// refused while it is not added.
-    fn install_order_flow_chart(surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext) {
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.chart = Some(cx.new(|_| AerisChartView::new()));
-                surface.open_order_flow_dialog(OrderFlowIndicator::CumulativeDelta, window, cx);
-                assert!(
-                    surface.order_flow_dialog().is_none(),
-                    "CVD is not added yet"
-                );
-                assert!(surface.set_chart_order_flow_settings(
-                    OrderFlowSettings {
-                        show_cumulative_delta: true,
-                        show_delta_histogram: true,
-                        order_book_depth: Some(OrderBookDepthSettings {
-                            visible: false,
-                            ..OrderBookDepthSettings::default()
-                        }),
-                        ..OrderFlowSettings::default()
-                    },
-                    cx,
-                ));
-            });
-        });
-    }
-
-    #[gpui::test]
-    fn order_flow_study_dialogs_preview_only_the_settings_of_their_own_indicator(
-        cx: &mut TestAppContext,
-    ) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        install_order_flow_chart(&surface, cx);
-        let before = chart_order_flow(&surface, cx);
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.open_order_flow_dialog(OrderFlowIndicator::CumulativeDelta, window, cx);
-                let dialog = surface.order_flow_dialog().expect("CVD dialog");
-                assert_eq!(
-                    dialog.effective_color(OrderFlowColorTarget::CumulativeDeltaLine),
-                    dialog.defaults.cumulative_delta_line,
-                    "an unset color shows the color the chart draws"
-                );
-                surface.set_order_flow_dialog_style(CumulativeDeltaStyle::Candles, cx);
-                surface.set_order_flow_dialog_reset(CumulativeDeltaReset::Continuous, cx);
-                surface.toggle_order_flow_dialog_color_picker(
-                    OrderFlowColorTarget::CumulativeDeltaUp,
-                    window,
-                    cx,
-                );
-                surface.set_order_flow_dialog_color(
-                    OrderFlowColorTarget::CumulativeDeltaUp,
-                    "not a color",
-                    cx,
-                );
-                let dialog = surface.order_flow_dialog().expect("CVD dialog");
-                assert!(
-                    dialog
-                        .color_picker
-                        .as_ref()
-                        .is_some_and(|picker| picker.error.is_some()),
-                    "an invalid color is reported in its picker"
-                );
-                surface.set_order_flow_dialog_color(
-                    OrderFlowColorTarget::CumulativeDeltaUp,
-                    "#123456",
-                    cx,
-                );
-                surface.set_order_flow_dialog_color(
-                    OrderFlowColorTarget::DeltaPositive,
-                    "#654321",
-                    cx,
-                );
-            });
-        });
-        assert!(cx.debug_bounds("order_flow_dialog").is_some());
-        let expected_cvd = CumulativeDeltaSettings {
-            style: CumulativeDeltaStyle::Candles,
-            reset: CumulativeDeltaReset::Continuous,
-            up_color: ChartColor::from_hex("#123456"),
-            ..CumulativeDeltaSettings::default()
-        };
-        let edited = OrderFlowSettings {
-            cumulative_delta: expected_cvd,
-            ..before
-        };
-        assert_eq!(
-            chart_order_flow(&surface, cx),
-            edited,
-            "edits show at once, and a color of another indicator is not part of the CVD dialog"
-        );
-        cx.read(|cx| assert!(surface.read(cx).persistence.is_dirty()));
-        cx.update(|_, cx| surface.update(cx, WorkspaceSurface::apply_order_flow_dialog));
-        cx.read(|cx| assert!(surface.read(cx).order_flow_dialog().is_none()));
-        assert!(cx.debug_bounds("order_flow_dialog").is_none());
-        assert_eq!(chart_order_flow(&surface, cx), edited, "Apply keeps them");
-
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.open_order_flow_dialog(OrderFlowIndicator::CumulativeDelta, window, cx);
-                surface.reset_order_flow_dialog(window, cx);
-                let dialog = surface.order_flow_dialog().expect("CVD dialog");
-                assert!(matches!(
-                    dialog.draft,
-                    OrderFlowDialogDraft::CumulativeDelta(draft)
-                        if draft == CumulativeDeltaSettings::default()
-                ));
-            });
-        });
-        assert_eq!(
-            chart_order_flow(&surface, cx).cumulative_delta,
-            CumulativeDeltaSettings::default(),
-            "the reset shows on the chart at once"
-        );
-        cx.update(|_, cx| surface.update(cx, WorkspaceSurface::close_order_flow_dialog));
-        assert_eq!(
-            chart_order_flow(&surface, cx).cumulative_delta,
-            expected_cvd,
-            "Cancel restores the settings the dialog opened with"
-        );
-    }
-
-    #[gpui::test]
-    fn delta_histogram_dialog_previews_its_colors_and_cancel_restores_them(
-        cx: &mut TestAppContext,
-    ) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        install_order_flow_chart(&surface, cx);
-        let before = chart_order_flow(&surface, cx);
-        let pick_negative = |surface: &mut WorkspaceSurface,
-                             window: &mut Window,
-                             cx: &mut Context<WorkspaceSurface>| {
-            surface.open_order_flow_dialog(OrderFlowIndicator::DeltaHistogram, window, cx);
-            surface.set_order_flow_dialog_color(
-                OrderFlowColorTarget::DeltaNegative,
-                "#ABCDEF80",
-                cx,
-            );
-        };
-        let picked = OrderFlowSettings {
-            delta_histogram: DeltaHistogramSettings {
-                up_color: None,
-                down_color: ChartColor::from_hex("#ABCDEF80"),
-            },
-            ..before
-        };
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| pick_negative(surface, window, cx));
-        });
-        assert_eq!(
-            chart_order_flow(&surface, cx),
-            picked,
-            "a pick shows at once"
-        );
-        cx.update(|_, cx| surface.update(cx, WorkspaceSurface::close_order_flow_dialog));
-        assert_eq!(chart_order_flow(&surface, cx), before, "Cancel restores");
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                pick_negative(surface, window, cx);
-                surface.apply_order_flow_dialog(cx);
-                assert!(surface.order_flow_dialog().is_none());
-            });
-        });
-        assert_eq!(chart_order_flow(&surface, cx), picked);
-    }
-
-    #[gpui::test]
-    fn order_book_dialog_previews_valid_numbers_and_keeps_visibility(cx: &mut TestAppContext) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        install_order_flow_chart(&surface, cx);
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.open_order_flow_dialog(OrderFlowIndicator::OrderBook, window, cx);
-            });
-        });
-        assert!(cx.debug_bounds("order_flow_dialog").is_some());
-        let inputs = cx.read(|cx| {
-            let dialog = surface.read(cx).order_flow_dialog().expect("book dialog");
-            let OrderFlowDialogDraft::OrderBook(draft) = &dialog.draft else {
-                panic!("the order book draft");
-            };
-            assert_eq!(draft.levels_per_side.read(cx).value(), "200");
-            assert_eq!(draft.max_width.read(cx).value(), "120");
-            assert_eq!(draft.opacity_percent.read(cx).value(), "100");
-            [
-                draft.levels_per_side.clone(),
-                draft.max_width.clone(),
-                draft.opacity_percent.clone(),
-            ]
-        });
-        let [levels, width, opacity] = inputs;
-        cx.update(|window, cx| {
-            levels.update(cx, |input, cx| input.replace_all("0", window, cx));
-            surface.update(cx, WorkspaceSurface::apply_order_flow_dialog);
-        });
-        cx.read(|cx| {
-            let dialog = surface
-                .read(cx)
-                .order_flow_dialog()
-                .expect("dialog stays open");
-            assert!(
-                dialog
-                    .message
-                    .as_deref()
-                    .is_some_and(|message| message.contains("1 to 1024")),
-                "{:?}",
-                dialog.message
-            );
-        });
-        assert_eq!(
-            chart_order_flow(&surface, cx).order_book_depth,
-            Some(OrderBookDepthSettings {
-                visible: false,
-                ..OrderBookDepthSettings::default()
-            })
-        );
-
-        cx.update(|window, cx| {
-            levels.update(cx, |input, cx| input.replace_all(" 80 ", window, cx));
-            width.update(cx, |input, cx| input.replace_all("200", window, cx));
-            opacity.update(cx, |input, cx| input.replace_all("70", window, cx));
-        });
-        assert_eq!(
-            chart_order_flow(&surface, cx).order_book_depth,
-            Some(OrderBookDepthSettings {
-                visible: false,
-                levels_per_side: 80,
-                max_width: 200,
-                opacity_percent: 70,
-                ..OrderBookDepthSettings::default()
-            }),
-            "typed numbers show as soon as they are valid"
-        );
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.set_order_flow_dialog_show_sizes(false, cx);
-                surface.set_order_flow_dialog_color(OrderFlowColorTarget::Bid, "#112233", cx);
-                surface.apply_order_flow_dialog(cx);
-                assert!(surface.order_flow_dialog().is_none());
-            });
-        });
-        assert_eq!(
-            chart_order_flow(&surface, cx).order_book_depth,
-            Some(OrderBookDepthSettings {
-                visible: false,
-                levels_per_side: 80,
-                max_width: 200,
-                opacity_percent: 70,
-                show_sizes: false,
-                bid_color: ChartColor::from_hex("#112233"),
-                ask_color: None,
-            })
-        );
-    }
-
-    #[gpui::test]
-    fn order_book_dialog_reset_previews_and_cancel_restores_the_opened_settings(
-        cx: &mut TestAppContext,
-    ) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        install_order_flow_chart(&surface, cx);
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.open_order_flow_dialog(OrderFlowIndicator::OrderBook, window, cx);
-                surface.set_order_flow_dialog_show_sizes(false, cx);
-                surface.set_order_flow_dialog_color(OrderFlowColorTarget::Bid, "#112233", cx);
-                surface.apply_order_flow_dialog(cx);
-            });
-        });
-        let applied = OrderBookDepthSettings {
-            visible: false,
-            show_sizes: false,
-            bid_color: ChartColor::from_hex("#112233"),
-            ..OrderBookDepthSettings::default()
-        };
-        assert_eq!(
-            chart_order_flow(&surface, cx).order_book_depth,
-            Some(applied)
-        );
-
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.open_order_flow_dialog(OrderFlowIndicator::OrderBook, window, cx);
-                surface.reset_order_flow_dialog(window, cx);
-            });
-        });
-        cx.read(|cx| {
-            let dialog = surface.read(cx).order_flow_dialog().expect("book dialog");
-            let OrderFlowDialogDraft::OrderBook(draft) = &dialog.draft else {
-                panic!("the order book draft");
-            };
-            assert_eq!(
-                draft.settings,
-                OrderBookDepthSettings {
-                    visible: false,
-                    ..OrderBookDepthSettings::default()
-                },
-                "reset keeps the legend's visibility"
-            );
-            assert_eq!(draft.levels_per_side.read(cx).value(), "200");
-            assert_eq!(draft.max_width.read(cx).value(), "120");
-            assert_eq!(draft.opacity_percent.read(cx).value(), "100");
-        });
-        assert_eq!(
-            chart_order_flow(&surface, cx).order_book_depth,
-            Some(OrderBookDepthSettings {
-                visible: false,
-                ..OrderBookDepthSettings::default()
-            }),
-            "the reset shows on the chart at once"
-        );
-        cx.update(|_, cx| surface.update(cx, WorkspaceSurface::close_order_flow_dialog));
-        assert_eq!(
-            chart_order_flow(&surface, cx).order_book_depth,
             Some(applied),
             "Cancel restores the settings the dialog opened with"
         );
@@ -4013,7 +3240,7 @@ mod timeframe_input {
         let star = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
             cx.update(|_, cx| {
                 surface.update(cx, |_, cx| {
-                    cx.emit(IndicatorFavoriteToggledEvent("rsi"));
+                    cx.emit(IndicatorFavoriteToggledEvent("sma"));
                 });
             });
         };
@@ -4023,7 +3250,7 @@ mod timeframe_input {
                     .read(cx)
                     .chart_chrome
                     .indicator_favorites
-                    .contains("rsi")
+                    .contains("sma")
             })
         };
         let saved = |cx: &mut VisualTestContext| {
@@ -4045,7 +3272,7 @@ mod timeframe_input {
         star(&second, cx);
         assert!(starred(&first, cx), "the other tab's pane shows the star");
         assert!(starred(&second, cx));
-        assert_eq!(saved(cx), "rsi", "the favorite is saved with the chrome");
+        assert_eq!(saved(cx), "sma", "the favorite is saved with the chrome");
 
         star(&first, cx);
         assert!(!starred(&first, cx) && !starred(&second, cx));
@@ -6356,7 +5583,7 @@ fn header_market_dot_shows_session_only_while_the_feed_is_live() {
     );
     status.phase = MarketSessionPhase::Closed;
     let closed = present(FeedConnectionState::Streaming, &status);
-    assert_eq!((closed.color)(&theme), colors.text_muted);
+    assert_eq!((closed.color)(&theme), colors.text_tertiary);
     assert_eq!(
         closed.market_rows.last(),
         Some(&("Opens in", "24h 0m".to_string()))
@@ -7482,33 +6709,35 @@ fn saved_crosshair_style_follows_the_chart_default_unless_the_user_chose_one() {
 }
 
 #[test]
-fn indicator_menu_keyboard_rows_skip_group_headings_across_both_groups() {
-    use super::workspace_surface::{
-        IndicatorMenuEntry, OrderFlowMenuStudy, indicator_menu_scroll_item,
-    };
+fn indicator_menu_keyboard_rows_skip_group_headings_across_groups() {
+    use super::workspace_surface::{IndicatorMenuEntry, indicator_menu_scroll_item};
 
     let sma = &super::chart_chrome::INDICATOR_SPECS[0];
     let ema = &super::chart_chrome::INDICATOR_SPECS[1];
-    let both = [
-        IndicatorMenuEntry::OrderFlow(OrderFlowMenuStudy::Delta),
-        IndicatorMenuEntry::OrderFlow(OrderFlowMenuStudy::BigTrades),
-        IndicatorMenuEntry::Indicator(sma),
-        IndicatorMenuEntry::Indicator(ema),
-    ];
     let none = super::chart_chrome::IndicatorFavorites::default();
-    // Children: "Order flow", Delta, Big trades, "Indicators", SMA, EMA.
-    assert_eq!(indicator_menu_scroll_item(&both, none, 0), Some(1));
-    assert_eq!(indicator_menu_scroll_item(&both, none, 1), Some(2));
-    assert_eq!(indicator_menu_scroll_item(&both, none, 2), Some(4));
-    assert_eq!(indicator_menu_scroll_item(&both, none, 3), Some(5));
-    assert_eq!(indicator_menu_scroll_item(&both, none, 4), None);
 
     let natives_only = [
         IndicatorMenuEntry::Indicator(sma),
         IndicatorMenuEntry::Indicator(ema),
     ];
+    // Children: "Indicators", SMA, EMA.
     assert_eq!(indicator_menu_scroll_item(&natives_only, none, 0), Some(1));
     assert_eq!(indicator_menu_scroll_item(&natives_only, none, 1), Some(2));
+    assert_eq!(indicator_menu_scroll_item(&natives_only, none, 2), None);
+
+    let with_script = [
+        IndicatorMenuEntry::UserScript {
+            identifier: "script".to_string(),
+            name: "Script".to_string(),
+            favorite: false,
+        },
+        IndicatorMenuEntry::Indicator(sma),
+        IndicatorMenuEntry::Indicator(ema),
+    ];
+    // Children: "User scripts", Script, "Indicators", SMA, EMA.
+    assert_eq!(indicator_menu_scroll_item(&with_script, none, 0), Some(1));
+    assert_eq!(indicator_menu_scroll_item(&with_script, none, 1), Some(3));
+    assert_eq!(indicator_menu_scroll_item(&with_script, none, 2), Some(4));
 
     let mut starred = none;
     starred.toggle(
@@ -7518,10 +6747,9 @@ fn indicator_menu_keyboard_rows_skip_group_headings_across_both_groups() {
     );
     let with_favorite = [
         IndicatorMenuEntry::Indicator(ema),
-        IndicatorMenuEntry::OrderFlow(OrderFlowMenuStudy::Delta),
         IndicatorMenuEntry::Indicator(sma),
     ];
-    // Children: "Favorites", EMA, "Order flow", Delta, "Indicators", SMA.
+    // Children: "Favorites", EMA, "Indicators", SMA.
     assert_eq!(
         indicator_menu_scroll_item(&with_favorite, starred, 0),
         Some(1)
@@ -7529,10 +6757,6 @@ fn indicator_menu_keyboard_rows_skip_group_headings_across_both_groups() {
     assert_eq!(
         indicator_menu_scroll_item(&with_favorite, starred, 1),
         Some(3)
-    );
-    assert_eq!(
-        indicator_menu_scroll_item(&with_favorite, starred, 2),
-        Some(5)
     );
 }
 

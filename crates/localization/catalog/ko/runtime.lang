@@ -5,18 +5,6 @@
 ## 기본 지표 설정
 study_setting_period = 기간
 study_setting_period_description = 계산에 사용하는 입력 봉의 수입니다.
-study_setting_deviation = 편차
-study_setting_deviation_description = 밴드에 적용하는 표준편차 승수입니다.
-study_setting_fast_period = 단기 기간
-study_setting_fast_period_description = 단기 EMA 기간입니다.
-study_setting_slow_period = 장기 기간
-study_setting_slow_period_description = 장기 EMA 기간입니다.
-study_setting_signal_period = 시그널 기간
-study_setting_signal_period_description = 시그널 EMA 기간입니다.
-study_setting_k_period = %K 기간
-study_setting_k_period_description = 빠른 오실레이터의 조회 기간입니다.
-study_setting_d_period = %D 기간
-study_setting_d_period_description = 시그널 선의 평활 기간입니다.
 
 ## 시장 상황 출처, 이벤트 및 통계
 context_source_federal_reserve = 연방준비제도(Fed)

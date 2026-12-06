@@ -17,10 +17,10 @@ mod assistant_executor;
 mod assistant_panel;
 mod bar_replay;
 mod bar_replay_trading;
-mod big_trades_dialog;
 mod bottom_panel;
 mod chart_context_menus;
 mod chart_menus;
+mod settings_layout;
 use chart_menus::{ChartMenus, ChartSettingsPanel, ChartSettingsTemplateOverlay};
 mod chart_pane_controller;
 mod chart_sync;
@@ -75,7 +75,6 @@ mod notification_feed;
 mod notifications_popover;
 mod order_book_panel;
 mod order_entry_panel;
-mod order_flow_dialog;
 mod order_flow_presenter;
 mod order_quantity;
 mod order_templates_view;
@@ -128,47 +127,42 @@ mod workspace_layout;
 
 use aeris_application::ReplayStreamUpdate;
 use aeris_chart_integration::{
-    AerisChartView, AerisChartWorkspace, BigTradesFilter, BigTradesIntensity, BigTradesSettings,
-    BigTradesSize, BuiltinIndicator, ChartAggressorSide, ChartAlertCondition,
+    AerisChartView, AerisChartWorkspace, ChartAggressorSide, ChartAlertCondition,
     ChartAlertCreateRequest, ChartAlertFrequency, ChartAlertId, ChartAlertLine,
     ChartAlertLineStatus, ChartAlertPriceScale, ChartAlertSnapshot, ChartAppearanceColor,
-    ChartAppearanceSettings, ChartAxisAppearance, ChartColor, ChartContextKind,
-    ChartContextRequest, ChartDepthLevel, ChartDrawingId, ChartDrawingKind, ChartDrawingStamp,
-    ChartExecutionId, ChartExecutionKind, ChartExecutionMarkerShape, ChartHostEvent,
-    ChartHostEventMarker, ChartHostOverlaySnapshot, ChartHostTimeWindow, ChartIndicator,
-    ChartIndicatorState, ChartInstrumentMetadata, ChartLegendOptions, ChartOrderId, ChartOrderKind,
-    ChartOrderRole, ChartOrderSide, ChartOrderStatus, ChartPaneContent, ChartPaneHeight,
-    ChartPositionId, ChartPositionSide, ChartSeriesColors, ChartSettingsRequest,
-    ChartSplitDirection, ChartStudyInputRequirements, ChartStudyInputStream,
-    ChartStudyOutputDescriptor, ChartStudyPaneTarget, ChartStudyPlotKind, ChartStudyPointStyle,
-    ChartStudyScaleTarget, ChartStudyThresholdRegion, ChartThemeDefaults, ChartTradingAnnotation,
-    ChartTradingAnnotationPlacement, ChartTradingAnnotationTone, ChartTradingExecution,
-    ChartTradingGroupId, ChartTradingIntent, ChartTradingIntentAction, ChartTradingPosition,
-    ChartTradingPriceScale, ChartTradingSnapshot, ChartType, ChartWorkingOrder,
-    ChartWorkspaceLayout, CumulativeDeltaReset, CumulativeDeltaSettings, CumulativeDeltaStyle,
-    DEFAULT_STUDY_LINE_WIDTH, DeltaHistogramSettings, DepthHeatmapSettings, FootprintDisplayMode,
-    LiquidationStyle, LiquidationUnit, LiquidationsSettings, MAXIMUM_STUDY_LINE_WIDTH,
-    OpenInterestSettings, OpenInterestStyle, OrderBookDepthSettings, OrderFlowAggregation,
-    OrderFlowApplyError, OrderFlowDefaultColors, OrderFlowSettings, OrderFlowTapeChange,
-    OrderFlowTrade, PriceAxisMenuAction, PriceAxisMenuState, SessionProfileKind,
-    SessionProfileSettings, SessionVolumeProfileSettings, TpoCells, TpoSettings, VolumeAverageKind,
-    VolumeAverageSettings, VolumeDefaultColors, VolumePlacement, VolumeSettings, chart_color_hex,
+    ChartAppearanceSettings, ChartAxisAppearance, ChartContextKind, ChartContextRequest,
+    ChartDrawingId, ChartDrawingKind, ChartDrawingStamp, ChartExecutionId, ChartExecutionKind,
+    ChartExecutionMarkerShape, ChartHostEvent, ChartHostEventMarker, ChartHostOverlaySnapshot,
+    ChartHostTimeWindow, ChartIndicator, ChartIndicatorState, ChartInstrumentMetadata,
+    ChartLegendOptions, ChartOrderId, ChartOrderKind, ChartOrderRole, ChartOrderSide,
+    ChartOrderStatus, ChartPaneContent, ChartPaneHeight, ChartPositionId, ChartPositionSide,
+    ChartSeriesColors, ChartSettingsRequest, ChartSplitDirection, ChartStudyInputRequirements,
+    ChartStudyInputStream, ChartStudyOutputDescriptor, ChartStudyPaneTarget, ChartStudyPlotKind,
+    ChartStudyPointStyle, ChartStudyScaleTarget, ChartStudyThresholdRegion, ChartThemeDefaults,
+    ChartTradingAnnotation, ChartTradingAnnotationPlacement, ChartTradingAnnotationTone,
+    ChartTradingExecution, ChartTradingGroupId, ChartTradingIntent, ChartTradingIntentAction,
+    ChartTradingPosition, ChartTradingPriceScale, ChartTradingSnapshot, ChartType,
+    ChartWorkingOrder, ChartWorkspaceLayout, DEFAULT_STUDY_LINE_WIDTH, FootprintDisplayMode,
+    MAXIMUM_STUDY_LINE_WIDTH, OrderFlowAggregation, OrderFlowApplyError, OrderFlowSettings,
+    OrderFlowTapeChange, OrderFlowTrade, PriceAxisMenuAction, PriceAxisMenuState,
+    SessionProfileKind, SessionProfileSettings, SessionVolumeProfileSettings, TpoCells,
+    TpoSettings, VolumeAverageKind, VolumeAverageSettings, VolumeDefaultColors, VolumePlacement,
+    VolumeSettings,
 };
 use aeris_context_runtime::{ContextSnapshot, ContextSource};
 use aeris_contracts::{
     InstallProviderInstrument, PriceAlertCondition, PriceAlertFrequency, PriceAlertStatus,
-    SeriesKey, WorkspaceBigTradesState, WorkspaceChartAppearanceState,
-    WorkspaceChartIndicatorState, WorkspaceChartLegendState, WorkspaceChartPaneHeightState,
-    WorkspaceChartSettingsTemplateState, WorkspaceChartState, WorkspaceChartStudyState,
-    WorkspaceChromeState, WorkspaceCumulativeDeltaState, WorkspaceDeltaHistogramState,
+    SeriesKey, WorkspaceChartAppearanceState, WorkspaceChartIndicatorState,
+    WorkspaceChartLegendState, WorkspaceChartPaneHeightState, WorkspaceChartSettingsTemplateState,
+    WorkspaceChartState, WorkspaceChartStudyState, WorkspaceChromeState,
     WorkspaceDrawingTemplateState, WorkspaceDrawingToolDefaultState,
-    WorkspaceIndicatorTemplateState, WorkspaceLayoutState, WorkspaceOrderBookDepthState,
-    WorkspaceOrderBookState, WorkspaceOrderFlowSettingsState, WorkspacePaneKind,
-    WorkspacePaneState, WorkspacePriceAlertState, WorkspacePriceAxisState,
-    WorkspaceSavedLayoutState, WorkspaceSessionProfileState, WorkspaceSplitAxis, WorkspaceState,
-    WorkspaceStudyDecimalState, WorkspaceStudyDependencyKind, WorkspaceStudyDependencyState,
-    WorkspaceStudyMarketStream, WorkspaceStudySettingState, WorkspaceTabState,
-    WorkspaceVolumeSettingsState, WorkspaceWatchlistEntryState, workspace_study_setting_state,
+    WorkspaceIndicatorTemplateState, WorkspaceLayoutState, WorkspaceOrderBookState,
+    WorkspaceOrderFlowSettingsState, WorkspacePaneKind, WorkspacePaneState,
+    WorkspacePriceAlertState, WorkspacePriceAxisState, WorkspaceSavedLayoutState,
+    WorkspaceSessionProfileState, WorkspaceSplitAxis, WorkspaceState, WorkspaceStudyDecimalState,
+    WorkspaceStudyDependencyKind, WorkspaceStudyDependencyState, WorkspaceStudyMarketStream,
+    WorkspaceStudySettingState, WorkspaceTabState, WorkspaceVolumeSettingsState,
+    WorkspaceWatchlistEntryState, workspace_study_setting_state,
 };
 use aeris_design_system::{
     AerisTheme, BRAND_FONT_BYTES, NUMERIC_FONT_BYTES, PLATFORM_FONT_FACES, RadiusToken, ThemeColor,
@@ -202,7 +196,6 @@ use aeris_terminal_ui::{
     OrderBookLevelDrop, OrderBookLevelSide, ReadOnlyOrderBookView,
 };
 use assets::UiIcon as HugeIcon;
-use big_trades_dialog::big_trades_dialog_layer;
 use catalog_projection::{
     ProviderCatalogCommand, ProviderCatalogEvent, project_provider_catalog_event,
 };
@@ -288,7 +281,6 @@ use native_ui::{
 };
 use num_traits::ToPrimitive;
 use order_book_panel::OrderBookPanelState;
-use order_flow_dialog::{OrderFlowDialogState, OrderFlowIndicator, order_flow_dialog_layer};
 use order_ticket::TradingOrderControlsState;
 use platform_menu::platform_menu_layer;
 use price_alert_dialog::{
@@ -904,36 +896,10 @@ struct ObservedChart {
     selected_drawing: Option<ChartDrawingId>,
 }
 
-/// Bounded, cancellable background refresh loop for one pane's Open Interest sub-pane.
-#[derive(Default)]
-struct OpenInterestRefreshState {
-    active_key: Option<(String, String, ChartInterval)>,
-    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
-    task: Option<Task<()>>,
-}
-
-impl OpenInterestRefreshState {
-    fn cancel(&mut self) {
-        if let Some(stop) = self.stop.take() {
-            stop.store(true, std::sync::atomic::Ordering::Release);
-        }
-        self.task = None;
-        self.active_key = None;
-    }
-}
-
-impl Drop for OpenInterestRefreshState {
-    fn drop(&mut self) {
-        self.cancel();
-    }
-}
-
 struct WorkspaceSurface {
     chart: Option<Entity<AerisChartView>>,
     order_book: Entity<ReadOnlyOrderBookView>,
     order_flow: order_flow_presenter::OrderFlowPresenter,
-    open_interest_refresh: OpenInterestRefreshState,
-    liquidations_refresh: OpenInterestRefreshState,
     context_panel: context_panel_controller::ContextPanelController,
     /// The trader's selected IANA chart time zone. The surface owns it so every chart this
     /// pane creates (restore, symbol or timeframe swap) and every save use the same value.
@@ -1190,9 +1156,7 @@ struct PendingStudyReinitialization {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LegendSettingsRequest {
     Study(StudyInstanceId),
-    BigTrades,
     Volume,
-    OrderFlow(OrderFlowIndicator),
     SessionProfile(SessionProfileKind),
     Drawing(ChartDrawingId),
 }
@@ -1200,9 +1164,7 @@ enum LegendSettingsRequest {
 /// The one settings dialog a surface can have open.
 enum IndicatorSettingsDialog {
     Study(StudySettingsDialogState),
-    BigTrades(BigTradesDialogState),
     Volume(VolumeDialogState),
-    OrderFlow(OrderFlowDialogState),
     SessionProfile(SessionProfileDialogState),
     Drawing(Box<DrawingSettingsDialogState>),
 }
@@ -1271,21 +1233,6 @@ impl StudyOutputColorDraft {
     fn effective_color(&self) -> &str {
         self.color.as_deref().unwrap_or(&self.default_color)
     }
-}
-
-/// Big-trades settings being edited. Every valid edit previews on the chart at once; Apply keeps
-/// the chart as shown and Cancel restores `original`.
-struct BigTradesDialogState {
-    original: BigTradesSettings,
-    /// `None` selects the fixed minimum typed into `minimum_volume`.
-    intensity: Option<BigTradesIntensity>,
-    size: BigTradesSize,
-    show_volume: bool,
-    minimum_volume: Entity<InputState>,
-    /// The setting whose dropdown is open.
-    menu: Option<String>,
-    message: Option<String>,
-    _subscriptions: Vec<gpui::Subscription>,
 }
 
 /// Study settings being edited. Style edits preview on the chart at once and calculation edits
@@ -2172,8 +2119,8 @@ fn reject_chart_intent(
     app.lifecycle
         .trading_feedback()
         .record_for_pane(&app.trading_pane_token, Err(reason.message().to_string()));
-    chart.update(cx, |chart, _| {
-        chart.resolve_trading_intent(sequence, false);
+    chart.update(cx, |chart, chart_cx| {
+        chart.resolve_trading_intent(sequence, false, chart_cx);
     });
 }
 
@@ -2188,7 +2135,9 @@ fn dispatch_chart_cancel(
     let service = app.lifecycle.trading().clone();
     let feedback = app.lifecycle.trading_feedback().clone();
     let Some(request_id) = feedback.begin_request(&app.trading_pane_token) else {
-        chart.update(cx, |chart, _| chart.resolve_trading_intent(sequence, false));
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, false, chart_cx)
+        });
         return;
     };
     let lost_pane_feedback = feedback.clone();
@@ -2204,9 +2153,12 @@ fn dispatch_chart_cancel(
     });
     cx.spawn(async move |pane, cx| {
         let result = task.await;
-        chart.update(cx, |chart, _| {
-            chart
-                .resolve_trading_intent(sequence, matches!(result, ChartOrderResolution::Accepted));
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(
+                sequence,
+                matches!(result, ChartOrderResolution::Accepted),
+                chart_cx,
+            );
         });
         if let ChartOrderResolution::Stale(current) = result
             && pane
@@ -2311,7 +2263,9 @@ fn dispatch_chart_place_bracket(
             let service = app.lifecycle.trading().clone();
             let feedback = app.lifecycle.trading_feedback().clone();
             let Some(request_id) = feedback.begin_request(&app.trading_pane_token) else {
-                chart.update(cx, |chart, _| chart.resolve_trading_intent(sequence, false));
+                chart.update(cx, |chart, chart_cx| {
+                    chart.resolve_trading_intent(sequence, false, chart_cx)
+                });
                 return;
             };
             let task = cx.background_executor().spawn(async move {
@@ -2323,8 +2277,8 @@ fn dispatch_chart_place_bracket(
             });
             cx.spawn(async move |_, cx| {
                 let accepted = task.await;
-                chart.update(cx, |chart, _| {
-                    chart.resolve_trading_intent(sequence, accepted);
+                chart.update(cx, |chart, chart_cx| {
+                    chart.resolve_trading_intent(sequence, accepted, chart_cx);
                 });
             })
             .detach();
@@ -2423,7 +2377,9 @@ fn dispatch_chart_create_protection(
     };
     let feedback = app.lifecycle.trading_feedback().clone();
     let Some(request_id) = feedback.begin_request(&app.trading_pane_token) else {
-        chart.update(cx, |chart, _| chart.resolve_trading_intent(sequence, false));
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, false, chart_cx)
+        });
         return;
     };
     let task = cx.background_executor().spawn(async move {
@@ -2441,8 +2397,8 @@ fn dispatch_chart_create_protection(
     });
     cx.spawn(async move |_, cx| {
         let accepted = task.await;
-        chart.update(cx, |chart, _| {
-            chart.resolve_trading_intent(sequence, accepted);
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, accepted, chart_cx);
         });
     })
     .detach();
@@ -2468,7 +2424,9 @@ fn dispatch_chart_modify(
     };
     let feedback = app.lifecycle.trading_feedback().clone();
     let Some(request_id) = feedback.begin_request(&app.trading_pane_token) else {
-        chart.update(cx, |chart, _| chart.resolve_trading_intent(sequence, false));
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, false, chart_cx)
+        });
         return;
     };
     let lost_pane_feedback = feedback.clone();
@@ -2484,9 +2442,12 @@ fn dispatch_chart_modify(
     });
     cx.spawn(async move |pane, cx| {
         let result = task.await;
-        chart.update(cx, |chart, _| {
-            chart
-                .resolve_trading_intent(sequence, matches!(result, ChartOrderResolution::Accepted));
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(
+                sequence,
+                matches!(result, ChartOrderResolution::Accepted),
+                chart_cx,
+            );
         });
         if let ChartOrderResolution::Stale(current) = result
             && pane
@@ -2610,7 +2571,9 @@ fn dispatch_chart_close_position(
     };
     let feedback = app.lifecycle.trading_feedback().clone();
     let Some(request_id) = feedback.begin_request(&app.trading_pane_token) else {
-        chart.update(cx, |chart, _| chart.resolve_trading_intent(sequence, false));
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, false, chart_cx)
+        });
         return;
     };
     let task = cx.background_executor().spawn(async move {
@@ -2627,8 +2590,8 @@ fn dispatch_chart_close_position(
     });
     cx.spawn(async move |_, cx| {
         let accepted = task.await;
-        chart.update(cx, |chart, _| {
-            chart.resolve_trading_intent(sequence, accepted);
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, accepted, chart_cx);
         });
     })
     .detach();
@@ -2775,7 +2738,9 @@ fn dispatch_chart_move_planned_leg(
     };
     let feedback = app.lifecycle.trading_feedback().clone();
     let Some(request_id) = feedback.begin_request(&app.trading_pane_token) else {
-        chart.update(cx, |chart, _| chart.resolve_trading_intent(sequence, false));
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, false, chart_cx)
+        });
         return;
     };
     let task = cx.background_executor().spawn(async move {
@@ -2791,8 +2756,8 @@ fn dispatch_chart_move_planned_leg(
     });
     cx.spawn(async move |_, cx| {
         let accepted = task.await;
-        chart.update(cx, |chart, _| {
-            chart.resolve_trading_intent(sequence, accepted);
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(sequence, accepted, chart_cx);
         });
     })
     .detach();
@@ -2861,18 +2826,11 @@ fn chart_intent_has_confirmation_evidence(intent: &ChartTradingIntent) -> bool {
 }
 
 fn legend_settings_request(request: ChartSettingsRequest) -> Option<LegendSettingsRequest> {
-    let order_flow = |indicator| Some(LegendSettingsRequest::OrderFlow(indicator));
     match request {
         ChartSettingsRequest::Study(study_id) => {
             StudyInstanceId::try_from_u64(study_id).map(LegendSettingsRequest::Study)
         }
-        ChartSettingsRequest::BigTrades => Some(LegendSettingsRequest::BigTrades),
         ChartSettingsRequest::Volume => Some(LegendSettingsRequest::Volume),
-        ChartSettingsRequest::CumulativeDelta => order_flow(OrderFlowIndicator::CumulativeDelta),
-        ChartSettingsRequest::DeltaHistogram => order_flow(OrderFlowIndicator::DeltaHistogram),
-        ChartSettingsRequest::OrderBookDepth => order_flow(OrderFlowIndicator::OrderBook),
-        ChartSettingsRequest::OpenInterest => order_flow(OrderFlowIndicator::OpenInterest),
-        ChartSettingsRequest::Liquidations => order_flow(OrderFlowIndicator::Liquidations),
         ChartSettingsRequest::SessionProfile(kind) => {
             Some(LegendSettingsRequest::SessionProfile(kind))
         }
@@ -3047,10 +3005,6 @@ fn follow_chart_host_event(
         }
         ChartHostEvent::HostEdit { edit, undo } => {
             app.follow_runtime_study_edit(*edit, *undo, cx);
-        }
-        ChartHostEvent::OrderFlowSettingsChanged => {
-            app.order_flow_settings_applied(cx);
-            return;
         }
         ChartHostEvent::ReplayChanged => {
             app.observe_bar_replay_change(cx);
@@ -3946,7 +3900,8 @@ fn initialize_chart_chrome(
     cx: &mut Context<WorkspaceSurface>,
 ) {
     if let Some(chart) = chart {
-        chart.update(cx, |chart, _| {
+        chart.update(cx, |chart, chart_cx| {
+            chart_cx.notify();
             chart.apply_indicator_chrome_preferences(
                 preferences.indicator_name_labels_visible,
                 preferences.indicator_value_labels_visible,

@@ -12,10 +12,9 @@ use std::rc::Rc;
 use super::download_offer::DownloadOfferState;
 use super::terminal_chrome::title_bar_fill;
 use super::*;
-use aeris_design_system::{ThemeMode, ThemePreset};
+use aeris_design_system::ThemeMode;
 use aeris_desktop::language::LanguagePreference;
 use aeris_localization::{Text, menu, shell, tr};
-use gpui_base::Button as BaseButton;
 
 const PLATFORM_MENU_WIDTH: f32 = 320.0;
 const PLATFORM_MENU_GAP: f32 = 4.0;
@@ -26,21 +25,7 @@ const SECTION_BOTTOM_PADDING: f32 = 12.0;
 /// Every setting is one line at the menu's row height: its label on the leading edge and its
 /// control (tabs, switch or dropdown) on the trailing edge.
 const SETTING_ROW_HEIGHT: f32 = CHART_CONTEXT_MENU_ROW_HEIGHT;
-const PRESET_GRID_BOTTOM_PADDING: f32 = 8.0;
-const PRESET_CHIP_HEIGHT: f32 = 24.0;
-const PRESET_CHIP_GAP: f32 = 4.0;
-const PRESET_SWATCH_SIZE: f32 = 14.0;
-/// Space between the swatch ring and its primary-color dot.
-const PRESET_SWATCH_INSET: f32 = 2.0;
-/// Presets lay out two per row.
-const PRESET_ROWS: usize = ThemePreset::ALL.len().div_ceil(2);
-const _: () = assert!(
-    PRESET_ROWS == 1,
-    "PRESET_GRID_HEIGHT assumes one preset row"
-);
-const PRESET_GRID_HEIGHT: f32 = PRESET_CHIP_HEIGHT;
-const THEME_SECTION_HEIGHT: f32 =
-    SETTING_ROW_HEIGHT + PRESET_GRID_HEIGHT + PRESET_GRID_BOTTOM_PADDING;
+const THEME_SECTION_HEIGHT: f32 = SETTING_ROW_HEIGHT;
 const WINDOW_SECTION_HEIGHT: f32 = 2.0 * SETTING_ROW_HEIGHT;
 /// The language dropdown trigger is a default-size button, wide enough for every native name.
 const LANGUAGE_TRIGGER_HEIGHT: f32 = 28.0;
@@ -130,7 +115,7 @@ pub(super) fn account_avatar_button(
                                 .rounded_full()
                                 .border(platform_border_width(theme))
                                 .border_color(gpui_color(title_bar_fill(theme)))
-                                .bg(gpui_color(colors.primary)),
+                                .bg(gpui_color(colors.accent)),
                         )
                     }),
             )
@@ -145,7 +130,7 @@ fn account_avatar_face(
 ) -> AnyElement {
     let colors = theme.colors;
     if !account.signed_in() {
-        let glyph = colors.text_muted;
+        let glyph = colors.text_tertiary;
         return div()
             .flex()
             .flex_col()
@@ -495,7 +480,7 @@ fn identity_header(
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(gpui_color(colors.text_muted))
+                                .text_color(gpui_color(colors.text_tertiary))
                                 .child(detail),
                         ),
                 )
@@ -504,7 +489,7 @@ fn identity_header(
                         .flex_none()
                         .px_2()
                         .py(px(2.0))
-                        .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+                        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
                         .border(platform_border_width(theme))
                         .border_color(gpui_color(colors.border_secondary))
                         .text_xs()
@@ -529,7 +514,7 @@ fn identity_header(
                     .min_w_0()
                     .truncate()
                     .text_xs()
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child(presentation.detail.clone()),
             )
             .into_any_element(),
@@ -687,7 +672,7 @@ fn section_title(title: &'static str, theme: &AerisTheme) -> Div {
         .flex()
         .items_center()
         .text_xs()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(title)
 }
 
@@ -725,13 +710,13 @@ fn setting_row(label: &'static str, control: impl IntoElement, theme: &AerisThem
         .child(control)
 }
 
-/// Theme section: a Light and Dark track-tab pair on the Theme row, then one chip per palette
-/// preset. The menu stays open after a pick so the whole panel re-renders in the new theme.
+/// Theme section: a Light and Dark track-tab pair on the Theme row. The menu stays open after a
+/// pick so the whole panel re-renders in the new theme.
 fn theme_section(theme: &AerisTheme, on_select: &ThemeSelect) -> Div {
     let label = tr!(shell::SECTION_THEME);
     let modes = TabList::track("platform_menu_theme_modes", label, theme).children(
         THEME_MODES.map(|mode| {
-            let preview = AerisTheme::resolve(theme.preset, mode);
+            let preview = AerisTheme::for_mode(mode);
             let on_select = on_select.clone();
             Tab::new(theme_mode_tab_id(mode), theme)
                 .track()
@@ -745,99 +730,7 @@ fn theme_section(theme: &AerisTheme, on_select: &ThemeSelect) -> Div {
     );
     section()
         .h(px(THEME_SECTION_HEIGHT))
-        .pb(px(PRESET_GRID_BOTTOM_PADDING))
         .child(setting_row(label, modes, theme))
-        .child(
-            div()
-                .h(px(PRESET_GRID_HEIGHT))
-                .flex()
-                .flex_col()
-                .gap(px(PRESET_CHIP_GAP))
-                .children(ThemePreset::ALL.chunks(2).map(|row| {
-                    div()
-                        .flex()
-                        .gap(px(PRESET_CHIP_GAP))
-                        .children(
-                            row.iter()
-                                .map(|preset| preset_chip(*preset, theme, on_select.clone())),
-                        )
-                        // An odd last row keeps its chip at half width.
-                        .when(row.len() == 1, |row| row.child(div().flex_1()))
-                })),
-        )
-}
-
-const fn preset_chip_id(preset: ThemePreset) -> &'static str {
-    match preset {
-        ThemePreset::Aeris => "platform_menu_preset_aeris",
-        ThemePreset::Normal => "platform_menu_preset_normal",
-    }
-}
-
-/// One palette preset in the current mode: a swatch of that preset's surface and primary
-/// color beside its name, filled with `active-bg` while selected.
-fn preset_chip(preset: ThemePreset, theme: &AerisTheme, on_select: ThemeSelect) -> AnyElement {
-    let colors = theme.colors;
-    let selected = theme.preset == preset;
-    let preview = AerisTheme::resolve(preset, theme.mode);
-    let id = preset_chip_id(preset);
-    BaseButton::new(id)
-        .accessibility_label(tr!(shell::PRESET_ARIA, preset = preset.label()))
-        .group(id)
-        .flex_1()
-        .min_w_0()
-        .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            on_select(preview, window, cx);
-            cx.stop_propagation();
-        })
-        .child(
-            div()
-                .h(px(PRESET_CHIP_HEIGHT))
-                .w_full()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
-                .when(selected, |chip| {
-                    chip.bg(gpui_color(colors.active_bg_secondary))
-                })
-                .when(!selected, |chip| {
-                    chip.group_hover(id, |style| style.bg(gpui_color(colors.hover_bg_secondary)))
-                })
-                .child(
-                    div()
-                        .size(px(PRESET_SWATCH_SIZE))
-                        .flex_none()
-                        .rounded_full()
-                        .border(platform_border_width(theme))
-                        .border_color(gpui_color(colors.border_secondary))
-                        .bg(gpui_color(preview.colors.surface))
-                        // An equal inset inside the ring keeps the dot concentric; flex
-                        // centering a fixed-size dot lands on half pixels and drifts.
-                        .p(px(PRESET_SWATCH_INSET))
-                        .child(
-                            div()
-                                .size_full()
-                                .rounded_full()
-                                .bg(gpui_color(preview.colors.primary)),
-                        ),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_xs()
-                        .text_color(gpui_color(if selected {
-                            colors.text_default
-                        } else {
-                            colors.text_secondary
-                        }))
-                        .child(preset.label()),
-                ),
-        )
-        .into_any_element()
 }
 
 /// The frameless mode and drawing toolbar switch callbacks.
@@ -1082,7 +975,7 @@ fn about_section(
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(gpui_color(colors.text_muted))
+                                .text_color(gpui_color(colors.text_tertiary))
                                 .child(tr!(
                                     shell::ABOUT_VERSION,
                                     version = env!("CARGO_PKG_VERSION")
@@ -1099,7 +992,11 @@ fn about_section(
                 .justify_between()
                 .gap_3()
                 .text_xs()
-                .child(div().text_color(gpui_color(colors.text_muted)).child(label))
+                .child(
+                    div()
+                        .text_color(gpui_color(colors.text_tertiary))
+                        .child(label),
+                )
                 .child(
                     div()
                         .min_w_0()
@@ -1134,7 +1031,7 @@ fn provider_notices(
     year: i64,
     theme: &AerisTheme,
 ) -> impl IntoElement {
-    let muted = gpui_color(theme.colors.text_muted);
+    let muted = gpui_color(theme.colors.text_tertiary);
     div()
         .id("about_provider_notices")
         .h(px(ABOUT_NOTICES_HEIGHT))
@@ -1210,27 +1107,25 @@ fn about_update_view(
     let (status, status_color, action) = match update.map(|value| &value.state) {
         Some(UpdateState::Idle) => (
             tr!(shell::UPDATES_CHECKED_AUTOMATICALLY).to_string(),
-            colors.text_muted,
+            colors.text_tertiary,
             None,
         ),
         Some(UpdateState::Checking) => (
             tr!(shell::UPDATES_CHECKING).to_string(),
-            colors.text_muted,
+            colors.text_tertiary,
             None,
         ),
-        Some(UpdateState::Current) => (
-            tr!(shell::UPDATES_CURRENT).to_string(),
-            colors.primary,
-            None,
-        ),
+        Some(UpdateState::Current) => {
+            (tr!(shell::UPDATES_CURRENT).to_string(), colors.accent, None)
+        }
         Some(UpdateState::Downloading { latest_version }) => (
             tr!(shell::UPDATES_DOWNLOADING, version = latest_version),
-            colors.text_muted,
+            colors.text_tertiary,
             None,
         ),
         Some(UpdateState::ReadyToRestart { latest_version }) => (
             tr!(shell::UPDATES_READY, version = latest_version),
-            colors.primary,
+            colors.accent,
             Some(UpdateAction::Restart),
         ),
         Some(UpdateState::Error(error)) => {
@@ -1238,12 +1133,12 @@ fn about_update_view(
         }
         Some(UpdateState::PreparingRestart) => (
             tr!(shell::UPDATES_PREPARING_RESTART).to_string(),
-            colors.text_muted,
+            colors.text_tertiary,
             None,
         ),
         None => (
             tr!(shell::UPDATES_UNAVAILABLE_SESSION).to_string(),
-            colors.text_muted,
+            colors.text_tertiary,
             None,
         ),
     };
@@ -1259,22 +1154,20 @@ fn download_offer_view(offer: &DownloadOfferState, theme: &AerisTheme) -> Update
     let (status, status_color, action) = match offer {
         DownloadOfferState::Checking => (
             tr!(shell::UPDATES_CHECKING).to_string(),
-            colors.text_muted,
+            colors.text_tertiary,
             None,
         ),
-        DownloadOfferState::Current => (
-            tr!(shell::UPDATES_CURRENT).to_string(),
-            colors.primary,
-            None,
-        ),
+        DownloadOfferState::Current => {
+            (tr!(shell::UPDATES_CURRENT).to_string(), colors.accent, None)
+        }
         DownloadOfferState::Available { latest_version } => (
             tr!(shell::UPDATES_OFFER_AVAILABLE, version = latest_version),
-            colors.primary,
+            colors.accent,
             Some(UpdateAction::Download),
         ),
         DownloadOfferState::Unavailable => (
             tr!(shell::UPDATES_CHECK_UNAVAILABLE).to_string(),
-            colors.text_muted,
+            colors.text_tertiary,
             None,
         ),
     };
@@ -1290,7 +1183,7 @@ fn update_row(view: &UpdateView, on_update: &UpdateActivate, theme: &AerisTheme)
     let action_button = view.action.map(|action| {
         let on_update = on_update.clone();
         Button::new("platform_menu_update_action", theme)
-            .variant(ButtonVariant::Default)
+            .variant(ButtonVariant::Inverse)
             .button_size(ButtonSize::Sm)
             .label(match action {
                 UpdateAction::Restart => tr!(shell::UPDATE_RESTART),
@@ -1315,7 +1208,7 @@ fn update_row(view: &UpdateView, on_update: &UpdateActivate, theme: &AerisTheme)
                 .child(
                     div()
                         .text_xs()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(tr!(shell::UPDATES_SECTION)),
                 )
                 .child(

@@ -1,8 +1,7 @@
 //! The chart legend: one row per series or study, with its visibility, settings and remove controls.
 
 use super::{
-    AerisChartView, ChartHostEvent, ChartSettingsRequest, OrderFlowStudy, SessionProfileKind,
-    gpui_theme_color,
+    AerisChartView, ChartHostEvent, ChartSettingsRequest, SessionProfileKind, gpui_theme_color,
 };
 use aeris_charts_render::color::Color;
 use aeris_design_system::{AerisTheme, platform_numeric_font_family, platform_typography};
@@ -25,12 +24,6 @@ pub(super) enum LegendItem {
     VolumeProfile,
     Indicator(u32),
     Study { study_id: u64, series_id: u32 },
-    OrderFlow(OrderFlowStudy),
-    BigTrades,
-    OrderBookDepth,
-    DepthHeatmap,
-    OpenInterest,
-    Liquidations,
     SessionProfile(SessionProfileKind),
 }
 
@@ -54,13 +47,7 @@ impl LegendItem {
             Self::Volume => 1,
             Self::Indicator(binding) => u64::from(binding) + 2,
             Self::Study { series_id, .. } => (1_u64 << 63) | u64::from(series_id),
-            Self::OrderFlow(study) => (1_u64 << 62) | study as u64,
             Self::VolumeProfile => 1_u64 << 61,
-            Self::BigTrades => 1_u64 << 60,
-            Self::OrderBookDepth => 1_u64 << 59,
-            Self::DepthHeatmap => 1_u64 << 58,
-            Self::OpenInterest => 1_u64 << 56,
-            Self::Liquidations => 1_u64 << 55,
             Self::SessionProfile(kind) => (1_u64 << 57) | kind as u64,
         }
     }
@@ -156,12 +143,10 @@ pub(super) fn legend_palette(theme: &AerisTheme) -> LegendPalette {
         muted: gpui_theme_color(colors.text_secondary),
         hover: gpui_theme_color(colors.hover_bg),
         danger: gpui_theme_color(colors.danger),
-        bullish: gpui_theme_color(colors.bullish),
-        bullish_bg: Rgba {
-            a: 0.16,
-            ..gpui_theme_color(colors.bullish)
-        },
-        surface: gpui_theme_color(colors.surface),
+        // `positive-subtle` pairs with `text-positive` (success chips).
+        bullish: gpui_theme_color(colors.text_positive),
+        bullish_bg: gpui_theme_color(colors.positive_subtle),
+        surface: gpui_theme_color(colors.surface_primary),
         border: gpui_theme_color(colors.border_secondary),
         border_width: theme.dimensions.border_width,
     }
@@ -571,17 +556,9 @@ impl LegendItem {
     pub(super) const fn settings_request(self) -> Option<ChartSettingsRequest> {
         match self {
             Self::Study { study_id, .. } => Some(ChartSettingsRequest::Study(study_id)),
-            Self::BigTrades => Some(ChartSettingsRequest::BigTrades),
             Self::Volume => Some(ChartSettingsRequest::Volume),
-            Self::OrderFlow(OrderFlowStudy::CumulativeDelta) => {
-                Some(ChartSettingsRequest::CumulativeDelta)
-            }
-            Self::OrderFlow(OrderFlowStudy::Delta) => Some(ChartSettingsRequest::DeltaHistogram),
-            Self::OrderBookDepth => Some(ChartSettingsRequest::OrderBookDepth),
-            Self::OpenInterest => Some(ChartSettingsRequest::OpenInterest),
-            Self::Liquidations => Some(ChartSettingsRequest::Liquidations),
             Self::SessionProfile(kind) => Some(ChartSettingsRequest::SessionProfile(kind)),
-            Self::Asset | Self::VolumeProfile | Self::DepthHeatmap | Self::Indicator(_) => None,
+            Self::Asset | Self::VolumeProfile | Self::Indicator(_) => None,
         }
     }
 }
@@ -722,9 +699,11 @@ fn legend_update_control(
         .flex()
         .items_center()
         .gap_1()
-        .rounded(px(4.0))
+        .rounded(px(f32::from(
+            aeris_design_system::RadiusToken::Df.logical_pixels(),
+        )))
         .bg(palette.bullish_bg)
-        .border(px(1.0))
+        .border(px(palette.border_width))
         .border_color(palette.bullish)
         .text_color(palette.bullish)
         .text_size(px(10.0))
@@ -821,21 +800,7 @@ fn legend_control(
                     if chart.active_legend_item == Some(item) {
                         chart.clear_active_legend_item();
                     }
-                    let removed = chart.remove_legend_indicator(item);
-                    if removed
-                        && matches!(
-                            item,
-                            LegendItem::OrderFlow(_)
-                                | LegendItem::BigTrades
-                                | LegendItem::OrderBookDepth
-                                | LegendItem::DepthHeatmap
-                                | LegendItem::OpenInterest
-                                | LegendItem::Liquidations
-                        )
-                    {
-                        chart_cx.emit(ChartHostEvent::OrderFlowSettingsChanged);
-                    }
-                    removed
+                    chart.remove_legend_indicator(item)
                 } else {
                     let LegendControl::Visibility(visible) = control else {
                         return;

@@ -136,7 +136,6 @@ section_theme = Design
 section_about = Info
 theme_mode_light = Hell
 theme_mode_dark = Dunkel
-preset_aria = Palette {preset}
 window_frameless = Rahmenloser Modus
 window_drawing_toolbar = Zeichenleiste
 keyboard_shortcuts = Tastenkürzel

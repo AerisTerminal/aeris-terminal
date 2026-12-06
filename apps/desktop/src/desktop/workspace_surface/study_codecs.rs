@@ -480,16 +480,6 @@ pub(in crate::desktop) fn study_display_name(identifier: &str) -> String {
         aeris_study_sdk::BUILTIN_SMA_IDENTIFIER => tr!(workspace::STUDY_NAME_SMA).to_string(),
         aeris_study_sdk::BUILTIN_EMA_IDENTIFIER => tr!(workspace::STUDY_NAME_EMA).to_string(),
         aeris_study_sdk::BUILTIN_WMA_IDENTIFIER => tr!(workspace::STUDY_NAME_WMA).to_string(),
-        aeris_study_sdk::BUILTIN_BOLLINGER_IDENTIFIER => {
-            tr!(workspace::STUDY_NAME_BOLLINGER).to_string()
-        }
-        aeris_study_sdk::BUILTIN_VWAP_IDENTIFIER => tr!(workspace::STUDY_NAME_VWAP).to_string(),
-        aeris_study_sdk::BUILTIN_RSI_IDENTIFIER => tr!(workspace::STUDY_NAME_RSI).to_string(),
-        aeris_study_sdk::BUILTIN_MACD_IDENTIFIER => tr!(workspace::STUDY_NAME_MACD).to_string(),
-        aeris_study_sdk::BUILTIN_STOCHASTIC_IDENTIFIER => {
-            tr!(workspace::STUDY_NAME_STOCHASTIC).to_string()
-        }
-        aeris_study_sdk::BUILTIN_ATR_IDENTIFIER => tr!(workspace::STUDY_NAME_ATR).to_string(),
         _ => identifier.to_string(),
     }
 }
@@ -626,132 +616,13 @@ fn default_runtime_study_contract(
             )],
             vec![aeris_study_sdk::BUILTIN_EMA_OUTPUT_IDENTIFIER.to_string()],
         ),
-        ChartIndicator::Bollinger => default_bollinger_contract(),
-        ChartIndicator::Vwap => (
-            aeris_study_sdk::BUILTIN_VWAP_IDENTIFIER,
-            aeris_study_sdk::BUILTIN_VWAP_IMPLEMENTATION_REVISION,
-            Vec::new(),
-            vec![aeris_study_sdk::BUILTIN_VWAP_OUTPUT_IDENTIFIER.to_string()],
-        ),
-        ChartIndicator::Rsi => (
-            aeris_study_sdk::BUILTIN_RSI_IDENTIFIER,
-            aeris_study_sdk::BUILTIN_RSI_IMPLEMENTATION_REVISION,
-            vec![integer_setting(
-                aeris_study_sdk::BUILTIN_RSI_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_RSI_DEFAULT_PERIOD,
-            )],
-            vec![aeris_study_sdk::BUILTIN_RSI_OUTPUT_IDENTIFIER.to_string()],
-        ),
-        ChartIndicator::Macd => default_macd_contract(),
-        ChartIndicator::Stochastic => default_stochastic_contract(),
-        ChartIndicator::Atr => (
-            aeris_study_sdk::BUILTIN_ATR_IDENTIFIER,
-            aeris_study_sdk::BUILTIN_ATR_IMPLEMENTATION_REVISION,
-            vec![integer_setting(
-                aeris_study_sdk::BUILTIN_ATR_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_ATR_DEFAULT_PERIOD,
-            )],
-            vec![aeris_study_sdk::BUILTIN_ATR_OUTPUT_IDENTIFIER.to_string()],
-        ),
         ChartIndicator::Volume
         | ChartIndicator::VolumeProfile
-        | ChartIndicator::SessionVolumeProfile
-        | ChartIndicator::Builtin(_) => {
+        | ChartIndicator::SessionVolumeProfile => {
             return None;
         }
     };
     Some(contract)
-}
-
-fn default_macd_contract() -> (
-    &'static str,
-    u32,
-    Vec<WorkspaceStudySettingState>,
-    Vec<String>,
-) {
-    (
-        aeris_study_sdk::BUILTIN_MACD_IDENTIFIER,
-        aeris_study_sdk::BUILTIN_MACD_IMPLEMENTATION_REVISION,
-        vec![
-            integer_setting(
-                aeris_study_sdk::BUILTIN_MACD_FAST_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_MACD_DEFAULT_FAST_PERIOD,
-            ),
-            integer_setting(
-                aeris_study_sdk::BUILTIN_MACD_SLOW_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_MACD_DEFAULT_SLOW_PERIOD,
-            ),
-            integer_setting(
-                aeris_study_sdk::BUILTIN_MACD_SIGNAL_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_MACD_DEFAULT_SIGNAL_PERIOD,
-            ),
-        ],
-        vec![
-            aeris_study_sdk::BUILTIN_MACD_LINE_OUTPUT_IDENTIFIER.to_string(),
-            aeris_study_sdk::BUILTIN_MACD_SIGNAL_OUTPUT_IDENTIFIER.to_string(),
-            aeris_study_sdk::BUILTIN_MACD_HISTOGRAM_OUTPUT_IDENTIFIER.to_string(),
-        ],
-    )
-}
-
-fn default_stochastic_contract() -> (
-    &'static str,
-    u32,
-    Vec<WorkspaceStudySettingState>,
-    Vec<String>,
-) {
-    (
-        aeris_study_sdk::BUILTIN_STOCHASTIC_IDENTIFIER,
-        aeris_study_sdk::BUILTIN_STOCHASTIC_IMPLEMENTATION_REVISION,
-        vec![
-            integer_setting(
-                aeris_study_sdk::BUILTIN_STOCHASTIC_K_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_STOCHASTIC_DEFAULT_K_PERIOD,
-            ),
-            integer_setting(
-                aeris_study_sdk::BUILTIN_STOCHASTIC_D_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_STOCHASTIC_DEFAULT_D_PERIOD,
-            ),
-        ],
-        vec![
-            aeris_study_sdk::BUILTIN_STOCHASTIC_K_OUTPUT_IDENTIFIER.to_string(),
-            aeris_study_sdk::BUILTIN_STOCHASTIC_D_OUTPUT_IDENTIFIER.to_string(),
-        ],
-    )
-}
-
-fn default_bollinger_contract() -> (
-    &'static str,
-    u32,
-    Vec<WorkspaceStudySettingState>,
-    Vec<String>,
-) {
-    (
-        aeris_study_sdk::BUILTIN_BOLLINGER_IDENTIFIER,
-        aeris_study_sdk::BUILTIN_BOLLINGER_IMPLEMENTATION_REVISION,
-        vec![
-            integer_setting(
-                aeris_study_sdk::BUILTIN_BOLLINGER_PERIOD_SETTING,
-                aeris_study_sdk::BUILTIN_BOLLINGER_DEFAULT_PERIOD,
-            ),
-            WorkspaceStudySettingState {
-                identifier: aeris_study_sdk::BUILTIN_BOLLINGER_DEVIATION_SETTING.to_string(),
-                value: Some(workspace_study_setting_state::Value::Decimal(
-                    WorkspaceStudyDecimalState {
-                        mantissa: aeris_study_sdk::BUILTIN_BOLLINGER_DEFAULT_DEVIATION.mantissa,
-                        scale: u32::from(
-                            aeris_study_sdk::BUILTIN_BOLLINGER_DEFAULT_DEVIATION.scale,
-                        ),
-                    },
-                )),
-            },
-        ],
-        vec![
-            aeris_study_sdk::BUILTIN_BOLLINGER_UPPER_OUTPUT_IDENTIFIER.to_string(),
-            aeris_study_sdk::BUILTIN_BOLLINGER_MIDDLE_OUTPUT_IDENTIFIER.to_string(),
-            aeris_study_sdk::BUILTIN_BOLLINGER_LOWER_OUTPUT_IDENTIFIER.to_string(),
-        ],
-    )
 }
 
 /// Stroke width a persisted study draws with. Zero means the user never chose one (or the

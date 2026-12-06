@@ -1,14 +1,6 @@
 # Surface de l'espace de travail : notifications des volets, boîtes de dialogue du graphique,
 # recherche de symboles et textes d'état.
 select_symbol_before_series = Sélectionnez un symbole avant de choisir une série
-order_flow_cumulative_delta = Delta cumulé (CVD)
-order_flow_delta_histogram = Histogramme du delta
-order_flow_big_trades = Gros trades
-order_flow_book_on_chart = Carnet d'ordres sur le graphique (DOM)
-order_flow_depth_heatmap = Carte de chaleur de la profondeur (historique du carnet)
-order_flow_open_interest = Intérêt ouvert
-order_flow_liquidations = Liquidations
-minimum_volume_invalid = Le volume minimum doit être un nombre supérieur à zéro
 length_range_invalid = La longueur doit être un nombre entier de {min} à {max}
 chart_restore_failed_title = Les paramètres du graphique n'ont pas pu être restaurés
 chart_restore_failed_detail = Certains paramètres enregistrés du graphique n'ont pas pu être appliqués. Vérifiez les paramètres de ce graphique.
@@ -32,7 +24,6 @@ market_selection_unscheduled = La sélection du marché n'a pas pu être planifi
 market_selection_failed = La sélection du marché a échoué. Réessayez.
 catalog_unavailable = Le catalogue des marchés est indisponible. Réessayez plus tard.
 order_flow_unavailable = Flux d'ordres indisponible
-order_flow_settings_failed = Les paramètres du flux d'ordres n'ont pas pu être appliqués.
 footprint_needs_increment = Le footprint nécessite un pas de prix publié pour ce marché.
 trade_tape_apply_failed = Le flux de transactions actuel n'a pas pu être appliqué au graphique.
 chart_type_needs_trades = Ce type de graphique nécessite des transactions que le marché sélectionné ne publie pas.
@@ -75,9 +66,6 @@ study_inactive = L'étude n'est plus active
 study_cancel_waiting = L'annulation de l'étude attend de la capacité du runtime
 study_settings_queue_busy = La file des paramètres d'étude est occupée ; réessayez
 study_runtime_unavailable = Le runtime des études est indisponible
-big_trades_removed = Les gros trades ne sont plus sur ce graphique.
-big_trades_removed_dialog = Les gros trades ne sont plus sur ce graphique
-order_volume = Volume de l'ordre
 chart_unavailable_dialog = Le graphique est indisponible
 chart_apply_settings_failed = Le graphique n'a pas pu appliquer ces paramètres
 volume_removed = Le volume n'est plus sur ce graphique.
@@ -118,12 +106,6 @@ provider_instrument_invalid = l'identité de l'instrument {provider} installé e
 study_name_sma = Moyenne mobile simple
 study_name_ema = Moyenne mobile exponentielle
 study_name_wma = Moyenne mobile pondérée
-study_name_bollinger = Bandes de Bollinger
-study_name_vwap = Prix moyen pondéré par le volume
-study_name_rsi = Indice de force relative
-study_name_macd = MACD
-study_name_stochastic = Stochastique
-study_name_atr = Amplitude moyenne réelle
 # Fenêtre de bureau : libellés de l'habillage du graphique, retours du trading sur graphique et échecs de démarrage.
 volume_color_up = Volume haussier
 volume_color_down = Volume baissier

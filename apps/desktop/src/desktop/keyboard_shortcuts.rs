@@ -265,14 +265,14 @@ fn shortcut_section(
             div()
                 .text_xs()
                 .font_weight(platform_font_weight(TypographyRole::Strong))
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(tr!(group.label())),
         )
         .children(note.map(|note| {
             div()
                 .pt_1()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(note)
         }))
         .children(
@@ -297,7 +297,7 @@ fn shortcut_row(
     } else if row.triggers.is_empty() {
         div()
             .text_xs()
-            .text_color(gpui_color(colors.text_muted))
+            .text_color(gpui_color(colors.text_tertiary))
             .child(tr!(shell::SHORTCUT_NOT_SET))
             .into_any_element()
     } else {
@@ -368,7 +368,7 @@ fn trigger_keycaps<'a>(
                     div()
                         .pr_1()
                         .text_xs()
-                        .text_color(gpui_color(colors.text_muted))
+                        .text_color(gpui_color(colors.text_tertiary))
                         .child(tr!(shell::OR))
                 }))
                 .children(trigger.keys().into_iter().map(|key| keycap(key, theme)))
@@ -382,7 +382,7 @@ fn recording_prompt(theme: &AerisTheme) -> Div {
         .px_1p5()
         .flex()
         .items_center()
-        .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .border(platform_border_width(theme))
         .border_color(gpui_color(colors.ring_primary))
         .bg(gpui_color(colors.surface_secondary))
@@ -469,7 +469,7 @@ fn keycap(key: String, theme: &AerisTheme) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .border(platform_border_width(theme))
         .border_color(gpui_color(colors.border_secondary))
         .bg(gpui_color(colors.surface_secondary))

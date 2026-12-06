@@ -100,6 +100,8 @@ pub(super) struct ReplayTicket {
     pub(super) open_pnl: Option<aeris_trading::FixedPoint>,
     pub(super) realized_pnl: Option<aeris_trading::FixedPoint>,
     pub(super) working_orders: usize,
+    /// The newest revealed close the ticket's prices are measured from.
+    pub(super) touch: Option<ReplayTouch>,
 }
 
 impl WorkspaceSurface {
@@ -222,8 +224,8 @@ impl WorkspaceSurface {
     ) {
         let result = self.apply_bar_replay_intent(intent, cx);
         let accepted = self.record_bar_replay_result(result, cx);
-        chart.update(cx, |chart, _| {
-            chart.resolve_trading_intent(intent.sequence, accepted);
+        chart.update(cx, |chart, chart_cx| {
+            chart.resolve_trading_intent(intent.sequence, accepted, chart_cx);
         });
     }
 
@@ -447,6 +449,10 @@ impl WorkspaceSurface {
             open_pnl: Some(session.unrealized_pnl()),
             realized_pnl: Some(session.realized_pnl()),
             working_orders: session.orders().len(),
+            touch: session.last_bar().map(|bar| ReplayTouch {
+                close_units: bar.close.units(),
+                tick_units: tick_units(session.instrument()),
+            }),
         })
     }
 

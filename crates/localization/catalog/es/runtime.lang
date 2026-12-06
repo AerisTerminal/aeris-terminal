@@ -6,18 +6,6 @@
 ## Configuración de estudios integrados
 study_setting_period = Período
 study_setting_period_description = Número de barras de entrada usadas en el cálculo.
-study_setting_deviation = Desviación
-study_setting_deviation_description = Multiplicador de desviación estándar aplicado a las bandas.
-study_setting_fast_period = Período rápido
-study_setting_fast_period_description = Período de la EMA rápida.
-study_setting_slow_period = Período lento
-study_setting_slow_period_description = Período de la EMA lenta.
-study_setting_signal_period = Período de señal
-study_setting_signal_period_description = Período de la EMA de señal.
-study_setting_k_period = Período %K
-study_setting_k_period_description = Ventana de cálculo del oscilador rápido.
-study_setting_d_period = Período %D
-study_setting_d_period_description = Ventana de suavizado de la línea de señal.
 
 ## Fuentes, eventos y estadísticas de contexto de mercado
 context_source_federal_reserve = Reserva Federal

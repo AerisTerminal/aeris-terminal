@@ -4,8 +4,8 @@
 //! section edits a draft and sends only the configuration the user saved.
 
 use super::accounts_panel::{ACCOUNTS_FIELD_WIDTH, pill};
-use super::big_trades_dialog::{control_strip, described_setting_row, settings_group};
 use super::order_ticket::format_quantity;
+use super::settings_layout::{control_strip, described_setting_row, settings_group};
 use super::*;
 use aeris_localization::{tr, trade_copier, trading};
 use aeris_trading::{AccountEnvironment, FixedPoint, OrderSide, TradingAccount, TradingAccountId};
@@ -863,12 +863,12 @@ fn target_rows(
             .children(unsaved.then(|| {
                 div()
                     .text_xs()
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child(tr!(trade_copier::UNSAVED_CHANGES))
             }))
             .child(
                 Button::new("trade_copier_save", theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .label(tr!(trade_copier::SAVE))
                     .loading(editor.pending.is_some())
                     .disabled(editor.pending.is_some())

@@ -863,14 +863,8 @@ impl TerminalApp {
                     LegendSettingsRequest::Study(study_id) => {
                         surface.open_study_settings_dialog(study_id, window, surface_cx);
                     }
-                    LegendSettingsRequest::BigTrades => {
-                        surface.open_big_trades_dialog(window, surface_cx);
-                    }
                     LegendSettingsRequest::Volume => {
                         surface.open_volume_dialog(window, surface_cx);
-                    }
-                    LegendSettingsRequest::OrderFlow(indicator) => {
-                        surface.open_order_flow_dialog(indicator, window, surface_cx);
                     }
                     LegendSettingsRequest::SessionProfile(kind) => {
                         surface.open_session_profile_dialog(kind, surface_cx);
@@ -1345,6 +1339,7 @@ impl TerminalApp {
                 | ChartSettingsAction::ToggleFootprintStackedImbalanceZones
                 | ChartSettingsAction::ToggleFootprintUnfinishedAuctions
                 | ChartSettingsAction::ToggleFootprintExtendedSummary
+                | ChartSettingsAction::ToggleFootprintHistory
         ) {
             return false;
         }
@@ -1368,6 +1363,9 @@ impl TerminalApp {
             }
             ChartSettingsAction::ToggleFootprintExtendedSummary => {
                 settings.show_extended_summary = !settings.show_extended_summary;
+            }
+            ChartSettingsAction::ToggleFootprintHistory => {
+                settings.live_only = !settings.live_only;
             }
             _ => unreachable!(),
         }
@@ -1466,6 +1464,7 @@ impl TerminalApp {
             | ChartSettingsAction::ToggleFootprintStackedImbalanceZones
             | ChartSettingsAction::ToggleFootprintUnfinishedAuctions
             | ChartSettingsAction::ToggleFootprintExtendedSummary
+            | ChartSettingsAction::ToggleFootprintHistory
             | ChartSettingsAction::TpoCells(_)
             | ChartSettingsAction::TpoPeriod(_)
             | ChartSettingsAction::TpoValueArea(_)
@@ -1518,6 +1517,7 @@ impl TerminalApp {
             | ChartSettingsAction::ToggleFootprintStackedImbalanceZones
             | ChartSettingsAction::ToggleFootprintUnfinishedAuctions
             | ChartSettingsAction::ToggleFootprintExtendedSummary
+            | ChartSettingsAction::ToggleFootprintHistory
             | ChartSettingsAction::TpoCells(_)
             | ChartSettingsAction::TpoPeriod(_)
             | ChartSettingsAction::TpoValueArea(_)
@@ -3239,14 +3239,12 @@ impl TerminalApp {
             return;
         }
         self.theme = *theme;
-        self.chrome.preferences_mut().theme_preset = theme.preset;
         self.chrome.preferences_mut().theme_mode = theme.mode;
         cx.update_global::<gpui_base::Theme, _>(|base, _| *base = base_theme(&self.theme));
         window.refresh();
         for workspace in self.tabs.iter() {
             for pane in &workspace.panes {
                 pane.surface.update(cx, |workspace, workspace_cx| {
-                    workspace.chart_chrome.theme_preset = theme.preset;
                     workspace.chart_chrome.theme_mode = theme.mode;
                     workspace.apply_theme(&self.theme, workspace_cx);
                 });

@@ -17,7 +17,7 @@ pub(super) fn order_entry_side_panel(ticket: &TradingOrderControlsState<'_>) -> 
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .size_full()
         .child(side_panel_header(
             SidePanel::OrderEntry,

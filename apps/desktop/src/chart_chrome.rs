@@ -1,11 +1,10 @@
 use crate::command_registry::ShortcutOverrides;
 use crate::language::LanguagePreference;
 use aeris_chart_integration::{
-    BuiltinIndicator, ChartDrawingKind, ChartDrawingStamp, ChartIndicator, ChartIndicatorChrome,
-    ChartType,
+    ChartDrawingKind, ChartDrawingStamp, ChartIndicator, ChartIndicatorChrome, ChartType,
 };
 use aeris_contracts::{WorkspaceChromePoint, WorkspaceChromeState};
-use aeris_design_system::{AerisTheme, ThemeMode, ThemePreset};
+use aeris_design_system::{AerisTheme, ThemeMode};
 use aeris_market_data::ChartInterval;
 use aeris_market_runtime::InstrumentSearchCategories;
 use std::num::NonZeroU64;
@@ -20,13 +19,7 @@ pub const HEADER_ICON_SIZE: f32 = HEADER_CONTROL_CONTENT_SIZE * 0.75;
 pub enum IndicatorKind {
     Sma,
     Ema,
-    BollingerBands,
-    Vwap,
     Volume,
-    Rsi,
-    Macd,
-    Stochastic,
-    Atr,
     VolumeProfile,
     SessionVolumeProfile,
 }
@@ -37,13 +30,7 @@ impl IndicatorKind {
         match self {
             Self::Sma => "sma",
             Self::Ema => "ema",
-            Self::BollingerBands => "bollinger",
-            Self::Vwap => "vwap",
             Self::Volume => "volume",
-            Self::Rsi => "rsi",
-            Self::Macd => "macd",
-            Self::Stochastic => "stochastic",
-            Self::Atr => "atr",
             Self::VolumeProfile => "volume_profile",
             Self::SessionVolumeProfile => "session_volume_profile",
         }
@@ -53,29 +40,13 @@ impl IndicatorKind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndicatorParameters {
     None,
-    Period {
-        period: u16,
-    },
-    BollingerBands {
-        period: u16,
-        deviation: u16,
-    },
-    Macd {
-        fast_period: u16,
-        slow_period: u16,
-        signal_period: u16,
-    },
-    Stochastic {
-        k_period: u16,
-        d_period: u16,
-    },
+    Period { period: u16 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndicatorLocation {
     MainChartOverlay,
     VolumePane,
-    OscillatorPane,
 }
 
 impl IndicatorLocation {
@@ -84,7 +55,6 @@ impl IndicatorLocation {
         match self {
             Self::MainChartOverlay => "Overlay on the main chart",
             Self::VolumePane => "Volume histogram pane",
-            Self::OscillatorPane => "Separate oscillator pane",
         }
     }
 }
@@ -116,7 +86,7 @@ impl IndicatorSpec {
     }
 }
 
-pub const INDICATOR_SPECS: [IndicatorSpec; 11] = [
+pub const INDICATOR_SPECS: [IndicatorSpec; 5] = [
     IndicatorSpec {
         kind: IndicatorKind::Sma,
         label: "Simple Moving Average",
@@ -129,23 +99,6 @@ pub const INDICATOR_SPECS: [IndicatorSpec; 11] = [
         label: "Exponential Moving Average",
         parameters: IndicatorParameters::Period { period: 20 },
         parameter_description: "Period 20",
-        location: IndicatorLocation::MainChartOverlay,
-    },
-    IndicatorSpec {
-        kind: IndicatorKind::BollingerBands,
-        label: "Bollinger Bands",
-        parameters: IndicatorParameters::BollingerBands {
-            period: 20,
-            deviation: 2,
-        },
-        parameter_description: "Period 20 - Deviation 2",
-        location: IndicatorLocation::MainChartOverlay,
-    },
-    IndicatorSpec {
-        kind: IndicatorKind::Vwap,
-        label: "Volume Weighted Average Price",
-        parameters: IndicatorParameters::None,
-        parameter_description: "Session volume weighted price",
         location: IndicatorLocation::MainChartOverlay,
     },
     IndicatorSpec {
@@ -168,41 +121,6 @@ pub const INDICATOR_SPECS: [IndicatorSpec; 11] = [
         parameters: IndicatorParameters::None,
         parameter_description: "Bar volume",
         location: IndicatorLocation::VolumePane,
-    },
-    IndicatorSpec {
-        kind: IndicatorKind::Rsi,
-        label: "Relative Strength Index",
-        parameters: IndicatorParameters::Period { period: 14 },
-        parameter_description: "Period 14",
-        location: IndicatorLocation::OscillatorPane,
-    },
-    IndicatorSpec {
-        kind: IndicatorKind::Macd,
-        label: "MACD",
-        parameters: IndicatorParameters::Macd {
-            fast_period: 12,
-            slow_period: 26,
-            signal_period: 9,
-        },
-        parameter_description: "Fast 12 - Slow 26 - Signal 9",
-        location: IndicatorLocation::OscillatorPane,
-    },
-    IndicatorSpec {
-        kind: IndicatorKind::Stochastic,
-        label: "Stochastic",
-        parameters: IndicatorParameters::Stochastic {
-            k_period: 14,
-            d_period: 3,
-        },
-        parameter_description: "%K 14 - %D 3",
-        location: IndicatorLocation::OscillatorPane,
-    },
-    IndicatorSpec {
-        kind: IndicatorKind::Atr,
-        label: "Average True Range",
-        parameters: IndicatorParameters::Period { period: 14 },
-        parameter_description: "Period 14",
-        location: IndicatorLocation::OscillatorPane,
     },
 ];
 
@@ -394,8 +312,6 @@ pub struct ChartChromePreferences {
     pub order_template: Option<NonZeroU64>,
     /// The user's changes to the default desktop command shortcuts.
     pub shortcut_overrides: ShortcutOverrides,
-    /// The platform theme preset (`Aeris` / `Normal`).
-    pub theme_preset: ThemePreset,
     /// The platform color mode (`Light` / `Dark`).
     pub theme_mode: ThemeMode,
 }
@@ -451,37 +367,11 @@ impl TimeframeFavorites {
     }
 }
 
-/// Favorite identifiers of the order-flow indicators, in the indicator menu's order. The
-/// chart indicators use their durable workspace identifiers.
-pub const ORDER_FLOW_FAVORITE_IDENTIFIERS: [&str; 7] = [
-    "order_flow.cumulative_delta",
-    "order_flow.delta",
-    "order_flow.big_trades",
-    "order_flow.order_book_depth",
-    "order_flow.depth_heatmap",
-    "order_flow.open_interest",
-    "order_flow.liquidations",
-];
-
-const _: () = assert!(
-    ORDER_FLOW_FAVORITE_IDENTIFIERS.len() + ChartIndicator::CATALOG_LEN <= u128::BITS as usize,
-    "every indicator favorite needs a bit"
-);
-
 /// Every indicator the menu can star, in bit order.
 fn indicator_favorite_catalog() -> impl Iterator<Item = &'static str> {
-    ORDER_FLOW_FAVORITE_IDENTIFIERS
+    ChartIndicator::ALL
         .into_iter()
-        .chain(
-            ChartIndicator::ALL
-                .into_iter()
-                .map(ChartIndicator::identifier),
-        )
-        .chain(
-            BuiltinIndicator::ALL
-                .into_iter()
-                .map(BuiltinIndicator::identifier),
-        )
+        .map(ChartIndicator::identifier)
 }
 
 /// The indicators the user starred in the indicator menu, a bitset over the menu's catalog so
@@ -738,7 +628,6 @@ impl Default for ChartChromePreferences {
             indicator_favorites: IndicatorFavorites::default(),
             order_template: None,
             shortcut_overrides: ShortcutOverrides::default(),
-            theme_preset: initial_theme.preset,
             theme_mode: initial_theme.mode,
         }
     }
@@ -754,10 +643,10 @@ fn chrome_point_origin(point: Option<&WorkspaceChromePoint>) -> Option<(f32, f32
 }
 
 impl ChartChromePreferences {
-    /// Resolves the saved platform theme (preset and color mode).
+    /// Resolves the saved platform theme color mode.
     #[must_use]
     pub fn theme(&self) -> AerisTheme {
-        AerisTheme::resolve(self.theme_preset, self.theme_mode)
+        AerisTheme::for_mode(self.theme_mode)
     }
 
     /// The durable workspace-document form of the preferences.
@@ -790,7 +679,6 @@ impl ChartChromePreferences {
                 .order_template
                 .map_or_default(aeris_trading_runtime::order_template_id),
             shortcut_overrides: self.shortcut_overrides.to_workspace(),
-            theme_preset: self.theme_preset.id().to_string(),
             theme_mode: self.theme_mode.label().to_string(),
         }
     }
@@ -848,9 +736,6 @@ impl ChartChromePreferences {
             &state.shortcut_overrides,
             &aeris_chart_integration::chart_keystrokes(),
         );
-        if let Some(preset) = ThemePreset::from_id(state.theme_preset.trim()) {
-            preferences.theme_preset = preset;
-        }
         if let Some(mode) = ThemeMode::from_label(&state.theme_mode) {
             preferences.theme_mode = mode;
         }
@@ -985,7 +870,7 @@ mod tests {
     use crate::command_registry::ShortcutOverrides;
     use aeris_chart_integration::{ChartDrawingKind, ChartDrawingStamp, ChartType};
     use aeris_contracts::{WorkspaceChromePoint, WorkspaceChromeState};
-    use aeris_design_system::{AerisTheme, ThemeMode, ThemePreset};
+    use aeris_design_system::{AerisTheme, ThemeMode};
     use aeris_market_data::ChartInterval;
     use std::num::NonZeroU64;
     use std::path::PathBuf;
@@ -1055,84 +940,46 @@ mod tests {
     }
 
     #[test]
-    fn catalog_order_matches_the_platform_menu() {
+    fn catalog_lists_only_the_engine_built_ins() {
         assert_eq!(
             INDICATOR_SPECS.map(|spec| spec.kind),
             [
                 IndicatorKind::Sma,
                 IndicatorKind::Ema,
-                IndicatorKind::BollingerBands,
-                IndicatorKind::Vwap,
                 IndicatorKind::VolumeProfile,
                 IndicatorKind::SessionVolumeProfile,
                 IndicatorKind::Volume,
-                IndicatorKind::Rsi,
-                IndicatorKind::Macd,
-                IndicatorKind::Stochastic,
-                IndicatorKind::Atr,
             ]
         );
-    }
-
-    #[test]
-    fn catalog_preserves_supported_defaults_and_locations() {
         assert_eq!(
             INDICATOR_SPECS.map(|spec| spec.parameters),
             [
                 IndicatorParameters::Period { period: 20 },
                 IndicatorParameters::Period { period: 20 },
-                IndicatorParameters::BollingerBands {
-                    period: 20,
-                    deviation: 2,
-                },
                 IndicatorParameters::None,
                 IndicatorParameters::None,
                 IndicatorParameters::None,
-                IndicatorParameters::None,
-                IndicatorParameters::Period { period: 14 },
-                IndicatorParameters::Macd {
-                    fast_period: 12,
-                    slow_period: 26,
-                    signal_period: 9,
-                },
-                IndicatorParameters::Stochastic {
-                    k_period: 14,
-                    d_period: 3,
-                },
-                IndicatorParameters::Period { period: 14 },
             ]
         );
         assert!(
-            INDICATOR_SPECS[..6]
+            INDICATOR_SPECS[..4]
                 .iter()
                 .all(|spec| spec.location == IndicatorLocation::MainChartOverlay)
         );
-        assert!(
-            INDICATOR_SPECS[7..]
-                .iter()
-                .all(|spec| spec.location == IndicatorLocation::OscillatorPane)
-        );
+        assert_eq!(INDICATOR_SPECS[4].location, IndicatorLocation::VolumePane);
     }
 
     #[test]
     fn filtering_is_trimmed_case_insensitive_and_ordered() {
         assert_eq!(
-            filter_indicator_specs("  mAcD  ")
-                .into_iter()
-                .map(|spec| spec.kind)
-                .collect::<Vec<_>>(),
-            vec![IndicatorKind::Macd]
-        );
-        assert_eq!(
-            filter_indicator_specs("oscillator")
+            filter_indicator_specs("  vOlUmE  ")
                 .into_iter()
                 .map(|spec| spec.kind)
                 .collect::<Vec<_>>(),
             vec![
-                IndicatorKind::Rsi,
-                IndicatorKind::Macd,
-                IndicatorKind::Stochastic,
-                IndicatorKind::Atr,
+                IndicatorKind::VolumeProfile,
+                IndicatorKind::SessionVolumeProfile,
+                IndicatorKind::Volume,
             ]
         );
         assert_eq!(filter_indicator_specs("").len(), INDICATOR_SPECS.len());
@@ -1143,21 +990,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![IndicatorKind::Sma, IndicatorKind::Ema]
         );
+        assert_eq!(filter_indicator_specs("rsi").len(), 0);
     }
 
     #[test]
     fn indicator_search_ignores_case_spacing_and_punctuation() {
-        let label = indicator_search_key("Order book on chart (DOM)");
+        let label = indicator_search_key("Volume Profile (Visible Range)");
         for query in [
-            "Orderbook",
-            "order book",
-            "ORDER-BOOK",
-            "book on chart",
-            "(dom)",
+            "Volumeprofile",
+            "volume profile",
+            "VOLUME-PROFILE",
+            "(visible",
         ] {
             assert!(
                 label.contains(&indicator_search_key(query)),
-                "{query:?} finds the order book"
+                "{query:?} finds the volume profile"
             );
         }
         assert!(!label.contains(&indicator_search_key("heatmap")));
@@ -1226,7 +1073,6 @@ mod tests {
             indicator_favorites: IndicatorFavorites::default(),
             order_template: NonZeroU64::new(0x2a),
             shortcut_overrides: ShortcutOverrides::default(),
-            theme_preset: ThemePreset::Normal,
             theme_mode: ThemeMode::Light,
         }
     }
@@ -1257,7 +1103,6 @@ mod tests {
         let initial_theme = AerisTheme::initial();
         let hidden = ChartChromePreferences {
             order_template: None,
-            theme_preset: initial_theme.preset,
             theme_mode: initial_theme.mode,
             ..hidden_chrome_preferences()
         };
@@ -1339,7 +1184,7 @@ mod tests {
     #[test]
     fn indicator_favorites_round_trip_by_identifier_and_skip_unknown_ones() {
         let mut favorites = IndicatorFavorites::default();
-        favorites.toggle("mfi");
+        favorites.toggle("volume");
         favorites.toggle("sma");
         favorites.toggle("order_flow.big_trades");
         let state = ChartChromePreferences {
@@ -1348,20 +1193,20 @@ mod tests {
         }
         .to_workspace_chrome();
         assert_eq!(
-            state.indicator_favorites, "order_flow.big_trades,sma,mfi",
-            "the menu's order: order flow, the chart indicators, then the built-ins"
+            state.indicator_favorites, "volume,sma",
+            "the menu's order, with retired identifiers dropped"
         );
         assert_eq!(
             ChartChromePreferences::from_workspace_chrome(Some(&state)).indicator_favorites,
-            favorites
+            IndicatorFavorites::parse("sma,volume")
         );
-        let restored = IndicatorFavorites::parse(" rsi , retired,rsi");
-        assert!(restored.contains("rsi"));
+        let restored = IndicatorFavorites::parse(" rsi , retired,ema");
+        assert!(!restored.contains("rsi"));
         assert!(!restored.contains("retired"));
-        assert_eq!(restored.encode(), "rsi");
+        assert_eq!(restored.encode(), "ema");
         favorites.toggle("sma");
         assert!(!favorites.contains("sma"));
-        assert!(favorites.contains("mfi"));
+        assert!(favorites.contains("volume"));
     }
 
     #[test]
@@ -1426,7 +1271,6 @@ mod tests {
                 indicator_favorites: String::new(),
                 order_template: "user-2a".to_string(),
                 shortcut_overrides: Vec::new(),
-                theme_preset: "normal".to_string(),
                 theme_mode: "light".to_string(),
             },
             "the document form keeps the legacy identifiers"
@@ -1477,25 +1321,20 @@ mod tests {
 
     #[test]
     fn theme_preference_round_trips_and_unknown_identifiers_fall_back_to_initial() {
-        for preset in ThemePreset::ALL {
-            for mode in [ThemeMode::Light, ThemeMode::Dark] {
-                let preferences = ChartChromePreferences {
-                    theme_preset: preset,
-                    theme_mode: mode,
-                    ..ChartChromePreferences::default()
-                };
-                let restored = ChartChromePreferences::from_workspace_chrome(Some(
-                    &preferences.to_workspace_chrome(),
-                ));
-                assert_eq!(restored.theme_preset, preset);
-                assert_eq!(restored.theme_mode, mode);
-                assert_eq!(restored.theme(), AerisTheme::resolve(preset, mode));
-            }
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let preferences = ChartChromePreferences {
+                theme_mode: mode,
+                ..ChartChromePreferences::default()
+            };
+            let restored = ChartChromePreferences::from_workspace_chrome(Some(
+                &preferences.to_workspace_chrome(),
+            ));
+            assert_eq!(restored.theme_mode, mode);
+            assert_eq!(restored.theme(), AerisTheme::for_mode(mode));
         }
         let initial = AerisTheme::initial();
-        for (preset, mode) in [("", ""), ("unknown", "sepia")] {
+        for mode in ["", "sepia"] {
             let mut state = ChartChromePreferences::default().to_workspace_chrome();
-            state.theme_preset = preset.to_string();
             state.theme_mode = mode.to_string();
             let restored = ChartChromePreferences::from_workspace_chrome(Some(&state));
             assert_eq!(restored.theme(), initial);

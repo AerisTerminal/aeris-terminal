@@ -38,6 +38,8 @@
   font-display: swap;
 }
 
+/* Native typography. The spec leaves typography to the app: the bundled Inter and Manrope
+   faces are the app's own fonts and sit outside the Theme System tokens. */
 :root {
   --font-sans: "Inter", sans-serif;
   --font-numeric: "Manrope", sans-serif;
@@ -47,225 +49,101 @@
   --font-feature-tabular-numerals: "tnum";
 }
 
+/* ======================================================================
+   AERIS DESIGN SYSTEM: PLATFORM CSS (native desktop app only)
+   Follows platform-CSS.md. Do not use this file on the website: use the Website CSS.
+   Contents: tokens, base rules, buttons, and the order book and footprint style, which every
+   order book (component and indicator) and every footprint chart in the app uses.
+   ====================================================================== */
+
 :root {
   /* Surfaces */
-  --surface: #ffffff;
-  --surface-secondary: #f7f7f7;
+  --surface-primary: #ffffff;
+  --surface-secondary: #f0f2f4;
+  --surface-control: #f5f6f7;
   --surface-backdrop: #e5e5e5;
 
   /* Borders */
-  --border: #cecece;
-  --border-secondary: #cecece;
-  --border-subtle: #eeeeee;
   --border-width: 1px;
+  --border-primary: #e5e6e8;
+  --border-primary-hover: #cfd3d6;
+  --border-secondary: #e4e7e9;
+  --border-secondary-hover: #c4c9cc;
+  --border-divider: #dddddd;
+  --border-divider-hover: #c4c9cc;
+  --border-divider-strong: #cfd3d6;
 
   /* Text */
-  --text-default: #0a0a0a;
-  --text-secondary: #717171;
-  --text-muted: #c2c2c2;
-  --text-positive: #0b9981;
+  --text-primary: #262521;
+  --text-secondary: #707776;
+  --text-tertiary: #999999;
+  --text-dim: #8d9092;
+  --text-default: #262521;
+  --text-inverse: #ffffff;
+  --text-positive: #1f8a5e;
   --text-negative: #f23645;
   --text-danger: var(--danger);
   --text-warning: #ff6900;
 
-  /* Interaction states — hover / selected fill, pressed fill, disabled fill. */
-  --hover-bg: #ececec;
-  --active-bg: #e1e1e1;
-  --hover-bg-secondary: #e7e7e7;
-  --active-bg-secondary: #dcdcdc;
-  --disabled-bg: #f3f3f3;
+  /* Interaction fills */
+  --hover-bg: #f2f2f2;
+  --active-bg: #ebebeb;
+  --hover-bg-subtle: color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary));
+  --hover-bg-secondary: #ededed;
+  --active-bg-secondary: #e6e6e6;
+  --disabled-bg: #f7f7f7;
 
-  /* Status — gains / losses, success / failure. Shared with the main platform. */
-  --positive: #089981;
-  --positive-subtle: #dcf5f0;
-  --negative: #f7525f;
-  --negative-subtle: #ffe2e2;
-  --warning: #ff6900;
-  --warning-subtle: #ffedd4;
-  --indigo: #615fff;
-  --indigo-subtle: #e0e7ff;
-  --purple: #ad46ff;
-  --purple-subtle: #f3e8ff;
+  /* Accent and focus */
+  --accent: #0066ff;
+  --accent-hover: color-mix(in srgb, var(--accent) 80%, transparent);
+  --accent-active: #0050b2;
+  --accent-disabled: color-mix(in srgb, var(--accent) 30%, var(--surface-primary));
+  --accent-disabled-foreground: color-mix(in srgb, var(--accent) 65%, var(--surface-primary));
+  --accent-subtle: color-mix(in srgb, var(--accent) 12%, var(--surface-primary));
+  --ring-primary: var(--accent);
 
-  /* Actions */
-  --primary: #006EDD;
-  --primary-hover: color-mix(in srgb, var(--primary) 80%, transparent);
-  --primary-active: #0050b2;
-  --primary-disabled: color-mix(in srgb, var(--primary) 30%, var(--surface));
-  --primary-disabled-foreground: color-mix(in srgb, var(--primary) 65%, var(--surface));
-  --primary-subtle: color-mix(in srgb, var(--primary) 12%, var(--surface));
-  --primary-foreground: #ffffff;
+  /* Danger and warning */
   --danger: #f7525f;
   --danger-hover: #e5404d;
   --danger-disabled: #ffc9c9;
   --danger-disabled-foreground: #ffa2a2;
   --danger-ring: #ffc9c9;
   --danger-foreground: #ffffff;
+  --warning: #ff6900;
   --warning-hover: #e05c00;
   --warning-foreground: #ffffff;
+  --warning-subtle: #ffedd4;
 
-  /* Buttons — neutral default button */
+  /* Inverse button and pricing */
+  --button-inverse-bg: #0b110d;
+  --button-inverse-text: #ffffff;
+  --button-inverse-hover: #252d2b;
+  --text-plan-free: #6b6b68;
+  --text-plan-plus: #1f6fc1;
+  --text-plan-pro: #9a6200;
+  --text-plan-ultra: #7a3fc4;
+  --text-plan-price-free: #007d54;
+
+  /* Positive and negative */
+  --positive: #55b891;
+  --positive-subtle: #e5f8ef;
+  --negative: #b95d6f;
+  --negative-subtle: #f6e3e7;
+
+  /* Accent palette */
+  --indigo: #615fff;
+  --indigo-subtle: #e0e7ff;
+  --purple: #ad46ff;
+  --purple-subtle: #f3e8ff;
+
+  /* Native neutral fill */
   --button-fill: #161616;
   --button-fill-hover: #2e2e2e;
   --button-fill-active: #454545;
   --button-fill-foreground: #eeeeee;
-  --button-fill-subtle: #ececec;
+  --button-fill-subtle: #f2f2f2;
 
-  /* Trade — dedicated buy / sell buttons. Hover and press darken the fill; no shadows. */
-  --buy: var(--primary);
-  --buy-hover: var(--primary-hover);
-  --buy-active: var(--primary-active);
-  --buy-disabled: var(--primary-disabled);
-  --buy-disabled-foreground: var(--primary-disabled-foreground);
-  --buy-foreground: var(--primary-foreground);
-  --sell: #f7525f;
-  --sell-hover: #e5404d;
-  --sell-active: #c9303c;
-  --sell-disabled: #ffc9c9;
-  --sell-disabled-foreground: #ffa2a2;
-  --sell-foreground: #ffffff;
-  /* Tinted buy / sell for resting order types (limit, stop). */
-  --buy-subtle: color-mix(in srgb, var(--buy) 12%, var(--surface));
-  --buy-subtle-hover: color-mix(in srgb, var(--buy) 20%, var(--surface));
-  --buy-subtle-active: color-mix(in srgb, var(--buy) 28%, var(--surface));
-  --buy-subtle-foreground: color-mix(in srgb, var(--buy) 70%, #000000);
-  --sell-subtle: color-mix(in srgb, var(--sell) 12%, var(--surface));
-  --sell-subtle-hover: color-mix(in srgb, var(--sell) 20%, var(--surface));
-  --sell-subtle-active: color-mix(in srgb, var(--sell) 28%, var(--surface));
-  --sell-subtle-foreground: color-mix(in srgb, var(--sell) 70%, #000000);
-
-  /* Order book — depth-bar fills, the price text beside them, and the text drawn on top of a fill. */
-  --book-bid-fill: color-mix(in srgb, var(--primary) 40%, var(--surface));
-  --book-bid-text: var(--primary);
-  --book-ask-fill: color-mix(in srgb, #ff2f5e 40%, var(--surface));
-  --book-ask-text: color-mix(in srgb, #ff2f5e 75%, #000000);
-  --book-fill-text: #000000;
-
-  /* Focus */
-  --ring-primary: var(--primary);
-
-  /* Radius */
-  --radius-small: 4px;
-  --radius-default: 6px;
-  --radius-large: 999px;
-
-  /* Chart */
-  --bullish: #0b9981;
-  --bearish: #f23645;
-  /* Big-trade bubble fills; the bubble outline uses bullish / bearish. */
-  --buy-bubble: color-mix(in srgb, #0b9981 35%, transparent);
-  --sell-bubble: color-mix(in srgb, #f23645 35%, transparent);
-}
-
-.dark {
-  /* Surfaces */
-  --surface: #000000;
-  --surface-secondary: #232324;
-  --surface-backdrop: #262626;
-
-  /* Borders */
-  --border: #3c3c3c;
-  --border-secondary: #404040;
-  --border-subtle: #121212;
-  --border-width: 1px;
-
-  /* Text */
-  --text-default: #c1c1c1;
-  --text-secondary: #898989;
-  --text-muted: #575757;
-  --text-positive: #0b9981;
-  --text-negative: #f23645;
-  --text-danger: #ffa2a2;
-  --text-warning: #ffb86a;
-
-  /* Interaction states */
-  --hover-bg: #1e1e1e;
-  --active-bg: #252525;
-  --hover-bg-secondary: #3d3d3e;
-  --active-bg-secondary: #434344;
-  --disabled-bg: #0d0d0d;
-
-  /* Status — gains / losses, success / failure. Shared with the main platform. */
-  --positive: #089981;
-  --positive-subtle: #193c37;
-  --negative: #f7525f;
-  --negative-subtle: #532b2e;
-  --warning: #ff6900;
-  --warning-subtle: #7e2a0c;
-  --indigo: #615fff;
-  --indigo-subtle: #312c85;
-  --purple: #ad46ff;
-  --purple-subtle: #59168b;
-
-  /* Actions */
-  --primary: #006EDD;
-  --primary-hover: color-mix(in srgb, var(--primary) 80%, transparent);
-  --primary-active: #0050b2;
-  --primary-disabled: color-mix(in srgb, var(--primary) 35%, var(--surface));
-  --primary-disabled-foreground: color-mix(in srgb, var(--primary) 65%, white);
-  --primary-subtle: color-mix(in srgb, var(--primary) 22%, var(--surface));
-  --primary-foreground: #ffffff;
-  --danger: #f7525f;
-  --danger-hover: #f96a75;
-  --danger-disabled: #6b3135;
-  --danger-disabled-foreground: #d0646c;
-  --danger-ring: #c10007;
-  --danger-foreground: #ffffff;
-  --warning-hover: #ff7b1f;
-  --warning-foreground: #ffffff;
-
-  /* Buttons — neutral default button */
-  --button-fill: #d5d5d5;
-  --button-fill-hover: #bfbfbf;
-  --button-fill-active: #aaaaaa;
-  --button-fill-foreground: #282828;
-  --button-fill-subtle: #141414;
-
-  /* Trade — dedicated buy / sell buttons. Hover and press brighten the fill; no shadows. */
-  --buy: var(--primary);
-  --buy-hover: var(--primary-hover);
-  --buy-active: var(--primary-active);
-  --buy-disabled: var(--primary-disabled);
-  --buy-disabled-foreground: var(--primary-disabled-foreground);
-  --buy-foreground: var(--primary-foreground);
-  --sell: #f7525f;
-  --sell-hover: #f96a75;
-  --sell-active: #fb838c;
-  --sell-disabled: #6b3135;
-  --sell-disabled-foreground: #ae8e90;
-  --sell-foreground: #ffffff;
-  /* Tinted buy / sell for resting order types (limit, stop). */
-  --buy-subtle: color-mix(in srgb, var(--buy) 18%, var(--surface));
-  --buy-subtle-hover: color-mix(in srgb, var(--buy) 26%, var(--surface));
-  --buy-subtle-active: color-mix(in srgb, var(--buy) 34%, var(--surface));
-  --buy-subtle-foreground: color-mix(in srgb, var(--buy) 70%, #ffffff);
-  --sell-subtle: color-mix(in srgb, var(--sell) 18%, var(--surface));
-  --sell-subtle-hover: color-mix(in srgb, var(--sell) 26%, var(--surface));
-  --sell-subtle-active: color-mix(in srgb, var(--sell) 34%, var(--surface));
-  --sell-subtle-foreground: color-mix(in srgb, var(--sell) 70%, #ffffff);
-
-  /* Order book — depth-bar fills, the price text beside them, and the text drawn on top of a fill. */
-  --book-bid-fill: color-mix(in srgb, var(--primary) 35%, var(--surface));
-  --book-bid-text: color-mix(in srgb, var(--primary) 80%, #ffffff);
-  --book-ask-fill: color-mix(in srgb, #ff2f5e 35%, var(--surface));
-  --book-ask-text: color-mix(in srgb, #ff2f5e 85%, #ffffff);
-  --book-fill-text: #ffffff;
-
-  /* Focus */
-  --ring-primary: var(--primary);
-
-  /* Chart */
-  --bullish: #0b9981;
-  --bearish: #f23645;
-  /* Big-trade bubble fills; the bubble outline uses bullish / bearish. */
-  --buy-bubble: color-mix(in srgb, #0b9981 35%, transparent);
-  --sell-bubble: color-mix(in srgb, #f23645 35%, transparent);
-}
-
-/* Color choices — the color picker swatches, the default a new color starts with, and the
-   session-plan chart level. A user's choice is stored as its value, so these are declared once
-   here and dark mode and every preset inherit them unchanged. */
-:root {
+  /* Color choices */
   --swatch-gray: #6b7280;
   --swatch-blue: #335cff;
   --swatch-orange: #ff7a45;
@@ -276,386 +154,210 @@
   --swatch-sky: #45b8f2;
   --swatch-default: var(--swatch-blue);
   --session-plan-level: #f5a623;
-}
-
-/* Theme presets — each preset overrides every color token for light and, with .dark, dark mode. */
-
-[data-theme="normal"] {
-  /* Surfaces */
-  --surface: #ffffff;
-  --surface-secondary: #f5f6f8;
-  --surface-backdrop: #e5e5e5;
-
-  /* Borders */
-  --border: #d9d9d9;
-  --border-secondary: #d9d9d9;
-  --border-subtle: #f0f0f0;
-  --border-width: 1px;
-
-  /* Text */
-  --text-default: #0a0a0a;
-  --text-secondary: #717171;
-  --text-muted: #c2c2c2;
-  --text-positive: #0b9981;
-  --text-negative: #f23645;
-  --text-danger: var(--danger);
-  --text-warning: #ff6900;
-
-  /* Interaction states — hover / selected fill, pressed fill, disabled fill. */
-  --hover-bg: #f2f2f2;
-  --active-bg: #ebebeb;
-  --hover-bg-secondary: #ededed;
-  --active-bg-secondary: #e6e6e6;
-  --disabled-bg: #f7f7f7;
-
-  /* Status — gains / losses, success / failure. Shared with the main platform. */
-  --positive: #089981;
-  --positive-subtle: #dcf5f0;
-  --negative: #f7525f;
-  --negative-subtle: #ffe2e2;
-  --warning: #ff6900;
-  --warning-subtle: #ffedd4;
-  --indigo: #615fff;
-  --indigo-subtle: #e0e7ff;
-  --purple: #ad46ff;
-  --purple-subtle: #f3e8ff;
-
-  /* Actions */
-  --primary: #006EDD;
-  --primary-hover: color-mix(in srgb, var(--primary) 80%, transparent);
-  --primary-active: #0050b2;
-  --primary-disabled: color-mix(in srgb, var(--primary) 30%, var(--surface));
-  --primary-disabled-foreground: color-mix(in srgb, var(--primary) 65%, var(--surface));
-  --primary-subtle: color-mix(in srgb, var(--primary) 12%, var(--surface));
-  --primary-foreground: #ffffff;
-  --danger: #f7525f;
-  --danger-hover: #e5404d;
-  --danger-disabled: #ffc9c9;
-  --danger-disabled-foreground: #ffa2a2;
-  --danger-ring: #ffc9c9;
-  --danger-foreground: #ffffff;
-  --warning-hover: #e05c00;
-  --warning-foreground: #ffffff;
-
-  /* Buttons — neutral default button */
-  --button-fill: #161616;
-  --button-fill-hover: #2e2e2e;
-  --button-fill-active: #454545;
-  --button-fill-foreground: #eeeeee;
-  --button-fill-subtle: #f2f2f2;
-
-  /* Trade — dedicated buy / sell buttons. Hover and press darken the fill; no shadows. */
-  --buy: var(--primary);
-  --buy-hover: var(--primary-hover);
-  --buy-active: var(--primary-active);
-  --buy-disabled: var(--primary-disabled);
-  --buy-disabled-foreground: var(--primary-disabled-foreground);
-  --buy-foreground: var(--primary-foreground);
-  --sell: #f7525f;
-  --sell-hover: #e5404d;
-  --sell-active: #c9303c;
-  --sell-disabled: #ffc9c9;
-  --sell-disabled-foreground: #ffa2a2;
-  --sell-foreground: #ffffff;
-  /* Tinted buy / sell for resting order types (limit, stop). */
-  --buy-subtle: color-mix(in srgb, var(--buy) 12%, var(--surface));
-  --buy-subtle-hover: color-mix(in srgb, var(--buy) 20%, var(--surface));
-  --buy-subtle-active: color-mix(in srgb, var(--buy) 28%, var(--surface));
-  --buy-subtle-foreground: color-mix(in srgb, var(--buy) 70%, #000000);
-  --sell-subtle: color-mix(in srgb, var(--sell) 12%, var(--surface));
-  --sell-subtle-hover: color-mix(in srgb, var(--sell) 20%, var(--surface));
-  --sell-subtle-active: color-mix(in srgb, var(--sell) 28%, var(--surface));
-  --sell-subtle-foreground: color-mix(in srgb, var(--sell) 70%, #000000);
-
-  /* Order book — depth-bar fills, the price text beside them, and the text drawn on top of a fill. */
-  --book-bid-fill: color-mix(in srgb, var(--primary) 40%, var(--surface));
-  --book-bid-text: var(--primary);
-  --book-ask-fill: color-mix(in srgb, #ff2f5e 40%, var(--surface));
-  --book-ask-text: color-mix(in srgb, #ff2f5e 75%, #000000);
-  --book-fill-text: #000000;
-
-  /* Focus */
-  --ring-primary: var(--primary);
 
   /* Radius */
-  --radius-small: 4px;
-  --radius-default: 6px;
-  --radius-large: 999px;
+  --radius-xs: 1px;
+  --radius-sm: 2px;
+  --radius-df: 3px;
+  --radius-lg: 4px;
+  --radius-xl: 6px;
+  --radius-2xl: 10px;
+  --radius-full: 9999px;
+  --radius-circle: 50%;
 
-  /* Chart */
-  --bullish: #0b9981;
-  --bearish: #f23645;
-  /* Big-trade bubble fills; the bubble outline uses bullish / bearish. */
-  --buy-bubble: color-mix(in srgb, #0b9981 35%, transparent);
-  --sell-bubble: color-mix(in srgb, #f23645 35%, transparent);
 }
 
-[data-theme="normal"].dark {
+.dark {
   /* Surfaces */
-  --surface: #0a0a0a;
-  --surface-secondary: #292929;
+  --surface-primary: #000000;
+  --surface-secondary: #0c0c0c;
+  --surface-control: #191917;
   --surface-backdrop: #262626;
 
   /* Borders */
-  --border: #404040;
-  --border-secondary: #4c4c4c;
-  --border-subtle: #1b1b1b;
-  --border-width: 1px;
+  --border-primary: #333333;
+  --border-primary-hover: #444444;
+  --border-secondary: #555555;
+  --border-secondary-hover: #888888;
+  --border-divider: #222222;
+  --border-divider-hover: #333333;
+  --border-divider-strong: #444444;
 
   /* Text */
+  --text-primary: #eeeeee;
+  --text-secondary: #aaaaaa;
+  --text-tertiary: #777777;
+  --text-dim: #777777;
   --text-default: #c1c1c1;
-  --text-secondary: #8e8e8e;
-  --text-muted: #5e5e5e;
-  --text-positive: #0b9981;
-  --text-negative: #f23645;
+  --text-positive: #3cc981;
   --text-danger: #ffa2a2;
   --text-warning: #ffb86a;
 
-  /* Interaction states */
+  /* Interaction fills */
   --hover-bg: #272727;
   --active-bg: #2e2e2e;
   --hover-bg-secondary: #424242;
   --active-bg-secondary: #484848;
   --disabled-bg: #161616;
 
-  /* Status — gains / losses, success / failure. Shared with the main platform. */
-  --positive: #089981;
-  --positive-subtle: #193c37;
-  --negative: #f7525f;
-  --negative-subtle: #532b2e;
-  --warning: #ff6900;
-  --warning-subtle: #7e2a0c;
-  --indigo: #615fff;
-  --indigo-subtle: #312c85;
-  --purple: #ad46ff;
-  --purple-subtle: #59168b;
+  /* Accent and focus */
+  --accent-disabled: color-mix(in srgb, var(--accent) 35%, var(--surface-primary));
+  --accent-disabled-foreground: color-mix(in srgb, var(--accent) 65%, white);
+  --accent-subtle: color-mix(in srgb, var(--accent) 22%, var(--surface-primary));
 
-  /* Actions */
-  --primary: #006EDD;
-  --primary-hover: color-mix(in srgb, var(--primary) 80%, transparent);
-  --primary-active: #0050b2;
-  --primary-disabled: color-mix(in srgb, var(--primary) 35%, var(--surface));
-  --primary-disabled-foreground: color-mix(in srgb, var(--primary) 65%, white);
-  --primary-subtle: color-mix(in srgb, var(--primary) 22%, var(--surface));
-  --primary-foreground: #ffffff;
-  --danger: #f7525f;
+  /* Danger and warning */
   --danger-hover: #f96a75;
   --danger-disabled: #6b3135;
   --danger-disabled-foreground: #d0646c;
   --danger-ring: #c10007;
-  --danger-foreground: #ffffff;
   --warning-hover: #ff7b1f;
-  --warning-foreground: #ffffff;
+  --warning-subtle: #7e2a0c;
 
-  /* Buttons — neutral default button */
+  /* Inverse button and pricing */
+  --button-inverse-bg: #ffffff;
+  --button-inverse-text: #000000;
+  --button-inverse-hover: #eeeeee;
+  --text-plan-free: #858582;
+  --text-plan-plus: #68a5df;
+  --text-plan-pro: #d4a65a;
+  --text-plan-ultra: #b48ae6;
+  --text-plan-price-free: #00c987;
+
+  /* Positive and negative */
+  --positive-subtle: #142a21;
+  --negative-subtle: #2e171c;
+
+  /* Accent palette */
+  --indigo-subtle: #312c85;
+  --purple-subtle: #59168b;
+
+  /* Native neutral fill */
   --button-fill: #d6d6d6;
   --button-fill-hover: #c2c2c2;
   --button-fill-active: #adadad;
   --button-fill-foreground: #282828;
   --button-fill-subtle: #1d1d1d;
-
-  /* Trade — dedicated buy / sell buttons. Hover and press brighten the fill; no shadows. */
-  --buy: var(--primary);
-  --buy-hover: var(--primary-hover);
-  --buy-active: var(--primary-active);
-  --buy-disabled: var(--primary-disabled);
-  --buy-disabled-foreground: var(--primary-disabled-foreground);
-  --buy-foreground: var(--primary-foreground);
-  --sell: #f7525f;
-  --sell-hover: #f96a75;
-  --sell-active: #fb838c;
-  --sell-disabled: #6b3135;
-  --sell-disabled-foreground: #ae8e90;
-  --sell-foreground: #ffffff;
-  /* Tinted buy / sell for resting order types (limit, stop). */
-  --buy-subtle: color-mix(in srgb, var(--buy) 18%, var(--surface));
-  --buy-subtle-hover: color-mix(in srgb, var(--buy) 26%, var(--surface));
-  --buy-subtle-active: color-mix(in srgb, var(--buy) 34%, var(--surface));
-  --buy-subtle-foreground: color-mix(in srgb, var(--buy) 70%, #ffffff);
-  --sell-subtle: color-mix(in srgb, var(--sell) 18%, var(--surface));
-  --sell-subtle-hover: color-mix(in srgb, var(--sell) 26%, var(--surface));
-  --sell-subtle-active: color-mix(in srgb, var(--sell) 34%, var(--surface));
-  --sell-subtle-foreground: color-mix(in srgb, var(--sell) 70%, #ffffff);
-
-  /* Order book — depth-bar fills, the price text beside them, and the text drawn on top of a fill. */
-  --book-bid-fill: color-mix(in srgb, var(--primary) 35%, var(--surface));
-  --book-bid-text: color-mix(in srgb, var(--primary) 80%, #ffffff);
-  --book-ask-fill: color-mix(in srgb, #ff2f5e 35%, var(--surface));
-  --book-ask-text: color-mix(in srgb, #ff2f5e 85%, #ffffff);
-  --book-fill-text: #ffffff;
-
-  /* Focus */
-  --ring-primary: var(--primary);
-
-  /* Chart */
-  --bullish: #0b9981;
-  --bearish: #f23645;
-  /* Big-trade bubble fills; the bubble outline uses bullish / bearish. */
-  --buy-bubble: color-mix(in srgb, #0b9981 35%, transparent);
-  --sell-bubble: color-mix(in srgb, #f23645 35%, transparent);
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
-}
-
-html,
+/* Base rules */
+*, ::before, ::after { box-sizing: border-box; }
 body {
-  background: var(--surface);
+  background: var(--surface-primary);
   color: var(--text-default);
   font-family: var(--font-sans);
-  font-synthesis: none;
-  font-variant-ligatures: common-ligatures;
   font-weight: var(--font-weight-normal);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
 }
-
-.platform-text-emphasis {
-  font-weight: var(--font-weight-emphasis);
-}
-
-.platform-text-strong {
-  font-weight: var(--font-weight-strong);
-}
-
-.platform-numeric-changing {
-  font-family: var(--font-numeric);
-  font-feature-settings: var(--font-feature-tabular-numerals) 1;
-  font-variant-numeric: tabular-nums;
-}
-
-button,
-input,
-select,
-textarea {
-  color: inherit;
-  font: inherit;
-}
-
-button,
-[role="button"] {
-  cursor: pointer;
-}
-
-:focus-visible {
-  outline: 1px solid var(--ring-primary);
-  outline-offset: -1px;
-}
-
-::selection {
-  background: color-mix(in srgb, var(--primary) 30%, transparent);
-}
-
-.button-primary,
-.button-outline,
-.button-ghost {
-  border-radius: var(--radius-default);
-  transition: background-color 150ms ease, color 150ms ease;
-}
-
-.button-primary {
-  border: 1px solid transparent;
-  background: var(--button-fill);
-  color: var(--button-fill-foreground);
-}
-
-.button-primary:hover:not(:disabled):not([aria-disabled="true"]) {
-  background: var(--button-fill-hover);
-}
-
-.button-primary:active:not(:disabled):not([aria-disabled="true"]) {
-  background: var(--button-fill-active);
-}
-
-.button-outline {
-  border: 1px solid var(--border-secondary);
-  background: var(--surface-secondary);
-  color: var(--text-default);
-}
-
-.button-outline:hover:not(:disabled):not([aria-disabled="true"]) {
-  background: var(--hover-bg-secondary);
-}
-
-.button-outline[aria-expanded="true"] {
-  background: var(--active-bg-secondary);
-}
-
-.button-ghost {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
-}
-
-.button-ghost:hover:not(:disabled):not([aria-disabled="true"]) {
-  background: var(--hover-bg);
-  color: var(--text-default);
-}
-
-.button-ghost[aria-expanded="true"] {
-  background: var(--active-bg);
-  color: var(--text-default);
-}
-
-button:disabled,
-[role="button"][aria-disabled="true"] {
-  color: var(--text-muted);
-  cursor: not-allowed;
-}
-
-.button-primary:disabled,
-.button-primary[aria-disabled="true"] {
-  background: var(--disabled-bg);
-  color: var(--text-muted);
-}
-
-input,
-select,
-textarea {
-  border: 1px solid var(--border-secondary);
-  border-radius: var(--radius-default);
-  background: var(--surface-secondary);
-  color: var(--text-default);
-}
-
-input::placeholder,
-textarea::placeholder {
-  color: var(--text-secondary);
-}
-
-input:focus-visible,
-select:focus-visible,
-textarea:focus-visible {
-  outline-color: var(--ring-primary);
-}
-
-* {
-  scrollbar-color: var(--text-secondary) var(--surface);
-  scrollbar-width: thin;
-}
-
-*::-webkit-scrollbar {
-  height: 8px;
-  width: 8px;
-}
-
-*::-webkit-scrollbar-track {
-  background: var(--surface);
-}
-
-*::-webkit-scrollbar-thumb {
-  border: 2px solid var(--surface);
-  border-radius: var(--radius-large);
-  background: var(--text-secondary);
-}
-
+:focus-visible { outline: var(--border-width) solid var(--ring-primary); outline-offset: calc(var(--border-width) * -1); }
+[aria-invalid="true"] { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-ring); }
+[aria-invalid="true"]:focus-visible { outline: none; }
+::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surface-primary); }
 @media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    scroll-behavior: auto !important;
-    transition-duration: 0.01ms !important;
-  }
+  *, ::before, ::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
+
+/* Buttons: six variants (default, secondary, inverse, accent, danger, ghost) and sizes. */
+.button {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-df);
+  font-size: 14px;
+  font-weight: var(--font-weight-normal);
+  line-height: 16px;
+  white-space: nowrap;
+  user-select: none;
+  cursor: pointer;
+  transition: color 150ms, background-color 150ms, border-color 150ms;
+}
+.button svg { flex-shrink: 0; width: 14px; height: 14px; pointer-events: none; }
+.button:focus-visible { border-color: var(--ring-primary); outline: none; }
+.button:disabled {
+  pointer-events: none;
+  border-color: transparent;
+  background: var(--disabled-bg);
+  color: var(--text-tertiary);
+}
+
+/* Sizes: sm 24px / 8px / 12px, default 28px / 10px / 14px, lg 32px / 12px / 14px, icon squares. */
+.button-sm { gap: 4px; height: 24px; padding: 0 8px; font-size: 12px; line-height: 14px; }
+.button-lg { height: 32px; padding: 0 12px; }
+.button-lg svg { width: 16px; height: 16px; }
+.button-icon-sm, .button-icon, .button-icon-lg { padding: 0; }
+.button-icon-sm { width: 24px; height: 24px; }
+.button-icon { width: 28px; height: 28px; }
+.button-icon-lg { width: 32px; height: 32px; }
+
+.button-default { border-color: var(--border-primary); background: var(--surface-primary); color: var(--text-primary); }
+.button-default:hover, .button-default:active, .button-default[aria-expanded="true"] { border-color: var(--border-primary-hover); background: var(--hover-bg-subtle); }
+
+.button-secondary { border-color: var(--border-secondary); background: var(--surface-secondary); color: var(--text-primary); }
+.button-secondary:hover, .button-secondary:active, .button-secondary[aria-expanded="true"] { border-color: var(--border-secondary-hover); }
+
+.button-inverse { border-color: var(--button-inverse-bg); background: var(--button-inverse-bg); color: var(--button-inverse-text); }
+.button-inverse:hover, .button-inverse:active { border-color: var(--text-primary); background: transparent; color: var(--text-primary); }
+
+.button-accent { background: var(--accent); color: var(--text-inverse); }
+.button-accent:hover { background: var(--accent-hover); }
+.button-accent:active { background: var(--accent-active); }
+.button-accent:disabled { background: var(--accent-disabled); color: var(--accent-disabled-foreground); }
+
+.button-danger { background: var(--danger); color: var(--danger-foreground); }
+.button-danger:hover, .button-danger:active { background: var(--danger-hover); }
+.button-danger:disabled { background: var(--danger-disabled); color: var(--danger-disabled-foreground); }
+
+.button-ghost { background: transparent; color: var(--text-primary); }
+.button-ghost:hover { background: var(--hover-bg); }
+.button-ghost:active, .button-ghost[aria-expanded="true"] { background: var(--active-bg); }
+
+/* ORDER BOOK AND FOOTPRINT. Use for every order book (the order book component and the order book
+   indicator) and every footprint chart in the desktop app. Both share the bar rules below; only
+   sizing (row height, padding, font size, bar anchor) may differ. No order book or footprint tokens.
+   Markup:
+     .order-book > [data-book-side="ask" | "bid"] > row; each row holds .book-bar (the bar, width
+       from the running total), .book-price, .book-size and .book-total. Asks are listed bottom-up.
+     .footprint > row (one per price) > [data-book-side="ask"] (sell cell) + [data-book-side="bid"]
+       (buy cell); each cell holds .book-bar (width from its volume) and the volume number. */
+
+/* Shared bars: square corners, 1px border at full opacity, flat fill at 0.8 opacity on the fill only.
+   Bid / buy: --positive in both themes. Ask / sell: #ffacbf in light, --negative in dark. */
+:is(.order-book, .footprint) .book-bar { position: absolute; border: var(--border-width) solid; }
+:is(.order-book, .footprint) .book-bar::before { content: ""; position: absolute; inset: 0; opacity: 0.8; }
+:is(.order-book, .footprint) [data-book-side="bid"] .book-bar { border-color: var(--positive); }
+:is(.order-book, .footprint) [data-book-side="bid"] .book-bar::before { background: var(--positive); }
+:is(.order-book, .footprint) [data-book-side="ask"] .book-bar { border-color: #ffacbf; }
+:is(.order-book, .footprint) [data-book-side="ask"] .book-bar::before { background: #ffacbf; }
+.dark :is(.order-book, .footprint) [data-book-side="ask"] .book-bar { border-color: var(--negative); }
+.dark :is(.order-book, .footprint) [data-book-side="ask"] .book-bar::before { background: var(--negative); }
+
+/* Order book: sizing and text. Bars anchor on the right edge; 2px gap between bars. */
+.order-book [data-book-side] > * { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center; height: 24px; padding: 0 12px; font-variant-numeric: tabular-nums; }
+.order-book .book-price, .order-book .book-size, .order-book .book-total { position: relative; }
+.order-book .book-size, .order-book .book-total { text-align: right; }
+.order-book .book-bar { top: 1px; bottom: 1px; right: 0; transition: width 300ms; }
+.order-book .book-price { color: var(--text-secondary); }
+.order-book .book-size { color: var(--text-primary); }
+.order-book .book-total { color: var(--text-primary); opacity: 0.45; }
+.order-book .book-mid { color: var(--text-positive); }
+/* Buy / sell ratio under the book: subtle fills paired with their text tokens. */
+.book-ratio-bid { background: var(--positive-subtle); color: var(--text-positive); }
+.book-ratio-ask { background: var(--negative-subtle); color: var(--text-negative); }
+
+/* Footprint: sizing and text. Sell bars anchor on the centre line from the left cell, buy bars from
+   the right cell; 2px gap between rows and cells. Every number is --text-primary, no opacity. */
+.footprint { color: var(--text-primary); font-variant-numeric: tabular-nums; }
+.footprint > * { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; height: 20px; margin-bottom: 2px; }
+.footprint [data-book-side] { position: relative; display: flex; align-items: center; }
+.footprint [data-book-side] > :not(.book-bar) { position: relative; }
+.footprint [data-book-side="ask"] { justify-content: flex-end; padding-right: 4px; }
+.footprint [data-book-side="bid"] { padding-left: 4px; }
+.footprint .book-bar { top: 0; bottom: 0; }
+.footprint [data-book-side="ask"] .book-bar { right: 0; }
+.footprint [data-book-side="bid"] .book-bar { left: 0; }

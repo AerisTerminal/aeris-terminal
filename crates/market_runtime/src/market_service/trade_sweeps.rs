@@ -13,7 +13,6 @@
 //! stays authoritative in [`crate::RetainedMarketTrade`].
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 use num_traits::ToPrimitive;
 
@@ -65,13 +64,14 @@ fn classifier_trade(
 }
 
 /// Classifies the trailing [`SWEEP_CLASSIFICATION_WINDOW`] of the retained
-/// tape, reusing `scratch` to avoid per-trade heap allocations.
+/// tape, reusing `scratch` for the classifier view of the prints. The caller
+/// keeps its published list when the result is unchanged.
 pub(crate) fn classify_recent_trade_sweeps_with_scratch(
     recent_trades: &VecDeque<RetainedMarketTrade>,
     price_scale: u8,
     quantity_scale: u8,
     scratch: &mut Vec<SweepClassifierTrade>,
-) -> Arc<[MarketTradeSweep]> {
+) -> Vec<MarketTradeSweep> {
     scratch.clear();
     let start = recent_trades
         .len()
@@ -81,7 +81,7 @@ pub(crate) fn classify_recent_trade_sweeps_with_scratch(
             scratch.push(mapped);
         }
     }
-    classify_trade_sweeps(scratch).into()
+    classify_trade_sweeps(scratch)
 }
 
 #[cfg(test)]
@@ -89,13 +89,14 @@ pub(crate) fn classify_recent_trade_sweeps(
     recent_trades: &VecDeque<RetainedMarketTrade>,
     price_scale: u8,
     quantity_scale: u8,
-) -> Arc<[MarketTradeSweep]> {
+) -> std::sync::Arc<[MarketTradeSweep]> {
     classify_recent_trade_sweeps_with_scratch(
         recent_trades,
         price_scale,
         quantity_scale,
         &mut Vec::new(),
     )
+    .into()
 }
 
 /// The 90th percentile of the positive print volumes, so a sweep is a run that together outsizes
@@ -273,7 +274,7 @@ mod tests {
             ingestion_ordinal: ordinal,
             observed_unix_nanos: nanos,
             trading_day: None,
-            trade: Arc::new(aeris_market_data::MarketTrade {
+            trade: std::sync::Arc::new(aeris_market_data::MarketTrade {
                 metadata: aeris_market_data::EventMetadata {
                     provider_id: "provider".into(),
                     instrument_id: "instrument".into(),

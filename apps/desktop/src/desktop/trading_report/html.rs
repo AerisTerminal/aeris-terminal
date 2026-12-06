@@ -687,15 +687,15 @@ fn stylesheet(theme: &AerisTheme) -> Result<String, fmt::Error> {
     let border = format!(
         "{}px solid {}",
         theme.dimensions.border_width,
-        colors.border.css_hex()
+        colors.border_primary.css_hex()
     );
     let subtle = format!(
         "{}px solid {}",
         theme.dimensions.border_width,
-        colors.border_subtle.css_hex()
+        colors.border_divider.css_hex()
     );
-    let radius = RadiusToken::Default.logical_pixels();
-    let small_radius = RadiusToken::Default.logical_pixels();
+    let radius = RadiusToken::Xl.logical_pixels();
+    let small_radius = RadiusToken::Xl.logical_pixels();
     let faces = font_faces()?;
     Ok(format!(
         "{faces}:root {{ color-scheme: {scheme}; print-color-adjust: exact; -webkit-print-color-adjust: exact; }}
@@ -759,20 +759,20 @@ details.trades summary {{ cursor: pointer; font-weight: 700; margin-bottom: 8px;
 @media (max-width: 860px) {{ .headline {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} .stats, .charts, .breakdowns {{ grid-template-columns: minmax(0, 1fr); }} }}
 @media print {{ body {{ padding: 0; }} figure, .card, .breakdown {{ break-inside: avoid; }} }}
 ",
-        surface = colors.surface.css_hex(),
+        surface = colors.surface_primary.css_hex(),
         surface_secondary = colors.surface_secondary.css_hex(),
         text = colors.text_default.css_hex(),
         secondary = colors.text_secondary.css_hex(),
-        muted = colors.text_muted.css_hex(),
+        muted = colors.text_tertiary.css_hex(),
         gain = colors.text_positive.css_hex(),
         loss = colors.text_negative.css_hex(),
         warning_fill = colors.warning_subtle.css_hex(),
         warning_text = colors.text_warning.css_hex(),
-        border_color = colors.border.css_hex(),
-        border_subtle = colors.border_subtle.css_hex(),
+        border_color = colors.border_primary.css_hex(),
+        border_subtle = colors.border_divider.css_hex(),
         border_width = theme.dimensions.border_width,
-        primary = colors.primary.css_hex(),
-        primary_subtle = colors.primary_subtle.css_hex(),
+        primary = colors.accent.css_hex(),
+        primary_subtle = colors.accent_subtle.css_hex(),
         positive = colors.positive.css_hex(),
         negative = colors.negative.css_hex(),
         negative_subtle = colors.negative_subtle.css_hex(),
@@ -866,7 +866,7 @@ mod tests {
         ));
         assert!(html.contains("<dd>Etc/UTC (UTC+00:00)</dd>"));
         assert!(html.contains("color-scheme: dark"), "the requested theme");
-        assert!(html.contains(&AerisTheme::dark().colors.surface.css_hex()));
+        assert!(html.contains(&AerisTheme::dark().colors.surface_primary.css_hex()));
         assert!(html.contains("Simulated by Aeris</h2>"));
         assert!(html.contains("Broker-reported fills</h2>"));
         assert!(html.contains("100.00 USD"), "net of the practice account");

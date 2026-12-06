@@ -80,7 +80,7 @@ pub(super) fn table_cell(theme: &AerisTheme, divided: bool) -> Div {
         .px(px(CELL_PADDING_X))
         .when(divided, |cell| {
             cell.border_r(px(theme.dimensions.border_width))
-                .border_color(gpui_color(theme.colors.border_subtle))
+                .border_color(gpui_color(theme.colors.border_divider))
         })
 }
 
@@ -96,7 +96,7 @@ fn column_cell(spec: ColumnSpec, theme: &AerisTheme) -> Div {
 /// The table container's corner radius less its border, so square-cornered table chrome
 /// can be rounded to sit inside the border instead of over it.
 pub(super) fn table_inner_radius(theme: &AerisTheme) -> Pixels {
-    px((f32::from(RadiusToken::Default.logical_pixels()) - theme.dimensions.border_width).max(0.0))
+    px((f32::from(RadiusToken::Xl.logical_pixels()) - theme.dimensions.border_width).max(0.0))
 }
 
 pub(super) fn rank_cell(theme: &AerisTheme) -> Div {
@@ -139,7 +139,7 @@ pub(super) fn market_screener_page(
         .gap(px(PAGE_SECTION_GAP))
         .pt(px(PAGE_PADDING_TOP))
         .px(px(PAGE_PADDING_X))
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         .child(page_header(terminal, screener, theme))
         .child(screener_tabs(terminal, screener.tab(), theme))
         .map(|page| match screener.tab() {
@@ -152,7 +152,7 @@ pub(super) fn market_screener_page(
                         .w_full()
                         .flex()
                         .flex_col()
-                        .rounded(px(f32::from(RadiusToken::Default.logical_pixels())))
+                        .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
                         .border(px(theme.dimensions.border_width))
                         .border_color(gpui_color(colors.border_secondary))
                         .overflow_hidden()
@@ -192,7 +192,7 @@ fn page_header(
     }
     let refresh_terminal = terminal.clone();
     let refresh = Button::new("screener_refresh", theme)
-        .variant(ButtonVariant::Outline)
+        .variant(ButtonVariant::Default)
         .icon(header_icon(HugeIcon::Refresh))
         .aria_label(tr!(panels::SCREENER_REFRESH_ARIA))
         .tooltip(
@@ -278,7 +278,7 @@ fn category_bar(
                         .text_color(gpui_color(if active {
                             colors.text_secondary
                         } else {
-                            colors.text_muted
+                            colors.text_tertiary
                         }))
                         .child(counts.get(category).to_string()),
                 )
@@ -437,7 +437,7 @@ fn table_row(
         div()
             .flex_none()
             .px(px(6.0))
-            .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
+            .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
             .bg(gpui_color(colors.surface_secondary))
             .text_xs()
             .text_color(gpui_color(colors.text_secondary))
@@ -452,7 +452,7 @@ fn table_row(
             } else {
                 frame
                     .border_b(px(theme.dimensions.border_width))
-                    .border_color(gpui_color(colors.border_subtle))
+                    .border_color(gpui_color(colors.border_divider))
             }
         })
         .text_sm()
@@ -460,7 +460,7 @@ fn table_row(
         .cursor_pointer()
         .role(Role::Button)
         .aria_label(tr!(panels::SCREENER_OPEN_ROW, symbol = row.display_symbol))
-        .hover(move |row| row.bg(gpui_color(colors.hover_bg.over(colors.surface))))
+        .hover(move |row| row.bg(gpui_color(colors.hover_bg.over(colors.surface_primary))))
         .on_click(move |_, _, cx| {
             open_terminal.update(cx, |terminal, terminal_cx| {
                 terminal.open_market_screener_row(&open_row, terminal_cx);
@@ -473,7 +473,7 @@ fn table_row(
         .child(
             rank_cell(theme)
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child((index + 1).to_string()),
         )
         .child(
@@ -570,7 +570,7 @@ fn page_footer(screener: &MarketScreener, theme: &AerisTheme) -> Div {
         .justify_between()
         .gap_4()
         .text_xs()
-        .text_color(gpui_color(colors.text_muted))
+        .text_color(gpui_color(colors.text_tertiary))
         .map(numeric_text)
         .child(
             div()

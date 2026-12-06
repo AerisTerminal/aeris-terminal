@@ -2,7 +2,7 @@
 //! raster per icon name; Terminal owns the glyph artwork and tints it with platform tokens.
 
 use aeris_charts_engine::{ChartEngine, MAX_DRAWING_ICON_SIZE};
-use aeris_design_system::{AerisTheme, ThemeColor, ThemeMode, ThemePreset};
+use aeris_design_system::{AerisTheme, ThemeColor, ThemeMode};
 use aeris_localization::{chart_ui, tr};
 use aeris_observability::diagnostic;
 use num_traits::ToPrimitive;
@@ -105,7 +105,7 @@ impl ChartDrawingStamp {
             Self::Check => colors.positive,
             Self::Cross | Self::Target => colors.negative,
             Self::Star | Self::Alert => colors.warning,
-            Self::Info => colors.primary,
+            Self::Info => colors.accent,
             Self::Question => colors.indigo,
             Self::Bolt => colors.purple,
         }
@@ -133,22 +133,18 @@ pub(super) fn register_drawing_stamps(engine: &mut ChartEngine, theme: &AerisThe
     }
 }
 
-/// One raster set per preset and mode, built on first use: at most 16 sets of eight stamps.
-const STAMP_PALETTES: usize = ThemePreset::ALL.len() * 2;
+/// One raster set per mode, built on first use: at most two sets of eight stamps.
+const STAMP_PALETTES: usize = 2;
 
 fn stamp_rasters(theme: &AerisTheme) -> &'static [StampRaster] {
     static RASTERS: [OnceLock<Vec<StampRaster>>; STAMP_PALETTES] =
         [const { OnceLock::new() }; STAMP_PALETTES];
-    let preset = ThemePreset::ALL
-        .iter()
-        .position(|preset| *preset == theme.preset)
-        .unwrap_or_default();
     let mode = match theme.mode {
         ThemeMode::Light => 0,
         ThemeMode::Dark => 1,
     };
-    RASTERS[preset * 2 + mode].get_or_init(|| {
-        let platform = AerisTheme::resolve(theme.preset, theme.mode);
+    RASTERS[mode].get_or_init(|| {
+        let platform = AerisTheme::for_mode(theme.mode);
         ChartDrawingStamp::ALL
             .into_iter()
             .filter_map(
@@ -195,11 +191,7 @@ mod tests {
 
     #[test]
     fn every_stamp_rasterizes_tinted_artwork_within_engine_limits() {
-        for platform in [
-            AerisTheme::light(),
-            AerisTheme::dark(),
-            AerisTheme::resolve(ThemePreset::Normal, ThemeMode::Dark),
-        ] {
+        for platform in [AerisTheme::light(), AerisTheme::dark()] {
             let rasters = stamp_rasters(&platform);
             assert_eq!(rasters.len(), ChartDrawingStamp::ALL.len());
             for (stamp, raster) in ChartDrawingStamp::ALL.into_iter().zip(rasters) {

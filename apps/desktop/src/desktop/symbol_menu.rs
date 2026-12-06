@@ -62,7 +62,7 @@ pub(super) fn instrument_selector(
         Button::new("instrument_selector", theme)
             .variant(ButtonVariant::Secondary)
             .button_size(ButtonSize::Lg)
-            .round()
+            .pill()
             .leading(provider_exchange_mark(
                 state.provider,
                 px(16.0),
@@ -507,14 +507,13 @@ pub(super) fn instrument_search_header(
         .gap_2()
         .px(px(8.0))
         .border_b_1()
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .text_sm()
         .text_color(gpui_color(colors.text_default))
         .child({
             let toggle_app = app.clone();
             Button::new("symbol_provider_switcher", theme)
                 .variant(ButtonVariant::Secondary)
-                .round()
                 .open(state.provider_menu_open)
                 .aria_label(tr!(panels::SYMBOL_MENU_CHOOSE_MARKETS))
                 .leading(scope_mark(

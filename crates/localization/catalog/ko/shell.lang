@@ -136,7 +136,6 @@ section_theme = 테마
 section_about = 정보
 theme_mode_light = 라이트
 theme_mode_dark = 다크
-preset_aria = {preset} 팔레트
 window_frameless = 프레임 없는 모드
 window_drawing_toolbar = 드로잉 툴바
 keyboard_shortcuts = 키보드 단축키

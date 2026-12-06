@@ -4,8 +4,8 @@
 //! section edits a draft and sends only the profile the user saved.
 
 use super::accounts_panel::ACCOUNTS_FIELD_WIDTH;
-use super::big_trades_dialog::{control_strip, described_setting_row, settings_group};
 use super::order_ticket::format_money;
+use super::settings_layout::{control_strip, described_setting_row, settings_group};
 use super::trade_copier_view::{
     account_name, decimal_text, is_practice, next_revision, parse_positive_decimal,
     practice_account,
@@ -1051,12 +1051,12 @@ fn save_rows(
             .children(unsaved.then(|| {
                 div()
                     .text_xs()
-                    .text_color(gpui_color(colors.text_muted))
+                    .text_color(gpui_color(colors.text_tertiary))
                     .child(tr!(risk_rules::UNSAVED_CHANGES))
             }))
             .child(
                 Button::new("risk_rules_save", theme)
-                    .variant(ButtonVariant::Primary)
+                    .variant(ButtonVariant::Accent)
                     .label(tr!(risk_rules::SAVE))
                     .loading(editor.pending.is_some())
                     .disabled(editor.pending.is_some())

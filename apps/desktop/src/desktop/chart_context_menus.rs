@@ -1,4 +1,4 @@
-use super::big_trades_dialog::{settings_group, settings_groups};
+use super::settings_layout::{settings_group, settings_groups};
 use super::*;
 use aeris_localization::{chart_menu, tr};
 use drawing_context_toolbar::{choice_glyph, width_glyph};
@@ -359,7 +359,7 @@ pub(super) fn chart_context_menu_item(
         .filter(|feedback| feedback.action == item.action)
         .map(|feedback| feedback.generation);
     let icon_color = gpui_color(if copy_feedback_generation.is_some() {
-        theme.colors.primary
+        theme.colors.accent
     } else {
         MenuRow::leading_icon_color(theme, destructive, item.enabled)
     });
@@ -448,10 +448,11 @@ pub(super) fn copy_price_chip(
     theme: &AerisTheme,
 ) -> impl IntoElement {
     let colors = theme.colors;
+    // Supporting copy in `text-secondary`; disabled text is `text-tertiary`.
     let ink = if enabled {
-        colors.text_muted
+        colors.text_secondary
     } else {
-        colors.text_muted.with_alpha(0.55)
+        colors.text_tertiary
     };
     div()
         .flex_none()
@@ -459,7 +460,7 @@ pub(super) fn copy_price_chip(
         .px(scale.px(6.0))
         .flex()
         .items_center()
-        .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .border_1()
         .border_color(gpui_color(colors.border_secondary))
         .bg(gpui_color(colors.surface_secondary))
@@ -839,7 +840,7 @@ pub(super) fn price_axis_menu_item(
                 .color(gpui_color(if enabled {
                     colors.text_secondary
                 } else {
-                    colors.text_muted
+                    colors.text_tertiary
                 })),
         );
     }
@@ -992,7 +993,7 @@ fn chart_settings_panel(
 ) -> Stateful<Div> {
     let colors = theme.colors;
     let dismiss_overlays = terminal.clone();
-    let radius = px(f32::from(RadiusToken::Default.logical_pixels()));
+    let radius = px(f32::from(RadiusToken::Xl.logical_pixels()));
     primary_overlay_surface(div().id("chart_settings_menu"), theme, radius)
         .absolute()
         .left(bounds.origin.x)
@@ -1043,7 +1044,7 @@ fn chart_settings_title_bar(
         .items_center()
         .justify_between()
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .cursor(FLOATING_PANEL_MOVE_CURSOR)
         .on_mouse_down(MouseButton::Left, move |event, _, cx| {
             grab_terminal.update(cx, |terminal, _| {
@@ -1093,14 +1094,14 @@ pub(super) fn floating_panel_drag_grip(theme: &AerisTheme) -> Div {
         .items_center()
         .justify_center()
         .gap_1()
-        .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .bg(gpui_color(theme.colors.surface_secondary));
     for _ in 0..3 {
         grip = grip.child(
             div()
                 .size(design_rems(3.0))
                 .rounded_full()
-                .bg(gpui_color(theme.colors.text_muted)),
+                .bg(gpui_color(theme.colors.text_tertiary)),
         );
     }
     grip
@@ -1175,7 +1176,7 @@ fn chart_settings_section_header(section: ChartSettingsSection, theme: &AerisThe
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(section.description()),
         )
 }
@@ -1274,14 +1275,14 @@ fn chart_settings_sidebar(
         .flex_col()
         .p_2()
         .border_r(px(theme.dimensions.border_width))
-        .border_color(gpui_color(theme.colors.border))
+        .border_color(gpui_color(theme.colors.border_primary))
         .child(sections)
         .child(
             div()
                 .flex_none()
                 .pt_2()
                 .border_t(px(theme.dimensions.border_width))
-                .border_color(gpui_color(theme.colors.border))
+                .border_color(gpui_color(theme.colors.border_primary))
                 .child(chart_settings_template_control(
                     terminal, menu, templates, theme,
                 )),
@@ -1811,32 +1812,28 @@ fn footprint_group(
                 ChoiceRow::new("footprint_display", tr!(chart_menu::DISPLAY)),
                 &[
                     mode(
-                        tr!(chart_menu::FOOTPRINT_PROFILE),
-                        FootprintDisplayMode::ProfileInBar,
+                        tr!(chart_menu::FOOTPRINT_VOLUME_PROFILE),
+                        FootprintDisplayMode::VolumeProfile,
                     ),
                     mode(
-                        tr!(chart_menu::FOOTPRINT_BID_ASK),
-                        FootprintDisplayMode::BidAsk,
+                        tr!(chart_menu::FOOTPRINT_BID_ASK_PROFILE),
+                        FootprintDisplayMode::BidAskProfile,
                     ),
                     mode(
-                        tr!(chart_menu::FOOTPRINT_TOTAL),
-                        FootprintDisplayMode::Total,
+                        tr!(chart_menu::FOOTPRINT_DELTA_PROFILE),
+                        FootprintDisplayMode::DeltaProfile,
                     ),
                     mode(
-                        tr!(chart_menu::FOOTPRINT_DELTA),
-                        FootprintDisplayMode::Delta,
+                        tr!(chart_menu::FOOTPRINT_DELTA_VOLUME),
+                        FootprintDisplayMode::DeltaVolumeSplit,
                     ),
                     mode(
-                        tr!(chart_menu::FOOTPRINT_LADDER),
-                        FootprintDisplayMode::VolumeLadder,
+                        tr!(chart_menu::FOOTPRINT_BID_ASK_BOX),
+                        FootprintDisplayMode::BidAskBox,
                     ),
                     mode(
-                        tr!(chart_menu::FOOTPRINT_IMBALANCE),
-                        FootprintDisplayMode::HorizontalImbalance,
-                    ),
-                    mode(
-                        tr!(chart_menu::FOOTPRINT_HISTOGRAM),
-                        FootprintDisplayMode::BidAskHistogram,
+                        tr!(chart_menu::FOOTPRINT_VOLUME_BOX),
+                        FootprintDisplayMode::VolumeBox,
                     ),
                 ],
             ),
@@ -1882,6 +1879,13 @@ fn footprint_group(
                 None,
                 settings.show_extended_summary,
                 ChartSettingsAction::ToggleFootprintExtendedSummary,
+            ),
+            settings_switch_row(
+                ui,
+                tr!(chart_menu::FOOTPRINT_HISTORY),
+                Some(tr!(chart_menu::FOOTPRINT_HISTORY_HINT)),
+                !settings.live_only,
+                ChartSettingsAction::ToggleFootprintHistory,
             ),
         ],
         ui.theme,
@@ -2468,7 +2472,7 @@ fn settings_label(
                 .text_color(gpui_color(if enabled {
                     colors.text_default
                 } else {
-                    colors.text_muted
+                    colors.text_tertiary
                 }))
                 .child(label),
         )
@@ -2476,7 +2480,7 @@ fn settings_label(
             div()
                 .truncate()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(hint)
         }))
 }
@@ -2613,7 +2617,7 @@ pub(super) fn color_swatch_button(
                 .w(design_rems(72.0))
                 .whitespace_nowrap()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(value.to_ascii_uppercase()),
         )
 }
@@ -2738,7 +2742,7 @@ fn settings_pair_captions(
             .flex_none()
             .text_center()
             .text_xs()
-            .text_color(gpui_color(theme.colors.text_muted))
+            .text_color(gpui_color(theme.colors.text_tertiary))
             .child(text)
     };
     div()

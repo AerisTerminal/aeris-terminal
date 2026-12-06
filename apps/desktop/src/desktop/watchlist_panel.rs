@@ -52,7 +52,7 @@ pub(super) fn watchlist_side_panel(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(theme.colors.surface))
+        .bg(gpui_color(theme.colors.surface_primary))
         .size_full()
         .child(side_panel_header(
             SidePanel::Watchlist,
@@ -103,7 +103,7 @@ fn watchlist_table(
                 .px_3()
                 .py_4()
                 .text_xs()
-                .text_color(gpui_color(colors.text_muted))
+                .text_color(gpui_color(colors.text_tertiary))
                 .child(if flags.filter.is_some() {
                     tr!(panels::WATCHLIST_NO_SYMBOLS_WITH_FLAG)
                 } else {
@@ -135,7 +135,7 @@ fn watchlist_table(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(gpui_color(colors.surface))
+        .bg(gpui_color(colors.surface_primary))
         // A press in the table focuses it, so Up and Down step its rows rather than the chart.
         .track_focus(focus)
         .child(watchlist_columns(theme))
@@ -170,9 +170,9 @@ fn watchlist_columns(theme: &AerisTheme) -> impl IntoElement + use<> {
         .flex()
         .items_center()
         .border_b(super::native_ui::theme::platform_border_width(theme))
-        .border_color(gpui_color(colors.border))
+        .border_color(gpui_color(colors.border_primary))
         .text_xs()
-        .text_color(gpui_color(colors.text_muted))
+        .text_color(gpui_color(colors.text_tertiary))
         .child(
             div()
                 .min_w_0()
@@ -240,7 +240,7 @@ fn watchlist_value_cell(value: impl Into<gpui::SharedString>, width: f32) -> Div
 fn watchlist_asset_cell(row: &WatchlistRow, theme: &AerisTheme) -> Div {
     let colors = theme.colors;
     let asset_tone = if row.message.is_some() {
-        colors.text_muted
+        colors.text_tertiary
     } else {
         colors.text_default
     };
@@ -270,7 +270,7 @@ fn watchlist_asset_cell(row: &WatchlistRow, theme: &AerisTheme) -> Div {
                     .flex_none()
                     .size(px(6.0))
                     .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
-                    .bg(gpui_color(colors.primary)),
+                    .bg(gpui_color(colors.accent)),
             )
         })
 }
@@ -310,7 +310,7 @@ fn watchlist_row_content(
     let values = market_summary_values(row.last, row.previous_close);
     let tone = values
         .change
-        .map_or(colors.text_muted, |value| match value.cmp(&0) {
+        .map_or(colors.text_tertiary, |value| match value.cmp(&0) {
             std::cmp::Ordering::Less => colors.text_negative,
             std::cmp::Ordering::Greater => colors.text_positive,
             std::cmp::Ordering::Equal => colors.text_secondary,
@@ -327,12 +327,14 @@ fn watchlist_row_content(
         .items_center()
         .text_xs()
         .bg(gpui_color(if row.active {
-            colors.active_bg.over(colors.surface)
+            colors.active_bg.over(colors.surface_primary)
         } else {
-            colors.surface
+            colors.surface_primary
         }))
         .when(!row.active, |item| {
-            item.hover(move |item| item.bg(gpui_color(colors.hover_bg.over(colors.surface))))
+            item.hover(move |item| {
+                item.bg(gpui_color(colors.hover_bg.over(colors.surface_primary)))
+            })
         })
         .child(watchlist_flag_slot(terminal, row, picker, theme))
         .child(watchlist_asset_cell(row, theme))
@@ -388,7 +390,6 @@ fn watchlist_row(
     );
     let content = watchlist_row_content(terminal, row, picker, theme);
     let row = interactive_watchlist_row(content, terminal, instrument, active)
-        .when(dragging, gpui::Styled::shadow_md)
         .when_some(drag_translation, |row, translation| {
             row.relative().top(px(translation))
         });
@@ -404,7 +405,7 @@ fn watchlist_row(
                 .right_0()
                 .top_0()
                 .h(px(2.0))
-                .bg(gpui_color(colors.primary))
+                .bg(gpui_color(colors.accent))
         }))
 }
 
@@ -474,7 +475,7 @@ fn watchlist_flag_slot(
     let glyphs = match &row.flag {
         Some(flag) => vec![glyph(
             HugeIcon::FlagEdge,
-            chart_css_color(flag, colors.primary),
+            chart_css_color(flag, colors.accent),
         )],
         None => vec![
             glyph(HugeIcon::FlagEdge, gpui_color(colors.swatch_default))
@@ -567,7 +568,7 @@ fn watchlist_flag_filter_control(
 ) -> impl IntoElement + use<> {
     let icon = match &flags.filter {
         Some(color) => {
-            header_icon(HugeIcon::FlagFilled).color(chart_css_color(color, theme.colors.primary))
+            header_icon(HugeIcon::FlagFilled).color(chart_css_color(color, theme.colors.accent))
         }
         None => header_icon(HugeIcon::Flag),
     };
@@ -578,7 +579,6 @@ fn watchlist_flag_filter_control(
         Button::new("watchlist_flag_filter", theme)
             .variant(ButtonVariant::Ghost)
             .button_size(ButtonSize::Sm)
-            .round()
             .icon(icon)
             .open(flags.filter_menu_open)
             .aria_label(tr!(panels::WATCHLIST_FILTER_BY_FLAG))
@@ -651,7 +651,7 @@ fn watchlist_flag_filter_menu(
             .leading(
                 Icon::new(HugeIcon::FlagFilled.path())
                     .small()
-                    .color(chart_css_color(color, theme.colors.primary)),
+                    .color(chart_css_color(color, theme.colors.accent)),
             )
             .detail(color.clone())
             .checked(flags.filter.as_ref() == Some(color))
@@ -686,7 +686,6 @@ fn watchlist_add_symbol_control(
         Button::new("watchlist_add_symbol", theme)
             .variant(ButtonVariant::Ghost)
             .button_size(ButtonSize::Sm)
-            .round()
             .icon(header_icon(HugeIcon::Add))
             .aria_label(tr!(panels::WATCHLIST_ADD_SYMBOL))
             .on_press(move |position, window, cx| {

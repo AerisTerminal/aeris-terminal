@@ -299,15 +299,9 @@ mod tests {
                 }));
             }
         }
-        let mut macd = study(ScanStudy::Macd);
-        macd.parameters[..3].copy_from_slice(&[8, 21, 5].map(ScanNumber::from));
-        macd.output = 1;
-        let mut bollinger = study(ScanStudy::Bollinger);
-        bollinger.parameters[1] = ScanNumber {
-            units: 25,
-            scale: 1,
-        };
-        operands.extend([macd, bollinger].map(ScanOperand::Study));
+        let mut ema = study(ScanStudy::Ema);
+        ema.parameters[0] = ScanNumber::from(50);
+        operands.push(ScanOperand::Study(ema));
         operands
     }
 
@@ -335,7 +329,7 @@ mod tests {
         let between = ScanCondition {
             comparison: ScanComparison::Between,
             upper: Some(number(70, 0)),
-            ..above(ScanOperand::Study(study(ScanStudy::Rsi)), number(30, 0))
+            ..above(ScanOperand::Study(study(ScanStudy::Ema)), number(30, 0))
         };
         let mut saved = scan(
             "Comparisons",
@@ -355,32 +349,36 @@ mod tests {
 
     #[test]
     fn a_study_is_stored_by_its_chart_identifiers() {
-        let mut macd = study(ScanStudy::Macd);
-        macd.output = 1;
-        let state = operand_state(ScanOperand::Study(macd));
+        let state = operand_state(ScanOperand::Study(study(ScanStudy::Ema)));
         assert_eq!(state.kind, WorkspaceScanOperandKind::Study as i32);
-        assert_eq!(state.study, "macd");
-        assert_eq!(state.study_output, "signal");
+        assert_eq!(state.study, "ema");
+        assert_eq!(state.study_output, "value");
         let names: Vec<_> = state
             .study_parameters
             .iter()
             .map(|parameter| (parameter.name.as_str(), parameter.units))
             .collect();
-        assert_eq!(names, [("fast", 12), ("slow", 26), ("signal", 9)]);
+        assert_eq!(names, [("period", 20)]);
     }
 
     #[test]
     fn a_study_parameter_not_stored_keeps_its_default() {
-        let mut bollinger = study(ScanStudy::Bollinger);
-        bollinger.output = 2;
-        let mut state = operand_state(ScanOperand::Study(bollinger));
-        state
-            .study_parameters
-            .retain(|parameter| parameter.name != "deviation");
-        state.study_parameters[0].units = 30;
-        let mut expected = bollinger;
-        expected.parameters[0] = ScanNumber::from(30);
-        assert_eq!(operand(&state), Some(ScanOperand::Study(expected)));
+        let ema = study(ScanStudy::Ema);
+        let mut state = operand_state(ScanOperand::Study(ema));
+        state.study_parameters.clear();
+        assert_eq!(operand(&state), Some(ScanOperand::Study(ema)));
+    }
+
+    #[test]
+    fn a_study_of_a_retired_kind_makes_only_that_scan_invalid() {
+        let mut state = scan("Retired", vec![above(CLOSE, number(1, 0))]).to_state();
+        state.conditions[0].left = Some(WorkspaceScanOperandState {
+            kind: WorkspaceScanOperandKind::Study as i32,
+            study: "rsi".to_string(),
+            study_output: "value".to_string(),
+            ..WorkspaceScanOperandState::default()
+        });
+        assert_eq!(SavedScan::from_state(&state), None);
     }
 
     #[test]
@@ -408,21 +406,21 @@ mod tests {
         let mut missing_right = valid.clone();
         missing_right.conditions[0].right = None;
         let study_scan = scan(
-            "Macd",
+            "Ema",
             vec![above(
-                ScanOperand::Study(study(ScanStudy::Macd)),
+                ScanOperand::Study(study(ScanStudy::Ema)),
                 number(0, 0),
             )],
         )
         .to_state();
         let mut unknown_study = study_scan.clone();
-        left(&mut unknown_study).study = "macd_v2".to_string();
+        left(&mut unknown_study).study = "ema_v2".to_string();
         let mut unknown_line = study_scan.clone();
         left(&mut unknown_line).study_output = "upper".to_string();
         let mut missing_line = study_scan.clone();
         left(&mut missing_line).study_output.clear();
         let mut unknown_parameter = study_scan.clone();
-        left(&mut unknown_parameter).study_parameters[0].name = "period".to_string();
+        left(&mut unknown_parameter).study_parameters[0].name = "deviation".to_string();
         let mut repeated_parameter = study_scan.clone();
         let first = left(&mut repeated_parameter).study_parameters[0].clone();
         left(&mut repeated_parameter).study_parameters.push(first);
@@ -452,23 +450,11 @@ mod tests {
     fn a_definition_failing_validation_is_invalid() {
         let mut zero_period = study(ScanStudy::Sma);
         zero_period.parameters[0] = ScanNumber::default();
-        let mut fast_above_slow = study(ScanStudy::Macd);
-        fast_above_slow.parameters[0] = ScanNumber::from(30);
         let zero_period = scan("Zero", vec![above(CLOSE, ScanOperand::Study(zero_period))]);
-        let fast_above_slow = scan(
-            "Fast",
-            vec![above(ScanOperand::Study(fast_above_slow), number(0, 0))],
-        );
         let constant_left = scan("Constant", vec![above(number(1, 0), CLOSE)]);
         let no_conditions = scan("Empty", Vec::new());
         let wide_number = scan("Wide", vec![above(CLOSE, number(1, 12))]);
-        for invalid in [
-            zero_period,
-            fast_above_slow,
-            constant_left,
-            no_conditions,
-            wide_number,
-        ] {
+        for invalid in [zero_period, constant_left, no_conditions, wide_number] {
             assert_eq!(SavedScan::from_state(&invalid.to_state()), None);
         }
         let mut huge_period = scan(

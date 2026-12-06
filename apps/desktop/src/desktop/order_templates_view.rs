@@ -752,7 +752,7 @@ impl TerminalApp {
 fn field_label(label: impl Into<SharedString>, theme: &AerisTheme) -> Div {
     div()
         .text_xs()
-        .text_color(gpui_color(theme.colors.text_muted))
+        .text_color(gpui_color(theme.colors.text_tertiary))
         .child(label.into())
 }
 
@@ -957,7 +957,7 @@ fn order_template_editor_dialog(
     )
     .action(
         Button::new("order_template_save", theme)
-            .variant(ButtonVariant::Primary)
+            .variant(ButtonVariant::Accent)
             .label(tr!(order_templates::SAVE))
             .loading(editor.pending.is_some())
             .disabled(editor.pending.is_some())

@@ -1,6 +1,6 @@
 //! Requests the chart sends to its host, and the selection removal that can raise one.
 
-use super::{AerisChartView, ChartSettingsRequest, LIQUIDATIONS_STUDY_ID, OPEN_INTEREST_STUDY_ID};
+use super::{AerisChartView, ChartSettingsRequest};
 use aeris_charts_engine::HostEditId;
 use gpui::{Context, Pixels, Point, SharedString};
 
@@ -36,9 +36,6 @@ pub enum ChartHostEvent {
     /// Undo (`undo: true`) or redo reached an edit the host recorded through
     /// [`AerisChartView::record_host_edit`]; read it through [`AerisChartView::host_edit`].
     HostEdit { edit: HostEditId, undo: bool },
-    /// Undo or redo added or removed order-flow indicators; the host follows the new
-    /// [`AerisChartView::order_flow_settings`] as it does after setting them.
-    OrderFlowSettingsChanged,
     /// Bar replay's phase, clock, speed or step changed; read it through
     /// [`AerisChartView::bar_replay_state`].
     ReplayChanged,
@@ -51,9 +48,6 @@ pub(super) enum SelectionRemoval {
     Protected,
     /// The chart removed the object itself.
     Removed,
-    /// The chart removed an order-flow / built-in study through durable `OrderFlowSettings`;
-    /// the host follows through [`ChartHostEvent::OrderFlowSettingsChanged`].
-    OrderFlowRemoved,
     /// A runtime-managed study, which only its host can remove.
     Study(u64),
 }
@@ -62,7 +56,6 @@ impl SelectionRemoval {
     pub(super) const fn host_event(self) -> Option<ChartHostEvent> {
         match self {
             Self::Study(study_id) => Some(ChartHostEvent::RemoveStudy(study_id)),
-            Self::OrderFlowRemoved => Some(ChartHostEvent::OrderFlowSettingsChanged),
             Self::Protected | Self::Removed => None,
         }
     }
@@ -81,7 +74,6 @@ impl AerisChartView {
     pub fn has_deletable_selection(&self) -> bool {
         self.engine.selected_drawing().is_some()
             || self.engine.selected_volume_profile_indicator().is_some()
-            || self.engine.selected_depth_profile().is_some()
             || self
                 .engine
                 .selected_series()
@@ -115,14 +107,6 @@ impl AerisChartView {
             }
             return SelectionRemoval::Protected;
         }
-        if self.engine.selected_depth_profile().is_some() {
-            self.engine.set_selected_depth_profile(None);
-            return if self.remove_order_book_depth() {
-                SelectionRemoval::OrderFlowRemoved
-            } else {
-                SelectionRemoval::Protected
-            };
-        }
         let Some(series) = self.engine.selected_series() else {
             return SelectionRemoval::Protected;
         };
@@ -134,36 +118,14 @@ impl AerisChartView {
     }
 
     /// Removes one selected product series. Runtime studies are runtime-owned and only their host
-    /// can remove them; built-in external studies (Open Interest, Liquidations) and order-flow
-    /// sub-panes (CVD, Delta) remove through durable `OrderFlowSettings`; the price series, the
-    /// footprint presentation and the product volume weights and price bars are protected.
+    /// can remove them; the price series, the footprint presentation and the product volume
+    /// weights and price bars are protected.
     pub(super) fn remove_series_selection(&mut self, series: u32) -> SelectionRemoval {
         if self.is_protected_series(series) {
             return SelectionRemoval::Protected;
         }
         if let Some(study_id) = self.engine.external_study_for_series(series) {
-            if study_id == OPEN_INTEREST_STUDY_ID {
-                return if self.remove_open_interest() {
-                    SelectionRemoval::OrderFlowRemoved
-                } else {
-                    SelectionRemoval::Protected
-                };
-            }
-            if study_id == LIQUIDATIONS_STUDY_ID {
-                return if self.remove_liquidations() {
-                    SelectionRemoval::OrderFlowRemoved
-                } else {
-                    SelectionRemoval::Protected
-                };
-            }
             return SelectionRemoval::Study(study_id);
-        }
-        if let Some(study) = self.order_flow_study_for_series(series) {
-            return if self.remove_order_flow_study(study) {
-                SelectionRemoval::OrderFlowRemoved
-            } else {
-                SelectionRemoval::Protected
-            };
         }
         if self.is_volume_output(series) {
             self.remove_volume();

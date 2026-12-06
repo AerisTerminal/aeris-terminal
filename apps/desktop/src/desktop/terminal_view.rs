@@ -693,7 +693,7 @@ impl TerminalApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(gpui_color(self.theme.colors.surface))
+            .bg(gpui_color(self.theme.colors.surface_primary))
             .text_color(gpui_color(self.theme.colors.text_default))
             .font_family(aeris_design_system::platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
@@ -1161,7 +1161,6 @@ fn workspace_add_button(
         .variant(ButtonVariant::Ghost)
         .on_secondary_surface()
         .button_size(ButtonSize::Sm)
-        .round()
         .icon(header_icon(HugeIcon::Add))
         .aria_label(tr!(panels::NEW_TAB))
         .disabled(!enabled)
@@ -1195,13 +1194,14 @@ fn workspace_tab_content(
     let values = summary.map_or_else(MarketSummaryValues::default, MarketSummaryEntry::values);
     let change_label = workspace_tab_change_label(values);
     let aria_label = workspace_tab_aria_label(&label, unsaved, change_label.as_deref());
-    let change_color = values
-        .change
-        .map_or(theme.colors.text_muted, |value| match value.cmp(&0) {
-            std::cmp::Ordering::Less => theme.colors.text_negative,
-            std::cmp::Ordering::Greater => theme.colors.text_positive,
-            std::cmp::Ordering::Equal => theme.colors.text_secondary,
-        });
+    let change_color =
+        values
+            .change
+            .map_or(theme.colors.text_tertiary, |value| match value.cmp(&0) {
+                std::cmp::Ordering::Less => theme.colors.text_negative,
+                std::cmp::Ordering::Greater => theme.colors.text_positive,
+                std::cmp::Ordering::Equal => theme.colors.text_secondary,
+            });
     let content = div()
         .flex_none()
         .flex()
@@ -1359,7 +1359,10 @@ fn workspace_tab_aria_label(label: &str, unsaved: bool, change: Option<&str>) ->
 }
 
 fn workspace_tab_surface_colors(theme: &AerisTheme) -> (ThemeColor, ThemeColor) {
-    (terminal_chrome::title_bar_fill(theme), theme.colors.surface)
+    (
+        terminal_chrome::title_bar_fill(theme),
+        theme.colors.surface_primary,
+    )
 }
 
 fn workspace_tab(
@@ -1908,10 +1911,13 @@ mod tests {
             let (inactive, active) = workspace_tab_surface_colors(&theme);
             assert_eq!(
                 inactive,
-                theme.colors.surface_secondary.over(theme.colors.surface)
+                theme
+                    .colors
+                    .surface_secondary
+                    .over(theme.colors.surface_primary)
             );
             assert!((inactive.alpha() - 1.0).abs() < f32::EPSILON);
-            assert_eq!(active, theme.colors.surface);
+            assert_eq!(active, theme.colors.surface_primary);
         }
     }
 

@@ -28,7 +28,10 @@ const SKIPPED_DIRECTORIES: &[&str] = &[
 const MARKDOWN_FILES: &[(&str, &str)] = &[
     ("README.md", "the repository overview"),
     ("AGENTS.md", "the contributor and architecture rules"),
-    ("CSS.md", "the Theme System CSS and its usage rules"),
+    (
+        "platform-CSS.md",
+        "the Theme System CSS and its usage rules",
+    ),
     ("RELEASES.md", "the release record"),
     (
         "apps/desktop/assets/aeris_assets/USAGE.md",
@@ -4336,7 +4339,7 @@ mod tests {
                 "{added}"
             );
         }
-        inventory.retain(|path| path != "CSS.md");
+        inventory.retain(|path| path != "platform-CSS.md");
         assert!(
             !markdown_inventory_violations(&inventory).is_empty(),
             "a removed inventory file is stale"
