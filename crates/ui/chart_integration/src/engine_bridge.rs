@@ -97,31 +97,40 @@ impl ProductPriceBars {
     }
 
     fn update_bar(&mut self, time: f64, ohlc: [f64; 4]) {
-        match self
-            .times
-            .iter()
-            .position(|&existing| existing.to_bits() >= time.to_bits())
-        {
-            Some(index) if self.times[index].to_bits() == time.to_bits() => {
-                self.open[index] = ohlc[0];
-                self.high[index] = ohlc[1];
-                self.low[index] = ohlc[2];
-                self.close[index] = ohlc[3];
+        let time_bits = time.to_bits();
+        if let Some(&last) = self.times.last() {
+            let last_bits = last.to_bits();
+            if last_bits == time_bits {
+                let last_index = self.times.len() - 1;
+                self.open[last_index] = ohlc[0];
+                self.high[last_index] = ohlc[1];
+                self.low[last_index] = ohlc[2];
+                self.close[last_index] = ohlc[3];
+                return;
             }
-            Some(index) => {
-                self.times.insert(index, time);
-                self.open.insert(index, ohlc[0]);
-                self.high.insert(index, ohlc[1]);
-                self.low.insert(index, ohlc[2]);
-                self.close.insert(index, ohlc[3]);
-            }
-            None => {
+            if last_bits < time_bits {
                 self.times.push(time);
                 self.open.push(ohlc[0]);
                 self.high.push(ohlc[1]);
                 self.low.push(ohlc[2]);
                 self.close.push(ohlc[3]);
+                return;
             }
+        }
+        let index = self
+            .times
+            .partition_point(|&existing| existing.to_bits() < time_bits);
+        if index < self.times.len() && self.times[index].to_bits() == time_bits {
+            self.open[index] = ohlc[0];
+            self.high[index] = ohlc[1];
+            self.low[index] = ohlc[2];
+            self.close[index] = ohlc[3];
+        } else {
+            self.times.insert(index, time);
+            self.open.insert(index, ohlc[0]);
+            self.high.insert(index, ohlc[1]);
+            self.low.insert(index, ohlc[2]);
+            self.close.insert(index, ohlc[3]);
         }
     }
 
@@ -596,5 +605,24 @@ mod tests {
     #[test]
     fn fixed_point_volume_uses_quantity_precision() {
         assert!((fixed_value(125_000_000, 100_000_000.0) - 1.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn update_bar_handles_tail_replace_append_and_out_of_order_insert() {
+        let mut bars = ProductPriceBars::default();
+        bars.update_bar(120.0, [10.0, 12.0, 9.0, 11.0]);
+        bars.update_bar(180.0, [11.0, 14.0, 10.0, 13.0]);
+        // O(1) tail replace
+        bars.update_bar(180.0, [11.0, 15.0, 10.0, 14.5]);
+        // O(1) tail append
+        bars.update_bar(240.0, [14.5, 16.0, 14.0, 15.5]);
+        // Binary search insert at head and middle, plus middle replace
+        bars.update_bar(60.0, [8.0, 10.0, 7.5, 9.5]);
+        bars.update_bar(150.0, [10.5, 11.5, 10.0, 11.0]);
+        bars.update_bar(150.0, [10.5, 12.5, 10.0, 12.0]);
+
+        assert_eq!(bars.times, vec![60.0, 120.0, 150.0, 180.0, 240.0]);
+        assert_eq!(bars.close, vec![9.5, 11.0, 12.0, 14.5, 15.5]);
+        assert_eq!(bars.high, vec![10.0, 12.0, 12.5, 15.0, 16.0]);
     }
 }

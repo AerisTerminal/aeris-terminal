@@ -7041,3 +7041,39 @@ fn viewport_geometry_and_theme_palette_track_zoom_log_scale_and_theme_switches()
         );
     }
 }
+
+#[test]
+fn invalidate_series_frame_reuses_buffers_and_forces_frame_and_axis_rebuild() {
+    let mut chart = interactive_chart();
+    let measure = |text: &str, _| f64::from(u32::try_from(text.len()).unwrap_or(u32::MAX)) * 7.0;
+    let first = chart.prepare_frame((900.0, 500.0, 1.0), true, true, measure, measure);
+    assert!(first.frame_built);
+    assert!(first.axis_rebuilt);
+    assert!(!chart.dirty.frame);
+    assert!(!chart.dirty.axis);
+    assert_ne!(chart.frame.panes.len(), 0);
+    let main_cap_before = chart.frame.panes[0].main.capacity();
+    assert!(main_cap_before > 0);
+
+    // Invalidating clears inner Vecs in place without dropping their backing allocations
+    // and marks frame/axis dirty so prepare_frame never skips rebuilding.
+    chart.invalidate_series_frame();
+    assert!(chart.dirty.frame);
+    assert!(chart.dirty.axis);
+    assert_ne!(chart.frame.panes.len(), 0);
+    assert_eq!(chart.frame.panes[0].main.len(), 0);
+    assert_eq!(chart.frame.panes[0].main.capacity(), main_cap_before);
+
+    let second = chart.prepare_frame((900.0, 500.0, 1.0), false, false, measure, measure);
+    assert!(
+        second.frame_built,
+        "frame_dirty must force frame rebuild even when panes vec is retained"
+    );
+    assert!(
+        second.axis_rebuilt,
+        "axis_dirty must force axis rebuild after invalidate_series_frame"
+    );
+    assert!(!chart.dirty.frame);
+    assert!(!chart.dirty.axis);
+    assert_ne!(chart.frame.panes[0].main.len(), 0);
+}

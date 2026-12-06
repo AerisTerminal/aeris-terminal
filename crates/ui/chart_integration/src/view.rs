@@ -821,6 +821,12 @@ struct VolumeIndicator {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct FrameDirty {
+    frame: bool,
+    axis: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum PointerInteractionState {
     #[default]
     Active,
@@ -877,6 +883,7 @@ pub struct AerisChartView {
     planned_frame: Option<(GpuiFrameMetrics, f32)>,
     built_for: (f32, f32, f32),
     layout_dirty: bool,
+    dirty: FrameDirty,
     fitted: bool,
     /// Host-selected presentation per external study, kept for outputs installed later.
     study_styles: std::collections::BTreeMap<u64, studies::StudyStyle>,
@@ -1005,6 +1012,10 @@ impl AerisChartView {
             planned_frame: None,
             built_for: (0.0, 0.0, 0.0),
             layout_dirty: true,
+            dirty: FrameDirty {
+                frame: true,
+                axis: true,
+            },
             fitted: false,
             study_styles: std::collections::BTreeMap::new(),
             study_update_badges: std::collections::BTreeMap::new(),
@@ -1122,6 +1133,10 @@ impl AerisChartView {
             planned_frame: None,
             built_for: (0.0, 0.0, 0.0),
             layout_dirty: true,
+            dirty: FrameDirty {
+                frame: true,
+                axis: true,
+            },
             fitted: false,
             study_styles: std::collections::BTreeMap::new(),
             study_update_badges: std::collections::BTreeMap::new(),
@@ -1728,9 +1743,19 @@ impl AerisChartView {
     }
 
     fn invalidate_series_frame(&mut self) {
-        self.frame = ChartFrame::default();
+        for pane in &mut self.frame.panes {
+            pane.under.clear();
+            pane.main.clear();
+            pane.top_prims.clear();
+            pane.series_paint_marks.clear();
+            pane.points.clear();
+        }
         self.axis_prims.clear();
         self.planned_frame = None;
+        self.dirty = FrameDirty {
+            frame: true,
+            axis: true,
+        };
     }
 
     /// Wakes the surface once a second so the countdown to the next bar moves on
@@ -2495,15 +2520,15 @@ impl AerisChartView {
         measure: impl Fn(&str, bool) -> f64 + Copy,
         countdown_measure: impl Fn(&str, bool) -> f64 + Copy,
     ) -> aeris_charts_engine::FinancialFramePreparation {
-        self.engine.prepare_financial_frame_with_measure(
+        let preparation = self.engine.prepare_financial_frame_with_measure(
             aeris_charts_engine::FinancialFrameRequest {
                 width: f64::from(width),
                 height: f64::from(height),
                 dpr: f64::from(scale_factor),
                 force_layout,
                 allow_axis_shrink: force_layout,
-                force_frame: false,
-                force_axis: false,
+                force_frame: self.dirty.frame,
+                force_axis: self.dirty.axis,
                 layout_only: false,
                 fit_content,
                 frame: &mut self.frame,
@@ -2512,7 +2537,14 @@ impl AerisChartView {
             },
             measure,
             countdown_measure,
-        )
+        );
+        if preparation.frame_built {
+            self.dirty.frame = false;
+        }
+        if preparation.axis_rebuilt {
+            self.dirty.axis = false;
+        }
+        preparation
     }
 
     /// Opens a freshly installed market: a footprint at its cluster zoom on the live edge,
