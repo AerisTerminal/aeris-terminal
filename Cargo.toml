@@ -104,11 +104,11 @@ unicode-segmentation = "=1.13.3"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "2a1fed50ce8dc9e662fd0035ec577481f90fba25", version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
 gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2a1fed50ce8dc9e662fd0035ec577481f90fba25", default-features = false, features = ["font-kit", "wayland", "x11"] }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
-aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a7dd7f028a9538b2adfc784a39b7c2ade8dd9857", version = "=0.3.0" }
-aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a7dd7f028a9538b2adfc784a39b7c2ade8dd9857", version = "=0.3.0" }
-aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a7dd7f028a9538b2adfc784a39b7c2ade8dd9857", version = "=0.3.0" }
-aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a7dd7f028a9538b2adfc784a39b7c2ade8dd9857", version = "=0.3.0", features = ["gpui-backend"] }
-aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a7dd7f028a9538b2adfc784a39b7c2ade8dd9857", version = "=0.3.0" }
+aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "603bc889c76f3068ed9ea8630b99661717cca4f9", version = "=0.3.0" }
+aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "603bc889c76f3068ed9ea8630b99661717cca4f9", version = "=0.3.0" }
+aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "603bc889c76f3068ed9ea8630b99661717cca4f9", version = "=0.3.0" }
+aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "603bc889c76f3068ed9ea8630b99661717cca4f9", version = "=0.3.0", features = ["gpui-backend"] }
+aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "603bc889c76f3068ed9ea8630b99661717cca4f9", version = "=0.3.0" }
 
 [profile.release]
 codegen-units = 1
