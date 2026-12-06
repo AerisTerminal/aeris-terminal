@@ -10,7 +10,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, AnyView, CursorStyle, Entity, MouseButton, Rgba, Role,
     SharedString, Transformation, div, percentage, prelude::*, px, rgba, svg,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub(super) const LEGEND_INSET: f32 = 8.0;
@@ -130,10 +130,15 @@ const LEGEND_COLLAPSE_UP_ICON: &str = "aeris/icons/ui/chevron-up.svg";
 const LEGEND_LOADING_PERIOD: Duration = Duration::from_millis(700);
 
 fn platform_tabular_numerals() -> gpui::FontFeatures {
-    gpui::FontFeatures(Arc::new(vec![(
-        platform_typography().tabular_numerals_feature().to_owned(),
-        1,
-    )]))
+    static FEATURES: OnceLock<gpui::FontFeatures> = OnceLock::new();
+    FEATURES
+        .get_or_init(|| {
+            gpui::FontFeatures(Arc::new(vec![(
+                platform_typography().tabular_numerals_feature().to_owned(),
+                1,
+            )]))
+        })
+        .clone()
 }
 
 pub(super) fn legend_palette(theme: &AerisTheme) -> LegendPalette {
@@ -857,5 +862,13 @@ mod tests {
             asset_legend_layout(260.0),
             AssetLegendLayout::StackedMetaAndOhlc
         );
+    }
+
+    #[test]
+    fn platform_tabular_numerals_reuses_single_arc_allocation() {
+        let first = platform_tabular_numerals();
+        let second = platform_tabular_numerals();
+        assert!(Arc::ptr_eq(&first.0, &second.0));
+        assert_eq!(first.0.as_slice(), &[("tnum".to_owned(), 1)]);
     }
 }
