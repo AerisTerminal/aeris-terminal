@@ -62,6 +62,14 @@ impl RithmicRetryScheduler {
         self.ticket = None;
     }
 
+    /// Resets both any pending retry ticket and the backoff progression so
+    /// recovery after a network restore or system resume starts at the fastest
+    /// initial retry cadence rather than a stale multi-second backoff.
+    pub fn reset_backoff(&mut self) {
+        self.next_delay = 0;
+        self.ticket = None;
+    }
+
     /// Starts a fresh generation only for an exact, due recovery ticket.
     ///
     /// # Errors
@@ -168,10 +176,12 @@ pub fn apply_rithmic_environment_event<V: CredentialVault>(
             generation
         }
         RithmicEnvironmentEvent::Network(NetworkEvent::Available) => {
+            retries.reset_backoff();
             discard();
             worker.handle_network_event(NetworkEvent::Available)?
         }
         RithmicEnvironmentEvent::Power(PowerEvent::Resumed) => {
+            retries.reset_backoff();
             discard();
             worker.handle_power_event(PowerEvent::Resumed)?
         }

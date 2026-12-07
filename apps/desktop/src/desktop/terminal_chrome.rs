@@ -944,7 +944,13 @@ pub(super) fn connection_status_indicator(
     presentation: ConnectionPresentation,
     theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
-    let color = (presentation.color)(theme);
+    let dot_color = (presentation.color)(theme);
+    let pill_bg = (presentation.pill_bg)(theme);
+    let pill_text = (presentation.pill_text)(theme);
+    let pill_label = SharedString::from(presentation.pill_label);
+    let headline = SharedString::from(presentation.headline);
+    let countdown_summary = presentation.countdown_summary.map(SharedString::from);
+    let timeline = presentation.timeline;
     let provider = SharedString::from(presentation.provider);
     let status = SharedString::from(presentation.status);
     let latency = SharedString::from(presentation.latency);
@@ -955,32 +961,98 @@ pub(super) fn connection_status_indicator(
         .collect();
     let tooltip = TooltipSpec::rich(
         move |theme| {
+            let dot_color = (presentation.color)(theme);
+            let halo_color = (presentation.pill_bg)(theme);
+            let headline_color = (presentation.pill_text)(theme);
+            let feed_dot_color = (presentation.feed_color)(theme);
             div()
-                .min_w(px(190.0))
+                .w(px(268.0))
                 .flex()
                 .flex_col()
-                .gap_1()
-                .child(connection_tooltip_row(
-                    tr!(shell::CONNECTION_PROVIDER),
-                    provider.clone(),
-                    false,
-                    theme,
-                ))
-                .child(connection_tooltip_row(
-                    tr!(shell::CONNECTION_STATUS),
-                    status.clone(),
-                    false,
-                    theme,
-                ))
-                .child(connection_tooltip_row(
-                    tr!(shell::CONNECTION_LATENCY),
-                    latency.clone(),
-                    true,
-                    theme,
-                ))
-                .children(market_rows.iter().map(|(label, value)| {
-                    connection_tooltip_row(label, value.clone(), false, theme)
-                }))
+                .gap_2()
+                // Headline: status halo dot + active phase / feed state + countdown summary
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(14.0))
+                                        .flex_none()
+                                        .rounded_full()
+                                        .bg(gpui_color(halo_color))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .size(px(6.0))
+                                                .rounded_full()
+                                                .bg(gpui_color(dot_color)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(gpui_color(headline_color))
+                                        .child(headline.clone()),
+                                ),
+                        )
+                        .when_some(countdown_summary.clone(), |col, summary| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(gpui_color(theme.colors.text_secondary))
+                                    .child(summary),
+                            )
+                        }),
+                )
+                // Visual segmented session timeline bar with current-time marker
+                .when_some(timeline.clone(), |col, bar| {
+                    col.child(session_timeline_element(&bar, theme))
+                })
+                // Divider before provider/latency telemetry
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(gpui_color(theme.colors.border_divider)),
+                )
+                // Provider, transport status, RTT latency, and session details
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(connection_tooltip_row(
+                            tr!(shell::CONNECTION_PROVIDER),
+                            provider.clone(),
+                            false,
+                            theme,
+                        ))
+                        .child(connection_tooltip_status_row(
+                            tr!(shell::CONNECTION_STATUS),
+                            status.clone(),
+                            feed_dot_color,
+                            theme,
+                        ))
+                        .child(connection_tooltip_row(
+                            tr!(shell::CONNECTION_LATENCY),
+                            latency.clone(),
+                            true,
+                            theme,
+                        ))
+                        .children(market_rows.iter().map(|(label, value)| {
+                            connection_tooltip_row(label, value.clone(), false, theme)
+                        })),
+                )
                 .into_any_element()
         },
         theme,
@@ -990,12 +1062,147 @@ pub(super) fn connection_status_indicator(
         ("connection_status", usize::MAX),
         div()
             .id("connection_status_dot")
-            .size(px(7.0))
+            .h(px(20.0))
+            .px(px(7.0))
             .flex_none()
             .rounded_full()
-            .bg(gpui_color(color)),
+            .bg(gpui_color(pill_bg))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .size(px(6.0))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(gpui_color(dot_color)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui_color(pill_text))
+                    .child(pill_label),
+            ),
         &tooltip,
     )
+}
+
+fn session_timeline_element(
+    timeline: &SessionTimelineView,
+    theme: &AerisTheme,
+) -> impl IntoElement + use<> {
+    let start_label = SharedString::from(timeline.start_label.clone());
+    let end_label = SharedString::from(timeline.end_label.clone());
+    let time_zone = SharedString::from(timeline.time_zone.clone());
+    let segments = timeline.segments.clone();
+    let marker_ratio = timeline.marker_ratio;
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h(px(12.0))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.0))
+                        .children(segments.into_iter().map(|(width_frac, tone)| {
+                            div()
+                                .h_full()
+                                .w(relative(width_frac))
+                                .rounded_full()
+                                .bg(gpui_color(tone.color(theme)))
+                        })),
+                )
+                .when_some(marker_ratio, |bar, ratio| {
+                    bar.child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(ratio.clamp(0.0, 0.99)))
+                            .w(px(2.0))
+                            .rounded_full()
+                            .bg(gpui_color(theme.colors.text_default)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .map(numeric_text)
+                        .text_size(px(10.0))
+                        .text_color(gpui_color(theme.colors.text_tertiary))
+                        .child(start_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(gpui_color(theme.colors.text_tertiary))
+                        .child(time_zone),
+                )
+                .child(
+                    div()
+                        .map(numeric_text)
+                        .text_size(px(10.0))
+                        .text_color(gpui_color(theme.colors.text_tertiary))
+                        .child(end_label),
+                ),
+        )
+}
+
+fn connection_tooltip_status_row(
+    label: &'static str,
+    value: SharedString,
+    dot_color: ThemeColor,
+    theme: &AerisTheme,
+) -> impl IntoElement + use<> {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .text_xs()
+                .text_color(gpui_color(theme.colors.text_tertiary))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .size(px(6.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(gpui_color(dot_color)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui_color(theme.colors.text_default))
+                        .child(value),
+                ),
+        )
 }
 
 fn connection_tooltip_row(
@@ -1649,18 +1856,54 @@ fn accounts_selector(
 
 type ConnectionColor = fn(&AerisTheme) -> ThemeColor;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum SessionTimelineTone {
+    Active,
+    Extended,
+    Post,
+    Offline,
+}
+
+impl SessionTimelineTone {
+    fn color(self, theme: &AerisTheme) -> ThemeColor {
+        match self {
+            Self::Active => theme.colors.positive,
+            Self::Extended => theme.colors.warning,
+            Self::Post => theme.colors.accent,
+            Self::Offline => theme.colors.border_secondary,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct SessionTimelineView {
+    pub(super) segments: Vec<(f32, SessionTimelineTone)>,
+    pub(super) marker_ratio: Option<f32>,
+    pub(super) start_label: String,
+    pub(super) end_label: String,
+    pub(super) time_zone: String,
+}
+
 pub(super) struct ConnectionPresentation {
     pub(super) provider: &'static str,
     pub(super) status: &'static str,
     pub(super) latency: String,
     pub(super) color: ConnectionColor,
+    pub(super) feed_color: ConnectionColor,
+    pub(super) pill_label: &'static str,
+    pub(super) pill_bg: ConnectionColor,
+    pub(super) pill_text: ConnectionColor,
+    pub(super) headline: &'static str,
+    pub(super) countdown_summary: Option<String>,
+    pub(super) timeline: Option<SessionTimelineView>,
     /// Market phase, session hours and countdown rows appended to the status tooltip.
     pub(super) market_rows: Vec<(&'static str, String)>,
 }
 
 impl ConnectionPresentation {
-    /// Folds the runtime market session into the header dot. Feed health keeps priority: only a
-    /// live feed lets the dot show the market phase (open, extended hours, or closed).
+    /// Folds the runtime market session into the header status pill and timeline popover.
+    /// Feed health keeps priority: only a live feed lets the pill show the market phase
+    /// (open, extended hours, or closed).
     pub(super) fn with_market(
         mut self,
         feed_live: bool,
@@ -1671,25 +1914,184 @@ impl ConnectionPresentation {
         let Some(status) = status else {
             return self;
         };
-        if feed_live && let Some(color) = market_dot_color(status.phase) {
-            self.color = color;
+        if feed_live && let Some((dot, bg, text)) = market_phase_palette(status.phase) {
+            self.color = dot;
+            self.pill_bg = bg;
+            self.pill_text = text;
+            let phase_label = tr!(market_phase_label(status.phase));
+            self.pill_label = phase_label;
+            self.headline = phase_label;
         }
+        self.countdown_summary = market_countdown_summary(status, now_unix_nanos);
+        self.timeline = build_session_timeline(status, time_zone, now_unix_nanos);
         self.market_rows = market_tooltip_rows(status, time_zone, now_unix_nanos);
         self
     }
 }
 
-fn market_dot_color(phase: MarketSessionPhase) -> Option<ConnectionColor> {
+fn market_phase_palette(
+    phase: MarketSessionPhase,
+) -> Option<(ConnectionColor, ConnectionColor, ConnectionColor)> {
     match phase {
-        MarketSessionPhase::Regular | MarketSessionPhase::AlwaysOpen => {
-            Some(|theme| theme.colors.positive)
-        }
+        MarketSessionPhase::Regular | MarketSessionPhase::AlwaysOpen => Some((
+            |theme| theme.colors.positive,
+            |theme| theme.colors.positive_subtle,
+            |theme| theme.colors.text_positive,
+        )),
         MarketSessionPhase::PreMarket
         | MarketSessionPhase::PostMarket
-        | MarketSessionPhase::Overnight => Some(|theme| theme.colors.warning),
-        MarketSessionPhase::Closed => Some(|theme| theme.colors.text_tertiary),
+        | MarketSessionPhase::Overnight => Some((
+            |theme| theme.colors.warning,
+            |theme| theme.colors.warning_subtle,
+            |theme| theme.colors.text_warning,
+        )),
+        MarketSessionPhase::Closed => Some((
+            |theme| theme.colors.text_tertiary,
+            |theme| theme.colors.surface_secondary,
+            |theme| theme.colors.text_secondary,
+        )),
         MarketSessionPhase::Unknown => None,
     }
+}
+
+fn market_countdown_summary(status: &MarketSessionStatus, now_unix_nanos: i64) -> Option<String> {
+    match status.phase {
+        MarketSessionPhase::Closed => status.next_open_unix_nanos.map(|open| {
+            format!(
+                "{} {}",
+                tr!(shell::OPENS_IN),
+                countdown_text(open, now_unix_nanos)
+            )
+        }),
+        MarketSessionPhase::Regular
+        | MarketSessionPhase::PreMarket
+        | MarketSessionPhase::PostMarket
+        | MarketSessionPhase::Overnight => status.session_end_unix_nanos.map(|close| {
+            format!(
+                "{} {}",
+                tr!(shell::CLOSES_IN),
+                countdown_text(close, now_unix_nanos)
+            )
+        }),
+        MarketSessionPhase::AlwaysOpen | MarketSessionPhase::Unknown => None,
+    }
+}
+
+fn build_session_timeline(
+    status: &MarketSessionStatus,
+    time_zone: &str,
+    now_unix_nanos: i64,
+) -> Option<SessionTimelineView> {
+    const DAY_NANOS: i64 = 24 * 3_600 * 1_000_000_000;
+    const FUTURES_THRESHOLD_NANOS: i64 = 20 * 3_600 * 1_000_000_000;
+
+    let wall = |nanos: i64| {
+        AerisChartView::time_zone_wall_time_label(time_zone, nanos.div_euclid(1_000_000_000))
+            .unwrap_or_else(|| "--:--".to_string())
+    };
+
+    if status.phase == MarketSessionPhase::AlwaysOpen {
+        let ratio = (now_unix_nanos.rem_euclid(DAY_NANOS) as f64 / DAY_NANOS as f64) as f32;
+        return Some(SessionTimelineView {
+            segments: vec![(1.0, SessionTimelineTone::Active)],
+            marker_ratio: Some(ratio.clamp(0.0, 1.0)),
+            start_label: "00:00".to_string(),
+            end_label: "24:00".to_string(),
+            time_zone: time_zone.to_string(),
+        });
+    }
+
+    if let Some((start, end)) = status
+        .session_start_unix_nanos
+        .zip(status.session_end_unix_nanos)
+        && end > start
+    {
+        let session_len = (end - start).min(DAY_NANOS);
+        let active_tone = match status.phase {
+            MarketSessionPhase::Regular | MarketSessionPhase::AlwaysOpen => {
+                SessionTimelineTone::Active
+            }
+            MarketSessionPhase::PreMarket | MarketSessionPhase::Overnight => {
+                SessionTimelineTone::Extended
+            }
+            MarketSessionPhase::PostMarket => SessionTimelineTone::Post,
+            MarketSessionPhase::Closed | MarketSessionPhase::Unknown => {
+                SessionTimelineTone::Offline
+            }
+        };
+        if session_len >= FUTURES_THRESHOLD_NANOS {
+            let active_frac = (session_len as f64 / DAY_NANOS as f64).clamp(0.05, 1.0) as f32;
+            let break_frac = (1.0 - active_frac).max(0.0);
+            let mut segments = vec![(active_frac, active_tone)];
+            if break_frac >= 0.01 {
+                segments.push((break_frac, SessionTimelineTone::Offline));
+            }
+            let marker_ratio = if now_unix_nanos >= start && now_unix_nanos <= start + DAY_NANOS {
+                Some(
+                    ((now_unix_nanos - start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0) as f32,
+                )
+            } else {
+                None
+            };
+            return Some(SessionTimelineView {
+                segments,
+                marker_ratio,
+                start_label: wall(start),
+                end_label: wall(end),
+                time_zone: time_zone.to_string(),
+            });
+        }
+        // Standard exchange day (e.g. equities): anchor a 24h window around the session midpoint
+        // so pre-market, regular, post-market, and offline spans read clearly left-to-right.
+        let midpoint = start.saturating_add(session_len / 2);
+        let window_start = midpoint.saturating_sub(DAY_NANOS / 2);
+        let active_frac = (session_len as f64 / DAY_NANOS as f64).clamp(0.10, 0.80) as f32;
+        let side_frac = (1.0 - active_frac) * 0.5;
+        let pre_offline = (side_frac * 0.55).max(0.04);
+        let pre_ext = (side_frac - pre_offline).max(0.04);
+        let post_ext = (side_frac * 0.45).max(0.04);
+        let post_offline = (side_frac - post_ext).max(0.04);
+        let segments = vec![
+            (pre_offline, SessionTimelineTone::Offline),
+            (pre_ext, SessionTimelineTone::Extended),
+            (active_frac, active_tone),
+            (post_ext, SessionTimelineTone::Post),
+            (post_offline, SessionTimelineTone::Offline),
+        ];
+        let marker_ratio =
+            if now_unix_nanos >= window_start && now_unix_nanos <= window_start + DAY_NANOS {
+                Some(
+                    ((now_unix_nanos - window_start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0)
+                        as f32,
+                )
+            } else {
+                None
+            };
+        return Some(SessionTimelineView {
+            segments,
+            marker_ratio,
+            start_label: wall(start),
+            end_label: wall(end),
+            time_zone: time_zone.to_string(),
+        });
+    }
+
+    if status.phase == MarketSessionPhase::Closed
+        && let Some(next_open) = status.next_open_unix_nanos
+    {
+        return Some(SessionTimelineView {
+            segments: vec![
+                (0.84, SessionTimelineTone::Offline),
+                (0.16, SessionTimelineTone::Active),
+            ],
+            marker_ratio: None,
+            start_label: tr!(shell::MARKET_CLOSED).to_string(),
+            end_label: wall(next_open),
+            time_zone: time_zone.to_string(),
+        });
+    }
+
+    None
 }
 
 const fn market_phase_label(phase: MarketSessionPhase) -> Text {
@@ -1764,25 +2166,48 @@ pub(super) fn connection_presentation(
     state: FeedConnectionState,
     transport_rtt_nanos: Option<u64>,
 ) -> ConnectionPresentation {
-    let (status, color): (&'static str, ConnectionColor) = match state {
-        FeedConnectionState::Disconnected => {
-            (tr!(shell::CONNECTION_OFFLINE), |theme| theme.colors.danger)
-        }
-        FeedConnectionState::Discovering => (tr!(shell::CONNECTION_CONNECTING), |theme| {
-            theme.colors.warning
-        }),
-        FeedConnectionState::Authenticating => (tr!(shell::CONNECTION_AUTHENTICATING), |theme| {
-            theme.colors.warning
-        }),
-        FeedConnectionState::Streaming => {
-            (tr!(shell::CONNECTION_LIVE), |theme| theme.colors.positive)
-        }
-        FeedConnectionState::Recovering => (tr!(shell::CONNECTION_RECONNECTING), |theme| {
-            theme.colors.warning
-        }),
-        FeedConnectionState::Stopped => {
-            (tr!(shell::CONNECTION_STOPPED), |theme| theme.colors.danger)
-        }
+    let (status, color, pill_bg, pill_text): (
+        &'static str,
+        ConnectionColor,
+        ConnectionColor,
+        ConnectionColor,
+    ) = match state {
+        FeedConnectionState::Disconnected => (
+            tr!(shell::CONNECTION_OFFLINE),
+            |theme| theme.colors.danger,
+            |theme| theme.colors.negative_subtle,
+            |theme| theme.colors.text_negative,
+        ),
+        FeedConnectionState::Discovering => (
+            tr!(shell::CONNECTION_CONNECTING),
+            |theme| theme.colors.warning,
+            |theme| theme.colors.warning_subtle,
+            |theme| theme.colors.text_warning,
+        ),
+        FeedConnectionState::Authenticating => (
+            tr!(shell::CONNECTION_AUTHENTICATING),
+            |theme| theme.colors.warning,
+            |theme| theme.colors.warning_subtle,
+            |theme| theme.colors.text_warning,
+        ),
+        FeedConnectionState::Streaming => (
+            tr!(shell::CONNECTION_LIVE),
+            |theme| theme.colors.positive,
+            |theme| theme.colors.positive_subtle,
+            |theme| theme.colors.text_positive,
+        ),
+        FeedConnectionState::Recovering => (
+            tr!(shell::CONNECTION_RECONNECTING),
+            |theme| theme.colors.warning,
+            |theme| theme.colors.warning_subtle,
+            |theme| theme.colors.text_warning,
+        ),
+        FeedConnectionState::Stopped => (
+            tr!(shell::CONNECTION_STOPPED),
+            |theme| theme.colors.danger,
+            |theme| theme.colors.negative_subtle,
+            |theme| theme.colors.text_negative,
+        ),
     };
     ConnectionPresentation {
         provider: provider.display(),
@@ -1793,6 +2218,13 @@ pub(super) fn connection_presentation(
             tr!(shell::LATENCY_MEASURING).to_string()
         },
         color,
+        feed_color: color,
+        pill_label: status,
+        pill_bg,
+        pill_text,
+        headline: status,
+        countdown_summary: None,
+        timeline: None,
         market_rows: Vec::new(),
     }
 }

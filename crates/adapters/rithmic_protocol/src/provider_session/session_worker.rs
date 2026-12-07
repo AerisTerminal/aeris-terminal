@@ -254,11 +254,12 @@ pub(super) fn collect_market(
     for instrument_id in &installed.refused_order_levels {
         canonical.refuse_order_levels(instrument_id);
     }
-    // Keep the WebSocket warm at least every 20 s even when Rithmic advertises
-    // a longer heartbeat interval so NAT/firewalls never drop the session.
+    // Keep the WebSocket warm at least every 10 s even when Rithmic advertises
+    // a longer heartbeat interval so dead sockets are detected quickly and RTT
+    // telemetry stays fresh.
     let heartbeat_interval = connection
         .heartbeat_interval()
-        .min(Duration::from_secs(20));
+        .min(Duration::from_secs(10));
     let silence_evidence_fault = config.silence_evidence_fault(generation);
     if let Some(fault) = silence_evidence_fault {
         return collect_authorized_silence_evidence(connection, config, stop, fault);

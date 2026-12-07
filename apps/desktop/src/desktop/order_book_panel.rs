@@ -287,7 +287,7 @@ mod tests {
         assert_eq!(
             saved,
             WorkspaceOrderBookState {
-                chosen_columns: 0b1_1011_1110,
+                chosen_columns: 0b11_1011_1110,
                 imbalance_ratio: 0,
                 large_lot_quantity: 100,
             }

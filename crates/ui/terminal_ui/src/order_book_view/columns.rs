@@ -38,8 +38,8 @@ pub enum OrderBookConnectionState {
 /// only how often the visual ladder snapshots and repaints to prevent packet-rate flicker.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum OrderBookRefreshCadence {
-    Ms50,
     #[default]
+    Ms50,
     Ms75,
     Ms100,
     Ms150,
@@ -180,7 +180,9 @@ impl Default for OrderBookColumnVisibility {
                 | OrderBookColumn::SellTrades.bit()
                 | OrderBookColumn::Price.bit()
                 | OrderBookColumn::BuyTrades.bit()
-                | OrderBookColumn::Ask.bit(),
+                | OrderBookColumn::Ask.bit()
+                | OrderBookColumn::Delta.bit()
+                | OrderBookColumn::Volume.bit(),
             offered: !OrderBookColumn::Queue.bit(),
         }
     }
@@ -266,7 +268,7 @@ pub struct OrderBookHighlights {
 impl Default for OrderBookHighlights {
     fn default() -> Self {
         Self {
-            imbalance_ratio: Some(Self::DEFAULT_IMBALANCE_RATIO),
+            imbalance_ratio: None,
             large_lot_quantity: None,
         }
     }

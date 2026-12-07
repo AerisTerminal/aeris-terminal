@@ -53,18 +53,29 @@ const BAR_CACHE_TAIL_MAX_GAP_SECONDS: i64 = 24 * 60 * 60;
 struct WarmHistorySession {
     transport: RithmicHistorySessionTransport,
     login_revision: u64,
+    provider_generation: u64,
     last_used: Instant,
     last_heartbeat: Instant,
 }
 
 impl WarmHistorySession {
-    fn new(transport: RithmicHistorySessionTransport, login_revision: u64, now: Instant) -> Self {
+    fn new(
+        transport: RithmicHistorySessionTransport,
+        login_revision: u64,
+        provider_generation: u64,
+        now: Instant,
+    ) -> Self {
         Self {
             transport,
             login_revision,
+            provider_generation,
             last_used: now,
             last_heartbeat: now,
         }
+    }
+
+    fn is_stale_generation(&self, provider_generation: u64) -> bool {
+        self.provider_generation != 0 && provider_generation > self.provider_generation
     }
 
     fn heartbeat_cadence(&self) -> Duration {
@@ -251,6 +262,7 @@ impl RithmicHistoryClient {
                 replay_to_fetch,
                 plan.maximum_visible_bars,
                 cached_bars.as_deref(),
+                provider_generation,
                 stop,
             )
             .map_err(|error| error.0)?;
@@ -304,38 +316,49 @@ impl RithmicHistoryClient {
         replay: ReplayEnvelope,
         maximum_visible_bars: usize,
         cached_bars: Option<&[MarketBar]>,
+        provider_generation: u64,
         stop: &Arc<AtomicBool>,
     ) -> Result<(Vec<MarketBar>, Option<FormingBar>, i64), HistoryPlanError> {
         let current_login = self.login.current();
         self.close_expired_warm(current_login, Instant::now());
         if let Some(mut warm) = self.warm.take() {
-            warm.transport.set_stop(Some(Arc::clone(stop)));
-            let collected = collect_replay_with_cache(
-                &mut warm.transport,
-                instrument,
-                interval,
-                replay,
-                maximum_visible_bars,
-                cached_bars,
-                stop,
-            );
-            warm.transport.set_stop(None);
-            match collected {
-                Ok(result) => {
-                    if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
-                        let now = Instant::now();
-                        warm.last_used = now;
-                        warm.last_heartbeat = now;
-                        self.warm = Some(warm);
-                    } else {
-                        close_transport_for_shutdown(warm.transport);
+            if warm.is_stale_generation(provider_generation) {
+                // Previous provider generation retired (e.g. Wi-Fi drop/reconnect):
+                // drop the dead socket immediately without blocking on a logout ACK.
+                drop(warm.transport);
+            } else {
+                warm.transport.set_stop(Some(Arc::clone(stop)));
+                let collected = collect_replay_with_cache(
+                    &mut warm.transport,
+                    instrument,
+                    interval,
+                    replay,
+                    maximum_visible_bars,
+                    cached_bars,
+                    stop,
+                );
+                warm.transport.set_stop(None);
+                match collected {
+                    Ok(result) => {
+                        if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
+                            let now = Instant::now();
+                            warm.provider_generation = provider_generation;
+                            warm.last_used = now;
+                            warm.last_heartbeat = now;
+                            self.warm = Some(warm);
+                        } else {
+                            close_transport_for_shutdown(warm.transport);
+                        }
+                        return Ok(result);
                     }
-                    return Ok(result);
-                }
-                Err(error) => {
-                    close_transport_for_shutdown(warm.transport);
-                    if stop.load(Ordering::Acquire) {
-                        return Err(error);
+                    Err(error) => {
+                        if stop.load(Ordering::Acquire) {
+                            close_transport_for_shutdown(warm.transport);
+                            return Err(error);
+                        }
+                        // Transport failed on the warm socket; drop immediately so
+                        // we don't stall up to 1s waiting for a logout ACK on a dead TCP peer.
+                        drop(warm.transport);
                     }
                 }
             }
@@ -363,6 +386,7 @@ impl RithmicHistoryClient {
                     self.warm = Some(WarmHistorySession::new(
                         transport,
                         current_login,
+                        provider_generation,
                         Instant::now(),
                     ));
                 } else {
@@ -371,7 +395,7 @@ impl RithmicHistoryClient {
                 Ok(result)
             }
             Err(error) => {
-                close_transport_for_shutdown(transport);
+                drop(transport);
                 Err(error)
             }
         }
@@ -424,6 +448,7 @@ impl RithmicHistoryClient {
                             self.warm = Some(WarmHistorySession::new(
                                 transport,
                                 current_login,
+                                0,
                                 Instant::now(),
                             ));
                         } else {
@@ -545,9 +570,13 @@ impl RithmicHistoryClient {
                 else {
                     break;
                 };
-                let Some(fetched) =
-                    self.collect_ticks_with_warm(&instrument, start_i32, end_i32, stop)
-                else {
+                let Some(fetched) = self.collect_ticks_with_warm(
+                    &instrument,
+                    start_i32,
+                    end_i32,
+                    provider_generation,
+                    stop,
+                ) else {
                     break;
                 };
                 let cache = self
@@ -636,41 +665,48 @@ impl RithmicHistoryClient {
         instrument: &RithmicProviderInstrument,
         start_seconds: i32,
         end_seconds: i32,
+        provider_generation: u64,
         stop: &Arc<AtomicBool>,
     ) -> Option<Vec<CachedTick>> {
         let current_login = self.login.current();
         self.close_expired_warm(current_login, Instant::now());
         if let Some(mut warm) = self.warm.take() {
-            warm.transport.set_stop(Some(Arc::clone(stop)));
-            let result = collect_rithmic_footprint_ticks(
-                &mut warm.transport,
-                instrument,
-                start_seconds,
-                end_seconds,
-                MAXIMUM_CACHED_TICKS_PER_SYMBOL,
-                stop,
-            );
-            warm.transport.set_stop(None);
-            match result {
-                Ok(ticks) => {
-                    if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
-                        let now = Instant::now();
-                        warm.last_used = now;
-                        warm.last_heartbeat = now;
-                        self.warm = Some(warm);
-                    } else {
-                        close_transport_for_shutdown(warm.transport);
+            if warm.is_stale_generation(provider_generation) {
+                drop(warm.transport);
+            } else {
+                warm.transport.set_stop(Some(Arc::clone(stop)));
+                let result = collect_rithmic_footprint_ticks(
+                    &mut warm.transport,
+                    instrument,
+                    start_seconds,
+                    end_seconds,
+                    MAXIMUM_CACHED_TICKS_PER_SYMBOL,
+                    stop,
+                );
+                warm.transport.set_stop(None);
+                match result {
+                    Ok(ticks) => {
+                        if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
+                            let now = Instant::now();
+                            warm.provider_generation = provider_generation;
+                            warm.last_used = now;
+                            warm.last_heartbeat = now;
+                            self.warm = Some(warm);
+                        } else {
+                            close_transport_for_shutdown(warm.transport);
+                        }
+                        return Some(ticks);
                     }
-                    return Some(ticks);
-                }
-                Err(error) => {
-                    close_transport_for_shutdown(warm.transport);
-                    if stop.load(Ordering::Acquire) {
-                        return None;
+                    Err(error) => {
+                        if stop.load(Ordering::Acquire) {
+                            close_transport_for_shutdown(warm.transport);
+                            return None;
+                        }
+                        drop(warm.transport);
+                        aeris_observability::diagnostic!(
+                            "Aeris Rithmic warm history tick replay failed ({error}); retrying on fresh history session"
+                        );
                     }
-                    aeris_observability::diagnostic!(
-                        "Aeris Rithmic warm history tick replay failed ({error}); retrying on fresh history session"
-                    );
                 }
             }
         }
@@ -711,6 +747,7 @@ impl RithmicHistoryClient {
                     self.warm = Some(WarmHistorySession::new(
                         transport,
                         current_login,
+                        provider_generation,
                         Instant::now(),
                     ));
                 } else {
@@ -719,7 +756,7 @@ impl RithmicHistoryClient {
                 Some(ticks)
             }
             Err(error) => {
-                close_transport_for_shutdown(transport);
+                drop(transport);
                 aeris_observability::diagnostic!(
                     "Aeris Rithmic footprint tick replay failed for {}: {error}",
                     instrument.descriptor.provider_symbol

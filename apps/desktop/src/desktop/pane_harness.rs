@@ -7016,8 +7016,8 @@ fn pane_harness_order_book_columns_and_highlights_survive_save_and_restore(
     assert_eq!(
         saved,
         WorkspaceOrderBookState {
-            chosen_columns: 0b11_0011_1110,
-            imbalance_ratio: 4,
+            chosen_columns: 0b11_1110,
+            imbalance_ratio: 2,
             large_lot_quantity: 1,
         }
     );
@@ -7033,9 +7033,9 @@ fn pane_harness_order_book_columns_and_highlights_survive_save_and_restore(
     cx.read(|cx| {
         let pane = reopened.pane.read(cx);
         let order_book = pane.order_book.read(cx);
-        assert!(order_book.columns().is_visible(OrderBookColumn::Delta));
-        assert!(order_book.columns().is_visible(OrderBookColumn::Volume));
-        assert_eq!(order_book.highlights().imbalance_ratio(), Some(4));
+        assert!(!order_book.columns().is_visible(OrderBookColumn::Delta));
+        assert!(!order_book.columns().is_visible(OrderBookColumn::Volume));
+        assert_eq!(order_book.highlights().imbalance_ratio(), Some(2));
         assert_eq!(order_book.highlights().large_lot_quantity(), Some(1));
         assert_eq!(pane.workspace_order_book_state(cx), Some(saved));
         assert!(

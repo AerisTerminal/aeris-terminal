@@ -134,15 +134,31 @@ impl Coordinator<'_> {
         }
         if let Some(epoch) = self.provider_epochs.current(provider, generation.0.get()) {
             for series in missing_candles {
+                self.history.clear_retry(
+                    &series,
+                    epoch,
+                    super::super::history::tracker::LaneKind::Current,
+                );
                 self.transition_candle_series(&series, SeriesInput::Online(epoch));
             }
         }
         for series in missing_trades {
-            if self
+            if let Some(epoch) = self
                 .provider_epochs
                 .current(&series.provider_id, generation.0.get())
-                .is_none_or(|epoch| self.history.inflight(&series, epoch).is_none())
             {
+                if self.history.inflight(&series, epoch).is_none() {
+                    // The provider session is now confirmed online: clear any
+                    // transient retry backoff from a pre-online DNS/connect race
+                    // so all charts recover together without staggered timers.
+                    self.history.clear_retry(
+                        &series,
+                        epoch,
+                        super::super::history::tracker::LaneKind::Current,
+                    );
+                    self.request_series_history_recovery(&series, generation);
+                }
+            } else {
                 self.request_series_history_recovery(&series, generation);
             }
         }

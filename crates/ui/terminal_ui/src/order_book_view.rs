@@ -152,13 +152,13 @@ impl OrderBookRenderMetrics {
 // The narrow columns hold an uppercase 11 px header; at 0.15 the longest
 // shipped translation (Spanish and Portuguese "COMPRA") still fits.
 const PNL_WIDTH: f32 = 0.10;
-const BOOK_WIDTH: f32 = 0.25;
-const TRADE_WIDTH: f32 = 0.15;
-const PRICE_WIDTH: f32 = 0.20;
+const BOOK_WIDTH: f32 = 0.22;
+const TRADE_WIDTH: f32 = 0.13;
+const PRICE_WIDTH: f32 = 0.30;
 const ORDERS_WIDTH: f32 = 0.15;
 const QUEUE_WIDTH: f32 = 0.30;
-const DELTA_WIDTH: f32 = 0.15;
-const VOLUME_WIDTH: f32 = 0.20;
+const DELTA_WIDTH: f32 = 0.13;
+const VOLUME_WIDTH: f32 = 0.16;
 /// A queue cell lists at most this many leading orders; the rest show as a count.
 const MAXIMUM_QUEUE_CELL_ORDERS: usize = 12;
 
@@ -2016,7 +2016,7 @@ fn price_spine_cell(
     };
     let mut cell = table_cell(width)
         .relative()
-        .px_2()
+        .px_1()
         .justify_center()
         .text_center()
         .bg(gpui_color(bg))
@@ -2862,6 +2862,8 @@ mod tests {
                 OrderBookColumn::Price,
                 OrderBookColumn::BuyTrades,
                 OrderBookColumn::Ask,
+                OrderBookColumn::Delta,
+                OrderBookColumn::Volume,
             ]
         );
         assert!(columns.toggle(OrderBookColumn::Orders));
@@ -3616,17 +3618,17 @@ mod tests {
     }
 
     #[test]
-    fn delta_and_volume_columns_start_hidden_and_persist_as_stable_bits() {
+    fn delta_and_volume_columns_start_visible_and_persist_as_stable_bits() {
         let mut columns = OrderBookColumnVisibility::default();
-        assert!(!columns.is_visible(OrderBookColumn::Delta));
-        assert!(!columns.is_visible(OrderBookColumn::Volume));
+        assert!(columns.is_visible(OrderBookColumn::Delta));
+        assert!(columns.is_visible(OrderBookColumn::Volume));
         assert!(columns.is_offered(OrderBookColumn::Delta));
         assert!(columns.is_offered(OrderBookColumn::Volume));
-        assert_eq!(columns.chosen_bits(), 0b11_1110);
+        assert_eq!(columns.chosen_bits(), 0b11_0011_1110);
 
         assert!(columns.toggle(OrderBookColumn::Delta));
         assert!(columns.toggle(OrderBookColumn::Volume));
-        assert_eq!(columns.chosen_bits(), 0b11_0011_1110);
+        assert_eq!(columns.chosen_bits(), 0b11_1110);
         let width = OrderBookColumn::ALL
             .into_iter()
             .filter(|column| columns.is_visible(*column))
@@ -3779,9 +3781,9 @@ mod tests {
     }
 
     #[test]
-    fn highlights_default_to_three_to_one_and_cycle_through_offered_choices() {
+    fn highlights_default_to_off_and_cycle_through_offered_choices() {
         let highlights = OrderBookHighlights::default();
-        assert_eq!(highlights.imbalance_ratio(), Some(3));
+        assert_eq!(highlights.imbalance_ratio(), None);
         assert_eq!(highlights.large_lot_quantity(), None);
         let ratios = std::iter::successors(Some(highlights), |current| {
             Some(current.with_next_imbalance_ratio())
@@ -3789,7 +3791,7 @@ mod tests {
         .take(6)
         .map(OrderBookHighlights::imbalance_ratio)
         .collect::<Vec<_>>();
-        assert_eq!(ratios, [Some(3), Some(4), Some(5), None, Some(2), Some(3)]);
+        assert_eq!(ratios, [None, Some(2), Some(3), Some(4), Some(5), None]);
         let lots = std::iter::successors(Some(highlights), |current| {
             Some(current.with_next_large_lot_quantity())
         })
@@ -3827,6 +3829,14 @@ mod tests {
         let first = price_grid_frame();
         view.update(cx, |view, view_cx| {
             view.install_frame(Arc::new(first.clone()), view_cx);
+            assert_eq!(
+                view.volume_peak,
+                Some(VolumeProfilePeak {
+                    price: 20_025,
+                    total: 11
+                })
+            );
+            view.toggle_column(OrderBookColumn::Volume, view_cx);
             assert_eq!(
                 view.volume_peak, None,
                 "a hidden Volume column computes nothing"
