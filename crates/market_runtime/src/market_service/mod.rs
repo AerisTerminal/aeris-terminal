@@ -12,6 +12,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::engine::{
+    ClientId, ConsumerId, ConsumerIdentity, ConsumerResourceClass, EngineError, GenerationId,
+    InstrumentStreamKey, LeaseOwner, MarketDataLeaseId, MarketEngine, MarketEngineConfig,
+    MarketStream, ProviderCapabilities as EngineProviderCapabilities, ProviderConfig,
+    ProviderGeneration, ProviderHealth, ProviderRequest, SeriesSnapshot, SeriesTailOperation,
+    StreamRequirements, Viewport, WorkspaceId,
+};
 use crate::{
     EngineFaultCode, FailureStage, ProviderCatalogRejected, ProviderCatalogRejectionReason,
     ProviderCatalogSymbol, ProviderConnectionState, ProviderInstrumentSearchResult,
@@ -33,13 +40,6 @@ use aeris_market_data::{
     MarketTrade, OrderBook, OrderBookApplyOutcome, OrderBookState as CanonicalOrderBookState,
     OrderLevelApplyOutcome, OrderLevelBook, OrderLevelEvent, OrderLevelInterruption,
     OrderLevelState, TopOfBookQuote, merge_live_candle,
-};
-use crate::engine::{
-    ClientId, ConsumerId, ConsumerIdentity, ConsumerResourceClass, EngineError, GenerationId,
-    InstrumentStreamKey, LeaseOwner, MarketDataLeaseId, MarketEngine, MarketEngineConfig,
-    MarketStream, ProviderCapabilities as EngineProviderCapabilities, ProviderConfig,
-    ProviderGeneration, ProviderHealth, ProviderRequest, SeriesSnapshot, SeriesTailOperation,
-    StreamRequirements, Viewport, WorkspaceId,
 };
 use aeris_provider_spi::HistoryRange;
 
@@ -468,6 +468,11 @@ enum Command {
         Vec<(ConsumerId, usize)>,
         Reply<Vec<(u64, crate::MarketConsumerEvent)>>,
     ),
+    HistoryCachedPreview {
+        series: BarSeriesKey,
+        provider_generation: ProviderGeneration,
+        snapshot: HistorySnapshot,
+    },
     HistoryCompleted(
         BarSeriesKey,
         ProviderGeneration,
@@ -475,6 +480,13 @@ enum Command {
         Result<HistorySnapshot, String>,
         history::tracker::HistoryTicket,
     ),
+    HistoricalTradesCompleted {
+        provider_id: String,
+        instrument_id: String,
+        entitlement_id: String,
+        provider_generation: ProviderGeneration,
+        trades: Vec<MarketTrade>,
+    },
 }
 
 /// Cloneable no-payload wake edge shared with provider workers.
@@ -865,6 +877,45 @@ pub trait HistorySource: Send + 'static {
     /// # Errors
     /// Returns a provider-supplied error detail when historical bars cannot be loaded.
     fn fetch(&mut self, request: &HistoryRequest) -> Result<HistorySnapshot, String>;
+
+    /// Optional fast local-cache preview snapshot returned before the network
+    /// `fetch()` runs so the chart can paint cached bars on Frame 1 (<50 ms).
+    fn cached_snapshot(&mut self, _request: &HistoryRequest) -> Option<HistorySnapshot> {
+        None
+    }
+
+    /// Optional historical trade backfill executed on the history worker after
+    /// current chart bars load, reusing the warm history transport so footprints
+    /// populate immediately without extra logins.
+    fn fetch_historical_trades(
+        &mut self,
+        _series: &BarSeriesKey,
+        _provider_generation: u64,
+        _instrument: &InstallProviderInstrument,
+        _stop: &Arc<AtomicBool>,
+    ) -> Vec<MarketTrade> {
+        Vec::new()
+    }
+
+    /// Optional progressive chunked historical trade backfill (newest-bars-first).
+    /// Returning `false` from `on_chunk` cancels remaining older chunks.
+    fn fetch_historical_trades_chunked(
+        &mut self,
+        series: &BarSeriesKey,
+        provider_generation: u64,
+        instrument: &InstallProviderInstrument,
+        stop: &Arc<AtomicBool>,
+        on_chunk: &mut dyn FnMut(Vec<MarketTrade>) -> bool,
+    ) {
+        let trades = self.fetch_historical_trades(series, provider_generation, instrument, stop);
+        if !trades.is_empty() && !on_chunk(trades) {
+            return;
+        }
+    }
+
+    /// Periodic idle hook invoked on the history worker thread while waiting
+    /// for the next request so stateful transports can release idle sessions.
+    fn on_idle(&mut self) {}
 }
 
 /// How the coordinator flushes queued demand updates for a provider.
@@ -1268,6 +1319,8 @@ const TEST_LOGIN_SCHEMA: descriptors::LoginSchema = descriptors::LoginSchema {
         },
     ],
     discover_servers: true,
+    default_system: None,
+    helper_hint: None,
 };
 
 #[cfg(test)]

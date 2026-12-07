@@ -6,10 +6,10 @@
 //! `market_service`. The runtime produces deterministic recalculation plans and shared upstream
 //! stream requirements without creating provider work itself.
 
-use aeris_market_data::BarSeriesKey;
 use crate::engine::{
     ConsumerId, MarketDataLeaseId, MarketEngine, MarketStream, StreamRequirements,
 };
+use aeris_market_data::BarSeriesKey;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroU64,
@@ -1946,16 +1946,12 @@ impl StudyRuntime {
                         !matches!(
                             effective_update_cadence(node),
                             StudyUpdateCadence::OnBarClose
-                        ) && node
-                            .definition
-                            .dependencies
-                            .iter()
-                            .any(|dep| match dep {
-                                StudyDependency::Market(input) => {
-                                    input.series == *series && input.streams.contains(change.stream)
-                                }
-                                StudyDependency::Output(_) => false,
-                            })
+                        ) && node.definition.dependencies.iter().any(|dep| match dep {
+                            StudyDependency::Market(input) => {
+                                input.series == *series && input.streams.contains(change.stream)
+                            }
+                            StudyDependency::Output(_) => false,
+                        })
                     })
                 })
         })

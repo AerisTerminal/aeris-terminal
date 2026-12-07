@@ -294,6 +294,38 @@ impl RithmicOrderConnection {
         )
     }
 
+    /// Requests account RMS / currency limits; rows arrive before one completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RithmicSessionError::RequestInFlight`] while a listing is
+    /// outstanding, or a redacted protocol or transport failure.
+    pub fn request_account_rms_info(
+        &mut self,
+        request: crate::AccountRmsInfoRequest<'_>,
+    ) -> Result<(), RithmicSessionError> {
+        self.start_exclusive(
+            RithmicRequestKind::AccountRmsInfo,
+            OrderPlantRequest::AccountRmsInfo(request),
+        )
+    }
+
+    /// Requests exchange market-data entitlements; rows arrive before one completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RithmicSessionError::RequestInFlight`] while a listing is
+    /// outstanding, or a redacted protocol or transport failure.
+    pub fn request_exchange_permissions(
+        &mut self,
+        request: crate::ExchangePermissionsRequest<'_>,
+    ) -> Result<(), RithmicSessionError> {
+        self.start_exclusive(
+            RithmicRequestKind::ExchangePermissions,
+            OrderPlantRequest::ExchangePermissions(request),
+        )
+    }
+
     /// Lists trade routes, optionally subscribing to pushed route updates.
     ///
     /// # Errors

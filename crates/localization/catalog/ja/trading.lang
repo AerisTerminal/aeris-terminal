@@ -265,3 +265,28 @@ change_wakes_bound = 登録できるアカウント変更通知は最大 {max} �
 change_wakes_unavailable = アカウント変更通知を利用できません
 account_client_start_failed = デスクトップのアカウントクライアントを開始できませんでした
 stale_order_notice = 編集前に注文が変更されたため、訂正されませんでした
+
+
+# Provider agreements
+agreements_button = 利用規約
+agreements_checking = 規約を確認しています…
+agreements_none_pending = 必要な規約はすべて承認済みです。
+agreement_subtitle = {provider} · 規約 {current} / {total}
+agreement_body_empty = プロバイダーから規約本文が返されませんでした。下のWebポータルから規約を確認して承認してください。
+agreement_capacity_label = マーケットデータ購読者区分（必須）
+agreement_capacity_hint = 承認前にご自身の区分を正しく選択してください。Aerisが事前に選択することはありません。
+agreement_non_professional = 非プロフェッショナル
+agreement_professional = プロフェッショナル
+agreement_accept = 規約に同意する
+agreement_accepting = 承認中
+agreement_open_web_portal = Webポータルを開く
+agreement_recheck = ステータスを再確認
+agreement_rechecking = 確認中
+
+# Broker plant status & entitlement
+connecting_status = 接続中…
+order_plant_offline_badge = 注文プラントオフライン
+order_plant_connected = 注文プラント接続済み
+order_plant_offline = 注文プラントオフライン
+order_plant_connecting = ブローカー注文プラントに接続中…
+detecting_feed_level = 検出中…

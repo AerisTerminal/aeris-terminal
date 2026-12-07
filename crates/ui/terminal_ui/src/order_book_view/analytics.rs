@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use aeris_market_data::AggressorTradeVolumes;
 
 use crate::OrderBookFrame;
-use crate::order_book::compact_quantity_text;
+use crate::order_book::compact_dom_quantity_text;
 
-use super::layout::{ceil_price_to_tick, floor_price_to_tick, price_grid_layout};
+use super::layout::{ceil_price_to_tick, floor_price_to_tick};
 
 /// The side whose aggressors dominated the volume traded at one price.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,10 +64,12 @@ pub(super) struct VolumeProfilePeak {
 }
 
 /// The point of control on the rows the ladder shows: price-grid rows group volume
-/// exactly as `grouped_trade_volumes_at_price` does, and the real-level ladder reads
-/// each exact price.
-pub(super) fn volume_profile_peak(frame: &OrderBookFrame) -> Option<VolumeProfilePeak> {
-    let tick = price_grid_layout(frame).map_or(1, |grid| grid.tick);
+/// by the active effective tick, and the real-level ladder reads each exact price.
+pub(super) fn volume_profile_peak(
+    frame: &OrderBookFrame,
+    effective_tick: Option<i64>,
+) -> Option<VolumeProfilePeak> {
+    let tick = effective_tick.filter(|tick| *tick > 0).unwrap_or(1);
     grouped_volume_peak(&frame.traded_volumes, tick)
 }
 
@@ -135,16 +137,29 @@ pub(super) struct DepthTotals {
 pub(super) fn depth_totals(frame: &OrderBookFrame) -> Option<DepthTotals> {
     let mut total_bid: i128 = 0;
     let mut total_ask: i128 = 0;
-    for row in &frame.rows {
-        if let Some(quantity) = row.bid.as_ref().and_then(|level| level.quantity)
+    if frame.rows.is_empty() {
+        if let Some(quantity) = frame.best_bid.as_ref().and_then(|level| level.quantity)
             && quantity > 0
         {
-            total_bid = total_bid.saturating_add(i128::from(quantity));
+            total_bid = i128::from(quantity);
         }
-        if let Some(quantity) = row.ask.as_ref().and_then(|level| level.quantity)
+        if let Some(quantity) = frame.best_ask.as_ref().and_then(|level| level.quantity)
             && quantity > 0
         {
-            total_ask = total_ask.saturating_add(i128::from(quantity));
+            total_ask = i128::from(quantity);
+        }
+    } else {
+        for row in &frame.rows {
+            if let Some(quantity) = row.bid.as_ref().and_then(|level| level.quantity)
+                && quantity > 0
+            {
+                total_bid = total_bid.saturating_add(i128::from(quantity));
+            }
+            if let Some(quantity) = row.ask.as_ref().and_then(|level| level.quantity)
+                && quantity > 0
+            {
+                total_ask = total_ask.saturating_add(i128::from(quantity));
+            }
         }
     }
     let combined = total_bid.saturating_add(total_ask);
@@ -163,13 +178,38 @@ pub(super) fn depth_totals(frame: &OrderBookFrame) -> Option<DepthTotals> {
         ask_pct: 100 - bid_pct,
         bid_ratio,
         ask_ratio: (1.0 - bid_ratio).clamp(0.0, 1.0),
-        bid_total_text: compact_quantity_text(
+        bid_total_text: compact_dom_quantity_text(
             i64::try_from(total_bid).unwrap_or(i64::MAX),
             frame.quantity_scale,
         ),
-        ask_total_text: compact_quantity_text(
+        ask_total_text: compact_dom_quantity_text(
             i64::try_from(total_ask).unwrap_or(i64::MAX),
             frame.quantity_scale,
         ),
     })
+}
+
+/// 90th-percentile visible quantity so a single fleeting outlier wall does not collapse every
+/// other depth bar on screen.
+pub(super) fn percentile_90_quantity(values: &mut [i64]) -> i64 {
+    if values.is_empty() {
+        return 0;
+    }
+    values.sort_unstable();
+    let idx = (values.len().saturating_sub(1) * 9 + 5) / 10;
+    values[idx.min(values.len() - 1)]
+}
+
+/// Asymmetric EMA smoother for depth-bar reference scaling: responds promptly to real liquidity
+/// expansion (`alpha_up = 0.25`) and decays smoothly (`alpha_down = 0.08`) to stop flicker.
+pub(super) fn smooth_reference_max(current: f64, sample: i64) -> f64 {
+    let target = (sample.max(0)) as f64;
+    if target <= 0.0 {
+        return current * 0.92;
+    }
+    if current <= 0.0 {
+        return target;
+    }
+    let alpha = if target >= current { 0.25 } else { 0.08 };
+    current + alpha * (target - current)
 }

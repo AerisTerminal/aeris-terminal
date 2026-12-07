@@ -265,3 +265,28 @@ change_wakes_bound = 계정 변경 알림은 최대 {max}개까지 등록할 수
 change_wakes_unavailable = 계정 변경 알림을 사용할 수 없습니다
 account_client_start_failed = 데스크톱 계정 클라이언트를 시작할 수 없습니다
 stale_order_notice = 편집하기 전에 주문이 변경되어 정정되지 않았습니다
+
+
+# Provider agreements
+agreements_button = 약관
+agreements_checking = 약관 확인 중…
+agreements_none_pending = 필수 약관에 모두 동의했습니다.
+agreement_subtitle = {provider} · 약관 {current} / {total}
+agreement_body_empty = 공급자가 약관 본문을 반환하지 않았습니다. 아래 웹 포털에서 약관을 확인하고 동의해 주세요.
+agreement_capacity_label = 시장 데이터 구독자 구분 (필수)
+agreement_capacity_hint = 동의하기 전에 본인 구분을 정직하게 선택해 주세요. Aeris는 이를 미리 선택하지 않습니다.
+agreement_non_professional = 비전문가
+agreement_professional = 전문가
+agreement_accept = 약관 동의
+agreement_accepting = 동의 처리 중
+agreement_open_web_portal = 웹 포털 열기
+agreement_recheck = 상태 다시 확인
+agreement_rechecking = 확인 중
+
+# Broker plant status & entitlement
+connecting_status = 연결 중…
+order_plant_offline_badge = 주문 플랜트 오프라인
+order_plant_connected = 주문 플랜트 연결됨
+order_plant_offline = 주문 플랜트 오프라인
+order_plant_connecting = 브로커 주문 플랜트에 연결 중…
+detecting_feed_level = 감지 중…

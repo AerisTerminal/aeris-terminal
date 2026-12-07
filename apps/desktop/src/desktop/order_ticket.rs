@@ -563,7 +563,11 @@ impl<'a> TicketView<'a> {
             trading.order_entry.selected_account_id.as_ref(),
             instrument.as_ref(),
         );
-        let account_ready = account.is_some()
+        let account_connected = account.is_some_and(|account| {
+            account.environment == aeris_trading::AccountEnvironment::Simulated
+                || set.is_some_and(|set| set.connected_broker_accounts.contains(&account.id))
+        });
+        let account_ready = account_connected
             && super::selected_account_lock_reason(super::PaneLockView {
                 selected_account: trading.order_entry.selected_account_id.as_ref(),
                 locks: set.map_or(&[], |set| set.risk_locks.as_slice()),
@@ -842,13 +846,17 @@ fn ticket_money<'a>(
         })
         .flatten();
     let daily_pnl = view.account.and_then(|account| {
-        state
-            .store
-            .current()?
-            .risk_meters
+        let set = state.store.current()?;
+        set.risk_meters
             .iter()
             .find(|meter| meter.account_id == account.id && meter.enabled)
             .map(|meter| meter.current_realized_pnl)
+            .or_else(|| {
+                set.account_pnl
+                    .iter()
+                    .find(|pnl| pnl.account_id == account.id)
+                    .and_then(|pnl| pnl.broker_day_pnl)
+            })
     });
     (currency, open_pnl, daily_pnl)
 }
@@ -1064,8 +1072,15 @@ fn account_field(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -
             .store
             .current()
             .into_iter()
-            .flat_map(|set| &set.accounts)
-            .filter(|account| view.broker.is_some() && TicketBroker::of(account) == view.broker)
+            .flat_map(|set| {
+                set.accounts.iter().filter(move |account| {
+                    view.broker.is_some()
+                        && TicketBroker::of(account) == view.broker
+                        && (account.environment == aeris_trading::AccountEnvironment::Simulated
+                            || set.connected_broker_accounts.contains(&account.id)
+                            || view.account.is_some_and(|selected| selected.id == account.id))
+                })
+            })
             .enumerate();
         select_menu("ticket_account_menu", theme).children(accounts.map(|(index, account)| {
             let choose = state.app.clone();

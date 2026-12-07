@@ -948,6 +948,7 @@ impl Coordinator<'_> {
         if matches!(event.kind, ProviderEventKind::TransportReplaced) {
             match self.provider_registry.rebind(event.provider) {
                 Ok(Some(epoch)) => {
+                    self.history.cancel_provider(event.provider);
                     self.provider_epochs
                         .bind_wire(event.provider, epoch, event.wire_generation);
                     self.session_mut(event.provider).accepted = None;
@@ -2300,8 +2301,8 @@ impl Coordinator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aeris_market_data::{AggressorTradeVolumes, DepthLevel, EventMetadata, QualifiedTimestamp};
     use crate::engine::StreamRequirements;
+    use aeris_market_data::{AggressorTradeVolumes, DepthLevel, EventMetadata, QualifiedTimestamp};
     use std::num::NonZeroU64;
 
     fn generation() -> ProviderGeneration {

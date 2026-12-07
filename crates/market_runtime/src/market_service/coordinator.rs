@@ -29,6 +29,7 @@ use super::{
     TradeModel,
     lifecycle::{SeriesLifecycle, SeriesState},
 };
+use crate::engine::fence::{ConsumerTag, Epoch, EpochSequence};
 use crate::{
     MarketRuntimeEvent, MarketStudyOutputSnapshot,
     study::{
@@ -36,7 +37,6 @@ use crate::{
         StudyRuntimeError,
     },
 };
-use crate::engine::fence::{ConsumerTag, Epoch, EpochSequence};
 use aeris_observability::diagnostic;
 
 pub(super) struct OwnedCoordinatorChannels {
@@ -914,6 +914,56 @@ impl Coordinator<'_> {
                     self.history_completed(&ticket, generation, range, result);
                 }
             }
+            Command::HistoryCachedPreview {
+                series,
+                provider_generation,
+                snapshot,
+            } => {
+                if !snapshot.bars.is_empty()
+                    && self
+                        .engine
+                        .provider_status(&series.provider_id)
+                        .and_then(|status| status.generation)
+                        == Some(provider_generation)
+                    && self.engine.has_subscription(&series)
+                    && self.engine.series_snapshot(&series).is_none()
+                    && let Ok(publications) = self.engine.install_history(
+                        provider_generation,
+                        &series,
+                        snapshot.price_scale,
+                        snapshot.quantity_scale,
+                        snapshot.bars,
+                    )
+                {
+                    diagnostic!(
+                        "Aeris market cached preview installed for {} generation={}",
+                        series.instrument_id,
+                        provider_generation.0.get()
+                    );
+                    self.publish_installed_history(&publications);
+                }
+            }
+            Command::HistoricalTradesCompleted {
+                provider_id,
+                instrument_id,
+                entitlement_id,
+                provider_generation,
+                trades,
+            } => {
+                if self
+                    .engine
+                    .provider_status(&provider_id)
+                    .and_then(|status| status.generation)
+                    == Some(provider_generation)
+                    && let Some(order_book) = self
+                        .order_books
+                        .get_mut(&(provider_id.clone(), instrument_id.clone()))
+                    && order_book.instrument.entitlement_id == entitlement_id
+                    && order_book.prepend_historical_trades(&trades)
+                {
+                    self.broadcast_dirty_trade_tapes();
+                }
+            }
             Command::SelectAndDemand(client_id, request, reply) => {
                 let _ = reply.send(self.begin_selection(client_id, request));
             }
@@ -1063,7 +1113,9 @@ impl Coordinator<'_> {
             Command::ProbeFailWebSocket(..) => unreachable!("probe control is a service command"),
             Command::Request(..)
             | Command::SelectAndDemand(..)
+            | Command::HistoryCachedPreview { .. }
             | Command::HistoryCompleted(..)
+            | Command::HistoricalTradesCompleted { .. }
             | Command::ProviderWake
             | Command::Status(..)
             | Command::Attach(..)
@@ -1096,6 +1148,7 @@ mod tests {
 
     use super::super::lifecycle::RecoveryReason;
     use super::*;
+    use crate::engine::{ConsumerResourceClass, GenerationId, Viewport, WorkspaceId};
     use crate::market_service::{
         FormingBar, HISTORY_SERIES_HIGH_WATERMARK, HISTORY_SERIES_TARGET_BARS, HistoryRange,
         HistorySnapshot, INITIAL_HISTORY_BARS, MAXIMUM_HISTORY_RETRIES, MAXIMUM_STORED_BARS,
@@ -1115,7 +1168,6 @@ mod tests {
         AggressorSide, BarPeriod, DepthLevel, DepthSnapshot, EventMetadata, MarketBar, MarketTrade,
         OrderBookState, QualifiedTimestamp, TopOfBookQuote,
     };
-    use crate::engine::{ConsumerResourceClass, GenerationId, Viewport, WorkspaceId};
     use std::num::NonZeroU64;
 
     const _: () = {
@@ -4942,9 +4994,8 @@ mod tests {
         assert_eq!(published(&coordinator), Some(Status::Live));
         coordinator.transition_candle_series(&series, SeriesInput::ProviderOffline(epoch));
         assert_eq!(published(&coordinator), Some(Status::Recovering));
-        let mut epochs = crate::engine::fence::EpochSequence::<
-            crate::engine::fence::ProviderTag,
-        >::default();
+        let mut epochs =
+            crate::engine::fence::EpochSequence::<crate::engine::fence::ProviderTag>::default();
         epochs.next();
         let replacement = epochs.next();
         coordinator.transition_candle_series(&series, SeriesInput::Online(replacement));
@@ -9153,5 +9204,201 @@ mod tests {
             assert!(coordinator.engine.current_demand(owner).is_none());
             assert!(coordinator.order_books.is_empty());
         }
+    }
+
+    #[test]
+    fn resource_class_transitions_reset_trade_tape_stream_continuity() {
+        let mut coordinator = coordinator();
+        let (history_sender, _history_receiver) = std::sync::mpsc::sync_channel(8);
+        coordinator.providers.records.insert(
+            "rithmic",
+            super::super::ProviderDispatchRecord {
+                descriptor: super::super::RITHMIC_DESCRIPTOR,
+                history: Box::leak(Box::new(history_sender)),
+                lifecycle: None,
+                realtime: None,
+                display_depth: None,
+                catalog: None,
+            },
+        );
+        let owner = consumer(1);
+        let peer = consumer(2);
+        let inst = instrument();
+        let selected = series();
+        coordinator.attached.insert(client(1));
+        for id in [owner, peer] {
+            coordinator
+                .handle_register(ConsumerIdentity {
+                    client_id: client(1),
+                    workspace_id: WorkspaceId(nonzero(1)),
+                    consumer_id: id,
+                })
+                .expect("consumer registers");
+        }
+        coordinator
+            .engine
+            .begin_provider_session("rithmic", ProviderGeneration(nonzero(1)))
+            .expect("provider session");
+        coordinator
+            .install_provider_instrument(&inst)
+            .expect("instrument installs");
+        for id in [owner, peer] {
+            coordinator
+                .engine
+                .set_series_demand_with_streams(
+                    id,
+                    generation(1),
+                    &selected,
+                    StreamRequirements::BARS.with(MarketStream::Trades),
+                )
+                .expect("series and trade demand installs");
+        }
+        coordinator.reconcile_order_books();
+
+        let key = (inst.provider.clone(), inst.instrument_id.clone());
+        let push_trade = |coordinator: &mut Coordinator<'_>, seq: u64| {
+            let book = coordinator.order_books.get_mut(&key).expect("order book");
+            let ts = 1_700_000_000_000_000_000_i64 + i64::try_from(seq).unwrap() * 1_000_000_000;
+            let trade = aeris_market_data::MarketTrade {
+                metadata: aeris_market_data::EventMetadata {
+                    provider_id: inst.provider.clone(),
+                    instrument_id: inst.instrument_id.clone(),
+                    entitlement_id: inst.entitlement_id.clone(),
+                    source_sequence: seq,
+                    session_generation: 1,
+                    timestamps: aeris_market_data::QualifiedTimestamp {
+                        exchange_unix_nanos: Some(ts),
+                        provider_unix_nanos: Some(ts),
+                        received_unix_nanos: ts,
+                    },
+                },
+                trade_id: format!("t-{seq}"),
+                price: 10_000,
+                quantity: 1,
+                aggressor: aeris_market_data::AggressorSide::Buy,
+            };
+            assert!(book.accept_recent_trade(&trade));
+        };
+
+        // Initial foreground publish starts with a covering Reset, then Appends.
+        push_trade(&mut coordinator, 1);
+        coordinator.publish_trade_tape_to_consumer(owner);
+        let first = coordinator
+            .events
+            .get_mut(&owner)
+            .expect("events")
+            .tape_updates
+            .pop_front()
+            .expect("initial reset");
+        assert!(matches!(
+            first,
+            MarketRuntimeEvent::TradeTapeUpdate(update)
+                if matches!(update.operation, crate::MarketTradeTapeOperation::Reset { ref trades } if trades.len() == 1)
+        ));
+
+        push_trade(&mut coordinator, 2);
+        coordinator.publish_trade_tape_to_consumer(owner);
+        assert!(matches!(
+            coordinator
+                .events
+                .get_mut(&owner)
+                .expect("events")
+                .tape_updates
+                .pop_front(),
+            Some(MarketRuntimeEvent::TradeTapeUpdate(update))
+                if matches!(update.operation, crate::MarketTradeTapeOperation::Append { from_ordinal: 2, ref trades } if trades.len() == 1)
+        ));
+
+        // Queue one more trade while visible, then hide to Background: queued tape updates
+        // must be purged so nothing leaks while hidden and cursor must reset.
+        push_trade(&mut coordinator, 3);
+        coordinator.publish_trade_tape_to_consumer(owner);
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        coordinator.handle_resource_class(
+            client(1),
+            owner,
+            ConsumerResourceClass::Background,
+            &reply,
+        );
+        result.recv().expect("reply").expect("background succeeds");
+        assert!(
+            coordinator
+                .events
+                .get(&owner)
+                .expect("events")
+                .tape_updates
+                .is_empty(),
+            "hiding a pane must purge queued incremental tape updates"
+        );
+
+        // Return to Foreground: must send a covering Reset (not a gapped Append).
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        coordinator.handle_resource_class(
+            client(1),
+            owner,
+            ConsumerResourceClass::Foreground,
+            &reply,
+        );
+        result.recv().expect("reply").expect("foreground succeeds");
+        let mut drained = Vec::new();
+        while let Some(event) = coordinator
+            .events
+            .get_mut(&owner)
+            .expect("events")
+            .tape_updates
+            .pop_front()
+        {
+            if let MarketRuntimeEvent::TradeTapeUpdate(update) = event {
+                drained.push(update);
+            }
+        }
+        assert!(
+            !drained.is_empty()
+                && drained
+                    .iter()
+                    .all(|u| matches!(u.operation, crate::MarketTradeTapeOperation::Reset { .. })),
+            "restoring Foreground must emit a covering Reset, never a gapped Append: {drained:?}"
+        );
+
+        // Now simulate a rapid Background->Foreground toggle that coalesced into just
+        // Foreground after the pane's mailbox purged an in-flight Append: Foreground
+        // must still emit a covering Reset.
+        push_trade(&mut coordinator, 4);
+        coordinator.publish_trade_tape_to_consumer(owner);
+        let _ = coordinator
+            .events
+            .get_mut(&owner)
+            .expect("events")
+            .tape_updates
+            .pop_front();
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        coordinator.handle_resource_class(
+            client(1),
+            owner,
+            ConsumerResourceClass::Foreground,
+            &reply,
+        );
+        result
+            .recv()
+            .expect("reply")
+            .expect("coalesced foreground succeeds");
+        let mut recovered = Vec::new();
+        while let Some(event) = coordinator
+            .events
+            .get_mut(&owner)
+            .expect("events")
+            .tape_updates
+            .pop_front()
+        {
+            if let MarketRuntimeEvent::TradeTapeUpdate(update) = event {
+                recovered.push(update);
+            }
+        }
+        assert!(
+            recovered
+                .iter()
+                .any(|u| matches!(u.operation, crate::MarketTradeTapeOperation::Reset { .. })),
+            "a coalesced Foreground transition must emit a covering Reset: {recovered:?}"
+        );
     }
 }

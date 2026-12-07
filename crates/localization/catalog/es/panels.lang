@@ -731,3 +731,6 @@ notifications_triggered_empty = No hay alertas activadas
 notifications_running_empty = No hay alertas en curso
 notifications_triggered_at = Activada {time}
 notifications_last_triggered = Última activación {time}
+
+order_book_refresh_rate = Frecuencia de actualización
+order_book_reset_trades = Restablecer operaciones recientes

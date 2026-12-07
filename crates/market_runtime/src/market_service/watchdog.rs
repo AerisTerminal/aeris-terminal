@@ -2,8 +2,8 @@
 
 use std::time::{Duration, Instant};
 
-use aeris_instruments::SessionPhase;
 use crate::engine::ProviderHealth;
+use aeris_instruments::SessionPhase;
 
 pub(super) const OPEN_STALL_THRESHOLD: Duration = Duration::from_secs(30);
 /// Unknown calendars receive ten times the open-market grace period.

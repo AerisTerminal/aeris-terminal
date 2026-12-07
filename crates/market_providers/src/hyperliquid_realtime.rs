@@ -1807,7 +1807,8 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = ProviderCoordinatorWake::for_tests();
         let sink = ProviderEventSink {
-            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default()
+                .next(),
         };
         // Fill the queue so the lifecycle emission must retry under
         // backpressure instead of dropping the epoch-opening event.
@@ -1856,7 +1857,8 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let wake = ProviderCoordinatorWake::for_tests();
         let sink = ProviderEventSink {
-            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default()
+                .next(),
         };
         assert!(emit_lifecycle(
             &events,
@@ -2465,7 +2467,8 @@ mod tests {
             .expect("demand");
         controls
             .send(HyperliquidRealtimeControl::Connect(ProviderEventSink {
-                epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default().next(),
+                epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default()
+                    .next(),
             }))
             .expect("connect");
         let deadline = Instant::now() + Duration::from_secs(20);

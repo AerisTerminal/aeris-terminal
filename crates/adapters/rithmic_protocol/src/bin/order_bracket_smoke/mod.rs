@@ -249,6 +249,7 @@ fn prepare_account(
         .request_accounts(AccountListRequest {
             fcm_id: info.fcm_id.as_deref(),
             ib_id: info.ib_id.as_deref(),
+            user_type: Some(user_type),
         })
         .map_err(|error| format!("account_list_send_failed={error}"))?;
     let mut accounts = Vec::new();

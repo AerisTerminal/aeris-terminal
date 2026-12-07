@@ -1,5 +1,6 @@
 //! Provider and instrument metadata published by the market runtime.
 
+use crate::engine::{GenerationId, StreamRequirements, Viewport};
 use crate::{ProviderConnectionKind, ProviderPresentationDescriptor};
 use aeris_contracts::{
     InstallProviderInstrument, ProviderContractMetadata, ProviderInstrumentClass,
@@ -7,7 +8,6 @@ use aeris_contracts::{
 };
 use aeris_instruments::{CalendarSourceKind, InstrumentClass, PriceGrid};
 use aeris_market_data::{BarPeriod, BarSeriesKey, ChartInterval};
-use crate::engine::{GenerationId, StreamRequirements, Viewport};
 use aeris_provider_spi::{
     ResolvedContractMetadata, ResolvedInstrumentClass, ResolvedProviderInstrument,
     ResolvedSessionHours,
@@ -27,8 +27,8 @@ pub enum ConnectMethod {
 }
 
 pub use aeris_provider_spi::auth::{
-    LoginField, LoginFieldKind, LoginFieldValue, LoginSchema, PendingAgreement,
-    ProviderLoginServer, SavedProviderLogin,
+    LoginField, LoginFieldKind, LoginFieldValue, LoginSchema, MarketDataUsageCapacity,
+    PendingAgreement, ProviderLoginServer, SavedProviderLogin,
 };
 
 /// Published provider identity and catalog affordances.

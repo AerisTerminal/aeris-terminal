@@ -498,20 +498,22 @@ impl ExchangeLogo {
             Self::Bybit => "bybit.svg",
             Self::Okx => "okx.svg",
             Self::Coinbase => "coinbase.svg",
-            Self::Rithmic => "rithmic.svg",
+            Self::Rithmic => "rithmic.png",
             Self::Hyperliquid => "hyperliquid.svg",
             Self::AllProviders => "all-providers.svg",
         };
         format!("{EXCHANGE_ASSET_PREFIX}{name}").into()
     }
+
+    #[must_use]
+    pub const fn is_raster(self) -> bool {
+        matches!(self, Self::Rithmic)
+    }
 }
 
-/// Rithmic's required attribution artwork. Each mark ships pre-rendered at the exact
-/// device pixels of both densities: GPUI samples images without mipmaps, so shrinking
-/// the large original aliases the marks' fine lettering into noise.
+/// Provider attribution artwork that ships pre-rendered at exact 1x/2x densities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AttributionMark {
-    MarketDataByRithmic,
     PoweredByOmne,
 }
 
@@ -542,7 +544,7 @@ impl MarkDensity {
 }
 
 impl AttributionMark {
-    pub const ALL: [Self; 2] = [Self::MarketDataByRithmic, Self::PoweredByOmne];
+    pub const ALL: [Self; 1] = [Self::PoweredByOmne];
     /// Existing connection artwork, resolved at the asset boundary by the published logo key.
     #[must_use]
     pub fn for_provider_logo_key(logo_key: &str) -> &'static [Self] {
@@ -555,7 +557,6 @@ impl AttributionMark {
     #[must_use]
     pub fn for_key(key: &str) -> Option<Self> {
         match key {
-            "market_data_by_rithmic" => Some(Self::MarketDataByRithmic),
             "powered_by_omne" => Some(Self::PoweredByOmne),
             _ => None,
         }
@@ -568,7 +569,6 @@ impl AttributionMark {
     #[must_use]
     pub const fn width(self, mode: aeris_design_system::ThemeMode) -> f32 {
         match (self, mode) {
-            (Self::MarketDataByRithmic, _) => 140.0,
             (Self::PoweredByOmne, aeris_design_system::ThemeMode::Light) => 134.0,
             (Self::PoweredByOmne, aeris_design_system::ThemeMode::Dark) => 118.0,
         }
@@ -577,7 +577,6 @@ impl AttributionMark {
     #[must_use]
     pub fn path(self, mode: aeris_design_system::ThemeMode, density: MarkDensity) -> SharedString {
         let name = match self {
-            Self::MarketDataByRithmic => "market_data_by_rithmic",
             Self::PoweredByOmne => "powered_by_omne",
         };
         // Light themes take the dark-ink artwork and dark themes the light-ink artwork.
@@ -763,7 +762,7 @@ fn exchange_asset(path: &str) -> Option<&'static [u8]> {
         "coinbase.svg" => {
             include_bytes!("../../assets/exchange_assets/exchange_logo/coinbase.svg")
         }
-        "rithmic.svg" => include_bytes!("../../assets/exchange_assets/exchange_logo/rithmic.svg"),
+        "rithmic.png" => include_bytes!("../../assets/exchange_assets/exchange_logo/rithmic.png"),
         "hyperliquid.svg" => {
             include_bytes!("../../assets/exchange_assets/exchange_logo/hyperliquid.svg")
         }
@@ -776,26 +775,6 @@ fn exchange_asset(path: &str) -> Option<&'static [u8]> {
 
 fn provider_asset(path: &str) -> Option<&'static [u8]> {
     Some(match path.strip_prefix(PROVIDER_ASSET_PREFIX)? {
-        "market_data_by_rithmic_light_1x.png" => {
-            include_bytes!(
-                "../../assets/exchange_assets/provider_logo/market_data_by_rithmic_light_1x.png"
-            )
-        }
-        "market_data_by_rithmic_light_2x.png" => {
-            include_bytes!(
-                "../../assets/exchange_assets/provider_logo/market_data_by_rithmic_light_2x.png"
-            )
-        }
-        "market_data_by_rithmic_dark_1x.png" => {
-            include_bytes!(
-                "../../assets/exchange_assets/provider_logo/market_data_by_rithmic_dark_1x.png"
-            )
-        }
-        "market_data_by_rithmic_dark_2x.png" => {
-            include_bytes!(
-                "../../assets/exchange_assets/provider_logo/market_data_by_rithmic_dark_2x.png"
-            )
-        }
         "powered_by_omne_light_1x.png" => {
             include_bytes!(
                 "../../assets/exchange_assets/provider_logo/powered_by_omne_light_1x.png"
@@ -1122,9 +1101,20 @@ mod tests {
                 .load(logo.path().as_ref())
                 .unwrap()
                 .expect("exchange logo");
-            let svg = std::str::from_utf8(&bytes).unwrap();
-            assert!(svg.contains("<svg"), "{}", logo.path());
-            assert!(!svg.contains("<image"), "{}", logo.path());
+            if logo.is_raster() {
+                assert!(
+                    bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "{}",
+                    logo.path()
+                );
+                let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+                assert!(width > 0 && height > 0, "{}", logo.path());
+            } else {
+                let svg = std::str::from_utf8(&bytes).unwrap();
+                assert!(svg.contains("<svg"), "{}", logo.path());
+                assert!(!svg.contains("<image"), "{}", logo.path());
+            }
         }
 
         for logo in BrandAsset::ALL {
@@ -1184,10 +1174,20 @@ mod tests {
             assert!(image.size(0).height.0 > 0);
         }
         for logo in ExchangeLogo::ALL {
-            let image = rasterize(&logo.path(), 20.0, 2.0);
-            assert_eq!(image.frame_count(), 1);
-            assert!(image.size(0).width.0 > 0);
-            assert!(image.size(0).height.0 > 0);
+            if logo.is_raster() {
+                let bytes = assets
+                    .load(logo.path().as_ref())
+                    .unwrap()
+                    .expect("raster exchange logo");
+                let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+                assert!(width > 0 && height > 0, "{}", logo.path());
+            } else {
+                let image = rasterize(&logo.path(), 20.0, 2.0);
+                assert_eq!(image.frame_count(), 1);
+                assert!(image.size(0).width.0 > 0);
+                assert!(image.size(0).height.0 > 0);
+            }
         }
     }
 

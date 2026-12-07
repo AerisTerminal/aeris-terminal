@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::engine::InstrumentStreamKey;
 use aeris_instruments::SessionPhase;
 use aeris_market_data::TopOfBookQuote;
-use crate::engine::InstrumentStreamKey;
 use aeris_trading::{
     FixedPoint,
     market::{MarketRoute, TradingQuote},

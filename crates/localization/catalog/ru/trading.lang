@@ -291,3 +291,28 @@ change_wakes_bound = можно зарегистрировать не более
 change_wakes_unavailable = пробуждения при изменении аккаунта недоступны
 account_client_start_failed = не удалось запустить клиент аккаунта рабочего стола
 stale_order_notice = Заявка изменилась до вашей правки; изменение не применено
+
+
+# Provider agreements
+agreements_button = Соглашения
+agreements_checking = Проверка соглашений…
+agreements_none_pending = Все обязательные соглашения приняты.
+agreement_subtitle = {provider} · Соглашение {current} из {total}
+agreement_body_empty = Поставщик не вернул текст соглашения. Используйте веб-портал ниже, чтобы просмотреть и принять это соглашение.
+agreement_capacity_label = Статус подписчика рыночных данных (обязательно)
+agreement_capacity_hint = Честно выберите свой статус перед принятием. Aeris никогда не выбирает его заранее.
+agreement_non_professional = Непрофессиональный
+agreement_professional = Профессиональный
+agreement_accept = Принять соглашение
+agreement_accepting = Принятие
+agreement_open_web_portal = Открыть веб-портал
+agreement_recheck = Проверить снова
+agreement_rechecking = Проверка
+
+# Broker plant status & entitlement
+connecting_status = Подключение…
+order_plant_offline_badge = Ордерный узел отключён
+order_plant_connected = Ордерный узел подключён
+order_plant_offline = Ордерный узел отключён
+order_plant_connecting = Подключение к ордерному узлу брокера…
+detecting_feed_level = Определение…

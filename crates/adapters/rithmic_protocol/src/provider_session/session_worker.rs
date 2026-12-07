@@ -57,14 +57,40 @@ pub(super) fn install_subscriptions(
         if stop.load(Ordering::Acquire) {
             return Err(RithmicSessionError::Cancelled);
         }
-        if !await_initial_subscription_ack(
+        let mut accepted = await_initial_subscription_ack(
             connection,
             config.session_limits.response_timeout,
             InitialSubscriptionAck::MarketData,
             &mut messages_read,
             &mut initial_messages,
-        )? {
+        )?;
+        let mut order_book_degraded = false;
+        if !accepted && instrument.order_book && (instrument.trades || instrument.quotes) {
+            diagnostic!(
+                "Aeris Rithmic L2 order-book subscription rejected for {}; degrading gracefully to L1 (trades + BBO)",
+                instrument.descriptor.instrument_id
+            );
+            let mut l1_only = instrument.as_request();
+            l1_only.order_book = false;
+            connection.update_market_data(l1_only)?;
+            if stop.load(Ordering::Acquire) {
+                return Err(RithmicSessionError::Cancelled);
+            }
+            accepted = await_initial_subscription_ack(
+                connection,
+                config.session_limits.response_timeout,
+                InitialSubscriptionAck::MarketData,
+                &mut messages_read,
+                &mut initial_messages,
+            )?;
+            order_book_degraded = accepted;
+        }
+        if !accepted {
             return Err(RithmicSessionError::Protocol);
+        }
+        if order_book_degraded {
+            refused_order_levels.push(instrument.descriptor.instrument_id.clone());
+            continue;
         }
         if instrument.order_levels {
             connection
@@ -222,7 +248,11 @@ pub(super) fn collect_market(
     for instrument_id in &installed.refused_order_levels {
         canonical.refuse_order_levels(instrument_id);
     }
-    let heartbeat_interval = connection.heartbeat_interval();
+    // Keep the WebSocket warm at least every 20 s even when Rithmic advertises
+    // a longer heartbeat interval so NAT/firewalls never drop the session.
+    let heartbeat_interval = connection
+        .heartbeat_interval()
+        .min(Duration::from_secs(20));
     let silence_evidence_fault = config.silence_evidence_fault(generation);
     if let Some(fault) = silence_evidence_fault {
         return collect_authorized_silence_evidence(connection, config, stop, fault);
@@ -265,8 +295,12 @@ pub(super) fn collect_market(
             state.heartbeat_deadline = Some(now + config.session_limits.response_timeout);
             state.next_heartbeat = now + heartbeat_interval;
         }
-        let mut deadline = (state.last_message + config.message_silence_timeout)
-            .min(now + SESSION_COMMAND_POLL_INTERVAL);
+        let mut deadline = state.last_message + config.message_silence_timeout;
+        if state.catalog.pending_catalog.is_none() && state.catalog.pending_subscription.is_none() {
+            deadline = deadline.min(now + SESSION_COMMAND_POLL_INTERVAL);
+        } else if let Some(catalog_deadline) = catalog_command_deadline(&state.catalog) {
+            deadline = deadline.min(catalog_deadline);
+        }
         if let Some(pending) = state.heartbeat_deadline {
             deadline = deadline.min(pending);
         } else {
@@ -714,7 +748,9 @@ fn handle_catalog_message(
                 );
                 return Ok(());
             };
-            let instrument = selected_instrument(&selection, reference)?;
+            let fallback_class = state.retained_instrument_class(&selection);
+            let instrument =
+                selected_instrument_with_fallback(&selection, reference, fallback_class)?;
             if selection.mode == RithmicSelectionMode::ReferenceOnly {
                 if !emitter.send_catalog(RithmicCatalogEvent::SelectionInstalled {
                     session_generation,
@@ -860,6 +896,30 @@ fn advance_subscription(
                 SubscriptionAcknowledgement::DepthByOrder(false)
             )
         );
+        // On L1-only entitlements, a rejected market-data subscription that
+        // requested ORDER_BOOK downgrades cleanly to L1 (LAST_TRADE + BBO)
+        // instead of tearing down the entire ticker session.
+        if let (
+            SubscriptionPhase::SubscribeMarket(index),
+            SubscriptionAcknowledgement::MarketData(false),
+        ) = (plan.phase, acknowledgement)
+            && let Some(instrument) = plan.added.get_mut(index)
+            && instrument.order_book
+            && (instrument.trades || instrument.quotes)
+        {
+            diagnostic!(
+                "Aeris Rithmic dynamic L2 order-book subscription rejected for {}; retrying L1-only without dropping session",
+                instrument.descriptor.instrument_id
+            );
+            instrument.order_book = false;
+            instrument.order_levels = false;
+            canonical.refuse_order_levels(&instrument.descriptor.instrument_id);
+            connection
+                .update_market_data(instrument.as_request())
+                .map_err(session_failure)?;
+            plan.deadline = Instant::now() + response_timeout;
+            return Ok(());
+        }
         if !acknowledgement.accepted() && !order_levels_refused {
             return Err(refuse_subscription(plan, emitter, session_generation));
         }
@@ -1061,9 +1121,18 @@ fn emit_selection_installed(
     }
 }
 
+#[cfg(test)]
 pub(super) fn selected_instrument(
     selection: &RithmicInstrumentSelection,
     reference: InstrumentReference,
+) -> Result<RithmicProviderInstrument, (ProviderInvalidationReason, RetryDisposition)> {
+    selected_instrument_with_fallback(selection, reference, None)
+}
+
+fn selected_instrument_with_fallback(
+    selection: &RithmicInstrumentSelection,
+    reference: InstrumentReference,
+    fallback_instrument_class: Option<aeris_instruments::InstrumentClass>,
 ) -> Result<RithmicProviderInstrument, (ProviderInvalidationReason, RetryDisposition)> {
     if reference.symbol != selection.symbol
         || reference.exchange != market_data_exchange(&selection.exchange)
@@ -1084,9 +1153,15 @@ pub(super) fn selected_instrument(
         .expiration_date
         .as_deref()
         .and_then(normalize_reference_date);
+    let instrument_class = reference
+        .instrument_type
+        .as_deref()
+        .and_then(crate::session_contract::parse_instrument_class)
+        .or(fallback_instrument_class);
     let contract = (point_value.is_some()
         || reference.currency.is_some()
-        || expiration_date.is_some())
+        || expiration_date.is_some()
+        || instrument_class.is_some())
     .then(|| {
         Box::new(InstrumentContractMetadata {
             point_value,
@@ -1094,6 +1169,7 @@ pub(super) fn selected_instrument(
             expiration_date,
             first_notice_date: None,
             last_trade_date: None,
+            instrument_class,
         })
     });
     let descriptor = InstrumentDescriptor {

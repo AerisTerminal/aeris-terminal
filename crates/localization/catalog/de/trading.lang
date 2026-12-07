@@ -278,3 +278,28 @@ change_wakes_bound = höchstens {max} Benachrichtigungen über Kontoänderungen 
 change_wakes_unavailable = Benachrichtigungen über Kontoänderungen sind nicht verfügbar
 account_client_start_failed = Konto-Client der Desktop-App konnte nicht starten
 stale_order_notice = Die Order wurde vor Ihrer Bearbeitung geändert; sie wurde nicht modifiziert
+
+
+# Provider agreements
+agreements_button = Vereinbarungen
+agreements_checking = Vereinbarungen werden geprüft…
+agreements_none_pending = Alle erforderlichen Vereinbarungen sind akzeptiert.
+agreement_subtitle = {provider} · Vereinbarung {current} von {total}
+agreement_body_empty = Der Anbieter hat keinen Vereinbarungstext zurückgegeben. Verwenden Sie das Webportal unten, um diese Vereinbarung zu prüfen und zu akzeptieren.
+agreement_capacity_label = Marktdaten-Abonnentenstatus (erforderlich)
+agreement_capacity_hint = Wählen Sie Ihren Status vor der Zustimmung ehrlich aus. Aeris trifft niemals eine Vorauswahl.
+agreement_non_professional = Nicht-Professionell
+agreement_professional = Professionell
+agreement_accept = Vereinbarung akzeptieren
+agreement_accepting = Wird akzeptiert
+agreement_open_web_portal = Webportal öffnen
+agreement_recheck = Status erneut prüfen
+agreement_rechecking = Wird geprüft
+
+# Broker plant status & entitlement
+connecting_status = Verbinde…
+order_plant_offline_badge = Order-Plant offline
+order_plant_connected = Order-Plant verbunden
+order_plant_offline = Order-Plant offline
+order_plant_connecting = Verbindung zum Broker-Order-Plant…
+detecting_feed_level = Wird erkannt…

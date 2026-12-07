@@ -34,6 +34,66 @@ pub enum OrderBookConnectionState {
     Recovering,
 }
 
+/// Fixed visual DOM render cadence. Live books still ingest every packet at 0ms; this controls
+/// only how often the visual ladder snapshots and repaints to prevent packet-rate flicker.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum OrderBookRefreshCadence {
+    Ms50,
+    #[default]
+    Ms75,
+    Ms100,
+    Ms150,
+    Ms250,
+}
+
+impl OrderBookRefreshCadence {
+    pub const ALL: [Self; 5] = [
+        Self::Ms50,
+        Self::Ms75,
+        Self::Ms100,
+        Self::Ms150,
+        Self::Ms250,
+    ];
+
+    #[must_use]
+    pub const fn duration(self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.millis())
+    }
+
+    #[must_use]
+    pub const fn millis(self) -> u64 {
+        match self {
+            Self::Ms50 => 50,
+            Self::Ms75 => 75,
+            Self::Ms100 => 100,
+            Self::Ms150 => 150,
+            Self::Ms250 => 250,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Ms50 => "50 ms",
+            Self::Ms75 => "75 ms",
+            Self::Ms100 => "100 ms",
+            Self::Ms150 => "150 ms",
+            Self::Ms250 => "250 ms",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ms50 => Self::Ms75,
+            Self::Ms75 => Self::Ms100,
+            Self::Ms100 => Self::Ms150,
+            Self::Ms150 => Self::Ms250,
+            Self::Ms250 => Self::Ms50,
+        }
+    }
+}
+
 impl OrderBookColumn {
     pub const ALL: [Self; 10] = [
         Self::ProfitLoss,

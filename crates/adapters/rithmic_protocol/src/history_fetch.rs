@@ -6,19 +6,23 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     InstrumentContractMetadata, InstrumentDescriptor, RITHMIC_APPLICATION_NAME,
     RITHMIC_LOGIN_VAULT_KEY, RITHMIC_VAULT_SERVICE, RithmicApplication, RithmicCredentialBytes,
-    RithmicHistorySessionTransport, RithmicProviderInstrument, RithmicSession,
-    RithmicSessionLimits, collect_rithmic_chart_history, collect_rithmic_session_history,
-    collect_rithmic_trade_history, rithmic_chart_aggregation,
+    RithmicHistorySessionTransport, RithmicLoginRevision, RithmicProviderInstrument,
+    RithmicSession, RithmicSessionLimits,
+    bar_cache::RithmicBarCache,
+    collect_rithmic_chart_history, collect_rithmic_footprint_ticks,
+    collect_rithmic_session_history, collect_rithmic_trade_history, rithmic_chart_aggregation,
+    tick_cache::{CachedTick, MAXIMUM_CACHED_TICKS_PER_SYMBOL, RithmicTickCache},
 };
+use std::collections::BTreeMap;
 use aeris_market_data::{
-    BarPeriod, BarSeriesKey, ChartAggregation, ChartInterval, MarketBar, RithmicChartAggregation,
-    RithmicDailyAggregation,
+    BarPeriod, BarSeriesKey, ChartAggregation, ChartInterval, EventMetadata, MarketBar,
+    MarketTrade, QualifiedTimestamp, RithmicChartAggregation, RithmicDailyAggregation,
 };
 use aeris_platform_runtime::{CredentialVault, NativeCredentialVault};
 use aeris_provider_spi::HistoryRange;
@@ -34,6 +38,823 @@ const MAXIMUM_NON_TRADING_GAP_SECONDS: u64 = 4 * 24 * 60 * 60;
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
 /// Upper bound on the one-trade replay that rebuilds an open tick bundle.
 const MAXIMUM_FORMING_TRADES: usize = 1_000;
+/// Maximum idle duration a warm history-plant session is kept open between
+/// consecutive requests (kept alive with protocol heartbeats) before logging
+/// out and closing cleanly.
+const HISTORY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Upper bound between keep-alive heartbeats on an idle warm history session.
+const MAXIMUM_HISTORY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
+/// Minimum heartbeat interval floor.
+const MINIMUM_HISTORY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum gap (seconds) between the newest cached closed bar and now for a
+/// fast tail-only history refresh instead of a full lookback replay.
+const BAR_CACHE_TAIL_MAX_GAP_SECONDS: i64 = 24 * 60 * 60;
+
+struct WarmHistorySession {
+    transport: RithmicHistorySessionTransport,
+    login_revision: u64,
+    last_used: Instant,
+    last_heartbeat: Instant,
+}
+
+impl WarmHistorySession {
+    fn new(transport: RithmicHistorySessionTransport, login_revision: u64, now: Instant) -> Self {
+        Self {
+            transport,
+            login_revision,
+            last_used: now,
+            last_heartbeat: now,
+        }
+    }
+
+    fn heartbeat_cadence(&self) -> Duration {
+        let half = self.transport.heartbeat_interval() / 2;
+        if half.is_zero() {
+            MAXIMUM_HISTORY_HEARTBEAT_INTERVAL
+        } else {
+            half.clamp(
+                MINIMUM_HISTORY_HEARTBEAT_INTERVAL,
+                MAXIMUM_HISTORY_HEARTBEAT_INTERVAL,
+            )
+        }
+    }
+
+    fn heartbeat_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_heartbeat) >= self.heartbeat_cadence()
+    }
+
+    fn is_expired(&self, current_login: u64, now: Instant) -> bool {
+        self.login_revision != current_login
+            || now.saturating_duration_since(self.last_used) >= HISTORY_SESSION_IDLE_TIMEOUT
+    }
+}
+
+/// Default historical footprint lookback window (2 hours) fetched via 1-tick
+/// `RequestTickBarReplay` and cached locally per `(exchange, symbol)`.
+const FOOTPRINT_BACKFILL_LOOKBACK_SECONDS: i64 = 2 * 60 * 60;
+/// Cache freshness tolerance (seconds) before fetching a small tail gap on
+/// timeframe switches or chart rebuilds.
+const FOOTPRINT_CACHE_FRESHNESS_SECONDS: i64 = 15;
+
+/// Stateful Rithmic history client owned by the single history worker thread.
+///
+/// Reuses at most one authenticated history-plant session across consecutive
+/// timeframe switches, symbol changes, and backfill scrolls, keeping it warm
+/// with heartbeats and closing it cleanly with a confirmed logout after idle
+/// timeout, a login change, or shutdown.
+pub struct RithmicHistoryClient {
+    login: RithmicLoginRevision,
+    warm: Option<WarmHistorySession>,
+    bar_cache: Option<RithmicBarCache>,
+    tick_cache: Option<RithmicTickCache>,
+    prewarm_requested: Option<Arc<AtomicBool>>,
+}
+
+impl RithmicHistoryClient {
+    #[must_use]
+    pub const fn new(login: RithmicLoginRevision) -> Self {
+        Self {
+            login,
+            warm: None,
+            bar_cache: None,
+            tick_cache: None,
+            prewarm_requested: None,
+        }
+    }
+
+    /// Creates a client that proactively opens a warm `HISTORY_PLANT` session
+    /// during idle ticks whenever `prewarm_requested` is signaled (for example
+    /// right after `TICKER_PLANT` authenticates on startup).
+    #[must_use]
+    pub const fn with_prewarm_signal(
+        login: RithmicLoginRevision,
+        prewarm_requested: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            login,
+            warm: None,
+            bar_cache: None,
+            tick_cache: None,
+            prewarm_requested: Some(prewarm_requested),
+        }
+    }
+
+    /// Returns an immediate local-cache preview snapshot (`< 5 ms`) for current
+    /// fixed-interval requests so the chart can paint Frame 1 while the
+    /// authoritative delta fetch runs asynchronously against `HISTORY_PLANT`.
+    pub fn cached_snapshot(
+        &mut self,
+        series: &BarSeriesKey,
+        provider_generation: u64,
+        installed: &HistoryInstrument,
+        window: HistoryFetchWindow,
+    ) -> Option<ProviderHistorySnapshot> {
+        let started = Instant::now();
+        let plan = prepare_history_plan(series, provider_generation, installed, window).ok()?;
+        let interval_seconds =
+            cacheable_fixed_interval_seconds(plan.interval, window.range.is_none())?;
+        let cache = self
+            .bar_cache
+            .get_or_insert_with(RithmicBarCache::default_disk_backed);
+        let entry = cache.get(
+            plan.instrument.descriptor.venue_id.as_str(),
+            plan.instrument.descriptor.provider_symbol.as_str(),
+            interval_seconds,
+            plan.instrument.descriptor.price_scale,
+            plan.instrument.descriptor.quantity_scale,
+        )?;
+        let _tail = build_bar_cache_tail_envelope(
+            plan.replay,
+            interval_seconds,
+            entry.covered_end_seconds,
+            entry.bars.len(),
+            plan.maximum_visible_bars,
+        )?;
+        let mut bars = entry.bars.clone();
+        if bars.len() > plan.maximum_visible_bars {
+            bars.drain(..bars.len() - plan.maximum_visible_bars);
+        }
+        if bars.is_empty() {
+            return None;
+        }
+        for (index, bar) in bars.iter_mut().enumerate() {
+            bar.source_sequence = u64::try_from(index).ok()?.checked_add(1)?;
+        }
+        let boundary = bars
+            .last()
+            .map_or(plan.replay.range.end_unix_nanos, |bar| {
+                bar.exchange_timestamp_unix_nanos
+            });
+        aeris_observability::diagnostic!(
+            "Aeris Rithmic cached preview {}:{} {}s bars={} cache_read_ms={}",
+            plan.instrument.descriptor.venue_id,
+            plan.instrument.descriptor.provider_symbol,
+            interval_seconds,
+            bars.len(),
+            started.elapsed().as_millis()
+        );
+        Some(history_snapshot(&plan.instrument, bars, None, boundary))
+    }
+
+    /// Fetches one bounded Rithmic history replay page, reusing the warm
+    /// history-plant session and local completed-bar cache when valid.
+    ///
+    /// # Errors
+    /// Returns an error for inconsistent identity, unsupported intervals, missing
+    /// vault credentials, transport failure, or cancellation.
+    pub fn fetch(
+        &mut self,
+        series: &BarSeriesKey,
+        provider_generation: u64,
+        installed: &HistoryInstrument,
+        window: HistoryFetchWindow,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<ProviderHistorySnapshot, String> {
+        let started = Instant::now();
+        if stop.load(Ordering::Acquire) {
+            return Err("Rithmic history request was cancelled".to_string());
+        }
+        let plan = prepare_history_plan(series, provider_generation, installed, window)
+            .map_err(|error| error.0)?;
+        let cache_key = cacheable_fixed_interval_seconds(plan.interval, window.range.is_none());
+        let cache_started = Instant::now();
+        let cached_prefix = cache_key.and_then(|interval_seconds| {
+            let cache = self
+                .bar_cache
+                .get_or_insert_with(RithmicBarCache::default_disk_backed);
+            let entry = cache.get(
+                plan.instrument.descriptor.venue_id.as_str(),
+                plan.instrument.descriptor.provider_symbol.as_str(),
+                interval_seconds,
+                plan.instrument.descriptor.price_scale,
+                plan.instrument.descriptor.quantity_scale,
+            )?;
+            let tail_replay = build_bar_cache_tail_envelope(
+                plan.replay,
+                interval_seconds,
+                entry.covered_end_seconds,
+                entry.bars.len(),
+                plan.maximum_visible_bars,
+            )?;
+            Some((entry.bars.clone(), tail_replay))
+        });
+        let cache_read_ms = cache_started.elapsed().as_millis();
+        let (replay_to_fetch, cached_bars) = match cached_prefix {
+            Some((bars, tail_replay)) => (tail_replay, Some(bars)),
+            None => (plan.replay, None),
+        };
+        let history_req_sent_ms = started.elapsed().as_millis();
+        let (mut bars, forming, handoff_boundary_unix_nanos) = self
+            .fetch_replay_with_warm(
+                &plan.instrument,
+                plan.interval,
+                replay_to_fetch,
+                plan.maximum_visible_bars,
+                cached_bars.as_deref(),
+                stop,
+            )
+            .map_err(|error| error.0)?;
+        let history_resolved_ms = started.elapsed().as_millis();
+        if let Some(interval_seconds) = cache_key {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic history {}:{} {}s mode={} bars={} forming={} cache_read_ms={} history_req_sent_ms={} history_resolved_ms={}",
+                plan.instrument.descriptor.venue_id,
+                plan.instrument.descriptor.provider_symbol,
+                interval_seconds,
+                if cached_bars.is_some() { "tail" } else { "full" },
+                bars.len(),
+                forming.is_some(),
+                cache_read_ms,
+                history_req_sent_ms,
+                history_resolved_ms
+            );
+            if !bars.is_empty() {
+                let cache = self
+                    .bar_cache
+                    .get_or_insert_with(RithmicBarCache::default_disk_backed);
+                cache.store_closed(
+                    plan.instrument.descriptor.venue_id.as_str(),
+                    plan.instrument.descriptor.provider_symbol.as_str(),
+                    interval_seconds,
+                    plan.instrument.descriptor.price_scale,
+                    plan.instrument.descriptor.quantity_scale,
+                    &bars,
+                );
+            }
+        }
+        // Keep exact monotonic sequence numbering after any cache merge.
+        for (index, bar) in bars.iter_mut().enumerate() {
+            bar.source_sequence = u64::try_from(index)
+                .ok()
+                .and_then(|value| value.checked_add(1))
+                .ok_or_else(|| "Rithmic history sequence overflowed".to_string())?;
+        }
+        Ok(history_snapshot(
+            &plan.instrument,
+            bars,
+            forming,
+            handoff_boundary_unix_nanos,
+        ))
+    }
+
+    fn fetch_replay_with_warm(
+        &mut self,
+        instrument: &RithmicProviderInstrument,
+        interval: ChartInterval,
+        replay: ReplayEnvelope,
+        maximum_visible_bars: usize,
+        cached_bars: Option<&[MarketBar]>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(Vec<MarketBar>, Option<FormingBar>, i64), HistoryPlanError> {
+        let current_login = self.login.current();
+        self.close_expired_warm(current_login, Instant::now());
+        if let Some(mut warm) = self.warm.take() {
+            warm.transport.set_stop(Some(Arc::clone(stop)));
+            let collected = collect_replay_with_cache(
+                &mut warm.transport,
+                instrument,
+                interval,
+                replay,
+                maximum_visible_bars,
+                cached_bars,
+                stop,
+            );
+            warm.transport.set_stop(None);
+            match collected {
+                Ok(result) => {
+                    if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
+                        let now = Instant::now();
+                        warm.last_used = now;
+                        warm.last_heartbeat = now;
+                        self.warm = Some(warm);
+                    } else {
+                        close_transport_for_shutdown(warm.transport);
+                    }
+                    return Ok(result);
+                }
+                Err(error) => {
+                    close_transport_for_shutdown(warm.transport);
+                    if stop.load(Ordering::Acquire) {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        let connection = connect(Arc::clone(stop))?;
+        let mut transport = RithmicHistorySessionTransport::try_new(
+            connection,
+            REPLAY_TIMEOUT,
+            NonZeroUsize::new(MAXIMUM_CONTROL_MESSAGES).unwrap_or(NonZeroUsize::MIN),
+        )
+        .map_err(|_| "Rithmic history transport is unavailable".to_string())?;
+        let collected = collect_replay_with_cache(
+            &mut transport,
+            instrument,
+            interval,
+            replay,
+            maximum_visible_bars,
+            cached_bars,
+            stop,
+        );
+        transport.set_stop(None);
+        match collected {
+            Ok(result) => {
+                if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
+                    self.warm = Some(WarmHistorySession::new(
+                        transport,
+                        current_login,
+                        Instant::now(),
+                    ));
+                } else {
+                    close_transport_for_shutdown(transport);
+                }
+                Ok(result)
+            }
+            Err(error) => {
+                close_transport_for_shutdown(transport);
+                Err(error)
+            }
+        }
+    }
+
+    /// Maintains the warm history-plant session: closes it if idle/expired,
+    /// sends keep-alive heartbeats while warm, or pre-warms it in the
+    /// background when signaled by `TICKER_PLANT`.
+    pub fn on_idle(&mut self) {
+        let current_login = self.login.current();
+        let now = Instant::now();
+        self.close_expired_warm(current_login, now);
+        if let Some(warm) = self.warm.as_mut() {
+            if warm.heartbeat_due(now) {
+                match warm.transport.send_heartbeat() {
+                    Ok(()) => warm.last_heartbeat = now,
+                    Err(error) => {
+                        aeris_observability::diagnostic!(
+                            "Aeris Rithmic warm history heartbeat failed ({error}); closing idle session"
+                        );
+                        if let Some(stale) = self.warm.take() {
+                            close_transport_for_shutdown(stale.transport);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let should_prewarm = self
+            .prewarm_requested
+            .as_ref()
+            .is_some_and(|flag| flag.swap(false, Ordering::AcqRel));
+        if !should_prewarm {
+            return;
+        }
+        let started = Instant::now();
+        match connect(Arc::new(AtomicBool::new(false))) {
+            Ok(connection) => {
+                match RithmicHistorySessionTransport::try_new(
+                    connection,
+                    REPLAY_TIMEOUT,
+                    NonZeroUsize::new(MAXIMUM_CONTROL_MESSAGES).unwrap_or(NonZeroUsize::MIN),
+                ) {
+                    Ok(transport) => {
+                        if self.login.current() == current_login {
+                            aeris_observability::diagnostic!(
+                                "Aeris Rithmic HISTORY_PLANT pre-warmed in {} ms",
+                                started.elapsed().as_millis()
+                            );
+                            self.warm = Some(WarmHistorySession::new(
+                                transport,
+                                current_login,
+                                Instant::now(),
+                            ));
+                        } else {
+                            close_transport_for_shutdown(transport);
+                        }
+                    }
+                    Err(error) => {
+                        aeris_observability::diagnostic!(
+                            "Aeris Rithmic HISTORY_PLANT pre-warm transport failed: {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic HISTORY_PLANT pre-warm skipped: {error}"
+                );
+            }
+        }
+    }
+
+    /// Streams historical 1-tick footprint trades **newest-bars-first** in
+    /// small bounded chunks (`<= 2,500` trades per chunk) so the chart's visible
+    /// right-edge footprint populates immediately without stalling the UI
+    /// thread on a monolithic 50k-trade rebuild.
+    ///
+    /// Returns `false` from `on_chunk` to cancel remaining older chunks (for
+    /// example when the user switches symbols or timeframes).
+    pub fn fetch_historical_trades_chunked(
+        &mut self,
+        series: &BarSeriesKey,
+        provider_generation: u64,
+        installed: &HistoryInstrument,
+        stop: &Arc<AtomicBool>,
+        on_chunk: &mut dyn FnMut(Vec<MarketTrade>) -> bool,
+    ) {
+        const CHUNK_WINDOW_SECONDS: i64 = 15 * 60;
+        const MAXIMUM_TRADES_PER_UI_CHUNK: usize = 2_500;
+        const INTER_CHUNK_PACE: Duration = Duration::from_millis(20);
+
+        let started = Instant::now();
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(error) = validate_history_identity(series, provider_generation, installed) {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic footprint backfill skipped (identity): {}",
+                error.0
+            );
+            return;
+        }
+        let instrument = match provider_instrument(installed) {
+            Ok(instrument) => instrument,
+            Err(error) => {
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic footprint backfill skipped (instrument): {error}"
+                );
+                return;
+            }
+        };
+        let Some(now_nanos) = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_nanos()).ok())
+        else {
+            return;
+        };
+        let end_seconds = now_nanos.div_euclid(NANOS_PER_SECOND);
+        let earliest_seconds = end_seconds
+            .saturating_sub(FOOTPRINT_BACKFILL_LOOKBACK_SECONDS)
+            .max(0);
+        if earliest_seconds >= end_seconds {
+            return;
+        }
+
+        let exchange = instrument.descriptor.venue_id.as_str();
+        let symbol = instrument.descriptor.provider_symbol.as_str();
+        let mut first_chunk_logged = false;
+
+        // Walk backward newest-bars-first in 15-minute windows so visible
+        // rightmost footprint bars populate first and off-canvas history streams
+        // smoothly in small frame-safe chunks.
+        let mut cursor_end = end_seconds;
+        while cursor_end > earliest_seconds && !stop.load(Ordering::Acquire) {
+            let chunk_start = cursor_end
+                .saturating_sub(CHUNK_WINDOW_SECONDS)
+                .max(earliest_seconds);
+            let freshness = if cursor_end == end_seconds {
+                FOOTPRINT_CACHE_FRESHNESS_SECONDS
+            } else {
+                0
+            };
+            let existing = {
+                let cache = self
+                    .tick_cache
+                    .get_or_insert_with(RithmicTickCache::default_disk_backed);
+                cache.get_or_load(exchange, symbol)
+            };
+            let chunk_ticks = if existing.covers(
+                chunk_start,
+                cursor_end.saturating_sub(freshness),
+            ) {
+                existing.ticks_in_range(chunk_start, cursor_end)
+            } else {
+                let fetch_start = if existing.covered_start_seconds > 0
+                    && existing.covered_start_seconds <= chunk_start
+                    && existing.covered_end_seconds >= chunk_start
+                    && existing.covered_end_seconds < cursor_end
+                {
+                    existing
+                        .covered_end_seconds
+                        .saturating_sub(2)
+                        .max(chunk_start)
+                } else {
+                    chunk_start
+                };
+                let (Ok(start_i32), Ok(end_i32)) =
+                    (i32::try_from(fetch_start), i32::try_from(cursor_end))
+                else {
+                    break;
+                };
+                let Some(fetched) =
+                    self.collect_ticks_with_warm(&instrument, start_i32, end_i32, stop)
+                else {
+                    break;
+                };
+                let cache = self
+                    .tick_cache
+                    .get_or_insert_with(RithmicTickCache::default_disk_backed);
+                let merged = cache.merge_and_persist(
+                    exchange,
+                    symbol,
+                    fetch_start,
+                    cursor_end,
+                    fetched,
+                );
+                merged.ticks_in_range(chunk_start, cursor_end)
+            };
+
+            if !chunk_ticks.is_empty() {
+                // Sub-chunk newest-first so each UI commit stays <= 2,500 trades
+                // (frame-safe on high-volume NQ/ES sessions).
+                let mut slice_end = chunk_ticks.len();
+                while slice_end > 0 && !stop.load(Ordering::Acquire) {
+                    let slice_start = slice_end.saturating_sub(MAXIMUM_TRADES_PER_UI_CHUNK);
+                    let trades = cached_ticks_to_market_trades(
+                        &instrument,
+                        provider_generation,
+                        now_nanos,
+                        &chunk_ticks[slice_start..slice_end],
+                    );
+                    if !trades.is_empty() {
+                        if !first_chunk_logged {
+                            first_chunk_logged = true;
+                            aeris_observability::diagnostic!(
+                                "Aeris Rithmic footprint visible chunk ready for {}:{} trades={} footprint_visible_ready_ms={}",
+                                exchange,
+                                symbol,
+                                trades.len(),
+                                started.elapsed().as_millis()
+                            );
+                        }
+                        if !on_chunk(trades) {
+                            return;
+                        }
+                        if slice_start > 0 {
+                            std::thread::sleep(INTER_CHUNK_PACE);
+                        }
+                    }
+                    slice_end = slice_start;
+                }
+            }
+
+            cursor_end = chunk_start;
+            if cursor_end > earliest_seconds && !stop.load(Ordering::Acquire) {
+                std::thread::sleep(INTER_CHUNK_PACE);
+            }
+        }
+    }
+
+    /// Fetches historical 1-tick footprint trades over the recent window using
+    /// the local memory+disk cache first and reusing the warm `HISTORY_PLANT`
+    /// connection for any uncovered gap.
+    ///
+    /// Non-fatal errors are logged via diagnostics and return an empty vector so
+    /// chart candlesticks stay unaffected.
+    pub fn fetch_historical_trades(
+        &mut self,
+        series: &BarSeriesKey,
+        provider_generation: u64,
+        installed: &HistoryInstrument,
+        stop: &Arc<AtomicBool>,
+    ) -> Vec<MarketTrade> {
+        let mut all = Vec::new();
+        self.fetch_historical_trades_chunked(
+            series,
+            provider_generation,
+            installed,
+            stop,
+            &mut |chunk| {
+                all.extend(chunk);
+                true
+            },
+        );
+        all
+    }
+
+    fn collect_ticks_with_warm(
+        &mut self,
+        instrument: &RithmicProviderInstrument,
+        start_seconds: i32,
+        end_seconds: i32,
+        stop: &Arc<AtomicBool>,
+    ) -> Option<Vec<CachedTick>> {
+        let current_login = self.login.current();
+        self.close_expired_warm(current_login, Instant::now());
+        if let Some(mut warm) = self.warm.take() {
+            warm.transport.set_stop(Some(Arc::clone(stop)));
+            let result = collect_rithmic_footprint_ticks(
+                &mut warm.transport,
+                instrument,
+                start_seconds,
+                end_seconds,
+                MAXIMUM_CACHED_TICKS_PER_SYMBOL,
+                stop,
+            );
+            warm.transport.set_stop(None);
+            match result {
+                Ok(ticks) => {
+                    if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
+                        let now = Instant::now();
+                        warm.last_used = now;
+                        warm.last_heartbeat = now;
+                        self.warm = Some(warm);
+                    } else {
+                        close_transport_for_shutdown(warm.transport);
+                    }
+                    return Some(ticks);
+                }
+                Err(error) => {
+                    close_transport_for_shutdown(warm.transport);
+                    if stop.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    aeris_observability::diagnostic!(
+                        "Aeris Rithmic warm history tick replay failed ({error}); retrying on fresh history session"
+                    );
+                }
+            }
+        }
+        let connection = match connect(Arc::clone(stop)) {
+            Ok(connection) => connection,
+            Err(error) => {
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic footprint history connect skipped: {error}"
+                );
+                return None;
+            }
+        };
+        let mut transport = match RithmicHistorySessionTransport::try_new(
+            connection,
+            REPLAY_TIMEOUT,
+            NonZeroUsize::new(MAXIMUM_CONTROL_MESSAGES).unwrap_or(NonZeroUsize::MIN),
+        ) {
+            Ok(transport) => transport,
+            Err(error) => {
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic footprint history transport unavailable: {error}"
+                );
+                return None;
+            }
+        };
+        let result = collect_rithmic_footprint_ticks(
+            &mut transport,
+            instrument,
+            start_seconds,
+            end_seconds,
+            MAXIMUM_CACHED_TICKS_PER_SYMBOL,
+            stop,
+        );
+        transport.set_stop(None);
+        match result {
+            Ok(ticks) => {
+                if self.login.current() == current_login && !stop.load(Ordering::Acquire) {
+                    self.warm = Some(WarmHistorySession::new(
+                        transport,
+                        current_login,
+                        Instant::now(),
+                    ));
+                } else {
+                    close_transport_for_shutdown(transport);
+                }
+                Some(ticks)
+            }
+            Err(error) => {
+                close_transport_for_shutdown(transport);
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic footprint tick replay failed for {}: {error}",
+                    instrument.descriptor.provider_symbol
+                );
+                None
+            }
+        }
+    }
+
+    fn close_expired_warm(&mut self, current_login: u64, now: Instant) {
+        if self
+            .warm
+            .as_ref()
+            .is_some_and(|warm| warm.is_expired(current_login, now))
+            && let Some(warm) = self.warm.take()
+            && let Err(error) = warm.transport.close()
+        {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic idle history session close failed: {error}"
+            );
+        }
+    }
+}
+
+impl Drop for RithmicHistoryClient {
+    fn drop(&mut self) {
+        if let Some(warm) = self.warm.take() {
+            close_transport_for_shutdown(warm.transport);
+        }
+    }
+}
+
+fn cached_ticks_to_market_trades(
+    instrument: &RithmicProviderInstrument,
+    provider_generation: u64,
+    received_unix_nanos: i64,
+    ticks: &[CachedTick],
+) -> Vec<MarketTrade> {
+    ticks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, tick)| {
+            let source_sequence = u64::try_from(index).ok()?.checked_add(1)?;
+            let trade = MarketTrade {
+                metadata: EventMetadata {
+                    provider_id: "rithmic".to_string(),
+                    instrument_id: instrument.descriptor.instrument_id.clone(),
+                    entitlement_id: instrument.entitlement_id.clone(),
+                    session_generation: provider_generation,
+                    source_sequence,
+                    timestamps: QualifiedTimestamp {
+                        exchange_unix_nanos: Some(tick.exchange_unix_nanos),
+                        provider_unix_nanos: Some(tick.exchange_unix_nanos),
+                        received_unix_nanos,
+                    },
+                },
+                trade_id: format!("hist-{}-{source_sequence}", tick.exchange_unix_nanos),
+                price: tick.price,
+                quantity: tick.quantity,
+                aggressor: tick.aggressor,
+            };
+            trade.validate().ok().map(|()| trade)
+        })
+        .collect()
+}
+
+fn close_transport_for_shutdown(mut transport: RithmicHistorySessionTransport) {
+    transport.set_stop(Some(Arc::new(AtomicBool::new(true))));
+    if let Err(error) = transport.close() {
+        aeris_observability::diagnostic!(
+            "Aeris Rithmic history session shutdown close failed: {error}"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct HistoryPlanError(String);
+
+impl HistoryPlanError {
+    #[cfg(test)]
+    fn ends_with(&self, suffix: &str) -> bool {
+        self.0.ends_with(suffix)
+    }
+}
+
+impl From<String> for HistoryPlanError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+struct PreparedHistoryPlan {
+    instrument: RithmicProviderInstrument,
+    interval: ChartInterval,
+    replay: ReplayEnvelope,
+    maximum_visible_bars: usize,
+}
+
+fn prepare_history_plan(
+    series: &BarSeriesKey,
+    provider_generation: u64,
+    installed: &HistoryInstrument,
+    window: HistoryFetchWindow,
+) -> Result<PreparedHistoryPlan, HistoryPlanError> {
+    validate_history_identity(series, provider_generation, installed)?;
+    let interval = chart_interval(series.period)?;
+    let maximum_visible_bars = bounded_visible_bars(window.maximum_bars);
+    let replay = match window.range {
+        Some(range) => explicit_replay_envelope(maximum_visible_bars, range)?,
+        None => replay_envelope(interval, maximum_visible_bars, SystemTime::now())?,
+    };
+    let instrument = provider_instrument(installed)?;
+    Ok(PreparedHistoryPlan {
+        instrument,
+        interval,
+        replay,
+        maximum_visible_bars,
+    })
+}
+
+fn history_snapshot(
+    instrument: &RithmicProviderInstrument,
+    bars: Vec<MarketBar>,
+    forming: Option<FormingBar>,
+    handoff_boundary_unix_nanos: i64,
+) -> ProviderHistorySnapshot {
+    ProviderHistorySnapshot {
+        price_scale: instrument.descriptor.price_scale,
+        quantity_scale: instrument.descriptor.quantity_scale,
+        bars,
+        forming,
+        handoff_boundary_unix_nanos: Some(handoff_boundary_unix_nanos),
+        backwards_exhausted: false,
+    }
+}
 
 /// How the trailing open period is separated from closed history.
 #[derive(Clone, Copy)]
@@ -63,13 +884,8 @@ pub fn fetch(
     if stop.load(Ordering::Acquire) {
         return Err("Rithmic history request was cancelled".to_string());
     }
-    validate_history_identity(series, provider_generation, installed)?;
-    let interval = chart_interval(series.period)?;
-    let maximum_visible_bars = bounded_visible_bars(window.maximum_bars);
-    let replay = match window.range {
-        Some(range) => explicit_replay_envelope(maximum_visible_bars, range)?,
-        None => replay_envelope(interval, maximum_visible_bars, SystemTime::now())?,
-    };
+    let plan = prepare_history_plan(series, provider_generation, installed, window)
+        .map_err(|error| error.0)?;
     let connection = connect(Arc::clone(stop))?;
     let mut transport = RithmicHistorySessionTransport::try_new(
         connection,
@@ -77,27 +893,24 @@ pub fn fetch(
         NonZeroUsize::new(MAXIMUM_CONTROL_MESSAGES).unwrap_or(NonZeroUsize::MIN),
     )
     .map_err(|_| "Rithmic history transport is unavailable".to_string())?;
-    let instrument = provider_instrument(installed)?;
     // Both replays run on one session, because the tick case needs a second
     // one-trade pass to rebuild the bundle that is still open.
     let collected = collect_replay(
         &mut transport,
-        &instrument,
-        interval,
-        replay,
-        maximum_visible_bars,
+        &plan.instrument,
+        plan.interval,
+        plan.replay,
+        plan.maximum_visible_bars,
         stop,
     );
     transport.close().map_err(|error| error.to_string())?;
     let (bars, forming, handoff_boundary_unix_nanos) = collected?;
-    Ok(ProviderHistorySnapshot {
-        price_scale: instrument.descriptor.price_scale,
-        quantity_scale: instrument.descriptor.quantity_scale,
+    Ok(history_snapshot(
+        &plan.instrument,
         bars,
         forming,
-        handoff_boundary_unix_nanos: Some(handoff_boundary_unix_nanos),
-        backwards_exhausted: false,
-    })
+        handoff_boundary_unix_nanos,
+    ))
 }
 
 fn bounded_visible_bars(requested: usize) -> usize {
@@ -108,7 +921,7 @@ fn validate_history_identity(
     series: &BarSeriesKey,
     provider_generation: u64,
     installed: &HistoryInstrument,
-) -> Result<(), String> {
+) -> Result<(), HistoryPlanError> {
     // Instrument metadata is retained across provider reconnects. Its install
     // generation records when that metadata was resolved; the HistoryRequest's
     // provider generation is the current engine/session fence. Requiring those
@@ -132,13 +945,14 @@ fn validate_history_identity(
         None
     };
     mismatch.map_or(Ok(()), |reason| {
-        Err(format!(
+        Err(HistoryPlanError(format!(
             "Rithmic history identity is inconsistent: {reason}"
-        ))
+        )))
     })
 }
 
-/// Runs both replay passes and returns closed history, the open period, and the
+/// Runs replay passes (with adaptive weekend/holiday expansion and optional
+/// cached-bar merge) and returns closed history, the open period, and the
 /// handoff boundary.
 fn collect_replay(
     transport: &mut RithmicHistorySessionTransport,
@@ -148,6 +962,27 @@ fn collect_replay(
     maximum_visible_bars: usize,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Vec<MarketBar>, Option<FormingBar>, i64), String> {
+    collect_replay_with_cache(
+        transport,
+        instrument,
+        interval,
+        replay,
+        maximum_visible_bars,
+        None,
+        stop,
+    )
+    .map_err(|error| error.0)
+}
+
+fn collect_replay_with_cache(
+    transport: &mut RithmicHistorySessionTransport,
+    instrument: &RithmicProviderInstrument,
+    interval: ChartInterval,
+    replay: ReplayEnvelope,
+    maximum_visible_bars: usize,
+    cached_bars: Option<&[MarketBar]>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(Vec<MarketBar>, Option<FormingBar>, i64), HistoryPlanError> {
     let (mut bars, mut open_session) = if matches!(replay.forming, FormingPlan::Session) {
         let history = collect_rithmic_session_history(
             transport,
@@ -159,7 +994,7 @@ fn collect_replay(
         .map_err(|error| error.to_string())?;
         (history.closed, history.open)
     } else {
-        let bars = collect_rithmic_chart_history(
+        let mut fetched = collect_rithmic_chart_history(
             transport,
             instrument,
             interval,
@@ -167,9 +1002,59 @@ fn collect_replay(
             replay.maximum_bars,
         )
         .map_err(|error| error.to_string())?;
-        (bars, None)
+        // On a weekend or multi-day holiday, the tight weekday padding may
+        // return fewer bars than requested. Automatically expand once back to
+        // the full 4-day closure boundary so weekend charts remain complete.
+        if fetched.len() < maximum_visible_bars
+            && let Some(full_start_unix_nanos) = replay.weekend_fallback_start_unix_nanos
+            && full_start_unix_nanos < replay.range.start_unix_nanos
+            && !stop.load(Ordering::Acquire)
+        {
+            let fallback_range = HistoryRange {
+                start_unix_nanos: full_start_unix_nanos,
+                end_unix_nanos: replay.range.start_unix_nanos,
+            };
+            let interval_seconds = match interval.aggregation() {
+                ChartAggregation::FixedSeconds(seconds) => u64::from(seconds.get()),
+                ChartAggregation::Trades(_) | ChartAggregation::CalendarMonth => 60,
+            };
+            let span_seconds = u64::try_from(
+                (fallback_range.end_unix_nanos - fallback_range.start_unix_nanos)
+                    .div_euclid(NANOS_PER_SECOND)
+                    .max(1),
+            )
+            .unwrap_or(1);
+            let fallback_bars = usize::try_from(span_seconds.div_ceil(interval_seconds))
+                .unwrap_or(MAXIMUM_REPLAY_BARS)
+                .saturating_add(3)
+                .clamp(1, MAXIMUM_REPLAY_BARS);
+            let older = collect_rithmic_chart_history(
+                transport,
+                instrument,
+                interval,
+                fallback_range,
+                NonZeroUsize::new(fallback_bars).unwrap_or(NonZeroUsize::MIN),
+            )
+            .map_err(|error| error.to_string())?;
+            if !older.is_empty() {
+                fetched.extend(older);
+            }
+        }
+        (fetched, None)
     };
-    bars.sort_unstable_by_key(|bar| bar.exchange_timestamp_unix_nanos);
+    if let Some(cached) = cached_bars {
+        let mut merged = BTreeMap::<i64, MarketBar>::new();
+        for bar in cached {
+            merged.insert(bar.exchange_timestamp_unix_nanos, *bar);
+        }
+        for bar in bars {
+            merged.insert(bar.exchange_timestamp_unix_nanos, bar);
+        }
+        bars = merged.into_values().collect();
+    } else {
+        bars.sort_unstable_by_key(|bar| bar.exchange_timestamp_unix_nanos);
+        bars.dedup_by_key(|bar| bar.exchange_timestamp_unix_nanos);
+    }
     if bars.len() > maximum_visible_bars {
         bars.drain(..bars.len() - maximum_visible_bars);
     }
@@ -243,19 +1128,41 @@ fn split_forming_period(
                 && bars.last().is_some_and(|bar| {
                     bar.exchange_timestamp_unix_nanos >= closed_before_unix_nanos
                 });
-            if !open {
-                return Ok((None, replay.range.end_unix_nanos));
+            if open {
+                let bar = bars
+                    .pop()
+                    .ok_or_else(|| "Rithmic history is empty".to_string())?;
+                // The provider built this partial bar at some instant no later
+                // than the end of the replay window.
+                return Ok((
+                    Some(FormingBar { bar, trades: None }),
+                    replay.range.end_unix_nanos,
+                ));
             }
-            let bar = bars
-                .pop()
-                .ok_or_else(|| "Rithmic history is empty".to_string())?;
-            // The provider built this page at some instant no later than the end
-            // of the replay window, so trades after that window are certainly
-            // absent from it.
-            Ok((
-                Some(FormingBar { bar, trades: None }),
-                replay.range.end_unix_nanos,
-            ))
+            // Rithmic `RequestTimeBarReplay` frequently omits the currently
+            // forming bar until it closes. Fetch the tiny tick tail covering
+            // `[closed_before_unix_nanos .. now]` on the warm transport so the
+            // active rightmost candle contains every trade from second 0 of the
+            // current bucket and never creates a seam gap against live ticks.
+            if closed_before_unix_nanos < replay.range.end_unix_nanos
+                && !stop.load(Ordering::Acquire)
+                && let Some(newest) = bars.last()
+                && let Some(sequence) = newest.source_sequence.checked_add(1)
+                && let Some((forming, boundary)) = forming_time_bucket_from_ticks(
+                    transport,
+                    instrument,
+                    closed_before_unix_nanos,
+                    replay.range.end_unix_nanos,
+                    sequence,
+                )
+            {
+                return Ok((Some(forming), boundary));
+            }
+            // No trades occurred in the current bucket yet (or tail fetch was
+            // skipped): hand off at `closed_before_unix_nanos` — NEVER `now` —
+            // so any buffered `TICKER_PLANT` live ticks in `[closed_before..now]`
+            // are replayed cleanly on top instead of being dropped.
+            Ok((None, closed_before_unix_nanos))
         }
         FormingPlan::Bundle { trades_per_bar } => {
             if stop.load(Ordering::Acquire) {
@@ -283,6 +1190,82 @@ fn split_forming_period(
             Ok((forming, boundary))
         }
     }
+}
+
+/// Rebuilds the currently forming time bar from 1-tick history over
+/// `[bucket_open_unix_nanos, end_unix_nanos]` when `RequestTimeBarReplay`
+/// returned only closed bars. Stamps the resulting bar strictly on the
+/// exchange UTC bar-start (`bucket_open_unix_nanos`) and returns the newest
+/// folded trade timestamp as the exact live-handoff boundary.
+fn forming_time_bucket_from_ticks(
+    transport: &mut RithmicHistorySessionTransport,
+    instrument: &RithmicProviderInstrument,
+    bucket_open_unix_nanos: i64,
+    end_unix_nanos: i64,
+    source_sequence: u64,
+) -> Option<(FormingBar, i64)> {
+    const MAXIMUM_TIME_BUCKET_TAIL_NANOS: i64 = 15 * 60 * NANOS_PER_SECOND;
+    const MAXIMUM_TIME_BUCKET_TAIL_TRADES: usize = 2_000;
+
+    let span = end_unix_nanos.checked_sub(bucket_open_unix_nanos)?;
+    if span <= 0 || span > MAXIMUM_TIME_BUCKET_TAIL_NANOS {
+        return None;
+    }
+    let start_unix_nanos = bucket_open_unix_nanos
+        .div_euclid(NANOS_PER_SECOND)
+        .checked_mul(NANOS_PER_SECOND)?;
+    let finish_unix_nanos = end_unix_nanos
+        .div_euclid(NANOS_PER_SECOND)
+        .checked_mul(NANOS_PER_SECOND)?;
+    if start_unix_nanos >= finish_unix_nanos {
+        return None;
+    }
+    let trades = match collect_rithmic_trade_history(
+        transport,
+        instrument,
+        HistoryRange {
+            start_unix_nanos,
+            end_unix_nanos: finish_unix_nanos,
+        },
+        NonZeroUsize::new(MAXIMUM_TIME_BUCKET_TAIL_TRADES).unwrap_or(NonZeroUsize::MIN),
+    ) {
+        Ok(trades) => trades,
+        Err(error) => {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic forming-bar tick tail skipped for {}:{}: {error}",
+                instrument.descriptor.venue_id,
+                instrument.descriptor.provider_symbol
+            );
+            return None;
+        }
+    };
+    let mut bucket_trades = trades
+        .into_iter()
+        .filter(|trade| trade.exchange_timestamp_unix_nanos >= bucket_open_unix_nanos)
+        .collect::<Vec<_>>();
+    bucket_trades.sort_unstable_by_key(|trade| trade.exchange_timestamp_unix_nanos);
+    let first = *bucket_trades.first()?;
+    let last = *bucket_trades.last()?;
+    let mut bar = MarketBar {
+        source_sequence,
+        exchange_timestamp_seconds: bucket_open_unix_nanos.div_euclid(NANOS_PER_SECOND),
+        exchange_timestamp_unix_nanos: bucket_open_unix_nanos,
+        open: first.open,
+        high: first.high,
+        low: first.low,
+        close: last.close,
+        volume: 0,
+    };
+    for trade in &bucket_trades {
+        bar.high = bar.high.max(trade.high);
+        bar.low = bar.low.min(trade.low);
+        bar.volume = bar.volume.checked_add(trade.volume)?;
+    }
+    bar.validate().ok()?;
+    Some((
+        FormingBar { bar, trades: None },
+        last.exchange_timestamp_unix_nanos,
+    ))
 }
 
 /// Rebuilds the still-open tick bundle from one-trade history.
@@ -374,6 +1357,7 @@ fn provider_instrument(installed: &HistoryInstrument) -> Result<RithmicProviderI
                     expiration_date: metadata.expiration_date.clone(),
                     first_notice_date: metadata.first_notice_date.clone(),
                     last_trade_date: metadata.last_trade_date.clone(),
+                    instrument_class: None,
                 })
             }),
         },
@@ -416,6 +1400,83 @@ struct ReplayEnvelope {
     range: HistoryRange,
     maximum_bars: NonZeroUsize,
     forming: FormingPlan,
+    /// Optional earlier start boundary covering the full 4-day non-trading gap
+    /// when a tight weekday initial replay returns fewer bars than requested.
+    weekend_fallback_start_unix_nanos: Option<i64>,
+}
+
+/// Tight closure padding for the first replay pass during normal trading days.
+/// Covers daily CME maintenance breaks without downloading 4 extra days
+/// (~5,760 wasted 1m bars) on every chart load; weekends/holidays fall back
+/// automatically via `weekend_fallback_start_unix_nanos`.
+const fn fast_closure_padding(interval_seconds: u64) -> u64 {
+    if interval_seconds < 60 {
+        0
+    } else if interval_seconds <= 900 {
+        4 * 60 * 60
+    } else if interval_seconds <= 3_600 {
+        12 * 60 * 60
+    } else {
+        24 * 60 * 60
+    }
+}
+
+fn cacheable_fixed_interval_seconds(interval: ChartInterval, is_current: bool) -> Option<u32> {
+    if !is_current {
+        return None;
+    }
+    match interval.aggregation() {
+        ChartAggregation::FixedSeconds(seconds) if seconds.get() >= 60 => Some(seconds.get()),
+        _ => None,
+    }
+}
+
+fn build_bar_cache_tail_envelope(
+    full_replay: ReplayEnvelope,
+    interval_seconds: u32,
+    covered_end_seconds: i64,
+    cached_bar_count: usize,
+    maximum_visible_bars: usize,
+) -> Option<ReplayEnvelope> {
+    let FormingPlan::Bucket {
+        closed_before_unix_nanos,
+    } = full_replay.forming
+    else {
+        return None;
+    };
+    if cached_bar_count < maximum_visible_bars.min(64) {
+        return None;
+    }
+    let closed_before_seconds = closed_before_unix_nanos.div_euclid(NANOS_PER_SECOND);
+    let end_seconds = full_replay.range.end_unix_nanos.div_euclid(NANOS_PER_SECOND);
+    if covered_end_seconds <= 0 || closed_before_seconds.saturating_sub(covered_end_seconds) > BAR_CACHE_TAIL_MAX_GAP_SECONDS {
+        return None;
+    }
+    let overlap_seconds = i64::from(interval_seconds).saturating_mul(2);
+    let tail_start_seconds = covered_end_seconds
+        .saturating_sub(overlap_seconds)
+        .max(0);
+    if tail_start_seconds >= end_seconds {
+        return None;
+    }
+    let span_seconds = u64::try_from(end_seconds - tail_start_seconds).ok()?;
+    let tail_bars = usize::try_from(span_seconds.div_ceil(u64::from(interval_seconds)))
+        .ok()?
+        .saturating_add(4);
+    if tail_bars > MAXIMUM_REPLAY_BARS {
+        return None;
+    }
+    let range = history_range(
+        u64::try_from(tail_start_seconds).ok()?,
+        u64::try_from(end_seconds).ok()?,
+    )
+    .ok()?;
+    Some(ReplayEnvelope {
+        range,
+        maximum_bars: NonZeroUsize::new(tail_bars).unwrap_or(NonZeroUsize::MIN),
+        forming: full_replay.forming,
+        weekend_fallback_start_unix_nanos: None,
+    })
 }
 
 fn replay_envelope(
@@ -458,8 +1519,10 @@ fn replay_envelope(
     };
     // The replay returns the first bars of its window, so the window has to end at the bars
     // the chart shows. Padding a second-bar window with the longest market closure would fill
-    // the replay cap with second bars from days ago.
-    let closure_padding = if interval_seconds < 60 {
+    // the replay cap with second bars from days ago. For >= 1m bars we request a tight weekday
+    // window first and keep the full 4-day closure boundary as a weekend/holiday fallback.
+    let closure_padding = fast_closure_padding(interval_seconds);
+    let full_closure_padding = if interval_seconds < 60 {
         0
     } else {
         MAXIMUM_NON_TRADING_GAP_SECONDS
@@ -471,6 +1534,17 @@ fn replay_envelope(
     let start_seconds = closed_before_seconds
         .checked_sub(span_seconds)
         .ok_or_else(|| "Rithmic visible range underflowed".to_string())?;
+    let weekend_fallback_start_unix_nanos = if full_closure_padding > closure_padding {
+        let full_span = interval_seconds
+            .checked_mul(maximum_visible_bars as u64)
+            .and_then(|span| span.checked_add(full_closure_padding));
+        full_span
+            .and_then(|span| closed_before_seconds.checked_sub(span))
+            .and_then(|secs| i64::try_from(secs).ok())
+            .and_then(|secs| secs.checked_mul(NANOS_PER_SECOND))
+    } else {
+        None
+    };
     let theoretical_bars = if interval == ChartInterval::Tick100 {
         MAXIMUM_REPLAY_BARS
     } else {
@@ -486,6 +1560,7 @@ fn replay_envelope(
         range: history_range(start_seconds, end_seconds)?,
         maximum_bars: NonZeroUsize::new(theoretical_bars).unwrap_or(NonZeroUsize::MIN),
         forming,
+        weekend_fallback_start_unix_nanos,
     })
 }
 
@@ -505,6 +1580,7 @@ fn explicit_replay_envelope(
         // invent an open bucket. The existing realtime handoff remains owner
         // of the forming candle while the repair replaces completed history.
         forming: FormingPlan::Closed,
+        weekend_fallback_start_unix_nanos: None,
     })
 }
 
@@ -565,6 +1641,7 @@ fn aggregate_replay_envelope(
         // A span of whole days touches at most one more trading date.
         maximum_bars: NonZeroUsize::new(source_days + 1).unwrap_or(NonZeroUsize::MIN),
         forming: FormingPlan::Session,
+        weekend_fallback_start_unix_nanos: None,
     })
 }
 
@@ -763,5 +1840,35 @@ mod tests {
             chart_interval(BarPeriod::time(5).expect("five-second period")),
             Ok(ChartInterval::Second5)
         );
+    }
+
+    #[test]
+    fn minute_replay_uses_tight_weekday_window_with_four_day_weekend_fallback() {
+        let now_seconds: u64 = 1_800_000_000;
+        let now = UNIX_EPOCH + Duration::from_secs(now_seconds);
+        let replay =
+            replay_envelope(ChartInterval::Minute1, 1_600, now).expect("minute replay envelope");
+        let expected_fast_span = 1_600 * 60 + 4 * 60 * 60;
+        let expected_full_span = 1_600 * 60 + MAXIMUM_NON_TRADING_GAP_SECONDS;
+        assert_eq!(
+            replay.range.start_unix_nanos,
+            i64::try_from(now_seconds - expected_fast_span).unwrap() * NANOS_PER_SECOND
+        );
+        assert_eq!(
+            replay.weekend_fallback_start_unix_nanos,
+            Some(i64::try_from(now_seconds - expected_full_span).unwrap() * NANOS_PER_SECOND)
+        );
+        assert!(replay.maximum_bars.get() < 2_000);
+
+        let tail = build_bar_cache_tail_envelope(
+            replay,
+            60,
+            i64::try_from(now_seconds - 600).unwrap(),
+            1_600,
+            1_600,
+        )
+        .expect("recent cache builds compact tail replay");
+        assert!(tail.maximum_bars.get() <= 20);
+        assert!(tail.weekend_fallback_start_unix_nanos.is_none());
     }
 }

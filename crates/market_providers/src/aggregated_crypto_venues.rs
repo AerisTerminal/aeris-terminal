@@ -32,15 +32,13 @@ use aeris_crypto_common::{BookLevelUpdate, LiquidationLedger, LocalOrderBook};
 use aeris_hyperliquid_market_adapter::{HYPERLIQUID_WS_URL, WsClientEvent as HlWsEvent};
 use aeris_market_data::AggressorSide;
 use aeris_observability::diagnostic;
-use aeris_okx_market_adapter::{
-    OKX_PUBLIC_WS_URL, OkxBookApplyOutcome, OkxBookState, OkxWsEvent,
-};
+use aeris_okx_market_adapter::{OKX_PUBLIC_WS_URL, OkxBookApplyOutcome, OkxBookState, OkxWsEvent};
 use aeris_platform_runtime::{MarketSocket, MarketSocketPoll, MarketSocketShutdown};
 
 use crate::crypto_runtime::{SharedLiquidationLedgers, now_unix_nanos};
 
 pub(crate) const AGGREGATED_VENUE_TIMEOUT: Duration = Duration::from_secs(3);
-pub(crate) const BOOK_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const BOOK_PUBLISH_INTERVAL: Duration = Duration::from_millis(75);
 pub(crate) const ALL_VENUES_DOWN_GRACE: Duration = Duration::from_secs(2);
 const VENUE_SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 const PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -857,9 +855,14 @@ fn run_venue_lane(
         control.set_shutdown(Some(shutdown_handle));
 
         let empty_targets = VenueLaneTargets::default();
-        if let Err(error) =
-            reconcile_lane_subscriptions(lane, &mut sock, &empty_targets, &targets, &mut binance_req_id, true)
-        {
+        if let Err(error) = reconcile_lane_subscriptions(
+            lane,
+            &mut sock,
+            &empty_targets,
+            &targets,
+            &mut binance_req_id,
+            true,
+        ) {
             control.set_shutdown(None);
             sock.close();
             if should_stop(stop, session_stop) {
@@ -889,7 +892,12 @@ fn run_venue_lane(
         let mut pending_trades: Vec<VenueTradeItem> = Vec::with_capacity(VENUE_TRADE_FLUSH_COUNT);
         let mut local_seq: u64 = 0;
 
-        if !send_ingress_checked(ingress_tx, VenueIngress::Connected { lane }, stop, session_stop) {
+        if !send_ingress_checked(
+            ingress_tx,
+            VenueIngress::Connected { lane },
+            stop,
+            session_stop,
+        ) {
             control.set_shutdown(None);
             sock.close();
             return;
@@ -1200,8 +1208,7 @@ fn reconcile_coinbase_subscriptions(
             &to_unsub,
         ))?;
         sock.send_text(&aeris_coinbase_market_adapter::build_unsubscribe(
-            "level2",
-            &to_unsub,
+            "level2", &to_unsub,
         ))?;
     }
     if !to_sub.is_empty() {
@@ -1210,8 +1217,7 @@ fn reconcile_coinbase_subscriptions(
             &to_sub,
         ))?;
         sock.send_text(&aeris_coinbase_market_adapter::build_subscribe(
-            "level2",
-            &to_sub,
+            "level2", &to_sub,
         ))?;
     }
     Ok(())
@@ -1631,14 +1637,11 @@ fn parse_okx_frame(
         OkxWsEvent::Liquidations { data } => {
             if let Ok(decoded) =
                 aeris_okx_market_adapter::decode_ws_liquidations(&data, &|inst_id| {
-                    targets
-                        .symbols
-                        .get(inst_id)
-                        .map_or(1.0, |target| {
-                            aeris_okx_market_adapter::liquidations::ct_val_scale(
-                                target.ct_val_fixed.max(ONE_FIXED.min(target.ct_val_fixed)),
-                            )
-                        })
+                    targets.symbols.get(inst_id).map_or(1.0, |target| {
+                        aeris_okx_market_adapter::liquidations::ct_val_scale(
+                            target.ct_val_fixed.max(ONE_FIXED.min(target.ct_val_fixed)),
+                        )
+                    })
                 })
             {
                 for (inst_id, event) in decoded {

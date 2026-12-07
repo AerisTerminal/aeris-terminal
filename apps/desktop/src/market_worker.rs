@@ -1099,25 +1099,39 @@ impl MarketDataWorker {
         let Some(commands) = self.commands.as_ref() else {
             return Err(TrySendError::Disconnected(resource_class));
         };
+        let enable_publications = resource_class == ConsumerResourceClass::Foreground;
+        // Re-enable publications before queueing `Foreground` so the bridge
+        // cannot deliver the coordinator's covering tape/book reset while the
+        // pane mailbox is still dropping publications.
+        let previous_enabled = if enable_publications {
+            self.messages
+                .as_ref()
+                .map(|messages| messages.set_market_publications_enabled(true))
+        } else {
+            None
+        };
         commands
             .try_send(MarketWorkerCommand::ResourceClass(resource_class))
             .inspect(|()| {
-                if let Some(messages) = &self.messages {
-                    messages.set_market_publications_enabled(
-                        resource_class == ConsumerResourceClass::Foreground,
-                    );
+                if !enable_publications && let Some(messages) = &self.messages {
+                    messages.set_market_publications_enabled(false);
                 }
                 commands.notify();
             })
-            .map_err(|error| match error {
-                TrySendError::Full(MarketWorkerCommand::ResourceClass(resource_class)) => {
-                    TrySendError::Full(resource_class)
+            .map_err(|error| {
+                if let (Some(messages), Some(was_enabled)) = (&self.messages, previous_enabled) {
+                    messages.set_market_publications_enabled(was_enabled);
                 }
-                TrySendError::Disconnected(MarketWorkerCommand::ResourceClass(resource_class)) => {
-                    TrySendError::Disconnected(resource_class)
-                }
-                TrySendError::Full(_) | TrySendError::Disconnected(_) => {
-                    unreachable!("visibility send errors retain the visibility command")
+                match error {
+                    TrySendError::Full(MarketWorkerCommand::ResourceClass(resource_class)) => {
+                        TrySendError::Full(resource_class)
+                    }
+                    TrySendError::Disconnected(MarketWorkerCommand::ResourceClass(
+                        resource_class,
+                    )) => TrySendError::Disconnected(resource_class),
+                    TrySendError::Full(_) | TrySendError::Disconnected(_) => {
+                        unreachable!("visibility send errors retain the visibility command")
+                    }
                 }
             })
     }

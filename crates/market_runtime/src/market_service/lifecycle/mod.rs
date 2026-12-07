@@ -9,10 +9,10 @@ use std::{
     time::Instant,
 };
 
-use aeris_instruments::SessionPhase;
-use aeris_market_data::{BarSeriesKey, MarketBar};
 use crate::engine::ProviderGeneration;
 use crate::engine::fence::{Epoch, ProviderTag};
+use aeris_instruments::SessionPhase;
+use aeris_market_data::{BarSeriesKey, MarketBar};
 
 use super::{
     Coordinator, LIVE_BUFFER_CAPACITY, MarketTrade, SeriesLoadState, TradeHandoffSeed,
@@ -917,10 +917,10 @@ impl Coordinator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::fence::{DemandTag, EpochSequence};
     use crate::market_service::clock::ScriptedClock;
     use crate::market_service::history::tracker::LaneKind;
     use aeris_market_data::BarPeriod;
-    use crate::engine::fence::{DemandTag, EpochSequence};
     use std::num::NonZeroU64;
 
     fn fixture() -> (

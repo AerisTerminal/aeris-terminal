@@ -775,6 +775,8 @@ pub struct AccountPnl {
     pub balance: Option<FixedPoint>,
     /// Balance plus open P&L. `None` when unknown.
     pub equity: Option<FixedPoint>,
+    /// Broker-reported daily P&L for the active session, when reported by the venue.
+    pub broker_day_pnl: Option<FixedPoint>,
 }
 
 /// The kind of one cash-ledger entry. Fee entries store negative amounts, so an account's

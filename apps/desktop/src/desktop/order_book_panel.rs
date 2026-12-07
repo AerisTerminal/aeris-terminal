@@ -9,6 +9,7 @@ use super::{
 };
 use aeris_localization::{panels, tr};
 use aeris_market_runtime::RECENT_LADDER_TRADE_RETENTION_NANOS;
+use aeris_terminal_ui::OrderBookRefreshCadence;
 use gpui::StatefulInteractiveElement;
 
 #[derive(Clone, Copy)]
@@ -18,6 +19,7 @@ pub(super) struct OrderBookPanelState<'a> {
     pub(super) column_menu_open: bool,
     pub(super) columns: OrderBookColumnVisibility,
     pub(super) highlights: OrderBookHighlights,
+    pub(super) refresh_cadence: OrderBookRefreshCadence,
     pub(super) theme: &'a AerisTheme,
 }
 
@@ -62,6 +64,7 @@ pub(super) fn order_book_side_panel(state: &OrderBookPanelState<'_>) -> Div {
         column_menu_open,
         columns,
         highlights,
+        refresh_cadence,
         theme,
     } = *state;
     let app = app.clone();
@@ -109,15 +112,16 @@ pub(super) fn order_book_side_panel(state: &OrderBookPanelState<'_>) -> Div {
                 .overflow_hidden()
                 .child(order_book.clone()),
         )
-        .children(
-            column_menu_open.then(|| order_book_column_menu_layer(app, columns, highlights, theme)),
-        )
+        .children(column_menu_open.then(|| {
+            order_book_column_menu_layer(app, columns, highlights, refresh_cadence, theme)
+        }))
 }
 
 fn order_book_column_menu_layer(
     app: Entity<WorkspaceSurface>,
     columns: OrderBookColumnVisibility,
     highlights: OrderBookHighlights,
+    refresh_cadence: OrderBookRefreshCadence,
     theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
     let off = || tr!(panels::ORDER_BOOK_HIGHLIGHT_OFF).to_string();
@@ -127,8 +131,9 @@ fn order_book_column_menu_layer(
     let large_lots = highlights.large_lot_quantity().map_or_else(off, |size| {
         tr!(panels::ORDER_BOOK_LARGE_LOT_MINIMUM, size = size)
     });
+    let reset_app = app.clone();
     let panel = MenuPanel::new("order_book_column_menu", MenuPlacement::InFlow, theme)
-        .width(px(196.0))
+        .width(px(212.0))
         .animate_from(PopupAnimationOrigin::TOP_RIGHT)
         .children(
             OrderBookColumn::ALL
@@ -151,7 +156,26 @@ fn order_book_column_menu_layer(
             app.clone(),
             WorkspaceSurface::cycle_order_book_large_lots,
             theme,
-        ));
+        ))
+        .child(order_book_highlight_menu_item(
+            "order_book_refresh_cadence",
+            tr!(panels::ORDER_BOOK_REFRESH_RATE),
+            refresh_cadence.label().to_string(),
+            app.clone(),
+            WorkspaceSurface::cycle_order_book_refresh_cadence,
+            theme,
+        ))
+        .separator()
+        .child(
+            MenuRow::compact(
+                "order_book_menu_reset_trades",
+                tr!(panels::ORDER_BOOK_RESET_TRADES),
+                theme,
+            )
+            .on_click(move |_, _, cx| {
+                reset_app.update(cx, WorkspaceSurface::reset_order_book_trades);
+            }),
+        );
     div()
         .id("order_book_column_menu_layer")
         .absolute()

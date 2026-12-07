@@ -121,19 +121,21 @@ impl<T> PaneProjectionSender<T> {
 }
 
 impl<T> PaneProjectionReceiver<T> {
-    pub(super) fn set_market_publications_enabled(&self, enabled: bool) {
+    pub(super) fn set_market_publications_enabled(&self, enabled: bool) -> bool {
         let mut queue = self
             .state
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.state.publications_enabled.load(Ordering::Acquire) == enabled {
-            return;
+        let previous = self.state.publications_enabled.load(Ordering::Acquire);
+        if previous == enabled {
+            return previous;
         }
         queue.retain(|event| !(self.state.is_publication)(event));
         self.state
             .publications_enabled
             .store(enabled, Ordering::Release);
+        previous
     }
 
     pub fn set_wake(&self, callback: Arc<dyn Fn() + Send + Sync>) {

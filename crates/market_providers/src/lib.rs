@@ -23,7 +23,7 @@ mod resample;
 mod rithmic;
 mod rithmic_realtime;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::AtomicBool};
 
 use aeris_contracts::InstallProviderInstrument;
 use aeris_market_runtime::{
@@ -56,13 +56,18 @@ pub fn market_service_builder() -> MarketServiceBuilder {
     let rithmic_revision = rithmic_realtime::RithmicLoginRevision::default();
     let rithmic_login = Arc::new(rithmic::RithmicLogin::new(rithmic_revision.clone()));
     let broker_revision = rithmic_login.revision.clone();
+    let rithmic_history_prewarm = Arc::new(AtomicBool::new(false));
     let shared_crypto_catalogs = Arc::new(crypto_runtime::SharedCryptoCatalogs::default());
     let shared_liquidations = Arc::new(crypto_runtime::SharedLiquidationLedgers::default());
     MarketService::builder()
         .register_provider(rithmic::provider_spec(
-            Box::new(rithmic::LiveRithmicHistory),
+            Box::new(rithmic::LiveRithmicHistory::with_prewarm_signal(
+                rithmic_revision.clone(),
+                Arc::clone(&rithmic_history_prewarm),
+            )),
             true,
             rithmic_revision,
+            rithmic_history_prewarm,
         ))
         .register_provider(hyperliquid::provider_spec(
             Box::<hyperliquid::LiveHyperliquidHistory>::default(),

@@ -730,3 +730,6 @@ notifications_triggered_empty = कोई ट्रिगर हुआ अलर
 notifications_running_empty = कोई चालू अलर्ट नहीं
 notifications_triggered_at = {time} पर ट्रिगर हुआ
 notifications_last_triggered = आख़िरी बार {time} पर ट्रिगर हुआ
+
+order_book_refresh_rate = रिफ़्रेश दर
+order_book_reset_trades = हाल के ट्रेड रीसेट करें

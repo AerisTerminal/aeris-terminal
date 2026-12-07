@@ -117,7 +117,11 @@ impl LocalOrderBook {
         Ok(())
     }
 
-    /// Applies an incremental delta (`quantity == 0` removes the level).
+    /// Applies an incremental delta atomically (`quantity == 0` removes the level).
+    ///
+    /// All incoming updates are validated before mutation, and if the resulting book
+    /// would be crossed, every level change from this delta is rolled back so readers
+    /// never observe a half-applied or crossed book.
     ///
     /// # Errors
     /// Returns an error for negative price/quantity or if the resulting book is crossed.
@@ -126,37 +130,54 @@ impl LocalOrderBook {
         bids: &[BookLevelUpdate],
         asks: &[BookLevelUpdate],
     ) -> Result<(), BookError> {
-        for level in bids {
+        for level in bids.iter().chain(asks.iter()) {
             if level.price <= 0 {
                 return Err(BookError::InvalidPrice(level.price));
             }
             if level.quantity < 0 {
                 return Err(BookError::InvalidQuantity(level.quantity));
-            }
-            if level.quantity == 0 {
-                self.bids.remove(&Reverse(level.price));
-            } else {
-                self.bids
-                    .insert(Reverse(level.price), (level.quantity, level.order_count));
             }
         }
+        let mut undo_bids: Vec<(i64, Option<(i64, Option<u32>)>)> = Vec::with_capacity(bids.len());
+        let mut undo_asks: Vec<(i64, Option<(i64, Option<u32>)>)> = Vec::with_capacity(asks.len());
+        for level in bids {
+            let prev = if level.quantity == 0 {
+                self.bids.remove(&Reverse(level.price))
+            } else {
+                self.bids
+                    .insert(Reverse(level.price), (level.quantity, level.order_count))
+            };
+            undo_bids.push((level.price, prev));
+        }
         for level in asks {
-            if level.price <= 0 {
-                return Err(BookError::InvalidPrice(level.price));
-            }
-            if level.quantity < 0 {
-                return Err(BookError::InvalidQuantity(level.quantity));
-            }
-            if level.quantity == 0 {
-                self.asks.remove(&level.price);
+            let prev = if level.quantity == 0 {
+                self.asks.remove(&level.price)
             } else {
                 self.asks
-                    .insert(level.price, (level.quantity, level.order_count));
+                    .insert(level.price, (level.quantity, level.order_count))
+            };
+            undo_asks.push((level.price, prev));
+        }
+        if let Err(error) = check_uncrossed(&self.bids, &self.asks) {
+            for (price, prev) in undo_bids.into_iter().rev() {
+                if let Some(value) = prev {
+                    self.bids.insert(Reverse(price), value);
+                } else {
+                    self.bids.remove(&Reverse(price));
+                }
             }
+            for (price, prev) in undo_asks.into_iter().rev() {
+                if let Some(value) = prev {
+                    self.asks.insert(price, value);
+                } else {
+                    self.asks.remove(&price);
+                }
+            }
+            return Err(error);
         }
         trim_side(&mut self.bids, self.max_levels);
         trim_side(&mut self.asks, self.max_levels);
-        check_uncrossed(&self.bids, &self.asks)
+        Ok(())
     }
 
     /// Returns the current best bid `(price, quantity)`.

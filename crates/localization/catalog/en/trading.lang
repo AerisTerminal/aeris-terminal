@@ -278,3 +278,28 @@ change_wakes_bound = at most {max} account change wakes can be registered
 change_wakes_unavailable = account change wakes are unavailable
 account_client_start_failed = desktop account client could not start
 stale_order_notice = Order changed before your edit; it was not modified
+
+
+# Provider agreements
+agreements_button = Agreements
+agreements_checking = Checking agreements…
+agreements_none_pending = All required agreements are accepted.
+agreement_subtitle = {provider} · Agreement {current} of {total}
+agreement_body_empty = No agreement text was returned by the provider. Use the web portal fallback below to review and accept this agreement.
+agreement_capacity_label = Market data subscriber status (required)
+agreement_capacity_hint = Select your status honestly before accepting. Aeris never pre-selects this for you.
+agreement_non_professional = Non-Professional
+agreement_professional = Professional
+agreement_accept = Accept agreement
+agreement_accepting = Accepting
+agreement_open_web_portal = Open web portal
+agreement_recheck = Re-check status
+agreement_rechecking = Checking
+
+# Broker plant status & entitlement
+connecting_status = Connecting…
+order_plant_offline_badge = Order plant offline
+order_plant_connected = Order plant connected
+order_plant_offline = Order plant offline
+order_plant_connecting = Connecting to broker order plant…
+detecting_feed_level = Detecting…

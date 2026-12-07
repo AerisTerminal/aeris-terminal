@@ -26,6 +26,10 @@ pub struct LoginField {
 pub struct LoginSchema {
     pub fields: &'static [LoginField],
     pub discover_servers: bool,
+    /// Preferred default system name selected on first-time setup when offered by the server.
+    pub default_system: Option<&'static str>,
+    /// Optional provider-supplied guidance shown alongside the server/system selectors.
+    pub helper_hint: Option<&'static str>,
 }
 
 /// A submitted value may contain a password; never derive Debug.
@@ -48,15 +52,29 @@ pub struct ProviderLoginServer {
     pub label: &'static str,
 }
 
+/// Explicit subscriber classification required by market-data self-certification
+/// agreements (for example CME Non-Professional vs. Professional status).
+/// Never defaulted or pre-selected on the user's behalf.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarketDataUsageCapacity {
+    NonProfessional,
+    Professional,
+}
+
 /// One pending exchange or provider agreement that must be accepted before live data
 /// or order routing is enabled (for example CME Market Data Agreements on managed feeds).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PendingAgreement {
     pub id: String,
     pub title: String,
-    pub summary: String,
+    /// Full agreement text returned by the provider for explicit user review.
+    pub body: String,
+    /// Optional provider web-portal fallback URL if in-app acceptance is unavailable.
     pub url: Option<String>,
     pub mandatory: bool,
+    /// Whether the user must explicitly choose Non-Professional vs. Professional
+    /// market-data usage capacity before submitting acceptance.
+    pub requires_usage_capacity: bool,
 }
 
 /// Typed errors produced by provider authentication and credential storage adapters.
@@ -157,18 +175,31 @@ pub trait ProviderAuthAdapter: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Records the user's explicit acceptance of one pending agreement.
+    /// Records the user's explicit acceptance of one pending agreement and returns
+    /// any agreements that still remain unaccepted.
     ///
     /// # Errors
-    /// Returns [`ProviderAuthError`] when the provider does not support agreement acceptance
-    /// or refuses the submission.
+    /// Returns [`ProviderAuthError`] when the provider does not support agreement acceptance,
+    /// required subscriber status is omitted, or the provider refuses the submission.
     fn accept_agreement(
         &self,
         _agreement_id: &str,
+        _usage_capacity: Option<MarketDataUsageCapacity>,
         _stop: Arc<AtomicBool>,
-    ) -> Result<(), ProviderAuthError> {
+    ) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
         Err(ProviderAuthError::Unavailable(
             "Provider does not expose in-app agreement acceptance",
         ))
+    }
+
+    /// Clears any ephemeral in-memory credentials held while waiting for the user
+    /// to review and accept pending agreements during sign-in.
+    fn cancel_pending_agreements(&self) {}
+
+    /// Runtime-detected market-data depth entitlement for the active connection, if observed.
+    /// Providers whose actual depth depends on the signed-in account's exchange subscription
+    /// override this so UI badges reflect real runtime entitlement instead of static capability.
+    fn detected_feed_level(&self) -> Option<crate::ProviderFeedLevel> {
+        None
     }
 }

@@ -532,7 +532,15 @@ fn code_shape(handler: &[String], terminal: &[String]) -> Result<CodeShape, Prot
     match (handler.is_empty(), terminal.is_empty()) {
         (false, true) if accepted(handler) => Ok(CodeShape::Data),
         (false, true) => Err(ProtocolError::RejectedDataFrame),
-        (true, false) => Ok(CodeShape::Terminal(replay_completed(terminal))),
+        (true, false) => {
+            let ok = replay_completed(terminal);
+            if !ok {
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic history replay rejected: rp_code={terminal:?}"
+                );
+            }
+            Ok(CodeShape::Terminal(ok))
+        }
         _ => Err(ProtocolError::ResponseCodeShape),
     }
 }

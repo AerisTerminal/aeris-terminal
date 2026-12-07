@@ -131,8 +131,8 @@ pub(in super::super) fn bridge_wake_performance() -> Result<serde_json::Value, S
 }
 
 fn benchmark_coordinator() -> Result<(Coordinator<'static>, Vec<BarSeriesKey>), String> {
-    use aeris_market_data::BarPeriod;
     use crate::engine::{ProviderCapabilities, ProviderConfig, WorkspaceId};
+    use aeris_market_data::BarPeriod;
     use std::num::NonZeroU64;
 
     const SERIES: usize = 64;

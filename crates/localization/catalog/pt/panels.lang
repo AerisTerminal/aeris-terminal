@@ -730,3 +730,6 @@ notifications_triggered_empty = Nenhum alerta disparado
 notifications_running_empty = Nenhum alerta em execução
 notifications_triggered_at = Disparado {time}
 notifications_last_triggered = Último disparo {time}
+
+order_book_refresh_rate = Taxa de atualização
+order_book_reset_trades = Redefinir negócios recentes

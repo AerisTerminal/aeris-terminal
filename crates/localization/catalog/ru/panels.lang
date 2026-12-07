@@ -740,3 +740,6 @@ notifications_triggered_empty = Нет сработавших оповещени
 notifications_running_empty = Нет активных оповещений
 notifications_triggered_at = Сработало {time}
 notifications_last_triggered = Последнее срабатывание {time}
+
+order_book_refresh_rate = Частота обновления
+order_book_reset_trades = Сбросить недавние сделки

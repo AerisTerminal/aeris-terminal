@@ -188,6 +188,8 @@ impl TradingCore {
             positions: self.state.positions.values().cloned().collect(),
             broker_balances: self.state.broker_balances.clone(),
             connected_broker_accounts: self.connected_broker_accounts.clone(),
+            broker_venue_status: self.broker_venue_status.clone(),
+            broker_account_metadata: self.broker_account_metadata.clone(),
             position_pnl: self.position_pnl()?,
             account_pnl: self.account_pnl()?,
             ledger_entries: self.state.ledger_entries.clone(),
@@ -329,6 +331,7 @@ impl TradingCore {
                         .map(|balance| balance.checked_add(unrealized))
                         .transpose()
                         .map_err(|error| error.to_string())?,
+                    broker_day_pnl: None,
                 })
             })
             .collect()
@@ -361,6 +364,13 @@ impl TradingCore {
             .map(|(balance, unrealized)| balance.checked_add(unrealized))
             .transpose()
             .map_err(|error| error.to_string())?;
+        let broker_day_pnl = self
+            .broker_day_pnl
+            .get(&account.id)
+            .filter(|_| unrealized.is_some())
+            .map(|value| value.exact_rescale(account.currency_scale))
+            .transpose()
+            .map_err(|error| error.to_string())?;
         Ok(AccountPnl {
             account_id: account.id.clone(),
             currency: account.currency.clone(),
@@ -368,6 +378,7 @@ impl TradingCore {
             unrealized,
             balance,
             equity,
+            broker_day_pnl,
         })
     }
 

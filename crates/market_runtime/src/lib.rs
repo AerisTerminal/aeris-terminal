@@ -23,8 +23,8 @@ pub(crate) use test_shims::{hyperliquid_display_depth, hyperliquid_realtime, rit
 pub use aeris_provider_spi::{
     ConnectionDescriptor, ConnectionId, ConnectionIdError, CredentialSource, DEFAULT_CONNECTION_ID,
     LiquidationRequest, LiquidationSample, LiquidationSource, MAXIMUM_LIQUIDATION_POINTS,
-    MAXIMUM_OPEN_INTEREST_POINTS, OpenInterestRequest, OpenInterestSample, OpenInterestSource,
-    PendingAgreement,
+    MAXIMUM_OPEN_INTEREST_POINTS, MarketDataUsageCapacity, OpenInterestRequest, OpenInterestSample,
+    OpenInterestSource, PendingAgreement, ProviderAuthError,
 };
 pub use cadence::{
     CadenceError, legacy_interval, legacy_series_period, persisted_interval, resolve_cadence,

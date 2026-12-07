@@ -480,6 +480,7 @@ pub(super) fn workspace_market_area(
                 column_menu_open: surface.chrome.order_book_column_menu_open(),
                 columns: surface.order_book.read(cx).columns(),
                 highlights: surface.order_book.read(cx).highlights(),
+                refresh_cadence: surface.order_book.read(cx).refresh_cadence(),
                 theme,
             },
             order_entry: TradingOrderControlsState {
@@ -962,6 +963,10 @@ pub(super) fn apply_trading_snapshot(
     let Some(snapshot) = store.current() else {
         return;
     };
+    let selectable = |account: &aeris_trading::TradingAccount| {
+        account.environment == aeris_trading::AccountEnvironment::Simulated
+            || snapshot.connected_broker_accounts.contains(&account.id)
+    };
     if state
         .trading_pnl
         .order_entry
@@ -971,11 +976,24 @@ pub(super) fn apply_trading_snapshot(
             !snapshot
                 .accounts
                 .iter()
-                .any(|account| &account.id == account_id)
+                .any(|account| &account.id == account_id && selectable(account))
         })
     {
-        state.trading_pnl.order_entry.selected_account_id =
-            snapshot.accounts.first().map(|account| account.id.clone());
+        state.trading_pnl.order_entry.selected_account_id = snapshot
+            .accounts
+            .iter()
+            .find(|account| {
+                account.environment != aeris_trading::AccountEnvironment::Simulated
+                    && snapshot.connected_broker_accounts.contains(&account.id)
+            })
+            .or_else(|| {
+                snapshot
+                    .accounts
+                    .iter()
+                    .find(|account| selectable(account))
+            })
+            .or_else(|| snapshot.accounts.first())
+            .map(|account| account.id.clone());
     }
     let selected_account_id = state.trading_pnl.order_entry.selected_account_id.clone();
     let instrument = state.product.as_ref().and_then(|product| {

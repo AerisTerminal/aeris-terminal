@@ -1,8 +1,8 @@
 use crate::RetainedMarketTrade;
+use crate::engine::{MarketStream, SeriesView, StreamRequirements};
 use aeris_market_data::{
     AggressorSide, BarSeriesKey, DepthLevel, OrderBook, OrderBookState, QuoteLevel, TopOfBookQuote,
 };
-use crate::engine::{MarketStream, SeriesView, StreamRequirements};
 use std::{collections::VecDeque, num::NonZeroU64};
 
 /// Stable runtime identity for one study instance.

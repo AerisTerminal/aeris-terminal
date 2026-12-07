@@ -1696,3 +1696,191 @@ fn fixture_limits() -> RithmicSessionLimits {
         maximum_write_buffer_bytes: 2 * 1024 * 1024,
     }
 }
+
+#[test]
+fn repository_plant_lists_streams_accepts_self_certifies_and_logs_out_over_tls() {
+    use aeris_provider_spi::MarketDataUsageCapacity;
+
+    let fixture = LocalTlsFixture::bind();
+    let endpoint = fixture.endpoint;
+    let client_config = fixture.client_config;
+    let listener = fixture.listener;
+    let server_config = fixture.server_config;
+    let server = thread::Builder::new()
+        .name("rithmic-repository-fixture".to_string())
+        .spawn(move || -> Result<(), String> {
+            let (mut discovery, _) = accept_websocket(&listener, &server_config)?;
+            assert_system_discovery_request(&read_binary(&mut discovery)?);
+            discovery
+                .send(Message::binary(system_info_response(&[TEST_SYSTEM], &[])))
+                .map_err(|error| error.to_string())?;
+            discovery.close(None).map_err(|error| error.to_string())?;
+            finish_server_close(&mut discovery)?;
+            drop(discovery);
+
+            let (mut repo, _) = accept_websocket(&listener, &server_config)?;
+            let login = rti::RequestLogin::decode(read_binary(&mut repo)?.as_slice())
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                login.infra_type,
+                Some(rti::request_login::SysInfraType::RepositoryPlant.into())
+            );
+            repo.send(Message::binary(login_response(true, &[])))
+                .map_err(|error| error.to_string())?;
+
+            let list_req =
+                rti::RequestListUnacceptedAgreements::decode(read_binary(&mut repo)?.as_slice())
+                    .map_err(|error| error.to_string())?;
+            assert_eq!(list_req.template_id, 500);
+            repo.send(Message::binary(
+                rti::ResponseListUnacceptedAgreements {
+                    template_id: 501,
+                    rq_handler_rp_code: vec!["0".to_string()],
+                    agreement_id: Some("cme-self-cert-1".to_string()),
+                    agreement_title: Some("CME Market Data Self-Certification".to_string()),
+                    agreement_acceptance_request: Some("Market Data Usage Capacity".to_string()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+            repo.send(Message::binary(
+                rti::ResponseListUnacceptedAgreements {
+                    template_id: 501,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+
+            let show_req = rti::RequestShowAgreement::decode(read_binary(&mut repo)?.as_slice())
+                .map_err(|error| error.to_string())?;
+            assert_eq!(show_req.template_id, 506);
+            assert_eq!(show_req.agreement_id.as_deref(), Some("cme-self-cert-1"));
+            repo.send(Message::binary(
+                rti::ResponseShowAgreement {
+                    template_id: 507,
+                    rq_handler_rp_code: vec!["0".to_string()],
+                    agreement_id: Some("cme-self-cert-1".to_string()),
+                    agreement_title: Some("CME Market Data Self-Certification".to_string()),
+                    agreement: Some(b"Part one of the CME subscriber agreement.\n\n".to_vec()),
+                    agreement_mandatory_flag: Some("Y".to_string()),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+            repo.send(Message::binary(
+                rti::ResponseShowAgreement {
+                    template_id: 507,
+                    rq_handler_rp_code: vec!["0".to_string()],
+                    agreement_id: Some("cme-self-cert-1".to_string()),
+                    agreement: Some(
+                        b"Part two confirming Non-Professional vs Professional.".to_vec(),
+                    ),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+            repo.send(Message::binary(
+                rti::ResponseShowAgreement {
+                    template_id: 507,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+
+            let accept_req =
+                rti::RequestAcceptAgreement::decode(read_binary(&mut repo)?.as_slice())
+                    .map_err(|error| error.to_string())?;
+            assert_eq!(accept_req.template_id, 504);
+            assert_eq!(accept_req.agreement_id.as_deref(), Some("cme-self-cert-1"));
+            assert_eq!(
+                accept_req.market_data_usage_capacity.as_deref(),
+                Some("Non-Professional")
+            );
+            repo.send(Message::binary(
+                rti::ResponseAcceptAgreement {
+                    template_id: 505,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+
+            let self_cert_req = rti::RequestSetRithmicMrktDataSelfCertStatus::decode(
+                read_binary(&mut repo)?.as_slice(),
+            )
+            .map_err(|error| error.to_string())?;
+            assert_eq!(self_cert_req.template_id, 508);
+            assert_eq!(
+                self_cert_req.agreement_id.as_deref(),
+                Some("cme-self-cert-1")
+            );
+            assert_eq!(
+                self_cert_req.market_data_usage_capacity.as_deref(),
+                Some("Non-Professional")
+            );
+            repo.send(Message::binary(
+                rti::ResponseSetRithmicMrktDataSelfCertStatus {
+                    template_id: 509,
+                    rp_code: vec!["0".to_string()],
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+
+            assert_logout_request(&read_binary(&mut repo)?);
+            repo.send(Message::binary(logout_response()))
+                .map_err(|error| error.to_string())?;
+            require_close(&mut repo)?;
+            finish_server_close(&mut repo)?;
+            Ok(())
+        })
+        .expect("spawn repository TLS server");
+
+    let mut connection = RithmicSession::connect_repository_with(
+        endpoint,
+        fixture_credentials(),
+        fixture_application(),
+        fixture_limits(),
+        client_config,
+    )
+    .expect("repository plant connects over TLS");
+
+    let summaries = connection
+        .list_unaccepted_agreements()
+        .expect("lists unaccepted agreements");
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].agreement_id, "cme-self-cert-1");
+
+    let document = connection
+        .show_agreement(&summaries[0])
+        .expect("assembles multi-chunk agreement");
+    assert_eq!(document.title, "CME Market Data Self-Certification");
+    assert!(document.mandatory);
+    assert!(document.requires_usage_capacity);
+    assert!(document.is_self_certification);
+    assert_eq!(
+        document.body,
+        "Part one of the CME subscriber agreement.\n\nPart two confirming Non-Professional vs Professional."
+    );
+
+    connection
+        .accept_agreement(&document.id, Some(MarketDataUsageCapacity::NonProfessional))
+        .expect("accepts agreement");
+    connection
+        .set_market_data_self_cert_status(&document.id, MarketDataUsageCapacity::NonProfessional)
+        .expect("sets market data self-cert status");
+    connection.close().expect("logs out cleanly");
+    server
+        .join()
+        .expect("server thread joins")
+        .expect("server ok");
+}

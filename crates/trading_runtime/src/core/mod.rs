@@ -535,6 +535,11 @@ pub struct TradingSnapshot {
     pub broker_balances: BTreeMap<TradingAccountId, FixedPoint>,
     /// Broker accounts the attached venue can reach now.
     pub connected_broker_accounts: BTreeSet<TradingAccountId>,
+    /// Live plant-level status of the broker venue relay (`ORDER_PLANT` + `PNL_PLANT`).
+    pub broker_venue_status: aeris_trading::venue::BrokerVenueStatus,
+    /// Live metadata (system name, formatted account name, FCM) for connected broker accounts.
+    pub broker_account_metadata:
+        BTreeMap<TradingAccountId, aeris_trading::venue::BrokerAccountMetadata>,
     pub position_pnl: Vec<PositionPnl>,
     pub account_pnl: Vec<AccountPnl>,
     /// The durable cash-ledger entries of every simulated account, in commit order.
@@ -738,6 +743,13 @@ pub(crate) struct TradingCore {
     /// Broker accounts the current venue generation has announced; the rest are not
     /// reachable now.
     connected_broker_accounts: BTreeSet<TradingAccountId>,
+    /// Live plant-level health reported by the broker venue relay.
+    broker_venue_status: aeris_trading::venue::BrokerVenueStatus,
+    /// Live display metadata reported by the broker venue per connected account.
+    broker_account_metadata:
+        BTreeMap<TradingAccountId, aeris_trading::venue::BrokerAccountMetadata>,
+    /// Latest broker-reported daily P&L per connected account.
+    broker_day_pnl: BTreeMap<TradingAccountId, FixedPoint>,
     /// Per-generation broker readiness, waiting reverses and recent venue notices.
     broker_sync: broker_sync::BrokerSync,
     /// Startup repairs (legacy awaiting-bracket conversion, group verification) published to
@@ -1558,6 +1570,9 @@ impl TradingCore {
             venue_inbox,
             venue_ingestion: 0,
             connected_broker_accounts: BTreeSet::new(),
+            broker_venue_status: aeris_trading::venue::BrokerVenueStatus::Idle,
+            broker_account_metadata: BTreeMap::new(),
+            broker_day_pnl: BTreeMap::new(),
             broker_sync: broker_sync::BrokerSync::default(),
             recovery_notices: Vec::new(),
             subscribers: BTreeMap::new(),

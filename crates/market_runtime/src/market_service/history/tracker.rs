@@ -9,8 +9,8 @@ use std::{
     time::Instant,
 };
 
-use aeris_market_data::BarSeriesKey;
 use crate::engine::fence::{DemandTag, Epoch, EpochSequence, ProviderTag};
+use aeris_market_data::BarSeriesKey;
 use aeris_provider_spi::HistoryRange;
 
 use crate::market_service::{
@@ -575,9 +575,9 @@ impl HistoryTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::fence::EpochSequence;
     use crate::market_service::clock::ScriptedClock;
     use aeris_market_data::BarPeriod;
-    use crate::engine::fence::EpochSequence;
 
     fn series() -> BarSeriesKey {
         BarSeriesKey {

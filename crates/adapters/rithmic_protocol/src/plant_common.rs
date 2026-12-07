@@ -53,6 +53,8 @@ impl fmt::Debug for RithmicAccountRef {
 pub enum RithmicRequestKind {
     LoginInfo,
     AccountList,
+    AccountRmsInfo,
+    ExchangePermissions,
     OrderUpdates,
     TradeRoutes,
     NewOrder,
@@ -214,6 +216,7 @@ pub(crate) mod wire {
         field: &'static str,
         value: Option<String>,
     ) -> Result<Option<String>, ProtocolError> {
+        let value = value.filter(|value| !value.is_empty());
         if let Some(value) = &value {
             validate_string(field, value)?;
         }

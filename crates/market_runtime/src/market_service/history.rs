@@ -364,6 +364,13 @@ pub(super) fn spawn_history_worker(
         .map_err(|error| error.to_string())
 }
 
+struct PendingTradeBackfill {
+    series: BarSeriesKey,
+    provider_generation: ProviderGeneration,
+    instrument: InstallProviderInstrument,
+    stop: Arc<AtomicBool>,
+}
+
 pub(super) fn run_history_worker(
     mut source: Box<dyn HistorySource>,
     requests: &Receiver<HistoryRequest>,
@@ -371,24 +378,81 @@ pub(super) fn run_history_worker(
     shutdown: &AtomicBool,
 ) {
     const HISTORY_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    const MAXIMUM_PENDING_TRADE_BACKFILLS: usize = 8;
     let mut queued = Vec::<HistoryRequest>::new();
+    let mut pending_backfills = std::collections::VecDeque::<PendingTradeBackfill>::new();
     let mut current_burst = 0usize;
     loop {
         if shutdown.load(Ordering::Acquire) {
             return;
-        }
-        if queued.is_empty() {
-            match requests.recv_timeout(HISTORY_IDLE_POLL) {
-                Ok(request) => queued.push(request),
-                Err(super::RecvTimeoutError::Timeout) => continue,
-                Err(super::RecvTimeoutError::Disconnected) => return,
-            }
         }
         while queued.len() < super::HISTORY_CAPACITY {
             let Ok(request) = requests.try_recv() else {
                 break;
             };
             queued.push(request);
+        }
+        if queued.is_empty() {
+            if let Some(backfill) = pending_backfills.pop_front() {
+                if !backfill.stop.load(Ordering::Acquire) {
+                    let mut channel_closed = false;
+                    let provider_id = backfill.series.provider_id.clone();
+                    let instrument_id = backfill.series.instrument_id.clone();
+                    let entitlement_id = backfill.series.entitlement_id.clone();
+                    let provider_generation = backfill.provider_generation;
+                    source.fetch_historical_trades_chunked(
+                        &backfill.series,
+                        provider_generation.0.get(),
+                        &backfill.instrument,
+                        &backfill.stop,
+                        &mut |trades| {
+                            if shutdown.load(Ordering::Acquire)
+                                || backfill.stop.load(Ordering::Acquire)
+                            {
+                                return false;
+                            }
+                            if !trades.is_empty()
+                                && completions
+                                    .send(Command::HistoricalTradesCompleted {
+                                        provider_id: provider_id.clone(),
+                                        instrument_id: instrument_id.clone(),
+                                        entitlement_id: entitlement_id.clone(),
+                                        provider_generation,
+                                        trades,
+                                    })
+                                    .is_err()
+                            {
+                                channel_closed = true;
+                                return false;
+                            }
+                            // Yield immediately if a new chart bar request arrived.
+                            if let Ok(next_request) = requests.try_recv() {
+                                queued.push(next_request);
+                                return false;
+                            }
+                            true
+                        },
+                    );
+                    if channel_closed {
+                        return;
+                    }
+                }
+                continue;
+            }
+            match requests.recv_timeout(HISTORY_IDLE_POLL) {
+                Ok(request) => queued.push(request),
+                Err(super::RecvTimeoutError::Timeout) => {
+                    source.on_idle();
+                    continue;
+                }
+                Err(super::RecvTimeoutError::Disconnected) => return,
+            }
+            while queued.len() < super::HISTORY_CAPACITY {
+                let Ok(request) = requests.try_recv() else {
+                    break;
+                };
+                queued.push(request);
+            }
         }
         // Current repair/initial load precede optional backfill, but every
         // fourth slot serves the oldest waiting request to prevent starvation.
@@ -409,20 +473,58 @@ pub(super) fn run_history_worker(
         } else {
             current_burst + 1
         };
+        if request.range.is_none()
+            && !request.stop.load(Ordering::Acquire)
+            && let Some(preview) = source.cached_snapshot(&request)
+            && completions
+                .send(Command::HistoryCachedPreview {
+                    series: request.series.clone(),
+                    provider_generation: request.provider_generation,
+                    snapshot: preview,
+                })
+                .is_err()
+        {
+            return;
+        }
         let result = if request.stop.load(Ordering::Acquire) {
             Err("history request cancelled before fetch".to_string())
         } else {
             source.fetch(&request)
         };
-        let completion = Command::HistoryCompleted(
-            request.series,
-            request.provider_generation,
-            request.range,
-            result,
-            request.ticket,
-        );
+        let HistoryRequest {
+            series,
+            provider_generation,
+            range,
+            instrument,
+            stop,
+            ticket,
+            ..
+        } = request;
+        let backfill_instrument = (range.is_none() && result.is_ok())
+            .then_some(instrument)
+            .flatten();
+        let completion =
+            Command::HistoryCompleted(series.clone(), provider_generation, range, result, ticket);
         if completions.send(completion).is_err() {
             return;
+        }
+        if let Some(instrument) = backfill_instrument
+            && !shutdown.load(Ordering::Acquire)
+            && !stop.load(Ordering::Acquire)
+        {
+            pending_backfills.retain(|entry| {
+                !(entry.series.provider_id == series.provider_id
+                    && entry.series.instrument_id == series.instrument_id)
+            });
+            while pending_backfills.len() >= MAXIMUM_PENDING_TRADE_BACKFILLS {
+                pending_backfills.pop_front();
+            }
+            pending_backfills.push_back(PendingTradeBackfill {
+                series,
+                provider_generation,
+                instrument,
+                stop,
+            });
         }
     }
 }
@@ -795,10 +897,7 @@ impl Coordinator<'_> {
         &mut self,
         series: &BarSeriesKey,
         generation: ProviderGeneration,
-    ) -> Result<
-        crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
-        &'static str,
-    > {
+    ) -> Result<crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>, &'static str> {
         if !self.ensure_provider_connection(&series.provider_id) {
             return Err("provider connection is not ready");
         }

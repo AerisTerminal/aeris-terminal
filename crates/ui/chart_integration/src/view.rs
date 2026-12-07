@@ -164,6 +164,17 @@ fn apply_replay_contract(engine: &mut ChartEngine, replay: &ReplaySnapshot) {
 }
 
 /// The bar cadence in the largest whole unit, so a 60-minute series matches a drawing's
+fn fixed_bar_interval_seconds(replay: &ReplaySnapshot) -> Option<u32> {
+    let definition = replay.bar_definition();
+    if definition.trades_per_bar.is_some()
+        || definition.calendar_months.is_some()
+        || definition.interval_seconds == 0
+    {
+        return None;
+    }
+    Some(definition.interval_seconds)
+}
+
 /// "1 hour" visibility the way traders name the interval.
 fn drawing_interval(replay: &ReplaySnapshot) -> Option<DrawingInterval> {
     let definition = replay.bar_definition();
@@ -919,6 +930,10 @@ pub struct AerisChartView {
     order_flow_settings: OrderFlowSettings,
     order_flow_state: Option<OrderFlowChartState>,
     product_bars: ProductPriceBars,
+    /// Fixed time-bar interval in seconds (unset for tick/calendar-month bars),
+    /// used to clamp the countdown clock on sparse/illiquid contracts so a `1m`
+    /// chart never displays an inflated inter-bar gap like `11:59`.
+    bar_interval_seconds: Option<u32>,
     legend_options: ChartLegendOptions,
     /// Legend row pinned open by clicking it, so its controls stay steadily visible and clickable
     /// without flickering when crosshair values change.
@@ -1039,6 +1054,7 @@ impl AerisChartView {
             order_flow_settings: OrderFlowSettings::default(),
             order_flow_state: None,
             product_bars: ProductPriceBars::default(),
+            bar_interval_seconds: None,
             legend_options: ChartLegendOptions::default(),
             active_legend_item: None,
             legend_accessory: None,
@@ -1160,6 +1176,7 @@ impl AerisChartView {
             order_flow_settings: OrderFlowSettings::default(),
             order_flow_state: None,
             product_bars,
+            bar_interval_seconds: fixed_bar_interval_seconds(replay),
             legend_options: ChartLegendOptions::default(),
             active_legend_item: None,
             legend_accessory: None,
@@ -1229,6 +1246,7 @@ impl AerisChartView {
         self.instrument_price_precision = replay_display_precision(replay);
         self.instrument_price_increment = replay.instrument().price_increment;
         self.instrument_price_scale = replay.instrument().precision.price_scale();
+        self.bar_interval_seconds = fixed_bar_interval_seconds(replay);
         self.apply_selected_price_format();
         self.invalidate_series_layout();
         self.fitted = false;
@@ -1621,6 +1639,7 @@ impl AerisChartView {
         self.instrument_price_precision = replay_display_precision(replay);
         self.instrument_price_increment = replay.instrument().price_increment;
         self.instrument_price_scale = replay.instrument().precision.price_scale();
+        self.bar_interval_seconds = fixed_bar_interval_seconds(replay);
         self.apply_selected_price_format();
         self.invalidate_series_layout();
         Ok(true)
@@ -1793,7 +1812,49 @@ impl AerisChartView {
         let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
             return;
         };
-        self.engine.set_now_seconds(now.as_secs_f64());
+        let now_seconds = now.as_secs_f64();
+        self.engine
+            .set_now_seconds(self.clamped_countdown_now_seconds(now_seconds));
+    }
+
+    /// Computes the effective `now_seconds` passed to `aeris_charts_engine` so
+    /// sparse/illiquid fixed-interval charts (whose last 10 bar deltas may span
+    /// multiple minutes) still display a wall-clock countdown clamped to
+    /// `interval - (now % interval)`.
+    fn clamped_countdown_now_seconds(&self, now_seconds: f64) -> f64 {
+        let Some(interval_secs) = self.bar_interval_seconds.map(f64::from) else {
+            return now_seconds;
+        };
+        if !interval_secs.is_finite() || interval_secs <= 0.0 || !now_seconds.is_finite() {
+            return now_seconds;
+        }
+        let data = self.engine.series_data(0);
+        let Some(last_time) = data.last().and_then(|point| point.time.to_f64()) else {
+            return now_seconds;
+        };
+        let tail_start = data.len().saturating_sub(11);
+        let mut deltas: Vec<f64> = data[tail_start..]
+            .windows(2)
+            .filter_map(|pair| {
+                let delta = pair[1].time.to_f64()? - pair[0].time.to_f64()?;
+                (delta.is_finite() && delta > 0.0).then_some(delta)
+            })
+            .collect();
+        if deltas.is_empty() {
+            return now_seconds;
+        }
+        deltas.sort_by(f64::total_cmp);
+        let mid = deltas.len() / 2;
+        let median_step = if deltas.len() % 2 == 1 {
+            deltas[mid]
+        } else {
+            f64::midpoint(deltas[mid - 1], deltas[mid])
+        };
+        if median_step > interval_secs + 0.5 || now_seconds >= last_time + interval_secs {
+            let wall_remaining = interval_secs - now_seconds.rem_euclid(interval_secs);
+            return last_time + median_step - wall_remaining;
+        }
+        now_seconds
     }
 
     fn apply_selected_price_format(&mut self) {

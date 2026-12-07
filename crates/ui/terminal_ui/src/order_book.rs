@@ -184,6 +184,78 @@ pub(crate) fn compact_quantity_text(value: i64, scale: u8) -> String {
     )
 }
 
+/// Compact DOM cell quantity formatter: preserves exact values below 1,000 (critical for
+/// futures contract sizes) and abbreviates large crypto quantities (`1.2K`, `4.8M`) so fixed-
+/// width ladder columns never truncate or jitter.
+pub(crate) fn compact_dom_quantity_text(value: i64, scale: u8) -> String {
+    let divisor = 10_f64.powi(i32::from(scale));
+    let raw = (value as f64) / divisor;
+    let abs = raw.abs();
+    if abs >= 1_000_000_000.0 {
+        return format_abbreviated(raw / 1_000_000_000.0, 'B');
+    }
+    if abs >= 1_000_000.0 {
+        return format_abbreviated(raw / 1_000_000.0, 'M');
+    }
+    if abs >= 1_000.0 {
+        return format_abbreviated(raw / 1_000.0, 'K');
+    }
+    compact_quantity_text(value, scale)
+}
+
+fn format_abbreviated(scaled: f64, suffix: char) -> String {
+    let formatted = if scaled.abs() >= 100.0 {
+        format!("{scaled:.0}")
+    } else {
+        let one_decimal = format!("{scaled:.1}");
+        one_decimal
+            .strip_suffix(".0")
+            .unwrap_or(&one_decimal)
+            .to_string()
+    };
+    format!("{formatted}{suffix}")
+}
+
+/// Consistent decimal precision derived from `(scale, tick)` so every row in a static price
+/// spine carries the exact same decimal places (`7,300.00`, `7,300.25`, `7,300.50`, ...).
+pub(crate) fn tick_display_scale(scale: u8, tick: i64) -> u8 {
+    if scale == 0 || tick <= 0 {
+        return scale;
+    }
+    let mut significant_places = scale;
+    let mut reduced = tick;
+    while significant_places > 0 && reduced % 10 == 0 {
+        reduced /= 10;
+        significant_places -= 1;
+    }
+    significant_places
+}
+
+pub(crate) fn fixed_tick_price_text(value: i64, scale: u8, tick: i64) -> String {
+    let display_scale = tick_display_scale(scale, tick);
+    let removable_places = scale.saturating_sub(display_scale);
+    let divisor = 10_i64.checked_pow(u32::from(removable_places)).unwrap_or(1);
+    let reduced = value / divisor;
+    let fixed = fixed_point_text(reduced, display_scale);
+    let (whole, fraction) = fixed.split_once('.').unwrap_or((fixed.as_str(), ""));
+    let (sign, digits) = whole
+        .strip_prefix('-')
+        .map_or(("", whole), |digits| ("-", digits));
+    let mut grouped = String::with_capacity(fixed.len() + digits.len() / 3);
+    grouped.push_str(sign);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    if !fraction.is_empty() {
+        grouped.push('.');
+        grouped.push_str(fraction);
+    }
+    grouped
+}
+
 pub(crate) fn grouped_fixed_point_text(value: i64, scale: u8) -> String {
     let mut significant_places = scale;
     let mut significant = value;

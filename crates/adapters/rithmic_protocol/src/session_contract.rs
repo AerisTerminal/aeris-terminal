@@ -1,4 +1,5 @@
 use crate::provider_runtime::{ConnectTrigger, RecoveryReason, SessionGeneration};
+use aeris_instruments::InstrumentClass;
 use aeris_market_data::{BarSeriesKey, MarketEvent};
 use core::fmt;
 use std::{collections::BTreeSet, error::Error, num::NonZeroUsize};
@@ -88,6 +89,38 @@ pub struct InstrumentContractMetadata {
     pub expiration_date: Option<String>,
     pub first_notice_date: Option<String>,
     pub last_trade_date: Option<String>,
+    pub instrument_class: Option<InstrumentClass>,
+}
+
+/// Maps a provider wire `instrument_type` string to a canonical instrument class.
+pub(crate) fn parse_instrument_class(value: &str) -> Option<InstrumentClass> {
+    let normalized: String = value
+        .trim()
+        .chars()
+        .map(|character| match character {
+            '_' | '-' => ' ',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect();
+    let mut words = normalized.split_whitespace();
+    let first = words.next()?;
+    let second = words.next();
+    if words.next().is_some() {
+        return None;
+    }
+    match (first, second) {
+        ("future" | "futures" | "spread", None) | ("future", Some("strategy" | "spread")) => {
+            Some(InstrumentClass::Future)
+        }
+        ("option" | "options", None) | ("future" | "equity" | "index", Some("option")) => {
+            Some(InstrumentClass::Option)
+        }
+        ("equity" | "stock", None) | ("equity", Some("strategy")) => Some(InstrumentClass::Equity),
+        ("forex" | "fx", None) | ("foreign", Some("exchange")) => {
+            Some(InstrumentClass::ForeignExchange)
+        }
+        _ => None,
+    }
 }
 
 impl InstrumentDescriptor {
@@ -669,5 +702,39 @@ mod tests {
                 maximum: MAXIMUM_DISCOVERY_FIELD_BYTES,
             })
         );
+    }
+
+    #[test]
+    fn parse_instrument_class_maps_rithmic_wire_types_without_guessing() {
+        assert_eq!(
+            parse_instrument_class("Future"),
+            Some(InstrumentClass::Future)
+        );
+        assert_eq!(
+            parse_instrument_class("FUTURE"),
+            Some(InstrumentClass::Future)
+        );
+        assert_eq!(
+            parse_instrument_class("FUTURE_STRATEGY"),
+            Some(InstrumentClass::Future)
+        );
+        assert_eq!(
+            parse_instrument_class("Future Option"),
+            Some(InstrumentClass::Option)
+        );
+        assert_eq!(
+            parse_instrument_class("EQUITY_OPTION"),
+            Some(InstrumentClass::Option)
+        );
+        assert_eq!(
+            parse_instrument_class("Equity"),
+            Some(InstrumentClass::Equity)
+        );
+        assert_eq!(
+            parse_instrument_class("Foreign Exchange"),
+            Some(InstrumentClass::ForeignExchange)
+        );
+        assert_eq!(parse_instrument_class("Index"), None);
+        assert_eq!(parse_instrument_class(""), None);
     }
 }

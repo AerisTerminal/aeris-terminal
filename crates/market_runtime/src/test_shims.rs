@@ -12,12 +12,12 @@ use std::{
     },
 };
 
-use aeris_contracts::InstallProviderInstrument;
-use aeris_market_data::{BarPeriod, MarketBar, MarketTrade, OrderLevelEvent};
 use crate::engine::{
     MarketStream, StreamRequirements,
     fence::{Epoch, Fenced, ProviderTag},
 };
+use aeris_contracts::InstallProviderInstrument;
+use aeris_market_data::{BarPeriod, MarketBar, MarketTrade, OrderLevelEvent};
 
 use crate::{
     ProviderInstrumentSearchResult,

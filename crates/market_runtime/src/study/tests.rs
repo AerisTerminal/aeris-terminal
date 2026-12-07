@@ -1,13 +1,13 @@
 #![cfg(test)]
 
 use super::*;
-use aeris_market_data::{
-    AggressorSide, BarPeriod, DepthLevel, DepthSnapshot, EventMetadata, MarketBar, OrderBook,
-    QualifiedTimestamp, QuoteLevel, TopOfBookQuote,
-};
 use crate::engine::{
     EngineError, MarketEngineConfig, MarketStream, ProviderCapabilities, ProviderConfig,
     ProviderGeneration,
+};
+use aeris_market_data::{
+    AggressorSide, BarPeriod, DepthLevel, DepthSnapshot, EventMetadata, MarketBar, OrderBook,
+    QualifiedTimestamp, QuoteLevel, TopOfBookQuote,
 };
 use std::{collections::VecDeque, num::NonZeroUsize, sync::Mutex, time::Duration};
 

@@ -721,3 +721,6 @@ notifications_triggered_empty = 没有已触发的提醒
 notifications_running_empty = 没有运行中的提醒
 notifications_triggered_at = 触发于 {time}
 notifications_last_triggered = 上次触发于 {time}
+
+order_book_refresh_rate = 刷新频率
+order_book_reset_trades = 重置近期成交

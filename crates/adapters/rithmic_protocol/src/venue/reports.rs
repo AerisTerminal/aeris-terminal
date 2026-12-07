@@ -87,6 +87,8 @@ impl Session<'_> {
             }
             DecodedOrderMessage::LoginInfo(_)
             | DecodedOrderMessage::Account(_)
+            | DecodedOrderMessage::AccountRmsInfo(_)
+            | DecodedOrderMessage::ExchangePermission(_)
             | DecodedOrderMessage::TradeRoute(_)
             | DecodedOrderMessage::BracketLevel(_)
             | DecodedOrderMessage::BracketUpdate(_)
@@ -469,10 +471,17 @@ impl Session<'_> {
         if !self.knows(account) {
             return Ok(());
         }
-        match row.account_balance.and_then(translate::money) {
-            Some(balance) => self.emit(account, VenueUpdate::Balance { balance }),
-            None => Ok(()),
+        if let Some(balance) = row.account_balance.and_then(translate::money) {
+            self.emit(account, VenueUpdate::Balance { balance })?;
         }
+        if let Some(day_pnl) = row
+            .day_pnl
+            .or(row.day_open_pnl)
+            .and_then(translate::money)
+        {
+            self.emit(account, VenueUpdate::DayPnl { day_pnl })?;
+        }
+        Ok(())
     }
 }
 

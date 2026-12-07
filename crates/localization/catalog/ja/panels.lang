@@ -721,3 +721,6 @@ notifications_triggered_empty = トリガー済みのアラートはありませ
 notifications_running_empty = 稼働中のアラートはありません
 notifications_triggered_at = {time} にトリガー
 notifications_last_triggered = 最終トリガー {time}
+
+order_book_refresh_rate = 更新間隔
+order_book_reset_trades = 直近約定をリセット

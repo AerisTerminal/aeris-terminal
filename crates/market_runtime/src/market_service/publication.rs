@@ -1723,12 +1723,12 @@ mod tests {
         for sequence in 1..=total {
             assert!(order_book.accept_recent_trade(&tape_trade(&instrument, 1, sequence, 100, 1)));
             queue_trade_tape_update(
-            &mut events,
-            consumer_id,
-            generation,
-            &mut order_book,
-            &mut None,
-        );
+                &mut events,
+                consumer_id,
+                generation,
+                &mut order_book,
+                &mut None,
+            );
             assert!(events.tape_updates.len() <= super::CONSUMER_TAPE_UPDATE_CAPACITY);
         }
 

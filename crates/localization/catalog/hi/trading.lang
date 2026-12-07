@@ -278,3 +278,28 @@ change_wakes_bound = अधिकतम {max} अकाउंट चेंज �
 change_wakes_unavailable = अकाउंट चेंज वेक उपलब्ध नहीं हैं
 account_client_start_failed = डेस्कटॉप अकाउंट क्लाइंट शुरू नहीं हो सका
 stale_order_notice = आपके एडिट से पहले ऑर्डर बदल गया; इसमें बदलाव नहीं किया गया
+
+
+# Provider agreements
+agreements_button = समझौते
+agreements_checking = समझौतों की जाँच हो रही है…
+agreements_none_pending = सभी आवश्यक समझौते स्वीकार किए जा चुके हैं।
+agreement_subtitle = {provider} · समझौता {current} / {total}
+agreement_body_empty = प्रदाता ने समझौते का पाठ नहीं भेजा। इस समझौते को पढ़ने और स्वीकार करने के लिए नीचे दिए गए वेब पोर्टल का उपयोग करें।
+agreement_capacity_label = मार्केट डेटा सब्सक्राइबर स्थिति (आवश्यक)
+agreement_capacity_hint = स्वीकार करने से पहले अपनी स्थिति ईमानदारी से चुनें। Aeris इसे कभी पहले से नहीं चुनता।
+agreement_non_professional = गैर-पेशेवर
+agreement_professional = पेशेवर
+agreement_accept = समझौता स्वीकार करें
+agreement_accepting = स्वीकार किया जा रहा है
+agreement_open_web_portal = वेब पोर्टल खोलें
+agreement_recheck = स्थिति फिर जाँचें
+agreement_rechecking = जाँच हो रही है
+
+# Broker plant status & entitlement
+connecting_status = कनेक्ट हो रहा है…
+order_plant_offline_badge = ऑर्डर प्लांट ऑफ़लाइन
+order_plant_connected = ऑर्डर प्लांट कनेक्टेड
+order_plant_offline = ऑर्डर प्लांट ऑफ़लाइन
+order_plant_connecting = ब्रोकर ऑर्डर प्लांट से कनेक्ट हो रहा है…
+detecting_feed_level = पहचान हो रही है…

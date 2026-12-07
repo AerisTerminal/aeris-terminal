@@ -4,7 +4,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
@@ -57,7 +57,8 @@ pub(crate) const RITHMIC_PRESENTATION: ProviderPresentationDescriptor =
         logo_key: "rithmic",
         broker_venue_id: Some(aeris_trading::venue::BROKER_VENUE_ID),
         attribution: Some(ProviderAttribution {
-            market_data_mark_key: "market_data_by_rithmic",
+            market_data_logo_key: "rithmic",
+            market_data_label: "Market Data by Rithmic",
             powered_by_mark_key: "powered_by_omne",
             notices: &[
                 "The R | Protocol API™ software is Copyright © {year} by Rithmic, LLC. All rights reserved.",
@@ -123,7 +124,23 @@ pub(crate) const RITHMIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     demand_flush: DemandFlushPolicy::Pending,
 };
 
-pub(crate) struct LiveRithmicHistory;
+pub(crate) struct LiveRithmicHistory {
+    client: aeris_rithmic_protocol_adapter::history_fetch::RithmicHistoryClient,
+}
+
+impl LiveRithmicHistory {
+    pub(crate) const fn with_prewarm_signal(
+        login: RithmicLoginRevision,
+        history_prewarm: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            client: aeris_rithmic_protocol_adapter::history_fetch::RithmicHistoryClient::with_prewarm_signal(
+                login,
+                history_prewarm,
+            ),
+        }
+    }
+}
 
 impl HistorySource for LiveRithmicHistory {
     fn fetch(&mut self, request: &HistoryRequest) -> Result<HistorySnapshot, String> {
@@ -132,13 +149,58 @@ impl HistorySource for LiveRithmicHistory {
             .as_ref()
             .ok_or_else(|| "Provider instrument is not installed".to_string())?;
         let instrument = history_instrument_from_install(installed);
-        aeris_rithmic_protocol_adapter::history_fetch::fetch(
+        self.client.fetch(
             &request.series,
             request.provider_generation.0.get(),
             &instrument,
             request.req_window(),
             &request.stop,
         )
+    }
+
+    fn cached_snapshot(&mut self, request: &HistoryRequest) -> Option<HistorySnapshot> {
+        let installed = request.instrument.as_ref()?;
+        let instrument = history_instrument_from_install(installed);
+        self.client.cached_snapshot(
+            &request.series,
+            request.provider_generation.0.get(),
+            &instrument,
+            request.req_window(),
+        )
+    }
+
+    fn fetch_historical_trades_chunked(
+        &mut self,
+        series: &aeris_market_data::BarSeriesKey,
+        provider_generation: u64,
+        instrument: &aeris_contracts::InstallProviderInstrument,
+        stop: &Arc<AtomicBool>,
+        on_chunk: &mut dyn FnMut(Vec<aeris_market_data::MarketTrade>) -> bool,
+    ) {
+        let history_instrument = history_instrument_from_install(instrument);
+        self.client.fetch_historical_trades_chunked(
+            series,
+            provider_generation,
+            &history_instrument,
+            stop,
+            on_chunk,
+        );
+    }
+
+    fn fetch_historical_trades(
+        &mut self,
+        series: &aeris_market_data::BarSeriesKey,
+        provider_generation: u64,
+        installed: &aeris_contracts::InstallProviderInstrument,
+        stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Vec<aeris_market_data::MarketTrade> {
+        let instrument = history_instrument_from_install(installed);
+        self.client
+            .fetch_historical_trades(series, provider_generation, &instrument, stop)
+    }
+
+    fn on_idle(&mut self) {
+        self.client.on_idle();
     }
 }
 
@@ -426,12 +488,15 @@ pub(crate) fn provider_spec(
     history: Box<dyn HistorySource>,
     realtime_enabled: bool,
     login: RithmicLoginRevision,
+    history_prewarm: Arc<AtomicBool>,
 ) -> ProviderRuntimeSpec {
     ProviderRuntimeSpec::new(
         RITHMIC_DESCRIPTOR,
         Some(history),
         realtime_enabled,
-        Box::new(move |spec, handle| start_rithmic_runtime(spec, handle, login)),
+        Box::new(move |spec, handle| {
+            start_rithmic_runtime(spec, handle, login, Arc::clone(&history_prewarm))
+        }),
     )
 }
 
@@ -443,6 +508,7 @@ fn start_rithmic_runtime(
     spec: ProviderRuntimeSpec,
     handle: &ProviderStartHandle<'_>,
     login: RithmicLoginRevision,
+    history_prewarm: Arc<AtomicBool>,
 ) -> Result<ProviderRuntimeRecord, String> {
     let enabled = spec.realtime_enabled;
     let descriptor = spec.descriptor;
@@ -495,6 +561,7 @@ fn start_rithmic_runtime(
                     &wake,
                     reconnect_delay,
                     &login,
+                    &history_prewarm,
                 );
                 if !worker_cancellation.load(Ordering::Acquire) {
                     worker_lifecycle.mark_terminal_failure("Provider runtime stopped unexpectedly");

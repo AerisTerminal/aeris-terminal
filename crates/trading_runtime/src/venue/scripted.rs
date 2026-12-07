@@ -1627,6 +1627,9 @@ fn observe_broker(service: &TradingService) {
                 display_name: broker().display_name,
                 currency: "USD".into(),
                 currency_scale: 2,
+                system_name: None,
+                account_name: None,
+                fcm_id: None,
             }),
         ))
         .expect("observed");
@@ -1805,6 +1808,9 @@ fn observed_accounts_register_once_and_new_demo_accounts_reconcile_at_once() {
             display_name: name.into(),
             currency: "EUR".into(),
             currency_scale: 2,
+            system_name: None,
+            account_name: None,
+            fcm_id: None,
         })
     };
     let inbox = service.broker_venue_inbox();
@@ -1881,6 +1887,9 @@ fn an_observed_live_account_reconciles_and_trades_through_the_broker_venue() {
                     display_name: "Broker Live · Example 3003".into(),
                     currency: "USD".into(),
                     currency_scale: 2,
+                    system_name: None,
+                    account_name: None,
+                    fcm_id: None,
                 }),
             )
         })
@@ -2383,6 +2392,60 @@ fn a_reverse_waiting_at_shutdown_is_reported_at_the_next_start_and_never_complet
         []
     );
     again
+        .shutdown_after_owner_exit_for_test()
+        .expect("shutdown");
+}
+
+#[test]
+fn session_status_publishes_immediately_without_durable_write() {
+    let (_directory, service, _receiver) = setup("session-status-publish");
+    let subscription = service.subscribe().expect("subscribe");
+    let initial = subscription
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("initial snapshot");
+    assert_eq!(
+        initial.event.working_set.broker_venue_status,
+        aeris_trading::venue::BrokerVenueStatus::Idle
+    );
+
+    let inbox = service.broker_venue_inbox();
+    inbox
+        .push(VenueEvent {
+            session_generation: 0,
+            broker_account: String::new(),
+            update: VenueUpdate::SessionStatus(aeris_trading::venue::BrokerVenueStatus::Connecting),
+            observed_unix_nanos: 2_000_000,
+        })
+        .expect("push connecting");
+    let connecting = subscription
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("connecting publication");
+    assert_eq!(
+        connecting.event.working_set.broker_venue_status,
+        aeris_trading::venue::BrokerVenueStatus::Connecting
+    );
+
+    let offline_reason = "order plant permission denied".to_string();
+    inbox
+        .push(VenueEvent {
+            session_generation: 0,
+            broker_account: String::new(),
+            update: VenueUpdate::SessionStatus(aeris_trading::venue::BrokerVenueStatus::Offline {
+                reason: offline_reason.clone(),
+            }),
+            observed_unix_nanos: 3_000_000,
+        })
+        .expect("push offline");
+    let offline = subscription
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("offline publication");
+    assert_eq!(
+        offline.event.working_set.broker_venue_status,
+        aeris_trading::venue::BrokerVenueStatus::Offline {
+            reason: offline_reason,
+        }
+    );
+    service
         .shutdown_after_owner_exit_for_test()
         .expect("shutdown");
 }

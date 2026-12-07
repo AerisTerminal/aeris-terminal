@@ -1,5 +1,9 @@
 # Aeris Terminal
 
+> **PROPRIETARY SOFTWARE — NOT OPEN SOURCE — ALL RIGHTS RESERVED**
+>
+> Everything in this repository is the exclusive proprietary property of **Aeris Terminal** (Copyright © 2026 Aeris Terminal / Devraj Mahar). **No license is granted.** Public repository visibility exists solely for internal CI/CD build and deployment infrastructure and grants **zero permission** to clone, download, copy, modify, compile, run, redistribute, or use any part of this codebase (including for personal, non-commercial, commercial, or AI/ML training purposes). See [`LICENSE`](LICENSE) for full legal terms.
+
 Aeris Terminal is a local-first desktop trading terminal built with Rust and GPUI. It brings charts,
 order books, market data, practice trading and multi-pane workspaces into one native application
 process. Version 1.0.0 ships for Windows x64 and macOS Apple silicon from
@@ -55,4 +59,12 @@ cargo run -p aeris_naming_check --locked
 CI runs these on GitHub-hosted runners with `AERIS_RITHMIC_KIT_DISABLED=1`: the licensed Rithmic
 proto kit is not in the repository, so kit-gated code compiles and runs only on a machine that has it.
 
-See `AGENTS.md` for contributor and architecture rules. This project is proprietary; see `LICENSE`.
+## License & Ownership
+
+**Aeris Terminal is strictly proprietary software and is NOT open source.**
+Copyright © 2026 Aeris Terminal (Devraj Mahar). All rights reserved.
+
+Public visibility of this repository is strictly for internal build and deployment workflows and
+grants no license or right of use. Unauthorized copying, building, execution, redistribution, or
+AI/ML training use is prohibited. See [`LICENSE`](LICENSE) for the complete legal notice and
+`AGENTS.md` for internal contributor and architecture rules.

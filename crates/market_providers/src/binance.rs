@@ -730,7 +730,10 @@ fn run_realtime(
                     && let Some(sock) = seg.socket.as_mut()
                     && let Err(err) = sock.send_ping()
                 {
-                    diagnostic!("Aeris binance {:?} keepalive failed ({err}); reconnecting", seg.kind);
+                    diagnostic!(
+                        "Aeris binance {:?} keepalive failed ({err}); reconnecting",
+                        seg.kind
+                    );
                     failed = true;
                     break 'session;
                 }
@@ -775,7 +778,10 @@ fn run_realtime(
                         }
                         Err(err) if err.is_read_timeout() => break,
                         Err(err) => {
-                            diagnostic!("Aeris binance {:?} socket disconnected ({err}); reconnecting", seg.kind);
+                            diagnostic!(
+                                "Aeris binance {:?} socket disconnected ({err}); reconnecting",
+                                seg.kind
+                            );
                             failed = true;
                             break 'session;
                         }

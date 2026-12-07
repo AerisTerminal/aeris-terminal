@@ -12,8 +12,10 @@ mod generated {
     include!(concat!(env!("OUT_DIR"), "/rithmic.protobuf.rs"));
 }
 
+pub mod bar_cache;
 mod book;
 mod catalog;
+pub mod catalog_cache;
 mod collectors;
 mod credentials;
 mod decimal;
@@ -32,10 +34,12 @@ mod pnl_plant;
 mod protocol;
 mod provider_runtime;
 mod provider_session;
+mod repository_plant;
 mod session;
 mod session_contract;
 #[cfg(test)]
 mod session_tests;
+pub mod tick_cache;
 pub mod venue;
 
 pub use catalog::{
@@ -63,8 +67,9 @@ pub use history_adapter::{
     RithmicHistorySessionTransport, RithmicHistoryTransport, RithmicSessionHistory,
     RithmicTimeBarResolution, canonical_rithmic_tick_bar, canonical_rithmic_time_bar,
     collect_rithmic_chart_history, collect_rithmic_covering_recovery_evidence,
-    collect_rithmic_session_history, collect_rithmic_trade_history, covering_snapshot_from_page,
-    decode_rithmic_history_bar, rithmic_chart_aggregation,
+    collect_rithmic_footprint_ticks, collect_rithmic_session_history,
+    collect_rithmic_trade_history, covering_snapshot_from_page, decode_rithmic_history_bar,
+    rithmic_chart_aggregation,
 };
 pub use instrument_id::{legacy_display_label, parse_rithmic_instrument_id, rithmic_instrument_id};
 pub use login::{
@@ -79,18 +84,18 @@ pub use market::{
     QuoteUpdate, SourceTimestamp, TradeAggressor, TradeUpdate,
 };
 pub use order_plant::{
-    AccountListRequest, BracketLevelUpdateRequest, BracketOrderRequest, CancelAllOrdersRequest,
-    CancelOrderRequest, DecodedOrderMessage, ExecutionReplayRequest, ExitPositionRequest,
-    FillHistoryRequest, MAXIMUM_BRACKET_LEVELS, MAXIMUM_FILL_HISTORY_RECORDS,
-    MAXIMUM_FILL_HISTORY_WINDOW_SECONDS, ModifyOrderRequest, NewOrderRequest, OrderPlantRequest,
-    RithmicAccount, RithmicBracketLevel, RithmicBracketLevelRow, RithmicBracketLevelState,
-    RithmicBracketSide, RithmicBracketUpdate, RithmicExchangeNotifyType,
-    RithmicExchangeOrderNotification, RithmicFill, RithmicFillHistoryRow, RithmicLoginInfo,
-    RithmicOrderCommandReply, RithmicOrderDetails, RithmicOrderDuration, RithmicOrderNotification,
-    RithmicOrderNotifyType, RithmicOrderPlacement, RithmicOrderSide, RithmicOrderType,
-    RithmicPositionExitReply, RithmicReportedBracketType, RithmicReportedPriceType,
-    RithmicReportedSide, RithmicRequestCompletion, RithmicTradeRoute, RithmicUserType,
-    TradeRoutesRequest,
+    AccountListRequest, AccountRmsInfoRequest, BracketLevelUpdateRequest, BracketOrderRequest,
+    CancelAllOrdersRequest, CancelOrderRequest, DecodedOrderMessage, ExchangePermissionsRequest,
+    ExecutionReplayRequest, ExitPositionRequest, FillHistoryRequest, MAXIMUM_BRACKET_LEVELS,
+    MAXIMUM_FILL_HISTORY_RECORDS, MAXIMUM_FILL_HISTORY_WINDOW_SECONDS, ModifyOrderRequest,
+    NewOrderRequest, OrderPlantRequest, RithmicAccount, RithmicAccountRmsInfo, RithmicBracketLevel,
+    RithmicBracketLevelRow, RithmicBracketLevelState, RithmicBracketSide, RithmicBracketUpdate,
+    RithmicExchangeNotifyType, RithmicExchangeOrderNotification, RithmicExchangePermission,
+    RithmicFill, RithmicFillHistoryRow, RithmicLoginInfo, RithmicOrderCommandReply,
+    RithmicOrderDetails, RithmicOrderDuration, RithmicOrderNotification, RithmicOrderNotifyType,
+    RithmicOrderPlacement, RithmicOrderSide, RithmicOrderType, RithmicPositionExitReply,
+    RithmicReportedBracketType, RithmicReportedPriceType, RithmicReportedSide,
+    RithmicRequestCompletion, RithmicTradeRoute, RithmicUserType, TradeRoutesRequest,
 };
 pub use order_session::{
     MAXIMUM_STREAM_START_MESSAGES, MAXIMUM_TRACKED_RITHMIC_ACCOUNTS, RithmicOrderConnection,
@@ -126,6 +131,11 @@ pub use provider_session::{
     RithmicProviderEventError, RithmicProviderEvents, RithmicProviderInstrument,
     RithmicReadOnlySubscription, RithmicRetryScheduler, RithmicRetryTicket, RithmicSessionTiming,
     RithmicSymbolSearch, apply_rithmic_environment_event, try_recv_rithmic_event,
+};
+pub use repository_plant::{
+    AgreementBodyChunk, DecodedRepositoryMessage, RITHMIC_WEB_AGREEMENTS_URL,
+    RepositoryPlantRequest, RithmicAgreementDocument, RithmicRepositoryConnection,
+    UnacceptedAgreementSummary, usage_capacity_wire_value,
 };
 pub use session::{
     RithmicApplication, RithmicCredentials, RithmicHistoryConnection, RithmicLoginMetadata,

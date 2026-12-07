@@ -1,6 +1,6 @@
 use crate::{RithmicSessionError, RithmicSessionLimits, endpoint::RithmicEndpoint};
 use rustls::{ClientConfig, RootCertStore};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use std::{
     error::Error,
     fmt,
@@ -140,6 +140,14 @@ pub(crate) fn set_deadline(socket: &mut RithmicWebSocket, deadline: Instant) {
     }
 }
 
+pub(crate) fn set_stop(socket: &mut RithmicWebSocket, stop: Option<Arc<AtomicBool>>) {
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(stream) => stream.set_stop(stop),
+        MaybeTlsStream::Rustls(stream) => stream.get_mut().set_stop(stop),
+        _ => {}
+    }
+}
+
 pub(crate) fn stop_requested(socket: &RithmicWebSocket) -> bool {
     match socket.get_ref() {
         MaybeTlsStream::Plain(stream) => stream.stop_requested(),
@@ -160,11 +168,17 @@ pub(crate) struct DeadlineTcpStream {
     stream: Arc<TcpStream>,
     deadline: Instant,
     stop: Option<Arc<AtomicBool>>,
+    last_read_timeout: Option<Duration>,
+    last_write_timeout: Option<Duration>,
 }
 
 impl DeadlineTcpStream {
     pub(crate) const fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = deadline;
+    }
+
+    pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop = stop;
     }
 
     pub(crate) fn begin_shutdown(&mut self, deadline: Instant) {
@@ -193,13 +207,30 @@ impl DeadlineTcpStream {
         }
         Ok(remaining.min(NETWORK_POLL_INTERVAL))
     }
+
+    fn apply_read_timeout(&mut self) -> io::Result<()> {
+        let timeout = self.operation_timeout()?;
+        if self.last_read_timeout != Some(timeout) {
+            self.stream.set_read_timeout(Some(timeout))?;
+            self.last_read_timeout = Some(timeout);
+        }
+        Ok(())
+    }
+
+    fn apply_write_timeout(&mut self) -> io::Result<()> {
+        let timeout = self.operation_timeout()?;
+        if self.last_write_timeout != Some(timeout) {
+            self.stream.set_write_timeout(Some(timeout))?;
+            self.last_write_timeout = Some(timeout);
+        }
+        Ok(())
+    }
 }
 
 impl Read for DeadlineTcpStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
-            self.stream
-                .set_read_timeout(Some(self.operation_timeout()?))?;
+            self.apply_read_timeout()?;
             match (&*self.stream).read(buffer) {
                 Err(error)
                     if matches!(
@@ -215,8 +246,7 @@ impl Read for DeadlineTcpStream {
 impl Write for DeadlineTcpStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         loop {
-            self.stream
-                .set_write_timeout(Some(self.operation_timeout()?))?;
+            self.apply_write_timeout()?;
             match (&*self.stream).write(buffer) {
                 Err(error)
                     if matches!(
@@ -230,8 +260,7 @@ impl Write for DeadlineTcpStream {
 
     fn flush(&mut self) -> io::Result<()> {
         loop {
-            self.stream
-                .set_write_timeout(Some(self.operation_timeout()?))?;
+            self.apply_write_timeout()?;
             match (&*self.stream).flush() {
                 Err(error)
                     if matches!(
@@ -278,6 +307,8 @@ fn connect_tcp(
                         stream: Arc::new(stream),
                         deadline,
                         stop,
+                        last_read_timeout: None,
+                        last_write_timeout: None,
                     });
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {
@@ -304,6 +335,14 @@ fn connect_address(address: SocketAddr, timeout: Duration) -> io::Result<TcpStre
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
+        aeris_observability::diagnostic!(
+            "Aeris Rithmic TCP keepalive setup skipped: {error}"
+        );
+    }
     socket.connect_timeout(&address.into(), timeout)?;
     Ok(socket.into())
 }
@@ -362,6 +401,8 @@ mod tests {
                 stream,
                 deadline: Instant::now() + Duration::from_secs(30),
                 stop: None,
+                last_read_timeout: None,
+                last_write_timeout: None,
             };
             let (returned, returned_at) = mpsc::channel();
             let worker = thread::spawn(move || {

@@ -2,22 +2,24 @@
 //! attachment as a venue session generation, then the request and report loop.
 
 use super::{
-    VenueClock, application, reconcile::Reconcile, requests::Pending, saved_login, translate,
+    VenueClock, application, reconcile::Reconcile, report_status, requests::Pending, saved_login,
+    translate,
 };
 use crate::{
-    AccountListRequest, DecodedControlMessage, DecodedOrderMessage, DecodedPnlMessage,
-    MAXIMUM_BRACKET_LEVELS, MAXIMUM_TRACKED_RITHMIC_ACCOUNTS, PnlPositionUpdatesRequest,
-    RetryDisposition, RithmicAccount, RithmicLoginInfo, RithmicOrderConnection,
-    RithmicOrderPlantMessage, RithmicPnlConnection, RithmicPnlPlantMessage, RithmicRequestKind,
-    RithmicSession, RithmicSessionError, RithmicSessionLimits, RithmicTradeRoute, RithmicUserType,
+    AccountListRequest, AccountRmsInfoRequest, DecodedControlMessage, DecodedOrderMessage,
+    DecodedPnlMessage, ExchangePermissionsRequest, MAXIMUM_BRACKET_LEVELS,
+    MAXIMUM_TRACKED_RITHMIC_ACCOUNTS, PnlPositionUpdatesRequest, RetryDisposition, RithmicAccount,
+    RithmicLoginInfo, RithmicLoginRevision, RithmicOrderConnection, RithmicOrderPlantMessage,
+    RithmicPnlConnection, RithmicPnlPlantMessage, RithmicRequestKind, RithmicSession,
+    RithmicSessionError, RithmicSessionLimits, RithmicTradeRoute, RithmicUserType,
     SubscriptionAction, TradeRoutesRequest,
 };
 use aeris_observability::diagnostic;
 use aeris_trading::{
     AccountEnvironment,
     venue::{
-        BrokerVenueLink, ObservedAccount, VenueCapabilities, VenueEvent, VenueLinkError,
-        VenueRequest, VenueUpdate,
+        BrokerVenueLink, BrokerVenueStatus, ObservedAccount, VenueCapabilities, VenueEvent,
+        VenueLinkError, VenueRequest, VenueUpdate,
     },
     venue_outbox::VenueRequestReceiver,
 };
@@ -57,6 +59,8 @@ const CAPABILITIES: VenueCapabilities = VenueCapabilities {
 /// Why a session ended, which decides what the supervisor does next.
 pub(super) enum SessionEnd {
     Shutdown,
+    /// No login is currently saved in the vault.
+    NoLogin(String),
     /// The saved login cannot be routed; wait for the user to change it.
     Idle(String),
     LoginChanged,
@@ -255,6 +259,7 @@ pub(super) fn run(
     link: &mut BrokerVenueLink,
     shutdown: &Arc<AtomicBool>,
     clock: VenueClock,
+    login: &RithmicLoginRevision,
     login_changed: &dyn Fn() -> bool,
 ) -> SessionEnd {
     let context = Context {
@@ -262,28 +267,32 @@ pub(super) fn run(
         shutdown,
         login_changed,
     };
-    let (orders, pnl, environment) = match open(shutdown) {
+    let (orders, pnl, environment, system_name) = match open(link, clock, shutdown) {
         Ok(opened) => opened,
         Err(end) => return end,
     };
     let mut plants = Plants::new(orders, pnl, clock.monotonic());
-    let end = match prepare(&mut plants, &context) {
+    let end = match prepare(&mut plants, &context, login) {
         Ok(setup) => match (link.attach)(CAPABILITIES) {
-            Ok((generation, requests)) => Session {
-                plants: &mut plants,
-                context: &context,
-                events: &*link.events,
-                generation,
-                requests,
-                environment,
-                user_type: setup.user_type,
-                accounts: setup.accounts,
-                routes: setup.routes,
-                pending: Pending::default(),
-                waiting: VecDeque::new(),
-                reconcile: None,
+            Ok((generation, requests)) => {
+                report_status(link, clock, BrokerVenueStatus::Connected);
+                Session {
+                    plants: &mut plants,
+                    context: &context,
+                    events: &*link.events,
+                    generation,
+                    requests,
+                    environment,
+                    system_name,
+                    user_type: setup.user_type,
+                    accounts: setup.accounts,
+                    routes: setup.routes,
+                    pending: Pending::default(),
+                    waiting: VecDeque::new(),
+                    reconcile: None,
+                }
+                .serve()
             }
-            .serve(),
             Err(error) => SessionEnd::Lost(format!("the trading owner did not attach: {error}")),
         },
         Err(end) => end,
@@ -295,21 +304,25 @@ pub(super) fn run(
 /// Logs in to both plants with the saved login and reports whether its accounts are demo
 /// or live.
 fn open(
+    link: &BrokerVenueLink,
+    clock: VenueClock,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<
     (
         RithmicOrderConnection,
         RithmicPnlConnection,
         AccountEnvironment,
+        String,
     ),
     SessionEnd,
 > {
     let saved = saved_login()
         .map_err(SessionEnd::Idle)?
-        .ok_or_else(|| SessionEnd::Idle("no Rithmic login is saved".into()))?;
+        .ok_or_else(|| SessionEnd::NoLogin("no Rithmic login is saved".into()))?;
     let credentials = saved
         .credentials()
         .map_err(|_| SessionEnd::Idle("the saved Rithmic login is unreadable".into()))?;
+    report_status(link, clock, BrokerVenueStatus::Connecting);
     let login_failed = |plant: &str, error: RithmicSessionError| {
         if shutdown.load(Ordering::Acquire) || error == RithmicSessionError::Cancelled {
             return SessionEnd::Shutdown;
@@ -328,14 +341,15 @@ fn open(
     )
     .map_err(|error| login_failed("order", error))?;
     let metadata = orders.login_metadata();
-    let environment = translate::environment(metadata.gateway, &metadata.system_name);
+    let system_name = metadata.system_name.clone();
+    let environment = translate::environment(metadata.gateway, &system_name);
     match RithmicSession::discover_and_login_pnl(
         credentials,
         application(),
         RithmicSessionLimits::default(),
         Some(Arc::clone(shutdown)),
     ) {
-        Ok(pnl) => Ok((orders, pnl, environment)),
+        Ok(pnl) => Ok((orders, pnl, environment, system_name)),
         Err(error) => {
             if let Err(close) = orders.close() {
                 diagnostic!("Aeris broker venue order plant did not log out cleanly: {close}");
@@ -353,7 +367,11 @@ struct Setup {
 
 /// Reads the user's role, accounts and trade routes, and subscribes every tradable account
 /// to its order and P&L updates.
-fn prepare(plants: &mut Plants, context: &Context<'_>) -> Result<Setup, SessionEnd> {
+fn prepare(
+    plants: &mut Plants,
+    context: &Context<'_>,
+    login: &RithmicLoginRevision,
+) -> Result<Setup, SessionEnd> {
     plants
         .orders
         .request_login_info()
@@ -373,7 +391,9 @@ fn prepare(plants: &mut Plants, context: &Context<'_>) -> Result<Setup, SessionE
     let user_type = info
         .user_type
         .ok_or_else(|| SessionEnd::Lost("Rithmic did not report the user's role".into()))?;
-    let accounts = list_accounts(plants, context, &info)?;
+    let mut accounts = list_accounts(plants, context, &info)?;
+    enrich_account_currencies_from_rms(plants, context, &info, &mut accounts)?;
+    query_exchange_permissions(plants, context, login)?;
     let routes = list_routes(plants, context)?;
     let mut tracked = Vec::with_capacity(accounts.len());
     for account in accounts {
@@ -381,6 +401,11 @@ fn prepare(plants: &mut Plants, context: &Context<'_>) -> Result<Setup, SessionE
             tracked.push(account);
         }
     }
+    diagnostic!(
+        "Aeris broker venue prepared {} tradable Rithmic accounts and {} trade routes",
+        tracked.len(),
+        routes.len()
+    );
     Ok(Setup {
         user_type,
         accounts: tracked,
@@ -398,20 +423,14 @@ fn list_accounts(
         .request_accounts(AccountListRequest {
             fcm_id: info.fcm_id.as_deref(),
             ib_id: info.ib_id.as_deref(),
+            user_type: info.user_type,
         })
         .map_err(lost("the account list request"))?;
     let mut accounts = Vec::new();
-    let (mut untracked, mut unpriced) = (0_usize, 0_usize);
+    let mut untracked = 0_usize;
     plants.await_order(context, "the account list", |message| match message {
         DecodedOrderMessage::Account(account) => {
-            if account
-                .currency
-                .as_deref()
-                .and_then(translate::currency_scale)
-                .is_none()
-            {
-                unpriced += 1;
-            } else if accounts.len() < MAXIMUM_TRACKED_RITHMIC_ACCOUNTS {
+            if accounts.len() < MAXIMUM_TRACKED_RITHMIC_ACCOUNTS {
                 accounts.push(account);
             } else {
                 untracked += 1;
@@ -425,11 +444,6 @@ fn list_accounts(
         }
         _ => None,
     })?;
-    if unpriced > 0 {
-        diagnostic!(
-            "Aeris broker venue skipped {unpriced} Rithmic accounts without a supported currency"
-        );
-    }
     if untracked > 0 {
         diagnostic!(
             "Aeris broker venue connects at most {MAXIMUM_TRACKED_RITHMIC_ACCOUNTS} Rithmic \
@@ -437,6 +451,164 @@ fn list_accounts(
         );
     }
     Ok(accounts)
+}
+
+/// Fills missing account currencies from `RequestAccountRmsInfo` (template 304/305),
+/// falling back to `USD` if Rithmic omits currency on both messages so valid futures
+/// accounts are never silently dropped.
+fn enrich_account_currencies_from_rms(
+    plants: &mut Plants,
+    context: &Context<'_>,
+    info: &RithmicLoginInfo,
+    accounts: &mut [RithmicAccount],
+) -> Result<(), SessionEnd> {
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    if let Err(error) = plants.orders.request_account_rms_info(AccountRmsInfoRequest {
+        fcm_id: info.fcm_id.as_deref(),
+        ib_id: info.ib_id.as_deref(),
+        user_type: info.user_type,
+    }) {
+        diagnostic!("Aeris broker venue could not send RequestAccountRmsInfo: {error}");
+    } else {
+        let mut rms_currencies = std::collections::BTreeMap::new();
+        let outcome = plants.await_order(context, "the account RMS info request", |message| {
+            match message {
+                DecodedOrderMessage::AccountRmsInfo(rms) => {
+                    if let Some(currency) = rms.currency {
+                        rms_currencies.insert(rms.account_id.as_str().to_string(), currency);
+                    }
+                    None
+                }
+                DecodedOrderMessage::RequestComplete(completion)
+                    if completion.request == RithmicRequestKind::AccountRmsInfo =>
+                {
+                    Some(Ok(completion.outcome))
+                }
+                _ => None,
+            }
+        })?;
+        if let crate::RithmicRequestOutcome::Rejected { code, reason } = outcome {
+            diagnostic!(
+                "Aeris broker venue RequestAccountRmsInfo rejected: code={code} reason={reason:?}"
+            );
+        }
+        for account in accounts.iter_mut() {
+            if account
+                .currency
+                .as_deref()
+                .and_then(translate::currency_scale)
+                .is_none()
+                && let Some(currency) = rms_currencies.get(account.account_id.as_str())
+            {
+                account.currency = Some(currency.clone());
+            }
+        }
+    }
+    for account in accounts.iter_mut() {
+        if account
+            .currency
+            .as_deref()
+            .and_then(translate::currency_scale)
+            .is_none()
+        {
+            diagnostic!(
+                "Aeris broker venue defaulted missing/unsupported currency {:?} to USD for one Rithmic account",
+                account.currency
+            );
+            account.currency = Some("USD".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Queries `RequestListExchangePermissions` (template 342/343) non-fatally to log
+/// exchange-level L1/L2 entitlements reported by Rithmic.
+fn query_exchange_permissions(
+    plants: &mut Plants,
+    context: &Context<'_>,
+    login: &RithmicLoginRevision,
+) -> Result<(), SessionEnd> {
+    if let Err(error) = plants
+        .orders
+        .request_exchange_permissions(ExchangePermissionsRequest { user: None })
+    {
+        diagnostic!("Aeris broker venue could not send RequestListExchangePermissions: {error}");
+        return Ok(());
+    }
+    let mut permissions = Vec::new();
+    let outcome = plants.await_order(context, "the exchange permissions list", |message| {
+        match message {
+            DecodedOrderMessage::ExchangePermission(permission) => {
+                permissions.push(permission);
+                None
+            }
+            DecodedOrderMessage::RequestComplete(completion)
+                if completion.request == RithmicRequestKind::ExchangePermissions =>
+            {
+                Some(Ok(completion.outcome))
+            }
+            _ => None,
+        }
+    })?;
+    match outcome {
+        crate::RithmicRequestOutcome::Rejected { code, reason } => {
+            diagnostic!(
+                "Aeris broker venue RequestListExchangePermissions rejected: code={code} reason={reason:?}"
+            );
+        }
+        _ => {
+            let mut any_l1 = false;
+            let mut any_l2 = false;
+            for permission in &permissions {
+                let l1 = permission
+                    .level_1_market_data
+                    .as_deref()
+                    .unwrap_or("unknown");
+                let l2 = permission
+                    .level_2_market_data
+                    .as_deref()
+                    .unwrap_or("unknown");
+                if is_entitlement_enabled(l1) {
+                    any_l1 = true;
+                }
+                if is_entitlement_enabled(l2) {
+                    any_l2 = true;
+                }
+                diagnostic!(
+                    "Aeris Rithmic exchange permission: exchange={} level_1={} level_2={}",
+                    permission.exchange,
+                    l1,
+                    l2
+                );
+            }
+            if any_l2 {
+                login.record_exchange_permissions(true, true);
+            } else if any_l1 {
+                login.record_exchange_permissions(true, false);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_entitlement_enabled(status: &str) -> bool {
+    let lower = status.trim().to_ascii_lowercase();
+    !lower.is_empty()
+        && !lower.contains("disable")
+        && !lower.contains("deny")
+        && !lower.contains("denied")
+        && !lower.contains("no")
+        && !lower.contains("none")
+        && !lower.contains("false")
+        && (lower.contains("enable")
+            || lower.contains("live")
+            || lower.contains("real")
+            || lower.contains("delay")
+            || lower.contains("yes")
+            || lower == "1"
+            || lower == "true")
 }
 
 fn list_routes(
@@ -540,6 +712,7 @@ pub(super) struct Session<'a> {
     generation: u64,
     requests: VenueRequestReceiver,
     environment: AccountEnvironment,
+    system_name: String,
     pub(super) user_type: RithmicUserType,
     pub(super) accounts: Vec<RithmicAccount>,
     pub(super) routes: Vec<RithmicTradeRoute>,
@@ -570,19 +743,22 @@ impl Session<'_> {
             else {
                 continue;
             };
-            let display_name = account
+            let account_id = account.account_id.as_str();
+            let account_name = account
                 .account_name
                 .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .unwrap_or(account.account_id.as_str());
+                .and_then(format_spaced_account_name)
+                .filter(|name| !name.eq_ignore_ascii_case(account_id));
             self.emit(
-                account.account_id.as_str(),
+                account_id,
                 VenueUpdate::AccountObserved(ObservedAccount {
                     environment: self.environment,
-                    display_name: display_name.to_string(),
+                    display_name: account_id.to_string(),
                     currency: currency.to_string(),
                     currency_scale,
+                    system_name: Some(self.system_name.clone()),
+                    account_name,
+                    fcm_id: Some(account.fcm_id.clone()),
                 }),
             )?;
         }
@@ -651,5 +827,61 @@ impl Session<'_> {
         self.accounts
             .iter()
             .any(|account| account.account_id.as_str() == account_id)
+    }
+}
+
+/// Cleans up concatenated Rithmic account names (for example `"Devraj SinghMahar"`
+/// becomes `"Devraj Singh Mahar"`) while collapsing redundant whitespace.
+fn format_spaced_account_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut output = String::with_capacity(trimmed.len() + 4);
+    let mut previous: Option<char> = None;
+    let mut last_was_space = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !output.is_empty() && !last_was_space {
+                output.push(' ');
+                last_was_space = true;
+            }
+            previous = None;
+            continue;
+        }
+        if let Some(prev) = previous
+            && prev.is_lowercase()
+            && ch.is_uppercase()
+            && !last_was_space
+        {
+            output.push(' ');
+        }
+        output.push(ch);
+        last_was_space = false;
+        previous = Some(ch);
+    }
+    let normalized = output.trim();
+    (!normalized.is_empty()).then(|| normalized.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_spaced_account_name;
+
+    #[test]
+    fn formats_concatenated_rithmic_account_names_cleanly() {
+        assert_eq!(
+            format_spaced_account_name("Devraj SinghMahar").as_deref(),
+            Some("Devraj Singh Mahar")
+        );
+        assert_eq!(
+            format_spaced_account_name("  BX118398-001  ").as_deref(),
+            Some("BX118398-001")
+        );
+        assert_eq!(
+            format_spaced_account_name("Devraj   Singh").as_deref(),
+            Some("Devraj Singh")
+        );
+        assert_eq!(format_spaced_account_name("   "), None);
     }
 }

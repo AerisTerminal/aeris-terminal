@@ -17,8 +17,9 @@ pub mod open_interest;
 pub mod presentation;
 
 pub use auth::{
-    LoginField, LoginFieldKind, LoginFieldValue, LoginSchema, PendingAgreement,
-    ProviderAuthAdapter, ProviderAuthError, ProviderLoginServer, SavedProviderLogin,
+    LoginField, LoginFieldKind, LoginFieldValue, LoginSchema, MarketDataUsageCapacity,
+    PendingAgreement, ProviderAuthAdapter, ProviderAuthError, ProviderLoginServer,
+    SavedProviderLogin,
 };
 pub use catalog::{
     InstrumentSearchCategories, ProviderCatalogRejected, ProviderCatalogRejectionReason,

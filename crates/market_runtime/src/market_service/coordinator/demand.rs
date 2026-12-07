@@ -106,14 +106,22 @@ impl Coordinator<'_> {
                     self.publish_current_snapshot(&publication);
                 }
             }
-            if let Some(events) = self.events.get_mut(&consumer_id)
-                && !resource_class.publishes_ui()
-            {
-                // A full snapshot queued just before a pane hid must not leak
-                // through after the class change. Canonical depth remains
-                // runtime-owned and is republished on Foreground restore.
-                events.order_book = None;
-                events.study_outputs.clear();
+            if let Some(events) = self.events.get_mut(&consumer_id) {
+                if !resource_class.publishes_ui() {
+                    // A full snapshot queued just before a pane hid must not leak
+                    // through after the class change. Canonical depth remains
+                    // runtime-owned and is republished on Foreground restore.
+                    events.order_book = None;
+                    events.study_outputs.clear();
+                }
+                // Drop queued incremental tape updates and reset the cursor on
+                // every resource-class transition: hiding purges stale tape
+                // updates, and restoring Foreground always starts from a
+                // covering `Reset` even when a rapid Background->Foreground
+                // toggle coalesced on the desktop bridge after the pane's
+                // mailbox dropped in-flight appends.
+                events.tape_updates.clear();
+                events.tape_cursor = None;
             }
             Ok(())
         });

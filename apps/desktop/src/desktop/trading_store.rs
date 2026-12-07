@@ -421,6 +421,7 @@ impl TradingStore {
             previous.market_observation_error != next.market_observation_error
                 || previous.recovery_notices != next.recovery_notices
                 || previous.venue_notices != next.venue_notices
+                || previous.broker_venue_status != next.broker_venue_status
         });
         if !self.all_panes_changed
             && let Some(previous) = self.current.as_ref()
@@ -713,6 +714,8 @@ mod tests {
                     fills: vec![],
                     round_trips: vec![],
                     connected_broker_accounts: std::collections::BTreeSet::default(),
+                    broker_venue_status: aeris_trading::venue::BrokerVenueStatus::Idle,
+                    broker_account_metadata: std::collections::BTreeMap::default(),
                     position_pnl: vec![],
                     account_pnl: vec![],
                     risk_profiles: vec![],
@@ -1647,6 +1650,7 @@ mod tests {
             unrealized: Some(point(2)),
             balance: Some(point(100)),
             equity: Some(point(102)),
+            broker_day_pnl: None,
         });
         let revision = balance.revision;
         assert!(store.slot.lock().expect("slot").offer(SubscriptionUpdate {

@@ -11,7 +11,10 @@ pub use aeris_provider_spi::ProviderAuthAdapter;
 
 use super::{
     MarketService,
-    descriptors::{LoginFieldValue, PendingAgreement, ProviderLoginServer, SavedProviderLogin},
+    descriptors::{
+        LoginFieldValue, MarketDataUsageCapacity, PendingAgreement, ProviderLoginServer,
+        SavedProviderLogin,
+    },
     error::ProviderAuthError,
 };
 
@@ -104,19 +107,18 @@ impl MarketService {
     /// Run off the UI thread; submitted fields and their values must not be logged.
     ///
     /// # Errors
-    /// Rejects malformed fields, provider refusal or unavailable credential storage.
+    /// Returns [`ProviderAuthError`] for malformed fields, pending agreements, provider refusal,
+    /// or unavailable credential storage.
     pub fn sign_in_provider(
         &self,
         provider_id: &str,
         fields: &[LoginFieldValue<'_>],
-    ) -> Result<(), String> {
+    ) -> Result<(), ProviderAuthError> {
         let adapter = self
             .runtime
             .provider_auth
             .adapter(provider_id, &self.runtime.provider_presentations)?;
-        adapter
-            .sign_in(fields, Arc::clone(&self.runtime.shutdown))
-            .map_err(String::from)
+        adapter.sign_in(fields, Arc::clone(&self.runtime.shutdown))
     }
 
     /// Deletes only the selected provider's native vault entry and retires its old session.
@@ -147,7 +149,8 @@ impl MarketService {
         adapter.pending_agreements(Arc::clone(&self.runtime.shutdown))
     }
 
-    /// Records explicit acceptance of one pending provider agreement. Run off the UI thread.
+    /// Records explicit acceptance of one pending provider agreement and returns any
+    /// remaining unaccepted agreements. Run off the UI thread.
     ///
     /// # Errors
     /// Rejects unsupported providers or reports refusal/transport failures.
@@ -155,12 +158,42 @@ impl MarketService {
         &self,
         provider_id: &str,
         agreement_id: &str,
-    ) -> Result<(), ProviderAuthError> {
+        usage_capacity: Option<MarketDataUsageCapacity>,
+    ) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
         let adapter = self
             .runtime
             .provider_auth
             .adapter(provider_id, &self.runtime.provider_presentations)?;
-        adapter.accept_agreement(agreement_id, Arc::clone(&self.runtime.shutdown))
+        adapter.accept_agreement(
+            agreement_id,
+            usage_capacity,
+            Arc::clone(&self.runtime.shutdown),
+        )
+    }
+
+    /// Clears ephemeral sign-in credentials held while reviewing pending agreements.
+    pub fn cancel_pending_provider_agreements(&self, provider_id: &str) {
+        if let Ok(adapter) = self
+            .runtime
+            .provider_auth
+            .adapter(provider_id, &self.runtime.provider_presentations)
+        {
+            adapter.cancel_pending_agreements();
+        }
+    }
+
+    /// Returns the runtime-detected market-data depth entitlement for a credentialed
+    /// provider, if the active session has observed exchange permissions or book feeds.
+    #[must_use]
+    pub fn provider_detected_feed_level(
+        &self,
+        provider_id: &str,
+    ) -> Option<crate::ProviderFeedLevel> {
+        self.runtime
+            .provider_auth
+            .adapter(provider_id, &self.runtime.provider_presentations)
+            .ok()
+            .and_then(ProviderAuthAdapter::detected_feed_level)
     }
 }
 

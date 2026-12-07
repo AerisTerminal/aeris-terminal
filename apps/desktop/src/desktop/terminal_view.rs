@@ -399,6 +399,7 @@ impl TerminalApp {
             ChromeOverlayHost {
                 connections: accounts_panel::ConnectionsView {
                     terminal,
+                    market: self.lifecycle.market(),
                     data: self.provider_login.connections(),
                     provider_login: &self.provider_login,
                 },
@@ -601,6 +602,7 @@ impl TerminalApp {
             .children(self.rendered_command_palette(terminal, cx))
             .children(self.trading_confirmation_layer(terminal))
             .children(self.layouts_dialog_layer(terminal, cx))
+            .children(self.provider_agreement_layer(terminal))
     }
 
     /// The start page under the title bar, in place of the active workspace. Only
@@ -633,6 +635,7 @@ impl TerminalApp {
             .children(self.rendered_command_palette(terminal, cx))
             .children(self.trading_confirmation_layer(terminal))
             .children(self.layouts_dialog_layer(terminal, cx))
+            .children(self.provider_agreement_layer(terminal))
     }
 
     /// The page menu and the notifications popover; one overlay slot holds at most one.
@@ -768,6 +771,7 @@ impl TerminalApp {
             self.indicator_templates_dialog_layer(terminal),
             self.order_templates_dialog_layer(terminal),
             self.trading_report_layer(terminal, cx),
+            self.provider_agreement_layer(terminal),
         ]
         .into_iter()
         .flatten()
@@ -779,6 +783,7 @@ impl TerminalApp {
         self.pages.view == market_screener::AppView::Terminal
             && !self.overlays.is_open(OverlayKind::KeyboardShortcuts)
             && !self.overlays.is_open(OverlayKind::MarketRecording)
+            && !self.provider_login.agreement_modal_open()
             && self.workspace_keyboard_focused(window, cx)
     }
 

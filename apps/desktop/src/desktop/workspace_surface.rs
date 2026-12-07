@@ -1720,6 +1720,15 @@ impl WorkspaceSurface {
             return true;
         }
         let Some(overlay) = self.chrome.open_overlay() else {
+            if workspace_focused
+                && event.keystroke.key.as_str() == "space"
+                && !event.keystroke.modifiers.modified()
+                && self.chrome.side_panels().contains(SidePanel::OrderBook)
+            {
+                self.order_book
+                    .update(cx, ReadOnlyOrderBookView::recenter_ladder);
+                return true;
+            }
             return false;
         };
         let timeframe_menu = overlay == ChromeOverlay::Timeframe;
@@ -2440,11 +2449,12 @@ impl WorkspaceSurface {
                     && self.chart_state != ChartState::Ready))
     }
 
-    fn set_chart_state(&mut self, state: ChartState, _message: String, cx: &mut Context<Self>) {
+    fn set_chart_state(&mut self, state: ChartState, message: String, cx: &mut Context<Self>) {
         if matches!(state, ChartState::Stale | ChartState::Recovering) {
             self.mark_market_stream_invalid(cx);
         }
         if state == ChartState::Error {
+            diagnostic!("Aeris chart entered error state: {message}");
             self.chart_failure = Some(ChartFailure::Market);
             Self::post_chart_failure(ChartFailure::Market, cx);
         } else if matches!(
@@ -5836,6 +5846,19 @@ impl WorkspaceSurface {
 
     pub(super) fn cycle_order_book_large_lots(&mut self, cx: &mut Context<Self>) {
         self.update_order_book_highlights(OrderBookHighlights::with_next_large_lot_quantity, cx);
+    }
+
+    pub(super) fn cycle_order_book_refresh_cadence(&mut self, cx: &mut Context<Self>) {
+        self.order_book
+            .update(cx, ReadOnlyOrderBookView::cycle_refresh_cadence);
+        cx.notify();
+    }
+
+    pub(super) fn reset_order_book_trades(&mut self, cx: &mut Context<Self>) {
+        self.order_book
+            .update(cx, ReadOnlyOrderBookView::reset_sticky_trades);
+        self.chrome.close_order_book_column_menu();
+        cx.notify();
     }
 
     fn update_order_book_highlights(

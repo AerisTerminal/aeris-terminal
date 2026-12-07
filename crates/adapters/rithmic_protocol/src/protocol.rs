@@ -131,6 +131,21 @@ impl RithmicProtocolBackend {
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
+
+    /// Decodes one bounded Repository-plant reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns a bounded protocol error or [`ProtocolError::KitUnavailable`].
+    pub fn decode_repository(
+        &self,
+        frame: &[u8],
+    ) -> Result<crate::DecodedRepositoryMessage, ProtocolError> {
+        match self {
+            Self::Kit(codec) => codec.decode_repository(frame),
+            Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
+        }
+    }
 }
 
 /// Credentials and identity required for one plant login.
@@ -166,6 +181,7 @@ pub enum RithmicPlant {
     History,
     Order,
     Pnl,
+    Repository,
 }
 
 impl RithmicPlant {
@@ -176,6 +192,7 @@ impl RithmicPlant {
             Self::History => "history",
             Self::Order => "order",
             Self::Pnl => "pnl",
+            Self::Repository => "repository",
         }
     }
 }
@@ -327,6 +344,7 @@ pub enum OutboundRequest<'a> {
     TickBarReplay(TickBarReplayRequest<'a>),
     Order(crate::OrderPlantRequest<'a>),
     Pnl(crate::PnlPlantRequest<'a>),
+    Repository(crate::RepositoryPlantRequest<'a>),
 }
 
 impl OutboundRequest<'_> {
@@ -348,6 +366,7 @@ impl OutboundRequest<'_> {
             | Self::TickBarReplay(_) => matches!(plant, RithmicPlant::History),
             Self::Order(_) => matches!(plant, RithmicPlant::Order),
             Self::Pnl(_) => matches!(plant, RithmicPlant::Pnl),
+            Self::Repository(_) => matches!(plant, RithmicPlant::Repository),
         }
     }
 }
@@ -371,6 +390,7 @@ impl fmt::Debug for OutboundRequest<'_> {
             Self::TickBarReplay(_) => formatter.write_str("TickBarReplay"),
             Self::Order(request) => request.fmt(formatter),
             Self::Pnl(request) => request.fmt(formatter),
+            Self::Repository(request) => request.fmt(formatter),
         }
     }
 }
@@ -517,6 +537,18 @@ impl RithmicProtocolCodec {
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
     pub fn decode_pnl(self, frame: &[u8]) -> Result<crate::DecodedPnlMessage, ProtocolError> {
         crate::pnl_plant::decode(frame)
+    }
+
+    /// Decodes one bounded Repository-plant WebSocket message.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for oversized, malformed, unsupported, or unbounded input.
+    pub fn decode_repository(
+        self,
+        frame: &[u8],
+    ) -> Result<crate::DecodedRepositoryMessage, ProtocolError> {
+        crate::repository_plant::decode(frame)
     }
 }
 
@@ -697,6 +729,7 @@ mod kit {
             OutboundRequest::TickBarReplay(request) => encode_tick_bar_replay(request)?,
             OutboundRequest::Order(request) => crate::order_plant::encode(request)?,
             OutboundRequest::Pnl(request) => crate::pnl_plant::encode(request)?,
+            OutboundRequest::Repository(request) => crate::repository_plant::encode(request)?,
         };
         bound_outbound_frame(bytes)
     }
@@ -705,6 +738,7 @@ mod kit {
         MARKET_OUTBOUND_TEMPLATES.contains(&template)
             || crate::order_plant::OUTBOUND_TEMPLATES.contains(&template)
             || crate::pnl_plant::OUTBOUND_TEMPLATES.contains(&template)
+            || crate::repository_plant::OUTBOUND_TEMPLATES.contains(&template)
     }
 
     fn encode_login(request: LoginRequest<'_>) -> Result<Vec<u8>, ProtocolError> {
@@ -718,6 +752,7 @@ mod kit {
             RithmicPlant::History => (rti::request_login::SysInfraType::HistoryPlant, None),
             RithmicPlant::Order => (rti::request_login::SysInfraType::OrderPlant, None),
             RithmicPlant::Pnl => (rti::request_login::SysInfraType::PnlPlant, None),
+            RithmicPlant::Repository => (rti::request_login::SysInfraType::RepositoryPlant, None),
         };
         let mut message = rti::RequestLogin {
             template_id: LOGIN_REQUEST,
@@ -1048,10 +1083,16 @@ mod kit {
             REJECT => {
                 let response = rti::Reject::decode(frame).map_err(|_| ProtocolError::Decode)?;
                 validate_response_fields(&response.user_msg, &response.rp_code)?;
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic control reject (template 75): rp_code={:?}",
+                    response.rp_code
+                );
                 Ok(DecodedControlMessage::Reject)
             }
             FORCED_LOGOUT => {
-                rti::ForcedLogout::decode(frame).map_err(|_| ProtocolError::Decode)?;
+                let _response =
+                    rti::ForcedLogout::decode(frame).map_err(|_| ProtocolError::Decode)?;
+                aeris_observability::diagnostic!("Aeris Rithmic forced logout (template 77)");
                 Ok(DecodedControlMessage::ForcedLogout)
             }
             SYSTEM_INFO_RESPONSE => decode_systems(frame),
@@ -1060,6 +1101,12 @@ mod kit {
                 let response =
                     rti::ResponseLogout::decode(frame).map_err(|_| ProtocolError::Decode)?;
                 validate_response_fields(&response.user_msg, &response.rp_code)?;
+                if !accepted(&response.rp_code) {
+                    aeris_observability::diagnostic!(
+                        "Aeris Rithmic logout rejected (template 13): rp_code={:?}",
+                        response.rp_code
+                    );
+                }
                 Ok(DecodedControlMessage::Logout {
                     accepted: accepted(&response.rp_code),
                 })
@@ -1079,6 +1126,12 @@ mod kit {
                 let response = rti::ResponseMarketDataUpdate::decode(frame)
                     .map_err(|_| ProtocolError::Decode)?;
                 validate_response_fields(&response.user_msg, &response.rp_code)?;
+                if !accepted(&response.rp_code) {
+                    aeris_observability::diagnostic!(
+                        "Aeris Rithmic market data subscription rejected (template 101): rp_code={:?}",
+                        response.rp_code
+                    );
+                }
                 Ok(DecodedControlMessage::MarketDataSubscription {
                     accepted: accepted(&response.rp_code),
                 })
@@ -1087,6 +1140,12 @@ mod kit {
                 let response = rti::ResponseDepthByOrderUpdates::decode(frame)
                     .map_err(|_| ProtocolError::Decode)?;
                 validate_response_fields(&response.user_msg, &response.rp_code)?;
+                if !accepted(&response.rp_code) {
+                    aeris_observability::diagnostic!(
+                        "Aeris Rithmic depth-by-order subscription rejected (template 118): rp_code={:?}",
+                        response.rp_code
+                    );
+                }
                 Ok(DecodedControlMessage::DepthByOrderSubscription {
                     accepted: accepted(&response.rp_code),
                 })
@@ -1121,7 +1180,14 @@ mod kit {
     fn decode_login(frame: &[u8]) -> Result<DecodedControlMessage, ProtocolError> {
         let response = rti::ResponseLogin::decode(frame).map_err(|_| ProtocolError::Decode)?;
         validate_response_fields(&response.user_msg, &response.rp_code)?;
-        if accepted(&response.rp_code)
+        let is_accepted = accepted(&response.rp_code);
+        if !is_accepted {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic login rejected (template 11): rp_code={:?}",
+                response.rp_code
+            );
+        }
+        if is_accepted
             && !response
                 .template_version
                 .as_deref()
@@ -1130,7 +1196,7 @@ mod kit {
             return Err(ProtocolError::TemplateVersionMismatch);
         }
         let heartbeat_seconds = response.heartbeat_interval;
-        if accepted(&response.rp_code)
+        if is_accepted
             && heartbeat_seconds.is_none_or(|value| {
                 !value.is_finite() || value <= 0.0 || value > MAX_HEARTBEAT_INTERVAL_SECONDS
             })
@@ -1141,7 +1207,7 @@ mod kit {
             validate_field("unique_user_id", unique_user_id)?;
         }
         Ok(DecodedControlMessage::Login {
-            accepted: accepted(&response.rp_code),
+            accepted: is_accepted,
             heartbeat_seconds,
             unique_user_id: response.unique_user_id,
         })
@@ -1250,12 +1316,13 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn every_outbound_request() -> Vec<OutboundRequest<'static>> {
         use crate::{
-            AccountListRequest, BracketLevelUpdateRequest, BracketOrderRequest,
-            CancelAllOrdersRequest, CancelOrderRequest, ExecutionReplayRequest,
-            ExitPositionRequest, FillHistoryRequest, ModifyOrderRequest, NewOrderRequest,
-            OrderPlantRequest, PnlPlantRequest, PnlPositionUpdatesRequest, RithmicBracketLevel,
-            RithmicOrderDuration, RithmicOrderPlacement, RithmicOrderSide, RithmicOrderType,
-            RithmicUserType, TradeRoutesRequest,
+            AccountListRequest, AccountRmsInfoRequest, BracketLevelUpdateRequest,
+            BracketOrderRequest, CancelAllOrdersRequest, CancelOrderRequest,
+            ExchangePermissionsRequest, ExecutionReplayRequest, ExitPositionRequest,
+            FillHistoryRequest, ModifyOrderRequest, NewOrderRequest, OrderPlantRequest,
+            PnlPlantRequest, PnlPositionUpdatesRequest, RithmicBracketLevel, RithmicOrderDuration,
+            RithmicOrderPlacement, RithmicOrderSide, RithmicOrderType, RithmicUserType,
+            TradeRoutesRequest,
         };
         let entry = NewOrderRequest {
             account: FIXTURE_ACCOUNT,
@@ -1354,6 +1421,15 @@ mod tests {
             OrderPlantRequest::AccountList(AccountListRequest {
                 fcm_id: Some("fixture-fcm"),
                 ib_id: Some("fixture-ib"),
+                user_type: Some(RithmicUserType::Trader),
+            }),
+            OrderPlantRequest::AccountRmsInfo(AccountRmsInfoRequest {
+                fcm_id: Some("fixture-fcm"),
+                ib_id: Some("fixture-ib"),
+                user_type: Some(RithmicUserType::Trader),
+            }),
+            OrderPlantRequest::ExchangePermissions(ExchangePermissionsRequest {
+                user: Some("fixture-user"),
             }),
             OrderPlantRequest::SubscribeOrderUpdates(FIXTURE_ACCOUNT),
             OrderPlantRequest::TradeRoutes(TradeRoutesRequest {
@@ -1445,9 +1521,9 @@ mod tests {
         assert_eq!(
             emitted,
             [
-                16, 10, 12, 18, 100, 117, 115, 109, 111, 14, 200, 202, 204, 206, 300, 302, 308,
-                310, 312, 314, 316, 320, 330, 332, 334, 336, 338, 340, 346, 3504, 3506, 3512, 400,
-                402
+                16, 10, 12, 18, 100, 117, 115, 109, 111, 14, 200, 202, 204, 206, 300, 302, 304,
+                342, 308, 310, 312, 314, 316, 320, 330, 332, 334, 336, 338, 340, 346, 3504, 3506,
+                3512, 400, 402
             ]
         );
         assert_eq!(
@@ -1489,6 +1565,7 @@ mod tests {
             RithmicPlant::History,
             RithmicPlant::Order,
             RithmicPlant::Pnl,
+            RithmicPlant::Repository,
         ];
         for request in every_outbound_request() {
             let permitted = plants
@@ -1512,6 +1589,7 @@ mod tests {
                 | OutboundRequest::TickBarReplay(_) => &[RithmicPlant::History],
                 OutboundRequest::Order(_) => &[RithmicPlant::Order],
                 OutboundRequest::Pnl(_) => &[RithmicPlant::Pnl],
+                OutboundRequest::Repository(_) => &[RithmicPlant::Repository],
             };
             assert_eq!(permitted, expected, "{request:?}");
         }

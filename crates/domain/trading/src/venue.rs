@@ -279,6 +279,29 @@ impl VenueRequest {
     }
 }
 
+/// Live display metadata reported by a broker venue for one connected account.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BrokerAccountMetadata {
+    /// Broker system name (for example, `Rithmic Paper Trading`).
+    pub system_name: Option<String>,
+    /// Properly spaced human account name, if distinct from the account ID.
+    pub account_name: Option<String>,
+    /// Clearing firm / FCM identifier reported by the broker.
+    pub fcm_id: Option<String>,
+}
+
+/// Real plant-level health reported by the broker venue relay (`ORDER_PLANT` + `PNL_PLANT`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum BrokerVenueStatus {
+    #[default]
+    Idle,
+    Connecting,
+    Connected,
+    Offline {
+        reason: String,
+    },
+}
+
 /// A broker account the relay's connection can trade, as the broker describes it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ObservedAccount {
@@ -287,6 +310,9 @@ pub struct ObservedAccount {
     /// The account currency, in which the broker reports balances and open P&L.
     pub currency: String,
     pub currency_scale: u8,
+    pub system_name: Option<String>,
+    pub account_name: Option<String>,
+    pub fcm_id: Option<String>,
 }
 
 const fn positive(quantity: FixedPoint) -> Result<(), TradingValidationError> {
@@ -442,6 +468,13 @@ pub enum VenueUpdate {
     Balance {
         balance: FixedPoint,
     },
+    /// Broker-reported daily P&L for the account's current session.
+    DayPnl {
+        day_pnl: FixedPoint,
+    },
+    /// Relay-level broker plant health (`ORDER_PLANT` + `PNL_PLANT`), accepted
+    /// regardless of whether a venue session generation is currently attached.
+    SessionStatus(BrokerVenueStatus),
     Snapshot(VenueSnapshot),
     /// A request that did not complete. A refused order command is reported as
     /// [`VenueUpdate::Refused`]; every other failure is reported here.

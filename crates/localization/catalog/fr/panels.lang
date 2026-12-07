@@ -731,3 +731,6 @@ notifications_triggered_empty = Aucune alerte déclenchée
 notifications_running_empty = Aucune alerte en cours
 notifications_triggered_at = Déclenchée {time}
 notifications_last_triggered = Dernier déclenchement {time}
+
+order_book_refresh_rate = Fréquence de rafraîchissement
+order_book_reset_trades = Réinitialiser les transactions récentes

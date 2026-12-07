@@ -721,3 +721,6 @@ notifications_triggered_empty = 발동된 알림이 없습니다
 notifications_running_empty = 실행 중인 알림이 없습니다
 notifications_triggered_at = {time}에 발동
 notifications_last_triggered = 마지막 발동 {time}
+
+order_book_refresh_rate = 새로고침 주기
+order_book_reset_trades = 최근 체결 초기화

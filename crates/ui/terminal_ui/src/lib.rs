@@ -18,7 +18,7 @@ pub use order_book::{OrderBookSelection, project_order_book};
 pub use order_book_view::{
     OrderBookColumn, OrderBookColumnVisibility, OrderBookConnectionState, OrderBookHighlights,
     OrderBookLevelClick, OrderBookLevelDrop, OrderBookLevelSide, OrderBookPositionMarker,
-    OrderBookRenderMetrics, OrderBookWorkingOrder, ReadOnlyOrderBookView,
+    OrderBookRefreshCadence, OrderBookRenderMetrics, OrderBookWorkingOrder, ReadOnlyOrderBookView,
 };
 
 /// A bounded queue that prevents background producers from growing UI work.

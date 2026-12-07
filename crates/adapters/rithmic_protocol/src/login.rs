@@ -6,18 +6,19 @@
 
 use crate::{
     MAXIMUM_RITHMIC_SYSTEM_NAME_BYTES, RITHMIC_APPLICATION_NAME, RITHMIC_LOGIN_VAULT_KEY,
-    RITHMIC_VAULT_SERVICE, RithmicApplication, RithmicCredentialBytes, RithmicCredentialError,
-    RithmicCredentials, RithmicGateway, RithmicLoginRevision, RithmicSession, RithmicSessionError,
-    RithmicSessionLimits,
+    RITHMIC_VAULT_SERVICE, RithmicAgreementDocument, RithmicApplication, RithmicCredentialBytes,
+    RithmicCredentialError, RithmicCredentials, RithmicGateway, RithmicLoginRevision,
+    RithmicRepositoryConnection, RithmicSession, RithmicSessionError, RithmicSessionLimits,
 };
 use aeris_observability::diagnostic;
 use aeris_platform_runtime::{CredentialVault, NativeCredentialVault};
 use aeris_provider_spi::{
-    LoginField, LoginFieldKind, LoginFieldValue, LoginSchema, ProviderAuthAdapter,
-    ProviderAuthError, ProviderLoginServer, SavedProviderLogin,
+    LoginField, LoginFieldKind, LoginFieldValue, LoginSchema, MarketDataUsageCapacity,
+    PendingAgreement, ProviderAuthAdapter, ProviderAuthError, ProviderLoginServer,
+    SavedProviderLogin,
 };
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use zeroize::Zeroizing;
@@ -49,6 +50,10 @@ pub const LOGIN_SCHEMA: LoginSchema = LoginSchema {
         },
     ],
     discover_servers: true,
+    default_system: Some("Rithmic Paper Trading"),
+    helper_hint: Some(
+        "Tip: Most futures prop firms (Bulenox, Apex, etc.) use Rithmic Paper Trading with Chicago (core)—not a firm-specific system name. First-time logins must accept Rithmic & CME agreements first.",
+    ),
 };
 
 /// One Rithmic server (R | Protocol connect point) a login can sign in through.
@@ -92,6 +97,9 @@ pub struct RithmicLogin {
     pub revision: RithmicLoginRevision,
     discovering: AtomicBool,
     signing_in: AtomicBool,
+    /// Ephemeral verified credentials held only while the user reviews and
+    /// accepts pending Repository-plant agreements during sign-in.
+    pending_agreement_credentials: Mutex<Option<RithmicCredentialBytes>>,
 }
 
 impl RithmicLogin {
@@ -101,7 +109,48 @@ impl RithmicLogin {
             revision,
             discovering: AtomicBool::new(false),
             signing_in: AtomicBool::new(false),
+            pending_agreement_credentials: Mutex::new(None),
         }
+    }
+
+    fn clear_pending_credentials(&self) {
+        *self
+            .pending_agreement_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn store_pending_credentials(&self, credentials: RithmicCredentialBytes) {
+        *self
+            .pending_agreement_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(credentials);
+    }
+
+    fn load_agreement_credentials(
+        &self,
+        vault: &impl CredentialVault,
+    ) -> Result<(RithmicCredentialBytes, bool), ProviderAuthError> {
+        let pending = self
+            .pending_agreement_credentials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|bytes| RithmicCredentialBytes::try_copy_from_vault(bytes.as_bytes()).ok());
+        if let Some(credentials) = pending {
+            return Ok((credentials, true));
+        }
+        let Some(stored) = vault.load(RITHMIC_LOGIN_VAULT_KEY).map_err(|_| {
+            ProviderAuthError::VaultUnavailable("Saved Rithmic login could not be loaded")
+        })?
+        else {
+            return Err(ProviderAuthError::NoSavedCredentials);
+        };
+        let stored = Zeroizing::new(stored);
+        let copied = RithmicCredentialBytes::try_copy_from_vault(&stored).map_err(|_| {
+            ProviderAuthError::VaultUnavailable("Saved Rithmic login is unreadable; save it again")
+        })?;
+        Ok((copied, false))
     }
 
     fn discover_rithmic_systems(
@@ -154,9 +203,7 @@ impl ProviderAuthAdapter for RithmicLogin {
         self.signing_in
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| ProviderAuthError::InProgress("A Rithmic sign-in is already running"))?;
-        let result = native_vault().and_then(|vault| {
-            sign_in_with_vault(fields, &vault, |credentials| sign_in(credentials, stop))
-        });
+        let result = self.sign_in_inner(fields, stop);
         self.signing_in.store(false, Ordering::Release);
         result?;
         self.revision.advance();
@@ -164,7 +211,154 @@ impl ProviderAuthAdapter for RithmicLogin {
     }
 
     fn forget_login(&self) -> Result<(), ProviderAuthError> {
+        self.clear_pending_credentials();
         forget_with_vault(&native_vault()?)?;
+        self.revision.advance();
+        Ok(())
+    }
+
+    fn pending_agreements(
+        &self,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
+        self.signing_in
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| ProviderAuthError::InProgress("A Rithmic sign-in is already running"))?;
+        let result = self.pending_agreements_inner(stop);
+        self.signing_in.store(false, Ordering::Release);
+        result
+    }
+
+    fn accept_agreement(
+        &self,
+        agreement_id: &str,
+        usage_capacity: Option<MarketDataUsageCapacity>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
+        if agreement_id.trim().is_empty() {
+            return Err(ProviderAuthError::InvalidFields(
+                "Agreement identifier is required",
+            ));
+        }
+        self.signing_in
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| ProviderAuthError::InProgress("A Rithmic sign-in is already running"))?;
+        let result = self.accept_agreement_inner(agreement_id, usage_capacity, stop);
+        self.signing_in.store(false, Ordering::Release);
+        result
+    }
+
+    fn cancel_pending_agreements(&self) {
+        self.clear_pending_credentials();
+    }
+
+    fn detected_feed_level(&self) -> Option<aeris_provider_spi::ProviderFeedLevel> {
+        self.revision.detected_feed_level()
+    }
+}
+
+impl RithmicLogin {
+    fn sign_in_inner(
+        &self,
+        fields: &[LoginFieldValue<'_>],
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), ProviderAuthError> {
+        let vault = native_vault()?;
+        let credentials = credentials_from_fields(fields)?;
+        let encoded = RithmicCredentialBytes::try_encode(credentials).map_err(login_field_error)?;
+        match fetch_pending_agreements(credentials, Arc::clone(&stop)) {
+            Ok(agreements) if !agreements.is_empty() => {
+                self.store_pending_credentials(encoded);
+                return Err(ProviderAuthError::AgreementRequired(agreements));
+            }
+            Ok(_) => {
+                self.clear_pending_credentials();
+            }
+            Err(
+                error @ (RithmicSessionError::LoginRejected
+                | RithmicSessionError::RequestRejected
+                | RithmicSessionError::RequestNotPermitted),
+            ) => {
+                diagnostic!(
+                    "Aeris Rithmic repository agreement check was not accepted ({error}); continuing to ticker sign-in"
+                );
+            }
+            Err(error) => {
+                return Err(ProviderAuthError::Rejected(sign_in_error(
+                    error,
+                    credentials,
+                )));
+            }
+        }
+        sign_in_with_vault(fields, &vault, |credentials| sign_in(credentials, stop))
+    }
+
+    fn pending_agreements_inner(
+        &self,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
+        let vault = native_vault()?;
+        let (encoded, from_pending) = self.load_agreement_credentials(&vault)?;
+        let credentials = encoded.credentials().map_err(|_| {
+            ProviderAuthError::VaultUnavailable("Saved Rithmic login is unreadable; save it again")
+        })?;
+        let agreements = fetch_pending_agreements(credentials, Arc::clone(&stop)).map_err(|error| {
+            ProviderAuthError::Rejected(agreement_check_error(error, credentials))
+        })?;
+        if agreements.is_empty() && from_pending {
+            self.finalize_pending_sign_in(&vault, &encoded, stop)?;
+        }
+        Ok(agreements)
+    }
+
+    fn accept_agreement_inner(
+        &self,
+        agreement_id: &str,
+        usage_capacity: Option<MarketDataUsageCapacity>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
+        let vault = native_vault()?;
+        let (encoded, from_pending) = self.load_agreement_credentials(&vault)?;
+        let credentials = encoded.credentials().map_err(|_| {
+            ProviderAuthError::VaultUnavailable("Saved Rithmic login is unreadable; save it again")
+        })?;
+        let remaining = accept_on_repository_plant(
+            credentials,
+            agreement_id,
+            usage_capacity,
+            Arc::clone(&stop),
+        )?;
+        if remaining.is_empty() {
+            if from_pending {
+                self.finalize_pending_sign_in(&vault, &encoded, stop)?;
+            } else {
+                // Reconnect active market and broker plants so newly unlocked
+                // exchange entitlements take effect immediately.
+                self.revision.advance();
+            }
+        }
+        Ok(remaining)
+    }
+
+    fn finalize_pending_sign_in(
+        &self,
+        vault: &impl CredentialVault,
+        encoded: &RithmicCredentialBytes,
+        stop: Arc<AtomicBool>,
+    ) -> Result<(), ProviderAuthError> {
+        let credentials = encoded.credentials().map_err(|_| {
+            ProviderAuthError::VaultUnavailable("Saved Rithmic login is unreadable; save it again")
+        })?;
+        sign_in(credentials, stop)
+            .map_err(|error| ProviderAuthError::Rejected(sign_in_error(error, credentials)))?;
+        vault
+            .store(RITHMIC_LOGIN_VAULT_KEY, encoded.as_bytes())
+            .map_err(|_| {
+                ProviderAuthError::VaultUnavailable(
+                    "Rithmic login could not be saved to protected storage",
+                )
+            })?;
+        self.clear_pending_credentials();
         self.revision.advance();
         Ok(())
     }
@@ -283,6 +477,141 @@ fn sign_in(
         diagnostic!("Aeris Rithmic sign-in check did not log out cleanly: {error}");
     }
     Ok(())
+}
+
+fn open_repository_connection(
+    credentials: RithmicCredentials<'_>,
+    stop: Arc<AtomicBool>,
+) -> Result<RithmicRepositoryConnection, RithmicSessionError> {
+    RithmicSession::discover_and_login_repository(
+        credentials,
+        RithmicApplication {
+            name: RITHMIC_APPLICATION_NAME,
+            version: env!("CARGO_PKG_VERSION"),
+        },
+        RithmicSessionLimits::default(),
+        Some(stop),
+    )
+}
+
+fn close_repository_connection(connection: RithmicRepositoryConnection) {
+    if let Err(error) = connection.close() {
+        diagnostic!("Aeris Rithmic repository session did not log out cleanly: {error}");
+    }
+}
+
+fn load_documents_on_repository(
+    connection: &mut RithmicRepositoryConnection,
+) -> Result<Vec<RithmicAgreementDocument>, RithmicSessionError> {
+    let summaries = connection.list_unaccepted_agreements()?;
+    let mut documents = Vec::with_capacity(summaries.len());
+    for summary in &summaries {
+        documents.push(connection.show_agreement(summary)?);
+    }
+    Ok(documents)
+}
+
+fn fetch_pending_agreements(
+    credentials: RithmicCredentials<'_>,
+    stop: Arc<AtomicBool>,
+) -> Result<Vec<PendingAgreement>, RithmicSessionError> {
+    let mut connection = open_repository_connection(credentials, stop)?;
+    let documents = load_documents_on_repository(&mut connection);
+    close_repository_connection(connection);
+    Ok(documents?
+        .into_iter()
+        .map(RithmicAgreementDocument::into_pending_agreement)
+        .collect())
+}
+
+fn accept_on_repository_plant(
+    credentials: RithmicCredentials<'_>,
+    agreement_id: &str,
+    usage_capacity: Option<MarketDataUsageCapacity>,
+    stop: Arc<AtomicBool>,
+) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
+    let mut connection = open_repository_connection(credentials, stop).map_err(|error| {
+        ProviderAuthError::Rejected(agreement_check_error(error, credentials))
+    })?;
+    let outcome = (|| -> Result<Vec<PendingAgreement>, ProviderAuthError> {
+        let summaries = connection
+            .list_unaccepted_agreements()
+            .map_err(|error| ProviderAuthError::Rejected(agreement_check_error(error, credentials)))?;
+        if let Some(summary) = summaries
+            .iter()
+            .find(|item| item.agreement_id == agreement_id)
+        {
+            let document = connection
+                .show_agreement(summary)
+                .map_err(|error| {
+                    ProviderAuthError::Rejected(agreement_check_error(error, credentials))
+                })?;
+            if document.requires_usage_capacity && usage_capacity.is_none() {
+                return Err(ProviderAuthError::InvalidFields(
+                    "Choose Non-Professional or Professional market data status before accepting",
+                ));
+            }
+            submit_agreement_acceptance(&mut connection, &document, usage_capacity).map_err(
+                |error| ProviderAuthError::Rejected(agreement_check_error(error, credentials)),
+            )?;
+        }
+        let remaining = load_documents_on_repository(&mut connection).map_err(|error| {
+            ProviderAuthError::Rejected(agreement_check_error(error, credentials))
+        })?;
+        Ok(remaining
+            .into_iter()
+            .map(RithmicAgreementDocument::into_pending_agreement)
+            .collect())
+    })();
+    close_repository_connection(connection);
+    outcome
+}
+
+fn submit_agreement_acceptance(
+    connection: &mut RithmicRepositoryConnection,
+    document: &RithmicAgreementDocument,
+    usage_capacity: Option<MarketDataUsageCapacity>,
+) -> Result<(), RithmicSessionError> {
+    match connection.accept_agreement(&document.id, usage_capacity) {
+        Ok(()) => {
+            if document.is_self_certification
+                && let Some(capacity) = usage_capacity
+                && let Err(error) =
+                    connection.set_market_data_self_cert_status(&document.id, capacity)
+            {
+                diagnostic!(
+                    "Aeris Rithmic self-certification follow-up after accept_agreement returned {error}"
+                );
+            }
+            Ok(())
+        }
+        Err(RithmicSessionError::RequestRejected)
+            if document.is_self_certification && usage_capacity.is_some() =>
+        {
+            if let Some(capacity) = usage_capacity {
+                connection.set_market_data_self_cert_status(&document.id, capacity)
+            } else {
+                Err(RithmicSessionError::RequestRejected)
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn agreement_check_error(error: RithmicSessionError, credentials: RithmicCredentials<'_>) -> String {
+    let system = credentials.system_name;
+    match error {
+        RithmicSessionError::RequestRejected | RithmicSessionError::RequestNotPermitted => format!(
+            "Rithmic did not permit agreement lookup on {system}. You can review agreements in R|Trader Web."
+        ),
+        RithmicSessionError::LoginRejected => format!(
+            "Rithmic refused repository-plant access for {system}. You can review agreements in R|Trader Web."
+        ),
+        RithmicSessionError::Deadline | RithmicSessionError::Transport => {
+            "Rithmic stopped answering while checking agreements. Try again.".to_string()
+        }
+        other => format!("Could not check Rithmic agreements: {other}."),
+    }
 }
 
 fn sign_in_error(error: RithmicSessionError, credentials: RithmicCredentials<'_>) -> String {

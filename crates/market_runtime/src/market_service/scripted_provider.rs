@@ -11,8 +11,8 @@ use super::{
     provider_session::{ProviderEventSink, ProviderSession, ProviderSessionError, try_control},
     thread, validate_provider_instrument,
 };
-use aeris_market_data::{EventMetadata, QualifiedTimestamp, QuoteLevel};
 use crate::engine::MarketStream;
+use aeris_market_data::{EventMetadata, QualifiedTimestamp, QuoteLevel};
 
 const SCRIPTED_CONTROL_CAPACITY: usize = 4;
 

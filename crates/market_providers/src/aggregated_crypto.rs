@@ -36,9 +36,7 @@ use aeris_crypto_common::{
 use aeris_hyperliquid_market_adapter::{
     HyperliquidHttpClient, HyperliquidHttpConfig, HyperliquidMarketKind,
 };
-use aeris_market_data::{
-    BarPeriod, EventMetadata, MarketBar, MarketTrade, QualifiedTimestamp,
-};
+use aeris_market_data::{BarPeriod, EventMetadata, MarketBar, MarketTrade, QualifiedTimestamp};
 use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
 };
@@ -80,7 +78,7 @@ const PROVIDER_WORKER_NAME: &str = "aeris-crypto-agg-provider";
 const CANDLE_PUBLISH_INTERVAL: Duration = Duration::from_millis(33);
 const MAX_GAP_FILL_BARS: usize = 10;
 const INITIAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
-const VENUE_STALE_TIMEOUT: Duration = Duration::from_secs(15);
+const VENUE_STALE_TIMEOUT: Duration = Duration::from_secs(30);
 const AGGREGATOR_POLL_TIMEOUT: Duration = Duration::from_millis(8);
 const ONE_FIXED: i64 = 100_000_000;
 /// Maximum aggregated book levels published per side. Keeps the combined outer price span
@@ -1857,8 +1855,11 @@ fn run_realtime(
             return;
         }
 
-        let (mut pool, ingress_rx) =
-            VenuePool::new(Arc::clone(stop), Arc::clone(shared_liquidations), generation);
+        let (mut pool, ingress_rx) = VenuePool::new(
+            Arc::clone(stop),
+            Arc::clone(shared_liquidations),
+            generation,
+        );
         let mut states: BTreeMap<String, AggregatedInstrumentState> = BTreeMap::new();
         let mut by_symbol_id: BTreeMap<AggSymbolId, String> = BTreeMap::new();
         let mut next_symbol_id: u32 = 1;

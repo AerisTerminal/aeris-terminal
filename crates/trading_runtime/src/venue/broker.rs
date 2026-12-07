@@ -100,9 +100,23 @@ impl TradingCore {
             if known.environment != observed.environment {
                 return Err("a broker account changed environment".into());
             }
-            let newly_connected = self.connected_broker_accounts.insert(account_id);
+            let newly_connected = self.connected_broker_accounts.insert(account_id.clone());
+            let metadata = aeris_trading::venue::BrokerAccountMetadata {
+                system_name: observed.system_name.clone(),
+                account_name: observed.account_name.clone(),
+                fcm_id: observed.fcm_id.clone(),
+            };
+            let metadata_changed = self
+                .broker_account_metadata
+                .insert(account_id, metadata)
+                .as_ref()
+                != Some(&aeris_trading::venue::BrokerAccountMetadata {
+                    system_name: observed.system_name.clone(),
+                    account_name: observed.account_name.clone(),
+                    fcm_id: observed.fcm_id.clone(),
+                });
             if known.display_name == observed.display_name {
-                return if newly_connected {
+                return if newly_connected || metadata_changed {
                     self.bump_revision()
                 } else {
                     Ok(())
@@ -127,6 +141,14 @@ impl TradingCore {
         };
         let reconcile = self.reconcile_request(&account);
         self.connected_broker_accounts.insert(account.id.clone());
+        self.broker_account_metadata.insert(
+            account.id.clone(),
+            aeris_trading::venue::BrokerAccountMetadata {
+                system_name: observed.system_name.clone(),
+                account_name: observed.account_name.clone(),
+                fcm_id: observed.fcm_id.clone(),
+            },
+        );
         self.register_account(account)?;
         match reconcile {
             Some(request) if self.broker_venues.is_default_broker_attached() => {
@@ -618,6 +640,33 @@ impl TradingCore {
     }
 
     pub(crate) fn apply_venue_event(&mut self, event: &VenueEvent) -> Result<(), String> {
+        if let VenueUpdate::SessionStatus(status) = &event.update {
+            let disconnecting = matches!(
+                status,
+                aeris_trading::venue::BrokerVenueStatus::Idle
+                    | aeris_trading::venue::BrokerVenueStatus::Offline { .. }
+            );
+            let mut changed = self.broker_venue_status != *status;
+            self.broker_venue_status = status.clone();
+            if disconnecting {
+                if !self.connected_broker_accounts.is_empty() {
+                    self.connected_broker_accounts.clear();
+                    changed = true;
+                }
+                if !self.broker_account_metadata.is_empty() {
+                    self.broker_account_metadata.clear();
+                    changed = true;
+                }
+                if !self.broker_day_pnl.is_empty() {
+                    self.broker_day_pnl.clear();
+                    changed = true;
+                }
+            }
+            if changed {
+                self.mark_working_set_dirty();
+            }
+            return Ok(());
+        }
         let generation = self.state.venue_generation;
         if event.session_generation != generation || generation == 0 {
             return Ok(());
@@ -694,6 +743,13 @@ impl TradingCore {
                 self.state.broker_balances.insert(account_id, *balance);
                 self.bump_revision()
             }
+            VenueUpdate::DayPnl { day_pnl } => {
+                if self.broker_day_pnl.insert(account_id, *day_pnl) != Some(*day_pnl) {
+                    self.mark_working_set_dirty();
+                }
+                Ok(())
+            }
+            VenueUpdate::SessionStatus(_) => Ok(()),
             VenueUpdate::Snapshot(snapshot) => {
                 self.apply_snapshot(&account_id, snapshot)?;
                 self.complete_flat_reverses(&account_id)

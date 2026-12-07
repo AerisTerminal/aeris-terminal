@@ -69,7 +69,8 @@ impl ProviderFeedLevel {
 /// Licensing artwork and About notices supplied by a provider, not inferred from its ID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProviderAttribution {
-    pub market_data_mark_key: &'static str,
+    pub market_data_logo_key: &'static str,
+    pub market_data_label: &'static str,
     pub powered_by_mark_key: &'static str,
     /// Lines may contain `{year}`, replaced with the current UTC year at display time.
     pub notices: &'static [&'static str],

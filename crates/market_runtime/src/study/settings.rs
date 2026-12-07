@@ -3,8 +3,8 @@ use super::{
     MAXIMUM_STUDY_SETTING_DECIMAL_SCALE, MAXIMUM_STUDY_SETTING_IDENTIFIER_BYTES,
     MAXIMUM_STUDY_SETTING_TEXT_BYTES, MAXIMUM_STUDY_SETTINGS, StudyMarketInput, StudyRuntimeError,
 };
-use aeris_market_data::{BarPeriod, BarSeriesKey};
 use crate::engine::StreamRequirements;
+use aeris_market_data::{BarPeriod, BarSeriesKey};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Exact 8-bit RGBA color shared across semantic study settings, outputs, and scene objects.

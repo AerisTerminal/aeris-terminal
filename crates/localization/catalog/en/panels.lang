@@ -730,3 +730,6 @@ notifications_triggered_empty = No triggered alerts
 notifications_running_empty = No running alerts
 notifications_triggered_at = Triggered {time}
 notifications_last_triggered = Last triggered {time}
+
+order_book_refresh_rate = Refresh rate
+order_book_reset_trades = Reset recent trades

@@ -684,25 +684,42 @@ impl RenderOnce for AttributionMarkImage {
     }
 }
 
-/// The bottom panel carries only the market-data mark; other marks and notices stay in About.
+/// The bottom panel carries the provider's mark paired with its market-data attribution text;
+/// additional notices stay in About.
 pub(super) fn provider_attribution(
     attribution: aeris_market_runtime::ProviderAttribution,
     theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
+    let logo = assets::ExchangeLogo::for_logo_key(attribution.market_data_logo_key);
+    let text_color = gpui_color(theme.colors.text_secondary);
     div()
         .id("provider_attribution")
         .h_full()
         .flex_none()
         .flex()
         .items_center()
+        .gap_1p5()
         .px_2()
-        .children(
-            assets::AttributionMark::for_key(attribution.market_data_mark_key).map(|mark| {
-                AttributionMarkImage {
-                    mark,
-                    mode: theme.mode,
+        .children(logo.map(|logo| {
+            if logo.is_raster() {
+                gpui::img(logo.path())
+                    .flex_none()
+                    .size(px(14.0))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element()
+            } else {
+                ColoredSvgMark {
+                    path: logo.path(),
+                    size: px(14.0),
                 }
-            }),
+                .into_any_element()
+            }
+        }))
+        .child(
+            div()
+                .text_xs()
+                .text_color(text_color)
+                .child(attribution.market_data_label),
         )
 }
 
@@ -1278,10 +1295,29 @@ pub(super) fn exchange_mark(
     colors: &aeris_design_system::ThemeColors,
 ) -> Div {
     let glyph_size = if bordered { size - px(4.0) } else { size };
-    mark_tile(size, bordered, colors).child(ColoredSvgMark {
-        path: logo.path(),
-        size: glyph_size,
-    })
+    if logo.is_raster() {
+        div()
+            .size(size)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(bordered, |mark| {
+                mark.rounded(px(4.0))
+                    .border_1()
+                    .border_color(gpui_color(colors.border_primary))
+            })
+            .child(
+                gpui::img(logo.path())
+                    .size(glyph_size)
+                    .object_fit(ObjectFit::Contain),
+            )
+    } else {
+        mark_tile(size, bordered, colors).child(ColoredSvgMark {
+            path: logo.path(),
+            size: glyph_size,
+        })
+    }
 }
 
 /// Round tile shared by every provider and exchange mark, so the all-providers mark occupies
@@ -1822,8 +1858,10 @@ mod tests {
                 attribution_for_session(presentations, ProviderId(attributed.id), state).unwrap();
             assert_eq!(attribution.notices.len(), 3);
             assert!(
-                super::assets::AttributionMark::for_key(attribution.market_data_mark_key).is_some()
+                super::assets::ExchangeLogo::for_logo_key(attribution.market_data_logo_key)
+                    .is_some()
             );
+            assert!(!attribution.market_data_label.is_empty());
             assert!(
                 super::assets::AttributionMark::for_key(attribution.powered_by_mark_key).is_some()
             );
@@ -1852,7 +1890,8 @@ mod tests {
             .is_none()
         );
         let fixture_attribution = aeris_market_runtime::ProviderAttribution {
-            market_data_mark_key: "fixture_mark",
+            market_data_logo_key: "fixture_logo",
+            market_data_label: "Market Data by Fixture",
             powered_by_mark_key: "fixture_powered",
             notices: &["Fixture copyright © {year}"],
             powered_by_notice: "Fixture notice",
@@ -1869,25 +1908,32 @@ mod tests {
             ),
             Some(fixture_attribution)
         );
+        let logo = super::assets::ExchangeLogo::for_logo_key(
+            attributed.attribution.unwrap().market_data_logo_key,
+        )
+        .unwrap();
+        assert!(
+            gpui::AssetSource::load(&super::assets::AerisAssets, &logo.path())
+                .unwrap()
+                .is_some()
+        );
         for mode in [
             aeris_design_system::ThemeMode::Light,
             aeris_design_system::ThemeMode::Dark,
         ] {
-            for key in [
-                attributed.attribution.unwrap().market_data_mark_key,
+            let mark = super::assets::AttributionMark::for_key(
                 attributed.attribution.unwrap().powered_by_mark_key,
-            ] {
-                let mark = super::assets::AttributionMark::for_key(key).unwrap();
-                for density in super::assets::MarkDensity::ALL {
-                    assert!(
-                        gpui::AssetSource::load(
-                            &super::assets::AerisAssets,
-                            &mark.path(mode, density)
-                        )
-                        .unwrap()
-                        .is_some()
-                    );
-                }
+            )
+            .unwrap();
+            for density in super::assets::MarkDensity::ALL {
+                assert!(
+                    gpui::AssetSource::load(
+                        &super::assets::AerisAssets,
+                        &mark.path(mode, density)
+                    )
+                    .unwrap()
+                    .is_some()
+                );
             }
         }
     }

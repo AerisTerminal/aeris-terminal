@@ -19,7 +19,7 @@ use crate::{
 };
 use aeris_observability::diagnostic;
 use aeris_platform_runtime::{CredentialVault, NativeCredentialVault};
-use aeris_trading::venue::BrokerVenueLink;
+use aeris_trading::venue::{BrokerVenueLink, BrokerVenueStatus, VenueEvent, VenueUpdate};
 use session::SessionEnd;
 use std::{
     sync::{
@@ -123,29 +123,56 @@ pub fn run(mut link: BrokerVenueLink, shutdown: &Arc<AtomicBool>, login: &Rithmi
         let revision = login.current();
         let login_changed = || login.current() != revision;
         let started = clock.monotonic();
-        match session::run(&mut link, shutdown, clock, &login_changed) {
-            SessionEnd::Shutdown => return,
-            SessionEnd::Idle(reason) => {
+        match session::run(&mut link, shutdown, clock, login, &login_changed) {
+            SessionEnd::Shutdown => {
+                report_status(&link, clock, BrokerVenueStatus::Idle);
+                return;
+            }
+            SessionEnd::NoLogin(reason) => {
                 if reported_idle.as_deref() != Some(reason.as_str()) {
                     diagnostic!("Aeris broker venue is idle: {reason}");
                     reported_idle = Some(reason);
                 }
+                report_status(&link, clock, BrokerVenueStatus::Idle);
+                backoff.reset();
+                wait(shutdown, clock, None, &login_changed);
+            }
+            SessionEnd::Idle(reason) => {
+                if reported_idle.as_deref() != Some(reason.as_str()) {
+                    diagnostic!("Aeris broker venue is idle: {reason}");
+                    reported_idle = Some(reason.clone());
+                }
+                report_status(&link, clock, BrokerVenueStatus::Offline { reason });
                 backoff.reset();
                 wait(shutdown, clock, None, &login_changed);
             }
             SessionEnd::LoginChanged => {
                 reported_idle = None;
+                report_status(&link, clock, BrokerVenueStatus::Connecting);
                 backoff.reset();
                 wait(shutdown, clock, Some(MINIMUM_REPLACEMENT_DELAY), &|| false);
             }
             SessionEnd::Lost(reason) => {
                 reported_idle = None;
                 diagnostic!("Aeris broker venue lost its Rithmic session: {reason}");
+                report_status(&link, clock, BrokerVenueStatus::Offline { reason });
                 backoff.healthy_for(started, clock);
                 let delay = backoff.transient_delay().max(MINIMUM_REPLACEMENT_DELAY);
                 wait(shutdown, clock, Some(delay), &login_changed);
             }
         }
+    }
+}
+
+pub(super) fn report_status(link: &BrokerVenueLink, clock: VenueClock, status: BrokerVenueStatus) {
+    let observed_unix_nanos = clock.wall_nanos().unwrap_or(0);
+    if let Err(error) = (link.events)(VenueEvent {
+        session_generation: 0,
+        broker_account: String::new(),
+        update: VenueUpdate::SessionStatus(status),
+        observed_unix_nanos,
+    }) {
+        diagnostic!("Aeris broker venue could not report status: {error}");
     }
 }
 

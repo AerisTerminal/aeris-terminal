@@ -760,11 +760,12 @@ impl Session<'_> {
             return Ok(Dispatch::Busy);
         }
         let Some(account) = find(&self.accounts, broker_account) else {
-            self.refuse(
-                broker_account,
-                VenueOperation::Reconcile,
-                NOT_CONNECTED.into(),
-            )?;
+            // Persisted broker accounts from an earlier login are not part of
+            // this session; ignore their startup reconcile quietly instead of
+            // emitting a spurious failure notice.
+            diagnostic!(
+                "Aeris broker venue skipped reconcile for persisted account not in active login"
+            );
             return Ok(Dispatch::Done);
         };
         let deadline = self.context.clock.monotonic() + RECONCILE_TIMEOUT;

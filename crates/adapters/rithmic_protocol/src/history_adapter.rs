@@ -22,6 +22,7 @@ use std::{
     error::Error,
     fmt,
     num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -327,6 +328,22 @@ impl RithmicHistorySessionTransport {
         })
     }
 
+    pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.connection.set_stop(stop);
+    }
+
+    pub(crate) const fn heartbeat_interval(&self) -> Duration {
+        self.connection.heartbeat_interval()
+    }
+
+    /// Sends a protocol heartbeat to keep a warm history-plant session alive
+    /// between consecutive chart or footprint requests.
+    pub(crate) fn send_heartbeat(&mut self) -> Result<(), RithmicHistoryAdapterError> {
+        self.connection
+            .send_heartbeat()
+            .map_err(RithmicHistoryAdapterError::Session)
+    }
+
     /// Logs out and closes the authenticated history session within its native deadline.
     ///
     /// # Errors
@@ -376,9 +393,12 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
             }
         }
         .map_err(RithmicHistoryAdapterError::Session)?;
+        let req_sent = Instant::now();
+        let mut first_frame_ms: Option<u128> = None;
+        let mut last_frame_ms: u128 = 0;
         let mut collector = HistoryCollector::try_new(request)
             .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
-        let deadline = Instant::now() + self.replay_timeout;
+        let deadline = req_sent + self.replay_timeout;
         let mut control_messages = 0_usize;
         loop {
             match self
@@ -386,17 +406,41 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
                 .read_next_until(deadline)
                 .map_err(RithmicHistoryAdapterError::Session)?
             {
-                RithmicSessionMessage::History(message) => match collector.accept(message) {
-                    Ok(CollectionProgress::Pending) => {}
-                    Ok(CollectionProgress::Complete(history)) => return Ok(history),
-                    Ok(CollectionProgress::Unhandled(_)) => {
-                        return Err(RithmicHistoryAdapterError::MalformedHistory);
+                RithmicSessionMessage::History(message) => {
+                    let elapsed_ms = req_sent.elapsed().as_millis();
+                    if first_frame_ms.is_none() {
+                        first_frame_ms = Some(elapsed_ms);
                     }
-                    Err(CollectorError::Rejected) => {
-                        return Err(RithmicHistoryAdapterError::Rejected);
+                    match collector.accept(message) {
+                        Ok(CollectionProgress::Pending) => {
+                            last_frame_ms = elapsed_ms;
+                        }
+                        Ok(CollectionProgress::Complete(history)) => {
+                            let bar_count = match &history.bars {
+                                HistoryBars::Time(bars) => bars.len(),
+                                HistoryBars::Tick(bars) => bars.len(),
+                            };
+                            aeris_observability::diagnostic!(
+                                "Aeris Rithmic history replay {}:{} {:?} bars={} history_first_frame_ms={} history_last_frame_ms={} history_resolved_ms={}",
+                                history.request.exchange,
+                                history.request.symbol,
+                                history.request.series,
+                                bar_count,
+                                first_frame_ms.unwrap_or(elapsed_ms),
+                                last_frame_ms,
+                                elapsed_ms
+                            );
+                            return Ok(history);
+                        }
+                        Ok(CollectionProgress::Unhandled(_)) => {
+                            return Err(RithmicHistoryAdapterError::MalformedHistory);
+                        }
+                        Err(CollectorError::Rejected) => {
+                            return Err(RithmicHistoryAdapterError::Rejected);
+                        }
+                        Err(error) => return Err(RithmicHistoryAdapterError::Collection(error)),
                     }
-                    Err(error) => return Err(RithmicHistoryAdapterError::Collection(error)),
-                },
+                }
                 RithmicSessionMessage::Control(DecodedControlMessage::ForcedLogout) => {
                     return Err(RithmicHistoryAdapterError::ForcedLogout);
                 }
@@ -752,6 +796,162 @@ pub fn collect_rithmic_trade_history<T: RithmicHistoryTransport>(
         finish_seconds,
         maximum_trades,
     )
+}
+
+/// Collects 1-tick historical footprint trades with aggressor side (`bid_volume`
+/// vs. `ask_volume`) across `[start_seconds, end_seconds]`, paginating past
+/// Rithmic's 10,000-bar truncation limit in bounded chunks.
+///
+/// # Errors
+/// Returns an error for invalid ranges, transport failures, or malformed tick bars.
+pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
+    transport: &mut T,
+    instrument: &RithmicProviderInstrument,
+    start_seconds: i32,
+    end_seconds: i32,
+    maximum_ticks: usize,
+    stop: &Arc<AtomicBool>,
+) -> Result<Vec<crate::tick_cache::CachedTick>, RithmicHistoryAdapterError> {
+    use crate::tick_cache::CachedTick;
+    use aeris_market_data::AggressorSide;
+    use std::collections::HashSet;
+    use std::sync::atomic::Ordering;
+
+    const MAX_CHUNKS: usize = 8;
+    const TRUNCATION_THRESHOLD: usize = 9_500;
+
+    if start_seconds < 0 || start_seconds >= end_seconds || maximum_ticks == 0 {
+        return Err(RithmicHistoryAdapterError::InvalidRequest);
+    }
+    let cap = maximum_ticks.min(crate::tick_cache::MAXIMUM_CACHED_TICKS_PER_SYMBOL);
+    let mut collected = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor_start = start_seconds;
+    let mut chunks = 0_usize;
+    let mut truncated = false;
+
+    while cursor_start < end_seconds && collected.len() < cap && chunks < MAX_CHUNKS {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        chunks += 1;
+        let remaining = cap - collected.len();
+        let page_cap = remaining.min(MAXIMUM_REPLAY_BARS);
+        let request = HistoryCollectionRequest {
+            symbol: instrument.descriptor.provider_symbol.clone(),
+            exchange: instrument.descriptor.venue_id.clone(),
+            series: HistorySeries::Tick { trades_per_bar: 1 },
+            start_seconds: cursor_start,
+            finish_seconds: end_seconds,
+            maximum_bars: NonZeroUsize::new(page_cap).unwrap_or(NonZeroUsize::MIN),
+        };
+        let history = transport.collect_history(request)?;
+        let HistoryBars::Tick(bars) = history.bars else {
+            return Err(RithmicHistoryAdapterError::MalformedHistory);
+        };
+        let returned_bars = bars.len();
+        if returned_bars == 0 {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic footprint tick replay chunk {chunks} returned 0 bars for {}:{} range={}..={}",
+                instrument.descriptor.venue_id,
+                instrument.descriptor.provider_symbol,
+                cursor_start,
+                end_seconds
+            );
+            break;
+        }
+        let mut last_bar_seconds = cursor_start;
+        for bar in &bars {
+            let Some(last_key) = bar.keys.last() else {
+                continue;
+            };
+            if last_key.seconds < 0 || !(0..1_000_000).contains(&last_key.microseconds) {
+                continue;
+            }
+            last_bar_seconds = last_bar_seconds.max(last_key.seconds);
+            let Some(exchange_unix_nanos) = i64::from(last_key.seconds)
+                .checked_mul(NANOS_PER_SECOND_I64)
+                .and_then(|s| s.checked_add(i64::from(last_key.microseconds) * 1_000))
+            else {
+                continue;
+            };
+            let Ok(price) = fixed_price(bar.ohlc.close, instrument.descriptor.price_scale) else {
+                continue;
+            };
+            let bid_vol = bar.bid_volume.unwrap_or(0);
+            let ask_vol = bar.ask_volume.unwrap_or(0);
+            let total_vol = bar.volume.unwrap_or(bid_vol.saturating_add(ask_vol));
+            if total_vol == 0 {
+                continue;
+            }
+            let mut push_tick = |raw_qty: u64, aggressor: AggressorSide| {
+                if raw_qty == 0 || collected.len() >= cap {
+                    return;
+                }
+                if let Ok(quantity) = fixed_volume(raw_qty, instrument.descriptor.quantity_scale)
+                    && quantity > 0
+                {
+                    let key = (exchange_unix_nanos, price, quantity, aggressor as u8);
+                    if seen.insert(key) {
+                        collected.push(CachedTick {
+                            exchange_unix_nanos,
+                            price,
+                            quantity,
+                            aggressor,
+                        });
+                    }
+                }
+            };
+            if ask_vol > 0 && bid_vol > 0 {
+                push_tick(ask_vol, AggressorSide::Buy);
+                push_tick(bid_vol, AggressorSide::Sell);
+            } else if ask_vol > 0 {
+                push_tick(total_vol, AggressorSide::Buy);
+            } else if bid_vol > 0 {
+                push_tick(total_vol, AggressorSide::Sell);
+            } else {
+                push_tick(total_vol, AggressorSide::Unknown);
+            }
+        }
+        let likely_truncated = returned_bars >= page_cap.min(TRUNCATION_THRESHOLD);
+        aeris_observability::diagnostic!(
+            "Aeris Rithmic footprint tick replay chunk {chunks} for {}:{} range={}..={} bars={} total_ticks={} last_sec={} truncated={}",
+            instrument.descriptor.venue_id,
+            instrument.descriptor.provider_symbol,
+            cursor_start,
+            end_seconds,
+            returned_bars,
+            collected.len(),
+            last_bar_seconds,
+            likely_truncated
+        );
+        if !likely_truncated || last_bar_seconds >= end_seconds {
+            break;
+        }
+        truncated = true;
+        // Advance cursor to last received second (or +1s if all 10k ticks fell in
+        // one second) so we resume right across Rithmic's truncation boundary;
+        // boundary duplicates are stripped by `seen`.
+        cursor_start = if last_bar_seconds > cursor_start {
+            last_bar_seconds
+        } else {
+            cursor_start.saturating_add(1)
+        };
+    }
+    collected.sort_unstable_by_key(|tick| (tick.exchange_unix_nanos, tick.price, tick.quantity));
+    let earliest = collected.first().map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
+    let latest = collected.last().map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
+    aeris_observability::diagnostic!(
+        "Aeris Rithmic footprint backfill complete for {}:{}: chunks={} ticks={} earliest_sec={:?} latest_sec={:?} truncated={}",
+        instrument.descriptor.venue_id,
+        instrument.descriptor.provider_symbol,
+        chunks,
+        collected.len(),
+        earliest,
+        latest,
+        truncated
+    );
+    Ok(collected)
 }
 
 /// Collects one bounded canonical chart-history response for any supported Rithmic interval.
@@ -1735,6 +1935,7 @@ mod tests {
                     expiration_date: Some("2027-06-18".to_string()),
                     first_notice_date: None,
                     last_trade_date: None,
+                    instrument_class: Some(aeris_instruments::InstrumentClass::Future),
                 })),
             },
             entitlement_id: "rithmic-test-cme".to_string(),

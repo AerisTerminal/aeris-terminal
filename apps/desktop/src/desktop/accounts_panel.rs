@@ -60,6 +60,7 @@ impl AccountsTab {
 #[derive(Clone, Copy)]
 pub(super) struct ConnectionsView<'a> {
     pub(super) terminal: &'a Entity<TerminalApp>,
+    pub(super) market: &'a aeris_market_runtime::MarketService,
     pub(super) data: &'a DataConnections,
     pub(super) provider_login: &'a provider_login::ProviderLoginFlow,
 }
@@ -178,8 +179,10 @@ pub(super) fn accounts_panel_content(
 ) -> impl IntoElement {
     let tab = app_state.chrome.accounts_tab();
     let groups = match tab {
-        AccountsTab::Connections => connections_groups(connections, theme),
-        AccountsTab::TradingAccounts => trading_account_groups(app_state, app, working_set, theme),
+        AccountsTab::Connections => connections_groups(connections, working_set, theme),
+        AccountsTab::TradingAccounts => {
+            trading_account_groups(app_state, app, connections, working_set, theme)
+        }
         AccountsTab::TradeCopier => {
             super::trade_copier_view::trade_copier_groups(app_state, app, working_set, theme, cx)
         }
@@ -341,7 +344,11 @@ fn panel_sidebar(
         )
 }
 
-fn connections_groups(connections: ConnectionsView<'_>, theme: &AerisTheme) -> Vec<AnyElement> {
+fn connections_groups(
+    connections: ConnectionsView<'_>,
+    working_set: Option<&aeris_trading_runtime::WorkingSet>,
+    theme: &AerisTheme,
+) -> Vec<AnyElement> {
     let mut groups = Vec::new();
     let mut public_providers = Vec::new();
     for (index, provider) in
@@ -352,7 +359,13 @@ fn connections_groups(connections: ConnectionsView<'_>, theme: &AerisTheme) -> V
         let descriptor = provider.descriptor().expect("published provider");
         match descriptor.connect {
             aeris_market_runtime::ConnectMethod::VaultCredentials { .. } => {
-                groups.push(credential_group(connections, provider, index, theme));
+                groups.push(credential_group(
+                    connections,
+                    working_set,
+                    provider,
+                    index,
+                    theme,
+                ));
             }
             aeris_market_runtime::ConnectMethod::Public => {
                 public_providers.push(provider);
@@ -430,9 +443,20 @@ fn connection_provider_ids(
         .collect()
 }
 
-/// The depth the provider's registration declares for its live feed.
-fn feed_level_pill(provider: ProviderId, theme: &AerisTheme) -> Option<AnyElement> {
-    let label = provider_presentation(provider)?.feed_level.label()?;
+/// Runtime-detected market-data depth badge for a connected credentialed provider.
+/// Never hardcodes L3 before the active account's real exchange permissions or feed depth
+/// are observed.
+fn credential_feed_level_pill(
+    connected: bool,
+    detected: Option<aeris_market_runtime::ProviderFeedLevel>,
+    theme: &AerisTheme,
+) -> Option<AnyElement> {
+    if !connected {
+        return None;
+    }
+    let label = detected
+        .and_then(aeris_market_runtime::ProviderFeedLevel::label)
+        .unwrap_or_else(|| tr!(trading::DETECTING_FEED_LEVEL));
     Some(pill(
         label,
         theme.colors.surface_secondary,
@@ -446,6 +470,7 @@ fn feed_level_pill(provider: ProviderId, theme: &AerisTheme) -> Option<AnyElemen
 /// its status while the form is open.
 fn credential_group(
     connections: ConnectionsView<'_>,
+    working_set: Option<&aeris_trading_runtime::WorkingSet>,
     provider: ProviderId,
     index: usize,
     theme: &AerisTheme,
@@ -456,8 +481,28 @@ fn credential_group(
     let connected = view.connected();
     let busy = view.busy();
     let form_open = provider_login::provider_login_form_open(connections.provider_login, provider);
+    let presentation = provider_presentation(provider);
+    let detected_feed_level = connected
+        .then(|| connections.market.provider_detected_feed_level(provider.id()))
+        .flatten();
+    let broker_status = presentation
+        .and_then(|presentation| presentation.broker_venue_id)
+        .and_then(|_| working_set.map(|set| &set.broker_venue_status));
     // A different login is a disconnect followed by a new connection, so a connected row
     // offers only Disconnect.
+    let agreements_action = (!form_open && connected).then(|| {
+        let terminal = connections.terminal.clone();
+        Button::new(("accounts_provider_agreements", index), theme)
+            .variant(ButtonVariant::Secondary)
+            .label(tr!(trading::AGREEMENTS_BUTTON))
+            .disabled(busy)
+            .on_click(move |_, window, cx| {
+                terminal.update(cx, |terminal, terminal_cx| {
+                    terminal.check_provider_agreements(provider, window, terminal_cx);
+                });
+            })
+            .into_any_element()
+    });
     let action = (!form_open).then(|| {
         if connected {
             Button::new(("accounts_provider_disconnect", index), theme)
@@ -495,13 +540,25 @@ fn credential_group(
             theme,
         )
     };
+    let broker_plant_pill = connected.then_some(broker_status).flatten().and_then(|s| match s {
+        aeris_trading::venue::BrokerVenueStatus::Offline { .. } => Some(pill(
+            tr!(trading::ORDER_PLANT_OFFLINE_BADGE),
+            colors.warning_subtle,
+            colors.text_warning,
+            None,
+            theme,
+        )),
+        _ => None,
+    });
     let mut rows = vec![described_setting_row(
         descriptor.display_name,
         [SharedString::from(view.detail())],
         control_strip(
-            feed_level_pill(provider, theme)
+            credential_feed_level_pill(connected, detected_feed_level, theme)
                 .into_iter()
                 .chain(std::iter::once(status))
+                .chain(broker_plant_pill)
+                .chain(agreements_action)
                 .chain(action),
         ),
         theme,
@@ -518,6 +575,19 @@ fn credential_group(
             .child(message.clone())
             .into_any_element()
     }));
+    if connected
+        && !view.failed
+        && let Some(aeris_trading::venue::BrokerVenueStatus::Offline { reason }) = broker_status
+    {
+        rows.push(
+            div()
+                .pb_2()
+                .text_xs()
+                .text_color(gpui_color(colors.text_warning))
+                .child(reason.clone())
+                .into_any_element(),
+        );
+    }
     rows.extend(provider_login::provider_login_form(
         connections.terminal,
         connections.provider_login,
@@ -525,14 +595,20 @@ fn credential_group(
         &view,
         theme,
     ));
+    let attribution = presentation.and_then(|presentation| presentation.attribution);
     let marks = assets::AttributionMark::for_provider_logo_key(descriptor.logo_key);
-    if !marks.is_empty() {
+    if attribution.is_some() || !marks.is_empty() {
         rows.push(
             div()
                 .pt_2()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap_3()
+                .children(
+                    attribution.map(|attribution| {
+                        terminal_chrome::provider_attribution(attribution, theme)
+                    }),
+                )
                 .children(
                     marks
                         .iter()
@@ -551,11 +627,18 @@ fn credential_group(
 fn trading_account_groups(
     app_state: &WorkspaceSurface,
     app: &Entity<WorkspaceSurface>,
+    connections: ConnectionsView<'_>,
     working_set: Option<&aeris_trading_runtime::WorkingSet>,
     theme: &AerisTheme,
 ) -> Vec<AnyElement> {
     let mut groups = vec![practice_accounts(app_state, app, working_set, theme)];
-    groups.extend(broker_accounts(app_state, app, working_set, theme));
+    groups.extend(broker_accounts(
+        app_state,
+        app,
+        connections,
+        working_set,
+        theme,
+    ));
     groups
 }
 
@@ -694,26 +777,32 @@ fn practice_accounts(
     settings_group(tr!(trading::PRACTICE_ACCOUNTS), rows, theme)
 }
 
-/// Broker accounts registered by the trading owner, demo and live alike. They are never
-/// deleted here. Accounts recorded by a venue this build no longer routes stay in the store
-/// for history but are not offered here.
+/// Broker accounts registered by the trading owner, demo and live alike.
+/// Only accounts reachable on the currently active broker connection are listed
+/// for trading so historical accounts from previous logins never appear as active
+/// ghost rows; if a credentialed broker login is saved while the order plant is
+/// connecting or offline, that real plant status is shown instead.
 fn broker_accounts(
     app_state: &WorkspaceSurface,
     app: &Entity<WorkspaceSurface>,
+    connections: ConnectionsView<'_>,
     working_set: Option<&aeris_trading_runtime::WorkingSet>,
     theme: &AerisTheme,
 ) -> Option<AnyElement> {
     let trading = &app_state.trading_pnl;
     let selected = trading.order_entry.selected_account_id.as_ref();
-    let rows = working_set
+    let mut rows = working_set
         .map_or(&[][..], |set| set.accounts.as_slice())
         .iter()
         .enumerate()
-        .filter(|(_, account)| broker_account_visible(account))
+        .filter(|(_, account)| {
+            broker_account_visible(account)
+                && working_set
+                    .is_some_and(|set| set.connected_broker_accounts.contains(&account.id))
+        })
         .map(|(index, account)| {
-            let connected =
-                working_set.is_some_and(|set| set.connected_broker_accounts.contains(&account.id));
-            let detail = broker_account_detail(account, connected);
+            let metadata = working_set.and_then(|set| set.broker_account_metadata.get(&account.id));
+            let detail = broker_account_detail_with_metadata(account, true, metadata);
             account_row(
                 app,
                 AccountRow {
@@ -726,6 +815,54 @@ fn broker_accounts(
             )
         })
         .collect::<Vec<_>>();
+    if rows.is_empty()
+        && let Some(set) = working_set
+    {
+        let has_saved_broker_login =
+            aeris_market_providers::published_provider_descriptors()
+                .iter()
+                .any(|descriptor| {
+                    provider_presentation(ProviderId(descriptor.id))
+                        .is_some_and(|presentation| presentation.broker_venue_id.is_some())
+                        && connections
+                            .data
+                            .view(ProviderId(descriptor.id))
+                            .is_some_and(provider_login::ProviderLoginView::connected)
+                });
+        if has_saved_broker_login {
+            match &set.broker_venue_status {
+                aeris_trading::venue::BrokerVenueStatus::Offline { reason } => {
+                    rows.push(described_setting_row(
+                        tr!(trading::ORDER_PLANT_OFFLINE),
+                        [SharedString::from(reason.clone())],
+                        pill(
+                            tr!(trading::ORDER_PLANT_OFFLINE_BADGE),
+                            theme.colors.warning_subtle,
+                            theme.colors.text_warning,
+                            None,
+                            theme,
+                        ),
+                        theme,
+                    ));
+                }
+                aeris_trading::venue::BrokerVenueStatus::Connecting => {
+                    rows.push(described_setting_row(
+                        tr!(trading::ORDER_PLANT_CONNECTING),
+                        [SharedString::from("")],
+                        pill(
+                            tr!(trading::CONNECTING_STATUS),
+                            theme.colors.surface_secondary,
+                            theme.colors.text_secondary,
+                            Some(theme.colors.border_divider),
+                            theme,
+                        ),
+                        theme,
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
     (!rows.is_empty()).then(|| settings_group(tr!(trading::BROKER_ACCOUNTS), rows, theme))
 }
 
@@ -741,6 +878,51 @@ fn broker_account_detail(account: &aeris_trading::TradingAccount, connected: boo
         (true, false) => tr!(trading::BROKER_LIVE_DISCONNECTED).to_string(),
         (false, true) => tr!(trading::BROKER_DEMO_CONNECTED, currency = account.currency),
         (false, false) => tr!(trading::BROKER_DEMO_DISCONNECTED).to_string(),
+    }
+}
+
+fn broker_account_detail_with_metadata(
+    account: &aeris_trading::TradingAccount,
+    connected: bool,
+    metadata: Option<&aeris_trading::venue::BrokerAccountMetadata>,
+) -> String {
+    let Some(metadata) = metadata else {
+        return broker_account_detail(account, connected);
+    };
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(name) = metadata
+        .account_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(&account.display_name))
+    {
+        parts.push(name.to_string());
+    }
+    if let Some(system) = metadata
+        .system_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|system| !system.is_empty())
+    {
+        parts.push(system.to_string());
+    } else if let Some(fcm) = metadata
+        .fcm_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|fcm| !fcm.is_empty())
+    {
+        parts.push(fcm.to_string());
+    }
+    if connected {
+        parts.push(tr!(trading::ORDER_PLANT_CONNECTED).to_string());
+        parts.push(account.currency.clone());
+    } else {
+        parts.push(tr!(trading::ORDER_PLANT_OFFLINE).to_string());
+    }
+    if parts.is_empty() {
+        broker_account_detail(account, connected)
+    } else {
+        parts.join(" · ")
     }
 }
 

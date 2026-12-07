@@ -18,6 +18,7 @@
 
 use super::RecordedInstrument;
 use super::reader::{self, CursorItem, HistoryWindow, RecordedSession, ReplayEvent, SessionCursor};
+use crate::engine::fence::{Epoch, ProviderTag};
 use crate::market_service::clock::Clock;
 use crate::market_service::provider_session::{
     ProviderEventSink, ProviderSession, ProviderSessionError,
@@ -31,7 +32,6 @@ use crate::market_service::{
 };
 use aeris_contracts::InstallProviderInstrument;
 use aeris_market_data::BarPeriod;
-use crate::engine::fence::{Epoch, ProviderTag};
 use aeris_observability::diagnostic;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1084,10 +1084,10 @@ mod tests {
         RECORDINGS_DIRECTORY,
     };
     use super::*;
-    use crate::market_service::clock::ScriptedClock;
-    use aeris_market_data::BarSeriesKey;
     use crate::engine::ProviderGeneration;
     use crate::engine::fence::EpochSequence;
+    use crate::market_service::clock::ScriptedClock;
+    use aeris_market_data::BarSeriesKey;
     use std::num::NonZeroU64;
 
     const SECOND: i64 = 1_000_000_000;

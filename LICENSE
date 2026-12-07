@@ -1,46 +1,113 @@
-Aeris Terminal - Proprietary License
+AERIS TERMINAL — STRICT PROPRIETARY LICENSE (ALL RIGHTS RESERVED)
+NOT OPEN SOURCE
 
-Copyright (c) 2026 Devraj Mahar. All rights reserved.
+Copyright (c) 2026 Aeris Terminal (Devraj Mahar). All rights reserved.
 
-This repository, including all source code, history, documentation, designs,
-assets, build scripts and any compiled output (the "Software"), is the
-exclusive property of Devraj Mahar. It is proprietary and confidential.
+1. EXCLUSIVE OWNERSHIP
 
-NO LICENSE IS GRANTED. The repository may be publicly visible for a limited
-time for build verification only. Public visibility is not permission. Unless
-you hold a separate written license signed by Devraj Mahar, you may not, in
-whole or in part, by any means:
+This repository and all of its contents—including without limitation all source
+code, object code, compiled binaries, architecture, algorithms, trading and
+order-routing logic, market-data and order-book pipelines, charting integrations,
+UI/UX designs, stylesheets, graphics, icons, logos, branding, copy,
+documentation, configuration files, build and packaging scripts, CI/CD workflows,
+commit history, pull requests, issues, releases, and related materials
+(collectively, the "Software")—are the sole, exclusive, proprietary, and
+confidential intellectual property of Aeris Terminal (owned and operated by
+Devraj Mahar).
 
-  - clone, download, mirror, archive, or otherwise copy the Software;
-  - fork the Software, or use, modify, or redistribute any fork of it;
-  - modify, translate, or create derivative works of the Software;
-  - compile, build, install, execute, or deploy the Software;
-  - distribute, publish, sublicense, sell, rent, lease, or transfer the
-    Software or any copy of it;
-  - reverse engineer, decompile, or disassemble any compiled form of the
-    Software;
-  - use the Software, or any part of it, to train, fine-tune, or evaluate
-    machine-learning or AI models, or include it in any dataset;
-  - use the Software for any commercial or non-commercial purpose.
+2. NOT OPEN SOURCE — NO LICENSE GRANTED
 
-GitHub's Terms of Service give GitHub users the limited ability to view this
-repository and to fork it within GitHub while it is public. That ability is
-the only access permitted. It grants no right to use, copy outside GitHub,
-modify, build, run, or distribute the Software or any fork, and any fork must
-be deleted on request.
+THIS SOFTWARE IS NOT OPEN SOURCE. It is NOT licensed under MIT, Apache, GPL,
+LGPL, AGPL, BSD, MPL, Creative Commons, source-available, or any other open-source
+or public license.
 
-The "Aeris" and "Aeris Terminal" names, logos, and branding are not licensed.
+This repository is temporarily hosted with public visibility strictly for internal
+build, continuous integration, testing, and deployment infrastructure. Public
+visibility does NOT grant any right, permission, or license of any kind—express,
+implied, by estoppel, or otherwise.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. IN NO EVENT
-SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
-LIABILITY ARISING FROM ANY USE OF THE SOFTWARE.
+Unless you hold a separate, express, written license agreement signed by an
+authorized representative of Aeris Terminal (Devraj Mahar), you have NO right to
+use the Software and you are STRICTLY PROHIBITED from, directly or indirectly,
+in whole or in part, by any means:
 
-Unauthorized use is copyright infringement and may result in civil and
-criminal liability. Devraj Mahar reserves all rights and remedies.
+  a. Cloning, downloading, mirroring, scraping, indexing, archiving, or
+     otherwise copying the Software;
+  b. Forking the Software, or accessing, using, modifying, building, running,
+     or redistributing any fork or copy of the Software;
+  c. Modifying, adapting, translating, porting, or creating any derivative
+     works of the Software, or using any part of the Software's code, design,
+     or architecture to build a similar or competing product or service;
+  d. Compiling, building, packaging, installing, executing, self-hosting, or
+     deploying the Software (in whole or in part, locally or remotely);
+  e. Distributing, publishing, sharing, sublicensing, selling, reselling,
+     renting, leasing, transferring, or offering the Software as a service
+     (SaaS), hosted platform, or API;
+  f. Reverse engineering, decompiling, disassembling, or attempting to derive
+     source code from compiled binaries, or bypassing, disabling, or
+     circumventing any authentication, licensing, entitlement, or security
+     controls;
+  g. Scraping, ingesting, or using the Software, or any portion of it, to
+     train, fine-tune, distill, benchmark, evaluate, or prompt any artificial
+     intelligence (AI) or machine-learning (ML) model, or including any part
+     of it in any training, evaluation, or RAG dataset;
+  h. Removing, obscuring, or altering any copyright, trademark, attribution,
+     or proprietary notice contained in the Software;
+  i. Using the Software for ANY commercial, non-commercial, personal,
+     internal, academic, educational, or research purpose whatsoever.
 
-Third-party components remain under their own licenses, including the
-vendored third_party/gpui_base (Apache License 2.0, see
-third_party/gpui_base/LICENSE-APACHE). Third-party names and logos remain
-the property of their respective owners.
+3. LIMITED GITHUB PLATFORM ACCESS ONLY
 
-Permission requests: devrajmahar15@gmail.com
+While this repository is publicly visible on GitHub, GitHub's Terms of Service
+permit GitHub users solely to view the repository on GitHub and technically allow
+creating a fork within GitHub's platform. That bare platform capability is the
+ONLY access permitted. It grants ZERO license or permission to clone, download,
+copy outside GitHub, modify, compile, run, use, or distribute the Software or any
+fork. Any unauthorized fork, mirror, or copy must be permanently deleted
+immediately upon request by Aeris Terminal.
+
+4. TRADEMARKS, PATENTS, AND BRANDING
+
+All rights in the names "Aeris" and "Aeris Terminal", the domain
+"aeristerminal.com", and all associated logos, icons, marks, visual identity,
+and trade dress are exclusively owned by Aeris Terminal. No trademark, trade
+name, or patent license is granted under this document.
+
+5. NO CONTRIBUTIONS LICENSE / UNSOLICITED SUBMISSIONS
+
+This repository does not accept unsolicited public contributions. Any
+unsolicited submission does not grant the submitter any rights in the Software.
+
+6. ENFORCEMENT AND REMEDIES
+
+Any unauthorized copying, cloning, building, execution, modification,
+distribution, AI training use, or other use of the Software constitutes willful
+copyright and intellectual property infringement and breach of these terms,
+subjecting the infringer to civil and criminal liability, DMCA takedown notices,
+immediate injunctive relief, actual and statutory damages, disgorgement of
+profits, and recovery of legal fees. Aeris Terminal expressly reserves all rights
+and legal remedies worldwide.
+
+7. DISCLAIMER OF WARRANTY AND LIABILITY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED. IN NO EVENT SHALL AERIS TERMINAL OR DEVRAJ MAHAR BE LIABLE FOR ANY
+CLAIM, DAMAGES, OR OTHER LIABILITY ARISING FROM ANY ACCESS TO OR USE OF THE
+SOFTWARE.
+
+8. THIRD-PARTY COMPONENTS
+
+Third-party open-source components included or vendored in this repository remain
+subject to their own respective licenses—specifically `third_party/gpui_base`
+(Apache License 2.0, see `third_party/gpui_base/LICENSE-APACHE`). Nothing in
+this license restricts rights granted by those third-party licenses solely with
+respect to those separate unmodified third-party components. All third-party
+names, exchange marks, and logos remain the property of their respective owners.
+
+9. OFFICIAL DISTRIBUTION AND LICENSING INQUIRIES
+
+Official licensed installers of Aeris Terminal are distributed exclusively
+through https://aeristerminal.com/download/ under the Aeris Terminal End-User
+License Agreement and Terms of Service.
+
+Licensing and permission inquiries: devrajmahar15@gmail.com

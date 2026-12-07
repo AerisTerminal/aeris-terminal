@@ -45,6 +45,17 @@ impl TradingCore {
                     balance: exact(*balance, currency_scale, "balance")?,
                 }
             }
+            VenueUpdate::DayPnl { day_pnl } => {
+                let currency_scale = self
+                    .state
+                    .accounts
+                    .get(account_id)
+                    .ok_or("trading account is not registered")?
+                    .currency_scale;
+                VenueUpdate::DayPnl {
+                    day_pnl: exact(*day_pnl, currency_scale, "day P&L")?,
+                }
+            }
             VenueUpdate::Snapshot(snapshot) => VenueUpdate::Snapshot(VenueSnapshot {
                 orders: snapshot
                     .orders
@@ -54,6 +65,7 @@ impl TradingCore {
                 positions: snapshot.positions.clone(),
             }),
             VenueUpdate::AccountObserved(_)
+            | VenueUpdate::SessionStatus(_)
             | VenueUpdate::Refused { .. }
             | VenueUpdate::Position(_)
             | VenueUpdate::BracketLevelMoved { .. }

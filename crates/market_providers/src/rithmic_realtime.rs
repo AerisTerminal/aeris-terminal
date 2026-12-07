@@ -5,14 +5,18 @@ use std::{
     collections::{BTreeMap, VecDeque},
     mem,
     num::NonZeroUsize,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use aeris_contracts::{InstallProviderInstrument, ProviderContractMetadata};
 use aeris_market_data::{
-    DepthSnapshot, MarketEvent, MarketTrade, OrderLevelEvent, OrderLevelUpdate, TopOfBookQuote,
+    DepthSnapshot, MarketEvent, MarketTrade, OrderLevelEvent, OrderLevelInterruption,
+    OrderLevelUpdate, TopOfBookQuote,
 };
 use aeris_market_runtime::{
     ProviderCatalogRejected, ProviderCatalogRejectionReason, ProviderInstrumentKind,
@@ -36,6 +40,9 @@ use aeris_rithmic_protocol_adapter::{
     RithmicProviderRuntimeConfig, RithmicProviderRuntimeError, RithmicProviderRuntimeState,
     RithmicReadOnlySubscription, RithmicRetryScheduler, RithmicSessionLimits, RithmicSymbolSearch,
     SearchPattern, SessionGeneration, SymbolSearchResult, apply_rithmic_environment_event,
+    catalog_cache::{
+        CachedProduct, CachedResolvedInstrument, CachedSymbol, RithmicCatalogCache, unix_now_secs,
+    },
     try_recv_rithmic_event,
 };
 
@@ -154,9 +161,15 @@ struct ProviderChannels<'a> {
     coordinator_wake: &'a ProviderCoordinatorWake,
     reconnect_delay: Duration,
     login: &'a RithmicLoginRevision,
+    history_prewarm: &'a AtomicBool,
 }
 
 impl ProviderChannels<'_> {
+    /// Signals the history worker to proactively open a warm `HISTORY_PLANT`
+    /// connection in parallel with live subscriptions.
+    fn signal_history_prewarm(&self) {
+        self.history_prewarm.store(true, Ordering::Release);
+    }
     /// Whether the saved login changed after a session read revision `seen`.
     fn login_changed(&self, seen: u64) -> bool {
         self.login.current() != seen
@@ -345,13 +358,16 @@ impl SearchLane {
     }
 }
 
-/// The one consumer search the adapter session is answering.
+/// The one search or background listing pre-warm the adapter session is answering.
 #[derive(Debug)]
 struct SentSearch {
-    issuer: CatalogIssuer,
+    /// `None` for a background listing pre-warm started by the provider loop.
+    issuer: Option<CatalogIssuer>,
     wire: NonZeroUsize,
     session: SessionGeneration,
     lane: SearchLane,
+    /// Original query string (uppercased for symbols, empty for listing).
+    query: String,
     /// The consumer's exchange and result bound. A listing is requested
     /// unfiltered at the session limit so it can be cached, and these are
     /// applied to its answer instead.
@@ -362,19 +378,35 @@ struct SentSearch {
 
 impl SentSearch {
     fn log_answered(&self, results: usize) {
-        diagnostic!(
-            "Aeris Rithmic catalog {} search answered in {} ms with {results} results",
-            self.lane.name(),
-            self.sent.elapsed().as_millis()
-        );
+        if self.issuer.is_some() {
+            diagnostic!(
+                "Aeris Rithmic catalog {} search answered in {} ms with {results} results",
+                self.lane.name(),
+                self.sent.elapsed().as_millis()
+            );
+        } else {
+            diagnostic!(
+                "Aeris Rithmic catalog {} pre-warmed in {} ms with {results} results",
+                self.lane.name(),
+                self.sent.elapsed().as_millis()
+            );
+        }
     }
 
     fn log_unanswered(&self) {
-        diagnostic!(
-            "Aeris Rithmic catalog {} search rejected after {} ms",
-            self.lane.name(),
-            self.sent.elapsed().as_millis()
-        );
+        if self.issuer.is_some() {
+            diagnostic!(
+                "Aeris Rithmic catalog {} search rejected after {} ms",
+                self.lane.name(),
+                self.sent.elapsed().as_millis()
+            );
+        } else {
+            diagnostic!(
+                "Aeris Rithmic catalog {} pre-warm aborted after {} ms",
+                self.lane.name(),
+                self.sent.elapsed().as_millis()
+            );
+        }
     }
 }
 
@@ -423,6 +455,11 @@ struct CatalogCommands {
     queued_searches: VecDeque<SearchProviderInstruments>,
     /// Answers empty queries without a session command until the session ends.
     listing: Option<CachedListing>,
+    /// Optional disk-backed cache of product listings, symbol searches, and
+    /// resolved reference metadata (enabled in production; `None` in unit tests).
+    disk_cache: Option<RithmicCatalogCache>,
+    /// Session generation for which a background listing pre-warm was already attempted.
+    prewarm_attempted_session: Option<SessionGeneration>,
     selections: BTreeMap<NonZeroUsize, CatalogIssuer>,
     /// Completed searches a selection may still name, oldest first. The
     /// adapter session retains the same number of completed searches.
@@ -430,6 +467,12 @@ struct CatalogCommands {
 }
 
 impl CatalogCommands {
+    fn disk_backed() -> Self {
+        Self {
+            disk_cache: Some(RithmicCatalogCache::default_disk_backed()),
+            ..Self::default()
+        }
+    }
     fn mint(&mut self) -> Result<NonZeroUsize, CatalogDispatchFailure> {
         let wire = match self.last_wire {
             None => NonZeroUsize::MIN,
@@ -506,13 +549,54 @@ impl CatalogCommands {
         sent: Instant,
     ) {
         self.search = Some(SentSearch {
-            issuer: search_issuer(search),
+            issuer: Some(search_issuer(search)),
             wire,
             session,
             lane,
+            query: search.query.trim().to_ascii_uppercase(),
             exchange: search.exchange.clone(),
             maximum_results: bounded_search_results(search.maximum_results)
                 .map_or(0, NonZeroUsize::get),
+            sent,
+        });
+    }
+
+    fn should_prewarm_listing(&self, session: SessionGeneration) -> bool {
+        let disk_fresh = self
+            .disk_cache
+            .as_ref()
+            .is_some_and(|cache| !cache.needs_listing_refresh(unix_now_secs()));
+        !disk_fresh
+            && self.prewarm_attempted_session != Some(session)
+            && self
+                .listing
+                .as_ref()
+                .is_none_or(|listing| listing.session != session)
+            && !self.search_in_flight()
+            && self.queued_searches.is_empty()
+            && self.selections.is_empty()
+    }
+
+    fn prewarm_listing_request(&mut self) -> Result<RithmicProductListing, CatalogDispatchFailure> {
+        let wire = self.mint()?;
+        RithmicProductListing::try_new(wire, nonzero(MAXIMUM_RITHMIC_SEARCH_RESULTS))
+            .map_err(|_| CatalogDispatchFailure::InvalidRequest)
+    }
+
+    fn prewarm_listing_sent(
+        &mut self,
+        wire: NonZeroUsize,
+        session: SessionGeneration,
+        sent: Instant,
+    ) {
+        self.search = Some(SentSearch {
+            issuer: None,
+            wire,
+            session,
+            lane: SearchLane::Listing,
+            query: String::new(),
+            exchange: None,
+            maximum_results: MAXIMUM_RITHMIC_SEARCH_RESULTS,
             sent,
         });
     }
@@ -550,21 +634,121 @@ impl CatalogCommands {
         self.queued_searches.pop_front()
     }
 
-    /// The cached listing's answer to an empty-query search on `session`.
+    /// The cached listing's answer to an empty-query search on `session`,
+    /// falling back to the persistent disk cache or built-in core futures seed.
     fn cached_listing(
         &self,
         session: Option<SessionGeneration>,
         search: &SearchProviderInstruments,
     ) -> Option<Vec<ProviderInstrumentSummary>> {
-        let listing = self.listing.as_ref()?;
-        if !search.query.trim().is_empty() || session != Some(listing.session) {
+        if !search.query.trim().is_empty() {
             return None;
         }
+        let started = Instant::now();
         let maximum_results = bounded_search_results(search.maximum_results)?;
-        Some(listing_answer(
-            &listing.products,
+        if let Some(listing) = self.listing.as_ref()
+            && session == Some(listing.session)
+        {
+            let answer = listing_answer(
+                &listing.products,
+                search.exchange.as_deref(),
+                maximum_results.get(),
+            );
+            diagnostic!(
+                "Aeris Rithmic symbol listing cache HIT (memory) count={} symbol_search_ms={}",
+                answer.len(),
+                started.elapsed().as_millis()
+            );
+            return Some(answer);
+        }
+        let cache = self.disk_cache.as_ref()?;
+        let products = cache.products_or_core_seed(unix_now_secs());
+        if products.is_empty() {
+            return None;
+        }
+        let summaries: Vec<ProviderInstrumentSummary> = products
+            .iter()
+            .map(cached_product_to_summary)
+            .collect();
+        let answer = listing_answer(
+            &summaries,
             search.exchange.as_deref(),
             maximum_results.get(),
+        );
+        diagnostic!(
+            "Aeris Rithmic symbol listing cache HIT (disk/seed) count={} symbol_search_ms={}",
+            answer.len(),
+            started.elapsed().as_millis()
+        );
+        Some(answer)
+    }
+
+    /// Instant answer for a non-empty symbol search when the disk cache holds
+    /// both the search result and fresh reference metadata for every selectable
+    /// contract it returns (so startup chart restores bypass `TICKER_PLANT`),
+    /// or when the query matches local product descriptions (e.g. `"Gold"`).
+    fn cached_selectable_search(
+        &self,
+        search: &SearchProviderInstruments,
+    ) -> Option<Vec<ProviderInstrumentSummary>> {
+        let query = search.query.trim();
+        if query.is_empty() {
+            return None;
+        }
+        let started = Instant::now();
+        let maximum_results = bounded_search_results(search.maximum_results)?;
+        let cache = self.disk_cache.as_ref()?;
+        let now = unix_now_secs();
+        if let Some(items) = cache.fresh_selectable_search(query, search.exchange.as_deref(), now) {
+            let answer: Vec<ProviderInstrumentSummary> = items
+                .iter()
+                .take(maximum_results.get())
+                .map(cached_symbol_to_summary)
+                .collect();
+            diagnostic!(
+                "Aeris Rithmic symbol search cache HIT query={query:?} count={} symbol_search_ms={}",
+                answer.len(),
+                started.elapsed().as_millis()
+            );
+            return Some(answer);
+        }
+        let desc_matches = cache.search_products_by_description(
+            query,
+            search.exchange.as_deref(),
+            maximum_results.get(),
+            now,
+        );
+        if !desc_matches.is_empty() {
+            let answer: Vec<ProviderInstrumentSummary> = desc_matches
+                .iter()
+                .map(cached_product_to_summary)
+                .collect();
+            diagnostic!(
+                "Aeris Rithmic symbol description search HIT query={query:?} count={} symbol_search_ms={}",
+                answer.len(),
+                started.elapsed().as_millis()
+            );
+            return Some(answer);
+        }
+        None
+    }
+
+    /// Instant answer for a contract selection whose reference metadata is
+    /// already fresh in the disk cache.
+    fn cached_resolved_instrument(
+        &self,
+        selection: &SelectProviderInstrument,
+        provider_generation: u64,
+    ) -> Option<InstallProviderInstrument> {
+        let cached = self.disk_cache.as_ref()?.fresh_instrument(
+            &selection.exchange,
+            &selection.symbol,
+            unix_now_secs(),
+        )?;
+        Some(cached_instrument_to_install(
+            cached,
+            provider_generation,
+            selection.selection_generation,
         ))
     }
 
@@ -616,10 +800,12 @@ impl CatalogCommands {
 
     fn search_completed(&mut self, wire: NonZeroUsize) -> Option<SentSearch> {
         let search = self.take_search(wire)?;
-        if self.completed_searches.len() >= MAXIMUM_RITHMIC_RETAINED_SEARCHES {
-            self.completed_searches.pop_front();
+        if let Some(issuer) = search.issuer {
+            if self.completed_searches.len() >= MAXIMUM_RITHMIC_RETAINED_SEARCHES {
+                self.completed_searches.pop_front();
+            }
+            self.completed_searches.push_back((issuer, wire));
         }
-        self.completed_searches.push_back((search.issuer, wire));
         Some(search)
     }
 
@@ -638,6 +824,20 @@ impl CatalogCommands {
             search.exchange.as_deref(),
             search.maximum_results,
         );
+        if let Some(cache) = self.disk_cache.as_mut() {
+            let cached: Vec<CachedProduct> = products
+                .iter()
+                .map(|product| CachedProduct {
+                    product_code: product
+                        .product_code
+                        .clone()
+                        .unwrap_or_else(|| product.symbol.clone()),
+                    exchange: product.exchange.clone(),
+                    name: product.name.clone(),
+                })
+                .collect();
+            cache.store_products(cached, unix_now_secs());
+        }
         self.listing = Some(CachedListing { session, products });
         Some((search, answer))
     }
@@ -656,7 +856,11 @@ impl CatalogCommands {
     }
 
     fn has_pending(&self) -> bool {
-        self.search.is_some() || !self.queued_searches.is_empty() || !self.selections.is_empty()
+        self.search
+            .as_ref()
+            .is_some_and(|search| search.issuer.is_some())
+            || !self.queued_searches.is_empty()
+            || !self.selections.is_empty()
     }
 
     /// Ends the adapter session the commands were sent on. Returns every
@@ -666,9 +870,10 @@ impl CatalogCommands {
     fn retire(&mut self) -> Vec<(CatalogIssuer, bool)> {
         self.completed_searches.clear();
         self.listing = None;
-        let sent = self.search.take().map(|search| {
+        self.prewarm_attempted_session = None;
+        let sent = self.search.take().and_then(|search| {
             search.log_unanswered();
-            (search.issuer, false)
+            search.issuer.map(|issuer| (issuer, false))
         });
         let queued = mem::take(&mut self.queued_searches)
             .into_iter()
@@ -705,8 +910,9 @@ fn run_catalog_session(
 ) -> CatalogSessionExit {
     let login = channels.login.current();
     let mut retries = RithmicRetryScheduler::default();
-    let mut commands = CatalogCommands::default();
+    let mut commands = CatalogCommands::disk_backed();
     let mut initial_control = Some(initial_control);
+    let mut prewarm_signaled_session: Option<SessionGeneration> = None;
     if let Err(error) =
         apply_current_environment(&mut runtime, &events, &mut retries, *environment_state)
     {
@@ -822,6 +1028,23 @@ fn run_catalog_session(
             generation,
             &mut commands,
         );
+        if let Ok(RithmicProviderRuntimeState::Streaming {
+            generation: ready_generation,
+        }) = runtime.state()
+        {
+            if prewarm_signaled_session != Some(ready_generation) {
+                prewarm_signaled_session = Some(ready_generation);
+                channels.signal_history_prewarm();
+            }
+            prewarm_listing(
+                &AdapterSession {
+                    runtime: &runtime,
+                    events: &events,
+                },
+                ready_generation,
+                &mut commands,
+            );
+        }
         if catalog_session_failed(&mut runtime, &events, &mut retries) {
             generation = retire_pending_catalog_generation(
                 channels.catalog_publications,
@@ -971,6 +1194,26 @@ fn dispatch_catalog_control(
             submit_search(session, publications, provider_generation, commands, search);
         }
         RithmicCatalogControl::Select(selection) => {
+            if let Some(instrument) =
+                commands.cached_resolved_instrument(&selection, provider_generation)
+            {
+                diagnostic!(
+                    "Aeris Rithmic catalog selection {}:{} resolved from disk cache",
+                    selection.exchange,
+                    selection.symbol
+                );
+                if publications
+                    .send(RithmicCatalogEvent::SelectionResolved {
+                        consumer_id: selection.consumer_id,
+                        command_generation: selection.selection_generation,
+                        instrument,
+                    })
+                    .is_err()
+                {
+                    // Coordinator closed while shutting down.
+                }
+                return;
+            }
             if let Err(failure) = send_selection(session, commands, &selection, realtime_selection)
             {
                 reject_undispatched(
@@ -1000,6 +1243,23 @@ fn submit_search(
         }
         diagnostic!(
             "Aeris Rithmic catalog listing search answered from cache with {} results",
+            instruments.len()
+        );
+        publish_search_result(
+            publications,
+            provider_generation,
+            search_issuer(&search),
+            instruments,
+        );
+        return;
+    }
+    if let Some(instruments) = commands.cached_selectable_search(&search) {
+        if let Some(replaced) = commands.remove_queued_search(search.consumer_id) {
+            reject_superseded_search(publications, provider_generation, &replaced);
+        }
+        diagnostic!(
+            "Aeris Rithmic catalog symbols search '{}' answered from disk cache with {} results",
+            search.query,
             instruments.len()
         );
         publish_search_result(
@@ -1052,13 +1312,39 @@ fn release_lost_search(
 ) {
     if let Some(lost) = commands.take_lost_search(session.active_generation()) {
         lost.log_unanswered();
-        reject_catalog_generation(
-            publications,
-            lost.issuer,
-            Some(provider_generation),
-            false,
-            ProviderCatalogRejectionReason::DispatchUnavailable,
-        );
+        if let Some(issuer) = lost.issuer {
+            reject_catalog_generation(
+                publications,
+                issuer,
+                Some(provider_generation),
+                false,
+                ProviderCatalogRejectionReason::DispatchUnavailable,
+            );
+        }
+    }
+}
+
+/// Pre-warms the unfiltered product listing once per connected session
+/// generation so opening the symbol menu answers from cache without waiting on
+/// a wire round trip.
+fn prewarm_listing(
+    session: &impl CatalogSession,
+    ready_generation: SessionGeneration,
+    commands: &mut CatalogCommands,
+) {
+    if session.active_generation() != Some(ready_generation)
+        || !commands.should_prewarm_listing(ready_generation)
+    {
+        return;
+    }
+    commands.prewarm_attempted_session = Some(ready_generation);
+    let Ok(request) = commands.prewarm_listing_request() else {
+        return;
+    };
+    let wire = request.generation();
+    let sent = Instant::now();
+    if session.list_products(ready_generation, request).is_ok() {
+        commands.prewarm_listing_sent(wire, ready_generation, sent);
     }
 }
 
@@ -1185,6 +1471,102 @@ fn product_summary(product: ProductCodeResult) -> ProviderInstrumentSummary {
     }
 }
 
+fn cached_product_to_summary(product: &CachedProduct) -> ProviderInstrumentSummary {
+    ProviderInstrumentSummary {
+        kind: ProviderInstrumentKind::Product,
+        symbol: product.product_code.clone(),
+        display_symbol: product.product_code.clone(),
+        exchange: product.exchange.clone(),
+        name: product.name.clone(),
+        product_code: Some(product.product_code.clone()),
+        instrument_type: None,
+        expiration_date: None,
+        asset_class: Some(LISTED_PRODUCT_ASSET_CLASS.to_string()),
+    }
+}
+
+fn cached_symbol_to_summary(symbol: &CachedSymbol) -> ProviderInstrumentSummary {
+    ProviderInstrumentSummary {
+        kind: if symbol.is_front_month_alias {
+            ProviderInstrumentKind::FrontMonthAlias
+        } else {
+            ProviderInstrumentKind::Instrument
+        },
+        display_symbol: symbol.symbol.clone(),
+        symbol: symbol.symbol.clone(),
+        exchange: symbol.exchange.clone(),
+        name: symbol.name.clone(),
+        product_code: symbol.product_code.clone(),
+        instrument_type: symbol.instrument_type.clone(),
+        expiration_date: symbol.expiration_date.clone(),
+        asset_class: None,
+    }
+}
+
+fn cached_instrument_to_install(
+    cached: &CachedResolvedInstrument,
+    provider_generation: u64,
+    selection_generation: u64,
+) -> InstallProviderInstrument {
+    let has_contract = cached.point_value.is_some()
+        || cached.currency.is_some()
+        || cached.contract_expiry.is_some()
+        || cached.first_notice_date.is_some()
+        || cached.last_trade_date.is_some()
+        || cached.instrument_class.is_some();
+    InstallProviderInstrument {
+        provider: "rithmic".to_string(),
+        session_generation: provider_generation,
+        selection_generation,
+        instrument_id: cached.instrument_id.clone(),
+        provider_symbol: cached.provider_symbol.clone(),
+        display_symbol: cached.display_symbol.clone(),
+        venue_id: cached.venue_id.clone(),
+        price_scale: cached.price_scale,
+        quantity_scale: cached.quantity_scale,
+        entitlement_id: cached.entitlement_id.clone(),
+        price_increment: cached.price_increment,
+        contract_metadata: has_contract.then(|| {
+            Box::new(ProviderContractMetadata {
+                point_value: cached.point_value.map(|(value, _)| value),
+                point_value_scale: cached.point_value.map(|(_, scale)| scale),
+                currency: cached.currency.clone(),
+                contract_expiry: cached.contract_expiry.clone(),
+                first_notice_date: cached.first_notice_date.clone(),
+                last_trade_date: cached.last_trade_date.clone(),
+                session_hours: Vec::new(),
+                order_quantity_increment: None,
+                instrument_class: cached.instrument_class,
+                ..Default::default()
+            })
+        }),
+    }
+}
+
+fn install_to_cached_instrument(
+    installed: &InstallProviderInstrument,
+    cached_at_unix_secs: u64,
+) -> CachedResolvedInstrument {
+    let contract = installed.contract_metadata.as_deref();
+    CachedResolvedInstrument {
+        cached_at_unix_secs,
+        instrument_id: installed.instrument_id.clone(),
+        provider_symbol: installed.provider_symbol.clone(),
+        display_symbol: installed.display_symbol.clone(),
+        venue_id: installed.venue_id.clone(),
+        price_scale: installed.price_scale,
+        quantity_scale: installed.quantity_scale,
+        entitlement_id: installed.entitlement_id.clone(),
+        price_increment: installed.price_increment,
+        point_value: contract.and_then(|meta| Some((meta.point_value?, meta.point_value_scale?))),
+        currency: contract.and_then(|meta| meta.currency.clone()),
+        contract_expiry: contract.and_then(|meta| meta.contract_expiry.clone()),
+        first_notice_date: contract.and_then(|meta| meta.first_notice_date.clone()),
+        last_trade_date: contract.and_then(|meta| meta.last_trade_date.clone()),
+        instrument_class: contract.and_then(|meta| meta.instrument_class),
+    }
+}
+
 fn publish_catalog_callback(
     publications: &CatalogPublisher<RithmicCatalogEvent>,
     provider_generation: u64,
@@ -1205,12 +1587,30 @@ fn publish_catalog_callback(
                 .collect::<Vec<_>>();
             instruments.sort_by(front_month_first);
             search.log_answered(instruments.len());
-            publish_search_result(
-                publications,
-                provider_generation,
-                search.issuer,
-                instruments,
-            );
+            if let Some(cache) = commands.disk_cache.as_mut() {
+                let cached: Vec<CachedSymbol> = instruments
+                    .iter()
+                    .map(|summary| CachedSymbol {
+                        is_front_month_alias: summary.kind
+                            == ProviderInstrumentKind::FrontMonthAlias,
+                        symbol: summary.symbol.clone(),
+                        exchange: summary.exchange.clone(),
+                        name: summary.name.clone(),
+                        product_code: summary.product_code.clone(),
+                        instrument_type: summary.instrument_type.clone(),
+                        expiration_date: summary.expiration_date.clone(),
+                    })
+                    .collect();
+                cache.store_search(
+                    &search.query,
+                    search.exchange.as_deref(),
+                    cached,
+                    unix_now_secs(),
+                );
+            }
+            if let Some(issuer) = search.issuer {
+                publish_search_result(publications, provider_generation, issuer, instruments);
+            }
             None
         }
         AdapterCatalogEvent::ProductsListed {
@@ -1223,12 +1623,9 @@ fn publish_catalog_callback(
             let (search, instruments) =
                 commands.listing_completed(listing_generation, session_generation, products)?;
             search.log_answered(instruments.len());
-            publish_search_result(
-                publications,
-                provider_generation,
-                search.issuer,
-                instruments,
-            );
+            if let Some(issuer) = search.issuer {
+                publish_search_result(publications, provider_generation, issuer, instruments);
+            }
             None
         }
         AdapterCatalogEvent::SelectionInstalled {
@@ -1238,15 +1635,19 @@ fn publish_catalog_callback(
             ..
         } => {
             let issuer = commands.selection_installed(selection_generation)?;
+            let installed = protocol_instrument(
+                provider_generation,
+                issuer.generation,
+                instrument,
+                entitlement_id,
+            );
+            if let Some(cache) = commands.disk_cache.as_mut() {
+                cache.store_instrument(install_to_cached_instrument(&installed, unix_now_secs()));
+            }
             Some(RithmicCatalogEvent::SelectionResolved {
                 consumer_id: issuer.consumer_id,
                 command_generation: issuer.generation,
-                instrument: protocol_instrument(
-                    provider_generation,
-                    issuer.generation,
-                    instrument,
-                    entitlement_id,
-                ),
+                instrument: installed,
             })
         }
         AdapterCatalogEvent::CommandRejected {
@@ -1257,7 +1658,7 @@ fn publish_catalog_callback(
             let (issuer, selection) = match commands.rejected(command_generation)? {
                 RejectedCommand::Search(search) => {
                     search.log_unanswered();
-                    (search.issuer, false)
+                    (search.issuer?, false)
                 }
                 RejectedCommand::Selection(issuer) => (issuer, true),
             };
@@ -1340,6 +1741,9 @@ fn protocol_instrument(
                 last_trade_date: value.last_trade_date,
                 session_hours: Vec::new(),
                 order_quantity_increment: None,
+                instrument_class: value
+                    .instrument_class
+                    .map(aeris_instruments::InstrumentClass::to_wire_i32),
                 ..Default::default()
             })
         }),
@@ -1486,6 +1890,7 @@ pub(crate) fn run(
     coordinator_wake: &ProviderCoordinatorWake,
     reconnect_delay: Duration,
     login: &RithmicLoginRevision,
+    history_prewarm: &AtomicBool,
 ) {
     let channels = ProviderChannels {
         catalog_controls,
@@ -1495,6 +1900,7 @@ pub(crate) fn run(
         coordinator_wake,
         reconnect_delay,
         login,
+        history_prewarm,
     };
     let mut environment: Option<EnvironmentMonitors> = None;
     let mut last_generation = 0_u64;
@@ -1860,7 +2266,7 @@ fn live_session_start(handoff: Option<Box<CatalogHandoff>>) -> Result<LiveSessio
             runtime,
             events,
             retries: RithmicRetryScheduler::default(),
-            commands: CatalogCommands::default(),
+            commands: CatalogCommands::disk_backed(),
             streaming: None,
         })
     }
@@ -2010,6 +2416,16 @@ fn run_demand(
                 }
             }
         }
+        if !subscription_dirty && let Some(ready) = subscription_generation {
+            prewarm_listing(
+                &AdapterSession {
+                    runtime: &runtime,
+                    events: &events,
+                },
+                ready,
+                &mut commands,
+            );
+        }
         let restarted = match retries.retry_due(&mut runtime, Instant::now()) {
             Ok(started) => started.is_some(),
             Err(error) => {
@@ -2088,6 +2504,7 @@ fn drain_live_events(
                 } => {
                     pending.flush(channels, generation);
                     *subscription_generation = Some(ready_generation);
+                    channels.signal_history_prewarm();
                     channels.publish_realtime(RithmicRealtimeEvent::Connected(generation));
                 }
                 ProviderSessionEvent::Market {
@@ -2095,6 +2512,7 @@ fn drain_live_events(
                     ..
                 } => {
                     pending.flush(channels, generation);
+                    channels.login.record_l1_active();
                     trade.metadata.session_generation = generation;
                     channels.publish_realtime(RithmicRealtimeEvent::Trade(generation, trade));
                 }
@@ -2103,6 +2521,7 @@ fn drain_live_events(
                     ..
                 } => {
                     pending.flush(channels, generation);
+                    channels.login.record_l1_active();
                     quote.metadata.session_generation = generation;
                     channels.publish_realtime(RithmicRealtimeEvent::Quote(generation, quote));
                 }
@@ -2110,6 +2529,11 @@ fn drain_live_events(
                     event: MarketEvent::DepthSnapshot(mut snapshot),
                     ..
                 } => {
+                    if snapshot.bids.is_empty() && snapshot.asks.is_empty() {
+                        channels.login.record_l2_unavailable();
+                    } else {
+                        channels.login.record_l2_active();
+                    }
                     snapshot.metadata.session_generation = generation;
                     pending.queue_depth(channels, generation, snapshot);
                 }
@@ -2118,9 +2542,28 @@ fn drain_live_events(
                     ..
                 } => {
                     let metadata = match &mut event {
-                        OrderLevelEvent::Snapshot(snapshot) => &mut snapshot.metadata,
-                        OrderLevelEvent::Update(update) => &mut update.metadata,
-                        OrderLevelEvent::Reset(reset) => &mut reset.metadata,
+                        OrderLevelEvent::Snapshot(snapshot) => {
+                            if !snapshot.orders.is_empty() {
+                                channels.login.record_l3_active();
+                            }
+                            &mut snapshot.metadata
+                        }
+                        OrderLevelEvent::Update(update) => {
+                            if !update.changes.is_empty() {
+                                channels.login.record_l3_active();
+                            }
+                            &mut update.metadata
+                        }
+                        OrderLevelEvent::Reset(reset) => {
+                            if matches!(
+                                reset.reason,
+                                OrderLevelInterruption::SubscriptionRefused
+                                    | OrderLevelInterruption::SnapshotRefused
+                            ) {
+                                channels.login.record_l3_unavailable();
+                            }
+                            &mut reset.metadata
+                        }
                     };
                     metadata.session_generation = generation;
                     pending.queue_order_levels(channels, generation, event);
@@ -2485,6 +2928,9 @@ fn provider_instrument(
                 expiration_date: metadata.contract_expiry.clone(),
                 first_notice_date: metadata.first_notice_date.clone(),
                 last_trade_date: metadata.last_trade_date.clone(),
+                instrument_class: metadata
+                    .instrument_class
+                    .and_then(aeris_instruments::InstrumentClass::from_wire_i32),
             })
         }),
     };
@@ -2839,6 +3285,7 @@ mod tests {
         let (realtime_publications, published) = mpsc::sync_channel(8);
         let coordinator_wake = aeris_market_runtime::plugin::ProviderCoordinatorWake::for_tests();
         let login = super::RithmicLoginRevision::default();
+        let history_prewarm = std::sync::atomic::AtomicBool::new(false);
         let channels = super::ProviderChannels {
             catalog_controls: &catalog_controls,
             catalog_publications: &catalog_publications,
@@ -2847,6 +3294,7 @@ mod tests {
             coordinator_wake: &coordinator_wake,
             reconnect_delay: std::time::Duration::ZERO,
             login: &login,
+            history_prewarm: &history_prewarm,
         };
         let mut pending = super::PendingBooks::default();
 
@@ -2972,10 +3420,11 @@ mod tests {
 
     fn sent_search(issuer: CatalogIssuer, wire: NonZeroUsize) -> SentSearch {
         SentSearch {
-            issuer,
+            issuer: Some(issuer),
             wire,
             session: session_generation(1),
             lane: SearchLane::Symbols,
+            query: String::new(),
             exchange: None,
             maximum_results: 32,
             sent: Instant::now(),
@@ -3731,6 +4180,7 @@ mod tests {
         let (realtime_publications, _realtime_events) = mpsc::sync_channel(1);
         let coordinator_wake = aeris_market_runtime::plugin::ProviderCoordinatorWake::for_tests();
         let login = super::RithmicLoginRevision::default();
+        let history_prewarm = std::sync::atomic::AtomicBool::new(false);
         let channels = super::ProviderChannels {
             catalog_controls: &catalog_controls,
             catalog_publications: &catalog_publications,
@@ -3739,6 +4189,7 @@ mod tests {
             coordinator_wake: &coordinator_wake,
             reconnect_delay: std::time::Duration::ZERO,
             login: &login,
+            history_prewarm: &history_prewarm,
         };
         let (_environment_sender, environment) = mpsc::sync_channel(1);
         let mut environment_state = EnvironmentState {
@@ -4107,5 +4558,106 @@ mod tests {
         state.observe(RithmicEnvironmentEvent::Power(PowerEvent::Resumed));
         assert_eq!(state.network, NetworkEvent::Available);
         assert!(!state.suspended);
+    }
+
+    #[test]
+    fn protocol_instrument_propagates_instrument_class_for_chart_descriptors() {
+        let descriptor = super::InstrumentDescriptor {
+            instrument_id: "instrument:rithmic:CME:NQZ6".to_string(),
+            provider_symbol: "NQZ6".to_string(),
+            display_symbol: "NQZ6".to_string(),
+            venue_id: "CME".to_string(),
+            price_scale: 2,
+            quantity_scale: 0,
+            price_increment: Some(25),
+            contract: Some(Box::new(super::InstrumentContractMetadata {
+                point_value: Some((20, 0)),
+                currency: Some("USD".to_string()),
+                expiration_date: Some("2026-12-18".to_string()),
+                first_notice_date: None,
+                last_trade_date: None,
+                instrument_class: Some(aeris_instruments::InstrumentClass::Future),
+            })),
+        };
+        let installed =
+            super::protocol_instrument(4, 1, descriptor, "rithmic-test-cme".to_string());
+        let chart_descriptor = aeris_market_runtime::InstrumentDescriptor::from_install(
+            &installed,
+            &crate::rithmic::RITHMIC_PRESENTATION,
+            true,
+        )
+        .expect("Rithmic future descriptor validates");
+        assert_eq!(
+            chart_descriptor.asset_class,
+            aeris_instruments::InstrumentClass::Future
+        );
+        assert_eq!(chart_descriptor.currency.as_deref(), Some("USD"));
+    }
+
+    #[test]
+    fn listing_prewarm_populates_cache_coalesces_empty_query_and_stays_silent_on_rejection() {
+        let (publications, published) = publications(8);
+        let session = RecordingSession::on(1);
+        let mut commands = CatalogCommands::default();
+
+        super::prewarm_listing(&session, session_generation(1), &mut commands);
+        let first = session.take();
+        assert_eq!(
+            commands_of(&first),
+            [&SessionCommand::Listing {
+                maximum_results: MAXIMUM_RITHMIC_SEARCH_RESULTS
+            }]
+        );
+        // Calling prewarm again on the same generation sends no second request.
+        super::prewarm_listing(&session, session_generation(1), &mut commands);
+        assert!(session.take().is_empty());
+
+        // An empty-query consumer search arriving mid-prewarm waits and is answered
+        // directly from the cached prewarm listing without a second wire request.
+        submit(
+            &session,
+            &publications,
+            &mut commands,
+            search_control(41, 1, ""),
+        );
+        assert!(session.take().is_empty());
+
+        complete_listing(
+            &publications,
+            &mut commands,
+            1,
+            first[0].0,
+            listed(&[("NQ", "CME"), ("ES", "CME")]),
+        );
+        // The prewarm itself emits no consumer publication.
+        assert!(published.try_recv().is_err());
+
+        dispatch_queued_searches(&session, &publications, 7, &mut commands);
+        assert!(
+            session.take().is_empty(),
+            "queued empty query hit the cache"
+        );
+        assert_eq!(
+            answer(published.try_recv().expect("queued consumer answered")),
+            (41, 1, vec!["NQ@CME".to_string(), "ES@CME".to_string()])
+        );
+
+        // On a new session generation, a rejected prewarm produces no consumer rejection.
+        session.generation.set(Some(session_generation(2)));
+        super::prewarm_listing(&session, session_generation(2), &mut commands);
+        let second = session.take();
+        assert_eq!(second.len(), 1);
+        let _ = publish_catalog_callback(
+            &publications,
+            7,
+            AdapterCatalogEvent::CommandRejected {
+                session_generation: Some(session_generation(2)),
+                command_generation: second[0].0,
+                reason: RithmicCatalogRejection::SearchRejected,
+            },
+            &mut commands,
+        );
+        assert!(published.try_recv().is_err());
+        assert!(!commands.search_in_flight());
     }
 }

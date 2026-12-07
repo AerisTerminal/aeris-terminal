@@ -2,8 +2,8 @@ use super::{
     StudyDefinition, StudyExecutionContext, StudyInstanceId, StudyInvalidationPolicy,
     StudyRuntimeError, StudySettings, StudyUpdateCadence,
 };
-use aeris_market_data::BarSeriesKey;
 use crate::engine::{MarketDataLeaseId, StreamRequirements};
+use aeris_market_data::BarSeriesKey;
 use std::any::Any;
 use std::sync::Arc;
 

@@ -19,7 +19,7 @@ use aeris_trading::market::{FeedReason, FeedState};
 use aeris_trading::{
     AccountPnl, Fill, Order, OrderEvent, OrderId, Position, TradingAccount, TradingAccountId,
 };
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -63,6 +63,9 @@ pub struct WorkingSet {
     /// Recent executions and open trades, newest activity first.
     pub round_trips: Vec<TradeRoundTrip>,
     pub connected_broker_accounts: BTreeSet<TradingAccountId>,
+    pub broker_venue_status: aeris_trading::venue::BrokerVenueStatus,
+    pub broker_account_metadata:
+        BTreeMap<TradingAccountId, aeris_trading::venue::BrokerAccountMetadata>,
     pub position_pnl: Vec<PositionPnl>,
     pub account_pnl: Vec<AccountPnl>,
     pub risk_profiles: Vec<RiskProfile>,
@@ -343,6 +346,9 @@ pub(crate) struct PublicationState {
     published_revision: u64,
     /// The mark stamp the last publication carried.
     published_mark_revision: u64,
+    /// True when an in-memory working-set field (such as broker venue status or live day P&L)
+    /// changed without a SQLite revision write and must be published immediately.
+    dirty_working_set: bool,
     last_mark_publish: Option<Duration>,
     pending_marks: bool,
     mark_flush_at: Option<Duration>,
@@ -366,7 +372,12 @@ impl crate::TradingCore {
         // The join is current: later changes compare against the published stamps.
         self.publication.published_revision = self.state.revision;
         self.publication.published_mark_revision = self.mark_revision;
+        self.publication.dirty_working_set = false;
         Ok((id, slot))
+    }
+
+    pub(crate) const fn mark_working_set_dirty(&mut self) {
+        self.publication.dirty_working_set = true;
     }
 
     pub(crate) fn unsubscribe(&mut self, id: u64) {
@@ -382,7 +393,9 @@ impl crate::TradingCore {
             return;
         }
         let now = self.clock.monotonic();
-        if self.state.revision != self.publication.published_revision {
+        if self.state.revision != self.publication.published_revision
+            || self.publication.dirty_working_set
+        {
             self.publish(cause);
             return;
         }
@@ -436,6 +449,7 @@ impl crate::TradingCore {
         let now = self.clock.monotonic();
         self.publication.published_revision = self.state.revision;
         self.publication.published_mark_revision = self.mark_revision;
+        self.publication.dirty_working_set = false;
         // Every publication carries the latest marks, so any of them restarts the window.
         self.publication.last_mark_publish = Some(now);
         self.publication.pending_marks = false;
@@ -528,6 +542,8 @@ impl crate::TradingCore {
                 &self.state.trade_cycles,
             )?,
             connected_broker_accounts: self.connected_broker_accounts.clone(),
+            broker_venue_status: self.broker_venue_status.clone(),
+            broker_account_metadata: self.broker_account_metadata.clone(),
             position_pnl: self.position_pnl()?,
             account_pnl: self.account_pnl()?,
             risk_profiles: self.state.risk_profiles.values().cloned().collect(),

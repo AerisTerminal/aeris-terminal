@@ -61,6 +61,21 @@ pub enum RithmicOrderType {
 pub struct AccountListRequest<'a> {
     pub fcm_id: Option<&'a str>,
     pub ib_id: Option<&'a str>,
+    pub user_type: Option<RithmicUserType>,
+}
+
+/// Lists risk/currency limits for the accounts visible to the logged-in user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AccountRmsInfoRequest<'a> {
+    pub fcm_id: Option<&'a str>,
+    pub ib_id: Option<&'a str>,
+    pub user_type: Option<RithmicUserType>,
+}
+
+/// Lists market-data exchange entitlements for the logged-in user.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExchangePermissionsRequest<'a> {
+    pub user: Option<&'a str>,
 }
 
 /// Lists trade routes; with `subscribe_for_updates` the plant pushes route
@@ -179,6 +194,8 @@ pub struct ExitPositionRequest<'a> {
 pub enum OrderPlantRequest<'a> {
     LoginInfo,
     AccountList(AccountListRequest<'a>),
+    AccountRmsInfo(AccountRmsInfoRequest<'a>),
+    ExchangePermissions(ExchangePermissionsRequest<'a>),
     SubscribeOrderUpdates(RithmicAccountKey<'a>),
     TradeRoutes(TradeRoutesRequest),
     NewOrder(NewOrderRequest<'a>),
@@ -203,6 +220,8 @@ impl OrderPlantRequest<'_> {
         match self {
             Self::LoginInfo => RithmicRequestKind::LoginInfo,
             Self::AccountList(_) => RithmicRequestKind::AccountList,
+            Self::AccountRmsInfo(_) => RithmicRequestKind::AccountRmsInfo,
+            Self::ExchangePermissions(_) => RithmicRequestKind::ExchangePermissions,
             Self::SubscribeOrderUpdates(_) => RithmicRequestKind::OrderUpdates,
             Self::TradeRoutes(_) => RithmicRequestKind::TradeRoutes,
             Self::NewOrder(_) => RithmicRequestKind::NewOrder,
@@ -493,11 +512,35 @@ pub struct RithmicPositionExitReply {
     pub outcome: RithmicRequestOutcome,
 }
 
+/// Account RMS / currency info row from `response_account_rms_info` (template 305).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RithmicAccountRmsInfo {
+    pub fcm_id: Option<String>,
+    pub ib_id: Option<String>,
+    pub account_id: RithmicAccountRef,
+    pub currency: Option<String>,
+    pub status: Option<String>,
+    pub loss_limit: Option<RithmicDecimal>,
+    pub min_account_balance: Option<RithmicDecimal>,
+    pub max_order_quantity: Option<u32>,
+}
+
+/// Per-exchange market-data entitlement row from `response_list_exchange_permissions`
+/// (template 343).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RithmicExchangePermission {
+    pub exchange: String,
+    pub level_1_market_data: Option<String>,
+    pub level_2_market_data: Option<String>,
+}
+
 /// Sanitized order-plant message decoded from one provider WebSocket message.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecodedOrderMessage {
     LoginInfo(RithmicLoginInfo),
     Account(RithmicAccount),
+    AccountRmsInfo(RithmicAccountRmsInfo),
+    ExchangePermission(RithmicExchangePermission),
     TradeRoute(RithmicTradeRoute),
     TradeRouteUpdate(RithmicTradeRoute),
     OrderCommand(RithmicOrderCommandReply),
@@ -523,18 +566,19 @@ pub(crate) const fn decode(
 #[cfg(rithmic_kit)]
 mod kit {
     use super::{
-        AccountListRequest, BracketLevelUpdateRequest, BracketOrderRequest, CancelAllOrdersRequest,
-        CancelOrderRequest, DecodedOrderMessage, ExecutionReplayRequest, ExitPositionRequest,
+        AccountListRequest, AccountRmsInfoRequest, BracketLevelUpdateRequest, BracketOrderRequest,
+        CancelAllOrdersRequest, CancelOrderRequest, DecodedOrderMessage,
+        ExchangePermissionsRequest, ExecutionReplayRequest, ExitPositionRequest,
         FillHistoryRequest, MAXIMUM_BRACKET_LEVELS, MAXIMUM_FILL_HISTORY_RECORDS,
         MAXIMUM_FILL_HISTORY_WINDOW_SECONDS, ModifyOrderRequest, NewOrderRequest,
-        OrderPlantRequest, RithmicAccount, RithmicBracketLevel, RithmicBracketLevelRow,
-        RithmicBracketLevelState, RithmicBracketSide, RithmicBracketUpdate,
-        RithmicExchangeNotifyType, RithmicExchangeOrderNotification, RithmicFill,
-        RithmicFillHistoryRow, RithmicLoginInfo, RithmicOrderCommandReply, RithmicOrderDetails,
-        RithmicOrderDuration, RithmicOrderNotification, RithmicOrderNotifyType,
-        RithmicOrderPlacement, RithmicOrderSide, RithmicOrderType, RithmicPositionExitReply,
-        RithmicReportedBracketType, RithmicReportedPriceType, RithmicReportedSide,
-        RithmicRequestCompletion, RithmicTradeRoute, RithmicUserType,
+        OrderPlantRequest, RithmicAccount, RithmicAccountRmsInfo, RithmicBracketLevel,
+        RithmicBracketLevelRow, RithmicBracketLevelState, RithmicBracketSide, RithmicBracketUpdate,
+        RithmicExchangeNotifyType, RithmicExchangeOrderNotification, RithmicExchangePermission,
+        RithmicFill, RithmicFillHistoryRow, RithmicLoginInfo, RithmicOrderCommandReply,
+        RithmicOrderDetails, RithmicOrderDuration, RithmicOrderNotification,
+        RithmicOrderNotifyType, RithmicOrderPlacement, RithmicOrderSide, RithmicOrderType,
+        RithmicPositionExitReply, RithmicReportedBracketType, RithmicReportedPriceType,
+        RithmicReportedSide, RithmicRequestCompletion, RithmicTradeRoute, RithmicUserType,
     };
     use crate::{
         ProtocolError, RithmicRequestKind, RithmicRequestOutcome,
@@ -547,10 +591,13 @@ mod kit {
     };
     use prost::Message;
 
+    const USER_ACCOUNT_UPDATE: i32 = 76;
     const LOGIN_INFO_REQUEST: i32 = 300;
     const LOGIN_INFO_RESPONSE: i32 = 301;
     const ACCOUNT_LIST_REQUEST: i32 = 302;
     const ACCOUNT_LIST_RESPONSE: i32 = 303;
+    const ACCOUNT_RMS_INFO_REQUEST: i32 = 304;
+    const ACCOUNT_RMS_INFO_RESPONSE: i32 = 305;
     const ORDER_UPDATES_REQUEST: i32 = 308;
     const ORDER_UPDATES_RESPONSE: i32 = 309;
     const TRADE_ROUTES_REQUEST: i32 = 310;
@@ -575,12 +622,17 @@ mod kit {
     const SHOW_BRACKETS_RESPONSE: i32 = 339;
     const SHOW_BRACKET_STOPS_REQUEST: i32 = 340;
     const SHOW_BRACKET_STOPS_RESPONSE: i32 = 341;
+    const LIST_EXCHANGE_PERMISSIONS_REQUEST: i32 = 342;
+    const LIST_EXCHANGE_PERMISSIONS_RESPONSE: i32 = 343;
     const CANCEL_ALL_ORDERS_REQUEST: i32 = 346;
     const CANCEL_ALL_ORDERS_RESPONSE: i32 = 347;
     const TRADE_ROUTE_UPDATE: i32 = 350;
     const RITHMIC_ORDER_NOTIFICATION: i32 = 351;
     const EXCHANGE_ORDER_NOTIFICATION: i32 = 352;
     const BRACKET_UPDATE: i32 = 353;
+    const EASY_TO_BORROW_UPDATE: i32 = 355;
+    const ACCOUNT_RMS_UPDATES: i32 = 356;
+    const USER_INFO_UPDATE: i32 = 357;
     /// Account risk-limit push, observed on Rithmic Test right after a
     /// position exit.
     const ACCOUNT_RMS_UPDATE: i32 = 358;
@@ -595,6 +647,8 @@ mod kit {
     pub(crate) const OUTBOUND_TEMPLATES: &[i32] = &[
         LOGIN_INFO_REQUEST,
         ACCOUNT_LIST_REQUEST,
+        ACCOUNT_RMS_INFO_REQUEST,
+        LIST_EXCHANGE_PERMISSIONS_REQUEST,
         ORDER_UPDATES_REQUEST,
         TRADE_ROUTES_REQUEST,
         NEW_ORDER_REQUEST,
@@ -637,6 +691,10 @@ mod kit {
             }
             .encode_to_vec()),
             OrderPlantRequest::AccountList(request) => encode_account_list(request),
+            OrderPlantRequest::AccountRmsInfo(request) => encode_account_rms_info(request),
+            OrderPlantRequest::ExchangePermissions(request) => {
+                encode_exchange_permissions(request)
+            }
             OrderPlantRequest::SubscribeOrderUpdates(account) => account_request!(
                 RequestSubscribeForOrderUpdates,
                 ORDER_UPDATES_REQUEST,
@@ -681,12 +739,58 @@ mod kit {
                 validate_string(field, value)?;
             }
         }
+        let user_type = match request.user_type {
+            Some(RithmicUserType::Fcm) => rti::request_account_list::UserType::Fcm,
+            Some(RithmicUserType::Ib) => rti::request_account_list::UserType::Ib,
+            Some(RithmicUserType::Admin | RithmicUserType::Trader) | None => {
+                rti::request_account_list::UserType::Trader
+            }
+        };
         Ok(rti::RequestAccountList {
             template_id: ACCOUNT_LIST_REQUEST,
             user_msg: Vec::new(),
             fcm_id: request.fcm_id.map(str::to_string),
             ib_id: request.ib_id.map(str::to_string),
-            user_type: Some(rti::request_account_list::UserType::Trader.into()),
+            user_type: Some(user_type.into()),
+        }
+        .encode_to_vec())
+    }
+
+    fn encode_account_rms_info(
+        request: AccountRmsInfoRequest<'_>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        for (field, value) in [("fcm_id", request.fcm_id), ("ib_id", request.ib_id)] {
+            if let Some(value) = value {
+                validate_string(field, value)?;
+            }
+        }
+        let user_type = match request.user_type {
+            Some(RithmicUserType::Fcm) => rti::request_account_rms_info::UserType::Fcm,
+            Some(RithmicUserType::Ib) => rti::request_account_rms_info::UserType::Ib,
+            Some(RithmicUserType::Admin | RithmicUserType::Trader) | None => {
+                rti::request_account_rms_info::UserType::Trader
+            }
+        };
+        Ok(rti::RequestAccountRmsInfo {
+            template_id: ACCOUNT_RMS_INFO_REQUEST,
+            user_msg: Vec::new(),
+            fcm_id: request.fcm_id.map(str::to_string),
+            ib_id: request.ib_id.map(str::to_string),
+            user_type: Some(user_type.into()),
+        }
+        .encode_to_vec())
+    }
+
+    fn encode_exchange_permissions(
+        request: ExchangePermissionsRequest<'_>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        if let Some(user) = request.user {
+            validate_string("user", user)?;
+        }
+        Ok(rti::RequestListExchangePermissions {
+            template_id: LIST_EXCHANGE_PERMISSIONS_REQUEST,
+            user_msg: Vec::new(),
+            user: request.user.map(str::to_string),
         }
         .encode_to_vec())
     }
@@ -1129,6 +1233,8 @@ mod kit {
         match template {
             LOGIN_INFO_RESPONSE => decode_login_info(frame).map(Some),
             ACCOUNT_LIST_RESPONSE => decode_account_list(frame),
+            ACCOUNT_RMS_INFO_RESPONSE => decode_account_rms_info(frame),
+            LIST_EXCHANGE_PERMISSIONS_RESPONSE => decode_exchange_permissions(frame),
             ORDER_UPDATES_RESPONSE => terminal_reply(
                 frame,
                 RithmicRequestKind::OrderUpdates,
@@ -1195,9 +1301,13 @@ mod kit {
                 |message: &rti::ResponseReplayExecutions| (&message.user_msg, &message.rp_code),
             ),
             SHOW_FILL_HISTORY_RESPONSE => decode_fill_history(frame),
-            // Aeris reads no account risk limits yet; the push must not end
-            // the order session.
-            ACCOUNT_RMS_UPDATE => Ok(None),
+            // Unsolicited account/RMS/user pushes must not terminate the
+            // order-plant session.
+            USER_ACCOUNT_UPDATE
+            | EASY_TO_BORROW_UPDATE
+            | ACCOUNT_RMS_UPDATES
+            | USER_INFO_UPDATE
+            | ACCOUNT_RMS_UPDATE => Ok(None),
             template => Err(ProtocolError::UnsupportedTemplate(template)),
         }
     }
@@ -1362,6 +1472,85 @@ mod kit {
                         message.account_currency,
                     )?,
                 })))
+            }
+            ResponseFrame::Handler(_) => Err(ProtocolError::RejectedDataFrame),
+        }
+    }
+
+    fn decode_account_rms_info(frame: &[u8]) -> Result<Option<DecodedOrderMessage>, ProtocolError> {
+        let message =
+            rti::ResponseAccountRmsInfo::decode(frame).map_err(|_| ProtocolError::Decode)?;
+        match response_frame(
+            &message.user_msg,
+            &message.rq_handler_rp_code,
+            &message.rp_code,
+        )? {
+            ResponseFrame::Terminal(outcome) => Ok(Some(completion(
+                RithmicRequestKind::AccountRmsInfo,
+                outcome,
+            ))),
+            ResponseFrame::Handler(RithmicRequestOutcome::NoData)
+                if message.account_id.is_none() =>
+            {
+                Ok(None)
+            }
+            ResponseFrame::Handler(RithmicRequestOutcome::Accepted) => {
+                Ok(Some(DecodedOrderMessage::AccountRmsInfo(
+                    RithmicAccountRmsInfo {
+                        fcm_id: optional_string("rms.fcm_id", message.fcm_id)?,
+                        ib_id: optional_string("rms.ib_id", message.ib_id)?,
+                        account_id: account_ref("rms.account_id", message.account_id)?,
+                        currency: optional_string("rms.currency", message.currency)?,
+                        status: optional_string("rms.status", message.status)?,
+                        loss_limit: optional_price("rms.loss_limit", message.loss_limit)?,
+                        min_account_balance: optional_price(
+                            "rms.min_account_balance",
+                            message.min_account_balance,
+                        )?,
+                        max_order_quantity: optional_count(
+                            "rms.max_order_quantity",
+                            message.max_order_quantity,
+                        )?,
+                    },
+                )))
+            }
+            ResponseFrame::Handler(_) => Err(ProtocolError::RejectedDataFrame),
+        }
+    }
+
+    fn decode_exchange_permissions(
+        frame: &[u8],
+    ) -> Result<Option<DecodedOrderMessage>, ProtocolError> {
+        let message = rti::ResponseListExchangePermissions::decode(frame)
+            .map_err(|_| ProtocolError::Decode)?;
+        match response_frame(
+            &message.user_msg,
+            &message.rq_handler_rp_code,
+            &message.rp_code,
+        )? {
+            ResponseFrame::Terminal(outcome) => Ok(Some(completion(
+                RithmicRequestKind::ExchangePermissions,
+                outcome,
+            ))),
+            ResponseFrame::Handler(RithmicRequestOutcome::NoData)
+                if message.exchange.is_none() =>
+            {
+                Ok(None)
+            }
+            ResponseFrame::Handler(RithmicRequestOutcome::Accepted) => {
+                Ok(Some(DecodedOrderMessage::ExchangePermission(
+                    RithmicExchangePermission {
+                        exchange: required_string("exchange_permission.exchange", message.exchange)?,
+                        level_1_market_data: optional_string(
+                            "exchange_permission.level_1_market_data",
+                            message.level_1_market_data,
+                        )?,
+                        level_2_market_data: optional_string(
+                            "exchange_permission.level_2_market_data",
+                            message.level_2_market_data,
+                        )?,
+                    },
+                )))
             }
             ResponseFrame::Handler(_) => Err(ProtocolError::RejectedDataFrame),
         }

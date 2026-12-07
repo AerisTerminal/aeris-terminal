@@ -2310,6 +2310,7 @@ mod tests {
             unrealized: unrealized.map(money),
             balance: balance.map(money),
             equity: None,
+            broker_day_pnl: None,
         }
     }
 
@@ -2434,6 +2435,8 @@ mod tests {
             round_trips: vec![open_round_trip("practice")],
             positions: vec![position],
             broker_balances: BTreeMap::new(),
+            broker_account_metadata: BTreeMap::new(),
+            broker_venue_status: aeris_trading::venue::BrokerVenueStatus::Idle,
             connected_broker_accounts: BTreeSet::new(),
             position_pnl: Vec::new(),
             account_pnl: vec![account_pnl("practice", "USD", Some(50_000), 0, Some(mark))],

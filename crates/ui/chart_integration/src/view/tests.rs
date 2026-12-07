@@ -1972,6 +1972,37 @@ fn last_value_cluster_uses_instrument_title_and_host_clock() {
 }
 
 #[test]
+fn sparse_fixed_interval_countdown_clamps_to_wall_clock_bar_boundary() {
+    let mut chart = interactive_chart();
+    // Simulate a 1m chart whose last bar is 12 minutes stale.
+    chart.bar_interval_seconds = Some(60);
+    let last_time = chart
+        .engine
+        .series_data(0)
+        .last()
+        .expect("replay has bars")
+        .time
+        .to_f64()
+        .expect("bar time fits f64");
+    let now_12m_and_17s_later = last_time + 12.0 * 60.0 + 17.0;
+    let clamped = chart.clamped_countdown_now_seconds(now_12m_and_17s_later);
+    chart.engine.set_now_seconds(clamped);
+    let measure =
+        |text: &str, _bold: bool| f64::from(u32::try_from(text.len()).unwrap_or(u32::MAX)) * 7.0;
+    let texts: Vec<String> = chart
+        .engine
+        .build_axis_frame(80.0, measure, measure)
+        .labels
+        .into_iter()
+        .map(|label| label.text)
+        .collect();
+    assert!(
+        texts.iter().any(|text| text == "00:43"),
+        "expected wall-clock clamped countdown 00:43, got: {texts:?}"
+    );
+}
+
+#[test]
 fn the_symbol_name_label_toggle_works_on_a_footprint_chart() {
     let mut chart = interactive_chart();
     let last_micros = chart

@@ -278,3 +278,28 @@ change_wakes_bound = no máximo {max} notificações de alteração da conta pod
 change_wakes_unavailable = as notificações de alteração da conta não estão disponíveis
 account_client_start_failed = não foi possível iniciar o cliente de conta do desktop
 stale_order_notice = A ordem mudou antes da sua edição; ela não foi modificada
+
+
+# Provider agreements
+agreements_button = Acordos
+agreements_checking = Verificando acordos…
+agreements_none_pending = Todos os acordos obrigatórios foram aceitos.
+agreement_subtitle = {provider} · Acordo {current} de {total}
+agreement_body_empty = Nenhum texto de acordo foi retornado pelo provedor. Use o portal web abaixo para revisar e aceitar este acordo.
+agreement_capacity_label = Status de assinante de dados de mercado (obrigatório)
+agreement_capacity_hint = Selecione seu status honestamente antes de aceitar. O Aeris nunca pré-seleciona isso para você.
+agreement_non_professional = Não profissional
+agreement_professional = Profissional
+agreement_accept = Aceitar acordo
+agreement_accepting = Aceitando
+agreement_open_web_portal = Abrir portal web
+agreement_recheck = Verificar novamente
+agreement_rechecking = Verificando
+
+# Broker plant status & entitlement
+connecting_status = Conectando…
+order_plant_offline_badge = Planta de ordens offline
+order_plant_connected = Planta de ordens conectada
+order_plant_offline = Planta de ordens offline
+order_plant_connecting = Conectando à planta de ordens da corretora…
+detecting_feed_level = Detectando…

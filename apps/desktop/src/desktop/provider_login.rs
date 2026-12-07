@@ -5,11 +5,13 @@ use super::settings_layout::described_setting_row;
 use super::*;
 use aeris_localization::{common, runtime, tr, trading};
 use aeris_market_runtime::{
-    ConnectMethod, LoginFieldKind, LoginFieldValue, ProviderLoginServer, SavedProviderLogin,
+    ConnectMethod, LoginFieldKind, LoginFieldValue, MarketDataUsageCapacity, PendingAgreement,
+    ProviderAuthError, ProviderLoginServer, SavedProviderLogin,
 };
 use zeroize::Zeroizing;
 
 const SELECT_MENU_MAX_HEIGHT: f32 = 280.0;
+const AGREEMENT_BODY_MAX_HEIGHT: f32 = 340.0;
 
 #[derive(Clone, Default)]
 pub(super) struct ProviderLoginView {
@@ -38,7 +40,11 @@ impl ProviderLoginView {
 
     pub(super) const fn busy(&self) -> bool {
         match self.operation {
-            Some(LoginOperation::SigningIn | LoginOperation::Forgetting) => true,
+            Some(
+                LoginOperation::SigningIn
+                | LoginOperation::Forgetting
+                | LoginOperation::CheckingAgreements,
+            ) => true,
             Some(LoginOperation::Checking) => matches!(self.saved, SavedLogin::Unchecked),
             None => false,
         }
@@ -48,6 +54,9 @@ impl ProviderLoginView {
         match (self.operation, &self.saved) {
             (Some(LoginOperation::SigningIn), _) => tr!(trading::SIGNING_IN_DETAIL).to_string(),
             (Some(LoginOperation::Forgetting), _) => tr!(trading::DISCONNECTING_DETAIL).to_string(),
+            (Some(LoginOperation::CheckingAgreements), _) => {
+                tr!(trading::AGREEMENTS_CHECKING).to_string()
+            }
             (Some(LoginOperation::Checking), SavedLogin::Unchecked) => {
                 tr!(trading::CHECKING_SAVED_LOGIN).to_string()
             }
@@ -64,16 +73,42 @@ pub(super) enum LoginOperation {
     Checking,
     SigningIn,
     Forgetting,
+    CheckingAgreements,
 }
 
-/// Signing in to providers: each provider's connection view, the open login form, and the
-/// running login operations and server discovery.
+/// Signing in to providers: each provider's connection view, the open login form,
+/// any active in-app agreement review modal, and the running operations.
 #[derive(Default)]
 pub(super) struct ProviderLoginFlow {
     connections: DataConnections,
+    /// Last non-secret server/system selection remembered across disconnects for faster re-login.
+    last_saved: std::collections::BTreeMap<&'static str, SavedProviderLogin>,
     form: Option<ProviderLoginForm>,
+    agreement_modal: Option<ProviderAgreementModal>,
+    agreement_operation: Option<gpui::Task<()>>,
     operations: std::collections::BTreeMap<&'static str, gpui::Task<()>>,
     discovery: Option<gpui::Task<()>>,
+}
+
+struct ProviderAgreementModal {
+    provider: ProviderId,
+    agreements: Vec<PendingAgreement>,
+    /// Explicitly chosen by the user; never defaulted or pre-selected.
+    usage_capacity: Option<MarketDataUsageCapacity>,
+    submitting: bool,
+    rechecking: bool,
+    error: Option<String>,
+    during_sign_in: bool,
+}
+
+enum LoginOperationOutcome {
+    Saved(Option<SavedProviderLogin>),
+    AgreementsRequired(Vec<PendingAgreement>),
+}
+
+enum AgreementActionOutcome {
+    Remaining(Vec<PendingAgreement>),
+    Completed(Option<SavedProviderLogin>),
 }
 
 struct ProviderLoginForm {
@@ -90,6 +125,10 @@ struct ProviderLoginForm {
 impl ProviderLoginFlow {
     pub(super) const fn connections(&self) -> &DataConnections {
         &self.connections
+    }
+
+    pub(super) const fn agreement_modal_open(&self) -> bool {
+        self.agreement_modal.is_some()
     }
 }
 
@@ -114,9 +153,17 @@ fn login_field_label(kind: LoginFieldKind) -> &'static str {
     }
 }
 
-fn retained_system(chosen: Option<String>, systems: &[String]) -> Option<String> {
+fn retained_system(
+    chosen: Option<String>,
+    preferred_default: Option<&str>,
+    systems: &[String],
+) -> Option<String> {
     chosen
         .filter(|system| systems.contains(system))
+        .or_else(|| {
+            preferred_default
+                .and_then(|preferred| systems.iter().find(|s| s.as_str() == preferred).cloned())
+        })
         .or_else(|| match systems {
             [only] => Some(only.clone()),
             _ => None,
@@ -136,11 +183,11 @@ impl SubmittedLogin {
             .collect()
     }
 
-    fn submit(
+    fn submit<E>(
         &self,
         provider: ProviderId,
-        sign_in: impl FnOnce(&str, &[LoginFieldValue<'_>]) -> Result<(), String>,
-    ) -> Result<(), String> {
+        sign_in: impl FnOnce(&str, &[LoginFieldValue<'_>]) -> Result<(), E>,
+    ) -> Result<(), E> {
         sign_in(provider.id(), &self.values())
     }
 }
@@ -184,12 +231,15 @@ impl TerminalApp {
             .map(|view| &view.saved)
         {
             Some(SavedLogin::Saved(saved)) => Some(saved.clone()),
-            _ => None,
+            _ => self.provider_login.last_saved.get(provider.id()).cloned(),
         };
         let server = saved
             .as_ref()
             .and_then(|saved| servers.iter().find(|server| server.id == saved.server_id))
             .map_or(first.id, |server| server.id);
+        let initial_system = saved
+            .map(|saved| saved.system_name)
+            .or_else(|| schema.default_system.map(str::to_string));
         let inputs = schema
             .fields
             .iter()
@@ -216,7 +266,7 @@ impl TerminalApp {
             servers,
             server,
             systems: Systems::Discovering,
-            system: saved.map(|saved| saved.system_name),
+            system: initial_system,
             dropdown: None,
             inputs,
             message: None,
@@ -343,12 +393,16 @@ impl TerminalApp {
             self.discover_provider_systems(cx);
             return;
         }
+        let default_system = provider.descriptor().and_then(|descriptor| match descriptor.connect {
+            ConnectMethod::VaultCredentials { schema } => schema.default_system,
+            _ => None,
+        });
         form.systems = match result {
             Ok(systems) if systems.is_empty() => {
                 Systems::Failed(tr!(trading::SERVER_OFFERS_NO_SYSTEMS).to_string())
             }
             Ok(systems) => {
-                form.system = retained_system(form.system.take(), &systems);
+                form.system = retained_system(form.system.take(), default_system, &systems);
                 Systems::Listed(systems)
             }
             Err(error) => Systems::Failed(error),
@@ -438,13 +492,35 @@ impl TerminalApp {
         let market = self.lifecycle.market().clone();
         let work = cx.background_executor().spawn(async move {
             match (operation, login) {
-                (LoginOperation::Checking, _) => market.saved_provider_login(provider.id()),
-                (LoginOperation::Forgetting, _) => {
-                    market.forget_provider_login(provider.id()).map(|()| None)
+                (LoginOperation::Checking, _) => market
+                    .saved_provider_login(provider.id())
+                    .map(LoginOperationOutcome::Saved),
+                (LoginOperation::Forgetting, _) => market
+                    .forget_provider_login(provider.id())
+                    .map(|()| LoginOperationOutcome::Saved(None)),
+                (LoginOperation::CheckingAgreements, _) => {
+                    match market.pending_provider_agreements(provider.id()) {
+                        Ok(agreements) if !agreements.is_empty() => {
+                            Ok(LoginOperationOutcome::AgreementsRequired(agreements))
+                        }
+                        Ok(_) => market
+                            .saved_provider_login(provider.id())
+                            .map(LoginOperationOutcome::Saved),
+                        Err(error) => Err(error.to_string()),
+                    }
                 }
                 (LoginOperation::SigningIn, Some(login)) => {
-                    login.submit(provider, |id, fields| market.sign_in_provider(id, fields))?;
-                    market.saved_provider_login(provider.id())
+                    match login.submit(provider, |id, fields| market.sign_in_provider(id, fields)) {
+                        Ok(()) => market
+                            .saved_provider_login(provider.id())
+                            .map(LoginOperationOutcome::Saved),
+                        Err(ProviderAuthError::AgreementRequired(agreements))
+                            if !agreements.is_empty() =>
+                        {
+                            Ok(LoginOperationOutcome::AgreementsRequired(agreements))
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
                 }
                 (LoginOperation::SigningIn, None) => Err(tr!(trading::ENTER_LOGIN).to_string()),
             }
@@ -470,22 +546,61 @@ impl TerminalApp {
         cx.notify();
     }
 
+    pub(super) fn check_provider_agreements(
+        &mut self,
+        provider: ProviderId,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_provider_login_operation(
+            provider,
+            LoginOperation::CheckingAgreements,
+            None,
+            window,
+            cx,
+        );
+    }
+
     fn finish_provider_login_operation(
         &mut self,
         provider: ProviderId,
         operation: LoginOperation,
-        result: Result<Option<SavedProviderLogin>, String>,
+        result: Result<LoginOperationOutcome, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let view = self.provider_login.connections.view_mut(provider);
         view.operation = None;
         match (operation, result) {
-            (_, Ok(saved)) => {
+            (_, Ok(LoginOperationOutcome::AgreementsRequired(agreements))) => {
+                self.provider_login.agreement_modal = Some(ProviderAgreementModal {
+                    provider,
+                    agreements,
+                    usage_capacity: None,
+                    submitting: false,
+                    rechecking: false,
+                    error: None,
+                    during_sign_in: operation == LoginOperation::SigningIn,
+                });
+            }
+            (_, Ok(LoginOperationOutcome::Saved(saved))) => {
+                if let Some(login) = &saved {
+                    self.provider_login
+                        .last_saved
+                        .insert(provider.id(), login.clone());
+                }
                 match (operation, &saved) {
-                    (LoginOperation::Checking, _) | (LoginOperation::SigningIn, None) => {}
+                    (LoginOperation::Checking, _) => {
+                        view.message = None;
+                        view.failed = false;
+                    }
+                    (LoginOperation::SigningIn, None) => {}
                     (LoginOperation::SigningIn, Some(login)) => {
                         view.message = Some(signed_in_message(login));
+                        view.failed = false;
+                    }
+                    (LoginOperation::CheckingAgreements, _) => {
+                        view.message = Some(tr!(trading::AGREEMENTS_NONE_PENDING).to_string());
                         view.failed = false;
                     }
                     (LoginOperation::Forgetting, _) => {
@@ -494,31 +609,8 @@ impl TerminalApp {
                     }
                 }
                 view.saved = saved.map_or(SavedLogin::Missing, SavedLogin::Saved);
-                if operation == LoginOperation::SigningIn
-                    && self
-                        .provider_login
-                        .form
-                        .as_ref()
-                        .is_some_and(|form| form.provider == provider)
-                {
-                    self.provider_login.form = None;
-                    if provider
-                        .descriptor()
-                        .is_some_and(|descriptor| descriptor.symbol_browser)
-                    {
-                        self.active_surface().update(cx, |surface, surface_cx| {
-                            surface.choose_symbol_scope(
-                                SymbolSearchScope::Provider(provider.id()),
-                                window,
-                                surface_cx,
-                            );
-                            surface.open_chrome_overlay(
-                                ChromeOverlay::Instrument,
-                                window,
-                                surface_cx,
-                            );
-                        });
-                    }
+                if operation == LoginOperation::SigningIn {
+                    self.complete_provider_sign_in_ui(provider, window, cx);
                 }
             }
             (LoginOperation::SigningIn, Err(error)) => {
@@ -539,12 +631,439 @@ impl TerminalApp {
                 view.message = Some(error);
                 view.failed = true;
             }
-            (LoginOperation::Forgetting, Err(error)) => {
+            (LoginOperation::Forgetting | LoginOperation::CheckingAgreements, Err(error)) => {
                 view.message = Some(error);
                 view.failed = true;
             }
         }
         cx.notify();
+    }
+
+    fn complete_provider_sign_in_ui(
+        &mut self,
+        provider: ProviderId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .provider_login
+            .form
+            .as_ref()
+            .is_some_and(|form| form.provider == provider)
+        {
+            self.provider_login.form = None;
+            if provider
+                .descriptor()
+                .is_some_and(|descriptor| descriptor.symbol_browser)
+            {
+                self.active_surface().update(cx, |surface, surface_cx| {
+                    surface.choose_symbol_scope(
+                        SymbolSearchScope::Provider(provider.id()),
+                        window,
+                        surface_cx,
+                    );
+                    surface.open_chrome_overlay(ChromeOverlay::Instrument, window, surface_cx);
+                });
+            }
+        }
+    }
+
+    fn close_provider_agreement_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.provider_login.agreement_modal.take() {
+            self.provider_login.agreement_operation = None;
+            self.lifecycle
+                .market()
+                .cancel_pending_provider_agreements(modal.provider.id());
+            cx.notify();
+        }
+    }
+
+    fn select_agreement_usage_capacity(
+        &mut self,
+        capacity: MarketDataUsageCapacity,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(modal) = &mut self.provider_login.agreement_modal
+            && !modal.submitting
+            && !modal.rechecking
+        {
+            modal.usage_capacity = Some(capacity);
+            modal.error = None;
+            cx.notify();
+        }
+    }
+
+    fn open_agreement_web_portal(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Err(error) = aeris_platform_runtime::open_system_browser(url) {
+            diagnostic!("Provider agreement web portal could not be opened: {error}");
+            if let Some(modal) = &mut self.provider_login.agreement_modal {
+                modal.error = Some(tr!(trading::BROWSER_OPEN_FAILED).to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn accept_current_provider_agreement(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.provider_login.agreement_modal else {
+            return;
+        };
+        if modal.submitting || modal.rechecking {
+            return;
+        }
+        let Some(agreement) = modal.agreements.first() else {
+            return;
+        };
+        if agreement.requires_usage_capacity && modal.usage_capacity.is_none() {
+            return;
+        }
+        let provider = modal.provider;
+        let agreement_id = agreement.id.clone();
+        let usage_capacity = modal.usage_capacity;
+        modal.submitting = true;
+        modal.error = None;
+        let market = self.lifecycle.market().clone();
+        let work = cx.background_executor().spawn(async move {
+            let remaining = market
+                .accept_provider_agreement(provider.id(), &agreement_id, usage_capacity)
+                .map_err(|error| error.to_string())?;
+            if remaining.is_empty() {
+                market
+                    .saved_provider_login(provider.id())
+                    .map(AgreementActionOutcome::Completed)
+            } else {
+                Ok(AgreementActionOutcome::Remaining(remaining))
+            }
+        });
+        self.spawn_agreement_task(work, window, cx);
+    }
+
+    fn recheck_provider_agreements(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(modal) = &mut self.provider_login.agreement_modal else {
+            return;
+        };
+        if modal.submitting || modal.rechecking {
+            return;
+        }
+        let provider = modal.provider;
+        modal.rechecking = true;
+        modal.error = None;
+        let market = self.lifecycle.market().clone();
+        let work = cx.background_executor().spawn(async move {
+            let remaining = market
+                .pending_provider_agreements(provider.id())
+                .map_err(|error| error.to_string())?;
+            if remaining.is_empty() {
+                market
+                    .saved_provider_login(provider.id())
+                    .map(AgreementActionOutcome::Completed)
+            } else {
+                Ok(AgreementActionOutcome::Remaining(remaining))
+            }
+        });
+        self.spawn_agreement_task(work, window, cx);
+    }
+
+    fn spawn_agreement_task(
+        &mut self,
+        work: gpui::Task<Result<AgreementActionOutcome, String>>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider_login.agreement_operation =
+            Some(cx.spawn_in(window, async move |terminal, cx| {
+                let result = work.await;
+                if let Err(error) = cx
+                    .update(|window, cx| {
+                        terminal.update(cx, |terminal, cx| {
+                            terminal.provider_login.agreement_operation = None;
+                            terminal.finish_agreement_action(result, window, cx);
+                        })
+                    })
+                    .and_then(|result| result)
+                    && terminal.upgrade().is_some()
+                {
+                    diagnostic!("Workspace could not receive agreement result: {error}");
+                }
+            }));
+        cx.notify();
+    }
+
+    fn finish_agreement_action(
+        &mut self,
+        result: Result<AgreementActionOutcome, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = &mut self.provider_login.agreement_modal else {
+            return;
+        };
+        modal.submitting = false;
+        modal.rechecking = false;
+        match result {
+            Ok(AgreementActionOutcome::Remaining(remaining)) => {
+                modal.agreements = remaining;
+                // Never carry a subscriber-status choice across agreements.
+                modal.usage_capacity = None;
+                modal.error = None;
+            }
+            Ok(AgreementActionOutcome::Completed(saved)) => {
+                let provider = modal.provider;
+                let during_sign_in = modal.during_sign_in;
+                self.provider_login.agreement_modal = None;
+                let view = self.provider_login.connections.view_mut(provider);
+                view.failed = false;
+                if let Some(login) = &saved {
+                    self.provider_login
+                        .last_saved
+                        .insert(provider.id(), login.clone());
+                    view.message = Some(if during_sign_in {
+                        signed_in_message(login)
+                    } else {
+                        tr!(trading::AGREEMENTS_NONE_PENDING).to_string()
+                    });
+                    view.saved = SavedLogin::Saved(login.clone());
+                } else {
+                    view.message = Some(tr!(trading::AGREEMENTS_NONE_PENDING).to_string());
+                }
+                if during_sign_in {
+                    self.complete_provider_sign_in_ui(provider, window, cx);
+                }
+            }
+            Err(error) => {
+                modal.error = Some(error);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn provider_agreement_layer(&self, terminal: &Entity<Self>) -> Option<AnyElement> {
+        let modal = self.provider_login.agreement_modal.as_ref()?;
+        let agreement = modal.agreements.first()?;
+        let theme = &self.theme;
+        let colors = theme.colors;
+        let provider_name = modal
+            .provider
+            .descriptor()
+            .map_or(tr!(trading::PROVIDER_FALLBACK), |descriptor| {
+                descriptor.display_name
+            });
+        let total = modal.agreements.len().to_string();
+        let subtitle = tr!(
+            trading::AGREEMENT_SUBTITLE,
+            provider = provider_name,
+            current = "1",
+            total = total
+        );
+        let dismiss = terminal.clone();
+        let cancel = terminal.clone();
+        let accept = terminal.clone();
+        let busy = modal.submitting || modal.rechecking;
+        let accept_disabled =
+            busy || (agreement.requires_usage_capacity && modal.usage_capacity.is_none());
+
+        let body_text = if agreement.body.trim().is_empty() {
+            tr!(trading::AGREEMENT_BODY_EMPTY).to_string()
+        } else {
+            agreement.body.clone()
+        };
+        let body_paragraphs = body_text
+            .split("\n\n")
+            .enumerate()
+            .map(|(index, paragraph)| {
+                div()
+                    .id(("provider_agreement_paragraph", index))
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .text_color(gpui_color(colors.text_primary))
+                    .child(paragraph.to_string())
+            })
+            .collect::<Vec<_>>();
+
+        let capacity_section = agreement.requires_usage_capacity.then(|| {
+            let choose_non_pro = terminal.clone();
+            let choose_pro = terminal.clone();
+            let selected = modal.usage_capacity;
+            div()
+                .mt_3()
+                .p_3()
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+                .border_1()
+                .border_color(gpui_color(colors.border_divider))
+                .bg(gpui_color(colors.surface_secondary))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui_color(colors.text_primary))
+                        .child(tr!(trading::AGREEMENT_CAPACITY_LABEL)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui_color(colors.text_secondary))
+                        .child(tr!(trading::AGREEMENT_CAPACITY_HINT)),
+                )
+                .child(
+                    div()
+                        .pt_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Button::new("provider_agreement_non_professional", theme)
+                                .variant(
+                                    if selected == Some(MarketDataUsageCapacity::NonProfessional) {
+                                        ButtonVariant::Inverse
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                )
+                                .button_size(ButtonSize::Sm)
+                                .label(tr!(trading::AGREEMENT_NON_PROFESSIONAL))
+                                .disabled(busy)
+                                .on_click(move |_, _, cx| {
+                                    choose_non_pro.update(cx, |terminal, terminal_cx| {
+                                        terminal.select_agreement_usage_capacity(
+                                            MarketDataUsageCapacity::NonProfessional,
+                                            terminal_cx,
+                                        );
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("provider_agreement_professional", theme)
+                                .variant(
+                                    if selected == Some(MarketDataUsageCapacity::Professional) {
+                                        ButtonVariant::Inverse
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                )
+                                .button_size(ButtonSize::Sm)
+                                .label(tr!(trading::AGREEMENT_PROFESSIONAL))
+                                .disabled(busy)
+                                .on_click(move |_, _, cx| {
+                                    choose_pro.update(cx, |terminal, terminal_cx| {
+                                        terminal.select_agreement_usage_capacity(
+                                            MarketDataUsageCapacity::Professional,
+                                            terminal_cx,
+                                        );
+                                    });
+                                }),
+                        ),
+                )
+        });
+
+        let fallback_row = agreement.url.clone().map(|url| {
+            let open_portal = terminal.clone();
+            let recheck = terminal.clone();
+            div()
+                .mt_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    Button::new("provider_agreement_open_portal", theme)
+                        .variant(ButtonVariant::Secondary)
+                        .button_size(ButtonSize::Sm)
+                        .label(tr!(trading::AGREEMENT_OPEN_WEB_PORTAL))
+                        .disabled(busy)
+                        .on_click(move |_, _, cx| {
+                            let target = url.clone();
+                            open_portal.update(cx, |terminal, terminal_cx| {
+                                terminal.open_agreement_web_portal(&target, terminal_cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("provider_agreement_recheck", theme)
+                        .variant(ButtonVariant::Secondary)
+                        .button_size(ButtonSize::Sm)
+                        .label(if modal.rechecking {
+                            tr!(trading::AGREEMENT_RECHECKING)
+                        } else {
+                            tr!(trading::AGREEMENT_RECHECK)
+                        })
+                        .loading(modal.rechecking)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            recheck.update(cx, |terminal, terminal_cx| {
+                                terminal.recheck_provider_agreements(window, terminal_cx);
+                            });
+                        }),
+                )
+        });
+
+        let error_banner = modal.error.as_ref().map(|message| {
+            div()
+                .mt_2()
+                .text_xs()
+                .text_color(gpui_color(colors.danger))
+                .child(message.clone())
+        });
+
+        Some(
+            Dialog::new(
+                "provider_agreement_modal",
+                DialogSize::Lg,
+                theme,
+                move |_, cx| {
+                    dismiss.update(cx, TerminalApp::close_provider_agreement_modal);
+                },
+            )
+            .title(agreement.title.clone())
+            .subtitle(subtitle)
+            .child(
+                div()
+                    .id("provider_agreement_body")
+                    .max_h(px(AGREEMENT_BODY_MAX_HEIGHT))
+                    .overflow_y_scroll()
+                    .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+                    .border_1()
+                    .border_color(gpui_color(colors.border_divider))
+                    .bg(gpui_color(colors.surface_secondary))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(body_paragraphs),
+            )
+            .children(capacity_section)
+            .children(fallback_row)
+            .children(error_banner)
+            .action(
+                Button::new("provider_agreement_cancel", theme)
+                    .variant(ButtonVariant::Secondary)
+                    .button_size(ButtonSize::Sm)
+                    .label(tr!(common::CANCEL))
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| {
+                        cancel.update(cx, TerminalApp::close_provider_agreement_modal);
+                    }),
+            )
+            .action(
+                Button::new("provider_agreement_accept", theme)
+                    .variant(ButtonVariant::Accent)
+                    .button_size(ButtonSize::Sm)
+                    .label(if modal.submitting {
+                        tr!(trading::AGREEMENT_ACCEPTING)
+                    } else {
+                        tr!(trading::AGREEMENT_ACCEPT)
+                    })
+                    .loading(modal.submitting)
+                    .disabled(accept_disabled)
+                    .on_click(move |_, window, cx| {
+                        accept.update(cx, |terminal, terminal_cx| {
+                            terminal.accept_current_provider_agreement(window, terminal_cx);
+                        });
+                    }),
+            )
+            .into_any_element(),
+        )
     }
 }
 
@@ -585,41 +1104,60 @@ pub(super) fn provider_login_form(
             .child(control)
             .into_any_element()
     };
-    let rows = schema
-        .fields
-        .iter()
-        .filter_map(|definition| {
-            let control = match definition.kind {
-                LoginFieldKind::Server => {
-                    field(server_dropdown(terminal, form, theme).into_any_element())
-                }
-                LoginFieldKind::System => {
-                    field(system_dropdown(terminal, form, theme).into_any_element())
-                }
-                LoginFieldKind::UserId | LoginFieldKind::Password => {
-                    accounts_panel::accounts_field(
-                        &form
-                            .inputs
-                            .iter()
-                            .find(|(field_id, _)| *field_id == definition.id)?
-                            .1,
-                        theme,
-                    )
-                }
-            };
-            let description = if definition.secret {
-                tr!(trading::CREDENTIAL_STORAGE_NOTE)
-            } else {
-                ""
-            };
-            Some(described_setting_row(
-                login_field_label(definition.kind),
-                [SharedString::from(description)],
-                control,
-                theme,
-            ))
-        })
-        .collect::<Vec<_>>();
+    let mut rows = Vec::new();
+    let mut hint_inserted = false;
+    for definition in schema.fields {
+        let control = match definition.kind {
+            LoginFieldKind::Server => {
+                field(server_dropdown(terminal, form, theme).into_any_element())
+            }
+            LoginFieldKind::System => {
+                field(system_dropdown(terminal, form, theme).into_any_element())
+            }
+            LoginFieldKind::UserId | LoginFieldKind::Password => {
+                let Some((_, input)) = form
+                    .inputs
+                    .iter()
+                    .find(|(field_id, _)| *field_id == definition.id)
+                else {
+                    continue;
+                };
+                accounts_panel::accounts_field(input, theme)
+            }
+        };
+        let description = if definition.secret {
+            tr!(trading::CREDENTIAL_STORAGE_NOTE)
+        } else {
+            ""
+        };
+        rows.push(described_setting_row(
+            login_field_label(definition.kind),
+            [SharedString::from(description)],
+            control,
+            theme,
+        ));
+        if definition.kind == LoginFieldKind::System
+            && !hint_inserted
+            && let Some(hint) = schema.helper_hint
+        {
+            hint_inserted = true;
+            rows.push(
+                div()
+                    .mb_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+                    .border(platform_border_width(theme))
+                    .border_color(gpui_color(colors.border_divider))
+                    .bg(gpui_color(colors.surface_secondary))
+                    .text_xs()
+                    .line_height(px(16.0))
+                    .text_color(gpui_color(colors.text_secondary))
+                    .child(hint)
+                    .into_any_element(),
+            );
+        }
+    }
     Some(
         div()
             .id("provider_login_form")
@@ -879,16 +1417,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rediscovery_keeps_an_offered_system_and_picks_a_lone_one() {
+    fn rediscovery_keeps_an_offered_system_and_picks_default_or_lone_one() {
         let offered = vec!["Paper".to_string(), "Live".to_string()];
         assert_eq!(
-            retained_system(Some("Live".to_string()), &offered),
+            retained_system(Some("Live".to_string()), Some("Paper"), &offered),
             Some("Live".to_string())
         );
-        assert_eq!(retained_system(Some("Gone".to_string()), &offered), None);
-        assert_eq!(retained_system(None, &offered), None);
         assert_eq!(
-            retained_system(None, &offered[..1]),
+            retained_system(Some("Gone".to_string()), Some("Paper"), &offered),
+            Some("Paper".to_string())
+        );
+        assert_eq!(retained_system(Some("Gone".to_string()), None, &offered), None);
+        assert_eq!(retained_system(None, None, &offered), None);
+        assert_eq!(
+            retained_system(None, Some("Paper"), &offered),
+            Some("Paper".to_string())
+        );
+        assert_eq!(
+            retained_system(None, None, &offered[..1]),
             Some("Paper".to_string())
         );
     }
@@ -953,7 +1499,7 @@ mod tests {
                             .all(|(value, field)| value.id == field.id)
                     );
                     vault.insert(id.to_string(), "vault-only fixture entry".to_string());
-                    Ok(())
+                    Ok::<(), ProviderAuthError>(())
                 })
                 .unwrap();
             assert_eq!(

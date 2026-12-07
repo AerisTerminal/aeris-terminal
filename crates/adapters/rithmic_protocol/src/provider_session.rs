@@ -26,7 +26,7 @@ use aeris_observability::diagnostic;
 #[cfg(test)]
 use aeris_platform_runtime::{CredentialVault, PowerEvent};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fmt,
     mem::size_of,
     num::NonZeroUsize,
@@ -59,7 +59,7 @@ const SESSION_COMMAND_BATCH: usize = 4;
 /// Maximum time a quiet provider socket may defer a newly queued read-only
 /// market command. This is deliberately much smaller than a UI frame so warm
 /// symbol changes reach the live session without a human-visible pause.
-const SESSION_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(2);
+const SESSION_COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(15);
 /// How long a stopping session may take to leave its read loop and log out
 /// before the driver aborts its socket. Stop-aware socket I/O notices the stop
 /// within one 100 ms poll slice, the stopping logout is bounded by
@@ -779,8 +779,12 @@ struct PendingSubscription {
 }
 
 type SymbolKey = (String, String);
-/// One completed search generation and the `(exchange, symbol)` pairs it returned.
-type RetainedSymbolSearch = (NonZeroUsize, BTreeSet<SymbolKey>);
+/// One completed search generation and the `(exchange, symbol)` pairs it returned,
+/// together with each result's parsed provider instrument class.
+type RetainedSymbolSearch = (
+    NonZeroUsize,
+    BTreeMap<SymbolKey, Option<aeris_instruments::InstrumentClass>>,
+);
 
 #[derive(Default)]
 struct CatalogCommandState {
@@ -803,7 +807,15 @@ impl CatalogCommandState {
             symbols
                 .results
                 .iter()
-                .map(|symbol| (symbol.exchange.clone(), symbol.symbol.clone()))
+                .map(|symbol| {
+                    (
+                        (symbol.exchange.clone(), symbol.symbol.clone()),
+                        symbol
+                            .instrument_type
+                            .as_deref()
+                            .and_then(crate::session_contract::parse_instrument_class),
+                    )
+                })
                 .collect(),
         ));
     }
@@ -821,7 +833,22 @@ impl CatalogCommandState {
             return Some(RithmicCatalogRejection::SupersededSearch);
         };
         let key = (selection.exchange.clone(), selection.symbol.clone());
-        (!symbols.contains(&key)).then_some(RithmicCatalogRejection::InstrumentUnavailable)
+        (!symbols.contains_key(&key)).then_some(RithmicCatalogRejection::InstrumentUnavailable)
+    }
+
+    /// Provider instrument class recorded on the retained search result for `selection`.
+    fn retained_instrument_class(
+        &self,
+        selection: &RithmicInstrumentSelection,
+    ) -> Option<aeris_instruments::InstrumentClass> {
+        let (_, symbols) = self
+            .retained_searches
+            .iter()
+            .find(|(generation, _)| *generation == selection.search_generation)?;
+        symbols
+            .get(&(selection.exchange.clone(), selection.symbol.clone()))
+            .copied()
+            .flatten()
     }
 }
 
@@ -1158,6 +1185,7 @@ mod tests {
                     expiration_date: Some("2027-06-18".to_string()),
                     first_notice_date: None,
                     last_trade_date: None,
+                    instrument_class: Some(aeris_instruments::InstrumentClass::Future),
                 })),
             },
             entitlement_id: "rithmic-test-cme".to_string(),
@@ -2823,6 +2851,10 @@ mod tests {
             .expect("reference terms");
         assert_eq!(terms.currency.as_deref(), Some("USD"));
         assert_eq!(terms.point_value, Some((2, 0)));
+        assert_eq!(
+            terms.instrument_class,
+            Some(aeris_instruments::InstrumentClass::Future)
+        );
         assert_eq!(selected.entitlement_id, entitlement_id);
         let callback = RithmicCatalogEvent::SelectionInstalled {
             session_generation: generation(1),

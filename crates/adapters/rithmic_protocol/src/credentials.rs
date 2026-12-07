@@ -1,24 +1,132 @@
 use crate::{RithmicCredentials, RithmicGateway};
+use aeris_provider_spi::ProviderFeedLevel;
 use core::fmt;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU8, AtomicU64, Ordering},
 };
 use zeroize::Zeroize;
 
+const FEED_LEVEL_DETECTING: u8 = 0;
+const FEED_LEVEL_L1: u8 = 1;
+const FEED_LEVEL_L2: u8 = 2;
+const FEED_LEVEL_L3: u8 = 3;
+
+#[derive(Debug, Default)]
+struct RithmicLoginRevisionInner {
+    revision: AtomicU64,
+    /// Runtime-detected market data entitlement tier for the active Rithmic login.
+    /// `0` = Detecting, `1` = L1, `2` = L2, `3` = L3.
+    feed_level: AtomicU8,
+}
+
 /// Monotonic counter advanced whenever the saved Rithmic login changes so
 /// market-data and broker-venue workers promptly retire stale sessions.
+/// Also carries the instance-scoped runtime-detected market data entitlement tier.
 #[derive(Clone, Debug, Default)]
-pub struct RithmicLoginRevision(Arc<AtomicU64>);
+pub struct RithmicLoginRevision(Arc<RithmicLoginRevisionInner>);
 
 impl RithmicLoginRevision {
     pub fn advance(&self) {
-        self.0.fetch_add(1, Ordering::AcqRel);
+        self.0
+            .feed_level
+            .store(FEED_LEVEL_DETECTING, Ordering::Release);
+        self.0.revision.fetch_add(1, Ordering::AcqRel);
     }
 
     #[must_use]
     pub fn current(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.revision.load(Ordering::Acquire)
+    }
+
+    /// Returns the runtime-detected market-data feed level for this login, or
+    /// `None` while still detecting.
+    #[must_use]
+    pub fn detected_feed_level(&self) -> Option<ProviderFeedLevel> {
+        match self.0.feed_level.load(Ordering::Acquire) {
+            FEED_LEVEL_L1 => Some(ProviderFeedLevel::TopOfBook),
+            FEED_LEVEL_L2 => Some(ProviderFeedLevel::PriceLevels),
+            FEED_LEVEL_L3 => Some(ProviderFeedLevel::OrderLevels),
+            _ => None,
+        }
+    }
+
+    /// Records exchange permissions reported by `ResponseListExchangePermissions`.
+    pub fn record_exchange_permissions(&self, level_1: bool, level_2: bool) {
+        if level_2 {
+            // Upgrade Detecting/L1 to L2 without downgrading an already-verified L3 stream.
+            if self
+                .0
+                .feed_level
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    (current < FEED_LEVEL_L2).then_some(FEED_LEVEL_L2)
+                })
+                .is_ok()
+            {}
+        } else if level_1 {
+            // Account explicitly has L1 without L2; clamp to L1 if not already proven L2/L3.
+            if self
+                .0
+                .feed_level
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                    (current == FEED_LEVEL_DETECTING).then_some(FEED_LEVEL_L1)
+                })
+                .is_ok()
+            {}
+        }
+    }
+
+    /// Records that L1 (`LAST_TRADE` / `BBO`) is streaming.
+    pub fn record_l1_active(&self) {
+        if self
+            .0
+            .feed_level
+            .compare_exchange(
+                FEED_LEVEL_DETECTING,
+                FEED_LEVEL_L1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {}
+    }
+
+    /// Records that L2 (`ORDER_BOOK`) was rejected or returned `NO_BOOK`; clamps to L1.
+    pub fn record_l2_unavailable(&self) {
+        self.0.feed_level.store(FEED_LEVEL_L1, Ordering::Release);
+    }
+
+    /// Records that L2 (`ORDER_BOOK`) depth levels are streaming.
+    pub fn record_l2_active(&self) {
+        if self
+            .0
+            .feed_level
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < FEED_LEVEL_L2).then_some(FEED_LEVEL_L2)
+            })
+            .is_ok()
+        {}
+    }
+
+    /// Records that L3 (`DEPTH_BY_ORDER`) succeeded.
+    pub fn record_l3_active(&self) {
+        self.0.feed_level.store(FEED_LEVEL_L3, Ordering::Release);
+    }
+
+    /// Records that L3 (`DEPTH_BY_ORDER`) was rejected; downgrades L3 to L2 without
+    /// altering L1-only detection.
+    pub fn record_l3_unavailable(&self) {
+        if self
+            .0
+            .feed_level
+            .compare_exchange(
+                FEED_LEVEL_L3,
+                FEED_LEVEL_L2,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {}
     }
 }
 

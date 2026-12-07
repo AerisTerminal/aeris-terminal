@@ -3,20 +3,21 @@ use crate::{
     DepthByOrderSnapshotRequest, DepthByOrderSubscription, InstrumentReferenceRequest,
     LoginRequest, MarketDataSubscription, OutboundRequest, ProtocolError, ReplayKind,
     RithmicGateway, RithmicOrderConnection, RithmicPlant, RithmicPnlConnection,
-    RithmicProtocolBackend, RithmicProtocolCodec, RithmicSessionError, RithmicSessionLimits,
-    SymbolSearchRequest, TickBarReplayRequest, TimeBarReplayRequest,
+    RithmicProtocolBackend, RithmicProtocolCodec, RithmicRepositoryConnection, RithmicSessionError,
+    RithmicSessionLimits, SymbolSearchRequest, TickBarReplayRequest, TimeBarReplayRequest,
     endpoint::RithmicEndpoint,
     network::{
         ConnectionAbort, RithmicWebSocket, begin_shutdown, connect_websocket, default_tls_config,
-        is_cancellation, set_deadline, stop_requested,
+        is_cancellation, set_deadline, set_stop, stop_requested,
     },
 };
 use aeris_observability::diagnostic;
 use chrono::{DateTime, SecondsFormat, Utc};
 use rustls::ClientConfig;
 use std::{
+    collections::BTreeMap,
     fmt,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant, SystemTime},
 };
 use tungstenite::{Bytes, Message};
@@ -26,6 +27,53 @@ use tungstenite::{Bytes, Message};
 /// waits at most this long for the provider's logout acknowledgement even when
 /// the configured `close_timeout` is longer.
 pub(crate) const STOPPING_LOGOUT_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long discovered system names for a public Rithmic gateway are reused
+/// across plant logins (`TICKER_PLANT`, `HISTORY_PLANT`, `ORDER_PLANT`,
+/// `PNL_PLANT`, `REPOSITORY_PLANT`) so subsequent plants skip the redundant
+/// discovery TLS+WSS round-trip.
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+struct GatewayDiscoveryEntry {
+    discovered_at: Instant,
+    systems: Vec<String>,
+}
+
+fn gateway_discovery_cache() -> &'static Mutex<BTreeMap<RithmicGateway, GatewayDiscoveryEntry>> {
+    static CACHE: OnceLock<Mutex<BTreeMap<RithmicGateway, GatewayDiscoveryEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn cached_gateway_has_system(gateway: RithmicGateway, system_name: &str, now: Instant) -> bool {
+    let cache = gateway_discovery_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.get(&gateway).is_some_and(|entry| {
+        now.saturating_duration_since(entry.discovered_at) < DISCOVERY_CACHE_TTL
+            && entry.systems.iter().any(|name| name == system_name)
+    })
+}
+
+fn record_gateway_systems(gateway: RithmicGateway, systems: Vec<String>, now: Instant) {
+    let mut cache = gateway_discovery_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.insert(
+        gateway,
+        GatewayDiscoveryEntry {
+            discovered_at: now,
+            systems,
+        },
+    );
+}
+
+fn invalidate_gateway_systems(gateway: RithmicGateway) {
+    let mut cache = gateway_discovery_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.remove(&gateway);
+}
 
 struct ConnectionControl<'a> {
     stop: Option<Arc<AtomicBool>>,
@@ -161,14 +209,15 @@ impl RithmicSession {
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<RithmicTickerConnection, RithmicSessionError> {
         let tls_config = default_tls_config()?;
-        Self::connect_with(
-            RithmicEndpoint::for_gateway(credentials.gateway),
+        Self::connect_public_plant(
             credentials,
             application,
             limits,
-            stop,
+            ConnectionControl { stop, abort: None },
             tls_config,
+            RithmicPlant::Ticker,
         )
+        .map(RithmicTickerConnection::new)
     }
 
     /// Performs system discovery, then logs in to the history plant on a fresh
@@ -184,8 +233,7 @@ impl RithmicSession {
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<RithmicHistoryConnection, RithmicSessionError> {
         let tls_config = default_tls_config()?;
-        Self::connect_plant_with(
-            RithmicEndpoint::for_gateway(credentials.gateway),
+        Self::connect_public_plant(
             credentials,
             application,
             limits,
@@ -209,8 +257,7 @@ impl RithmicSession {
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<RithmicOrderConnection, RithmicSessionError> {
         let tls_config = default_tls_config()?;
-        Self::connect_plant_with(
-            RithmicEndpoint::for_gateway(credentials.gateway),
+        Self::connect_public_plant(
             credentials,
             application,
             limits,
@@ -234,8 +281,7 @@ impl RithmicSession {
         stop: Option<Arc<AtomicBool>>,
     ) -> Result<RithmicPnlConnection, RithmicSessionError> {
         let tls_config = default_tls_config()?;
-        Self::connect_plant_with(
-            RithmicEndpoint::for_gateway(credentials.gateway),
+        Self::connect_public_plant(
             credentials,
             application,
             limits,
@@ -246,6 +292,31 @@ impl RithmicSession {
         .map(RithmicPnlConnection::new)
     }
 
+    /// Performs system discovery, then logs in to the Repository plant on a fresh
+    /// ephemeral WSS connection for checking and accepting user agreements.
+    ///
+    /// # Errors
+    ///
+    /// Returns a redacted terminal or transient session failure.
+    pub fn discover_and_login_repository(
+        credentials: RithmicCredentials<'_>,
+        application: RithmicApplication<'_>,
+        limits: RithmicSessionLimits,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Result<RithmicRepositoryConnection, RithmicSessionError> {
+        let tls_config = default_tls_config()?;
+        Self::connect_public_plant(
+            credentials,
+            application,
+            limits,
+            ConnectionControl { stop, abort: None },
+            tls_config,
+            RithmicPlant::Repository,
+        )
+        .map(RithmicRepositoryConnection::new)
+    }
+
+    #[cfg(test)]
     pub(crate) fn connect_with(
         endpoint: RithmicEndpoint,
         credentials: RithmicCredentials<'_>,
@@ -274,8 +345,7 @@ impl RithmicSession {
         abort: &ConnectionAbort,
     ) -> Result<RithmicTickerConnection, RithmicSessionError> {
         let tls_config = default_tls_config()?;
-        Self::connect_plant_with(
-            RithmicEndpoint::for_gateway(credentials.gateway),
+        Self::connect_public_plant(
             credentials,
             application,
             limits,
@@ -361,6 +431,29 @@ impl RithmicSession {
     }
 
     #[cfg(all(test, rithmic_kit))]
+    pub(crate) fn connect_repository_with(
+        endpoint: RithmicEndpoint,
+        credentials: RithmicCredentials<'_>,
+        application: RithmicApplication<'_>,
+        limits: RithmicSessionLimits,
+        tls_config: ClientConfig,
+    ) -> Result<RithmicRepositoryConnection, RithmicSessionError> {
+        Self::connect_plant_with(
+            endpoint,
+            credentials,
+            application,
+            limits,
+            ConnectionControl {
+                stop: None,
+                abort: None,
+            },
+            tls_config,
+            RithmicPlant::Repository,
+        )
+        .map(RithmicRepositoryConnection::new)
+    }
+
+    #[cfg(all(test, rithmic_kit))]
     pub(crate) fn connect_history_with(
         endpoint: RithmicEndpoint,
         credentials: RithmicCredentials<'_>,
@@ -426,6 +519,57 @@ impl RithmicSession {
         Ok(names)
     }
 
+    /// Connects to a public Rithmic gateway plant, reusing a recent system
+    /// discovery result for the same gateway so secondary plants (history,
+    /// order, P&L, repository) do not pay a redundant discovery TLS+WSS
+    /// handshake.
+    fn connect_public_plant(
+        credentials: RithmicCredentials<'_>,
+        application: RithmicApplication<'_>,
+        limits: RithmicSessionLimits,
+        control: ConnectionControl<'_>,
+        tls_config: ClientConfig,
+        plant: RithmicPlant,
+    ) -> Result<AuthenticatedConnection, RithmicSessionError> {
+        let endpoint = RithmicEndpoint::for_gateway(credentials.gateway);
+        let now = Instant::now();
+        let skip_discovery =
+            cached_gateway_has_system(credentials.gateway, credentials.system_name, now);
+        if !skip_discovery {
+            let systems = Self::discover_systems_with(
+                endpoint,
+                limits,
+                ConnectionControl {
+                    stop: control.stop.clone(),
+                    abort: control.abort,
+                },
+                tls_config.clone(),
+            )?;
+            let matched = systems.iter().any(|name| name == credentials.system_name);
+            record_gateway_systems(credentials.gateway, systems, Instant::now());
+            if !matched {
+                return Err(RithmicSessionError::SystemUnavailable);
+            }
+        }
+        let result = Self::login_plant_only(
+            endpoint,
+            credentials,
+            application,
+            limits,
+            control,
+            tls_config,
+            plant,
+        );
+        if matches!(
+            result,
+            Err(RithmicSessionError::LoginRejected | RithmicSessionError::SystemUnavailable)
+        ) {
+            invalidate_gateway_systems(credentials.gateway);
+        }
+        result
+    }
+
+    #[cfg(test)]
     fn connect_plant_with(
         endpoint: RithmicEndpoint,
         credentials: RithmicCredentials<'_>,
@@ -435,22 +579,45 @@ impl RithmicSession {
         tls_config: ClientConfig,
         plant: RithmicPlant,
     ) -> Result<AuthenticatedConnection, RithmicSessionError> {
-        let ConnectionControl { stop, abort } = control;
         let systems = Self::discover_systems_with(
             endpoint,
             limits,
             ConnectionControl {
-                stop: stop.clone(),
-                abort,
+                stop: control.stop.clone(),
+                abort: control.abort,
             },
             tls_config.clone(),
         )?;
         if !systems.iter().any(|name| name == credentials.system_name) {
             return Err(RithmicSessionError::SystemUnavailable);
         }
+        Self::login_plant_only(
+            endpoint,
+            credentials,
+            application,
+            limits,
+            control,
+            tls_config,
+            plant,
+        )
+    }
+
+    fn login_plant_only(
+        endpoint: RithmicEndpoint,
+        credentials: RithmicCredentials<'_>,
+        application: RithmicApplication<'_>,
+        limits: RithmicSessionLimits,
+        control: ConnectionControl<'_>,
+        tls_config: ClientConfig,
+        plant: RithmicPlant,
+    ) -> Result<AuthenticatedConnection, RithmicSessionError> {
+        let ConnectionControl { stop, abort } = control;
         let endpoint = endpoint.validate()?;
         let limits = limits.validate()?;
         let backend = RithmicProtocolBackend::detected();
+        if !backend.is_available() {
+            return Err(RithmicSessionError::KitUnavailable);
+        }
 
         let mut socket = connect_websocket(endpoint, limits, stop, abort, tls_config)?;
         set_deadline(&mut socket, Instant::now() + limits.response_timeout);
@@ -497,7 +664,15 @@ impl RithmicSession {
             }
             DecodedControlMessage::Login {
                 accepted: false, ..
-            } => Err(RithmicSessionError::LoginRejected),
+            } => {
+                diagnostic!(
+                    "Aeris Rithmic {} plant login refused on gateway={} system={}",
+                    plant.name(),
+                    credentials.gateway.host(),
+                    credentials.system_name
+                );
+                Err(RithmicSessionError::LoginRejected)
+            }
             _ => Err(RithmicSessionError::UnexpectedMessage),
         }
     }
@@ -522,6 +697,10 @@ impl AuthenticatedConnection {
 
     pub(crate) const fn login_metadata(&self) -> &RithmicLoginMetadata {
         &self.metadata
+    }
+
+    pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
+        set_stop(&mut self.socket, stop);
     }
 
     pub(crate) fn send(&mut self, request: OutboundRequest<'_>) -> Result<(), RithmicSessionError> {
@@ -864,6 +1043,10 @@ impl RithmicHistoryConnection {
         self.connection.login_metadata()
     }
 
+    pub(crate) fn set_stop(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.connection.set_stop(stop);
+    }
+
     /// Sends a provider heartbeat request.
     ///
     /// # Errors
@@ -967,7 +1150,11 @@ fn read_control(
             Message::Ping(_) | Message::Pong(_) => {
                 socket.flush().map_err(map_websocket_error)?;
             }
-            Message::Close(_) | Message::Text(_) | Message::Frame(_) => {
+            Message::Close(frame) => {
+                diagnostic!("Aeris Rithmic WebSocket closed by peer: {frame:?}");
+                return Err(RithmicSessionError::Transport);
+            }
+            Message::Text(_) | Message::Frame(_) => {
                 return Err(RithmicSessionError::UnexpectedMessage);
             }
         }
@@ -987,7 +1174,11 @@ fn read_binary_until(
             Message::Ping(_) | Message::Pong(_) => {
                 socket.flush().map_err(map_websocket_error)?;
             }
-            Message::Close(_) | Message::Text(_) | Message::Frame(_) => {
+            Message::Close(frame) => {
+                diagnostic!("Aeris Rithmic WebSocket closed by peer: {frame:?}");
+                return Err(RithmicSessionError::Transport);
+            }
+            Message::Text(_) | Message::Frame(_) => {
                 return Err(RithmicSessionError::UnexpectedMessage);
             }
         }
@@ -1068,8 +1259,14 @@ fn map_websocket_error(error: tungstenite::Error) -> RithmicSessionError {
         {
             RithmicSessionError::Deadline
         }
-        tungstenite::Error::Capacity(_) => RithmicSessionError::Protocol,
-        _ => RithmicSessionError::Transport,
+        tungstenite::Error::Capacity(detail) => {
+            diagnostic!("Aeris Rithmic WebSocket capacity error: {detail}");
+            RithmicSessionError::Protocol
+        }
+        other => {
+            diagnostic!("Aeris Rithmic WebSocket transport error: {other}");
+            RithmicSessionError::Transport
+        }
     }
 }
 

@@ -264,3 +264,28 @@ change_wakes_bound = 最多可注册 {max} 个账户变更唤醒
 change_wakes_unavailable = 账户变更唤醒不可用
 account_client_start_failed = 无法启动桌面账户客户端
 stale_order_notice = 订单在您编辑前已发生变化；未作修改
+
+
+# Provider agreements
+agreements_button = 协议
+agreements_checking = 正在检查协议…
+agreements_none_pending = 所有必需协议均已接受。
+agreement_subtitle = {provider} · 第 {current} 份协议，共 {total} 份
+agreement_body_empty = 提供商未返回协议正文。请使用下方的网页门户查看并接受此协议。
+agreement_capacity_label = 市场数据订阅者身份（必填）
+agreement_capacity_hint = 接受前请如实选择您的身份。Aeris 绝不会为您预选。
+agreement_non_professional = 非专业用户
+agreement_professional = 专业用户
+agreement_accept = 接受协议
+agreement_accepting = 正在接受
+agreement_open_web_portal = 打开网页门户
+agreement_recheck = 重新检查状态
+agreement_rechecking = 正在检查
+
+# Broker plant status & entitlement
+connecting_status = 连接中…
+order_plant_offline_badge = 订单节点离线
+order_plant_connected = 订单节点已连接
+order_plant_offline = 订单节点离线
+order_plant_connecting = 正在连接经纪商订单节点…
+detecting_feed_level = 检测中…

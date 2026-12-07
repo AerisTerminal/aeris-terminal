@@ -625,7 +625,10 @@ fn run_realtime(
                     if let Some(sock) = seg.socket.as_mut()
                         && let Err(err) = sock.send_text(&build_ping())
                     {
-                        diagnostic!("Aeris bybit {:?} keepalive failed ({err}); reconnecting", seg.kind);
+                        diagnostic!(
+                            "Aeris bybit {:?} keepalive failed ({err}); reconnecting",
+                            seg.kind
+                        );
                         failed = true;
                         break 'session;
                     }
@@ -680,7 +683,10 @@ fn run_realtime(
                         }
                         Err(err) if err.is_read_timeout() => break,
                         Err(err) => {
-                            diagnostic!("Aeris bybit {:?} socket disconnected ({err}); reconnecting", seg.kind);
+                            diagnostic!(
+                                "Aeris bybit {:?} socket disconnected ({err}); reconnecting",
+                                seg.kind
+                            );
                             failed = true;
                             break 'session;
                         }

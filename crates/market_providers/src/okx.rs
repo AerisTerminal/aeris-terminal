@@ -613,7 +613,10 @@ fn run_realtime(
                 }
                 any_socket = true;
                 if ws.last_activity.elapsed() > SILENCE_TIMEOUT {
-                    diagnostic!("Aeris okx {} silent for >45s; reconnecting", if is_public { "public" } else { "business" });
+                    diagnostic!(
+                        "Aeris okx {} silent for >45s; reconnecting",
+                        if is_public { "public" } else { "business" }
+                    );
                     failed = true;
                     break 'session;
                 }
@@ -621,7 +624,10 @@ fn run_realtime(
                     if let Some(sock) = ws.socket.as_mut()
                         && let Err(err) = sock.send_text(&build_ping())
                     {
-                        diagnostic!("Aeris okx {} keepalive failed ({err}); reconnecting", if is_public { "public" } else { "business" });
+                        diagnostic!(
+                            "Aeris okx {} keepalive failed ({err}); reconnecting",
+                            if is_public { "public" } else { "business" }
+                        );
                         failed = true;
                         break 'session;
                     }
@@ -677,7 +683,10 @@ fn run_realtime(
                         }
                         Err(err) if err.is_read_timeout() => break,
                         Err(err) => {
-                            diagnostic!("Aeris okx {} socket disconnected ({err}); reconnecting", if is_public { "public" } else { "business" });
+                            diagnostic!(
+                                "Aeris okx {} socket disconnected ({err}); reconnecting",
+                                if is_public { "public" } else { "business" }
+                            );
                             failed = true;
                             break 'session;
                         }
