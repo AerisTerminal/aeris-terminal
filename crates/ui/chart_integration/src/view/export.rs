@@ -28,8 +28,20 @@ use resvg::{tiny_skia, usvg};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Device pixels per chart pixel: sharp on high-density screens and in shared posts.
-const EXPORT_SCALE: f32 = 2.0;
+/// Target device pixels per chart pixel for ultra-sharp shared captures, automatically
+/// bounded by `EXPORT_PIXEL_BUDGET` so large/ultrawide charts stay fast and within the
+/// renderer's 32 MP ceiling.
+const EXPORT_TARGET_SCALE: f32 = 4.0;
+const EXPORT_PIXEL_BUDGET: f64 = 16_000_000.0;
+
+fn export_scale(css_width: f64, css_height: f64) -> f32 {
+    let area = (css_width.max(1.0) * css_height.max(1.0)).max(1.0);
+    let max_for_budget = (EXPORT_PIXEL_BUDGET / area).sqrt();
+    let raw = f64::from(EXPORT_TARGET_SCALE).min(max_for_budget);
+    // Snap to 0.25 increments for cleaner subpixel alignment of strokes and glyphs.
+    let snapped = (raw * 4.0).floor() / 4.0;
+    snapped.clamp(1.0, f64::from(EXPORT_TARGET_SCALE)).to_f32().unwrap_or(2.0)
+}
 /// The on-screen legend's `text_xs` size, gap between readouts, and row padding.
 const LEGEND_TEXT_SIZE: f32 = 12.0;
 /// The on-screen asset title's `text_sm` size.
@@ -314,7 +326,7 @@ fn export_legend_rows(rows: Vec<LegendRow>, palette: ExportPalette) -> Vec<Expor
         .filter(|row| row.visible)
         .map(|row| {
             let mut runs = vec![ExportTextRun {
-                text: row.title,
+                text: row.title.trim().to_owned(),
                 color: palette.text,
                 size: if row.item == LegendItem::Asset {
                     LEGEND_ASSET_TITLE_SIZE
@@ -323,17 +335,25 @@ fn export_legend_rows(rows: Vec<LegendRow>, palette: ExportPalette) -> Vec<Expor
                 },
                 weight: typography.weight(TypographyRole::Normal),
             }];
-            runs.extend(row.values.into_iter().map(|value| {
-                ExportTextRun {
-                    color: value
-                        .color
-                        .as_deref()
-                        .and_then(Color::parse_css)
-                        .unwrap_or(palette.muted),
-                    text: value.text,
+            runs.extend(row.values.into_iter().filter_map(|value| {
+                let text = value.text.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let color = value
+                    .color
+                    .as_deref()
+                    .and_then(Color::parse_css)
+                    .unwrap_or(palette.muted);
+                if (color.0 & 0xff) == 0 {
+                    return None;
+                }
+                Some(ExportTextRun {
+                    color,
+                    text: text.to_owned(),
                     size: LEGEND_TEXT_SIZE,
                     weight: typography.weight(TypographyRole::Normal),
-                }
+                })
             }));
             ExportLegendRow {
                 pane: row.pane,
@@ -355,12 +375,13 @@ impl AerisChartView {
     /// capture invalidates the engine's retained frame, so callers repaint the live chart.
     fn capture(&mut self, utc_seconds: i64) -> Result<ChartCapture, String> {
         register_export_fonts()?;
+        let scale = export_scale(self.engine.css_width, self.engine.css_height);
         let image = prepare_engine_image(
             &mut self.engine,
             ImageExportOptions {
                 width: 0,
                 height: 0,
-                scale: EXPORT_SCALE,
+                scale,
                 include_crosshair: false,
                 include_trading: true,
                 trim_right_axis: true,
@@ -575,7 +596,7 @@ mod tests {
             chart.engine.axis_w,
         );
         let capture = chart.capture(0).expect("capture uses the bundled fonts");
-        assert!(f64::from(capture.image.size().0) < live.0 * f64::from(super::EXPORT_SCALE));
+        assert!(f64::from(capture.image.size().0) < live.0 * f64::from(capture.image.pixel_ratio()));
         assert_eq!(
             (
                 chart.engine.css_width,
@@ -610,6 +631,16 @@ mod tests {
         assert_eq!(
             capture_labels(" / ", "Etc/UTC", instant).1,
             "Aeris_2026-10-03_11-10-12.png"
+        );
+    }
+
+    #[test]
+    fn export_scale_targets_4x_on_split_panes_and_stays_within_pixel_budget() {
+        assert_eq!(super::export_scale(600.0, 820.0), 4.0);
+        let full_4k = super::export_scale(3840.0, 2160.0);
+        assert!(full_4k >= 1.25);
+        assert!(
+            3840.0 * f64::from(full_4k) * 2160.0 * f64::from(full_4k) <= super::EXPORT_PIXEL_BUDGET
         );
     }
 }

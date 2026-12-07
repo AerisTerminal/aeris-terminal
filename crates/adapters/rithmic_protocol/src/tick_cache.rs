@@ -90,8 +90,14 @@ impl SymbolTickCache {
         range_end_seconds: i64,
         incoming: Vec<CachedTick>,
     ) {
-        if self.covered_start_seconds == 0 || self.covered_end_seconds < self.covered_start_seconds
-        {
+        let disjoint = self.covered_start_seconds == 0
+            || self.covered_end_seconds < self.covered_start_seconds
+            || range_start_seconds > self.covered_end_seconds.saturating_add(1)
+            || range_end_seconds.saturating_add(1) < self.covered_start_seconds;
+        if disjoint {
+            // Never bridge an unfetched time gap with min/max: track only the
+            // contiguous interval of the newest fetched chunk so subsequent
+            // backward chunks still fetch the missing gap.
             self.covered_start_seconds = range_start_seconds;
             self.covered_end_seconds = range_end_seconds;
         } else {
@@ -404,5 +410,25 @@ mod tests {
         assert!(merged.covers(1_700_000_000, 1_700_000_120));
         assert_eq!(merged.ticks.len(), 3);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disjoint_newer_merge_does_not_falsely_mark_gap_as_covered() {
+        let mut cache = SymbolTickCache::default();
+        // Prior session cached [1000, 2000].
+        cache.merge(1_000, 2_000, vec![]);
+        assert!(cache.covers(1_000, 2_000));
+
+        // Reopened later: chunk 1 fetches newest [3000, 3900], leaving [2000, 3000] unfetched.
+        cache.merge(3_000, 3_900, vec![]);
+        assert!(cache.covers(3_000, 3_900));
+        assert!(
+            !cache.covers(2_000, 3_000),
+            "unfetched gap between prior cache and new chunk must NOT be marked covered"
+        );
+
+        // Chunk 2 fetches the missing gap [2000, 3000], which is contiguous with [3000, 3900].
+        cache.merge(2_000, 3_000, vec![]);
+        assert!(cache.covers(2_000, 3_900));
     }
 }
