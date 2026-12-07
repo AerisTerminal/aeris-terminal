@@ -259,6 +259,15 @@ pub enum RithmicSessionError {
     /// and password were wrong or the account lacks access for Aeris: it
     /// returns `rp_code` 13, "permission denied", even for an unknown user.
     LoginRejected,
+    /// Rithmic refused the login because the account is already signed in
+    /// elsewhere or exceeded its concurrent session limit.
+    ConcurrentLogin,
+    /// Rithmic forcibly terminated the active session (template 77), typically
+    /// because the same account signed in on another platform or device.
+    ForcedLogout,
+    /// Rithmic refused the login because required exchange/Rithmic agreements
+    /// have not been signed yet.
+    AgreementRequired,
     SchemaMismatch,
 }
 
@@ -270,22 +279,25 @@ impl RithmicSessionError {
             | Self::KitUnavailable
             | Self::InvalidEndpoint
             | Self::InvalidLimits
-            | Self::Tls
-            | Self::Handshake
-            | Self::RequestInFlight
             | Self::RequestNotPermitted
-            | Self::RequestRejected
-            | Self::UnexpectedMessage
-            | Self::Protocol
             | Self::SystemUnavailable
-            | Self::DiscoveryRejected
             | Self::LoginRejected
+            | Self::ConcurrentLogin
+            | Self::ForcedLogout
+            | Self::AgreementRequired
             | Self::SchemaMismatch => RetryDisposition::Terminal,
             Self::Resolve
             | Self::Connect
+            | Self::Tls
+            | Self::Handshake
             | Self::Deadline
             | Self::Transport
-            | Self::DiscoveryClose => RetryDisposition::Transient,
+            | Self::DiscoveryRejected
+            | Self::DiscoveryClose
+            | Self::RequestInFlight
+            | Self::RequestRejected
+            | Self::UnexpectedMessage
+            | Self::Protocol => RetryDisposition::Transient,
         }
     }
 }
@@ -316,6 +328,18 @@ impl fmt::Display for RithmicSessionError {
             Self::LoginRejected => {
                 "Rithmic refused the login; check the user ID, password and system, and that \
                  the account has market data and Aeris enabled"
+            }
+            Self::ConcurrentLogin => {
+                "Rithmic refused the login because this account is already signed in elsewhere. \
+                 Close the other session and reconnect in Accounts."
+            }
+            Self::ForcedLogout => {
+                "Rithmic disconnected this session because this account was signed in elsewhere. \
+                 Close the other session and reconnect in Accounts."
+            }
+            Self::AgreementRequired => {
+                "Rithmic requires accepting agreements before connecting. Open Accounts to review \
+                 and accept pending agreements."
             }
             Self::SchemaMismatch => "Rithmic protocol schema does not match the installed kit",
         })

@@ -62,7 +62,7 @@ This file follows `CSS.md`, the shared specification. When `CSS.md` changes, upd
 | Token | Light | Dark | Use |
 |---|---|---|---|
 | `--surface-primary` | `#ffffff` | `#000000` | Page background. Pricing cards, inputs' page, inner tiles inside secondary cards. |
-| `--surface-secondary` | `#f0f2f4` | `#0c0c0c` | Raised cards (bento, provider, link cards), panels, secondary buttons. |
+| `--surface-secondary` | `#eeeeee` | `#0c0c0c` | Raised cards (bento, provider, link cards), panels, secondary buttons. |
 | `--surface-control` | `#f5f6f7` | `#191917` | Active segment of a segmented control (billing switch, theme switch). |
 | `--surface-backdrop` | `#e5e5e5` | `#262626` | The workspace gaps between panels. |
 
@@ -71,13 +71,13 @@ This file follows `CSS.md`, the shared specification. When `CSS.md` changes, upd
 | Token | Light | Dark | Use |
 |---|---|---|---|
 | `--border-width` | `1px` | `1px` | Every border. Always 1px. |
-| `--border-primary` | `#e5e6e8` | `#333333` | Edge of anything on `surface-primary`: pricing cards, default buttons, segmented controls. |
-| `--border-primary-hover` | `#cfd3d6` | `#444444` | Hover / open state of a `border-primary` edge. Always stronger than rest. |
-| `--border-secondary` | `#e4e7e9` | `#555555` | Edge of anything on `surface-secondary`: secondary buttons, link cards. |
-| `--border-secondary-hover` | `#c4c9cc` | `#888888` | Hover / open state of a `border-secondary` edge. |
+| `--border-primary` | `#c3c3c3` | `#333333` | Edge of anything on `surface-primary`: pricing cards, default buttons, segmented controls. |
+| `--border-primary-hover` | `#9b9b9b` | `#444444` | Hover / open state of a `border-primary` edge. Always stronger than rest. |
+| `--border-secondary` | `#c3c3c3` | `#555555` | Edge of anything on `surface-secondary`: secondary buttons, link cards. |
+| `--border-secondary-hover` | `#8a8a8a` | `#888888` | Hover / open state of a `border-secondary` edge. |
 | `--border-divider` | `#dddddd` | `#222222` | Hairline rules: header and footer rules, list rows, FAQ rows, bento card edges. |
-| `--border-divider-hover` | `#c4c9cc` | `#333333` | Hover state of a `border-divider` edge (bento cards). |
-| `--border-divider-strong` | `#cfd3d6` | `#444444` | Stronger rule inside a card (the pricing card's count row). |
+| `--border-divider-hover` | `#b8b8b8` | `#333333` | Hover state of a `border-divider` edge (bento cards). |
+| `--border-divider-strong` | `#c3c3c3` | `#444444` | Stronger rule inside a card (the pricing card's count row). |
 
 ### Text
 
@@ -101,8 +101,9 @@ This file follows `CSS.md`, the shared specification. When `CSS.md` changes, upd
 | `--hover-bg` | `#f2f2f2` | `#272727` | Hover fill of ghost buttons, menu rows and nav links on `surface-primary`. |
 | `--active-bg` | `#ebebeb` | `#2e2e2e` | Pressed / open fill of the same. |
 | `--hover-bg-subtle` | `color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary))` | `color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary))` | Hover / press fill of the `default` button. Lighter than `hover-bg` so the hover border stays dominant. |
-| `--hover-bg-secondary` | `#ededed` | `#424242` | Hover fill of rows on `surface-secondary` layers (menus). |
-| `--active-bg-secondary` | `#e6e6e6` | `#484848` | Pressed / open fill of the same. |
+| `--hover-bg-secondary` | `#dcdcdc` | `#262626` | Hover fill of rows on `surface-secondary` layers (menus). |
+| `--active-bg-secondary` | `#d0d0d0` | `#303030` | Pressed / open fill of the same. |
+| `--hover-bg-secondary-subtle` | `color-mix(in srgb, var(--hover-bg-secondary) 50%, var(--surface-secondary))` | `color-mix(in srgb, var(--hover-bg-secondary) 50%, var(--surface-secondary))` | Hover / press fill of the `secondary` button. Subtler than `hover-bg-secondary` so the hover border stays dominant. |
 | `--disabled-bg` | `#f7f7f7` | `#161616` | Fill of any disabled control. |
 
 ### Accent and focus
@@ -213,7 +214,7 @@ their own disabled tokens, below).
 | Variant | Rest | Hover | Press / open | Disabled | Use for |
 |---|---|---|---|---|---|
 | `default` | `surface-primary` fill, `border-primary` border, `text-primary` text | border `border-primary-hover`, fill `hover-bg-subtle` | border `border-primary-hover`, fill `hover-bg-subtle` | shared disabled | Normal actions |
-| `secondary` | `surface-secondary` fill, `border-secondary` border, `text-primary` text | border `border-secondary-hover` | border `border-secondary-hover` | shared disabled | Secondary actions such as Sign in, selected tabs |
+| `secondary` | `surface-secondary` fill, `border-secondary` border, `text-primary` text | border `border-secondary-hover`, fill `hover-bg-secondary-subtle` | border `border-secondary-hover`, fill `hover-bg-secondary-subtle` | shared disabled | Secondary actions such as Sign in, selected tabs |
 | `inverse` | `button-inverse-bg` fill and border, `button-inverse-text` text | hollow: transparent fill, `text-primary` text and border | same as hover | shared disabled | Main calls to action such as Download and plan buttons |
 | `accent` | `accent` fill, transparent border, `text-inverse` text | fill `accent-hover` | fill `accent-active` | `accent-disabled` fill, `accent-disabled-foreground` text | Accent calls to action (hero Download), market buy |
 | `danger` | `danger` fill, transparent border, `danger-foreground` text | fill `danger-hover` | fill `danger-hover` | `danger-disabled` fill, `danger-disabled-foreground` text | Destructive confirmations and market sell |
@@ -296,19 +297,19 @@ The complete platform stylesheet: tokens, base rules, buttons, and the order boo
 :root {
   /* Surfaces */
   --surface-primary: #ffffff;
-  --surface-secondary: #f0f2f4;
+  --surface-secondary: #eeeeee;
   --surface-control: #f5f6f7;
   --surface-backdrop: #e5e5e5;
 
   /* Borders */
   --border-width: 1px;
-  --border-primary: #e5e6e8;
-  --border-primary-hover: #cfd3d6;
-  --border-secondary: #e4e7e9;
-  --border-secondary-hover: #c4c9cc;
+  --border-primary: #c3c3c3;
+  --border-primary-hover: #9b9b9b;
+  --border-secondary: #c3c3c3;
+  --border-secondary-hover: #8a8a8a;
   --border-divider: #dddddd;
-  --border-divider-hover: #c4c9cc;
-  --border-divider-strong: #cfd3d6;
+  --border-divider-hover: #b8b8b8;
+  --border-divider-strong: #c3c3c3;
 
   /* Text */
   --text-primary: #262521;
@@ -326,8 +327,9 @@ The complete platform stylesheet: tokens, base rules, buttons, and the order boo
   --hover-bg: #f2f2f2;
   --active-bg: #ebebeb;
   --hover-bg-subtle: color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary));
-  --hover-bg-secondary: #ededed;
-  --active-bg-secondary: #e6e6e6;
+  --hover-bg-secondary: #dcdcdc;
+  --active-bg-secondary: #d0d0d0;
+  --hover-bg-secondary-subtle: color-mix(in srgb, var(--hover-bg-secondary) 50%, var(--surface-secondary));
   --disabled-bg: #f7f7f7;
 
   /* Accent and focus */
@@ -432,8 +434,8 @@ The complete platform stylesheet: tokens, base rules, buttons, and the order boo
   /* Interaction fills */
   --hover-bg: #272727;
   --active-bg: #2e2e2e;
-  --hover-bg-secondary: #424242;
-  --active-bg-secondary: #484848;
+  --hover-bg-secondary: #262626;
+  --active-bg-secondary: #303030;
   --disabled-bg: #161616;
 
   /* Accent and focus */
@@ -532,7 +534,7 @@ html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surfa
 .button-default:hover, .button-default:active, .button-default[aria-expanded="true"] { border-color: var(--border-primary-hover); background: var(--hover-bg-subtle); }
 
 .button-secondary { border-color: var(--border-secondary); background: var(--surface-secondary); color: var(--text-primary); }
-.button-secondary:hover, .button-secondary:active, .button-secondary[aria-expanded="true"] { border-color: var(--border-secondary-hover); }
+.button-secondary:hover, .button-secondary:active, .button-secondary[aria-expanded="true"] { border-color: var(--border-secondary-hover); background: var(--hover-bg-secondary-subtle); }
 
 .button-inverse { border-color: var(--button-inverse-bg); background: var(--button-inverse-bg); color: var(--button-inverse-text); }
 .button-inverse:hover, .button-inverse:active { border-color: var(--text-primary); background: transparent; color: var(--text-primary); }

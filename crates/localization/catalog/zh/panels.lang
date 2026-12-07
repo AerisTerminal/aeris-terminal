@@ -724,3 +724,5 @@ notifications_last_triggered = 上次触发于 {time}
 
 order_book_refresh_rate = 刷新频率
 order_book_reset_trades = 重置近期成交
+
+symbol_menu_provider_disconnected = {provider} 已断开连接。

@@ -6,6 +6,7 @@
 pub enum ProviderFaultKind {
     Transport,
     Authentication,
+    SessionReplaced,
     AgreementRequired,
     UnsupportedSystem,
     SchemaMismatch,

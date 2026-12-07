@@ -120,6 +120,7 @@ impl ProviderRuntimeRegistry {
             history_rx,
             completions.clone(),
             Arc::clone(&cancellation),
+            lifecycle.history_backfill_preempt(),
             Arc::clone(active_workers),
         )?;
         Ok(StartedProviderRuntime {
@@ -257,10 +258,14 @@ impl ProviderDispatch<'_> {
         &self,
         provider_id: &str,
     ) -> Result<&SyncSender<HistoryRequest>, &'static str> {
-        self.records
-            .get(provider_id)
-            .map(|record| record.history)
-            .ok_or("provider history runtime is unavailable")
+        if let Some(record) = self.records.get(provider_id) {
+            if let Some(lifecycle) = record.lifecycle {
+                lifecycle.preempt_history_backfill();
+            }
+            Ok(record.history)
+        } else {
+            Err("provider history runtime is unavailable")
+        }
     }
 
     pub(super) fn detail(&self, provider_id: &str) -> Option<String> {

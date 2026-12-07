@@ -316,3 +316,7 @@ order_plant_connected = Ордерный узел подключён
 order_plant_offline = Ордерный узел отключён
 order_plant_connecting = Подключение к ордерному узлу брокера…
 detecting_feed_level = Определение…
+
+provider_connected_title = {provider} подключен
+provider_disconnected_title = {provider} отключен
+provider_disconnected_detail = Аккаунт отключен. Открытые графики переключены на рынок по умолчанию.

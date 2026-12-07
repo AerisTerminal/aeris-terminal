@@ -24,8 +24,9 @@ type Activation = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type Hover = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 
-// Row geometry is in rems (32px / 36px at the root rem) so rows also follow an
+// Row geometry is in rems (26px / 32px / 36px at the root rem) so rows also follow an
 // enclosing `RemScale` panel, not only an explicit `MenuRow::scale`.
+const DENSE_ROW_HEIGHT: Rems = Rems(1.625);
 const COMPACT_ROW_HEIGHT: Rems = Rems(2.0);
 const SEARCH_ROW_HEIGHT: Rems = Rems(2.25);
 /// A divider's full height: its 1px line plus clear space above and below, so the line never
@@ -168,14 +169,16 @@ pub(crate) fn animate_popup_from_origin(
     )
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum RowKind {
+    Dense,
     Compact,
     SearchResult,
 }
 
 fn row_geometry(kind: RowKind, scale: MenuScale) -> (Rems, Rems) {
     let (height, padding) = match kind {
+        RowKind::Dense => (DENSE_ROW_HEIGHT, Rems(0.375)),
         RowKind::Compact => (COMPACT_ROW_HEIGHT, Rems(0.5)),
         RowKind::SearchResult => (SEARCH_ROW_HEIGHT, Rems(0.5)),
     };
@@ -279,6 +282,14 @@ struct MenuRowPresentation {
 }
 
 impl MenuRow {
+    pub(crate) fn dense(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        theme: &AerisTheme,
+    ) -> Self {
+        Self::new(id, label, theme, RowKind::Dense)
+    }
+
     pub(crate) fn compact(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -307,7 +318,7 @@ impl MenuRow {
             scale: MenuScale::BASE,
             theme: *theme,
             resting_fill: match kind {
-                RowKind::Compact => theme.colors.surface_secondary,
+                RowKind::Dense | RowKind::Compact => theme.colors.surface_secondary,
                 RowKind::SearchResult => theme.colors.surface_primary,
             },
             label: label.into(),
@@ -442,7 +453,7 @@ impl MenuRow {
             (colors.hover_bg, colors.active_bg)
         };
         let highlighted_fill = match self.kind {
-            RowKind::Compact => hover_token,
+            RowKind::Dense | RowKind::Compact => hover_token,
             RowKind::SearchResult => active_token,
         }
         .over(self.resting_fill);
@@ -526,12 +537,22 @@ impl RenderOnce for MenuRow {
 
         let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
         let focus_border = platform_border_width(&self.theme);
+        let row_gap = if self.kind == RowKind::Dense {
+            scale.rems(0.375)
+        } else {
+            scale.rems(0.5)
+        };
+        let row_text_size = if self.kind == RowKind::Dense {
+            scale.rems(0.75)
+        } else {
+            scale.rems(0.875)
+        };
         // The visible pill: inset inside the row so neighbouring fills and dividers never touch.
         let fill = div()
             .size_full()
             .flex()
             .items_center()
-            .gap(scale.rems(0.5))
+            .gap(row_gap)
             .px(presentation.horizontal_padding)
             .rounded(radius)
             .when(highlighted, |fill| {
@@ -578,7 +599,7 @@ impl RenderOnce for MenuRow {
             .rounded(radius)
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
-            .text_size(scale.rems(0.875))
+            .text_size(row_text_size)
             .text_color(gpui_color(label_ink))
             .when(presentation.enabled, gpui::Styled::cursor_pointer)
             .when(!presentation.enabled, gpui::Styled::cursor_not_allowed)

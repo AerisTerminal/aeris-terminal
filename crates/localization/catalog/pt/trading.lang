@@ -303,3 +303,7 @@ order_plant_connected = Planta de ordens conectada
 order_plant_offline = Planta de ordens offline
 order_plant_connecting = Conectando à planta de ordens da corretora…
 detecting_feed_level = Detectando…
+
+provider_connected_title = {provider} conectado
+provider_disconnected_title = {provider} desconectado
+provider_disconnected_detail = Conta desconectada. Os gráficos abertos mudaram para o mercado padrão.

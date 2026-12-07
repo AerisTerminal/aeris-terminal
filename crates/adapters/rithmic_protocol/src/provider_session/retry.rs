@@ -92,7 +92,10 @@ impl RithmicRetryScheduler {
     ) {
         if let RithmicProviderRuntimeState::RecoveryRequired {
             generation: Some(generation),
-            reason: RecoveryReason::ProviderFailure,
+            reason:
+                RecoveryReason::ProviderFailure
+                | RecoveryReason::TransportInvalid
+                | RecoveryReason::SemanticQueueOverflow,
         } = state
         {
             self.record_invalid(

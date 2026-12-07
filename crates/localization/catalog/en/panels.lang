@@ -733,3 +733,5 @@ notifications_last_triggered = Last triggered {time}
 
 order_book_refresh_rate = Refresh rate
 order_book_reset_trades = Reset recent trades
+
+symbol_menu_provider_disconnected = {provider} is disconnected.

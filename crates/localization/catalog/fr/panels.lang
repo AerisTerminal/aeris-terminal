@@ -734,3 +734,5 @@ notifications_last_triggered = Dernier déclenchement {time}
 
 order_book_refresh_rate = Fréquence de rafraîchissement
 order_book_reset_trades = Réinitialiser les transactions récentes
+
+symbol_menu_provider_disconnected = {provider} est déconnecté.

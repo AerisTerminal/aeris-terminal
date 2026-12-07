@@ -710,15 +710,28 @@ impl RithmicSession {
                 })
             }
             DecodedControlMessage::Login {
-                accepted: false, ..
+                accepted: false,
+                rejection,
+                ..
             } => {
                 diagnostic!(
-                    "Aeris Rithmic {} plant login refused on gateway={} system={}",
+                    "Aeris Rithmic {} plant login refused on gateway={} system={} rejection={:?}",
                     plant.name(),
                     credentials.gateway.host(),
-                    credentials.system_name
+                    credentials.system_name,
+                    rejection
                 );
-                Err(RithmicSessionError::LoginRejected)
+                match rejection {
+                    Some(crate::protocol::LoginRejectionReason::ConcurrentLogin) => {
+                        Err(RithmicSessionError::ConcurrentLogin)
+                    }
+                    Some(crate::protocol::LoginRejectionReason::AgreementRequired) => {
+                        Err(RithmicSessionError::AgreementRequired)
+                    }
+                    Some(crate::protocol::LoginRejectionReason::Other) | None => {
+                        Err(RithmicSessionError::LoginRejected)
+                    }
+                }
             }
             _ => Err(RithmicSessionError::UnexpectedMessage),
         }
@@ -1308,7 +1321,7 @@ fn map_websocket_error(error: tungstenite::Error) -> RithmicSessionError {
         }
         tungstenite::Error::Capacity(detail) => {
             diagnostic!("Aeris Rithmic WebSocket capacity error: {detail}");
-            RithmicSessionError::Protocol
+            RithmicSessionError::Transport
         }
         other => {
             diagnostic!("Aeris Rithmic WebSocket transport error: {other}");

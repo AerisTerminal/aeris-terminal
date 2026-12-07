@@ -610,7 +610,10 @@ impl TerminalApp {
                 }
                 view.saved = saved.map_or(SavedLogin::Missing, SavedLogin::Saved);
                 if operation == LoginOperation::SigningIn {
+                    self.post_provider_connected_notice(provider, cx);
                     self.complete_provider_sign_in_ui(provider, window, cx);
+                } else if operation == LoginOperation::Forgetting {
+                    self.handle_provider_disconnected_ui(provider, cx);
                 }
             }
             (LoginOperation::SigningIn, Err(error)) => {
@@ -666,6 +669,97 @@ impl TerminalApp {
                 });
             }
         }
+    }
+
+    fn post_provider_connected_notice(&mut self, provider: ProviderId, cx: &mut Context<Self>) {
+        let Some(host) = toast_host(self.tabs.active()) else {
+            return;
+        };
+        let provider_name = provider.display().to_string();
+        let routing_notice = provider.descriptor().and_then(|descriptor| {
+            let ConnectMethod::VaultCredentials { schema } = descriptor.connect else {
+                return None;
+            };
+            schema.order_routing_notice
+        });
+        let (severity, tone, detail) = if let Some(notice) = routing_notice {
+            (
+                notification_center::NoticeSeverity::Warning,
+                notification_center::NoticeTone::Warning,
+                format!(
+                    "{} — {notice}",
+                    tr!(trading::PROVIDER_CONNECTED_TITLE, provider = provider_name)
+                ),
+            )
+        } else {
+            (
+                notification_center::NoticeSeverity::Info,
+                notification_center::NoticeTone::Positive,
+                self.provider_login
+                    .connections
+                    .view(provider)
+                    .and_then(|view| view.message.clone())
+                    .unwrap_or_else(|| {
+                        tr!(trading::PROVIDER_CONNECTED_TITLE, provider = provider_name)
+                    }),
+            )
+        };
+        self.notices.toaster_mut().post_notice(
+            host,
+            notification_center::UserNotice {
+                key: notification_center::NoticeKey {
+                    scope: 0,
+                    kind: "provider_connection",
+                },
+                severity,
+                tone,
+                source: notification_center::NoticeSource::Workspace,
+                title: tr!(trading::CONNECTED),
+                detail,
+                action: None,
+                lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(7)),
+            },
+            Instant::now(),
+        );
+        cx.notify();
+    }
+
+    fn handle_provider_disconnected_ui(&mut self, provider: ProviderId, cx: &mut Context<Self>) {
+        for workspace in self.tabs.iter() {
+            for pane in &workspace.panes {
+                pane.surface.update(cx, |surface, surface_cx| {
+                    surface.switch_to_default_if_provider(provider, surface_cx);
+                });
+            }
+        }
+        if let Some(host) = toast_host(self.tabs.active()) {
+            let provider_name = provider.display().to_string();
+            self.notices.toaster_mut().post_notice(
+                host,
+                notification_center::UserNotice {
+                    key: notification_center::NoticeKey {
+                        scope: 0,
+                        kind: "provider_connection",
+                    },
+                    severity: notification_center::NoticeSeverity::Info,
+                    tone: notification_center::NoticeTone::Info,
+                    source: notification_center::NoticeSource::Workspace,
+                    title: tr!(trading::NOT_CONNECTED),
+                    detail: format!(
+                        "{} — {}",
+                        tr!(
+                            trading::PROVIDER_DISCONNECTED_TITLE,
+                            provider = provider_name
+                        ),
+                        tr!(trading::PROVIDER_DISCONNECTED_DETAIL)
+                    ),
+                    action: None,
+                    lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(6)),
+                },
+                Instant::now(),
+            );
+        }
+        cx.notify();
     }
 
     fn close_provider_agreement_modal(&mut self, cx: &mut Context<Self>) {
@@ -826,6 +920,7 @@ impl TerminalApp {
                     view.message = Some(tr!(trading::AGREEMENTS_NONE_PENDING).to_string());
                 }
                 if during_sign_in {
+                    self.post_provider_connected_notice(provider, cx);
                     self.complete_provider_sign_in_ui(provider, window, cx);
                 }
             }
@@ -1105,7 +1200,40 @@ pub(super) fn provider_login_form(
             .into_any_element()
     };
     let mut rows = Vec::new();
-    let mut hint_inserted = false;
+    if let Some(hint) = schema.helper_hint {
+        rows.push(
+            div()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+                .border(platform_border_width(theme))
+                .border_color(gpui_color(colors.border_divider))
+                .bg(gpui_color(colors.surface_secondary))
+                .text_xs()
+                .line_height(px(16.0))
+                .text_color(gpui_color(colors.text_secondary))
+                .child(hint)
+                .into_any_element(),
+        );
+    }
+    if let Some(notice) = schema.order_routing_notice {
+        rows.push(
+            div()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+                .border(platform_border_width(theme))
+                .border_color(gpui_color(colors.text_warning))
+                .bg(gpui_color(colors.warning_subtle))
+                .text_xs()
+                .line_height(px(16.0))
+                .text_color(gpui_color(colors.text_warning))
+                .child(notice)
+                .into_any_element(),
+        );
+    }
     for definition in schema.fields {
         let control = match definition.kind {
             LoginFieldKind::Server => {
@@ -1136,27 +1264,6 @@ pub(super) fn provider_login_form(
             control,
             theme,
         ));
-        if definition.kind == LoginFieldKind::System
-            && !hint_inserted
-            && let Some(hint) = schema.helper_hint
-        {
-            hint_inserted = true;
-            rows.push(
-                div()
-                    .mb_2()
-                    .px_3()
-                    .py_2()
-                    .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-                    .border(platform_border_width(theme))
-                    .border_color(gpui_color(colors.border_divider))
-                    .bg(gpui_color(colors.surface_secondary))
-                    .text_xs()
-                    .line_height(px(16.0))
-                    .text_color(gpui_color(colors.text_secondary))
-                    .child(hint)
-                    .into_any_element(),
-            );
-        }
     }
     Some(
         div()

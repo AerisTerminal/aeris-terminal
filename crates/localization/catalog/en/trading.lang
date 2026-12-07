@@ -303,3 +303,7 @@ order_plant_connected = Order plant connected
 order_plant_offline = Order plant offline
 order_plant_connecting = Connecting to broker order plant…
 detecting_feed_level = Detecting…
+
+provider_connected_title = {provider} connected
+provider_disconnected_title = {provider} disconnected
+provider_disconnected_detail = Account disconnected. Open charts switched to the default market.

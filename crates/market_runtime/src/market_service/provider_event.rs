@@ -143,7 +143,22 @@ impl ProviderDisconnect {
                 provider_detail: None,
             },
             ProviderFaultKind::Transport
+            | ProviderFaultKind::HeartbeatSilence
+            | ProviderFaultKind::MessageSilence
+            | ProviderFaultKind::QueueOverflow
+            | ProviderFaultKind::MalformedMessage
+                if fault.auto_recovers =>
+            {
+                Self::Recover {
+                    detail: fault.detail,
+                    auto_recover: true,
+                    retry_after: None,
+                    provider_detail: None,
+                }
+            }
+            ProviderFaultKind::Transport
             | ProviderFaultKind::Authentication
+            | ProviderFaultKind::SessionReplaced
             | ProviderFaultKind::AgreementRequired
             | ProviderFaultKind::UnsupportedSystem
             | ProviderFaultKind::SchemaMismatch
@@ -188,6 +203,7 @@ impl ProviderEventKind {
             ProviderFaultKind::SequenceGap => Some(RecoveryReason::SequenceGap),
             ProviderFaultKind::Transport
             | ProviderFaultKind::Authentication
+            | ProviderFaultKind::SessionReplaced
             | ProviderFaultKind::AgreementRequired
             | ProviderFaultKind::UnsupportedSystem
             | ProviderFaultKind::SchemaMismatch

@@ -81,6 +81,7 @@ impl FrameClocks {
 enum WithheldFrame {
     CrossedBook,
     NonPositivePrice,
+    UnrepresentablePrice,
     ZeroQuantity,
 }
 
@@ -885,7 +886,9 @@ impl CanonicalSessionState {
             DecodedMarketMessage::DepthByOrderSnapshot(DepthByOrderSnapshotMessage::Level(
                 level,
             )) => {
-                let instrument = self.instrument(&level.identity)?.clone();
+                let Some(instrument) = self.instrument(&level.identity).cloned() else {
+                    return Ok(None);
+                };
                 self.advance_order_levels(
                     &instrument,
                     source_ordinal,
@@ -907,7 +910,10 @@ impl CanonicalSessionState {
                 sequence_number,
             }) => {
                 let instrument = if let Some(identity) = identity.as_ref() {
-                    self.instrument(identity)?.clone()
+                    let Some(instrument) = self.instrument(identity).cloned() else {
+                        return Ok(None);
+                    };
+                    instrument
                 } else if let Some(instrument) = self.anonymous_completion_owner() {
                     instrument
                 } else {
@@ -928,7 +934,9 @@ impl CanonicalSessionState {
                 )
             }
             DecodedMarketMessage::DepthByOrder(update) => {
-                let instrument = self.instrument(&update.identity)?.clone();
+                let Some(instrument) = self.instrument(&update.identity).cloned() else {
+                    return Ok(None);
+                };
                 self.advance_order_levels(
                     &instrument,
                     source_ordinal,
@@ -976,15 +984,23 @@ impl CanonicalSessionState {
         source_ordinal: u64,
         received_unix_nanos: i64,
     ) -> Result<Option<MarketEvent>, (ProviderInvalidationReason, RetryDisposition)> {
-        let instrument = self.instrument(&trade.identity)?;
+        let Some(instrument) = self.instrument(&trade.identity).cloned() else {
+            return Ok(None);
+        };
         if trade.size == 0 {
-            let instrument_id = instrument.descriptor.instrument_id.clone();
-            self.withhold(&instrument_id, WithheldFrame::ZeroQuantity);
+            self.withhold(&instrument.descriptor.instrument_id, WithheldFrame::ZeroQuantity);
             return Ok(None);
         }
+        let Ok(price) = fixed_price(trade.price, instrument.descriptor.price_scale) else {
+            self.withhold(
+                &instrument.descriptor.instrument_id,
+                WithheldFrame::UnrepresentablePrice,
+            );
+            return Ok(None);
+        };
         let event = MarketEvent::Trade(MarketTrade {
             metadata: metadata(
-                instrument,
+                &instrument,
                 self.generation,
                 source_ordinal,
                 FrameClocks {
@@ -994,7 +1010,7 @@ impl CanonicalSessionState {
                 received_unix_nanos,
             )?,
             trade_id: format!("rithmic-local-{}-{source_ordinal}", self.generation.get()),
-            price: fixed_price(trade.price, instrument.descriptor.price_scale)?,
+            price,
             quantity: fixed_quantity(trade.size, instrument.descriptor.quantity_scale)?,
             aggressor: match trade.aggressor {
                 Some(TradeAggressor::Buy) => AggressorSide::Buy,
@@ -1011,7 +1027,9 @@ impl CanonicalSessionState {
         source_ordinal: u64,
         received_unix_nanos: i64,
     ) -> Result<Option<MarketEvent>, (ProviderInvalidationReason, RetryDisposition)> {
-        let instrument = self.instrument(&quote.identity)?.clone();
+        let Some(instrument) = self.instrument(&quote.identity).cloned() else {
+            return Ok(None);
+        };
         let state = self
             .quotes
             .entry(instrument.descriptor.instrument_id.clone())
@@ -1021,6 +1039,28 @@ impl CanonicalSessionState {
         }
         apply_quote_side(&mut state.bid, quote.bid);
         apply_quote_side(&mut state.ask, quote.ask);
+        let Ok(bid) = state
+            .bid
+            .map(|level| canonical_quote_level(level, &instrument))
+            .transpose()
+        else {
+            self.withhold(
+                &instrument.descriptor.instrument_id,
+                WithheldFrame::UnrepresentablePrice,
+            );
+            return Ok(None);
+        };
+        let Ok(ask) = state
+            .ask
+            .map(|level| canonical_quote_level(level, &instrument))
+            .transpose()
+        else {
+            self.withhold(
+                &instrument.descriptor.instrument_id,
+                WithheldFrame::UnrepresentablePrice,
+            );
+            return Ok(None);
+        };
         // Best bid/offer frames carry only the gateway clock.
         let event = MarketEvent::Quote(TopOfBookQuote {
             metadata: metadata(
@@ -1033,16 +1073,8 @@ impl CanonicalSessionState {
                 },
                 received_unix_nanos,
             )?,
-            bid: state
-                .bid
-                .map(|level| canonical_quote_level(level, &instrument))
-                .transpose()?
-                .flatten(),
-            ask: state
-                .ask
-                .map(|level| canonical_quote_level(level, &instrument))
-                .transpose()?
-                .flatten(),
+            bid: bid.flatten(),
+            ask: ask.flatten(),
         });
         self.publishable(event)
     }
@@ -1053,11 +1085,15 @@ impl CanonicalSessionState {
         rejection: DepthByOrderSnapshotRejection,
     ) -> Result<Option<MarketEvent>, (ProviderInvalidationReason, RetryDisposition)> {
         if let Some(identity) = identity {
-            let instrument_id = self.instrument(identity)?.descriptor.instrument_id.clone();
-            self.mbo_books
-                .get_mut(&instrument_id)
-                .ok_or_else(malformed)?
-                .reject_snapshot_level(rejection);
+            let Some(instrument_id) = self
+                .instrument(identity)
+                .map(|instrument| instrument.descriptor.instrument_id.clone())
+            else {
+                return Ok(None);
+            };
+            if let Some(assembler) = self.mbo_books.get_mut(&instrument_id) {
+                assembler.reject_snapshot_level(rejection);
+            }
         } else {
             // Unattributed: every owed response is treated as refused.
             for assembler in self.mbo_books.values_mut() {
@@ -1077,10 +1113,9 @@ impl CanonicalSessionState {
         step: impl FnOnce(&mut MboBookAssembler, u8, u8) -> Result<MboBookOutcome, E>,
     ) -> Result<Option<MarketEvent>, (ProviderInvalidationReason, RetryDisposition)> {
         let instrument_id = &instrument.descriptor.instrument_id;
-        let assembler = self
-            .mbo_books
-            .get_mut(instrument_id)
-            .ok_or_else(malformed)?;
+        let Some(assembler) = self.mbo_books.get_mut(instrument_id) else {
+            return Ok(None);
+        };
         let outcome = step(
             assembler,
             instrument.descriptor.price_scale,
@@ -1104,7 +1139,23 @@ impl CanonicalSessionState {
         source_ordinal: u64,
         received_unix_nanos: i64,
     ) -> Result<Option<MarketEvent>, (ProviderInvalidationReason, RetryDisposition)> {
-        let instrument = self.instrument(&update.identity)?.clone();
+        let Some(instrument) = self.instrument(&update.identity).cloned() else {
+            return Ok(None);
+        };
+        let Ok(bids) = price_levels(&update.bids, &instrument) else {
+            self.withhold(
+                &instrument.descriptor.instrument_id,
+                WithheldFrame::UnrepresentablePrice,
+            );
+            return Ok(None);
+        };
+        let Ok(asks) = price_levels(&update.asks, &instrument) else {
+            self.withhold(
+                &instrument.descriptor.instrument_id,
+                WithheldFrame::UnrepresentablePrice,
+            );
+            return Ok(None);
+        };
         let Some(book) = self
             .price_books
             .get_mut(&instrument.descriptor.instrument_id)
@@ -1113,8 +1164,8 @@ impl CanonicalSessionState {
         };
         let frame = PriceLevelFrame {
             kind: update.kind,
-            bids: price_levels(&update.bids, &instrument)?,
-            asks: price_levels(&update.asks, &instrument)?,
+            bids,
+            asks,
         };
         match book.apply(frame) {
             Ok(PriceLevelOutcome::Pending) => Ok(None),
@@ -1309,14 +1360,10 @@ impl CanonicalSessionState {
         }
     }
 
-    fn instrument(
-        &self,
-        identity: &MarketIdentity,
-    ) -> Result<&RithmicProviderInstrument, (ProviderInvalidationReason, RetryDisposition)> {
+    fn instrument(&self, identity: &MarketIdentity) -> Option<&RithmicProviderInstrument> {
         self.instruments
             .iter()
             .find(|instrument| instrument.identity_matches(identity))
-            .ok_or_else(malformed)
     }
 
     /// Canonical events reject crossed or locked books, non-positive prices

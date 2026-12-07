@@ -428,6 +428,14 @@ impl Drop for SensitiveFrame {
     }
 }
 
+/// Structured reason why a Rithmic `ResponseLogin` (template 11) was refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoginRejectionReason {
+    ConcurrentLogin,
+    AgreementRequired,
+    Other,
+}
+
 /// Sanitized control-plane message decoded from one provider WebSocket message.
 #[derive(Clone, Debug, PartialEq)]
 pub enum DecodedControlMessage {
@@ -441,6 +449,7 @@ pub enum DecodedControlMessage {
         accepted: bool,
         heartbeat_seconds: Option<f64>,
         unique_user_id: Option<String>,
+        rejection: Option<LoginRejectionReason>,
     },
     Logout {
         accepted: bool,
@@ -1214,11 +1223,39 @@ mod kit {
         if let Some(unique_user_id) = response.unique_user_id.as_deref() {
             validate_field("unique_user_id", unique_user_id)?;
         }
+        let rejection = (!is_accepted)
+            .then(|| classify_login_rejection(&response.rp_code, &response.user_msg));
         Ok(DecodedControlMessage::Login {
             accepted: is_accepted,
             heartbeat_seconds,
             unique_user_id: response.unique_user_id,
+            rejection,
         })
+    }
+
+    fn classify_login_rejection(
+        rp_code: &[String],
+        user_msg: &[String],
+    ) -> super::LoginRejectionReason {
+        for field in rp_code.iter().chain(user_msg.iter()) {
+            let lower = field.to_ascii_lowercase();
+            if lower.contains("concurrent")
+                || lower.contains("already logged in")
+                || lower.contains("another session")
+                || lower.contains("active session")
+                || lower.contains("duplicate login")
+                || lower.contains("session limit")
+                || lower.contains("max logins")
+                || lower.contains("maximum logins")
+                || lower.contains("exceeded")
+            {
+                return super::LoginRejectionReason::ConcurrentLogin;
+            }
+            if lower.contains("agreement") || lower.contains("not signed") {
+                return super::LoginRejectionReason::AgreementRequired;
+            }
+        }
+        super::LoginRejectionReason::Other
     }
 
     fn valid_template_version(version: &str) -> bool {
@@ -1701,6 +1738,7 @@ mod tests {
                 accepted: true,
                 heartbeat_seconds: Some(10.0),
                 unique_user_id: Some("fixture-unique-user-id".to_string()),
+                rejection: None,
             }
         );
     }

@@ -724,3 +724,5 @@ notifications_last_triggered = 最終トリガー {time}
 
 order_book_refresh_rate = 更新間隔
 order_book_reset_trades = 直近約定をリセット
+
+symbol_menu_provider_disconnected = {provider} は切断されています。

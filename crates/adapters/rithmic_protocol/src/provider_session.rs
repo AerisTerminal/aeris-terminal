@@ -881,6 +881,10 @@ use canonical_market::{CanonicalSessionState, MAXIMUM_MBO_ORDERS, malformed, uni
 fn session_failure(error: RithmicSessionError) -> (ProviderInvalidationReason, RetryDisposition) {
     let reason = match error {
         RithmicSessionError::LoginRejected => ProviderInvalidationReason::Authentication,
+        RithmicSessionError::ConcurrentLogin | RithmicSessionError::ForcedLogout => {
+            ProviderInvalidationReason::SessionReplaced
+        }
+        RithmicSessionError::AgreementRequired => ProviderInvalidationReason::AgreementRequired,
         RithmicSessionError::SystemUnavailable => ProviderInvalidationReason::UnsupportedSystem,
         RithmicSessionError::SchemaMismatch | RithmicSessionError::KitUnavailable => {
             ProviderInvalidationReason::SchemaMismatch
@@ -1909,7 +1913,8 @@ mod tests {
                 12,
                 1_700_000_001_000_000_000,
             ),
-            Err(malformed())
+            Ok(None),
+            "sub-tick / unrepresentable prices are withheld instead of killing the session"
         );
     }
 
@@ -2637,8 +2642,8 @@ mod tests {
                 2,
                 2,
             ),
-            Err(malformed()),
-            "order-level frames for an instrument never subscribed to them are a protocol fault"
+            Ok(None),
+            "stale or unsubscribed order-level frames are ignored instead of killing the session"
         );
     }
 

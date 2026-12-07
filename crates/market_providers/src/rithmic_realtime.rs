@@ -2319,6 +2319,8 @@ fn run_demand(
     channels.publish_realtime(RithmicRealtimeEvent::Connecting(generation));
     let mut subscription_generation = streaming;
     let mut subscription_dirty = true;
+    let mut last_subscription_change = Instant::now();
+    const PREWARM_IDLE_DELAY: Duration = Duration::from_secs(5);
     if streaming.is_some() {
         // The handed-over login already discovered its instruments; the
         // catalog loop consumed that callback, so report readiness here.
@@ -2372,6 +2374,7 @@ fn run_demand(
                 Ok(RithmicRealtimeControl::Subscribe(replacement)) => {
                     demand = replacement;
                     subscription_dirty = true;
+                    last_subscription_change = Instant::now();
                     if demand.is_empty() {
                         break 'session LiveSessionEnd::Exit(stop_selection(
                             &mut runtime,
@@ -2427,7 +2430,10 @@ fn run_demand(
                 }
             }
         }
-        if !subscription_dirty && let Some(ready) = subscription_generation {
+        if !subscription_dirty
+            && last_subscription_change.elapsed() >= PREWARM_IDLE_DELAY
+            && let Some(ready) = subscription_generation
+        {
             prewarm_listing(
                 &AdapterSession {
                     runtime: &runtime,
@@ -3034,6 +3040,11 @@ pub(crate) const fn invalidation_fault(
             auto_recovers: false,
             detail: "Rithmic refused the saved login; check the user ID, password and system, and that the account has market data and Aeris enabled",
         },
+        Some(ProviderInvalidationReason::SessionReplaced) => ProviderFault {
+            kind: ProviderFaultKind::SessionReplaced,
+            auto_recovers: false,
+            detail: "Rithmic disconnected this session because this account was signed in elsewhere. Close the other session and reconnect in Accounts.",
+        },
         Some(ProviderInvalidationReason::AgreementRequired) => ProviderFault {
             kind: ProviderFaultKind::AgreementRequired,
             auto_recovers: false,
@@ -3071,8 +3082,8 @@ pub(crate) const fn invalidation_fault(
         },
         Some(ProviderInvalidationReason::MalformedMessage) => ProviderFault {
             kind: ProviderFaultKind::MalformedMessage,
-            auto_recovers: false,
-            detail: "Rithmic sent market data that failed protocol validation",
+            auto_recovers: true,
+            detail: "Rithmic sent an unexpected protocol frame; reconnecting",
         },
         None => ProviderFault {
             kind: ProviderFaultKind::Transient,
@@ -3156,10 +3167,10 @@ mod tests {
         use aeris_rithmic_protocol_adapter::ProviderInvalidationReason;
         for reason in [
             ProviderInvalidationReason::Authentication,
+            ProviderInvalidationReason::SessionReplaced,
             ProviderInvalidationReason::AgreementRequired,
             ProviderInvalidationReason::UnsupportedSystem,
             ProviderInvalidationReason::SchemaMismatch,
-            ProviderInvalidationReason::MalformedMessage,
         ] {
             assert!(
                 !super::invalidation_fault(Some(reason)).auto_recovers,
@@ -3172,6 +3183,7 @@ mod tests {
             ProviderInvalidationReason::MessageSilence,
             ProviderInvalidationReason::SequenceGap,
             ProviderInvalidationReason::QueueOverflow,
+            ProviderInvalidationReason::MalformedMessage,
         ] {
             assert!(
                 super::invalidation_fault(Some(reason)).auto_recovers,

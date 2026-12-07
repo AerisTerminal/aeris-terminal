@@ -229,6 +229,11 @@ pub enum LocalCommandOutcome {
         browser_generation: u64,
         result: Result<(InstallProviderInstrument, ChartInterval), String>,
     },
+    /// Runtime-default fallback reply (e.g. after manually disconnecting a provider).
+    DefaultSwitch {
+        sequence: u64,
+        result: Result<(InstallProviderInstrument, ChartInterval), String>,
+    },
     /// Initial selection terms, accepted only for the matching pending generation.
     SelectedInstrument {
         generation: u64,
@@ -457,6 +462,10 @@ pub enum MarketWorkerCommand {
     ProviderScan(ScanProviderMarkets),
     EngineSelect(Box<EngineSelectionRequest>),
     SelectCatalog(Box<CatalogSelectionRequest>),
+    SelectDefault {
+        sequence: u64,
+        interval: ChartInterval,
+    },
     ChartViewport(ChartViewportUpdate),
     OrderBook(OrderBookDetail),
     ResourceClass(ConsumerResourceClass),
@@ -987,6 +996,32 @@ impl MarketDataWorker {
         Ok(next)
     }
 
+    /// Requests the runtime's default available instrument without blocking.
+    ///
+    /// # Errors
+    /// Returns [`ProviderCommandUnavailable`] if the bounded command mailbox is full or disconnected.
+    pub fn try_select_default(
+        &self,
+        interval: ChartInterval,
+    ) -> Result<u64, ProviderCommandUnavailable> {
+        let (Some(commands), Some(sequence)) = (
+            self.commands.as_ref(),
+            self.engine_selection_sequence.as_ref(),
+        ) else {
+            return Err(ProviderCommandUnavailable);
+        };
+        let next = sequence.load(Ordering::Acquire).saturating_add(1);
+        commands
+            .try_send(MarketWorkerCommand::SelectDefault {
+                sequence: next,
+                interval,
+            })
+            .map_err(|_| ProviderCommandUnavailable)?;
+        sequence.store(next, Ordering::Release);
+        commands.notify();
+        Ok(next)
+    }
+
     pub fn send_ui_diagnostics(&self, feedback: UiDiagnosticsFeedback) {
         if let Some(sender) = &self.ui_diagnostics
             && sender.send(feedback).is_err()
@@ -1183,6 +1218,7 @@ impl MarketDataWorker {
                     | MarketWorkerCommand::ProviderScan(_)
                     | MarketWorkerCommand::EngineSelect(_)
                     | MarketWorkerCommand::SelectCatalog(_)
+                    | MarketWorkerCommand::SelectDefault { .. }
                     | MarketWorkerCommand::ChartViewport(_)
                     | MarketWorkerCommand::OrderBook(_)
                     | MarketWorkerCommand::ResourceClass(_)
@@ -1199,6 +1235,7 @@ impl MarketDataWorker {
                     | MarketWorkerCommand::ProviderScan(_)
                     | MarketWorkerCommand::EngineSelect(_)
                     | MarketWorkerCommand::SelectCatalog(_)
+                    | MarketWorkerCommand::SelectDefault { .. }
                     | MarketWorkerCommand::ChartViewport(_)
                     | MarketWorkerCommand::OrderBook(_)
                     | MarketWorkerCommand::ResourceClass(_)

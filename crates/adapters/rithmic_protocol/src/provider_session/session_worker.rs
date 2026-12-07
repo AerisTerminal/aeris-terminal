@@ -169,9 +169,12 @@ fn await_initial_depth_snapshot(
                 initial_messages.push_back(message);
                 return Ok(());
             }
-            RithmicSessionMessage::Control(
-                DecodedControlMessage::Reject | DecodedControlMessage::ForcedLogout,
-            ) => return Err(RithmicSessionError::Protocol),
+            RithmicSessionMessage::Control(DecodedControlMessage::ForcedLogout) => {
+                return Err(RithmicSessionError::ForcedLogout);
+            }
+            RithmicSessionMessage::Control(DecodedControlMessage::Reject) => {
+                return Err(RithmicSessionError::RequestRejected);
+            }
             _ => initial_messages.push_back(message),
         }
     }
@@ -195,9 +198,12 @@ fn await_initial_subscription_ack(
             RithmicSessionMessage::Control(DecodedControlMessage::DepthByOrderSubscription {
                 accepted,
             }) if expected == InitialSubscriptionAck::DepthByOrder => Some(*accepted),
-            RithmicSessionMessage::Control(
-                DecodedControlMessage::Reject | DecodedControlMessage::ForcedLogout,
-            ) => return Err(RithmicSessionError::Protocol),
+            RithmicSessionMessage::Control(DecodedControlMessage::ForcedLogout) => {
+                return Err(RithmicSessionError::ForcedLogout);
+            }
+            RithmicSessionMessage::Control(DecodedControlMessage::Reject) => {
+                return Err(RithmicSessionError::RequestRejected);
+            }
             _ => None,
         };
         if let Some(accepted) = matching {
@@ -543,9 +549,20 @@ fn handle_session_message(
         }
         RithmicSessionMessage::Control(DecodedControlMessage::ForcedLogout) => {
             return Err((
-                ProviderInvalidationReason::Authentication,
+                ProviderInvalidationReason::SessionReplaced,
                 RetryDisposition::Terminal,
             ));
+        }
+        RithmicSessionMessage::Control(
+            DecodedControlMessage::MarketDataSubscription { .. }
+            | DecodedControlMessage::DepthByOrderSubscription { .. }
+            | DecodedControlMessage::Heartbeat { accepted: false, .. }
+            | DecodedControlMessage::Reject
+            | DecodedControlMessage::Logout { .. },
+        ) => {
+            diagnostic!(
+                "Aeris Rithmic ignoring out-of-phase control frame during active session"
+            );
         }
         _ => return Err(malformed()),
     }
@@ -680,7 +697,8 @@ fn handle_catalog_message(
     response_timeout: Duration,
 ) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
     let Some(pending) = state.pending_catalog.as_mut() else {
-        return Err(malformed());
+        diagnostic!("Aeris Rithmic ignoring late catalog frame with no pending catalog command");
+        return Ok(());
     };
     match pending {
         PendingCatalogCommand::Search {

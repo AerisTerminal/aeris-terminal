@@ -303,3 +303,7 @@ order_plant_connected = Order-Plant verbunden
 order_plant_offline = Order-Plant offline
 order_plant_connecting = Verbindung zum Broker-Order-Plant…
 detecting_feed_level = Wird erkannt…
+
+provider_connected_title = {provider} verbunden
+provider_disconnected_title = {provider} getrennt
+provider_disconnected_detail = Konto getrennt. Offene Charts wurden auf den Standardmarkt umgestellt.

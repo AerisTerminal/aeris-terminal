@@ -104,6 +104,7 @@ impl EndpointRole {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReplacementOrigin {
     Direct,
+    Default,
     Catalog { browser_generation: u64 },
 }
 

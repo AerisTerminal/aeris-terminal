@@ -743,3 +743,5 @@ notifications_last_triggered = Последнее срабатывание {time
 
 order_book_refresh_rate = Частота обновления
 order_book_reset_trades = Сбросить недавние сделки
+
+symbol_menu_provider_disconnected = {provider} отключен.

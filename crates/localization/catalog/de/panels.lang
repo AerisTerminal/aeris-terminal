@@ -733,3 +733,5 @@ notifications_last_triggered = Zuletzt ausgelöst {time}
 
 order_book_refresh_rate = Aktualisierungsrate
 order_book_reset_trades = Letzte Trades zurücksetzen
+
+symbol_menu_provider_disconnected = {provider} ist getrennt.

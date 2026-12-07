@@ -3,7 +3,8 @@ use super::lifecycle::CandleHandoffSeed;
 use super::{
     ActiveWorkerGuard, Arc, AtomicBool, BTreeSet, BarSeriesKey, Command, ConsumerId, Coordinator,
     DemandWaiter, EMPTY_CURRENT_HISTORY_DETAIL, EMPTY_CURRENT_HISTORY_RETAINED_DETAIL,
-    EmptyCurrentHistory, FailureStage, FormingBar, GenerationId, HISTORY_CAPACITY_EXHAUSTED,
+    EmptyCurrentHistory, FAST_INITIAL_HISTORY_BARS, FailureStage, FormingBar, GenerationId,
+    HISTORY_CAPACITY_EXHAUSTED,
     HISTORY_SERIES_HIGH_WATERMARK, HISTORY_SERIES_TARGET_BARS, HistoryRange, HistoryRequest,
     HistorySnapshot, HistorySource, INITIAL_HISTORY_BARS, InstallProviderInstrument,
     MAXIMUM_HISTORY_BARS_PER_REQUEST, MAXIMUM_HISTORY_RETRIES, MarketBar, Mutex, Ordering,
@@ -353,13 +354,20 @@ pub(super) fn spawn_history_worker(
     requests: Receiver<HistoryRequest>,
     completions: SyncSender<Command>,
     shutdown: Arc<AtomicBool>,
+    backfill_preempt: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
 ) -> Result<thread::JoinHandle<()>, String> {
     thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
             let _activity = ActiveWorkerGuard::register(name, active_workers);
-            run_history_worker(source, &requests, &completions, &shutdown);
+            run_history_worker(
+                source,
+                &requests,
+                &completions,
+                &shutdown,
+                &backfill_preempt,
+            );
         })
         .map_err(|error| error.to_string())
 }
@@ -376,6 +384,7 @@ pub(super) fn run_history_worker(
     requests: &Receiver<HistoryRequest>,
     completions: &SyncSender<Command>,
     shutdown: &AtomicBool,
+    backfill_preempt: &Arc<AtomicBool>,
 ) {
     const HISTORY_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
     const MAXIMUM_PENDING_TRADE_BACKFILLS: usize = 8;
@@ -395,6 +404,12 @@ pub(super) fn run_history_worker(
         if queued.is_empty() {
             if let Some(backfill) = pending_backfills.pop_front() {
                 if !backfill.stop.load(Ordering::Acquire) {
+                    backfill_preempt.store(false, Ordering::Release);
+                    if let Ok(next_request) = requests.try_recv() {
+                        queued.push((next_request, false));
+                        pending_backfills.push_front(backfill);
+                        continue;
+                    }
                     let mut channel_closed = false;
                     let provider_id = backfill.series.provider_id.clone();
                     let instrument_id = backfill.series.instrument_id.clone();
@@ -404,10 +419,11 @@ pub(super) fn run_history_worker(
                         &backfill.series,
                         provider_generation.0.get(),
                         &backfill.instrument,
-                        &backfill.stop,
+                        backfill_preempt,
                         &mut |trades| {
                             if shutdown.load(Ordering::Acquire)
                                 || backfill.stop.load(Ordering::Acquire)
+                                || backfill_preempt.load(Ordering::Acquire)
                             {
                                 return false;
                             }
@@ -517,9 +533,10 @@ pub(super) fn run_history_worker(
             instrument,
             stop,
             ticket,
+            backfill_trades,
             ..
         } = request;
-        let backfill_instrument = (range.is_none() && result.is_ok())
+        let backfill_instrument = (backfill_trades && range.is_none() && result.is_ok())
             .then_some(instrument)
             .flatten();
         let completion =
@@ -995,7 +1012,18 @@ impl Coordinator<'_> {
             .history
             .begin(series.clone(), epoch, kind, range, self.clock.as_ref());
         let stop = self.history.cancel_token(&ticket);
-        let maximum_bars = history_request_bar_limit(series, range);
+        let cold_trade_built_initial = range.is_none()
+            && !self.series_uses_candles(series)
+            && self.engine.series_snapshot(series).is_none();
+        let maximum_bars = if cold_trade_built_initial {
+            FAST_INITIAL_HISTORY_BARS
+        } else {
+            history_request_bar_limit(series, range)
+        };
+        let backfill_trades = range.is_none()
+            && self
+                .order_books
+                .contains_key(&(series.provider_id.clone(), series.instrument_id.clone()));
         let request = HistoryRequest {
             ticket: ticket.clone(),
             series: series.clone(),
@@ -1004,6 +1032,7 @@ impl Coordinator<'_> {
             maximum_bars,
             range,
             stop: Arc::clone(&stop),
+            backfill_trades,
         };
         let dispatched = self.dispatch_history_request(request, &ticket, range)?;
         match dispatched {
@@ -1365,6 +1394,7 @@ impl Coordinator<'_> {
                 .series
                 .trade(series)
                 .is_some_and(|model| model.live_only);
+        let backwards_exhausted = snapshot.backwards_exhausted;
         let Some(prepared) = self.prepare_history_repair(series, generation, range, snapshot)
         else {
             if range.is_none() {
@@ -1436,6 +1466,37 @@ impl Coordinator<'_> {
         let viewport_demands = self.engine.retained_viewports(series);
         for (consumer_id, consumer_generation, viewport) in viewport_demands {
             let _ = self.request_viewport_history(consumer_id, consumer_generation, viewport);
+        }
+        // Two-phase progressive initial load: if a cold TradeBuilt series
+        // installed its fast Frame 1 window (< INITIAL_HISTORY_BARS), enqueue
+        // a single background runway backfill behind the left edge so scrolling
+        // left has full history without delaying Frame 1.
+        if range.is_none()
+            && !self.series_uses_candles(series)
+            && !backwards_exhausted
+            && let Some(canonical) = self.engine.series_snapshot(series)
+            && canonical.bars.len() >= FAST_INITIAL_HISTORY_BARS.saturating_sub(32)
+            && canonical.bars.len() < INITIAL_HISTORY_BARS
+            && let Some(first) = canonical.bars.first()
+            && let Some(duration) = series.period.duration_nanos()
+        {
+            let remaining = INITIAL_HISTORY_BARS.saturating_sub(canonical.bars.len());
+            if let Ok(remaining_i64) = i64::try_from(remaining)
+                && let Some(span) = duration.checked_mul(remaining_i64)
+            {
+                let runway_end = first.exchange_timestamp_unix_nanos;
+                let runway_start = runway_end.saturating_sub(span);
+                if runway_start < runway_end {
+                    let _ = self.enqueue_history_request(
+                        series,
+                        generation,
+                        Some(HistoryRange {
+                            start_unix_nanos: runway_start,
+                            end_unix_nanos: runway_end,
+                        }),
+                    );
+                }
+            }
         }
         self.dispatch_deferred_history(ticket, generation);
     }
@@ -2025,6 +2086,7 @@ mod tests {
             maximum_bars: 10,
             range: None,
             stop: Arc::new(AtomicBool::new(false)),
+            backfill_trades: false,
         }
     }
 
@@ -2214,6 +2276,7 @@ mod tests {
             &receiver,
             &completions,
             &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(*calls.lock().unwrap(), ["current", "backfill"]);
     }
@@ -2238,6 +2301,7 @@ mod tests {
             &requests_rx,
             &completions_tx,
             &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
         );
 
         assert_eq!(
@@ -2272,6 +2336,7 @@ mod tests {
                 &requests_rx,
                 &completions_tx,
                 &AtomicBool::new(false),
+                &Arc::new(AtomicBool::new(false)),
             );
         });
         assert!(matches!(
@@ -2314,6 +2379,7 @@ mod tests {
             &requests_rx,
             &completions_tx,
             &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(
             *calls.lock().unwrap(),

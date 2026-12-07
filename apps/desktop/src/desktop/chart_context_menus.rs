@@ -12,47 +12,34 @@ pub(super) fn scaled_overlay_height(rows: f32, scale: MenuScale) -> f32 {
     2.0 * (scale.len(MENU_PANEL_INSET) + 1.0) + scale.len(CHART_CONTEXT_MENU_ROW_HEIGHT) * rows
 }
 
+#[cfg(test)]
+pub(super) fn dense_overlay_height(rows: f32) -> f32 {
+    scaled_dense_overlay_height(rows, MenuScale::BASE)
+}
+
+pub(super) fn scaled_dense_overlay_height(rows: f32, scale: MenuScale) -> f32 {
+    // The `MenuPanel` inset plus a 1px border allowance on each side, around dense rows.
+    2.0 * (scale.len(MENU_PANEL_INSET) + 1.0) + scale.len(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT) * rows
+}
+
 /// Top of a panel's first row below its origin: the 1px border allowance and the scaled inset.
 fn first_row_offset(scale: MenuScale) -> Pixels {
     px(1.0 + scale.len(MENU_PANEL_INSET))
-}
-
-pub(super) fn clamp_overlay_origin(
-    origin: gpui::Point<Pixels>,
-    viewport: gpui::Size<Pixels>,
-    width: f32,
-    rows: f32,
-) -> gpui::Point<Pixels> {
-    clamp_scaled_overlay_origin(origin, viewport, width, rows, MenuScale::BASE)
-}
-
-fn clamp_scaled_overlay_origin(
-    origin: gpui::Point<Pixels>,
-    viewport: gpui::Size<Pixels>,
-    width: f32,
-    rows: f32,
-    scale: MenuScale,
-) -> gpui::Point<Pixels> {
-    let width = scale.px(width);
-    let height = px(scaled_overlay_height(rows, scale));
-    let margin = px(OVERLAY_EDGE_MARGIN);
-    let max_x = (viewport.width - width - margin).max(margin);
-    let max_y = (viewport.height - height - margin).max(margin);
-    point(
-        origin.x.max(margin).min(max_x),
-        origin.y.max(margin).min(max_y),
-    )
 }
 
 pub(super) fn clamp_chart_context_menu_origin(
     origin: gpui::Point<Pixels>,
     viewport: gpui::Size<Pixels>,
 ) -> gpui::Point<Pixels> {
-    clamp_overlay_origin(
-        origin,
-        viewport,
-        CHART_CONTEXT_MENU_WIDTH,
-        CHART_CONTEXT_MENU_ROWS,
+    let scale = MenuScale::BASE;
+    let width = scale.px(CHART_CONTEXT_MENU_WIDTH);
+    let height = px(scaled_dense_overlay_height(CHART_CONTEXT_MENU_ROWS, scale));
+    let margin = px(OVERLAY_EDGE_MARGIN);
+    let max_x = (viewport.width - width - margin).max(margin);
+    let max_y = (viewport.height - height - margin).max(margin);
+    point(
+        origin.x.max(margin).min(max_x),
+        origin.y.max(margin).min(max_y),
     )
 }
 
@@ -68,7 +55,7 @@ pub(super) fn clamp_chart_capture_flyout_origin(
 ) -> gpui::Point<Pixels> {
     let scale = MenuScale::BASE;
     let width = scale.px(CHART_CAPTURE_FLYOUT_WIDTH);
-    let height = px(scaled_overlay_height(2.0, scale));
+    let height = px(scaled_dense_overlay_height(2.0, scale));
     let margin = px(OVERLAY_EDGE_MARGIN);
     let gap = px(PRICE_AXIS_FLYOUT_GAP);
     let right_x = root.x + scale.px(CHART_CONTEXT_MENU_WIDTH) + gap;
@@ -79,7 +66,7 @@ pub(super) fn clamp_chart_capture_flyout_origin(
     } else {
         left_x
     };
-    let row_y = root.y + scale.px(CHART_CONTEXT_MENU_ROW_HEIGHT) * CAPTURE_CHART_ROW;
+    let row_y = root.y + scale.px(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT) * CAPTURE_CHART_ROW;
     point(
         x.max(margin),
         row_y
@@ -158,7 +145,7 @@ pub(super) fn chart_context_menu_layer(
         origin,
         size(
             scale.px(CHART_CONTEXT_MENU_WIDTH),
-            px(scaled_overlay_height(CHART_CONTEXT_MENU_ROWS, scale)),
+            px(scaled_dense_overlay_height(CHART_CONTEXT_MENU_ROWS, scale)),
         ),
     );
     let animation_origin = PopupAnimationOrigin::from_trigger(menu.position, popup_bounds);
@@ -194,10 +181,10 @@ pub(super) fn chart_context_menu_layer(
             flyout_origin,
             size(
                 scale.px(CHART_CAPTURE_FLYOUT_WIDTH),
-                px(scaled_overlay_height(2.0, scale)),
+                px(scaled_dense_overlay_height(2.0, scale)),
             ),
         );
-        let row_height = scale.px(CHART_CONTEXT_MENU_ROW_HEIGHT);
+        let row_height = scale.px(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT);
         let parent_y =
             origin.y + first_row_offset(scale) + row_height * CAPTURE_CHART_ROW + row_height / 2.0;
         let parent_x = if flyout_origin.x < origin.x {
@@ -351,7 +338,7 @@ pub(super) fn chart_context_menu_item(
     menu: ChartContextMenu,
     scale: MenuScale,
 ) -> impl IntoElement {
-    let icon_size = scale.px(16.0);
+    let icon_size = scale.px(14.0);
     let action_terminal = terminal.clone();
     let destructive = item.action.is_destructive();
     let copy_feedback_generation = menu
@@ -376,7 +363,7 @@ pub(super) fn chart_context_menu_item(
         label
     };
     let opens_capture_menu = action == ChartContextAction::CaptureMenu;
-    let row = MenuRow::compact(id, row_label, theme).scale(scale);
+    let row = MenuRow::dense(id, row_label, theme).scale(scale);
     let row = if let Some(generation) = copy_feedback_generation {
         row.leading(
             div()

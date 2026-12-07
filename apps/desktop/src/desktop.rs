@@ -565,13 +565,14 @@ const MAXIMUM_OPEN_WORKSPACES: usize = 8;
 /// Hard ceiling that keeps pane-owned charts, market demand, persistence and
 /// worker queues bounded. Plan limits come from `account::plan_policy`.
 const CHART_PANE_CAPACITY: usize = 64;
-/// Wide enough for the longest translated row (Russian) beside its icon and price badge.
-const CHART_CONTEXT_MENU_WIDTH: f32 = 264.0;
+/// Compact chart context menu width and dense row height.
+const CHART_CONTEXT_MENU_WIDTH: f32 = 204.0;
+const CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT: f32 = 26.0;
 const CHART_CONTEXT_MENU_ROW_HEIGHT: f32 = 32.0;
 const CHART_CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = MENU_SEPARATOR_HEIGHT;
 const PRICE_AXIS_FLYOUT_WIDTH: f32 = 296.0;
 const PRICE_AXIS_FLYOUT_GAP: f32 = 4.0;
-const CHART_CAPTURE_FLYOUT_WIDTH: f32 = 180.0;
+const CHART_CAPTURE_FLYOUT_WIDTH: f32 = 152.0;
 const PRICE_AXIS_MENU_GAP: f32 = 4.0;
 const OVERLAY_EDGE_MARGIN: f32 = 8.0;
 const TIMEFRAME_MENU_WIDTH: f32 = 168.0;
@@ -900,6 +901,7 @@ struct WorkspaceSurface {
     scrolls: WorkspaceScrollHandles,
     chart_state: ChartState,
     chart_failure: Option<ChartFailure>,
+    provider_failure_detail: Option<String>,
     theme: AerisTheme,
     replay_label: String,
     worker_label: String,

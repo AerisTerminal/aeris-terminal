@@ -1465,6 +1465,7 @@ mod tests {
             maximum_bars: 10,
             range: None,
             stop: Arc::default(),
+            backfill_trades: false,
         };
         let instrument = request.instrument.clone().expect("the replay instrument");
         assert_eq!(

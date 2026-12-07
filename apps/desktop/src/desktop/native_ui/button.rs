@@ -175,15 +175,16 @@ fn button_appearance(
                 colors.text_tertiary,
             )
         },
-        // `.button-secondary`: secondary surface; only the border changes on hover.
+        // `.button-secondary`: secondary surface and border; hover, press and open take the
+        // hover border and the subtle secondary hover fill.
         ButtonVariant::Secondary => ButtonAppearance {
             border: Some(colors.border_secondary),
             hover_border: Some(colors.border_secondary_hover),
             ..ramp(
                 colors.surface_secondary,
                 colors.text_primary,
-                colors.surface_secondary,
-                colors.surface_secondary,
+                colors.hover_bg_secondary_subtle,
+                colors.hover_bg_secondary_subtle,
                 colors.disabled_bg,
                 colors.text_tertiary,
             )
@@ -1201,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn secondary_keeps_its_fill_and_only_the_border_changes() {
+    fn secondary_uses_subtle_secondary_hover_fill_and_hover_border() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let c = theme.colors;
             let secondary = button_appearance(&theme, ButtonVariant::Secondary, false);
@@ -1210,12 +1211,17 @@ mod tests {
             assert_eq!(secondary.border, Some(c.border_secondary));
             assert_eq!(secondary.foreground, c.text_primary);
             assert_eq!(secondary.hover_border, Some(c.border_secondary_hover));
-            assert_eq!(secondary.hover_fill, c.surface_secondary);
+            assert_eq!(secondary.hover_fill, c.hover_bg_secondary_subtle);
+            assert_eq!(secondary.selected_fill, c.hover_bg_secondary_subtle);
             let mut open = ButtonFlags::default();
             open.set(ButtonFlags::OPEN, true);
             assert_eq!(
                 ResolvedStyle::new(&secondary, open).border,
                 Some(c.border_secondary_hover)
+            );
+            assert_eq!(
+                ResolvedStyle::new(&secondary, open).fill,
+                Some(c.hover_bg_secondary_subtle)
             );
             let mut disabled = ButtonFlags::default();
             disabled.set(ButtonFlags::DISABLED, true);

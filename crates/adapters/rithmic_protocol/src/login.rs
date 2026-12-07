@@ -54,6 +54,9 @@ pub const LOGIN_SCHEMA: LoginSchema = LoginSchema {
     helper_hint: Some(
         "Tip: Most futures prop firms (Bulenox, Apex, etc.) use Rithmic Paper Trading with Chicago (core)—not a firm-specific system name. First-time logins must accept Rithmic & CME agreements first.",
     ),
+    order_routing_notice: Some(
+        "Market data only: live order routing for Rithmic is currently unavailable while we finalize server support.",
+    ),
 };
 
 /// One Rithmic server (R | Protocol connect point) a login can sign in through.
@@ -622,6 +625,13 @@ fn sign_in_error(error: RithmicSessionError, credentials: RithmicCredentials<'_>
             "Rithmic refused this login for {system}. Check the user ID, password and system. \
              If they are right, the account needs a paid market-data subscription and Aeris \
              enabled by its broker or prop firm."
+        ),
+        RithmicSessionError::ConcurrentLogin | RithmicSessionError::ForcedLogout => format!(
+            "Rithmic refused or ended this login for {system} because this account is already \
+             signed in elsewhere. Close the other session and try again."
+        ),
+        RithmicSessionError::AgreementRequired => format!(
+            "Rithmic requires accepting pending agreements for {system} before connecting."
         ),
         RithmicSessionError::SystemUnavailable => {
             format!("The {label} server does not offer {system}. Choose another system.")

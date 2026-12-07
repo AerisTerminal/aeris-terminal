@@ -34,6 +34,7 @@ macro_rules! platform_color_registry {
             hover_bg_subtle => "hover-bg-subtle",
             hover_bg_secondary => "hover-bg-secondary",
             active_bg_secondary => "active-bg-secondary",
+            hover_bg_secondary_subtle => "hover-bg-secondary-subtle",
             disabled_bg => "disabled-bg",
             accent => "accent",
             accent_hover => "accent-hover",

@@ -177,7 +177,12 @@ pub enum RithmicHistoryAdapterError {
 
 impl fmt::Display for RithmicHistoryAdapterError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "Rithmic history adapter failed: {self:?}")
+        match self {
+            Self::ForcedLogout => formatter.write_str(
+                "Rithmic disconnected this session because this account was signed in elsewhere",
+            ),
+            other => write!(formatter, "Rithmic history adapter failed: {other:?}"),
+        }
     }
 }
 

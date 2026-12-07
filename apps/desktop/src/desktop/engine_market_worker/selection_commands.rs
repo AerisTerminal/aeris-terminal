@@ -196,6 +196,9 @@ pub(super) fn process_command(
     if let MarketWorkerCommand::EngineSelect(request) = &command {
         return process_engine_select(market, client_id, record, request);
     }
+    if let MarketWorkerCommand::SelectDefault { sequence, interval } = command {
+        return process_default_select(market, client_id, record, sequence, interval);
+    }
     let EndpointRecord {
         product,
         interval,
@@ -220,7 +223,9 @@ pub(super) fn process_command(
             request.consumer_id = endpoint.consumer_id;
             market.scan_provider_markets(client_id, request)
         }
-        MarketWorkerCommand::EngineSelect(_) | MarketWorkerCommand::SelectCatalog(_) => {
+        MarketWorkerCommand::EngineSelect(_)
+        | MarketWorkerCommand::SelectCatalog(_)
+        | MarketWorkerCommand::SelectDefault { .. } => {
             unreachable!("handled before other commands")
         }
         MarketWorkerCommand::Recovery {
@@ -372,6 +377,47 @@ fn process_engine_select(
         request.sequence,
         request.interval,
         super::ReplacementOrigin::Direct,
+    );
+    Ok(())
+}
+
+fn process_default_select(
+    market: &MarketService,
+    client_id: u64,
+    record: &mut EndpointRecord,
+    sequence: u64,
+    interval: aeris_market_data::ChartInterval,
+) -> Result<(), String> {
+    let endpoint = &mut record.endpoint;
+    let dispatch = cancel_pending_recovery(endpoint).and_then(|()| {
+        market.select_and_demand(
+            client_id,
+            SelectionRequest {
+                consumer_id: endpoint.consumer_id,
+                generation: sequence,
+                instrument: aeris_market_runtime::InstrumentRequest::Default,
+                interval,
+                streams: super::chart_streams(endpoint.order_book),
+                viewport: None,
+            },
+        )
+    });
+    if let Err(error) = dispatch {
+        endpoint
+            .messages
+            .send(PaneProjectionEvent::LocalCommandOutcome(
+                LocalCommandOutcome::DefaultSwitch {
+                    sequence,
+                    result: Err(error),
+                },
+            ))
+            .map_err(|send| send.to_string())?;
+        return Ok(());
+    }
+    record.selection.start_replacement(
+        sequence,
+        interval,
+        super::ReplacementOrigin::Default,
     );
     Ok(())
 }

@@ -290,3 +290,7 @@ order_plant_connected = 注文プラント接続済み
 order_plant_offline = 注文プラントオフライン
 order_plant_connecting = ブローカー注文プラントに接続中…
 detecting_feed_level = 検出中…
+
+provider_connected_title = {provider} に接続しました
+provider_disconnected_title = {provider} を切断しました
+provider_disconnected_detail = アカウントを切断しました。開いているチャートをデフォルト市場に切り替えました。

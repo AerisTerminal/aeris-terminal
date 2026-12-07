@@ -41,7 +41,11 @@ const MAXIMUM_FORMING_TRADES: usize = 1_000;
 /// Maximum idle duration a warm history-plant session is kept open between
 /// consecutive requests (kept alive with protocol heartbeats) before logging
 /// out and closing cleanly.
-const HISTORY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const HISTORY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Minimum bars required from the fast weekday replay before expanding to the
+/// 4-day weekend/holiday fallback window. Prevents normal weekday multi-week
+/// charts (e.g., 1h with weekend gaps) from paying a redundant second replay.
+const MINIMUM_WEEKDAY_BARS_BEFORE_FALLBACK: usize = 120;
 /// Upper bound between keep-alive heartbeats on an idle warm history session.
 const MAXIMUM_HISTORY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 /// Minimum heartbeat interval floor.
@@ -1003,9 +1007,10 @@ fn collect_replay_with_cache(
         )
         .map_err(|error| error.to_string())?;
         // On a weekend or multi-day holiday, the tight weekday padding may
-        // return fewer bars than requested. Automatically expand once back to
-        // the full 4-day closure boundary so weekend charts remain complete.
-        if fetched.len() < maximum_visible_bars
+        // return very few bars. Automatically expand once back to the full
+        // 4-day closure boundary only when the visible chart is genuinely sparse
+        // (not merely because a multi-week 1h span naturally crosses weekends).
+        if fetched.len() < maximum_visible_bars.min(MINIMUM_WEEKDAY_BARS_BEFORE_FALLBACK)
             && let Some(full_start_unix_nanos) = replay.weekend_fallback_start_unix_nanos
             && full_start_unix_nanos < replay.range.start_unix_nanos
             && !stop.load(Ordering::Acquire)
@@ -1072,8 +1077,15 @@ fn collect_replay_with_cache(
             .and_then(|value| value.checked_add(1))
             .ok_or_else(|| "Rithmic history sequence overflowed".to_string())?;
     }
-    let (forming, boundary) =
-        split_forming_period(transport, instrument, replay, &mut bars, open_session, stop)?;
+    let (forming, boundary) = split_forming_period(
+        transport,
+        instrument,
+        interval,
+        replay,
+        &mut bars,
+        open_session,
+        stop,
+    )?;
     Ok((bars, forming, boundary))
 }
 
@@ -1099,6 +1111,7 @@ fn empty_replay_result(replay: ReplayEnvelope) -> (Vec<MarketBar>, Option<Formin
 fn split_forming_period(
     transport: &mut RithmicHistorySessionTransport,
     instrument: &RithmicProviderInstrument,
+    interval: ChartInterval,
     replay: ReplayEnvelope,
     bars: &mut Vec<MarketBar>,
     open_session: Option<MarketBar>,
@@ -1140,20 +1153,23 @@ fn split_forming_period(
                 ));
             }
             // Rithmic `RequestTimeBarReplay` frequently omits the currently
-            // forming bar until it closes. Fetch the tiny tick tail covering
-            // `[closed_before_unix_nanos .. now]` on the warm transport so the
-            // active rightmost candle contains every trade from second 0 of the
-            // current bucket and never creates a seam gap against live ticks.
+            // forming bar until it closes. Reconstruct it hierarchically using
+            // 1-minute + 1-second time bars on the warm transport so any
+            // timeframe (5s..12h) contains every trade from second 0 of the
+            // current bucket without hitting tick-count limits or creating a
+            // seam gap against live ticks.
             if closed_before_unix_nanos < replay.range.end_unix_nanos
                 && !stop.load(Ordering::Acquire)
                 && let Some(newest) = bars.last()
                 && let Some(sequence) = newest.source_sequence.checked_add(1)
-                && let Some((forming, boundary)) = forming_time_bucket_from_ticks(
+                && let Some((forming, boundary)) = forming_time_bucket_hierarchical(
                     transport,
                     instrument,
+                    interval,
                     closed_before_unix_nanos,
                     replay.range.end_unix_nanos,
                     sequence,
+                    stop,
                 )
             {
                 return Ok((Some(forming), boundary));
@@ -1192,60 +1208,142 @@ fn split_forming_period(
     }
 }
 
-/// Rebuilds the currently forming time bar from 1-tick history over
-/// `[bucket_open_unix_nanos, end_unix_nanos]` when `RequestTimeBarReplay`
-/// returned only closed bars. Stamps the resulting bar strictly on the
-/// exchange UTC bar-start (`bucket_open_unix_nanos`) and returns the newest
-/// folded trade timestamp as the exact live-handoff boundary.
-fn forming_time_bucket_from_ticks(
+/// Rebuilds the currently forming time bar hierarchically from 1-minute and
+/// 1-second time-bar replays over `[bucket_open_unix_nanos, end_unix_nanos]`
+/// when `RequestTimeBarReplay` returned only closed bars.
+///
+/// Using sub-interval time bars instead of 1-tick replays works for every
+/// fixed timeframe (`5s`..`12h`, including `1h`/`4h`) and never hits tick
+/// volume caps on active futures (ES/NQ). Stamps the resulting bar strictly on
+/// `bucket_open_unix_nanos` and returns the exact exchange-clock end of the
+/// newest folded sub-bar as the live-handoff boundary (never local wall time).
+fn forming_time_bucket_hierarchical(
     transport: &mut RithmicHistorySessionTransport,
     instrument: &RithmicProviderInstrument,
+    interval: ChartInterval,
     bucket_open_unix_nanos: i64,
     end_unix_nanos: i64,
     source_sequence: u64,
+    stop: &Arc<AtomicBool>,
 ) -> Option<(FormingBar, i64)> {
-    const MAXIMUM_TIME_BUCKET_TAIL_NANOS: i64 = 15 * 60 * NANOS_PER_SECOND;
-    const MAXIMUM_TIME_BUCKET_TAIL_TRADES: usize = 2_000;
-
-    let span = end_unix_nanos.checked_sub(bucket_open_unix_nanos)?;
-    if span <= 0 || span > MAXIMUM_TIME_BUCKET_TAIL_NANOS {
+    let ChartAggregation::FixedSeconds(interval_seconds) = interval.aggregation() else {
         return None;
-    }
-    let start_unix_nanos = bucket_open_unix_nanos
-        .div_euclid(NANOS_PER_SECOND)
-        .checked_mul(NANOS_PER_SECOND)?;
-    let finish_unix_nanos = end_unix_nanos
-        .div_euclid(NANOS_PER_SECOND)
-        .checked_mul(NANOS_PER_SECOND)?;
-    if start_unix_nanos >= finish_unix_nanos {
-        return None;
-    }
-    let trades = match collect_rithmic_trade_history(
-        transport,
-        instrument,
-        HistoryRange {
-            start_unix_nanos,
-            end_unix_nanos: finish_unix_nanos,
-        },
-        NonZeroUsize::new(MAXIMUM_TIME_BUCKET_TAIL_TRADES).unwrap_or(NonZeroUsize::MIN),
-    ) {
-        Ok(trades) => trades,
-        Err(error) => {
-            aeris_observability::diagnostic!(
-                "Aeris Rithmic forming-bar tick tail skipped for {}:{}: {error}",
-                instrument.descriptor.venue_id,
-                instrument.descriptor.provider_symbol
-            );
-            return None;
-        }
     };
-    let mut bucket_trades = trades
-        .into_iter()
-        .filter(|trade| trade.exchange_timestamp_unix_nanos >= bucket_open_unix_nanos)
-        .collect::<Vec<_>>();
-    bucket_trades.sort_unstable_by_key(|trade| trade.exchange_timestamp_unix_nanos);
-    let first = *bucket_trades.first()?;
-    let last = *bucket_trades.last()?;
+    let interval_secs = i64::from(interval_seconds.get());
+    if interval_secs <= 1 {
+        return None;
+    }
+    let bucket_open_secs = bucket_open_unix_nanos.div_euclid(NANOS_PER_SECOND);
+    let end_secs = end_unix_nanos.div_euclid(NANOS_PER_SECOND);
+    if end_secs <= bucket_open_secs {
+        return None;
+    }
+
+    let mut sub_bars: Vec<(MarketBar, i64)> = Vec::new();
+    let mut second_start_secs = bucket_open_secs;
+
+    // Pass 1: for intervals > 1m, cover all closed 1-minute buckets from
+    // `bucket_open_secs` up to the latest closed minute boundary.
+    if interval_secs > 60 {
+        let minute_end_secs = end_secs - end_secs.rem_euclid(60);
+        if minute_end_secs > bucket_open_secs && !stop.load(Ordering::Acquire) {
+            let minute_span = minute_end_secs - bucket_open_secs;
+            let max_minute_bars = usize::try_from(minute_span / 60)
+                .unwrap_or(MAXIMUM_REPLAY_BARS)
+                .saturating_add(4)
+                .clamp(1, MAXIMUM_REPLAY_BARS);
+            let range = HistoryRange {
+                start_unix_nanos: bucket_open_secs.checked_mul(NANOS_PER_SECOND)?,
+                end_unix_nanos: minute_end_secs.checked_mul(NANOS_PER_SECOND)?,
+            };
+            match collect_rithmic_chart_history(
+                transport,
+                instrument,
+                ChartInterval::Minute1,
+                range,
+                NonZeroUsize::new(max_minute_bars).unwrap_or(NonZeroUsize::MIN),
+            ) {
+                Ok(minute_bars) => {
+                    for bar in minute_bars {
+                        if bar.exchange_timestamp_seconds >= bucket_open_secs
+                            && bar.exchange_timestamp_seconds < minute_end_secs
+                        {
+                            sub_bars.push((bar, 60));
+                        }
+                    }
+                    second_start_secs = minute_end_secs;
+                }
+                Err(error) => {
+                    aeris_observability::diagnostic!(
+                        "Aeris Rithmic forming-bar 1m tail skipped for {}:{}: {error}",
+                        instrument.descriptor.venue_id,
+                        instrument.descriptor.provider_symbol
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+
+    // Pass 2: cover the remaining sub-minute tail (`<= 59s`, or the full open
+    // bucket for `<= 60s` timeframes) using 1-second bars.
+    if second_start_secs < end_secs
+        && end_secs - second_start_secs <= 120
+        && !stop.load(Ordering::Acquire)
+    {
+        let second_span = end_secs - second_start_secs;
+        let max_second_bars = usize::try_from(second_span)
+            .unwrap_or(120)
+            .saturating_add(4)
+            .clamp(1, MAXIMUM_REPLAY_BARS);
+        let range = HistoryRange {
+            start_unix_nanos: second_start_secs.checked_mul(NANOS_PER_SECOND)?,
+            end_unix_nanos: end_secs.checked_mul(NANOS_PER_SECOND)?,
+        };
+        match collect_rithmic_chart_history(
+            transport,
+            instrument,
+            ChartInterval::Second1,
+            range,
+            NonZeroUsize::new(max_second_bars).unwrap_or(NonZeroUsize::MIN),
+        ) {
+            Ok(second_bars) => {
+                for bar in second_bars {
+                    if bar.exchange_timestamp_seconds >= second_start_secs
+                        && bar.exchange_timestamp_seconds <= end_secs
+                    {
+                        sub_bars.push((bar, 1));
+                    }
+                }
+            }
+            Err(error) => {
+                aeris_observability::diagnostic!(
+                    "Aeris Rithmic forming-bar 1s tail skipped for {}:{}: {error}",
+                    instrument.descriptor.venue_id,
+                    instrument.descriptor.provider_symbol
+                );
+                // If 1m bars already succeeded, still return them with their exact
+                // 1m handoff boundary so live/buffered ticks fill the final seconds.
+            }
+        }
+    }
+
+    fold_sub_bars_into_forming_bar(bucket_open_unix_nanos, source_sequence, sub_bars)
+}
+
+/// Folds ordered `(sub_bar, sub_bar_duration_seconds)` entries into a single
+/// forming [`MarketBar`] stamped at `bucket_open_unix_nanos`, returning the
+/// exact exchange-clock end of the newest folded sub-bar as the handoff
+/// boundary.
+fn fold_sub_bars_into_forming_bar(
+    bucket_open_unix_nanos: i64,
+    source_sequence: u64,
+    mut sub_bars: Vec<(MarketBar, i64)>,
+) -> Option<(FormingBar, i64)> {
+    sub_bars.retain(|(bar, _)| bar.exchange_timestamp_unix_nanos >= bucket_open_unix_nanos);
+    sub_bars.sort_unstable_by_key(|(bar, _)| bar.exchange_timestamp_unix_nanos);
+    let (first, _) = *sub_bars.first()?;
+    let (last, last_duration_secs) = *sub_bars.last()?;
     let mut bar = MarketBar {
         source_sequence,
         exchange_timestamp_seconds: bucket_open_unix_nanos.div_euclid(NANOS_PER_SECOND),
@@ -1256,16 +1354,26 @@ fn forming_time_bucket_from_ticks(
         close: last.close,
         volume: 0,
     };
-    for trade in &bucket_trades {
-        bar.high = bar.high.max(trade.high);
-        bar.low = bar.low.min(trade.low);
-        bar.volume = bar.volume.checked_add(trade.volume)?;
+    let mut covered_until_unix_nanos = bucket_open_unix_nanos;
+    for (sub, duration_secs) in &sub_bars {
+        bar.high = bar.high.max(sub.high);
+        bar.low = bar.low.min(sub.low);
+        bar.volume = bar.volume.checked_add(sub.volume)?;
+        let sub_end = sub
+            .exchange_timestamp_seconds
+            .checked_add(*duration_secs)?
+            .checked_mul(NANOS_PER_SECOND)?
+            .saturating_sub(1);
+        covered_until_unix_nanos = covered_until_unix_nanos.max(sub_end);
     }
+    let last_end = last
+        .exchange_timestamp_seconds
+        .checked_add(last_duration_secs)?
+        .checked_mul(NANOS_PER_SECOND)?
+        .saturating_sub(1);
+    covered_until_unix_nanos = covered_until_unix_nanos.max(last_end);
     bar.validate().ok()?;
-    Some((
-        FormingBar { bar, trades: None },
-        last.exchange_timestamp_unix_nanos,
-    ))
+    Some((FormingBar { bar, trades: None }, covered_until_unix_nanos))
 }
 
 /// Rebuilds the still-open tick bundle from one-trade history.
@@ -1870,5 +1978,58 @@ mod tests {
         .expect("recent cache builds compact tail replay");
         assert!(tail.maximum_bars.get() <= 20);
         assert!(tail.weekend_fallback_start_unix_nanos.is_none());
+    }
+
+    #[test]
+    fn hierarchical_sub_bar_folding_builds_exact_forming_candle_and_handoff_boundary() {
+        let bucket_open_secs = 1_800_000_000_i64;
+        let bucket_open_nanos = bucket_open_secs * NANOS_PER_SECOND;
+        let m0 = MarketBar {
+            source_sequence: 1,
+            exchange_timestamp_seconds: bucket_open_secs,
+            exchange_timestamp_unix_nanos: bucket_open_nanos,
+            open: 500_000,
+            high: 501_000,
+            low: 499_500,
+            close: 500_500,
+            volume: 120,
+        };
+        let m41 = MarketBar {
+            source_sequence: 2,
+            exchange_timestamp_seconds: bucket_open_secs + 41 * 60,
+            exchange_timestamp_unix_nanos: (bucket_open_secs + 41 * 60) * NANOS_PER_SECOND,
+            open: 500_500,
+            high: 502_500,
+            low: 498_000,
+            close: 499_000,
+            volume: 340,
+        };
+        let s35 = MarketBar {
+            source_sequence: 3,
+            exchange_timestamp_seconds: bucket_open_secs + 42 * 60 + 35,
+            exchange_timestamp_unix_nanos: (bucket_open_secs + 42 * 60 + 35) * NANOS_PER_SECOND,
+            open: 499_000,
+            high: 499_250,
+            low: 497_750,
+            close: 498_250,
+            volume: 15,
+        };
+        let (forming, boundary) = fold_sub_bars_into_forming_bar(
+            bucket_open_nanos,
+            99,
+            vec![(m41, 60), (s35, 1), (m0, 60)],
+        )
+        .expect("hierarchical fold produces forming bar");
+        assert_eq!(forming.bar.source_sequence, 99);
+        assert_eq!(forming.bar.exchange_timestamp_unix_nanos, bucket_open_nanos);
+        assert_eq!(forming.bar.open, 500_000);
+        assert_eq!(forming.bar.high, 502_500);
+        assert_eq!(forming.bar.low, 497_750);
+        assert_eq!(forming.bar.close, 498_250);
+        assert_eq!(forming.bar.volume, 475);
+        assert_eq!(
+            boundary,
+            (bucket_open_secs + 42 * 60 + 36) * NANOS_PER_SECOND - 1
+        );
     }
 }

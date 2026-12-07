@@ -77,6 +77,7 @@ impl Render for AccountsPanelMoveDrag {
 
 impl WorkspaceSurface {
     /// Opens the Accounts panel on `tab`, or switches an open panel to it.
+    #[cfg(test)]
     pub(super) fn open_accounts_panel(
         &mut self,
         tab: AccountsTab,
@@ -585,6 +586,27 @@ fn credential_group(
                 .text_xs()
                 .text_color(gpui_color(colors.text_warning))
                 .child(reason.clone())
+                .into_any_element(),
+        );
+    }
+    if connected
+        && let aeris_market_runtime::ConnectMethod::VaultCredentials { schema } =
+            descriptor.connect
+        && let Some(notice) = schema.order_routing_notice
+    {
+        rows.push(
+            div()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+                .border(platform_border_width(theme))
+                .border_color(gpui_color(colors.text_warning))
+                .bg(gpui_color(colors.warning_subtle))
+                .text_xs()
+                .line_height(px(16.0))
+                .text_color(gpui_color(colors.text_warning))
+                .child(notice)
                 .into_any_element(),
         );
     }

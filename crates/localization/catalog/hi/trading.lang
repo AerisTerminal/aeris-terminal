@@ -303,3 +303,7 @@ order_plant_connected = ऑर्डर प्लांट कनेक्टे
 order_plant_offline = ऑर्डर प्लांट ऑफ़लाइन
 order_plant_connecting = ब्रोकर ऑर्डर प्लांट से कनेक्ट हो रहा है…
 detecting_feed_level = पहचान हो रही है…
+
+provider_connected_title = {provider} कनेक्ट हो गया
+provider_disconnected_title = {provider} डिस्कनेक्ट हो गया
+provider_disconnected_detail = खाता डिस्कनेक्ट हो गया। खुले चार्ट डिफ़ॉल्ट मार्केट पर स्विच कर दिए गए हैं।

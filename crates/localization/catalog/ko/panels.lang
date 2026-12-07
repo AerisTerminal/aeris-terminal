@@ -724,3 +724,5 @@ notifications_last_triggered = 마지막 발동 {time}
 
 order_book_refresh_rate = 새로고침 주기
 order_book_reset_trades = 최근 체결 초기화
+
+symbol_menu_provider_disconnected = {provider} 연결이 해제되었습니다.

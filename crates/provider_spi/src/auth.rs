@@ -28,8 +28,10 @@ pub struct LoginSchema {
     pub discover_servers: bool,
     /// Preferred default system name selected on first-time setup when offered by the server.
     pub default_system: Option<&'static str>,
-    /// Optional provider-supplied guidance shown alongside the server/system selectors.
+    /// Optional provider-supplied guidance shown at the top of the connection form.
     pub helper_hint: Option<&'static str>,
+    /// Optional provider-supplied notice when live order routing is unavailable (market data only).
+    pub order_routing_notice: Option<&'static str>,
 }
 
 /// A submitted value may contain a password; never derive Debug.

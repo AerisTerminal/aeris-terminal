@@ -289,3 +289,7 @@ order_plant_connected = 订单节点已连接
 order_plant_offline = 订单节点离线
 order_plant_connecting = 正在连接经纪商订单节点…
 detecting_feed_level = 检测中…
+
+provider_connected_title = 已连接 {provider}
+provider_disconnected_title = 已断开 {provider}
+provider_disconnected_detail = 账户已断开。打开的图表已切换至默认市场。

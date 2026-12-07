@@ -38,6 +38,7 @@ fn scope_mark(
     }
 }
 
+#[cfg(test)]
 fn show_connect_prompt(provider: ProviderId, connection_missing: bool) -> bool {
     connection_missing
         && provider.descriptor().is_some_and(|descriptor| {
@@ -130,9 +131,18 @@ pub(super) fn instrument_dialog_content(
     let colors = theme.colors;
     let mut list = chrome_menu_scroll_body();
     if state.instruments.is_empty() {
+        let empty_detail = state.connect_provider.map_or_else(
+            || state.message.clone(),
+            |provider| {
+                tr!(
+                    panels::SYMBOL_MENU_PROVIDER_DISCONNECTED,
+                    provider = provider.display()
+                )
+            },
+        );
         list = list.child(chrome_menu_empty(
             tr!(panels::SYMBOL_MENU_EMPTY),
-            state.message.clone(),
+            empty_detail,
             &colors,
         ));
     } else {
@@ -151,31 +161,6 @@ pub(super) fn instrument_dialog_content(
             || div().into_any_element(),
             |input| instrument_search_header(input, theme, app, state).into_any_element(),
         ))
-        .when_some(
-            state
-                .connect_provider
-                .filter(|provider| show_connect_prompt(*provider, true)),
-            |menu, provider| {
-                let accounts = app.clone();
-                let provider_name = provider.display().to_string();
-                menu.child(
-                    div().px_3().py_1().child(
-                        Button::new("symbol_menu_connect_provider", theme)
-                            .variant(ButtonVariant::Secondary)
-                            .label(tr!(panels::SYMBOL_MENU_CONNECT, provider = provider_name))
-                            .on_click(move |_, window, cx| {
-                                accounts.update(cx, |surface, surface_cx| {
-                                    surface.open_accounts_panel(
-                                        accounts_panel::AccountsTab::Connections,
-                                        window,
-                                        surface_cx,
-                                    );
-                                });
-                            }),
-                    ),
-                )
-            },
-        )
         .child(scrollable_menu_body(
             list,
             &state.scroll,

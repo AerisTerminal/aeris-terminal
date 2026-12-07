@@ -62,17 +62,23 @@ pub(super) fn pane_chart_notice(
         .is_some_and(|chart| chart.read(cx).has_market_data());
     let chart_state =
         connectivity_chart_state(surface.chart_state, connection_state, chart_has_market_data);
-    chart_surface_notice(
-        chart_state,
-        chart_has_market_data,
-        surface.showing_superseded_series(),
+    let detail = if connection_state == FeedConnectionState::Stopped
+        && let Some(detail) = surface.provider_failure_detail.as_deref()
+    {
+        detail.to_string()
+    } else {
         chart_status_detail(
             chart_state,
             connection_state,
             surface.chart_failure,
             surface.chart_pane_controller.pending_interval(),
         )
-        .as_str(),
+    };
+    chart_surface_notice(
+        chart_state,
+        chart_has_market_data,
+        surface.showing_superseded_series(),
+        detail.as_str(),
     )
 }
 

@@ -955,6 +955,18 @@ pub(super) fn apply_selection_outcome(
                         ))
                         .map_err(|send| send.to_string())?;
                 }
+                Some((sequence, super::ReplacementOrigin::Default)) => {
+                    record
+                        .endpoint
+                        .messages
+                        .send(PaneProjectionEvent::LocalCommandOutcome(
+                            aeris_desktop::market_worker::LocalCommandOutcome::DefaultSwitch {
+                                sequence,
+                                result: Err(format!("{error:?}")),
+                            },
+                        ))
+                        .map_err(|send| send.to_string())?;
+                }
             }
             Ok((false, None))
         }
@@ -1010,6 +1022,13 @@ fn apply_selected_descriptor(
             aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
                 sequence,
                 succeeded: true,
+            }
+        }
+        Some((sequence, interval, super::ReplacementOrigin::Default)) => {
+            record.interval = interval;
+            aeris_desktop::market_worker::LocalCommandOutcome::DefaultSwitch {
+                sequence,
+                result: Ok((selected, interval)),
             }
         }
         None => aeris_desktop::market_worker::LocalCommandOutcome::SelectedInstrument {

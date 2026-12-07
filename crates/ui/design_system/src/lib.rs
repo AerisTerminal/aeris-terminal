@@ -354,7 +354,7 @@ impl ThemeColor {
     /// Returns HSLA components in GPUI's `0.0..=1.0` ranges.
     ///
     /// The conversion is exact: every distinct eight-bit token keeps its own shade, so a
-    /// cool near-gray such as `#f0f2f4` never collapses to a neutral gray. Only channels
+    /// cool near-gray such as `#f5f6f7` never collapses to a neutral gray. Only channels
     /// closer than half an eight-bit step are treated as achromatic, which keeps true grays
     /// at zero saturation so they cannot pick up a conversion tint.
     #[must_use]
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(light.surface_primary, ThemeColor::from_rgb8(255, 255, 255));
         assert_eq!(
             light.surface_secondary,
-            ThemeColor::from_rgb8(0xf0, 0xf2, 0xf4)
+            ThemeColor::from_rgb8(0xee, 0xee, 0xee)
         );
         assert_eq!(
             light.surface_control,
@@ -640,15 +640,31 @@ mod tests {
         );
         assert_eq!(
             light.border_primary,
-            ThemeColor::from_rgb8(0xe5, 0xe6, 0xe8)
+            ThemeColor::from_rgb8(0xc3, 0xc3, 0xc3)
+        );
+        assert_eq!(
+            light.border_primary_hover,
+            ThemeColor::from_rgb8(0x9b, 0x9b, 0x9b)
         );
         assert_eq!(
             light.border_secondary,
-            ThemeColor::from_rgb8(0xe4, 0xe7, 0xe9)
+            ThemeColor::from_rgb8(0xc3, 0xc3, 0xc3)
+        );
+        assert_eq!(
+            light.border_secondary_hover,
+            ThemeColor::from_rgb8(0x8a, 0x8a, 0x8a)
         );
         assert_eq!(
             light.border_divider,
             ThemeColor::from_rgb8(0xdd, 0xdd, 0xdd)
+        );
+        assert_eq!(
+            light.border_divider_hover,
+            ThemeColor::from_rgb8(0xb8, 0xb8, 0xb8)
+        );
+        assert_eq!(
+            light.border_divider_strong,
+            ThemeColor::from_rgb8(0xc3, 0xc3, 0xc3)
         );
         assert_eq!(light.text_primary, ThemeColor::from_rgb8(0x26, 0x25, 0x21));
         assert_eq!(light.text_inverse, ThemeColor::from_rgb8(255, 255, 255));
@@ -690,12 +706,20 @@ mod tests {
         assert_eq!(dark.hover_bg, ThemeColor::from_rgb8(0x27, 0x27, 0x27));
         assert_eq!(dark.active_bg, ThemeColor::from_rgb8(0x2e, 0x2e, 0x2e));
         assert_eq!(
+            light.hover_bg_secondary,
+            ThemeColor::from_rgb8(0xdc, 0xdc, 0xdc)
+        );
+        assert_eq!(
+            light.active_bg_secondary,
+            ThemeColor::from_rgb8(0xd0, 0xd0, 0xd0)
+        );
+        assert_eq!(
             dark.hover_bg_secondary,
-            ThemeColor::from_rgb8(0x42, 0x42, 0x42)
+            ThemeColor::from_rgb8(0x26, 0x26, 0x26)
         );
         assert_eq!(
             dark.active_bg_secondary,
-            ThemeColor::from_rgb8(0x48, 0x48, 0x48)
+            ThemeColor::from_rgb8(0x30, 0x30, 0x30)
         );
         // The pressed fill reads a step stronger than hover in both modes.
         assert!(light.active_bg.red() < light.hover_bg.red());
@@ -709,13 +733,21 @@ mod tests {
             let (_, saturation, _, _) = color.hsla_components();
             assert!(saturation.abs() < f32::EPSILON);
         }
-        // The subtle hover is the hover fill halfway to the surface.
+        // The subtle hover is the hover fill halfway to its surface.
         let tokens = AerisTheme::light().color_tokens();
         assert_eq!(
             token_source(&tokens, "hover-bg-subtle"),
             "color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary))"
         );
+        assert_eq!(
+            token_source(&tokens, "hover-bg-secondary-subtle"),
+            "color-mix(in srgb, var(--hover-bg-secondary) 50%, var(--surface-secondary))"
+        );
         assert!(light.hover_bg_subtle.red() > light.hover_bg.red());
+        assert!(light.hover_bg_secondary_subtle.red() > light.hover_bg_secondary.red());
+        assert!(light.hover_bg_secondary_subtle.red() < light.surface_secondary.red());
+        assert!(dark.hover_bg_secondary_subtle.red() < dark.hover_bg_secondary.red());
+        assert!(dark.hover_bg_secondary_subtle.red() > dark.surface_secondary.red());
     }
 
     /// The inverse of `hsla_components`, the conversion GPUI applies when it paints a fill.
@@ -757,10 +789,10 @@ mod tests {
                 assert!((alpha - color.alpha()).abs() < f32::EPSILON);
             }
         }
-        // The cool light secondary surface keeps its blue cast instead of becoming gray.
+        // The cool light control surface keeps its blue cast instead of becoming gray.
         let (_, saturation, _, _) = AerisTheme::light()
             .colors
-            .surface_secondary
+            .surface_control
             .hsla_components();
         assert!(saturation > 0.0);
     }

@@ -733,3 +733,5 @@ notifications_last_triggered = Último disparo {time}
 
 order_book_refresh_rate = Taxa de atualização
 order_book_reset_trades = Redefinir negócios recentes
+
+symbol_menu_provider_disconnected = {provider} está desconectado.

@@ -5584,8 +5584,8 @@ fn chart_context_menu_stays_inside_the_window() {
     assert!(overflow.x + width <= px(800.0) - px(OVERLAY_EDGE_MARGIN));
     assert_eq!(
         overflow.y,
-        px(600.0 - OVERLAY_EDGE_MARGIN - overlay_height(10.0)),
-        "the menu is exactly its ten rows, with no dividers between them"
+        px(600.0 - OVERLAY_EDGE_MARGIN - super::chart_context_menus::dense_overlay_height(10.0)),
+        "the menu is exactly its ten dense rows, with no dividers between them"
     );
     assert_eq!(
         clamp_chart_context_menu_origin(point(px(-20.0), px(-20.0)), size(px(800.0), px(600.0))),
@@ -5613,7 +5613,7 @@ fn capture_chart_submenu_opens_beside_its_row_inside_the_window() {
     );
     assert_eq!(
         right.y,
-        root.y + px(super::CHART_CONTEXT_MENU_ROW_HEIGHT * 2.0),
+        root.y + px(super::CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT * 2.0),
         "the menu has no dividers above the capture row"
     );
 
@@ -5628,7 +5628,10 @@ fn capture_chart_submenu_opens_beside_its_row_inside_the_window() {
 
     let bottom = point(px(100.0), px(790.0));
     let clamped = super::clamp_chart_capture_flyout_origin(bottom, viewport);
-    assert!(clamped.y + px(super::overlay_height(2.0)) <= px(800.0 - OVERLAY_EDGE_MARGIN));
+    assert!(
+        clamped.y + px(super::chart_context_menus::dense_overlay_height(2.0))
+            <= px(800.0 - OVERLAY_EDGE_MARGIN)
+    );
 }
 
 #[test]

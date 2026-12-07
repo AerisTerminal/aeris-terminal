@@ -290,3 +290,7 @@ order_plant_connected = 주문 플랜트 연결됨
 order_plant_offline = 주문 플랜트 오프라인
 order_plant_connecting = 브로커 주문 플랜트에 연결 중…
 detecting_feed_level = 감지 중…
+
+provider_connected_title = {provider} 연결됨
+provider_disconnected_title = {provider} 연결 해제됨
+provider_disconnected_detail = 계정 연결이 해제되었습니다. 열려 있는 차트를 기본 시장으로 전환했습니다.

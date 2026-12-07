@@ -126,10 +126,14 @@ const MAXIMUM_STUDY_TOTAL_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// (five periods of a 200-bar average), so studies are converged at the visible left edge
 /// instead of filling in after a second viewport-driven fetch.
 const INITIAL_HISTORY_BARS: usize = 1_600;
+/// Fast initial visible window for cold TradeBuilt (e.g. Rithmic) symbol loads.
+/// Frame 1 paints immediately with this compact replay, then background runway
+/// fills in behind the left edge up to `INITIAL_HISTORY_BARS`.
+const FAST_INITIAL_HISTORY_BARS: usize = 300;
 const VIEWPORT_LIVE_TAIL_RESERVE: usize = 512;
 const MAXIMUM_CATALOG_INSTRUMENTS: usize = 4_096;
 const MAXIMUM_CATALOG_FIELD_BYTES: usize = 256;
-const LIVE_BUFFER_CAPACITY: usize = 2_048;
+const LIVE_BUFFER_CAPACITY: usize = 16_384;
 const LIVE_HANDOFF_HISTORY_BARS: usize = VIEWPORT_LIVE_TAIL_RESERVE + 1;
 pub const MAXIMUM_RECENT_LADDER_TRADES: usize = 65_536;
 /// The provider-clock age past which a retained print leaves the tape and its per-price
@@ -626,6 +630,9 @@ pub struct HistoryRequest {
     pub maximum_bars: usize,
     pub range: Option<HistoryRange>,
     pub stop: Arc<AtomicBool>,
+    /// Whether the history worker should enqueue a low-priority 1-tick
+    /// historical trade backfill after this current-window bar load completes.
+    pub backfill_trades: bool,
 }
 
 impl HistoryRequest {
@@ -1322,6 +1329,7 @@ const TEST_LOGIN_SCHEMA: descriptors::LoginSchema = descriptors::LoginSchema {
     discover_servers: true,
     default_system: None,
     helper_hint: None,
+    order_routing_notice: None,
 };
 
 #[cfg(test)]
@@ -1511,9 +1519,17 @@ pub struct ProviderRuntimeLifecycle {
     reconnecting: AtomicBool,
     transport_rtt_nanos: AtomicU64,
     terminal_failure: Mutex<Option<String>>,
+    history_backfill_preempt: Arc<AtomicBool>,
 }
 
 impl ProviderRuntimeLifecycle {
+    pub(super) fn preempt_history_backfill(&self) {
+        self.history_backfill_preempt.store(true, Ordering::Release);
+    }
+
+    pub(super) fn history_backfill_preempt(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.history_backfill_preempt)
+    }
     fn observe_generation(&self, generation: u64, reconnecting: bool) {
         let previous = self.generation.swap(generation, Ordering::AcqRel);
         if previous != generation || reconnecting {

@@ -733,3 +733,5 @@ notifications_last_triggered = आख़िरी बार {time} पर ट्
 
 order_book_refresh_rate = रिफ़्रेश दर
 order_book_reset_trades = हाल के ट्रेड रीसेट करें
+
+symbol_menu_provider_disconnected = {provider} डिस्कनेक्ट है।

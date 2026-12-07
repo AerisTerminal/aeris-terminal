@@ -1020,7 +1020,8 @@ where
             .feed;
         let recovery = match reason {
             ProviderInvalidationReason::Transport => FeedRecoveryReason::Transport,
-            ProviderInvalidationReason::Authentication => FeedRecoveryReason::Authentication,
+            ProviderInvalidationReason::Authentication
+            | ProviderInvalidationReason::SessionReplaced => FeedRecoveryReason::Authentication,
             ProviderInvalidationReason::AgreementRequired => FeedRecoveryReason::AgreementRequired,
             ProviderInvalidationReason::UnsupportedSystem => FeedRecoveryReason::UnsupportedSystem,
             ProviderInvalidationReason::SchemaMismatch => FeedRecoveryReason::SchemaMismatch,

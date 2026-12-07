@@ -209,6 +209,7 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         scrolls: WorkspaceScrollHandles::default(),
         chart_state: init.startup.chart_state,
         chart_failure: init.startup.chart_failure,
+        provider_failure_detail: None,
         theme: init.theme,
         replay_label: init.startup.replay_label,
         worker_label: init.startup.worker_label,
@@ -2629,6 +2630,24 @@ impl WorkspaceSurface {
                 }
                 Err(_) => self.reject_catalog_switch(sequence, browser_generation, cx),
             },
+            LocalCommandOutcome::DefaultSwitch { sequence, result } => match result {
+                Ok((instrument, interval)) => {
+                    if self.chart_pane_controller.is_pending(sequence) {
+                        self.provider_failure_detail = None;
+                        self.clear_chart_failure(cx);
+                        self.chart_pane_controller.set_pending_target(
+                            sequence,
+                            interval,
+                            Some(instrument),
+                        );
+                        self.commit_pending_selection(sequence, cx);
+                    }
+                }
+                Err(_) => {
+                    let _ = self.chart_pane_controller.reject(sequence);
+                    cx.notify();
+                }
+            },
             LocalCommandOutcome::SelectedInstrument {
                 generation,
                 instrument,
@@ -4071,13 +4090,54 @@ impl WorkspaceSurface {
             aeris_market_runtime::ProviderConnectionState::Connecting => {
                 FeedConnectionState::Discovering
             }
-            aeris_market_runtime::ProviderConnectionState::Online => FeedConnectionState::Streaming,
+            aeris_market_runtime::ProviderConnectionState::Online => {
+                self.provider_failure_detail = None;
+                FeedConnectionState::Streaming
+            }
             aeris_market_runtime::ProviderConnectionState::Recovering => {
                 FeedConnectionState::Recovering
             }
-            aeris_market_runtime::ProviderConnectionState::Failed => FeedConnectionState::Stopped,
+            aeris_market_runtime::ProviderConnectionState::Failed => {
+                self.provider_failure_detail = state
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|detail| !detail.is_empty())
+                    .map(str::to_string);
+                FeedConnectionState::Stopped
+            }
         };
         self.apply_market_connection_message(generation, connection, state.transport_rtt_nanos, cx);
+    }
+
+    /// Switches this pane to the runtime's default available public instrument
+    /// when it is currently bound to `provider` (used after a manual provider
+    /// disconnect so open charts never stay stuck on a disconnected feed).
+    pub(super) fn switch_to_default_if_provider(
+        &mut self,
+        provider: ProviderId,
+        cx: &mut Context<Self>,
+    ) {
+        let current_provider = self
+            .product
+            .as_ref()
+            .map_or(self.provider.0, |product| product.provider.as_str());
+        if current_provider != provider.id() {
+            return;
+        }
+        let interval = self.interval;
+        match self.market_worker.try_select_default(interval) {
+            Ok(sequence) => {
+                self.chart_pane_controller.request(sequence);
+                self.provider_failure_detail = None;
+                self.clear_chart_failure(cx);
+                self.chart_state = ChartState::Loading;
+            }
+            Err(error) => {
+                diagnostic!("Aeris default instrument switch after disconnect failed: {error}");
+            }
+        }
+        cx.notify();
     }
 
     fn apply_runtime_catalog_event(
@@ -4354,6 +4414,7 @@ impl WorkspaceSurface {
             self.apply_market_worker_message(message, cx);
         }
         if disconnected && !matches!(self.connection_state, Some(FeedConnectionState::Stopped)) {
+            self.provider_failure_detail = None;
             self.apply_connection_state(FeedConnectionState::Stopped, cx);
         }
         self.dispatch_recovery(cx);
@@ -4410,15 +4471,34 @@ impl WorkspaceSurface {
             self.chart_state = chart_state;
         }
         if state == FeedConnectionState::Stopped {
-            if self.chart_failure.is_none()
+            if let Some(detail) = self.provider_failure_detail.clone() {
+                self.chart_failure = Some(ChartFailure::Market);
+                cx.emit(PaneNoticeEvent::Post(notification_center::UserNotice {
+                    key: notification_center::NoticeKey {
+                        scope: cx.entity_id().as_u64(),
+                        kind: "chart_state",
+                    },
+                    severity: notification_center::NoticeSeverity::Warning,
+                    tone: notification_center::NoticeTone::Warning,
+                    source: notification_center::NoticeSource::Pane(cx.entity_id().as_u64()),
+                    title: tr!(workspace::CHART_UNAVAILABLE),
+                    detail,
+                    action: None,
+                    lifetime: notification_center::NoticeLifetime::UntilCleared,
+                }));
+            } else if self.chart_failure.is_none()
                 || self.chart_failure == Some(ChartFailure::WorkerStopped)
             {
                 self.chart_failure = Some(ChartFailure::WorkerStopped);
                 Self::post_chart_failure(ChartFailure::WorkerStopped, cx);
             }
         } else if state == FeedConnectionState::Streaming
-            && self.chart_failure == Some(ChartFailure::WorkerStopped)
+            && matches!(
+                self.chart_failure,
+                Some(ChartFailure::WorkerStopped | ChartFailure::Market)
+            )
         {
+            self.provider_failure_detail = None;
             self.clear_chart_failure(cx);
             if self.chart_state == ChartState::Error {
                 self.chart_state = ChartState::Loading;

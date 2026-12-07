@@ -170,6 +170,7 @@ impl InstrumentDescriptor {
 pub enum ProviderInvalidationReason {
     Transport,
     Authentication,
+    SessionReplaced,
     AgreementRequired,
     UnsupportedSystem,
     SchemaMismatch,
