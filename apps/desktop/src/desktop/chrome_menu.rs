@@ -9,8 +9,8 @@ pub(super) const CHROME_MENU_MAX_HEIGHT: f32 = 744.0;
 pub(super) const CHROME_MENU_ROW_ICON_WELL: f32 = 24.0;
 /// Size of the market-scope mark on the symbol menu header's provider switcher.
 pub(super) const CHROME_MENU_SCOPE_MARK_SIZE: f32 = 16.0;
-/// Height of the inset search field inside the menu header.
-const CHROME_MENU_SEARCH_FIELD_HEIGHT: f32 = 32.0;
+/// Height of the inset search field inside the menu header (matches `ButtonSize::Default`, 28px).
+const CHROME_MENU_SEARCH_FIELD_HEIGHT: f32 = 28.0;
 
 /// Outer width and scrolling-list height the symbol and indicator menus are drawn at.
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -3,14 +3,15 @@ use super::lifecycle::CandleHandoffSeed;
 use super::{
     ActiveWorkerGuard, Arc, AtomicBool, BTreeSet, BarSeriesKey, Command, ConsumerId, Coordinator,
     DemandWaiter, EMPTY_CURRENT_HISTORY_DETAIL, EMPTY_CURRENT_HISTORY_RETAINED_DETAIL,
-    EmptyCurrentHistory, FAST_INITIAL_HISTORY_BARS, FailureStage, FormingBar, GenerationId,
+    EmptyCurrentHistory, FailureStage, FormingBar, GenerationId,
     HISTORY_CAPACITY_EXHAUSTED,
     HISTORY_SERIES_HIGH_WATERMARK, HISTORY_SERIES_TARGET_BARS, HistoryRange, HistoryRequest,
     HistorySnapshot, HistorySource, INITIAL_HISTORY_BARS, InstallProviderInstrument,
     MAXIMUM_HISTORY_BARS_PER_REQUEST, MAXIMUM_HISTORY_RETRIES, MarketBar, Mutex, Ordering,
     ProviderGeneration, ProviderRequest, Receiver, SeriesLoadState, SeriesSnapshot, SyncSender,
-    TradeHandoffSeed, VIEWPORT_LIVE_TAIL_RESERVE, Viewport, engine_install_failure_stage,
-    fail_waiters, publish_state, series_state, thread, try_enqueue_history,
+    TRADE_BUILT_INITIAL_HISTORY_BARS, TradeHandoffSeed, VIEWPORT_LIVE_TAIL_RESERVE, Viewport,
+    engine_install_failure_stage, fail_waiters, publish_state, series_state, thread,
+    try_enqueue_history,
 };
 use aeris_observability::diagnostic;
 
@@ -1012,11 +1013,8 @@ impl Coordinator<'_> {
             .history
             .begin(series.clone(), epoch, kind, range, self.clock.as_ref());
         let stop = self.history.cancel_token(&ticket);
-        let cold_trade_built_initial = range.is_none()
-            && !self.series_uses_candles(series)
-            && self.engine.series_snapshot(series).is_none();
-        let maximum_bars = if cold_trade_built_initial {
-            FAST_INITIAL_HISTORY_BARS
+        let maximum_bars = if range.is_none() && !self.series_uses_candles(series) {
+            TRADE_BUILT_INITIAL_HISTORY_BARS
         } else {
             history_request_bar_limit(series, range)
         };
@@ -1394,7 +1392,6 @@ impl Coordinator<'_> {
                 .series
                 .trade(series)
                 .is_some_and(|model| model.live_only);
-        let backwards_exhausted = snapshot.backwards_exhausted;
         let Some(prepared) = self.prepare_history_repair(series, generation, range, snapshot)
         else {
             if range.is_none() {
@@ -1466,37 +1463,6 @@ impl Coordinator<'_> {
         let viewport_demands = self.engine.retained_viewports(series);
         for (consumer_id, consumer_generation, viewport) in viewport_demands {
             let _ = self.request_viewport_history(consumer_id, consumer_generation, viewport);
-        }
-        // Two-phase progressive initial load: if a cold TradeBuilt series
-        // installed its fast Frame 1 window (< INITIAL_HISTORY_BARS), enqueue
-        // a single background runway backfill behind the left edge so scrolling
-        // left has full history without delaying Frame 1.
-        if range.is_none()
-            && !self.series_uses_candles(series)
-            && !backwards_exhausted
-            && let Some(canonical) = self.engine.series_snapshot(series)
-            && canonical.bars.len() >= FAST_INITIAL_HISTORY_BARS.saturating_sub(32)
-            && canonical.bars.len() < INITIAL_HISTORY_BARS
-            && let Some(first) = canonical.bars.first()
-            && let Some(duration) = series.period.duration_nanos()
-        {
-            let remaining = INITIAL_HISTORY_BARS.saturating_sub(canonical.bars.len());
-            if let Ok(remaining_i64) = i64::try_from(remaining)
-                && let Some(span) = duration.checked_mul(remaining_i64)
-            {
-                let runway_end = first.exchange_timestamp_unix_nanos;
-                let runway_start = runway_end.saturating_sub(span);
-                if runway_start < runway_end {
-                    let _ = self.enqueue_history_request(
-                        series,
-                        generation,
-                        Some(HistoryRange {
-                            start_unix_nanos: runway_start,
-                            end_unix_nanos: runway_end,
-                        }),
-                    );
-                }
-            }
         }
         self.dispatch_deferred_history(ticket, generation);
     }

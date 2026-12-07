@@ -367,18 +367,36 @@ fn split_asset_legend_title(title: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn legend_value_elements(row: &LegendRow, palette: LegendPalette) -> Vec<AnyElement> {
+fn visible_legend_values(row: &LegendRow, palette: LegendPalette) -> Vec<(&str, Rgba)> {
     if !row.visible {
         return Vec::new();
     }
     row.values
         .iter()
-        .map(|value| {
+        .filter_map(|value| {
+            let text = value.text.trim();
+            if text.is_empty() {
+                return None;
+            }
             let color = value
                 .color
                 .as_deref()
                 .and_then(Color::parse_css)
                 .map_or(palette.muted, |color| rgba(color.0));
+            // Fully transparent outputs (e.g. hidden/custom-drawn helper plots) must not
+            // occupy invisible layout width between the indicator title and visible stats.
+            if color.a <= 0.01 {
+                return None;
+            }
+            Some((text, color))
+        })
+        .collect()
+}
+
+fn legend_value_elements(row: &LegendRow, palette: LegendPalette) -> Vec<AnyElement> {
+    visible_legend_values(row, palette)
+        .into_iter()
+        .map(|(text, color)| {
             // A wrapping text element shapes at whatever width the row's flex-wrap pass offers it,
             // so a labelled value such as "C 6812.25" could break at its space and jump inside the
             // fixed-height cell as its digits change. Each value moves to a new row line as a whole.
@@ -391,7 +409,7 @@ fn legend_value_elements(row: &LegendRow, palette: LegendPalette) -> Vec<AnyElem
                 .font_family(platform_numeric_font_family())
                 .font_features(platform_tabular_numerals())
                 .text_color(color)
-                .child(value.text.clone())
+                .child(text.to_owned())
                 .into_any_element()
         })
         .collect()
@@ -478,16 +496,18 @@ fn chart_legend_row(
     let stack_values = asset_layout != AssetLegendLayout::Inline;
     let (primary_title, secondary_meta) = if asset_layout == AssetLegendLayout::StackedMetaAndOhlc {
         let (head, tail) = split_asset_legend_title(&row.title);
-        (head.to_string(), tail.map(ToString::to_string))
+        (head.trim().to_string(), tail.map(ToString::to_string))
     } else {
-        (row.title.clone(), None)
+        (row.title.trim().to_string(), None)
     };
     let title = div()
-        .min_w_0()
-        .overflow_hidden()
-        .text_ellipsis()
         .when(!stack_values, gpui::Styled::flex_none)
-        .when(stack_values, gpui::Styled::flex_initial)
+        .when(stack_values, |el| {
+            el.min_w_0()
+                .overflow_hidden()
+                .text_ellipsis()
+                .flex_initial()
+        })
         .h(px(LEGEND_ROW_HEIGHT))
         .flex()
         .items_center()
@@ -870,5 +890,128 @@ mod tests {
         let second = platform_tabular_numerals();
         assert!(Arc::ptr_eq(&first.0, &second.0));
         assert_eq!(first.0.as_slice(), &[("tnum".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn transparent_and_blank_legend_values_do_not_leave_gaps() {
+        let palette = legend_palette(&AerisTheme::dark());
+        let row = LegendRow {
+            item: LegendItem::Volume,
+            pane: 1,
+            title: "Vol".to_string(),
+            values: vec![
+                LegendValue {
+                    text: "   ".to_string(),
+                    color: Some("#55b891".to_string()),
+                },
+                LegendValue {
+                    text: "Vol 1.2K".to_string(),
+                    color: Some("#00000000".to_string()),
+                },
+                LegendValue {
+                    text: "  1.5K  ".to_string(),
+                    color: Some("#335cff".to_string()),
+                },
+            ],
+            visible: true,
+            settings_available: true,
+            update_badge: None,
+        };
+        let visible = visible_legend_values(&row, palette);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].0, "1.5K");
+    }
+
+    #[gpui::test]
+    fn volume_legend_row_keeps_title_and_value_compact(cx: &mut gpui::TestAppContext) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct Probe {
+            chart: Entity<AerisChartView>,
+            row: LegendRow,
+            row_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+        }
+
+        impl gpui::Render for Probe {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let theme = AerisTheme::dark();
+                let palette = legend_palette(&theme);
+                let bounds_ref = Rc::clone(&self.row_bounds);
+                div()
+                    .w(px(640.0))
+                    .h(px(200.0))
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(
+                        div()
+                            .relative()
+                            .child(chart_legend_row(
+                                &self.chart,
+                                &self.row,
+                                true,
+                                palette,
+                                false,
+                                None,
+                                AssetLegendLayout::Inline,
+                            ))
+                            .child(
+                                gpui::canvas(
+                                    move |bounds, _, _| {
+                                        *bounds_ref.borrow_mut() = Some(bounds);
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            ),
+                    )
+            }
+        }
+
+        let chart = cx.new(|_| AerisChartView::default());
+        let row_bounds = Rc::new(RefCell::new(None));
+        let row_bounds_check = Rc::clone(&row_bounds);
+        let row = LegendRow {
+            item: LegendItem::Volume,
+            pane: 1,
+            title: "Vol".to_string(),
+            values: vec![
+                LegendValue {
+                    text: "Hidden 12.34K".to_string(),
+                    color: Some("#00000000".to_string()),
+                },
+                LegendValue {
+                    text: "1.5K".to_string(),
+                    color: Some("#335cff".to_string()),
+                },
+            ],
+            visible: true,
+            settings_available: true,
+            update_badge: None,
+        };
+        let window = cx.add_window(|_, _| Probe {
+            chart,
+            row,
+            row_bounds,
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.refresh();
+            let _ = cx;
+        })
+        .unwrap();
+        let bounds = row_bounds_check
+            .borrow()
+            .expect("legend row bounds measured");
+        let width: f32 = bounds.size.width.into();
+        assert!(
+            width < 175.0,
+            "volume legend row should stay compact without extra gap, got width={width}"
+        );
     }
 }

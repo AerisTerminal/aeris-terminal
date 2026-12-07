@@ -42,10 +42,6 @@ const MAXIMUM_FORMING_TRADES: usize = 1_000;
 /// consecutive requests (kept alive with protocol heartbeats) before logging
 /// out and closing cleanly.
 const HISTORY_SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
-/// Minimum bars required from the fast weekday replay before expanding to the
-/// 4-day weekend/holiday fallback window. Prevents normal weekday multi-week
-/// charts (e.g., 1h with weekend gaps) from paying a redundant second replay.
-const MINIMUM_WEEKDAY_BARS_BEFORE_FALLBACK: usize = 120;
 /// Upper bound between keep-alive heartbeats on an idle warm history session.
 const MAXIMUM_HISTORY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 /// Minimum heartbeat interval floor.
@@ -1006,11 +1002,11 @@ fn collect_replay_with_cache(
             replay.maximum_bars,
         )
         .map_err(|error| error.to_string())?;
-        // On a weekend or multi-day holiday, the tight weekday padding may
-        // return very few bars. Automatically expand once back to the full
-        // 4-day closure boundary only when the visible chart is genuinely sparse
-        // (not merely because a multi-week 1h span naturally crosses weekends).
-        if fetched.len() < maximum_visible_bars.min(MINIMUM_WEEKDAY_BARS_BEFORE_FALLBACK)
+        // Fast weekday window may cross a weekend or holiday closure and return
+        // significantly fewer bars than requested. Expand once back to the full
+        // 4-day closure boundary whenever fewer than 75% of the requested bars
+        // arrived, fetching only the earlier non-overlapping slice.
+        if fetched.len() < (maximum_visible_bars.saturating_mul(3)) / 4
             && let Some(full_start_unix_nanos) = replay.weekend_fallback_start_unix_nanos
             && full_start_unix_nanos < replay.range.start_unix_nanos
             && !stop.load(Ordering::Acquire)
@@ -1552,7 +1548,10 @@ fn build_bar_cache_tail_envelope(
     else {
         return None;
     };
-    if cached_bar_count < maximum_visible_bars.min(64) {
+    let minimum_cached_bars = (maximum_visible_bars / 2)
+        .max(64)
+        .min(maximum_visible_bars);
+    if cached_bar_count < minimum_cached_bars {
         return None;
     }
     let closed_before_seconds = closed_before_unix_nanos.div_euclid(NANOS_PER_SECOND);
@@ -1978,6 +1977,17 @@ mod tests {
         .expect("recent cache builds compact tail replay");
         assert!(tail.maximum_bars.get() <= 20);
         assert!(tail.weekend_fallback_start_unix_nanos.is_none());
+
+        // A shallow cache (e.g., 165 bars from a prior short session) must not
+        // short-circuit a deeper 4,000-bar request into a tail-only refresh.
+        let shallow = build_bar_cache_tail_envelope(
+            replay,
+            60,
+            i64::try_from(now_seconds - 600).unwrap(),
+            165,
+            4_000,
+        );
+        assert!(shallow.is_none());
     }
 
     #[test]

@@ -126,10 +126,10 @@ const MAXIMUM_STUDY_TOTAL_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// (five periods of a 200-bar average), so studies are converged at the visible left edge
 /// instead of filling in after a second viewport-driven fetch.
 const INITIAL_HISTORY_BARS: usize = 1_600;
-/// Fast initial visible window for cold TradeBuilt (e.g. Rithmic) symbol loads.
-/// Frame 1 paints immediately with this compact replay, then background runway
-/// fills in behind the left edge up to `INITIAL_HISTORY_BARS`.
-const FAST_INITIAL_HISTORY_BARS: usize = 300;
+/// Initial history page for TradeBuilt (e.g. Rithmic) series, served in one warm
+/// `HISTORY_PLANT` replay so the chart opens with deep multi-week history immediately
+/// (~3 weeks on 5m, ~3 days on 1m, ~8 months on 1h) and caches the full window on disk.
+const TRADE_BUILT_INITIAL_HISTORY_BARS: usize = 4_000;
 const VIEWPORT_LIVE_TAIL_RESERVE: usize = 512;
 const MAXIMUM_CATALOG_INSTRUMENTS: usize = 4_096;
 const MAXIMUM_CATALOG_FIELD_BYTES: usize = 256;
