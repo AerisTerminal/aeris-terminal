@@ -313,7 +313,7 @@ impl ProviderOrderBook {
     /// forming candle is never double-counted, and triggers one covering tape
     /// `Reset` for subscribed panes.
     pub(super) fn prepend_historical_trades(&mut self, trades: &[MarketTrade]) -> bool {
-        use std::collections::HashSet;
+        use std::collections::HashMap;
 
         if trades.is_empty() {
             return false;
@@ -343,7 +343,11 @@ impl ProviderOrderBook {
             .skip(self.historical_prefix_len)
             .map(|retained| trade_time(&retained.trade))
             .min();
-        let mut seen = HashSet::with_capacity(self.recent_trades.len() + valid_incoming.len());
+        // Count already-retained prints by `(ts, price, qty, side)` rather than
+        // using a set, so overlapping replays deduplicate against prior prints
+        // without collapsing genuine same-microsecond equal-size sweep fills.
+        let mut existing_counts: HashMap<(i64, i64, i64, u8), usize> =
+            HashMap::with_capacity(self.recent_trades.len());
         let mut existing_historical: Vec<crate::RetainedMarketTrade> = Vec::new();
         let mut existing_live: Vec<crate::RetainedMarketTrade> = Vec::new();
         for (index, retained) in self.recent_trades.drain(..).enumerate() {
@@ -353,7 +357,7 @@ impl ProviderOrderBook {
                 retained.trade.quantity,
                 retained.trade.aggressor as u8,
             );
-            seen.insert(key);
+            *existing_counts.entry(key).or_insert(0) += 1;
             if index < self.historical_prefix_len {
                 existing_historical.push(retained);
             } else {
@@ -369,7 +373,10 @@ impl ProviderOrderBook {
                 continue;
             }
             let key = (ts, trade.price, trade.quantity, trade.aggressor as u8);
-            if !seen.insert(key) {
+            if let Some(remaining) = existing_counts.get_mut(&key)
+                && *remaining > 0
+            {
+                *remaining -= 1;
                 continue;
             }
             let trading_day = self

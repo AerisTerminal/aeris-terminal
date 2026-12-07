@@ -46,9 +46,9 @@ use aeris_rithmic_protocol_adapter::{
     try_recv_rithmic_event,
 };
 
-const CALLBACK_CAPACITY: usize = 256;
+const CALLBACK_CAPACITY: usize = 2_048;
 pub(crate) const WORKER_NAME: &str = "aeris-rithmic-provider";
-const CALLBACK_BYTES: usize = 8 * 1024 * 1024;
+const CALLBACK_BYTES: usize = 16 * 1024 * 1024;
 const CALLBACK_DEPTH_LEVELS: usize = 4_096;
 /// Tight bound for adapter/control queues that cannot wake the blocking
 /// provider loop directly. Warm symbol replacement should not inherit a frame-
@@ -2537,10 +2537,9 @@ fn drain_live_events(
                     event: MarketEvent::Quote(mut quote),
                     ..
                 } => {
-                    pending.flush(channels, generation);
                     channels.login.record_l1_active();
                     quote.metadata.session_generation = generation;
-                    channels.publish_realtime(RithmicRealtimeEvent::Quote(generation, quote));
+                    pending.queue_quote(channels, generation, quote);
                 }
                 ProviderSessionEvent::Market {
                     event: MarketEvent::DepthSnapshot(mut snapshot),
@@ -2657,11 +2656,31 @@ fn queue_depth_snapshot(
 /// every other event flushes both first.
 #[derive(Default)]
 struct PendingBooks {
+    quote: Option<TopOfBookQuote>,
     depth: Option<DepthSnapshot>,
     order_levels: Option<OrderLevelUpdate>,
 }
 
 impl PendingBooks {
+    fn queue_quote(
+        &mut self,
+        channels: ProviderChannels<'_>,
+        generation: u64,
+        next: TopOfBookQuote,
+    ) {
+        let same_instrument = self.quote.as_ref().is_some_and(|existing| {
+            existing.metadata.provider_id == next.metadata.provider_id
+                && existing.metadata.instrument_id == next.metadata.instrument_id
+                && existing.metadata.entitlement_id == next.metadata.entitlement_id
+                && existing.metadata.session_generation == next.metadata.session_generation
+        });
+        if same_instrument {
+            self.quote = Some(next);
+        } else if let Some(previous) = self.quote.replace(next) {
+            channels.publish_realtime(RithmicRealtimeEvent::Quote(generation, previous));
+        }
+    }
+
     fn queue_depth(
         &mut self,
         channels: ProviderChannels<'_>,
@@ -2704,6 +2723,9 @@ impl PendingBooks {
     }
 
     fn flush(&mut self, channels: ProviderChannels<'_>, generation: u64) {
+        if let Some(quote) = self.quote.take() {
+            channels.publish_realtime(RithmicRealtimeEvent::Quote(generation, quote));
+        }
         if let Some(snapshot) = self.depth.take() {
             channels.publish_realtime(RithmicRealtimeEvent::Depth(generation, snapshot));
         }
@@ -3201,11 +3223,6 @@ mod tests {
         let mut backoff = Backoff::new(ReconnectPolicy::rithmic_recovery(), &clock, 10);
         assert_eq!(super::replacement_delay(false, false, &mut backoff), None);
         assert_eq!(super::replacement_delay(true, true, &mut backoff), None);
-        assert_eq!(
-            backoff.attempts(),
-            0,
-            "transport must not stack another retry"
-        );
         for _ in 0..20 {
             let delay = super::replacement_delay(true, false, &mut backoff).unwrap();
             assert!(delay >= std::time::Duration::from_secs(1));

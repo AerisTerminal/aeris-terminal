@@ -8,13 +8,13 @@
 use aeris_market_data::AggressorSide;
 use aeris_observability::diagnostic;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
 };
 
-const CACHE_MAGIC: &[u8; 8] = b"AXRTK001";
+const CACHE_MAGIC: &[u8; 8] = b"AXRTK002";
 const RECORD_BYTES: usize = 8 + 8 + 8 + 1;
 const HEADER_BYTES: usize = 8 + 8 + 8 + 4;
 /// Maximum ticks retained per `(exchange, symbol)` to stay within
@@ -32,17 +32,6 @@ pub struct CachedTick {
     pub price: i64,
     pub quantity: i64,
     pub aggressor: AggressorSide,
-}
-
-impl CachedTick {
-    fn dedup_key(self) -> (i64, i64, i64, u8) {
-        (
-            self.exchange_unix_nanos,
-            self.price,
-            self.quantity,
-            aggressor_to_byte(self.aggressor),
-        )
-    }
 }
 
 /// Cached tick window for one `(exchange, symbol)` instrument.
@@ -104,13 +93,24 @@ impl SymbolTickCache {
             self.covered_start_seconds = self.covered_start_seconds.min(range_start_seconds);
             self.covered_end_seconds = self.covered_end_seconds.max(range_end_seconds);
         }
+        // Replace any previously cached ticks inside the freshly fetched
+        // `[range_start_seconds, range_end_seconds]` span instead of
+        // deduplicating by `(ts, price, qty, side)`: CME Globex sweeps emit
+        // multiple genuine equal-size fills in the same microsecond.
+        let incoming_start_nanos = range_start_seconds.saturating_mul(1_000_000_000);
+        let incoming_end_nanos = range_end_seconds
+            .saturating_add(1)
+            .saturating_mul(1_000_000_000)
+            .saturating_sub(1);
         let mut combined = Vec::with_capacity(self.ticks.len().saturating_add(incoming.len()));
-        let mut seen = HashSet::with_capacity(self.ticks.len().saturating_add(incoming.len()));
-        for tick in self.ticks.iter().copied().chain(incoming) {
-            if seen.insert(tick.dedup_key()) {
+        for tick in self.ticks.iter().copied() {
+            if tick.exchange_unix_nanos < incoming_start_nanos
+                || tick.exchange_unix_nanos > incoming_end_nanos
+            {
                 combined.push(tick);
             }
         }
+        combined.extend(incoming);
         combined.sort_unstable_by_key(|tick| (tick.exchange_unix_nanos, tick.price, tick.quantity));
         if combined.len() > MAXIMUM_CACHED_TICKS_PER_SYMBOL {
             let excess = combined.len() - MAXIMUM_CACHED_TICKS_PER_SYMBOL;
@@ -393,10 +393,10 @@ mod tests {
 
         let second_batch = vec![
             CachedTick {
-                exchange_unix_nanos: 1_700_000_020_000_000_000,
-                price: 500_000,
-                quantity: 2,
-                aggressor: AggressorSide::Sell,
+                exchange_unix_nanos: 1_700_000_090_000_000_000,
+                price: 500_050,
+                quantity: 5,
+                aggressor: AggressorSide::Buy,
             },
             CachedTick {
                 exchange_unix_nanos: 1_700_000_090_000_000_000,
@@ -408,7 +408,8 @@ mod tests {
         let merged =
             reloaded.merge_and_persist("CME", "ESZ6", 1_700_000_060, 1_700_000_120, second_batch);
         assert!(merged.covers(1_700_000_000, 1_700_000_120));
-        assert_eq!(merged.ticks.len(), 3);
+        // Preserves both same-microsecond fills in the second window alongside the first two.
+        assert_eq!(merged.ticks.len(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 

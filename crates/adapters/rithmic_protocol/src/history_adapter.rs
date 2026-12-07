@@ -826,18 +826,17 @@ pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
 ) -> Result<Vec<crate::tick_cache::CachedTick>, RithmicHistoryAdapterError> {
     use crate::tick_cache::CachedTick;
     use aeris_market_data::AggressorSide;
-    use std::collections::HashSet;
     use std::sync::atomic::Ordering;
 
-    const MAX_CHUNKS: usize = 8;
-    const TRUNCATION_THRESHOLD: usize = 9_500;
+    const MAX_CHUNKS: usize = 12;
+    const TRUNCATION_THRESHOLD: usize = 4_500;
 
     if start_seconds < 0 || start_seconds >= end_seconds || maximum_ticks == 0 {
         return Err(RithmicHistoryAdapterError::InvalidRequest);
     }
     let cap = maximum_ticks.min(crate::tick_cache::MAXIMUM_CACHED_TICKS_PER_SYMBOL);
     let mut collected = Vec::new();
-    let mut seen = HashSet::new();
+    let mut prev_chunk_max_nanos: Option<i64> = None;
     let mut cursor_start = start_seconds;
     let mut chunks = 0_usize;
     let mut truncated = false;
@@ -873,6 +872,7 @@ pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
             break;
         }
         let mut last_bar_seconds = cursor_start;
+        let mut chunk_max_nanos = prev_chunk_max_nanos;
         for bar in &bars {
             let Some(last_key) = bar.keys.last() else {
                 continue;
@@ -887,6 +887,15 @@ pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
             else {
                 continue;
             };
+            // On continuation chunks, skip prints already emitted up through the
+            // prior chunk's newest timestamp, while preserving all genuine
+            // same-microsecond fills within the current chunk.
+            if prev_chunk_max_nanos.is_some_and(|prev| exchange_unix_nanos <= prev) {
+                continue;
+            }
+            chunk_max_nanos = Some(
+                chunk_max_nanos.map_or(exchange_unix_nanos, |cur| cur.max(exchange_unix_nanos)),
+            );
             let Ok(price) = fixed_price(bar.ohlc.close, instrument.descriptor.price_scale) else {
                 continue;
             };
@@ -903,15 +912,12 @@ pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
                 if let Ok(quantity) = fixed_volume(raw_qty, instrument.descriptor.quantity_scale)
                     && quantity > 0
                 {
-                    let key = (exchange_unix_nanos, price, quantity, aggressor as u8);
-                    if seen.insert(key) {
-                        collected.push(CachedTick {
-                            exchange_unix_nanos,
-                            price,
-                            quantity,
-                            aggressor,
-                        });
-                    }
+                    collected.push(CachedTick {
+                        exchange_unix_nanos,
+                        price,
+                        quantity,
+                        aggressor,
+                    });
                 }
             };
             if ask_vol > 0 && bid_vol > 0 {
@@ -925,6 +931,7 @@ pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
                 push_tick(total_vol, AggressorSide::Unknown);
             }
         }
+        prev_chunk_max_nanos = chunk_max_nanos;
         let likely_truncated = returned_bars >= page_cap.min(TRUNCATION_THRESHOLD);
         aeris_observability::diagnostic!(
             "Aeris Rithmic footprint tick replay chunk {chunks} for {}:{} range={}..={} bars={} total_ticks={} last_sec={} truncated={}",

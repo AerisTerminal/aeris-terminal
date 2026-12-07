@@ -460,7 +460,7 @@ impl RithmicHistoryClient {
         stop: &Arc<AtomicBool>,
         on_chunk: &mut dyn FnMut(Vec<MarketTrade>) -> bool,
     ) {
-        const CHUNK_WINDOW_SECONDS: i64 = 15 * 60;
+        const CHUNK_WINDOW_SECONDS: i64 = 5 * 60;
         const MAXIMUM_TRADES_PER_UI_CHUNK: usize = 2_500;
         const INTER_CHUNK_PACE: Duration = Duration::from_millis(20);
 

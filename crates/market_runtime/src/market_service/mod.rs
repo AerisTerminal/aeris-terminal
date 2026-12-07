@@ -78,8 +78,8 @@ pub use recording::{
 
 pub const COMMAND_CAPACITY: usize = 64;
 const HISTORY_CAPACITY: usize = 8;
-pub const REALTIME_CAPACITY: usize = 2_048;
-const REALTIME_DRAIN_BUDGET: usize = 256;
+pub const REALTIME_CAPACITY: usize = 16_384;
+const REALTIME_DRAIN_BUDGET: usize = 1_024;
 /// Bar updates a consumer may fall behind by before the oldest is dropped.
 const CONSUMER_SERIES_QUEUE_CAPACITY: usize = 1_024;
 /// Incremental tape updates a consumer may fall behind by before the whole
