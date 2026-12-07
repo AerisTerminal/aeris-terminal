@@ -114,13 +114,13 @@ const HISTORY_SERIES_HIGH_WATERMARK: usize = 16_384;
 const MAXIMUM_STORED_BARS: usize = MAXIMUM_SERIES * HISTORY_SERIES_HIGH_WATERMARK;
 const MAXIMUM_STUDY_POINTS_PER_OUTPUT: usize = HISTORY_SERIES_HIGH_WATERMARK;
 const MAXIMUM_STUDY_TOTAL_OUTPUT_POINTS: usize = MAXIMUM_STORED_BARS;
-// Stateful formulas may retain one transfer buffer per declared output in
-// addition to sparse recursive checkpoints. Bound one instance at twice the
-// worst-case f64 transfer footprint for the canonical per-series watermark,
-// while the runtime-wide cap prevents many studies from multiplying that peak.
-const MAXIMUM_STUDY_STATE_BYTES_PER_INSTANCE: usize =
-    MAXIMUM_STUDY_OUTPUTS * HISTORY_SERIES_HIGH_WATERMARK * size_of::<f64>() * 2;
-const MAXIMUM_STUDY_TOTAL_STATE_BYTES: usize = 64 * 1024 * 1024;
+// Stateful formulas and sandboxed WASM studies may retain both a confirmed
+// linear-memory snapshot (up to 64 MiB) and a pending forming-bar snapshot
+// simultaneously. Bound one instance at 128 MiB (2x sandbox memory) and the
+// runtime-wide total at 512 MiB so complex order-flow / multi-buffer strategies
+// never trip an artificial host cap while keeping overall memory bounded.
+const MAXIMUM_STUDY_STATE_BYTES_PER_INSTANCE: usize = 128 * 1024 * 1024;
+const MAXIMUM_STUDY_TOTAL_STATE_BYTES: usize = 512 * 1024 * 1024;
 /// First history page for a newly selected series, served in one provider round trip.
 /// Charts open on their latest ~600 bars; the remaining 1,000 bars are indicator warm-up
 /// (five periods of a 200-bar average), so studies are converged at the visible left edge

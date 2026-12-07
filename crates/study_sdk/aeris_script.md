@@ -129,8 +129,8 @@ The sandbox is `wasmi` (pure Rust, deterministic) in `src/wasm_runtime.rs`.
 
 - **No ambient authority.** A module that imports any host or WASI function is rejected when
   loaded (`ImportDenied`). A script cannot reach files, the network, the clock or other processes.
-- **Bounded per run.** Defaults from `src/sandbox.rs`: 500,000,000 units of fuel, a 500 ms
-  deadline, 32 MiB of memory and a 512 KiB stack. A runaway loop traps with `FuelExhausted`. It
+- **Bounded per run.** Defaults from `src/sandbox.rs`: 20,000,000,000 units of fuel, a 2,000 ms
+  deadline, 64 MiB of memory and a 512 KiB stack. A runaway loop traps with `FuelExhausted`. It
   cannot stall the UI, the market engine or other studies.
 - **Bulk transfer.** Bars cross the boundary as five contiguous `f64` columns (open, high, low,
   close, volume) in one copy per run. Order flow, book, tape, open interest and liquidation data

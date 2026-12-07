@@ -19,11 +19,14 @@ pub const STUDY_SANDBOX_ABI_VERSION: u32 = 1;
 /// Maximum admitted sandbox artifact payload size (4 MiB).
 pub const MAXIMUM_SANDBOX_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 /// Default per-invocation instruction fuel ceiling for sandboxed studies.
-pub const DEFAULT_SANDBOX_FUEL_LIMIT: u64 = 500_000_000;
-/// Default per-invocation wall deadline in milliseconds (matches native worker deadline).
-pub const DEFAULT_SANDBOX_DEADLINE_MS: u64 = 500;
-/// Default linear memory ceiling per sandboxed study instance (32 MiB).
-pub const DEFAULT_SANDBOX_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+/// `wasmi` executes ~1B fuel in ~75 ms in release mode, so 20B fuel gives
+/// full 8k-16k bar order-flow strategies ample headroom while still trapping
+/// runaway loops within ~1.5 s.
+pub const DEFAULT_SANDBOX_FUEL_LIMIT: u64 = 20_000_000_000;
+/// Default per-invocation wall deadline in milliseconds.
+pub const DEFAULT_SANDBOX_DEADLINE_MS: u64 = 2_000;
+/// Default linear memory ceiling per sandboxed study instance (64 MiB).
+pub const DEFAULT_SANDBOX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 /// Default stack ceiling per sandboxed study instance (512 KiB).
 pub const DEFAULT_SANDBOX_STACK_BYTES: usize = 512 * 1024;
 
