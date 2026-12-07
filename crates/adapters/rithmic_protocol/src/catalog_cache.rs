@@ -242,6 +242,38 @@ impl RithmicCatalogCache {
         all_selectable_cached.then_some(entry.items.as_slice())
     }
 
+    /// Returns a single-item search result directly from fresh cached reference
+    /// metadata when `query` matches an exact cached contract symbol (e.g.
+    /// `NQZ6`, `ESZ6`) so cold-start workspace restores bypass `TICKER_PLANT`.
+    #[must_use]
+    pub fn fresh_exact_instrument_search(
+        &self,
+        query: &str,
+        exchange: Option<&str>,
+        now_unix_secs: u64,
+    ) -> Option<CachedSymbol> {
+        let normalized = query.trim().strip_prefix('/').unwrap_or(query.trim());
+        if normalized.is_empty() {
+            return None;
+        }
+        let exchange_filter = exchange.map(str::trim).filter(|value| !value.is_empty());
+        let matched = self.document.instruments.values().find(|entry| {
+            now_unix_secs.saturating_sub(entry.cached_at_unix_secs) <= INSTRUMENT_MAX_AGE_SECS
+                && exchange_filter.is_none_or(|ex| entry.venue_id.eq_ignore_ascii_case(ex))
+                && (entry.provider_symbol.eq_ignore_ascii_case(normalized)
+                    || entry.display_symbol.eq_ignore_ascii_case(normalized))
+        })?;
+        Some(CachedSymbol {
+            is_front_month_alias: false,
+            symbol: matched.provider_symbol.clone(),
+            exchange: matched.venue_id.clone(),
+            name: None,
+            product_code: None,
+            instrument_type: None,
+            expiration_date: matched.contract_expiry.clone(),
+        })
+    }
+
     /// Records a symbol search answer for future fast lookup and persists.
     pub fn store_search(
         &mut self,
@@ -562,5 +594,35 @@ mod tests {
         // Exact product codes must not be intercepted by description search.
         assert!(cache.search_products_by_description("MNQ", None, 10, now).is_empty());
         assert!(cache.search_products_by_description("MGC", None, 10, now).is_empty());
+    }
+
+    #[test]
+    fn exact_instrument_search_resolves_cached_contract_without_search_entry() {
+        let mut cache = RithmicCatalogCache::with_path(None);
+        let now = 1_796_600_000;
+        cache.store_instrument(sample_instrument(now));
+
+        let hit = cache
+            .fresh_exact_instrument_search("NQZ6", None, now + 60)
+            .expect("exact cached contract resolves without search entry");
+        assert_eq!(hit.symbol, "NQZ6");
+        assert_eq!(hit.exchange, "CME");
+        assert!(!hit.is_front_month_alias);
+
+        let slash_hit = cache
+            .fresh_exact_instrument_search("/nqz6", Some("CME"), now + 60)
+            .expect("case-insensitive slash-prefixed query resolves");
+        assert_eq!(slash_hit.symbol, "NQZ6");
+
+        assert!(
+            cache
+                .fresh_exact_instrument_search("NQZ6", Some("COMEX"), now + 60)
+                .is_none()
+        );
+        assert!(
+            cache
+                .fresh_exact_instrument_search("NQZ6", None, now + INSTRUMENT_MAX_AGE_SECS + 1)
+                .is_none()
+        );
     }
 }

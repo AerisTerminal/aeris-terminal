@@ -302,6 +302,7 @@ pub struct TimeBarReplayRequest<'a> {
     pub start_seconds: i32,
     pub finish_seconds: i32,
     pub maximum_bars: u16,
+    pub correlation_id: Option<&'a str>,
 }
 
 /// Live regular tick-bar subscription.
@@ -322,6 +323,7 @@ pub struct TickBarReplayRequest<'a> {
     pub start_seconds: i32,
     pub finish_seconds: i32,
     pub maximum_bars: u16,
+    pub correlation_id: Option<&'a str>,
 }
 
 /// Outbound requests accepted by the protocol boundary.
@@ -927,7 +929,10 @@ mod kit {
         let (bar_type, period) = time_bar_fields(request.bar_type, request.period)?;
         Ok(rti::RequestTimeBarReplay {
             template_id: TIME_BAR_REPLAY_REQUEST,
-            user_msg: Vec::new(),
+            user_msg: request
+                .correlation_id
+                .map(|id| vec![id.to_string()])
+                .unwrap_or_default(),
             symbol: Some(request.symbol.to_string()),
             exchange: Some(request.exchange.to_string()),
             bar_type: Some(bar_type),
@@ -970,7 +975,10 @@ mod kit {
         let trades = validate_trades_per_bar(request.trades_per_bar)?;
         Ok(rti::RequestTickBarReplay {
             template_id: TICK_BAR_REPLAY_REQUEST,
-            user_msg: Vec::new(),
+            user_msg: request
+                .correlation_id
+                .map(|id| vec![id.to_string()])
+                .unwrap_or_default(),
             symbol: Some(request.symbol.to_string()),
             exchange: Some(request.exchange.to_string()),
             bar_type: Some(rti::request_tick_bar_replay::BarType::TickBar.into()),
@@ -1400,6 +1408,7 @@ mod tests {
                 start_seconds: 1_800_000_000,
                 finish_seconds: 1_800_003_600,
                 maximum_bars: 100,
+                correlation_id: Some("req:1"),
             }),
             OutboundRequest::TickBarUpdate(TickBarSubscription {
                 symbol: "ESM7",
@@ -1414,6 +1423,7 @@ mod tests {
                 start_seconds: 1_800_000_000,
                 finish_seconds: 1_800_003_600,
                 maximum_bars: 100,
+                correlation_id: Some("req:2"),
             }),
         ];
         let order = [
@@ -1799,6 +1809,7 @@ mod tests {
                 start_seconds: 20,
                 finish_seconds: 10,
                 maximum_bars: 100,
+                correlation_id: None,
             })),
             Err(ProtocolError::InvalidRange)
         ));

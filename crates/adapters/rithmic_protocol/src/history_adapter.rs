@@ -302,6 +302,7 @@ pub struct RithmicHistorySessionTransport {
     connection: RithmicHistoryConnection,
     replay_timeout: Duration,
     maximum_control_messages: NonZeroUsize,
+    next_request_id: u64,
 }
 
 impl RithmicHistorySessionTransport {
@@ -325,6 +326,7 @@ impl RithmicHistorySessionTransport {
             connection,
             replay_timeout,
             maximum_control_messages,
+            next_request_id: 1,
         })
     }
 
@@ -362,6 +364,9 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
     ) -> Result<CollectedHistory, RithmicHistoryAdapterError> {
         let maximum_bars = u16::try_from(request.maximum_bars.get())
             .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.saturating_add(1);
+        let correlation_tag = format!("req:{request_id}");
         match request.series {
             HistorySeries::Time { bar_type, period } => {
                 let wire_type = match bar_type {
@@ -378,6 +383,7 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
                     start_seconds: request.start_seconds,
                     finish_seconds: request.finish_seconds,
                     maximum_bars,
+                    correlation_id: Some(correlation_tag.as_str()),
                 })
             }
             HistorySeries::Tick { trades_per_bar } => {
@@ -389,6 +395,7 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
                         start_seconds: request.start_seconds,
                         finish_seconds: request.finish_seconds,
                         maximum_bars,
+                        correlation_id: Some(correlation_tag.as_str()),
                     })
             }
         }
@@ -421,7 +428,7 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
                                 HistoryBars::Tick(bars) => bars.len(),
                             };
                             aeris_observability::diagnostic!(
-                                "Aeris Rithmic history replay {}:{} {:?} bars={} history_first_frame_ms={} history_last_frame_ms={} history_resolved_ms={}",
+                                "Aeris Rithmic history replay request_id={request_id} {}:{} {:?} bars={} history_first_frame_ms={} history_last_frame_ms={} history_resolved_ms={}",
                                 history.request.exchange,
                                 history.request.symbol,
                                 history.request.series,

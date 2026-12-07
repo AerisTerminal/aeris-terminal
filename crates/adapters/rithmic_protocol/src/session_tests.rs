@@ -448,6 +448,7 @@ fn history_replay_uses_fresh_history_plant_connection_over_tls() {
             start_seconds: 1_800_000_000,
             finish_seconds: 1_800_000_060,
             maximum_bars: 2,
+            correlation_id: Some("req:1"),
         })
         .expect("send time replay request");
     assert_eq!(
@@ -459,6 +460,7 @@ fn history_replay_uses_fresh_history_plant_connection_over_tls() {
             start_seconds: 1_800_000_000,
             finish_seconds: 1_800_000_060,
             maximum_bars: 2,
+            correlation_id: Some("req:2"),
         }),
         Err(RithmicSessionError::RequestInFlight)
     );

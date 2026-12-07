@@ -4057,11 +4057,11 @@ impl WorkspaceSurface {
             diagnostic!("Aeris pane received an unexpected runtime provider event");
             return;
         };
-        if self
+        let expected_provider = self
             .product
             .as_ref()
-            .is_none_or(|product| product.provider != state.provider)
-        {
+            .map_or(self.provider.0, |product| product.provider.as_str());
+        if expected_provider != state.provider {
             return;
         }
         let connection = match state.state {

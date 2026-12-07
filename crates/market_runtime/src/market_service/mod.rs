@@ -709,6 +709,7 @@ pub struct ProviderDemand {
     pub candle_series: Vec<(BarSeriesKey, StreamRequirements, InstallProviderInstrument)>,
     pub explicit_trade_ids: BTreeSet<String>,
     pub missing_catalog: bool,
+    pub missing_series_catalog: bool,
 }
 
 impl ProviderDemand {

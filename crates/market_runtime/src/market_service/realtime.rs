@@ -591,7 +591,7 @@ impl Coordinator<'_> {
     pub(super) fn provider_demand(&self, provider_id: &str) -> ProviderDemand {
         let mut instruments = BTreeMap::<String, ProviderInstrumentDemand>::new();
         let mut candle_series = Vec::new();
-        let mut missing_catalog = false;
+        let mut missing_series_catalog = false;
         for series in self
             .series
             .trade_keys()
@@ -610,7 +610,7 @@ impl Coordinator<'_> {
                 .get(&(series.provider_id.clone(), series.instrument_id.clone()))
                 .cloned()
             else {
-                missing_catalog = true;
+                missing_series_catalog = true;
                 continue;
             };
             if self
@@ -630,6 +630,7 @@ impl Coordinator<'_> {
                     order_levels: false,
                 });
         }
+        let mut missing_catalog = missing_series_catalog;
         self.merge_instrument_subscriptions(provider_id, &mut instruments, &mut missing_catalog);
         self.mark_display_depth_demand(provider_id, &mut instruments);
         for entry in instruments.values_mut() {
@@ -659,6 +660,7 @@ impl Coordinator<'_> {
                 .map(|(series, _)| series.instrument_id)
                 .collect(),
             missing_catalog,
+            missing_series_catalog,
         }
     }
 
@@ -735,7 +737,7 @@ impl Coordinator<'_> {
             return Ok(());
         }
         let neutral = self.provider_demand(provider);
-        if neutral.missing_catalog {
+        if neutral.missing_series_catalog {
             let detail = self
                 .providers
                 .descriptor(provider)

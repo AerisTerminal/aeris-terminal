@@ -205,7 +205,7 @@ impl HistorySource for LiveRithmicHistory {
 }
 
 pub(crate) fn rithmic_wire(demand: &ProviderDemand) -> Result<RithmicRealtimeDemand, String> {
-    if demand.missing_catalog {
+    if demand.missing_series_catalog {
         return Err("Rithmic instrument is not installed".to_string());
     }
     Ok(RithmicRealtimeDemand {

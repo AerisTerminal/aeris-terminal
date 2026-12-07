@@ -436,10 +436,11 @@ fn apply_received_event(
         return Ok(false);
     }
     if let MarketRuntimeEvent::ProviderState(state) = &event
-        && state.provider != record.product.provider
+        && (record.selection.is_initial_pending() || state.provider != record.product.provider)
     {
-        // Another provider's state belongs to a selection this pane has not
-        // adopted yet; anything else is left over from a replaced demand.
+        // A pane still awaiting initial selection has not bound `self.product` yet,
+        // and another provider's state belongs to a pending switch. Buffer it so
+        // `adopt_selection_outcome` delivers the sticky state right after adoption.
         record
             .selection
             .buffer_provider_state(aeris_market_runtime::MarketConsumerEvent {
@@ -917,6 +918,12 @@ pub(super) fn apply_selection_outcome(
                             .map_err(|send| send.to_string())?;
                         return Ok((false, None));
                     }
+                    diagnostic!(
+                        "Aeris pane_startup pane_id={} consumer_id={} generation={} stage=selection_failed error={error:?}",
+                        record.workspace_id,
+                        record.endpoint.consumer_id,
+                        generation.0.get()
+                    );
                     report_failure(
                         &record.endpoint.messages,
                         Some(generation.0.get()),
@@ -967,6 +974,14 @@ fn apply_selected_descriptor(
         return Err("runtime selection returned inconsistent catalog terms".into());
     }
     let selected = descriptor.instrument.clone();
+    diagnostic!(
+        "Aeris pane_startup pane_id={} consumer_id={} symbol={} timeframe={} generation={} stage=selection_adopted",
+        record.workspace_id,
+        record.endpoint.consumer_id,
+        selected.instrument_id,
+        series.interval.label(),
+        generation
+    );
     record
         .endpoint
         .messages

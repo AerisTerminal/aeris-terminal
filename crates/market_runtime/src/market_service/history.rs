@@ -379,7 +379,7 @@ pub(super) fn run_history_worker(
 ) {
     const HISTORY_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
     const MAXIMUM_PENDING_TRADE_BACKFILLS: usize = 8;
-    let mut queued = Vec::<HistoryRequest>::new();
+    let mut queued = Vec::<(HistoryRequest, bool)>::new();
     let mut pending_backfills = std::collections::VecDeque::<PendingTradeBackfill>::new();
     let mut current_burst = 0usize;
     loop {
@@ -390,7 +390,7 @@ pub(super) fn run_history_worker(
             let Ok(request) = requests.try_recv() else {
                 break;
             };
-            queued.push(request);
+            queued.push((request, false));
         }
         if queued.is_empty() {
             if let Some(backfill) = pending_backfills.pop_front() {
@@ -427,7 +427,7 @@ pub(super) fn run_history_worker(
                             }
                             // Yield immediately if a new chart bar request arrived.
                             if let Ok(next_request) = requests.try_recv() {
-                                queued.push(next_request);
+                                queued.push((next_request, false));
                                 return false;
                             }
                             true
@@ -440,18 +440,50 @@ pub(super) fn run_history_worker(
                 continue;
             }
             match requests.recv_timeout(HISTORY_IDLE_POLL) {
-                Ok(request) => queued.push(request),
+                Ok(request) => queued.push((request, false)),
                 Err(super::RecvTimeoutError::Timeout) => {
                     source.on_idle();
                     continue;
                 }
                 Err(super::RecvTimeoutError::Disconnected) => return,
             }
+            // Brief coalescing window so sibling panes restored on cold launch
+            // arrive together and all paint their local disk-cache previews
+            // before the first blocking network fetch begins.
+            let coalesce_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(15);
             while queued.len() < super::HISTORY_CAPACITY {
-                let Ok(request) = requests.try_recv() else {
+                let remaining = coalesce_deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
                     break;
-                };
-                queued.push(request);
+                }
+                match requests.recv_timeout(remaining) {
+                    Ok(request) => queued.push((request, false)),
+                    Err(super::RecvTimeoutError::Timeout) => break,
+                    Err(super::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }
+        // Emit local disk-cache previews for every queued initial pane request
+        // BEFORE blocking on the first network fetch, so all restored panes in
+        // a multi-chart layout paint Frame 1 immediately.
+        for (queued_request, preview_emitted) in &mut queued {
+            if !*preview_emitted
+                && queued_request.range.is_none()
+                && !queued_request.stop.load(Ordering::Acquire)
+            {
+                *preview_emitted = true;
+                if let Some(preview) = source.cached_snapshot(queued_request)
+                    && completions
+                        .send(Command::HistoryCachedPreview {
+                            series: queued_request.series.clone(),
+                            provider_generation: queued_request.provider_generation,
+                            snapshot: preview,
+                        })
+                        .is_err()
+                {
+                    return;
+                }
             }
         }
         // Current repair/initial load precede optional backfill, but every
@@ -459,33 +491,20 @@ pub(super) fn run_history_worker(
         let index = if current_burst < 3 {
             queued
                 .iter()
-                .position(|request| request.range.is_none())
+                .position(|(request, _)| request.range.is_none())
                 .unwrap_or(0)
         } else {
             queued
                 .iter()
-                .position(|request| request.range.is_some())
+                .position(|(request, _)| request.range.is_some())
                 .unwrap_or(0)
         };
-        let request = queued.remove(index);
+        let (request, _) = queued.remove(index);
         current_burst = if request.range.is_some() || current_burst == 3 {
             0
         } else {
             current_burst + 1
         };
-        if request.range.is_none()
-            && !request.stop.load(Ordering::Acquire)
-            && let Some(preview) = source.cached_snapshot(&request)
-            && completions
-                .send(Command::HistoryCachedPreview {
-                    series: request.series.clone(),
-                    provider_generation: request.provider_generation,
-                    snapshot: preview,
-                })
-                .is_err()
-        {
-            return;
-        }
         let result = if request.stop.load(Ordering::Acquire) {
             Err("history request cancelled before fetch".to_string())
         } else {

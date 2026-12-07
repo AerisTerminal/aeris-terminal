@@ -1883,6 +1883,64 @@ mod tests {
     }
 
     #[test]
+    fn multi_pane_cold_start_ignores_unresolved_trading_quote_interest_for_other_symbol() {
+        let (mut coordinator, _channel) = coordinator_with_trading_catalog();
+        let mut es = hyperliquid_instrument();
+        es.instrument_id = "CME:ESZ6".into();
+        es.provider_symbol = "ESZ6".into();
+        es.display_symbol = "ESZ6".into();
+        es.contract_metadata = Some(Box::new(aeris_contracts::ProviderContractMetadata {
+            currency: Some("USD".into()),
+            point_value: Some(50),
+            point_value_scale: Some(0),
+            ..Default::default()
+        }));
+        let es_route = super::super::instrument_terms_from_install(&es)
+            .unwrap()
+            .route;
+        // Cold start installs trading quote interest for ES before ES is in catalog.
+        coordinator
+            .install_trading_interest(&aeris_trading::market::QuoteInterest {
+                revision: 1,
+                routes: vec![es_route],
+            })
+            .unwrap();
+        let demand = coordinator.provider_demand(&es.provider);
+        assert!(demand.missing_catalog);
+        assert!(
+            !demand.missing_series_catalog,
+            "unresolved trading quote interest must not mark chart series catalog missing"
+        );
+        // Immediate demand flush must not reject because of an unresolved quote interest.
+        assert!(coordinator.send_immediate_demand("hyperliquid").is_ok());
+    }
+
+    #[test]
+    fn concurrent_same_symbol_panes_accept_out_of_order_selection_generations() {
+        let mut coordinator = coordinator();
+        let mut pane_a = hyperliquid_instrument();
+        pane_a.session_generation = 1;
+        pane_a.selection_generation = 2;
+        coordinator
+            .install_provider_instrument(&pane_a)
+            .expect("first pane installs instrument");
+
+        let mut pane_b = pane_a.clone();
+        pane_b.selection_generation = 1;
+        coordinator
+            .install_provider_instrument(&pane_b)
+            .expect("second pane with lower consumer-local selection_generation must not fail as stale");
+
+        let mut conflicting = pane_a.clone();
+        conflicting.selection_generation = 1;
+        conflicting.price_scale = pane_a.price_scale + 1;
+        assert_eq!(
+            coordinator.install_provider_instrument(&conflicting),
+            Err("provider instrument selection is stale".to_string())
+        );
+    }
+
+    #[test]
     fn trading_feed_price_alerts_use_engine_leases_instead_of_outside_demand() {
         let mut coordinator = coordinator();
         let instrument = hyperliquid_instrument();

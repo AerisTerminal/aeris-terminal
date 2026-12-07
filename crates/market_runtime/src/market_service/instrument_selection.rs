@@ -793,19 +793,29 @@ impl Coordinator<'_> {
         }
         let key = (provider.clone(), instrument.instrument_id.clone());
         if let Some(installed) = self.catalog.get(&key) {
-            if instrument.session_generation < installed.session_generation
-                || (instrument.session_generation == installed.session_generation
-                    && instrument.selection_generation < installed.selection_generation)
-            {
-                return Err("provider instrument selection is stale".to_string());
+            if instrument.session_generation < installed.session_generation {
+                return Err("provider instrument session is stale".to_string());
             }
             if instrument.session_generation == installed.session_generation
-                && instrument.selection_generation == installed.selection_generation
                 && self.provisional_default.as_ref() != Some(&key)
             {
-                return (installed == instrument)
-                    .then_some(())
-                    .ok_or_else(|| "provider instrument selection conflicts".to_string());
+                let same_terms = installed.provider_symbol == instrument.provider_symbol
+                    && installed.venue_id == instrument.venue_id
+                    && installed.entitlement_id == instrument.entitlement_id
+                    && installed.price_scale == instrument.price_scale
+                    && installed.quantity_scale == instrument.quantity_scale;
+                if same_terms {
+                    // Selection generations are consumer-local and may arrive out
+                    // of order when multiple panes resolve the same instrument
+                    // concurrently on the same provider session.
+                    return Ok(());
+                }
+                if instrument.selection_generation < installed.selection_generation {
+                    return Err("provider instrument selection is stale".to_string());
+                }
+                if instrument.selection_generation == installed.selection_generation {
+                    return Err("provider instrument selection conflicts".to_string());
+                }
             }
         } else if self.catalog.len() >= MAXIMUM_CATALOG_INSTRUMENTS {
             return Err("provider instrument catalog capacity is exhausted".to_string());
@@ -837,6 +847,13 @@ impl Coordinator<'_> {
             stream.provider == provider && stream.instrument.as_str() == instrument.instrument_id
         }) {
             self.session_mut(&provider).demand_dirty = true;
+            if let Some(descriptor) = self.providers.descriptor(&provider)
+                && descriptor.capabilities.trade_demand_policy
+                    == super::TradeDemandPolicy::Immediate
+                && let Err(error) = self.send_immediate_demand(descriptor.id)
+            {
+                diagnostic!("Deferred immediate demand after {provider} catalog install: {error}");
+            }
         }
         if self.trading_feed.attached()
             && let Ok(terms) = super::instrument_terms_from_install(instrument)

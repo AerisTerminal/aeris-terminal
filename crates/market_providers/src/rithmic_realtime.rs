@@ -712,6 +712,17 @@ impl CatalogCommands {
             );
             return Some(answer);
         }
+        if let Some(item) =
+            cache.fresh_exact_instrument_search(query, search.exchange.as_deref(), now)
+        {
+            diagnostic!(
+                "Aeris Rithmic exact instrument cache HIT query={query:?} symbol={}:{} symbol_search_ms={}",
+                item.exchange,
+                item.symbol,
+                started.elapsed().as_millis()
+            );
+            return Some(vec![cached_symbol_to_summary(&item)]);
+        }
         let desc_matches = cache.search_products_by_description(
             query,
             search.exchange.as_deref(),

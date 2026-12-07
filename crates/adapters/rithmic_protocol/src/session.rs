@@ -45,6 +45,11 @@ fn gateway_discovery_cache() -> &'static Mutex<BTreeMap<RithmicGateway, GatewayD
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+fn gateway_discovery_flight_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn cached_gateway_has_system(gateway: RithmicGateway, system_name: &str, now: Instant) -> bool {
     let cache = gateway_discovery_cache()
         .lock()
@@ -78,6 +83,14 @@ fn invalidate_gateway_systems(gateway: RithmicGateway) {
 struct ConnectionControl<'a> {
     stop: Option<Arc<AtomicBool>>,
     abort: Option<&'a ConnectionAbort>,
+}
+
+impl ConnectionControl<'_> {
+    fn is_stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    }
 }
 
 /// One borrowed Rithmic login used only during one synchronous connection
@@ -532,37 +545,71 @@ impl RithmicSession {
         plant: RithmicPlant,
     ) -> Result<AuthenticatedConnection, RithmicSessionError> {
         let endpoint = RithmicEndpoint::for_gateway(credentials.gateway);
-        let now = Instant::now();
-        let skip_discovery =
-            cached_gateway_has_system(credentials.gateway, credentials.system_name, now);
-        if !skip_discovery {
-            let systems = Self::discover_systems_with(
-                endpoint,
-                limits,
-                ConnectionControl {
-                    stop: control.stop.clone(),
-                    abort: control.abort,
-                },
-                tls_config.clone(),
-            )?;
-            let matched = systems.iter().any(|name| name == credentials.system_name);
-            record_gateway_systems(credentials.gateway, systems, Instant::now());
-            if !matched {
-                return Err(RithmicSessionError::SystemUnavailable);
+        // Serialize initial gateway discovery across concurrent cold-start
+        // plants (`TICKER_PLANT`, `HISTORY_PLANT`, `ORDER_PLANT`) so only one
+        // discovery TLS+WSS handshake hits the gateway at a time.
+        {
+            let _flight = gateway_discovery_flight_lock()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if control.is_stopped() {
+                return Err(RithmicSessionError::Transport);
+            }
+            let now = Instant::now();
+            if !cached_gateway_has_system(credentials.gateway, credentials.system_name, now) {
+                let systems = Self::discover_systems_with(
+                    endpoint,
+                    limits,
+                    ConnectionControl {
+                        stop: control.stop.clone(),
+                        abort: control.abort,
+                    },
+                    tls_config.clone(),
+                )?;
+                let matched = systems.iter().any(|name| name == credentials.system_name);
+                record_gateway_systems(credentials.gateway, systems, Instant::now());
+                if !matched {
+                    return Err(RithmicSessionError::SystemUnavailable);
+                }
             }
         }
-        let result = Self::login_plant_only(
+        let mut result = Self::login_plant_only(
             endpoint,
             credentials,
             application,
             limits,
-            control,
-            tls_config,
+            ConnectionControl {
+                stop: control.stop.clone(),
+                abort: control.abort,
+            },
+            tls_config.clone(),
             plant,
         );
+        // Absorb a single transient gateway handshake EOF (e.g., TLS
+        // unexpected-eof during multi-plant startup) before surfacing
+        // recovery to the UI.
+        if matches!(result, Err(RithmicSessionError::Transport)) && !control.is_stopped() {
+            invalidate_gateway_systems(credentials.gateway);
+            std::thread::sleep(Duration::from_millis(250));
+            if !control.is_stopped() {
+                result = Self::login_plant_only(
+                    endpoint,
+                    credentials,
+                    application,
+                    limits,
+                    control,
+                    tls_config,
+                    plant,
+                );
+            }
+        }
         if matches!(
             result,
-            Err(RithmicSessionError::LoginRejected | RithmicSessionError::SystemUnavailable)
+            Err(
+                RithmicSessionError::LoginRejected
+                    | RithmicSessionError::SystemUnavailable
+                    | RithmicSessionError::Transport
+            )
         ) {
             invalidate_gateway_systems(credentials.gateway);
         }
