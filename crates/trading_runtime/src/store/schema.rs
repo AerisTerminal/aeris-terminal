@@ -1,6 +1,6 @@
 use super::*;
 
-pub const SCHEMA_VERSION: u32 = 34;
+pub const SCHEMA_VERSION: u32 = 35;
 pub(super) const INITIAL_SCHEMA: &str = "CREATE TABLE metadata (
      key TEXT PRIMARY KEY,
      value INTEGER NOT NULL
@@ -443,6 +443,12 @@ pub(super) const MIGRATION_V34: &str = "
  ALTER TABLE risk_profiles ADD COLUMN max_drawdown_floor_stop_scale INTEGER;
  ALTER TABLE risk_rule_states ADD COLUMN equity_peak_units INTEGER;
  ALTER TABLE risk_rule_states ADD COLUMN equity_peak_scale INTEGER;";
+/// The unit of an order template's distances: `ticks`, or `percent` in hundredths of a
+/// percent of the entry price. Every existing template keeps its tick distances. The tick
+/// column names keep their released names and hold the template's distances in its unit.
+pub(super) const MIGRATION_V35: &str = "
+ ALTER TABLE order_templates ADD COLUMN distance_unit TEXT NOT NULL DEFAULT 'ticks'
+     CHECK (distance_unit IN ('ticks', 'percent'));";
 
 pub(super) const MIGRATION_V26: &str = "
  CREATE TABLE position_checkpoints (
@@ -643,6 +649,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         from: 33,
         to: 34,
         sql: MIGRATION_V34,
+    },
+    Migration {
+        from: 34,
+        to: 35,
+        sql: MIGRATION_V35,
     },
 ];
 

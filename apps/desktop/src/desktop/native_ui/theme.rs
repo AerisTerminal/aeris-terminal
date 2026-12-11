@@ -154,16 +154,45 @@ pub(crate) fn platform_border_width(theme: &AerisTheme) -> Pixels {
     px(theme.dimensions.border_width)
 }
 
-/// Floating-layer chrome (dropdowns, context menus, flyouts, select menus, popovers, toasts,
-/// and hints): the Theme System `surface-secondary` fill with a 1px `border-secondary` edge,
-/// in every theme.
-pub(crate) fn popover_surface<E: Styled>(element: E, theme: &AerisTheme, radius: Pixels) -> E {
+/// The tokens of the floating layers (dropdowns, context menus, flyouts, select menus,
+/// popovers, toasts and hints) and of the rows and ghost controls inside them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PopoverColors {
+    pub(crate) fill: ThemeColor,
+    pub(crate) border: ThemeColor,
+    pub(crate) hover: ThemeColor,
+    pub(crate) active: ThemeColor,
+}
+
+/// The light theme's floating layers sit on `surface-primary` with a `border-primary` edge,
+/// keeping `surface-secondary` for secondary buttons and inputs; the dark theme's sit on
+/// `surface-secondary` with a `border-secondary` edge.
+pub(crate) const fn popover_colors(theme: &AerisTheme) -> PopoverColors {
     let colors = &theme.colors;
+    match theme.mode {
+        ThemeMode::Light => PopoverColors {
+            fill: colors.surface_primary,
+            border: colors.border_primary,
+            hover: colors.hover_bg,
+            active: colors.active_bg,
+        },
+        ThemeMode::Dark => PopoverColors {
+            fill: colors.surface_secondary,
+            border: colors.border_secondary,
+            hover: colors.hover_bg_secondary,
+            active: colors.active_bg_secondary,
+        },
+    }
+}
+
+/// Floating-layer chrome: the [`popover_colors`] fill with a 1px edge of its paired border.
+pub(crate) fn popover_surface<E: Styled>(element: E, theme: &AerisTheme, radius: Pixels) -> E {
+    let popover = popover_colors(theme);
     element
         .rounded(radius)
         .border(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary))
-        .bg(gpui_color(colors.surface_secondary))
+        .border_color(gpui_color(popover.border))
+        .bg(gpui_color(popover.fill))
 }
 
 /// Modal dialogs, the Accounts panel, and the searchable Symbol/Indicator menus: the Theme System
@@ -265,19 +294,25 @@ mod tests {
     }
 
     #[test]
-    fn floating_layers_and_menus_sit_on_the_secondary_surface() {
-        for theme in [AerisTheme::light(), AerisTheme::dark()] {
-            let colors = theme.colors;
+    fn floating_layers_sit_on_primary_in_light_and_secondary_in_dark() {
+        let light = AerisTheme::light();
+        let dark = AerisTheme::dark();
+        for (theme, fill, border) in [
+            (
+                light,
+                light.colors.surface_primary,
+                light.colors.border_primary,
+            ),
+            (
+                dark,
+                dark.colors.surface_secondary,
+                dark.colors.border_secondary,
+            ),
+        ] {
             let mut layer = popover_surface(gpui::div(), &theme, gpui::px(6.0));
             let style = layer.style();
-            assert_eq!(
-                style.background,
-                Some(gpui_color(colors.surface_secondary).into())
-            );
-            assert_eq!(
-                style.border_color,
-                Some(gpui_color(colors.border_secondary))
-            );
+            assert_eq!(style.background, Some(gpui_color(fill).into()));
+            assert_eq!(style.border_color, Some(gpui_color(border)));
             assert_eq!(style.box_shadow, None);
             assert_eq!(
                 style.border_widths.top,

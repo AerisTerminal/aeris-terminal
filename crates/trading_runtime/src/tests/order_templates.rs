@@ -14,20 +14,21 @@ fn two_target(key_value: u64, name: &str) -> OrderTemplate {
         revision: 1,
         name: name.to_string(),
         quantity: 2,
-        stop_offset_ticks: 8,
+        distance_unit: DistanceUnit::Ticks,
+        stop_offset: 8,
         targets: vec![
             OrderTemplateTarget {
-                offset_ticks: 8,
+                offset: 8,
                 quantity: 1,
             },
             OrderTemplateTarget {
-                offset_ticks: 16,
+                offset: 16,
                 quantity: 1,
             },
         ],
-        trailing_stop: Some(TrailingStopRule {
-            activation_ticks: 12,
-            distance_ticks: 6,
+        trailing_stop: Some(OrderTemplateTrailing {
+            activation: 12,
+            distance: 6,
         }),
     }
 }
@@ -65,7 +66,7 @@ fn order_templates_are_bounded_and_never_evicted() {
     let revised = OrderTemplate {
         revision: 2,
         name: "Scalp wide".to_string(),
-        stop_offset_ticks: 12,
+        stop_offset: 12,
         ..two_target(1, "Scalp")
     };
     assert_eq!(
@@ -171,7 +172,13 @@ fn an_order_template_places_its_bracket_and_removing_it_keeps_the_group() {
     };
     assert_eq!(view.template.name, "Scalp");
     assert_eq!(view.template.stop_offset_ticks, 8);
-    assert_eq!(view.template.trailing_stop, template.trailing_stop);
+    assert_eq!(
+        view.template.trailing_stop,
+        Some(TrailingStopRule {
+            activation_ticks: 12,
+            distance_ticks: 6,
+        })
+    );
     assert_eq!(
         view.template
             .targets
@@ -208,6 +215,88 @@ fn an_order_template_places_its_bracket_and_removing_it_keeps_the_group() {
         "a removed template places nothing"
     );
     service
+        .shutdown_after_owner_exit_for_test()
+        .expect("shutdown");
+}
+
+/// The percent twin of [`two_target`] on the fixture's 0.25 grid: from a 100.00 entry,
+/// 2.00% is 8 ticks, 4.00% is 16, 3.00% is 12 and 1.50% is 6.
+fn two_target_percent(key_value: u64) -> OrderTemplate {
+    OrderTemplate {
+        distance_unit: DistanceUnit::Percent,
+        stop_offset: 200,
+        targets: vec![
+            OrderTemplateTarget {
+                offset: 200,
+                quantity: 1,
+            },
+            OrderTemplateTarget {
+                offset: 400,
+                quantity: 1,
+            },
+        ],
+        trailing_stop: Some(OrderTemplateTrailing {
+            activation: 300,
+            distance: 150,
+        }),
+        ..two_target(key_value, "Percent")
+    }
+}
+
+#[test]
+fn a_percent_template_survives_a_restart_and_places_ticks_of_its_entry() {
+    let directory = TestDirectory::new("order-template-percent");
+    let instrument = instrument();
+    let (service, clock, _feed) =
+        quoted_fixture(&directory, &instrument, market_feed::route(), 9_975, 10_000);
+    let template = two_target_percent(0x2c);
+    service
+        .save_order_template(template.clone())
+        .expect("saved");
+    // A market buy is measured from the ask it fills at, 100.00.
+    let outcome = service
+        .place_bracket(template_entry(
+            "percent-market",
+            &template.template_id,
+            clock.wall_unix_nanos(),
+        ))
+        .expect("placed");
+    let PlacementOutcome::Managed(view) = outcome else {
+        panic!("a simulated account manages its bracket: {outcome:?}");
+    };
+    assert_eq!(view.template.stop_offset_ticks, 8);
+    assert_eq!(
+        view.template
+            .targets
+            .iter()
+            .map(|target| target.offset_ticks)
+            .collect::<Vec<_>>(),
+        vec![8, 16]
+    );
+    assert_eq!(
+        view.template.trailing_stop,
+        Some(TrailingStopRule {
+            activation_ticks: 12,
+            distance_ticks: 6,
+        })
+    );
+    // A resting entry is measured from its own price, 99.00.
+    let mut resting = template_entry(
+        "percent-resting",
+        &template.template_id,
+        clock.wall_unix_nanos(),
+    );
+    resting.entry.order_type = OrderType::Limit;
+    resting.entry.time_in_force = TimeInForce::GoodTillCancelled;
+    resting.entry.limit_price = Some(price(9_900));
+    service.place_bracket(resting).expect("placed");
+    service
+        .shutdown_after_owner_exit_for_test()
+        .expect("shutdown");
+
+    let restarted = start_service(&directory);
+    assert_eq!(published(&restarted), vec![template]);
+    restarted
         .shutdown_after_owner_exit_for_test()
         .expect("shutdown");
 }

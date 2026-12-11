@@ -15,7 +15,7 @@ use super::{
     menu::{ANCHOR_GAP, PopupAnimationOrigin, animate_popup_from_origin},
     popup_fit::fit_to_window,
     rem_scale::design_rems,
-    theme::{gpui_color, platform_border_width, popover_surface},
+    theme::{gpui_color, platform_border_width, popover_colors, popover_surface},
 };
 
 type SelectionHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -579,7 +579,7 @@ fn recommended_colors(current: &str, picking: &Picking, theme: &AerisTheme) -> i
                     gpui::transparent_black()
                 })
                 .cursor_pointer()
-                .hover(|swatch| swatch.bg(gpui_color(theme.colors.hover_bg_secondary)))
+                .hover(|swatch| swatch.bg(gpui_color(popover_colors(theme).hover)))
                 .on_click(move |_, window, cx| {
                     emit_hex_selection(value.clone(), &input, handler.as_ref(), window, cx);
                 })

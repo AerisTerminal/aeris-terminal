@@ -53,6 +53,19 @@ invalid_target_quantity = Jedes Ziel braucht eine Menge von mindestens 1.
 invalid_target_total = Die Zielmengen müssen zusammen die Vorlagenmenge ergeben.
 invalid_target_split = Diese Zielmengen lassen sich nicht exakt aufteilen. Ändern Sie die Mengen der näheren Ziele.
 invalid_trailing = Aktivierung und Abstand des Trailing-Stops müssen jeweils zwischen 1 und {maximum} Ticks liegen.
+percent_required = Geben Sie im markierten Feld einen Prozentwert mit höchstens zwei Nachkommastellen ein.
+invalid_stop_percent = Der Stop muss zwischen 0.01 % und {maximum} % liegen.
+invalid_target_offset_percent = Jedes Ziel muss zwischen 0.01 % und {maximum} % liegen.
+invalid_trailing_percent = Aktivierung und Abstand des Trailing-Stops müssen jeweils zwischen 0.01 % und {maximum} % liegen.
+
+# Distance units
+distance_unit_label = Abstände in
+unit_ticks = Ticks
+unit_percent = Prozent
+stop_percent_label = Stop (%)
+target_percent_label = Ziel {number} (%)
+trailing_activation_percent_label = Aktivieren nach (%)
+trailing_distance_percent_label = Nachziehen um (%)
 too_many = Es können höchstens {maximum} Auftragsvorlagen gespeichert werden. Löschen Sie zuerst eine.
 unknown_template = Diese Vorlage ist nicht mehr gespeichert.
 revision_must_advance = Diese Vorlage wurde an anderer Stelle geändert. Schließen Sie den Editor und öffnen Sie sie erneut.

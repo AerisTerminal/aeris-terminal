@@ -765,6 +765,31 @@ mod tests {
     }
 
     #[test]
+    fn a_template_written_before_v35_opens_with_its_tick_distances() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        create_schema_at(&connection, 34);
+        connection
+            .execute_batch(
+                "INSERT INTO order_templates(template_id, revision, name, quantity,
+                    stop_offset_ticks, targets_json, trailing_activation_ticks,
+                    trailing_distance_ticks)
+                 VALUES ('user-2a', 1, 'Scalp', 1, 8,
+                    '[{\"offset_ticks\":16,\"quantity\":1}]', NULL, NULL);",
+            )
+            .expect("released template row");
+        let mut store = TradingStore {
+            connection,
+            retention: TradingRetention::default(),
+        };
+        store.migrate(false).expect("migrates to head");
+        let templates = store.load_order_templates().expect("templates");
+        let template = templates.get("user-2a").expect("kept");
+        assert_eq!(template.distance_unit, crate::DistanceUnit::Ticks);
+        assert_eq!(template.stop_offset, 8);
+        assert_eq!(template.targets[0].offset, 16);
+    }
+
+    #[test]
     fn migrations_are_contiguous_and_every_historical_version_reaches_head() {
         // The V24 table drop is not a chain entry: it lands through the gated finalize
         // (the "+ 1"), then the chain resumes at 24 and runs contiguously to head.
@@ -824,7 +849,7 @@ mod tests {
             retention: TradingRetention::default(),
         };
         store.migrate(false).expect("group schema");
-        assert_eq!(SCHEMA_VERSION, 34);
+        assert_eq!(SCHEMA_VERSION, 35);
         let version: u32 = store
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))

@@ -94,6 +94,11 @@ enum ConfirmedTrade {
         chart: Entity<AerisChartView>,
         drawing: ChartDrawingId,
     },
+    /// An order from the order ticket or its interactive chart Limit line.
+    TicketOrder {
+        surface: Entity<WorkspaceSurface>,
+        side: aeris_trading::OrderSide,
+    },
 }
 
 impl ConfirmedTrade {
@@ -101,6 +106,7 @@ impl ConfirmedTrade {
         match self {
             Self::Hotkey(hotkey) => hotkey.title(),
             Self::DrawingBracket { .. } => tr!(trading::TITLE_PLACE_BRACKET),
+            Self::TicketOrder { .. } => tr!(trading::CONFIRM_PLACE_ORDER),
         }
     }
 
@@ -108,13 +114,17 @@ impl ConfirmedTrade {
         match self {
             Self::Hotkey(hotkey) => hotkey.confirm_label(),
             Self::DrawingBracket { .. } => tr!(trading::CONFIRM_PLACE_ORDER),
+            Self::TicketOrder { side, .. } => match side {
+                aeris_trading::OrderSide::Buy => tr!(trading::BUY_ACTION),
+                aeris_trading::OrderSide::Sell => tr!(trading::SELL_ACTION),
+            },
         }
     }
 
     const fn tone(&self) -> ConfirmationTone {
         match self {
             Self::Hotkey(hotkey) => hotkey.tone(),
-            Self::DrawingBracket { .. } => ConfirmationTone::Positive,
+            Self::DrawingBracket { .. } | Self::TicketOrder { .. } => ConfirmationTone::Positive,
         }
     }
 }
@@ -264,6 +274,35 @@ impl TerminalApp {
             ),
             Err(reason) => {
                 let pane = self.active_surface().read(cx).trading_pane_token.clone();
+                self.lifecycle
+                    .trading_feedback()
+                    .record_for_pane(&pane, Err(reason));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Places an order from the order ticket or its interactive chart Limit line: sends
+    /// immediately when one-click trading is enabled, otherwise opens the confirmation dialog.
+    pub(super) fn request_ticket_order(
+        &mut self,
+        surface: Entity<WorkspaceSurface>,
+        side: aeris_trading::OrderSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.keyboard_trading.confirming() {
+            return;
+        }
+        match surface.read(cx).summarize_ticket_order(side, cx) {
+            Ok(message) => self.confirm_or_send_trade(
+                ConfirmedTrade::TicketOrder { surface, side },
+                message,
+                window,
+                cx,
+            ),
+            Err(reason) => {
+                let pane = surface.read(cx).trading_pane_token.clone();
                 self.lifecycle
                     .trading_feedback()
                     .record_for_pane(&pane, Err(reason));
@@ -427,6 +466,12 @@ impl TerminalApp {
                         .trading_feedback()
                         .record_for_pane(&pane, Err(reason));
                 }
+            }
+            ConfirmedTrade::TicketOrder { surface, side } => {
+                let side = *side;
+                surface.update(cx, |surface, surface_cx| {
+                    surface.dispatch_ticket_order_now(side, surface_cx);
+                });
             }
         }
     }

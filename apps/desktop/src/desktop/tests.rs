@@ -1935,9 +1935,9 @@ mod timeframe_input {
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
-        cx.update(|window, cx| {
+        cx.update(|_, cx| {
             terminal.update(cx, |terminal, cx| {
-                terminal.toggle_chart_fullscreen(window, cx);
+                terminal.toggle_chart_fullscreen(cx);
             });
         });
         cx.run_until_parked();
@@ -3111,6 +3111,109 @@ mod timeframe_input {
             range(&first, cx),
             nanos(from_second),
             "the first chart follows the second although its revision is lower"
+        );
+    }
+
+    #[gpui::test]
+    fn time_sync_aligns_the_panes_with_the_active_window_when_bars_load_or_sync_turns_on(
+        cx: &mut TestAppContext,
+    ) {
+        let lifecycle = DesktopLifecycle::new_for_test();
+        let (factory, _additions) =
+            engine_market_worker::WorkspaceMarketFactory::unstarted(lifecycle.market().clone());
+        let product = local_state::fixture_workspace().watchlist_entries[0]
+            .instrument
+            .clone()
+            .expect("default instrument");
+        let (_publications, messages) = market_projection_channel(NonZeroUsize::MIN);
+        let (terminal, _requests, cx) =
+            terminal_harness_with_requests(cx, lifecycle, Some(factory), product, messages);
+        let first = cx.read(|cx| terminal.read(cx).active_surface());
+        update_terminal(&terminal, cx, |terminal, window, cx| {
+            terminal.split_pane_horizontal(&SplitPaneHorizontal, window, cx);
+        });
+        let active = cx.read(|cx| terminal.read(cx).active_surface());
+        update_terminal(&terminal, cx, |terminal, _, cx| {
+            terminal.toggle_active_chart_sync(chart_sync::ChartSyncKind::Time, cx);
+        });
+        let snapshot = aeris_chart_integration::feed::EmbeddedReplaySource
+            .load_snapshot(aeris_chart_integration::feed::LoadEmbeddedReplay { bar_count: 64 })
+            .expect("embedded replay");
+        let install = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                surface.update(cx, |surface, cx| {
+                    surface.install_snapshot_chart(&snapshot, cx);
+                });
+            });
+        };
+        install(&first, cx);
+        let range = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                surface
+                    .read(cx)
+                    .chart
+                    .as_ref()
+                    .and_then(|chart| chart.read(cx).visible_time_range_unix_nanos())
+            })
+        };
+        let first_bar = range(&first, cx).expect("the chart shows a range").0 / 1_000_000_000;
+        // Moves a chart's window without publishing it, ending past the newest bar so the
+        // window carries future whitespace.
+        let show = |surface: &Entity<WorkspaceSurface>,
+                    (from, to): (i64, i64),
+                    cx: &mut VisualTestContext| {
+            let seconds = |bar: i64| {
+                f64::from(u32::try_from(first_bar + bar * 60).expect("a 2025 time fits"))
+            };
+            let kind = aeris_chart_integration::ChartSyncEventKind::VisibleTimeRange {
+                range: aeris_chart_integration::VisibleTimeRangeSync {
+                    from: seconds(from),
+                    to: seconds(to),
+                },
+            };
+            cx.update(|_, cx| {
+                surface.update(cx, |surface, cx| {
+                    assert!(surface.apply_linked_chart_event(&kind, cx));
+                });
+            });
+        };
+        // The first pass queues the active window; the chart hands it to its pane between
+        // passes, and the second relays it.
+        let relay = |cx: &mut VisualTestContext| {
+            for _ in 0..2 {
+                update_terminal(&terminal, cx, |terminal, _, cx| {
+                    terminal.synchronize_linked_charts(cx);
+                });
+            }
+        };
+
+        show(&first, (10, 30), cx);
+        install(&active, cx);
+        relay(cx);
+        assert_eq!(
+            range(&first, cx),
+            range(&active, cx),
+            "the panes start on the active window once their bars arrive"
+        );
+
+        update_terminal(&terminal, cx, |terminal, _, cx| {
+            terminal.toggle_active_chart_sync(chart_sync::ChartSyncKind::Time, cx);
+        });
+        show(&active, (20, 75), cx);
+        relay(cx);
+        assert_ne!(
+            range(&first, cx),
+            range(&active, cx),
+            "without time sync the panes keep their own windows"
+        );
+        update_terminal(&terminal, cx, |terminal, _, cx| {
+            terminal.toggle_active_chart_sync(chart_sync::ChartSyncKind::Time, cx);
+        });
+        relay(cx);
+        assert_eq!(
+            range(&first, cx),
+            range(&active, cx),
+            "turning time sync on aligns the panes at once"
         );
     }
 

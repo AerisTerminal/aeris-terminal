@@ -948,6 +948,12 @@ pub struct AerisChartView {
     /// from Aeris Charts-owned user drawings and are reinstalled with price series.
     session_plan_levels: Vec<(f64, String)>,
     session_plan_price_line_ids: Vec<u32>,
+    /// Host-owned draft order identifier (if any) that can be dragged vertically on the chart.
+    draggable_draft_order_id: Option<String>,
+    /// Active drag gesture on `draggable_draft_order_id`.
+    active_draft_order_drag: Option<String>,
+    /// Whether the pointer currently hovers over the draggable draft order line.
+    hovering_draft_order: bool,
     /// Monotonic revision of stable user-authored chart presentation state.
     /// Market-data updates, hover, cursor and transient gestures never touch it.
     user_state_revision: u64,
@@ -970,6 +976,13 @@ impl AerisChartView {
     /// Drains bounded, user-originated crosshair/time-range events for a host link coordinator.
     pub fn take_sync_events(&mut self) -> Vec<aeris_charts_engine::ChartSyncEvent> {
         self.engine.take_sync_events()
+    }
+
+    /// Queues this chart's current window, future whitespace included, as one linked
+    /// time-range event, so linked charts adopt it without waiting for the next pan. Returns
+    /// whether an event was queued (a chart without bars has no window to share).
+    pub fn publish_visible_time_range(&mut self) -> bool {
+        self.engine.publish_visible_time_range()
     }
 
     /// Applies a coordinator-originated event without echoing it back to the coordinator.
@@ -1061,6 +1074,9 @@ impl AerisChartView {
             legend_symbol_mark: None,
             session_plan_levels: Vec::new(),
             session_plan_price_line_ids: Vec::new(),
+            draggable_draft_order_id: None,
+            active_draft_order_drag: None,
+            hovering_draft_order: false,
             user_state_revision: 0,
             clock_tick: None,
             clock_revision: 0,
@@ -1183,6 +1199,9 @@ impl AerisChartView {
             legend_symbol_mark: None,
             session_plan_levels: Vec::new(),
             session_plan_price_line_ids: Vec::new(),
+            draggable_draft_order_id: None,
+            active_draft_order_drag: None,
+            hovering_draft_order: false,
             user_state_revision: 0,
             clock_tick: None,
             clock_revision: 0,
@@ -2165,6 +2184,19 @@ impl AerisChartView {
     /// alert-line remove pill or keyboard deletion.
     pub fn take_alert_remove_requests(&mut self) -> Vec<AlertRemoveRequest> {
         self.engine.take_alert_remove_requests()
+    }
+
+    /// Registers or clears the synthetic draft order identifier that the user may drag
+    /// vertically on the chart canvas.
+    pub fn set_draggable_draft_order_id(&mut self, order_id: Option<String>) {
+        if self.draggable_draft_order_id == order_id {
+            return;
+        }
+        self.draggable_draft_order_id = order_id;
+        if self.active_draft_order_drag != self.draggable_draft_order_id {
+            self.active_draft_order_drag = None;
+            self.hovering_draft_order = false;
+        }
     }
 
     /// Replaces the chart trading layer from host-authoritative runtime state.

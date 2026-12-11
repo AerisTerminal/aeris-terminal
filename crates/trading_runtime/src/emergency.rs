@@ -219,6 +219,32 @@ impl TradingCore {
         Ok(outcome)
     }
 
+    /// Closes only the open position for `(account_id, instrument_id)` at the owner's verified
+    /// quote, retiring only that position's attached protective legs and leaving unrelated working
+    /// orders (such as resting limit or stop entries) intact.
+    pub(super) fn close_position(
+        &mut self,
+        account_id: &TradingAccountId,
+        instrument_id: &InstrumentId,
+    ) -> Result<FlattenOutcome, String> {
+        if !self.state.accounts.contains_key(account_id) {
+            return Err("close position account is not registered".to_string());
+        }
+        match self.route(account_id)? {
+            VenueRoute::Simulated => {
+                let planned = self.plan_atomic(|core| {
+                    core.stage_simulated_close_position(account_id, instrument_id)
+                })?;
+                Ok(FlattenOutcome {
+                    fills: planned.fills,
+                    unpriced: planned.unpriced,
+                    ..FlattenOutcome::default()
+                })
+            }
+            VenueRoute::Broker => self.close_broker_position(account_id, instrument_id),
+        }
+    }
+
     /// Reverses one simulated position at the owner's verified quote. The close and the
     /// admitted opening order commit in one step, so a risk rejection or a failed commit
     /// leaves the original position untouched.
@@ -262,6 +288,52 @@ impl TradingCore {
         self.quote_book
             .observation(instrument_id)
             .ok_or_else(|| RejectReason::QuoteUnavailable.to_string())
+    }
+
+    /// Stages a closing fill for one simulated position without cancelling unrelated working
+    /// orders in the same instrument. Attached protection on the closed position retires with the
+    /// fill in the same transaction.
+    fn stage_simulated_close_position(
+        &mut self,
+        account_id: &TradingAccountId,
+        instrument_id: &InstrumentId,
+    ) -> Result<StagedFlatten, String> {
+        let key = (account_id.clone(), instrument_id.clone());
+        let Some(position) = self.state.positions.get(&key) else {
+            return Ok(StagedFlatten::default());
+        };
+        if position.net_quantity.units() == 0 {
+            return Ok(StagedFlatten::default());
+        }
+        let Ok(observation) = self.verified_observation(instrument_id) else {
+            return Ok(StagedFlatten {
+                cancelled: Vec::new(),
+                fills: Vec::new(),
+                unpriced: vec![UnpricedPosition {
+                    account_id: account_id.clone(),
+                    instrument_id: instrument_id.clone(),
+                    net_quantity: position.net_quantity,
+                }],
+            });
+        };
+        let mut fills = Vec::new();
+        if let Some(fill) = self.stage_flatten_fill(&key, &observation)? {
+            fills.push(fill);
+            let instrument = self
+                .state
+                .instruments
+                .get(instrument_id)
+                .ok_or_else(|| "flatten instrument is not registered".to_string())?
+                .clone();
+            self.bump_revision()?;
+            self.reconcile_order_groups(&fills, &observation, &instrument)?;
+            self.align_position_protection(&fills, &observation)?;
+        }
+        Ok(StagedFlatten {
+            cancelled: Vec::new(),
+            fills,
+            unpriced: Vec::new(),
+        })
     }
 
     /// Cancels the scope's non-protective working orders with `cause` and stages one
@@ -651,6 +723,7 @@ impl TradingCore {
 
 /// The staged result of a simulated flatten: the non-protective orders cancelled with
 /// the caller's cause, the closing fills and the positions kept as unpriced.
+#[derive(Default)]
 struct StagedFlatten {
     cancelled: Vec<Order>,
     fills: Vec<Fill>,

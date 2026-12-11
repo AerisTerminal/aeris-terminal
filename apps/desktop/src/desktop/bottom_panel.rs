@@ -853,10 +853,7 @@ impl TerminalApp {
             .spawn(async move {
                 feedback.record(aeris_desktop::trading::flatten_feedback(
                     tr!(trading::ACTION_POSITION_CLOSED),
-                    service.flatten(aeris_trading_runtime::FlattenScope {
-                        account: Some(account),
-                        instrument: Some(instrument),
-                    }),
+                    service.close_position(account, instrument),
                 ));
             })
             .detach();

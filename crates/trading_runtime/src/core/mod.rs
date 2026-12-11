@@ -54,9 +54,10 @@ pub use crate::copier::{
 };
 pub use crate::discipline::{DisciplineState, FAST_STOP_REENTRY_NANOS};
 pub use crate::order_templates::{
-    MAXIMUM_ORDER_TEMPLATE_NAME_CHARS, MAXIMUM_ORDER_TEMPLATE_QUANTITY,
-    MAXIMUM_ORDER_TEMPLATE_TICKS, MAXIMUM_ORDER_TEMPLATES, ORDER_TEMPLATE_ID_PREFIX, OrderTemplate,
-    OrderTemplateError, OrderTemplateInvalid, OrderTemplateTarget, order_template_id,
+    DistanceUnit, MAXIMUM_ORDER_TEMPLATE_NAME_CHARS, MAXIMUM_ORDER_TEMPLATE_QUANTITY,
+    MAXIMUM_ORDER_TEMPLATE_TICKS, MAXIMUM_ORDER_TEMPLATES, MAXIMUM_PERCENT_DISTANCE,
+    ORDER_TEMPLATE_ID_PREFIX, OrderTemplate, OrderTemplateError, OrderTemplateInvalid,
+    OrderTemplateTarget, OrderTemplateTrailing, PERCENT_DISTANCE_SCALE, order_template_id,
     order_template_key,
 };
 pub use crate::plan::{
@@ -1330,6 +1331,20 @@ impl TradingService {
         self.request(|reply| Command::Flatten(scope, reply))
     }
 
+    /// Closes the open position for one account and instrument at the owner's verified quote,
+    /// retiring only that position's attached protection while leaving unrelated working orders
+    /// intact.
+    ///
+    /// # Errors
+    /// Returns an error when the account is unknown or unroutable, or persistence fails.
+    pub fn close_position(
+        &self,
+        account: TradingAccountId,
+        instrument: InstrumentId,
+    ) -> Result<FlattenOutcome, String> {
+        self.request(|reply| Command::ClosePosition(account, instrument, reply))
+    }
+
     /// Reverses the selected instrument using only the owner's validated quote. The closing
     /// and opening fills commit in one step; a risk rejection leaves the position untouched.
     ///
@@ -1831,6 +1846,7 @@ impl TradingCore {
             | Command::UnlockAccount(..)
             | Command::KillSwitch(..)
             | Command::Flatten(..)
+            | Command::ClosePosition(..)
             | Command::ReverseAt(..)
             | Command::ApplyEconomicEventRisk(..) => self.dispatch_account_command(command),
             Command::PutUserRecord(record, reply) => {
@@ -1974,6 +1990,9 @@ impl TradingCore {
             }
             Command::Flatten(scope, reply) => {
                 respond(&reply, self.flatten_scope(&scope));
+            }
+            Command::ClosePosition(account, instrument, reply) => {
+                respond(&reply, self.close_position(&account, &instrument));
             }
             Command::ReverseAt(account, instrument, reply) => {
                 respond(&reply, self.reverse_position(&account, &instrument));

@@ -138,6 +138,7 @@ impl WorkspaceSurface {
     ) {
         self.trading_pnl.order_entry.quantity = quantity;
         self.show_order_quantity_in_ticket(window, cx);
+        self.sync_chart_limit_draft(cx);
     }
 
     fn show_order_quantity_in_ticket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,6 +159,7 @@ impl WorkspaceSurface {
             Some(quantity) => {
                 self.trading_pnl.order_entry.quantity = quantity;
                 self.order_quantity.ticket_invalid = false;
+                self.sync_chart_limit_draft(cx);
             }
             // An emptied field is mid-edit, not an error yet.
             None => self.order_quantity.ticket_invalid = !text.trim().is_empty(),

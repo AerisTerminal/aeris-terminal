@@ -155,6 +155,12 @@ This file follows `CSS.md`, the shared specification. When `CSS.md` changes, upd
 | `--negative` | `#b95d6f` | `#b95d6f` | Bearish. |
 | `--negative-subtle` | `#f6e3e7` | `#2e171c` | Bearish, subtle fill. |
 
+### Chart
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| `--crosshair` | `#a8a8a8` | `#494949` | Chart crosshair line. |
+
 ### Accent palette
 
 | Token | Light | Dark | Use |
@@ -369,6 +375,9 @@ The complete platform stylesheet: tokens, base rules, buttons, and the order boo
   --negative: #b95d6f;
   --negative-subtle: #f6e3e7;
 
+  /* Chart */
+  --crosshair: #a8a8a8;
+
   /* Accent palette */
   --indigo: #615fff;
   --indigo-subtle: #e0e7ff;
@@ -464,6 +473,9 @@ The complete platform stylesheet: tokens, base rules, buttons, and the order boo
   /* Positive and negative */
   --positive-subtle: #142a21;
   --negative-subtle: #2e171c;
+
+  /* Chart */
+  --crosshair: #494949;
 
   /* Accent palette */
   --indigo-subtle: #312c85;

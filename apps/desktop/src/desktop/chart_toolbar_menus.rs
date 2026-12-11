@@ -372,7 +372,7 @@ pub(super) enum ChromeOverlaySurface {
     /// Full searchable menus and workspace overlays (Symbol menu, Indicator menu, Accounts):
     /// the primary `surface` with a 1px `border` edge.
     Primary,
-    /// Compact popups (such as the quick timeframe popup): the secondary `popover_surface`.
+    /// Compact popups (such as the quick timeframe popup): the floating-layer `popover_surface`.
     Floating,
 }
 
@@ -1048,7 +1048,7 @@ fn timeframe_favorite_star(
     let toggle = app.clone();
     let hover_app = app.clone();
     super::chrome_menu::favorite_star_button(("timeframe_favorite_star", index), favorite, theme)
-        .on_secondary_surface()
+        .on_popover_surface()
         .debug_selector(|| "timeframe_favorite_star".into())
         .on_hover(move |hovered, window, cx| {
             hover_app.update(cx, |app, app_cx| {

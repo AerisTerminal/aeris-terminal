@@ -804,6 +804,10 @@ impl TerminalApp {
     pub(super) fn toggle_active_chart_sync(&mut self, kind: ChartSyncKind, cx: &mut Context<Self>) {
         let workspace = self.tabs.active_mut();
         workspace.chart_sync = workspace.chart_sync.toggled(kind);
+        // Turning time sync on aligns the other panes with the active one at once.
+        if kind == ChartSyncKind::Time && workspace.chart_sync.contains(ChartSyncKind::Time) {
+            Self::share_active_time_window(workspace, cx);
+        }
         self.record_layout_change(cx);
         cx.notify();
     }

@@ -698,6 +698,18 @@ mod tests {
     }
 
     #[test]
+    fn the_crosshair_has_its_own_token_matching_aeris_charts() {
+        assert_eq!(
+            AerisTheme::light().colors.crosshair,
+            ThemeColor::from_rgb8(0xa8, 0xa8, 0xa8)
+        );
+        assert_eq!(
+            AerisTheme::dark().colors.crosshair,
+            ThemeColor::from_rgb8(0x49, 0x49, 0x49)
+        );
+    }
+
+    #[test]
     fn interaction_fills_step_from_hover_to_pressed() {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;

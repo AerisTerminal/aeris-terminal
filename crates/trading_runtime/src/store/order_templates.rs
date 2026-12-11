@@ -1,7 +1,12 @@
 //! Durable user order templates, apart from the owner's internal bracket templates.
+//!
+//! The distance columns and the target JSON key keep their released `*_ticks` names and hold
+//! each distance in the template's `distance_unit` (V35); a row written before V35 is `ticks`.
 
-use super::{BTreeMap, StepTx, TradingStore, TrailingStopRule, database_error, params};
-use crate::order_templates::{OrderTemplate, OrderTemplateError, OrderTemplateTarget};
+use super::{BTreeMap, StepTx, TradingStore, database_error, params};
+use crate::order_templates::{
+    DistanceUnit, OrderTemplate, OrderTemplateError, OrderTemplateTarget, OrderTemplateTrailing,
+};
 use serde::{Deserialize, Serialize};
 
 fn store_error(error: rusqlite::Error) -> OrderTemplateError {
@@ -12,11 +17,84 @@ fn corrupt(detail: impl std::fmt::Display) -> OrderTemplateError {
     OrderTemplateError::Owner(format!("stored order template is invalid: {detail}"))
 }
 
-/// The stored shape of one target; the rest of a template is in columns.
+/// The stored shape of one target; the rest of a template is in columns. `offset_ticks` is
+/// the released key and holds the distance in the template's unit.
 #[derive(Deserialize, Serialize)]
 struct StoredTarget {
     offset_ticks: u32,
     quantity: u32,
+}
+
+const fn unit_name(unit: DistanceUnit) -> &'static str {
+    match unit {
+        DistanceUnit::Ticks => "ticks",
+        DistanceUnit::Percent => "percent",
+    }
+}
+
+fn parse_unit(name: &str) -> Result<DistanceUnit, OrderTemplateError> {
+    match name {
+        "ticks" => Ok(DistanceUnit::Ticks),
+        "percent" => Ok(DistanceUnit::Percent),
+        other => Err(corrupt(format_args!("unknown distance unit {other:?}"))),
+    }
+}
+
+/// One stored row, in column order.
+type StoredRow = (
+    String,
+    u32,
+    String,
+    u32,
+    u32,
+    String,
+    Option<u32>,
+    Option<u32>,
+    String,
+);
+
+fn template_from_row(row: StoredRow) -> Result<OrderTemplate, OrderTemplateError> {
+    let (
+        template_id,
+        revision,
+        name,
+        quantity,
+        stop_offset,
+        targets,
+        trailing_activation,
+        trailing_distance,
+        distance_unit,
+    ) = row;
+    let targets = serde_json::from_str::<Vec<StoredTarget>>(&targets)
+        .map_err(corrupt)?
+        .into_iter()
+        .map(|target| OrderTemplateTarget {
+            offset: target.offset_ticks,
+            quantity: target.quantity,
+        })
+        .collect();
+    let trailing_stop = match (trailing_activation, trailing_distance) {
+        (Some(activation), Some(distance)) => Some(OrderTemplateTrailing {
+            activation,
+            distance,
+        }),
+        (None, None) => None,
+        _ => return Err(corrupt("its trailing stop is incomplete")),
+    };
+    let template = OrderTemplate {
+        template_id,
+        revision,
+        name,
+        quantity,
+        distance_unit: parse_unit(&distance_unit)?,
+        stop_offset,
+        targets,
+        trailing_stop,
+    };
+    template
+        .validate()
+        .map_err(|invalid| corrupt(format_args!("{invalid:?}")))?;
+    Ok(template)
 }
 
 impl TradingStore {
@@ -42,7 +120,7 @@ impl TradingStore {
                 .targets
                 .iter()
                 .map(|target| StoredTarget {
-                    offset_ticks: target.offset_ticks,
+                    offset_ticks: target.offset,
                     quantity: target.quantity,
                 })
                 .collect::<Vec<_>>(),
@@ -53,24 +131,26 @@ impl TradingStore {
             .execute(
                 "INSERT INTO order_templates(template_id, revision, name, quantity,
                     stop_offset_ticks, targets_json, trailing_activation_ticks,
-                    trailing_distance_ticks)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    trailing_distance_ticks, distance_unit)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(template_id) DO UPDATE SET revision=excluded.revision,
                     name=excluded.name, quantity=excluded.quantity,
                     stop_offset_ticks=excluded.stop_offset_ticks,
                     targets_json=excluded.targets_json,
                     trailing_activation_ticks=excluded.trailing_activation_ticks,
-                    trailing_distance_ticks=excluded.trailing_distance_ticks
+                    trailing_distance_ticks=excluded.trailing_distance_ticks,
+                    distance_unit=excluded.distance_unit
                  WHERE excluded.revision > order_templates.revision",
                 params![
                     template.template_id,
                     template.revision,
                     template.name,
                     template.quantity,
-                    template.stop_offset_ticks,
+                    template.stop_offset,
                     targets,
-                    template.trailing_stop.map(|rule| rule.activation_ticks),
-                    template.trailing_stop.map(|rule| rule.distance_ticks),
+                    template.trailing_stop.map(|rule| rule.activation),
+                    template.trailing_stop.map(|rule| rule.distance),
+                    unit_name(template.distance_unit),
                 ],
             )
             .map_err(store_error)?;
@@ -102,7 +182,7 @@ impl TradingStore {
             .connection
             .prepare(
                 "SELECT template_id, revision, name, quantity, stop_offset_ticks, targets_json,
-                    trailing_activation_ticks, trailing_distance_ticks
+                    trailing_activation_ticks, trailing_distance_ticks, distance_unit
                  FROM order_templates ORDER BY template_id",
             )
             .map_err(store_error)?;
@@ -117,48 +197,12 @@ impl TradingStore {
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<u32>>(6)?,
                     row.get::<_, Option<u32>>(7)?,
+                    row.get::<_, String>(8)?,
                 ))
             })
             .map_err(store_error)?;
         for row in rows {
-            let (
-                template_id,
-                revision,
-                name,
-                quantity,
-                stop_offset_ticks,
-                targets,
-                trailing_activation_ticks,
-                trailing_distance_ticks,
-            ) = row.map_err(store_error)?;
-            let targets = serde_json::from_str::<Vec<StoredTarget>>(&targets)
-                .map_err(corrupt)?
-                .into_iter()
-                .map(|target| OrderTemplateTarget {
-                    offset_ticks: target.offset_ticks,
-                    quantity: target.quantity,
-                })
-                .collect();
-            let trailing_stop = match (trailing_activation_ticks, trailing_distance_ticks) {
-                (Some(activation_ticks), Some(distance_ticks)) => Some(TrailingStopRule {
-                    activation_ticks,
-                    distance_ticks,
-                }),
-                (None, None) => None,
-                _ => return Err(corrupt("its trailing stop is incomplete")),
-            };
-            let template = OrderTemplate {
-                template_id,
-                revision,
-                name,
-                quantity,
-                stop_offset_ticks,
-                targets,
-                trailing_stop,
-            };
-            template
-                .validate()
-                .map_err(|invalid| corrupt(format_args!("{invalid:?}")))?;
+            let template = template_from_row(row.map_err(store_error)?)?;
             templates.insert(template.template_id.clone(), template);
         }
         Ok(templates)

@@ -5783,6 +5783,51 @@ fn flatten_closes_positions_and_survives_a_restart() {
 }
 
 #[test]
+fn close_position_closes_position_without_cancelling_unrelated_working_limit_orders() {
+    let directory = TestDirectory::new("close-position-keeps-limits");
+    let (service, _clock, feed) = live_feed_service(&directory);
+    service
+        .register_instrument(instrument())
+        .expect("instrument registers");
+    bootstrap_live_feed(&feed, &instrument(), market_feed::route());
+    service.status().expect("feed drains");
+
+    // Open a 1-contract long position at market.
+    service
+        .place_order_caller_priced(market_order("open-pos", OrderSide::Buy, 1, 1_000))
+        .expect("buy accepted");
+    push_live_quote(&feed, &instrument(), 2, 9_975, 10_000, 2);
+    service.status().expect("buy fills");
+
+    // Place a separate resting Buy Limit well below the market.
+    let mut resting_limit = market_order("resting-limit", OrderSide::Buy, 1, 1_100);
+    resting_limit.order_type = OrderType::Limit;
+    resting_limit.limit_price = Some(FixedPoint::try_new(9_500, 2).expect("limit price"));
+    service
+        .place_order(resting_limit, false)
+        .expect("resting limit accepted");
+
+    // Closing only the open position must flatten the position while keeping the resting limit working.
+    let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
+    let outcome = service
+        .close_position(account, instrument().instrument_id)
+        .expect("close_position succeeds");
+    assert_eq!(outcome.fills.len(), 1);
+    let snapshot = service.snapshot().expect("snapshot");
+    assert_eq!(snapshot.positions[0].net_quantity.units(), 0);
+    let limit = snapshot
+        .orders
+        .iter()
+        .find(|order| order.client_order_id.as_str() == "resting-limit")
+        .expect("resting limit order present");
+    assert_eq!(limit.status, OrderStatus::Working);
+
+    service
+        .shutdown_after_owner_exit_for_test()
+        .expect("service stops");
+}
+
+#[test]
 fn economic_event_lock_is_profile_driven_durable_and_idempotent() {
     let directory = TestDirectory::new("economic-event-lock");
     let service = start_service(&directory);

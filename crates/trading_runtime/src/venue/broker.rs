@@ -569,6 +569,50 @@ impl TradingCore {
         })
     }
 
+    /// Exits only the open broker position in `instrument_id` without cancelling unrelated
+    /// working orders on that instrument.
+    pub(crate) fn close_broker_position(
+        &mut self,
+        account_id: &TradingAccountId,
+        instrument_id: &InstrumentId,
+    ) -> Result<FlattenOutcome, String> {
+        let broker_account = self.broker_account(account_id)?;
+        let Some(position) = self
+            .state
+            .positions
+            .get(&(account_id.clone(), instrument_id.clone()))
+            .filter(|position| position.net_quantity.units() != 0)
+            .cloned()
+        else {
+            return Ok(FlattenOutcome::default());
+        };
+        let exit = PendingExit {
+            account_id: position.account_id,
+            instrument_id: position.instrument_id,
+            net_quantity: position.net_quantity,
+        };
+        match self.send_venue_request(VenueRequest::ExitPosition {
+            broker_account,
+            instrument_id: exit.instrument_id.clone(),
+        }) {
+            Ok(()) => Ok(FlattenOutcome {
+                fills: Vec::new(),
+                pending_exits: vec![exit],
+                incomplete: None,
+                unpriced: Vec::new(),
+            }),
+            Err(error) => Ok(FlattenOutcome {
+                fills: Vec::new(),
+                pending_exits: Vec::new(),
+                incomplete: Some(format!(
+                    "the {} position was not exited: {error}",
+                    exit.instrument_id.as_str()
+                )),
+                unpriced: Vec::new(),
+            }),
+        }
+    }
+
     /// Reverses the account's broker position in one instrument: exits it and, once the
     /// venue's fills or reconcile show the position flat, places one risk-checked market
     /// order for the opposite quantity. The opening order waits for the flat position, so

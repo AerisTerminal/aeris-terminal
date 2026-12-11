@@ -39,6 +39,10 @@ pub enum ChartHostEvent {
     /// Bar replay's phase, clock, speed or step changed; read it through
     /// [`AerisChartView::bar_replay_state`].
     ReplayChanged,
+    /// The user dragged a host-owned draft order line to a new price on the chart.
+    OrderDraftMoved { order_id: String, price: f64 },
+    /// The user released a dragged host-owned draft order line on the chart to place it.
+    OrderDraftCommitted { order_id: String, price: f64 },
 }
 
 /// The outcome of deleting the selected chart object.

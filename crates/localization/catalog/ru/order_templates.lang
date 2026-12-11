@@ -53,6 +53,19 @@ invalid_target_quantity = Каждая цель должна брать коли
 invalid_target_total = Сумма количеств целей должна равняться количеству шаблона.
 invalid_target_split = Эти количества целей нельзя разделить точно. Измените количества ближних целей.
 invalid_trailing = Активация и отставание трейлинг-стопа должны быть каждое от 1 до {maximum} тиков.
+percent_required = Введите в выделенное поле процент не более чем с двумя знаками после запятой.
+invalid_stop_percent = Стоп должен быть от 0.01% до {maximum}%.
+invalid_target_offset_percent = Каждая цель должна быть от 0.01% до {maximum}%.
+invalid_trailing_percent = Активация и отставание трейлинг-стопа должны быть каждое от 0.01% до {maximum}%.
+
+# Distance units
+distance_unit_label = Расстояния в
+unit_ticks = Тики
+unit_percent = Проценты
+stop_percent_label = Стоп (%)
+target_percent_label = Цель {number} (%)
+trailing_activation_percent_label = Активировать после (%)
+trailing_distance_percent_label = Отставание (%)
 too_many = Можно сохранить не более {maximum} шаблонов ордеров. Сначала удалите один.
 unknown_template = Этот шаблон больше не сохранён.
 revision_must_advance = Этот шаблон был изменён в другом месте. Закройте редактор и откройте его снова.

@@ -53,6 +53,19 @@ invalid_target_quantity = Each target must take a quantity of at least 1.
 invalid_target_total = The target quantities must add up to the template quantity.
 invalid_target_split = These target quantities cannot be split exactly. Change the quantities of the nearer targets.
 invalid_trailing = The trailing activation and distance must each be from 1 to {maximum} ticks.
+percent_required = Enter a percent with at most two decimals in the highlighted field.
+invalid_stop_percent = The stop must be from 0.01% to {maximum}%.
+invalid_target_offset_percent = Each target must be from 0.01% to {maximum}%.
+invalid_trailing_percent = The trailing activation and distance must each be from 0.01% to {maximum}%.
+
+# Distance units
+distance_unit_label = Distances in
+unit_ticks = Ticks
+unit_percent = Percent
+stop_percent_label = Stop (%)
+target_percent_label = Target {number} (%)
+trailing_activation_percent_label = Activate after (%)
+trailing_distance_percent_label = Trail by (%)
 too_many = At most {maximum} order templates can be saved. Delete one first.
 unknown_template = This template is no longer saved.
 revision_must_advance = This template was changed elsewhere. Close the editor and open it again.

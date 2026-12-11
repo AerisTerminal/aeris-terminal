@@ -53,6 +53,19 @@ invalid_target_quantity = 各ターゲットの数量は 1 以上にしてくだ
 invalid_target_total = ターゲットの数量の合計をテンプレートの数量と一致させてください。
 invalid_target_split = これらのターゲット数量は正確に分割できません。近いターゲットの数量を変更してください。
 invalid_trailing = トレーリングストップの有効化と追従幅は、それぞれ 1 から {maximum} ティックの範囲で指定してください。
+percent_required = 強調表示されたフィールドに小数点以下 2 桁までのパーセントを入力してください。
+invalid_stop_percent = ストップは 0.01% から {maximum}% の範囲で指定してください。
+invalid_target_offset_percent = 各ターゲットは 0.01% から {maximum}% の範囲で指定してください。
+invalid_trailing_percent = トレーリングストップの有効化と追従幅は、それぞれ 0.01% から {maximum}% の範囲で指定してください。
+
+# Distance units
+distance_unit_label = 距離の単位
+unit_ticks = ティック
+unit_percent = パーセント
+stop_percent_label = ストップ（%）
+target_percent_label = ターゲット {number}（%）
+trailing_activation_percent_label = 有効化までの幅（%）
+trailing_distance_percent_label = 追従幅（%）
 too_many = 保存できる注文テンプレートは最大 {maximum} 個です。先に 1 つ削除してください。
 unknown_template = このテンプレートは保存されていません。
 revision_must_advance = このテンプレートは別の場所で変更されました。エディターを閉じて開き直してください。

@@ -17,6 +17,8 @@ impl AerisChartView {
     /// Cancels transient pointer state before a host-owned modal occludes the chart.
     pub fn suspend_pointer_interaction(&mut self) {
         self.pointer_interaction = PointerInteractionState::Suspended;
+        self.active_draft_order_drag = None;
+        self.hovering_draft_order = false;
         self.engine.input_cancel();
     }
 
@@ -35,8 +37,81 @@ impl AerisChartView {
     pub(super) fn cursor_style(&self) -> CursorStyle {
         if self.pointer_suspended() {
             CursorStyle::Arrow
+        } else if self.active_draft_order_drag.is_some() || self.hovering_draft_order {
+            CursorStyle::ResizeUpDown
         } else {
             cursor_style(self.engine.input_cursor())
+        }
+    }
+
+    fn pane_coords(&self, position: Point<gpui::Pixels>) -> (f64, f64) {
+        let x = f64::from(f32::from(position.x - self.viewport_bounds.origin.x))
+            - self.engine.pane_left;
+        let y = f64::from(f32::from(position.y - self.viewport_bounds.origin.y));
+        (x, y)
+    }
+
+    /// Returns the draggable draft order id when `(x, y)` hits its badge or horizontal line
+    /// (excluding its `×` cancel button, which stays owned by the engine).
+    fn draft_order_hit_at(&self, x: f64, y: f64) -> Option<String> {
+        let draft_id = self.draggable_draft_order_id.as_deref()?;
+        if self.engine.active_drawing_tool().is_some() {
+            return None;
+        }
+        if let Some(hit) = self.engine.trading_hit_at(x, y) {
+            if hit.kind == aeris_charts_engine::TradingHitKind::CancelButton {
+                return None;
+            }
+            if hit.kind == aeris_charts_engine::TradingHitKind::OrderLine
+                && matches!(&hit.object, aeris_charts_engine::TradingObjectId::Order(id) if id.as_str() == draft_id)
+            {
+                return Some(draft_id.to_string());
+            }
+        }
+        if x < 0.0 || x > self.engine.pane_w {
+            return None;
+        }
+        let snapshot = self.engine.trading_snapshot();
+        let order = snapshot
+            .orders
+            .iter()
+            .find(|order| order.id.as_str() == draft_id)?;
+        let line_y = self.engine.series_price_to_coordinate(0, order.price)?;
+        ((y - line_y).abs() <= 6.0).then(|| draft_id.to_string())
+    }
+
+    fn move_active_draft_order(&mut self, y_pane: f64, cx: &mut Context<Self>) {
+        let Some(order_id) = self.active_draft_order_drag.clone() else {
+            return;
+        };
+        let Some(raw_price) = self.engine.series_coordinate_to_price(0, y_pane) else {
+            return;
+        };
+        if !raw_price.is_finite() || raw_price <= 0.0 {
+            return;
+        }
+        let mut snapshot = self.engine.trading_snapshot();
+        let price = match snapshot.instrument.tick_size.filter(|tick| tick.is_finite() && *tick > 0.0) {
+            Some(tick) => (raw_price / tick).round() * tick,
+            None => raw_price,
+        };
+        if !price.is_finite() || price <= 0.0 {
+            return;
+        }
+        if let Some(order) = snapshot
+            .orders
+            .iter_mut()
+            .find(|order| order.id.as_str() == order_id)
+        {
+            if (order.price - price).abs() <= f64::EPSILON {
+                return;
+            }
+            order.price = price;
+            if self.engine.set_trading_snapshot(snapshot).is_ok() {
+                self.invalidate_series_frame();
+                cx.emit(ChartHostEvent::OrderDraftMoved { order_id, price });
+                cx.notify();
+            }
         }
     }
 
@@ -168,6 +243,15 @@ impl AerisChartView {
         }
         self.clear_active_legend_item();
         cx.emit(ChartHostEvent::Activate);
+        if event.button == gpui::MouseButton::Left {
+            let (x, y) = self.pane_coords(event.position);
+            if let Some(order_id) = self.draft_order_hit_at(x, y) {
+                self.active_draft_order_drag = Some(order_id);
+                self.hovering_draft_order = true;
+                cx.notify();
+                return;
+            }
+        }
         self.input.mouse_down(&mut self.engine, event);
         self.after_input(cx);
     }
@@ -200,6 +284,15 @@ impl AerisChartView {
         if self.pointer_suspended() {
             return;
         }
+        let (x, y) = self.pane_coords(event.position);
+        if self.active_draft_order_drag.is_some() {
+            self.move_active_draft_order(y, cx);
+            return;
+        }
+        let hovering = self.draft_order_hit_at(x, y).is_some();
+        if hovering != self.hovering_draft_order {
+            self.hovering_draft_order = hovering;
+        }
         self.input.mouse_move(&mut self.engine, event);
         self.after_input(cx);
     }
@@ -211,6 +304,21 @@ impl AerisChartView {
         cx: &mut Context<Self>,
     ) {
         if self.pointer_suspended() {
+            return;
+        }
+        if let Some(order_id) = self.active_draft_order_drag.take() {
+            let price = self
+                .engine
+                .trading_snapshot()
+                .orders
+                .iter()
+                .find(|order| order.id.as_str() == order_id)
+                .map(|order| order.price);
+            if let Some(price) = price {
+                cx.emit(ChartHostEvent::OrderDraftCommitted { order_id, price });
+            }
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         self.input.mouse_up(&mut self.engine, event);
@@ -230,6 +338,11 @@ impl AerisChartView {
         if self.pointer_suspended() || !self.release_outside_chart(event.position) {
             return;
         }
+        if self.active_draft_order_drag.take().is_some() {
+            self.hovering_draft_order = false;
+            cx.notify();
+            return;
+        }
         self.input.mouse_up(&mut self.engine, event);
         self.after_input(cx);
     }
@@ -240,6 +353,7 @@ impl AerisChartView {
     }
 
     pub(super) fn on_pointer_left(&mut self, cx: &mut Context<Self>) {
+        self.hovering_draft_order = false;
         self.engine.input_pointer_leave();
         self.after_input(cx);
     }

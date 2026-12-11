@@ -382,6 +382,7 @@ mod tests {
             generation: 1,
             focus: cx.focus_handle(),
             chart_sync: super::super::chart_sync::ChartSync::default(),
+            panes_with_bars: 0,
         }
     }
 

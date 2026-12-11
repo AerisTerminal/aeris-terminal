@@ -807,9 +807,10 @@ fn place_replay_ticket_bracket(harness: &PaneHarness, cx: &mut VisualTestContext
         let order = ReplayTicketOrder {
             side: aeris_trading::OrderSide::Buy,
             quantity: pane.trading_pnl.order_entry.quantity,
-            bracket: Some(aeris_desktop::trading::TicketBracket {
-                stop_ticks: 4,
-                target_ticks: 8,
+            bracket: Some(super::order_ticket::TicketBracketDistances {
+                unit: aeris_trading_runtime::DistanceUnit::Ticks,
+                stop: 4,
+                target: 8,
             }),
         };
         let mut touched = None;

@@ -53,6 +53,19 @@ invalid_target_quantity = हर लक्ष्य की मात्रा �
 invalid_target_total = लक्ष्यों की मात्राओं का योग टेम्पलेट की मात्रा के बराबर होना चाहिए।
 invalid_target_split = लक्ष्यों की ये मात्राएँ ठीक-ठीक बाँटी नहीं जा सकतीं। पास वाले लक्ष्यों की मात्राएँ बदलें।
 invalid_trailing = ट्रेलिंग स्टॉप की सक्रियता और दूरी, दोनों 1 से {maximum} टिक तक होनी चाहिए।
+percent_required = चिह्नित फ़ील्ड में अधिकतम दो दशमलव वाला प्रतिशत दर्ज करें।
+invalid_stop_percent = स्टॉप 0.01% से {maximum}% तक होना चाहिए।
+invalid_target_offset_percent = हर टारगेट 0.01% से {maximum}% तक होना चाहिए।
+invalid_trailing_percent = ट्रेलिंग स्टॉप की सक्रियता और दूरी, दोनों 0.01% से {maximum}% तक होनी चाहिए।
+
+# Distance units
+distance_unit_label = दूरी की इकाई
+unit_ticks = टिक
+unit_percent = प्रतिशत
+stop_percent_label = स्टॉप (%)
+target_percent_label = टारगेट {number} (%)
+trailing_activation_percent_label = इसके बाद सक्रिय करें (%)
+trailing_distance_percent_label = इतनी दूरी से ट्रेल करें (%)
 too_many = अधिकतम {maximum} ऑर्डर टेम्पलेट सहेजे जा सकते हैं। पहले एक हटाएँ।
 unknown_template = यह टेम्पलेट अब सहेजा हुआ नहीं है।
 revision_must_advance = यह टेम्पलेट कहीं और बदला गया। संपादक बंद करें और इसे फिर से खोलें।

@@ -454,10 +454,11 @@ impl RenderOnce for Tab {
 fn render_segment_tab(tab: BaseButton, theme: &AerisTheme, selected: bool) -> BaseButton {
     let colors = theme.colors;
     tab.flex()
-        .flex_1()
+        .flex_grow(1.0)
         .items_center()
         .justify_center()
         .h(px(SEGMENT_HEIGHT))
+        .px_2()
         .text_xs()
         .whitespace_nowrap()
         .text_color(gpui_color(if selected {

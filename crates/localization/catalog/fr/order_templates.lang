@@ -53,6 +53,19 @@ invalid_target_quantity = Chaque objectif doit prendre une quantité d'au moins 
 invalid_target_total = Les quantités des objectifs doivent totaliser la quantité du modèle.
 invalid_target_split = Ces quantités d'objectifs ne peuvent pas être réparties exactement. Modifiez les quantités des objectifs les plus proches.
 invalid_trailing = L'activation et la distance du stop suiveur doivent chacune être comprises entre 1 et {maximum} ticks.
+percent_required = Saisissez un pourcentage avec au plus deux décimales dans le champ mis en évidence.
+invalid_stop_percent = Le stop doit être compris entre 0.01 % et {maximum} %.
+invalid_target_offset_percent = Chaque objectif doit être compris entre 0.01 % et {maximum} %.
+invalid_trailing_percent = L'activation et la distance du stop suiveur doivent chacune être comprises entre 0.01 % et {maximum} %.
+
+# Distance units
+distance_unit_label = Distances en
+unit_ticks = Ticks
+unit_percent = Pourcentage
+stop_percent_label = Stop (%)
+target_percent_label = Objectif {number} (%)
+trailing_activation_percent_label = Activer après (%)
+trailing_distance_percent_label = Suivre à (%)
 too_many = Au plus {maximum} modèles d'ordre peuvent être enregistrés. Supprimez-en un d'abord.
 unknown_template = Ce modèle n'est plus enregistré.
 revision_must_advance = Ce modèle a été modifié ailleurs. Fermez l'éditeur et rouvrez-le.

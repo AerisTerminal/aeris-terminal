@@ -70,6 +70,8 @@ macro_rules! platform_color_registry {
             /// Losses and ask or sell fills in dark mode: bars and status chips.
             negative => "negative",
             negative_subtle => "negative-subtle",
+            /// The chart crosshair line, Aeris Charts' dedicated `--crosshair` token.
+            crosshair => "crosshair",
             indigo => "indigo",
             indigo_subtle => "indigo-subtle",
             purple => "purple",

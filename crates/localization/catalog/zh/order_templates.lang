@@ -52,6 +52,19 @@ invalid_target_quantity = 每个目标的数量必须至少为 1。
 invalid_target_total = 各目标数量之和必须等于模板数量。
 invalid_target_split = 这些目标数量无法精确拆分。请修改较近目标的数量。
 invalid_trailing = 追踪止损的激活距离和追踪距离都必须在 1 到 {maximum} 个跳动点之间。
+percent_required = 请在突出显示的字段中输入最多两位小数的百分比。
+invalid_stop_percent = 止损必须在 0.01% 到 {maximum}% 之间。
+invalid_target_offset_percent = 每个目标都必须在 0.01% 到 {maximum}% 之间。
+invalid_trailing_percent = 追踪止损的激活距离和追踪距离都必须在 0.01% 到 {maximum}% 之间。
+
+# Distance units
+distance_unit_label = 距离单位
+unit_ticks = 跳动点
+unit_percent = 百分比
+stop_percent_label = 止损（%）
+target_percent_label = 目标 {number}（%）
+trailing_activation_percent_label = 激活距离（%）
+trailing_distance_percent_label = 追踪距离（%）
 too_many = 最多可保存 {maximum} 个订单模板。请先删除一个。
 unknown_template = 此模板已不再保存。
 revision_must_advance = 此模板已在别处更改。请关闭编辑器后重新打开。

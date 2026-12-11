@@ -1254,7 +1254,7 @@ pub(super) fn drawing_favorites_toolbar_layer(
             theme,
             selected,
         )
-        .on_secondary_surface()
+        .on_popover_surface()
         .button_size(ButtonSize::Default)
         .disabled(!enabled)
         .on_click(move |_, _, cx| {
@@ -1313,7 +1313,7 @@ fn drawing_favorite_star(
         Icon::new(HugeIcon::Star.path())
     };
     Button::new(("drawing_favorite_star", row), theme)
-        .on_secondary_surface()
+        .on_popover_surface()
         .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Sm)
         .icon(star)

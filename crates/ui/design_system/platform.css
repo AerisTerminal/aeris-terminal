@@ -131,6 +131,9 @@
   --negative: #b95d6f;
   --negative-subtle: #f6e3e7;
 
+  /* Chart */
+  --crosshair: #a8a8a8;
+
   /* Accent palette */
   --indigo: #615fff;
   --indigo-subtle: #e0e7ff;
@@ -227,6 +230,9 @@
   /* Positive and negative */
   --positive-subtle: #142a21;
   --negative-subtle: #2e171c;
+
+  /* Chart */
+  --crosshair: #494949;
 
   /* Accent palette */
   --indigo-subtle: #312c85;

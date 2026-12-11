@@ -2570,10 +2570,7 @@ fn dispatch_chart_close_position(
             request_id,
             aeris_desktop::trading::flatten_feedback(
                 tr!(workspace::POSITION_CLOSED),
-                service.flatten(aeris_trading_runtime::FlattenScope {
-                    account: Some(account_id),
-                    instrument: Some(instrument),
-                }),
+                service.close_position(account_id, instrument),
             ),
         )
     });
@@ -2596,6 +2593,10 @@ fn dispatch_chart_trading_intent(
     let action = intent.action;
     if !chart_intent_has_confirmation_evidence(intent) {
         reject_chart_intent(&chart, sequence, ChartIntentRejection::Incomplete, app, cx);
+        return;
+    }
+    if order_ticket::is_ticket_limit_draft_intent(intent) {
+        app.handle_ticket_limit_draft_intent(&chart, intent, cx);
         return;
     }
     if app.recording_replay_on() {
@@ -2997,6 +2998,14 @@ fn follow_chart_host_event(
         }
         ChartHostEvent::ReplayChanged => {
             app.observe_bar_replay_change(cx);
+            return;
+        }
+        ChartHostEvent::OrderDraftMoved { order_id, price } => {
+            app.apply_chart_limit_draft_price(order_id, *price, cx);
+            return;
+        }
+        ChartHostEvent::OrderDraftCommitted { order_id, price } => {
+            app.commit_chart_limit_draft_price(order_id, *price, cx);
             return;
         }
     }
@@ -5194,6 +5203,11 @@ struct WorkspaceTab {
     /// Not persisted: every tab starts on the terminal page.
     page: market_screener::AppView,
     chart_sync: chart_sync::ChartSync,
+    /// How many of the tab's panes showed bars at the last relay. When the count rises (a
+    /// loaded layout's charts arriving, a pane's new symbol loading) the active pane shares
+    /// its time window, so time-synced panes start aligned instead of at their own defaults.
+    /// Not persisted.
+    panes_with_bars: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

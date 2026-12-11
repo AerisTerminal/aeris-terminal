@@ -6069,6 +6069,28 @@ impl WorkspaceSurface {
         selected
     }
 
+    /// Whether this pane's chart holds bars, so it has a window to share or adopt.
+    pub(super) fn chart_has_market_data(&self, cx: &App) -> bool {
+        self.chart
+            .as_ref()
+            .is_some_and(|chart| chart.read(cx).has_market_data())
+    }
+
+    /// Queues this pane's visible time window for the tab's time sync. Returns whether the
+    /// chart had a window to queue.
+    pub(super) fn publish_chart_time_range(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(chart) = self.chart.as_ref() else {
+            return false;
+        };
+        chart.update(cx, |chart, chart_cx| {
+            let queued = chart.publish_visible_time_range();
+            if queued {
+                chart_cx.notify();
+            }
+            queued
+        })
+    }
+
     pub(super) fn apply_linked_chart_event(
         &mut self,
         kind: &aeris_chart_integration::ChartSyncEventKind,

@@ -53,6 +53,19 @@ invalid_target_quantity = Cada alvo deve ter uma quantidade de pelo menos 1.
 invalid_target_total = As quantidades dos alvos devem somar a quantidade do modelo.
 invalid_target_split = Essas quantidades de alvos não podem ser divididas com exatidão. Altere as quantidades dos alvos mais próximos.
 invalid_trailing = A ativação e a distância do stop móvel devem ser de 1 a {maximum} ticks cada.
+percent_required = Digite uma porcentagem com no máximo duas casas decimais no campo destacado.
+invalid_stop_percent = O stop deve ser de 0.01% a {maximum}%.
+invalid_target_offset_percent = Cada alvo deve ser de 0.01% a {maximum}%.
+invalid_trailing_percent = A ativação e a distância do stop móvel devem ser de 0.01% a {maximum}% cada.
+
+# Distance units
+distance_unit_label = Distâncias em
+unit_ticks = Ticks
+unit_percent = Porcentagem
+stop_percent_label = Stop (%)
+target_percent_label = Alvo {number} (%)
+trailing_activation_percent_label = Ativar após (%)
+trailing_distance_percent_label = Seguir a (%)
 too_many = No máximo {maximum} modelos de ordem podem ser salvos. Exclua um primeiro.
 unknown_template = Este modelo não está mais salvo.
 revision_must_advance = Este modelo foi alterado em outro lugar. Feche o editor e abra-o novamente.

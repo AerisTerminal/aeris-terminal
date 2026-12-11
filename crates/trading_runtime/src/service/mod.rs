@@ -70,6 +70,11 @@ pub(crate) enum Command {
         Reply<EmergencyOutcome>,
     ),
     Flatten(FlattenScope, Reply<FlattenOutcome>),
+    ClosePosition(
+        TradingAccountId,
+        aeris_instruments::InstrumentId,
+        Reply<FlattenOutcome>,
+    ),
     ReverseAt(
         TradingAccountId,
         aeris_instruments::InstrumentId,

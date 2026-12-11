@@ -87,9 +87,9 @@ pub(super) struct ReplayTouch {
 pub(super) struct ReplayTicketOrder {
     pub(super) side: aeris_trading::OrderSide,
     pub(super) quantity: aeris_desktop::trading::OrderQuantity,
-    /// The ticket's own stop and target in ticks from the entry, or from the close for a
-    /// market order; a selected order template replaces it.
-    pub(super) bracket: Option<aeris_desktop::trading::TicketBracket>,
+    /// The ticket's own stop and target from the entry, or from the close for a market order;
+    /// a selected order template replaces it.
+    pub(super) bracket: Option<super::order_ticket::TicketBracketDistances>,
 }
 
 /// What the order ticket shows while its chart replays; empty before the first replay order.
@@ -344,10 +344,7 @@ impl WorkspaceSurface {
         price: impl FnOnce(ReplayTouch) -> Result<Option<i64>, &'static str>,
         cx: &App,
     ) -> Result<&'static str, ReplayTradingRefusal> {
-        let bracket = self
-            .order_template_choice(cx)
-            .replay_bracket(order.bracket)
-            .map_err(ReplayTradingRefusal::Ticket)?;
+        let choice = self.order_template_choice(cx);
         let session = self.bar_replay_trading_session(cx)?;
         let price_scale = session.instrument().price_scale;
         let tick_units = tick_units(session.instrument());
@@ -365,35 +362,15 @@ impl WorkspaceSurface {
             tick_units,
         })
         .map_err(ReplayTradingRefusal::Ticket)?;
-        let fixed = |units: Option<i64>| {
-            units
-                .and_then(|units| aeris_trading::FixedPoint::try_new(units, price_scale).ok())
-                .ok_or(BarReplayTradingError::InvalidPrice)
-        };
-        let (stop_loss, take_profit) = match bracket {
-            None => (None, None),
-            Some(bracket) => {
-                let tick = tick_units.ok_or(ReplayTradingRefusal::Ticket(tr!(
-                    panels::TICKET_PRICE_INCREMENT_UNKNOWN
-                )))?;
-                let reference = entry_units.unwrap_or(close_units);
-                let away = |ticks: u32, below: bool| {
-                    let distance = i64::from(ticks).checked_mul(tick)?;
-                    if below {
-                        reference.checked_sub(distance)
-                    } else {
-                        reference.checked_add(distance)
-                    }
-                };
-                let long = order.side == aeris_trading::OrderSide::Buy;
-                (
-                    Some(fixed(away(bracket.stop_ticks, long))?),
-                    Some(fixed(away(bracket.target_ticks, !long))?),
-                )
-            }
-        };
+        // A percent distance is measured from the entry: its price, or the close it fills at.
+        let reference = entry_units.unwrap_or(close_units);
+        let bracket = choice
+            .replay_bracket(order.bracket, reference, tick_units)
+            .map_err(ReplayTradingRefusal::Ticket)?;
+        let (stop_loss, take_profit) =
+            replay_protection(order.side, bracket, reference, tick_units, price_scale)?;
         let entry = match entry_units {
-            Some(units) => ReplayEntry::At(fixed(Some(units))?),
+            Some(units) => ReplayEntry::At(replay_price(Some(units), price_scale)?),
             None => ReplayEntry::Market,
         };
         session.place(ReplayOrderRequest {
@@ -405,7 +382,56 @@ impl WorkspaceSurface {
         })?;
         Ok(tr!(panels::REPLAY_ORDER_PLACED))
     }
+}
 
+fn replay_price(
+    units: Option<i64>,
+    price_scale: u8,
+) -> Result<aeris_trading::FixedPoint, BarReplayTradingError> {
+    units
+        .and_then(|units| aeris_trading::FixedPoint::try_new(units, price_scale).ok())
+        .ok_or(BarReplayTradingError::InvalidPrice)
+}
+
+/// The stop and target prices of a replay order entered at `reference`, `bracket`'s ticks away.
+fn replay_protection(
+    side: aeris_trading::OrderSide,
+    bracket: Option<aeris_desktop::trading::TicketBracket>,
+    reference: i64,
+    tick_units: Option<i64>,
+    price_scale: u8,
+) -> Result<
+    (
+        Option<aeris_trading::FixedPoint>,
+        Option<aeris_trading::FixedPoint>,
+    ),
+    ReplayTradingRefusal,
+> {
+    let Some(bracket) = bracket else {
+        return Ok((None, None));
+    };
+    let tick = tick_units.ok_or(ReplayTradingRefusal::Ticket(tr!(
+        panels::TICKET_PRICE_INCREMENT_UNKNOWN
+    )))?;
+    let away = |ticks: u32, below: bool| {
+        let distance = i64::from(ticks).checked_mul(tick)?;
+        if below {
+            reference.checked_sub(distance)
+        } else {
+            reference.checked_add(distance)
+        }
+    };
+    let long = side == aeris_trading::OrderSide::Buy;
+    Ok((
+        Some(replay_price(away(bracket.stop_ticks, long), price_scale)?),
+        Some(replay_price(
+            away(bracket.target_ticks, !long),
+            price_scale,
+        )?),
+    ))
+}
+
+impl WorkspaceSurface {
     /// Cancels every working replay order.
     pub(super) fn cancel_bar_replay_orders(&mut self, cx: &mut Context<Self>) {
         let result = match self.bar_replay.trading.as_mut() {

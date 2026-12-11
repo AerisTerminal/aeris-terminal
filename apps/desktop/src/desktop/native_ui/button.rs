@@ -41,7 +41,7 @@ use super::{
     loader::Loader,
     numeric_text, platform_font_weight,
     rem_scale::design_rems,
-    theme::{gpui_color, platform_border_width},
+    theme::{gpui_color, platform_border_width, popover_colors},
     tooltip::{TooltipSpec, attach_tooltip},
 };
 
@@ -536,6 +536,16 @@ impl Button {
     pub(crate) fn on_secondary_surface(mut self) -> Self {
         self.flags.set(ButtonFlags::ON_SECONDARY_SURFACE, true);
         self
+    }
+
+    /// Marks a button inside a floating layer, so its hover and selected fills follow the
+    /// layer's [`popover_colors`] surface in each theme.
+    pub(crate) fn on_popover_surface(self) -> Self {
+        if popover_colors(&self.theme).fill == self.theme.colors.surface_secondary {
+            self.on_secondary_surface()
+        } else {
+            self
+        }
     }
 
     /// A trigger whose menu is open: drawn with the selected fill until the menu closes.

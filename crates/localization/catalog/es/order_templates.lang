@@ -53,6 +53,19 @@ invalid_target_quantity = Cada objetivo debe tomar una cantidad de al menos 1.
 invalid_target_total = Las cantidades de los objetivos deben sumar la cantidad de la plantilla.
 invalid_target_split = Estas cantidades de objetivos no se pueden repartir con exactitud. Cambie las cantidades de los objetivos más cercanos.
 invalid_trailing = La activación y la distancia del stop dinámico deben estar cada una entre 1 y {maximum} ticks.
+percent_required = Introduzca un porcentaje con dos decimales como máximo en el campo resaltado.
+invalid_stop_percent = El stop debe estar entre 0.01 % y {maximum} %.
+invalid_target_offset_percent = Cada objetivo debe estar entre 0.01 % y {maximum} %.
+invalid_trailing_percent = La activación y la distancia del stop dinámico deben estar cada una entre 0.01 % y {maximum} %.
+
+# Distance units
+distance_unit_label = Distancias en
+unit_ticks = Ticks
+unit_percent = Porcentaje
+stop_percent_label = Stop (%)
+target_percent_label = Objetivo {number} (%)
+trailing_activation_percent_label = Activar tras (%)
+trailing_distance_percent_label = Seguir a (%)
 too_many = Se pueden guardar como máximo {maximum} plantillas de órdenes. Elimine una primero.
 unknown_template = Esta plantilla ya no está guardada.
 revision_must_advance = Esta plantilla se modificó en otro lugar. Cierre el editor y vuelva a abrirla.

@@ -160,9 +160,20 @@ impl TradingCore {
     ) -> Result<PlacementOutcome, String> {
         // An order template's bracket, or an enabled internal bracket template.
         let template = match self.state.order_templates.get(&command.template_id) {
-            Some(template) => template
-                .bracket_template()
-                .map_err(|invalid| crate::OrderTemplateError::Invalid(invalid).to_string())?,
+            Some(template) => {
+                let instrument = self
+                    .state
+                    .instruments
+                    .get(&command.entry.instrument_id)
+                    .ok_or_else(|| "trading instrument is not registered".to_string())?;
+                let reference = self
+                    .bracket_entry_reference(&command.entry)
+                    .ok_or_else(|| aeris_trading::RejectReason::QuoteUnavailable.to_string())?;
+                let tick_units = instrument_tick_units(instrument, reference)?;
+                template
+                    .bracket_template(reference, tick_units)
+                    .map_err(|invalid| crate::OrderTemplateError::Invalid(invalid).to_string())?
+            }
             None => self
                 .state
                 .strategy_templates
@@ -172,6 +183,19 @@ impl TradingCore {
                 .ok_or_else(|| "enabled bracket strategy template is not registered".to_string())?,
         };
         self.place_bracket_with_template(&command.entry, &template)
+    }
+
+    /// The price an order template's distances are measured from: the entry's own limit or
+    /// stop price, or for a market entry the owner's touch it fills at (the ask for a buy,
+    /// the bid for a sell). `None` while a market entry has no quote.
+    fn bracket_entry_reference(&self, entry: &PlaceOrder) -> Option<FixedPoint> {
+        entry.limit_price.or(entry.stop_price).or_else(|| {
+            let quote = self.quote_book.observation(&entry.instrument_id)?;
+            Some(match entry.side {
+                OrderSide::Buy => quote.ask,
+                OrderSide::Sell => quote.bid,
+            })
+        })
     }
 
     /// An order template's entry keeps its own type and explicit prices, as an inline

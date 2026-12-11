@@ -29,13 +29,6 @@ enum ProfileRefresh {
     OnNextActivation,
 }
 
-/// Shift+F chart-only fullscreen: only the workspace's charts show.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ChartFullscreen {
-    /// Entering put the window into fullscreen, so leaving takes it out again.
-    restores_window: bool,
-}
-
 /// What a change of the window's active state means for the terminal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ActivityChange {
@@ -56,7 +49,9 @@ pub(super) struct WindowState {
     move_pending: bool,
     title_bar: FramelessTitleBar,
     fullscreen_hint: FullscreenHint,
-    chart_fullscreen: Option<ChartFullscreen>,
+    /// Shift+F chart fullscreen: the workspace's charts fill the window below its title bar
+    /// and tabs. It never changes the window's own fullscreen, which F11 alone toggles.
+    chart_fullscreen: bool,
 }
 
 impl WindowState {
@@ -69,7 +64,7 @@ impl WindowState {
             move_pending: false,
             title_bar: FramelessTitleBar::default(),
             fullscreen_hint: FullscreenHint::default(),
-            chart_fullscreen: None,
+            chart_fullscreen: false,
         }
     }
 
@@ -149,28 +144,12 @@ impl WindowState {
     }
 
     pub(super) const fn chart_fullscreen(&self) -> bool {
-        self.chart_fullscreen.is_some()
+        self.chart_fullscreen
     }
 
-    /// Enters or leaves chart-only fullscreen. Returns whether the window's own fullscreen
-    /// must toggle: entering takes a windowed window fullscreen, and leaving restores it.
-    pub(super) fn toggle_chart_fullscreen(&mut self, window_fullscreen: bool) -> bool {
-        if let Some(state) = self.chart_fullscreen.take() {
-            return state.restores_window && window_fullscreen;
-        }
-        let restores_window = !window_fullscreen;
-        self.chart_fullscreen = Some(ChartFullscreen { restores_window });
-        restores_window
-    }
-
-    /// Leaving window fullscreen another way also ends a chart-only fullscreen that entered it.
-    pub(super) fn track_window_fullscreen(&mut self, window_fullscreen: bool) {
-        if self
-            .chart_fullscreen
-            .is_some_and(|state| state.restores_window && !window_fullscreen)
-        {
-            self.chart_fullscreen = None;
-        }
+    /// Enters or leaves chart fullscreen.
+    pub(super) const fn toggle_chart_fullscreen(&mut self) {
+        self.chart_fullscreen = !self.chart_fullscreen;
     }
 }
 
@@ -231,44 +210,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn chart_fullscreen_restores_the_window_it_changed(cx: &mut gpui::TestAppContext) {
+    fn chart_fullscreen_toggles_on_and_off(cx: &mut gpui::TestAppContext) {
         let mut state = window_state(cx);
-        assert!(
-            state.toggle_chart_fullscreen(false),
-            "a windowed window enters fullscreen"
-        );
-        assert!(state.chart_fullscreen());
-        assert!(
-            state.toggle_chart_fullscreen(true),
-            "leaving restores the window"
-        );
         assert!(!state.chart_fullscreen());
-
-        assert!(
-            !state.toggle_chart_fullscreen(true),
-            "an already fullscreen window stays as it is"
-        );
-        assert!(!state.toggle_chart_fullscreen(true));
-        assert!(!state.chart_fullscreen());
-    }
-
-    #[gpui::test]
-    fn leaving_window_fullscreen_ends_the_chart_fullscreen_that_entered_it(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let mut state = window_state(cx);
-        state.toggle_chart_fullscreen(true);
-        state.track_window_fullscreen(false);
-        assert!(
-            state.chart_fullscreen(),
-            "the window was fullscreen before, so chart fullscreen stays"
-        );
-        state.toggle_chart_fullscreen(true);
-
-        state.toggle_chart_fullscreen(false);
-        state.track_window_fullscreen(true);
+        state.toggle_chart_fullscreen();
         assert!(state.chart_fullscreen());
-        state.track_window_fullscreen(false);
+        state.toggle_chart_fullscreen();
         assert!(!state.chart_fullscreen());
     }
 }

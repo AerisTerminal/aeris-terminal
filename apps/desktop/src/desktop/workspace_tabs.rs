@@ -428,10 +428,52 @@ impl TerminalApp {
         workspace.panes[workspace.active_pane].surface.clone()
     }
 
+    /// Keeps each tab's linked panes in step: shares the active pane's time window when panes
+    /// load, then relays the changes users made.
+    pub(super) fn synchronize_linked_charts(&mut self, cx: &mut Context<Self>) {
+        self.share_time_window_when_panes_load(cx);
+        self.relay_linked_changes(cx);
+    }
+
+    /// Has the active pane of each time-synced tab share its window when another pane's bars
+    /// arrive, so a loaded layout or a pane's new symbol starts aligned with it, future
+    /// whitespace included. The window reaches the other panes through the next relay.
+    fn share_time_window_when_panes_load(&mut self, cx: &mut Context<Self>) {
+        for workspace in self.tabs.iter_mut() {
+            let panes_with_bars = workspace
+                .panes
+                .iter()
+                .filter(|pane| pane.surface.read(cx).chart_has_market_data(cx))
+                .count();
+            let arrived = panes_with_bars > workspace.panes_with_bars;
+            let shares = arrived
+                && panes_with_bars >= 2
+                && workspace.chart_sync.contains(ChartSyncKind::Time);
+            // A chart installed this frame has no laid-out window yet; the arrival stays
+            // pending until the active chart queues one.
+            if !shares || Self::share_active_time_window(workspace, cx) {
+                workspace.panes_with_bars = panes_with_bars;
+            }
+        }
+    }
+
+    /// Queues the active pane's time window for the tab's time sync. Returns whether the
+    /// active chart had a window to queue.
+    pub(super) fn share_active_time_window(workspace: &WorkspaceTab, cx: &mut App) -> bool {
+        workspace
+            .panes
+            .get(workspace.active_pane)
+            .is_some_and(|pane| {
+                pane.surface.update(cx, |surface, surface_cx| {
+                    surface.publish_chart_time_range(surface_cx)
+                })
+            })
+    }
+
     /// Relays each change a pane's user made to the other panes of its tab, for the kinds the
     /// tab syncs. Every pane's pending changes are drained either way, so none waits for a
     /// later sync choice.
-    pub(super) fn synchronize_linked_charts(&mut self, cx: &mut Context<Self>) {
+    fn relay_linked_changes(&mut self, cx: &mut Context<Self>) {
         enum LinkedChange {
             Instrument(InstallProviderInstrument),
             Interval(ChartInterval),
@@ -543,7 +585,7 @@ impl TerminalApp {
             return true;
         }
         match shortcut {
-            WorkspaceShortcut::ToggleChartFullscreen => self.toggle_chart_fullscreen(window, cx),
+            WorkspaceShortcut::ToggleChartFullscreen => self.toggle_chart_fullscreen(cx),
             WorkspaceShortcut::NextWatchlistSymbol => self.step_watchlist(true, cx),
             WorkspaceShortcut::PreviousWatchlistSymbol => self.step_watchlist(false, cx),
             WorkspaceShortcut::MaximizePane => return false,
@@ -551,20 +593,12 @@ impl TerminalApp {
         true
     }
 
-    /// Shift+F: the workspace's charts, in their layout, fill the screen (a pane maximized
-    /// with Alt+click stays the only one). The window enters fullscreen unless it already is,
-    /// and every toolbar and panel hides; leaving restores both.
-    pub(super) fn toggle_chart_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.window.toggle_chart_fullscreen(window.is_fullscreen()) {
-            window.toggle_fullscreen();
-        }
+    /// Shift+F: the workspace's charts, in their layout, fill the window below the title bar
+    /// and its tabs (a pane maximized with Alt+click stays the only one), and every toolbar
+    /// and panel hides. The window keeps its size; F11 alone makes it fullscreen.
+    pub(super) fn toggle_chart_fullscreen(&mut self, cx: &mut Context<Self>) {
+        self.window.toggle_chart_fullscreen();
         cx.notify();
-    }
-
-    /// Leaving window fullscreen another way (F11, Esc, the system) also ends a chart-only
-    /// fullscreen that entered it.
-    pub(super) fn track_chart_fullscreen(&mut self, window: &Window) {
-        self.window.track_window_fullscreen(window.is_fullscreen());
     }
 
     /// Space and Shift+Space: the next or previous watchlist symbol on the active chart,
@@ -3017,6 +3051,7 @@ impl TerminalApp {
             generation: 1,
             focus: cx.focus_handle(),
             chart_sync: chart_sync::ChartSync::default(),
+            panes_with_bars: 0,
         };
         if let Err(error) = self.assign_new_layout(&mut workspace, name, cx) {
             surface.update(cx, |surface, surface_cx| {
@@ -3667,7 +3702,7 @@ impl TerminalApp {
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("escape") && self.window.chart_fullscreen() {
-            self.toggle_chart_fullscreen(window, cx);
+            self.toggle_chart_fullscreen(cx);
             window.prevent_default();
             cx.stop_propagation();
             return;

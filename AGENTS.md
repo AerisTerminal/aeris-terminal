@@ -484,7 +484,7 @@ violations and missing verification explicitly, and never describe them as satis
   second container or a direct writer, `.bak` or `read_to_string` path in the workspace
   file's owner and any container or file writer in `chart_chrome.rs`.
 - Trading SQLite persistence lives under `trading_runtime/src/store/` by table family.
-  `schema.rs` retains the V1–V34 migration sequence and documents what each version adds; a
+  `schema.rs` retains the V1–V35 migration sequence and documents what each version adds; a
   released migration is never edited or reordered. Rules the migrations and owner rely on:
   - Migrated legacy instruments stay route-less until verified Terms arrive. The legacy
     `managed_brackets` and `protective_orders` tables drop only in the gated
@@ -541,7 +541,15 @@ violations and missing verification explicitly, and never describe them as satis
   (`WorkspaceChromeState.order_template`, tag 21; none places the ticket's own bracket). The order
   ticket, the buy and sell shortcuts and the chart trade bar read that choice at the click or
   key, and a selected template that is no longer saved refuses the order instead of placing it
-  unprotected or with another bracket.
+  unprotected or with another bracket. A template's stop, target and trailing distances share
+  one `DistanceUnit` (V35 `distance_unit`, `ticks` for rows written before it; the stored
+  `*_ticks` column and JSON names keep their released names): whole ticks up to
+  `MAXIMUM_ORDER_TEMPLATE_TICKS`, or hundredths of a percent from 0.01% to 50.00%. A percent
+  becomes whole ticks only at placement, through the one `DistanceUnit::ticks` rounding (nearest
+  tick, at least one) of the entry's own limit or stop price, or the owner's touch for a market
+  entry (ask for a buy, bid for a sell). The order ticket's own Ticks diff, stop and target use
+  the same unit choice and conversion (its market reference is the book's touch, a replay's the
+  replay entry), so a percent never reaches the owner or a broker as anything but ticks.
 - Prop-firm risk rules are optional per risk profile: a daily profit target and a maximum
   drawdown (amount, intraday or end-of-day mode and an optional equity at which its floor stops
   trailing), with the durable equity high-water mark in `risk_rule_states.equity_peak`. Profiles
@@ -969,8 +977,11 @@ There are two themes, light (`:root`) and dark (`.dark`); the desktop opens dark
 `data-theme` blocks and no legacy token names: tokens are the `--group-role[-state]` names in
 `platform-CSS.md` (`surface-primary`, `border-primary`, `text-tertiary`, `accent`, `danger`, `positive`,
 `negative`, and so on), and the build fails on anything else. Floating layers, dropdown and context
-menus included, sit on `surface-secondary` with a `border-secondary` edge through the one
-`popover_surface`. `crates/ui/chart_integration` projects the active mode onto Aeris Charts
+menus included, take their colors from the one `popover_colors` through `popover_surface`: in
+light they sit on `surface-primary` with a `border-primary` edge and `hover-bg`/`active-bg` rows
+(light `surface-secondary` is kept for secondary buttons and inputs), and in dark on
+`surface-secondary` with a `border-secondary` edge. Buttons inside a floating layer use
+`on_popover_surface`. `crates/ui/chart_integration` projects the active mode onto Aeris Charts
 through its existing appearance and options APIs (`PlatformPalette`); candles rise in
 `positive` and fall in `negative`. `--surface-backdrop` is the workspace page backdrop and paints only
 the page background behind the workspace panel gaps and the rounded panel corner rings

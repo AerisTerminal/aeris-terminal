@@ -281,8 +281,15 @@ impl TerminalApp {
         self.track_window_activation(window, cx);
         self.track_fullscreen_hint(window, cx);
         self.update_toasts(window, cx);
-        self.track_chart_fullscreen(window);
         self.absorb_render_requests(window, cx);
+        let active_surface = self.active_surface();
+        let pending_limit_commit = active_surface.update(cx, |surface, surface_cx| {
+            surface.flush_pending_ticket_price_inputs(window, surface_cx);
+            surface.take_pending_limit_commit()
+        });
+        if let Some(side) = pending_limit_commit {
+            self.request_ticket_order(active_surface, side, window, cx);
+        }
         self.synchronize_linked_charts(cx);
         self.sync_layout_drawings(cx);
         self.sync_drawing_context_toolbar(cx);
@@ -687,7 +694,7 @@ impl TerminalApp {
         let platform_menu = self.platform_menu_overlay(&terminal, window.viewport_size(), cx);
         let drawing_tool_menu = self.drawing_tool_menu_overlay(&terminal, window, cx);
         let chart_top = if self.window.chart_fullscreen() {
-            0.0
+            title_bar_row_height
         } else {
             title_bar_row_height + chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP
         };
@@ -702,8 +709,9 @@ impl TerminalApp {
         let fullscreen_hint = fullscreen_hint_layer(self.window.fullscreen_hint(), &self.theme);
         let shell_menus = self.shell_menu_overlays(&terminal, window.viewport_size(), cx);
         if self.window.chart_fullscreen() {
-            // Every chart in the workspace layout fills the screen; a pane maximized with
-            // Alt+click stays the only one shown, exactly as in the docked workspace.
+            // Every chart in the workspace layout fills the window below the title bar and
+            // its tabs; a pane maximized with Alt+click stays the only one shown, exactly as
+            // in the docked workspace.
             let workspace = self.tabs.active();
             let toaster = self.notices.toaster();
             let charts = workspace_pane_grid(
@@ -716,9 +724,11 @@ impl TerminalApp {
             );
             return self
                 .page_root()
+                .children(title_bar)
                 .child(
                     div()
                         .flex_1()
+                        .min_h_0()
                         .overflow_hidden()
                         .bg(gpui_color(self.theme.colors.surface_backdrop))
                         .child(charts),
@@ -727,6 +737,7 @@ impl TerminalApp {
                 .children(drawing_context)
                 .children(fullscreen_hint)
                 .children(overlay)
+                .children(frameless_reveal_zone)
                 .children(context_menu)
                 .children(settings_menu)
                 .children(drawing_tool_menu)
@@ -1485,6 +1496,7 @@ pub(super) fn terminal_root(
                 generation: 1,
                 focus: cx.focus_handle(),
                 chart_sync: chart_sync::ChartSync::default(),
+                panes_with_bars: 0,
             }],
             active_workspace_id: Some(1),
             // The window shell never starts the workspace writer; the seed is inert.
@@ -1673,6 +1685,7 @@ pub(super) fn restored_workspace_tab(
         generation: tab.generation,
         focus: cx.focus_handle(),
         chart_sync: chart_sync::ChartSync::from_bits(tab.chart_sync.unwrap_or(0)),
+        panes_with_bars: 0,
     })
 }
 

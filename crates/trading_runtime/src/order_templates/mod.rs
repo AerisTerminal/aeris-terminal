@@ -1,10 +1,13 @@
 //! User-managed order templates (ATM strategies): a named default quantity, one stop and up
-//! to [`MAXIMUM_BRACKET_TARGETS`] targets in ticks, and an optional trailing stop. The trading
+//! to [`MAXIMUM_BRACKET_TARGETS`] targets, and an optional trailing stop, every distance in
+//! the template's one [`DistanceUnit`]: ticks, or a percent of the entry price that becomes
+//! whole ticks of that entry when the bracket is placed. The trading
 //! owner keeps at most [`MAXIMUM_ORDER_TEMPLATES`] of them apart from its internal bracket
 //! templates, publishes them in the working set and places one through the same bracket path
 //! as every other bracket. Removing a template never touches the order groups placed with it:
 //! a group keeps its own legs and allocations.
 
+use crate::FixedPoint;
 use crate::strategy::{
     BracketStrategyTemplate, BracketTarget, MAXIMUM_BRACKET_TARGETS, TrailingStopRule,
 };
@@ -46,12 +49,73 @@ pub fn order_template_key(template_id: &str) -> Option<NonZeroU64> {
         .and_then(NonZeroU64::new)
 }
 
-/// One profit target: its distance from the entry and how many of the template's order
-/// increments it takes.
+/// The largest percent distance, in hundredths of a percent (50.00%).
+pub const MAXIMUM_PERCENT_DISTANCE: u32 = 5_000;
+/// Hundredths of a percent in one whole percent.
+pub const PERCENT_DISTANCE_SCALE: u32 = 100;
+
+/// How a bracket distance is measured from its entry.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DistanceUnit {
+    /// Whole ticks of the instrument's price grid.
+    #[default]
+    Ticks,
+    /// Hundredths of a percent of the entry price (`25` is 0.25%).
+    Percent,
+}
+
+impl DistanceUnit {
+    /// The largest distance of this unit.
+    #[must_use]
+    pub const fn maximum(self) -> u32 {
+        match self {
+            Self::Ticks => MAXIMUM_ORDER_TEMPLATE_TICKS,
+            Self::Percent => MAXIMUM_PERCENT_DISTANCE,
+        }
+    }
+
+    const fn accepts(self, distance: u32) -> bool {
+        distance >= 1 && distance <= self.maximum()
+    }
+
+    /// `distance` of this unit in whole ticks from `reference_units`, the entry price, on a
+    /// grid of `tick_units` there (both in the instrument's price units): a percent is rounded
+    /// to the nearest tick and is never less than one. `None` when it lands beyond
+    /// [`MAXIMUM_ORDER_TEMPLATE_TICKS`] or the price or tick is not positive. Every bracket and
+    /// ticket distance in percent becomes ticks through this one conversion.
+    #[must_use]
+    pub fn ticks(self, distance: u32, reference_units: i64, tick_units: i64) -> Option<u32> {
+        match self {
+            Self::Ticks => Some(distance),
+            Self::Percent => {
+                let denominator = i128::from(tick_units) * i128::from(PERCENT_DISTANCE_SCALE) * 100;
+                if tick_units <= 0 || reference_units <= 0 {
+                    return None;
+                }
+                let numerator = i128::from(reference_units) * i128::from(distance);
+                let ticks = ((numerator + denominator / 2) / denominator).max(1);
+                u32::try_from(ticks)
+                    .ok()
+                    .filter(|ticks| *ticks <= MAXIMUM_ORDER_TEMPLATE_TICKS)
+            }
+        }
+    }
+}
+
+/// One profit target: its distance from the entry, in the template's [`DistanceUnit`], and how
+/// many of the template's order increments it takes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OrderTemplateTarget {
-    pub offset_ticks: u32,
+    pub offset: u32,
     pub quantity: u32,
+}
+
+/// A template's trailing stop, in the template's [`DistanceUnit`]: how far price moves in
+/// favor before the stop trails, and how far behind it trails.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OrderTemplateTrailing {
+    pub activation: u32,
+    pub distance: u32,
 }
 
 /// One user-managed order template.
@@ -63,10 +127,12 @@ pub struct OrderTemplate {
     /// The default order quantity in whole order increments; the targets split exactly this
     /// many.
     pub quantity: u32,
-    pub stop_offset_ticks: u32,
+    /// The unit of the stop, target and trailing distances.
+    pub distance_unit: DistanceUnit,
+    pub stop_offset: u32,
     /// Nearest first.
     pub targets: Vec<OrderTemplateTarget>,
-    pub trailing_stop: Option<TrailingStopRule>,
+    pub trailing_stop: Option<OrderTemplateTrailing>,
 }
 
 /// The part of an order template validation refused.
@@ -157,7 +223,8 @@ impl OrderTemplate {
         if !(1..=MAXIMUM_ORDER_TEMPLATE_QUANTITY).contains(&self.quantity) {
             return Err(OrderTemplateInvalid::Quantity);
         }
-        if !valid_ticks(self.stop_offset_ticks) {
+        let unit = self.distance_unit;
+        if !unit.accepts(self.stop_offset) {
             return Err(OrderTemplateInvalid::StopOffset);
         }
         if self.targets.is_empty() || self.targets.len() > MAXIMUM_BRACKET_TARGETS {
@@ -166,53 +233,86 @@ impl OrderTemplate {
         let mut previous_offset = 0;
         let mut total = 0_u32;
         for target in &self.targets {
-            if !valid_ticks(target.offset_ticks) {
+            if !unit.accepts(target.offset) {
                 return Err(OrderTemplateInvalid::TargetOffset);
             }
-            if target.offset_ticks <= previous_offset {
+            if target.offset <= previous_offset {
                 return Err(OrderTemplateInvalid::TargetOrder);
             }
             if target.quantity == 0 {
                 return Err(OrderTemplateInvalid::TargetQuantity);
             }
-            previous_offset = target.offset_ticks;
+            previous_offset = target.offset;
             total = total.saturating_add(target.quantity);
         }
         if total != self.quantity {
             return Err(OrderTemplateInvalid::TargetTotal);
         }
         if let Some(trailing) = self.trailing_stop
-            && !(valid_ticks(trailing.activation_ticks) && valid_ticks(trailing.distance_ticks))
+            && !(unit.accepts(trailing.activation) && unit.accepts(trailing.distance))
         {
             return Err(OrderTemplateInvalid::TrailingStop);
         }
         self.target_percents().map(|_| ())
     }
 
-    /// The bracket the owner places for this template. Each target's share is a whole
-    /// percent of the order quantity, chosen so an order of the template's own quantity
-    /// splits into exactly the template's target quantities.
+    /// The bracket the owner places for this template on an entry at `reference` (its price,
+    /// or the touch it fills at), with the instrument's tick of `tick_units` there. Percent
+    /// distances become whole ticks of that entry. Each target's share is a whole percent of
+    /// the order quantity, chosen so an order of the template's own quantity splits into
+    /// exactly the template's target quantities.
     ///
     /// # Errors
-    /// Returns the first refused part of the template.
-    pub fn bracket_template(&self) -> Result<BracketStrategyTemplate, OrderTemplateInvalid> {
+    /// Returns the first refused part of the template, or the distance that has no whole
+    /// tick count on this entry.
+    pub fn bracket_template(
+        &self,
+        reference: FixedPoint,
+        tick_units: i64,
+    ) -> Result<BracketStrategyTemplate, OrderTemplateInvalid> {
         self.validate()?;
+        let ticks = |distance: u32, refused: OrderTemplateInvalid| {
+            self.distance_unit
+                .ticks(distance, reference.units(), tick_units)
+                .ok_or(refused)
+        };
         let targets = self
             .targets
             .iter()
             .zip(self.target_percents()?)
-            .map(|(target, quantity_percent)| BracketTarget {
-                offset_ticks: target.offset_ticks,
-                quantity_percent,
+            .map(|(target, quantity_percent)| {
+                Ok(BracketTarget {
+                    offset_ticks: ticks(target.offset, OrderTemplateInvalid::TargetOffset)?,
+                    quantity_percent,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
+        // Rounding can bring two nearby percent targets onto the same tick.
+        if targets
+            .windows(2)
+            .any(|pair| pair[1].offset_ticks <= pair[0].offset_ticks)
+        {
+            return Err(OrderTemplateInvalid::TargetOrder);
+        }
+        let trailing_stop = self
+            .trailing_stop
+            .map(|trailing| {
+                Ok(TrailingStopRule {
+                    activation_ticks: ticks(
+                        trailing.activation,
+                        OrderTemplateInvalid::TrailingStop,
+                    )?,
+                    distance_ticks: ticks(trailing.distance, OrderTemplateInvalid::TrailingStop)?,
+                })
+            })
+            .transpose()?;
         Ok(BracketStrategyTemplate {
             template_id: self.template_id.clone(),
             revision: self.revision,
             name: self.name.clone(),
-            stop_offset_ticks: self.stop_offset_ticks,
+            stop_offset_ticks: ticks(self.stop_offset, OrderTemplateInvalid::StopOffset)?,
             targets,
-            trailing_stop: self.trailing_stop,
+            trailing_stop,
             break_even: None,
             enabled: true,
         })
@@ -252,14 +352,9 @@ impl OrderTemplate {
     }
 }
 
-const fn valid_ticks(ticks: u32) -> bool {
-    ticks >= 1 && ticks <= MAXIMUM_ORDER_TEMPLATE_TICKS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FixedPoint;
     use crate::core::allocated_target_quantities;
 
     fn key(value: u64) -> NonZeroU64 {
@@ -272,16 +367,89 @@ mod tests {
             revision: 1,
             name: "Scalp".to_string(),
             quantity,
-            stop_offset_ticks: 8,
+            distance_unit: DistanceUnit::Ticks,
+            stop_offset: 8,
             targets: targets
                 .iter()
-                .map(|&(offset_ticks, quantity)| OrderTemplateTarget {
-                    offset_ticks,
-                    quantity,
-                })
+                .map(|&(offset, quantity)| OrderTemplateTarget { offset, quantity })
                 .collect(),
             trailing_stop: None,
         }
+    }
+
+    /// An entry at 20,000.00 on a 0.25 grid (two decimals).
+    fn entry() -> FixedPoint {
+        FixedPoint::try_new(2_000_000, 2).expect("entry")
+    }
+
+    const QUARTER: i64 = 25;
+
+    #[test]
+    fn percent_distances_become_the_nearest_whole_tick_of_the_entry() {
+        let unit = DistanceUnit::Percent;
+        let entry = entry().units();
+        // 0.50% of 20,000.00 is 100.00 points: 400 quarter ticks.
+        assert_eq!(unit.ticks(50, entry, QUARTER), Some(400));
+        // 0.01% is 2.00 points: 8 ticks.
+        assert_eq!(unit.ticks(1, entry, QUARTER), Some(8));
+        // 0.01% of 10.00 is 0.001, below one 0.25 tick: never less than one tick.
+        assert_eq!(unit.ticks(1, 1_000, QUARTER), Some(1));
+        // 0.03% of 1,000.00 is 0.30: rounds to one 0.25 tick; 0.04% (0.40) to two.
+        assert_eq!(unit.ticks(3, 100_000, QUARTER), Some(1));
+        assert_eq!(unit.ticks(4, 100_000, QUARTER), Some(2));
+        assert_eq!(unit.ticks(50, entry, 0), None);
+        // 50.00% of 500,000.00 is 1,000,000 ticks, beyond the tick bound.
+        assert_eq!(unit.ticks(5_000, 50_000_000, QUARTER), None);
+        // Ticks pass through unchanged.
+        assert_eq!(DistanceUnit::Ticks.ticks(12, entry, QUARTER), Some(12));
+    }
+
+    #[test]
+    fn a_percent_template_places_its_bracket_in_ticks_of_the_entry() {
+        let mut percent = template(3, &[(25, 1), (50, 2)]);
+        percent.distance_unit = DistanceUnit::Percent;
+        percent.stop_offset = 20;
+        percent.trailing_stop = Some(OrderTemplateTrailing {
+            activation: 10,
+            distance: 5,
+        });
+        let bracket = percent.bracket_template(entry(), QUARTER).expect("bracket");
+        assert_eq!(bracket.stop_offset_ticks, 160);
+        assert_eq!(
+            bracket
+                .targets
+                .iter()
+                .map(|target| target.offset_ticks)
+                .collect::<Vec<_>>(),
+            vec![200, 400]
+        );
+        assert_eq!(
+            bracket.trailing_stop,
+            Some(TrailingStopRule {
+                activation_ticks: 80,
+                distance_ticks: 40,
+            })
+        );
+        // Beyond 50.00% is refused, and two targets that round onto one tick are out of order.
+        percent.stop_offset = MAXIMUM_PERCENT_DISTANCE + 1;
+        assert_eq!(percent.validate(), Err(OrderTemplateInvalid::StopOffset));
+        percent.stop_offset = 20;
+        percent.targets = vec![
+            OrderTemplateTarget {
+                offset: 3,
+                quantity: 1,
+            },
+            OrderTemplateTarget {
+                offset: 4,
+                quantity: 2,
+            },
+        ];
+        percent.trailing_stop = None;
+        let coarse = FixedPoint::try_new(10_000, 2).expect("coarse");
+        assert_eq!(
+            percent.bracket_template(coarse, QUARTER),
+            Err(OrderTemplateInvalid::TargetOrder)
+        );
     }
 
     #[test]
@@ -317,7 +485,9 @@ mod tests {
             (1_000, vec![(4, 500), (8, 500)]),
         ] {
             let template = template(quantity, &targets);
-            let bracket = template.bracket_template().expect("representable split");
+            let bracket = template
+                .bracket_template(entry(), QUARTER)
+                .expect("representable split");
             assert!(bracket.validate().is_ok());
             let split = allocated_target_quantities(
                 FixedPoint::try_new(i64::from(quantity), 0).expect("quantity"),
@@ -354,13 +524,10 @@ mod tests {
             (|t| t.name = " Scalp".into(), OrderTemplateInvalid::Name),
             (|t| t.name = "x".repeat(65), OrderTemplateInvalid::Name),
             (|t| t.quantity = 0, OrderTemplateInvalid::Quantity),
-            (
-                |t| t.stop_offset_ticks = 0,
-                OrderTemplateInvalid::StopOffset,
-            ),
+            (|t| t.stop_offset = 0, OrderTemplateInvalid::StopOffset),
             (|t| t.targets.clear(), OrderTemplateInvalid::TargetCount),
             (
-                |t| t.targets[1].offset_ticks = 4,
+                |t| t.targets[1].offset = 4,
                 OrderTemplateInvalid::TargetOrder,
             ),
             (
@@ -370,9 +537,9 @@ mod tests {
             (|t| t.quantity = 4, OrderTemplateInvalid::TargetTotal),
             (
                 |t| {
-                    t.trailing_stop = Some(TrailingStopRule {
-                        activation_ticks: 4,
-                        distance_ticks: 0,
+                    t.trailing_stop = Some(OrderTemplateTrailing {
+                        activation: 4,
+                        distance: 0,
                     });
                 },
                 OrderTemplateInvalid::TrailingStop,
@@ -384,7 +551,7 @@ mod tests {
             assert_eq!(refused.validate(), Err(expected));
         }
         let mut far = valid.clone();
-        far.targets[1].offset_ticks = MAXIMUM_ORDER_TEMPLATE_TICKS + 1;
+        far.targets[1].offset = MAXIMUM_ORDER_TEMPLATE_TICKS + 1;
         assert_eq!(far.validate(), Err(OrderTemplateInvalid::TargetOffset));
         // 32, 32 and 33 of 98: the nearer shares need 33 + 33 + 34 percent, leaving none.
         assert_eq!(

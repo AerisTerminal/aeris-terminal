@@ -3,13 +3,14 @@
 //! duplicates a template, with its delete confirmation. The trading owner holds and validates
 //! every template; the chart chrome keeps only which one orders use.
 
+use super::order_ticket::{TicketBracketDistances, parse_percent_distance, percent_distance_text};
 use super::*;
 use aeris_desktop::trading::{TicketBracket, TicketProtection};
 use aeris_localization::{common, order_templates, tr};
 use aeris_trading_runtime::{
-    MAXIMUM_BRACKET_TARGETS, MAXIMUM_ORDER_TEMPLATE_NAME_CHARS, MAXIMUM_ORDER_TEMPLATE_QUANTITY,
-    MAXIMUM_ORDER_TEMPLATE_TICKS, MAXIMUM_ORDER_TEMPLATES, OrderTemplate, OrderTemplateError,
-    OrderTemplateInvalid, OrderTemplateTarget, TrailingStopRule, order_template_id,
+    DistanceUnit, MAXIMUM_BRACKET_TARGETS, MAXIMUM_ORDER_TEMPLATE_NAME_CHARS,
+    MAXIMUM_ORDER_TEMPLATE_QUANTITY, MAXIMUM_ORDER_TEMPLATES, OrderTemplate, OrderTemplateError,
+    OrderTemplateInvalid, OrderTemplateTarget, OrderTemplateTrailing, order_template_id,
     order_template_key,
 };
 use std::num::NonZeroU64;
@@ -51,30 +52,45 @@ impl OrderTemplateChoice {
         }
     }
 
-    /// The exits an order-ticket entry carries: the template's bracket, or else the ticket's.
+    /// The exits an order-ticket entry carries: the template's bracket (the trading owner
+    /// measures its distances), or else the ticket's, in ticks from `reference`, the entry
+    /// price, on a grid of `tick_units` there.
     pub(super) fn ticket_protection(
         &self,
-        ticket: Option<TicketBracket>,
+        ticket: Option<TicketBracketDistances>,
+        reference: Option<i64>,
+        tick_units: Option<i64>,
     ) -> Result<TicketProtection, &'static str> {
         Ok(match self.template_id()? {
             Some(template_id) => TicketProtection::Template(template_id),
-            None => ticket.map_or(TicketProtection::None, TicketProtection::Bracket),
+            None => match ticket {
+                Some(ticket) => TicketProtection::Bracket(ticket.ticks(reference, tick_units)?),
+                None => TicketProtection::None,
+            },
         })
     }
 
-    /// The stop and target a bar replay trades: the replay holds one of each, so only a
-    /// template with one target and no trailing stop can trade there.
+    /// The stop and target a bar replay trades, in ticks from `reference`, the replay entry:
+    /// the replay holds one of each, so only a template with one target and no trailing stop
+    /// can trade there.
     pub(super) fn replay_bracket(
         &self,
-        ticket: Option<TicketBracket>,
+        ticket: Option<TicketBracketDistances>,
+        reference: i64,
+        tick_units: Option<i64>,
     ) -> Result<Option<TicketBracket>, &'static str> {
         match self {
-            Self::None => Ok(ticket),
+            Self::None => ticket
+                .map(|ticket| ticket.ticks(Some(reference), tick_units))
+                .transpose(),
             Self::Template(template) => match template.targets.as_slice() {
-                [target] if template.trailing_stop.is_none() => Ok(Some(TicketBracket {
-                    stop_ticks: template.stop_offset_ticks,
-                    target_ticks: target.offset_ticks,
-                })),
+                [target] if template.trailing_stop.is_none() => TicketBracketDistances {
+                    unit: template.distance_unit,
+                    stop: template.stop_offset,
+                    target: target.offset,
+                }
+                .ticks(Some(reference), tick_units)
+                .map(Some),
                 _ => Err(tr!(order_templates::REPLAY_UNSUPPORTED)),
             },
             Self::Missing => Err(tr!(order_templates::SELECTED_MISSING)),
@@ -117,13 +133,14 @@ fn fresh_order_template_id(now_unix_nanos: i64, saved: &[OrderTemplate]) -> Stri
     template_id
 }
 
-/// One editor field.
+/// One editor field. The stop, target offsets and trailing fields hold distances in the
+/// editor's [`DistanceUnit`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum EditorField {
     Name,
     Quantity,
     Stop,
-    TargetTicks(usize),
+    TargetOffset(usize),
     TargetQuantity(usize),
     TrailingActivation,
     TrailingDistance,
@@ -139,7 +156,7 @@ impl EditorField {
             Self::Stop => 2,
             Self::TrailingActivation => 3,
             Self::TrailingDistance => 4,
-            Self::TargetTicks(target) => 5 + 2 * target,
+            Self::TargetOffset(target) => 5 + 2 * target,
             Self::TargetQuantity(target) => 6 + 2 * target,
         }
     }
@@ -148,8 +165,10 @@ impl EditorField {
 /// Why the editor could not save its template.
 #[derive(Clone, Debug, PartialEq)]
 enum EditorProblem {
-    /// A number field that does not hold a whole number.
-    NotANumber(EditorField),
+    /// A quantity or tick field that does not hold a whole number.
+    NotAWholeNumber(EditorField),
+    /// A percent field that does not hold a number with at most two decimals.
+    NotAPercent(EditorField),
     Refused(OrderTemplateError),
 }
 
@@ -157,7 +176,7 @@ impl EditorProblem {
     fn marks(&self, field: EditorField) -> bool {
         use OrderTemplateInvalid as Invalid;
         match self {
-            Self::NotANumber(problem) => *problem == field,
+            Self::NotAWholeNumber(problem) | Self::NotAPercent(problem) => *problem == field,
             Self::Refused(OrderTemplateError::Invalid(invalid)) => matches!(
                 (invalid, field),
                 (Invalid::Name, EditorField::Name)
@@ -168,7 +187,7 @@ impl EditorProblem {
                     | (Invalid::StopOffset, EditorField::Stop)
                     | (
                         Invalid::TargetOffset | Invalid::TargetOrder,
-                        EditorField::TargetTicks(_)
+                        EditorField::TargetOffset(_)
                     )
                     | (
                         Invalid::TargetQuantity | Invalid::TargetTotal | Invalid::TargetSplit,
@@ -183,18 +202,21 @@ impl EditorProblem {
         }
     }
 
-    fn message(&self) -> String {
+    /// The problem's text, with distance limits in the editor's `unit`.
+    fn message(&self, unit: DistanceUnit) -> String {
         match self {
-            Self::NotANumber(_) => tr!(order_templates::WHOLE_NUMBER_REQUIRED).to_string(),
-            Self::Refused(error) => order_template_error_text(error),
+            Self::NotAWholeNumber(_) => tr!(order_templates::WHOLE_NUMBER_REQUIRED).to_string(),
+            Self::NotAPercent(_) => tr!(order_templates::PERCENT_REQUIRED).to_string(),
+            Self::Refused(error) => order_template_error_text(error, unit),
         }
     }
 }
 
-/// The text a refused template command shows, chosen by the refusal's kind.
-fn order_template_error_text(error: &OrderTemplateError) -> String {
+/// The text a refused template command shows, chosen by the refusal's kind; distance limits
+/// are given in `unit`.
+fn order_template_error_text(error: &OrderTemplateError, unit: DistanceUnit) -> String {
     match error {
-        OrderTemplateError::Invalid(invalid) => order_template_invalid_text(*invalid),
+        OrderTemplateError::Invalid(invalid) => order_template_invalid_text(*invalid, unit),
         OrderTemplateError::TooManyTemplates => {
             tr!(order_templates::TOO_MANY, maximum = MAXIMUM_ORDER_TEMPLATES)
         }
@@ -208,8 +230,20 @@ fn order_template_error_text(error: &OrderTemplateError) -> String {
     }
 }
 
-fn order_template_invalid_text(invalid: OrderTemplateInvalid) -> String {
-    let ticks = MAXIMUM_ORDER_TEMPLATE_TICKS;
+/// A refused stop, target or trailing distance, worded in the template's unit: `ticks` names
+/// the limit in ticks, `percent` in percent of the entry.
+fn distance_invalid_text(
+    ticks: aeris_localization::Text,
+    percent: aeris_localization::Text,
+    unit: DistanceUnit,
+) -> String {
+    match unit {
+        DistanceUnit::Ticks => tr!(ticks, maximum = unit.maximum()),
+        DistanceUnit::Percent => tr!(percent, maximum = percent_distance_text(unit.maximum())),
+    }
+}
+
+fn order_template_invalid_text(invalid: OrderTemplateInvalid, unit: DistanceUnit) -> String {
     match invalid {
         OrderTemplateInvalid::Identity => tr!(order_templates::INVALID_IDENTITY).to_string(),
         OrderTemplateInvalid::Revision => tr!(order_templates::INVALID_REVISION).to_string(),
@@ -221,23 +255,31 @@ fn order_template_invalid_text(invalid: OrderTemplateInvalid) -> String {
             order_templates::INVALID_QUANTITY,
             maximum = MAXIMUM_ORDER_TEMPLATE_QUANTITY
         ),
-        OrderTemplateInvalid::StopOffset => tr!(order_templates::INVALID_STOP, maximum = ticks),
+        OrderTemplateInvalid::StopOffset => distance_invalid_text(
+            order_templates::INVALID_STOP,
+            order_templates::INVALID_STOP_PERCENT,
+            unit,
+        ),
         OrderTemplateInvalid::TargetCount => tr!(
             order_templates::INVALID_TARGET_COUNT,
             maximum = MAXIMUM_BRACKET_TARGETS
         ),
-        OrderTemplateInvalid::TargetOffset => {
-            tr!(order_templates::INVALID_TARGET_OFFSET, maximum = ticks)
-        }
+        OrderTemplateInvalid::TargetOffset => distance_invalid_text(
+            order_templates::INVALID_TARGET_OFFSET,
+            order_templates::INVALID_TARGET_OFFSET_PERCENT,
+            unit,
+        ),
         OrderTemplateInvalid::TargetOrder => tr!(order_templates::INVALID_TARGET_ORDER).to_string(),
         OrderTemplateInvalid::TargetQuantity => {
             tr!(order_templates::INVALID_TARGET_QUANTITY).to_string()
         }
         OrderTemplateInvalid::TargetTotal => tr!(order_templates::INVALID_TARGET_TOTAL).to_string(),
         OrderTemplateInvalid::TargetSplit => tr!(order_templates::INVALID_TARGET_SPLIT).to_string(),
-        OrderTemplateInvalid::TrailingStop => {
-            tr!(order_templates::INVALID_TRAILING, maximum = ticks)
-        }
+        OrderTemplateInvalid::TrailingStop => distance_invalid_text(
+            order_templates::INVALID_TRAILING,
+            order_templates::INVALID_TRAILING_PERCENT,
+            unit,
+        ),
     }
 }
 
@@ -249,30 +291,57 @@ fn parse_whole(text: &str) -> Option<u32> {
     text.parse().ok()
 }
 
+/// A distance field's text in `unit`: whole ticks, or a percent with at most two decimals in
+/// hundredths.
+fn parse_distance(text: &str, unit: DistanceUnit) -> Option<u32> {
+    match unit {
+        DistanceUnit::Ticks => parse_whole(text),
+        DistanceUnit::Percent => parse_percent_distance(text),
+    }
+}
+
+/// A distance's field text in `unit`.
+fn distance_text(distance: u32, unit: DistanceUnit) -> String {
+    match unit {
+        DistanceUnit::Ticks => distance.to_string(),
+        DistanceUnit::Percent => percent_distance_text(distance),
+    }
+}
+
 /// The template the editor's fields describe, checked by the owner's own validation so the
 /// editor refuses exactly what the owner would.
 fn draft_template(
     template_id: String,
     revision: u32,
-    target_count: usize,
-    trailing: bool,
+    shape: EditorShape,
     text: impl Fn(EditorField) -> String,
 ) -> Result<OrderTemplate, EditorProblem> {
-    let number = |field| parse_whole(&text(field)).ok_or(EditorProblem::NotANumber(field));
-    let quantity = number(EditorField::Quantity)?;
-    let stop_offset_ticks = number(EditorField::Stop)?;
+    let EditorShape {
+        unit,
+        target_count,
+        trailing,
+    } = shape;
+    let whole = |field| parse_whole(&text(field)).ok_or(EditorProblem::NotAWholeNumber(field));
+    let distance = |field| {
+        parse_distance(&text(field), unit).ok_or(match unit {
+            DistanceUnit::Ticks => EditorProblem::NotAWholeNumber(field),
+            DistanceUnit::Percent => EditorProblem::NotAPercent(field),
+        })
+    };
+    let quantity = whole(EditorField::Quantity)?;
+    let stop_offset = distance(EditorField::Stop)?;
     let targets = (0..target_count.min(MAXIMUM_BRACKET_TARGETS))
         .map(|target| {
             Ok(OrderTemplateTarget {
-                offset_ticks: number(EditorField::TargetTicks(target))?,
-                quantity: number(EditorField::TargetQuantity(target))?,
+                offset: distance(EditorField::TargetOffset(target))?,
+                quantity: whole(EditorField::TargetQuantity(target))?,
             })
         })
         .collect::<Result<Vec<_>, EditorProblem>>()?;
     let trailing_stop = if trailing {
-        Some(TrailingStopRule {
-            activation_ticks: number(EditorField::TrailingActivation)?,
-            distance_ticks: number(EditorField::TrailingDistance)?,
+        Some(OrderTemplateTrailing {
+            activation: distance(EditorField::TrailingActivation)?,
+            distance: distance(EditorField::TrailingDistance)?,
         })
     } else {
         None
@@ -282,7 +351,8 @@ fn draft_template(
         revision,
         name: text(EditorField::Name).trim().to_string(),
         quantity,
-        stop_offset_ticks,
+        distance_unit: unit,
+        stop_offset,
         targets,
         trailing_stop,
     };
@@ -314,6 +384,15 @@ impl OrderTemplatesUi {
     }
 }
 
+/// The parts of the editor's template its fields do not hold: the distance unit, how many
+/// target rows it shows and whether it has a trailing stop.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EditorShape {
+    unit: DistanceUnit,
+    target_count: usize,
+    trailing: bool,
+}
+
 struct OrderTemplateEditor {
     /// The identity and revision the save writes: a fresh identity for a new or duplicated
     /// template, the next revision for an edited one.
@@ -321,8 +400,7 @@ struct OrderTemplateEditor {
     revision: u32,
     editing: bool,
     fields: [Entity<InputState>; EDITOR_FIELD_COUNT],
-    target_count: usize,
-    trailing: bool,
+    shape: EditorShape,
     problem: Option<EditorProblem>,
     /// The save in flight, which holds further saves until its reply.
     pending: Option<u64>,
@@ -341,45 +419,94 @@ impl OrderTemplateEditor {
     }
 }
 
-/// The values the editor opens with: a new template starts at one contract with an 8-tick
-/// stop and a 16-tick target.
+/// The stop, first target and trailing distances a fresh editor shows in `unit`: an 8-tick
+/// stop, a 16-tick target and a trailing stop activating after 8 ticks and trailing by 4, or
+/// 0.10%, 0.20%, 0.10% and 0.05% of the entry.
+const fn default_distances(unit: DistanceUnit) -> (u32, u32, OrderTemplateTrailing) {
+    match unit {
+        DistanceUnit::Ticks => (
+            8,
+            16,
+            OrderTemplateTrailing {
+                activation: 8,
+                distance: 4,
+            },
+        ),
+        DistanceUnit::Percent => (
+            10,
+            20,
+            OrderTemplateTrailing {
+                activation: 10,
+                distance: 5,
+            },
+        ),
+    }
+}
+
+/// The stop, target and trailing fields of a template, written in `unit`.
+fn distance_values(
+    unit: DistanceUnit,
+    stop: u32,
+    targets: &[u32],
+    trailing: OrderTemplateTrailing,
+) -> Vec<(EditorField, String)> {
+    let mut values = vec![(EditorField::Stop, distance_text(stop, unit))];
+    for (index, offset) in targets.iter().enumerate() {
+        values.push((
+            EditorField::TargetOffset(index),
+            distance_text(*offset, unit),
+        ));
+    }
+    values.push((
+        EditorField::TrailingActivation,
+        distance_text(trailing.activation, unit),
+    ));
+    values.push((
+        EditorField::TrailingDistance,
+        distance_text(trailing.distance, unit),
+    ));
+    values
+}
+
+/// The values the editor opens with: a new template starts at one contract with the tick
+/// [`default_distances`].
 fn draft_values(template: Option<&OrderTemplate>) -> Vec<(EditorField, String)> {
-    let mut values = vec![
-        (EditorField::Quantity, "1".to_string()),
-        (EditorField::Stop, "8".to_string()),
-        (EditorField::TargetTicks(0), "16".to_string()),
-        (EditorField::TargetQuantity(0), "1".to_string()),
-        (EditorField::TrailingActivation, "8".to_string()),
-        (EditorField::TrailingDistance, "4".to_string()),
-    ];
     let Some(template) = template else {
+        let (stop, target, trailing) = default_distances(DistanceUnit::Ticks);
+        let mut values = vec![
+            (EditorField::Quantity, "1".to_string()),
+            (EditorField::TargetQuantity(0), "1".to_string()),
+        ];
+        values.extend(distance_values(
+            DistanceUnit::Ticks,
+            stop,
+            &[target],
+            trailing,
+        ));
         return values;
     };
-    values.clear();
-    values.push((EditorField::Name, template.name.clone()));
-    values.push((EditorField::Quantity, template.quantity.to_string()));
-    values.push((EditorField::Stop, template.stop_offset_ticks.to_string()));
+    let unit = template.distance_unit;
+    let mut values = vec![
+        (EditorField::Name, template.name.clone()),
+        (EditorField::Quantity, template.quantity.to_string()),
+    ];
     for (index, target) in template.targets.iter().enumerate() {
-        values.push((
-            EditorField::TargetTicks(index),
-            target.offset_ticks.to_string(),
-        ));
         values.push((
             EditorField::TargetQuantity(index),
             target.quantity.to_string(),
         ));
     }
-    let trailing = template.trailing_stop.unwrap_or(TrailingStopRule {
-        activation_ticks: 8,
-        distance_ticks: 4,
-    });
-    values.push((
-        EditorField::TrailingActivation,
-        trailing.activation_ticks.to_string(),
-    ));
-    values.push((
-        EditorField::TrailingDistance,
-        trailing.distance_ticks.to_string(),
+    let offsets = template
+        .targets
+        .iter()
+        .map(|target| target.offset)
+        .collect::<Vec<_>>();
+    let trailing = template.trailing_stop.unwrap_or(default_distances(unit).2);
+    values.extend(distance_values(
+        unit,
+        template.stop_offset,
+        &offsets,
+        trailing,
     ));
     values
 }
@@ -390,9 +517,9 @@ enum TemplateReply {
     Removed(OrderTemplate),
 }
 
-/// A refused template command.
+/// A refused template command; a refused save keeps the unit its distances were typed in.
 enum TemplateFailure {
-    Save(OrderTemplateError),
+    Save(OrderTemplateError, DistanceUnit),
     Remove(OrderTemplateError),
 }
 
@@ -484,12 +611,17 @@ impl TerminalApp {
             revision,
             editing,
             fields,
-            target_count: source.as_ref().map_or(1, |template| {
-                template.targets.len().clamp(1, MAXIMUM_BRACKET_TARGETS)
-            }),
-            trailing: source
-                .as_ref()
-                .is_some_and(|template| template.trailing_stop.is_some()),
+            shape: EditorShape {
+                unit: source
+                    .as_ref()
+                    .map_or(DistanceUnit::Ticks, |template| template.distance_unit),
+                target_count: source.as_ref().map_or(1, |template| {
+                    template.targets.len().clamp(1, MAXIMUM_BRACKET_TARGETS)
+                }),
+                trailing: source
+                    .as_ref()
+                    .is_some_and(|template| template.trailing_stop.is_some()),
+            },
             problem: None,
             pending: None,
             _input_events: input_events,
@@ -507,12 +639,41 @@ impl TerminalApp {
 
     fn add_order_template_target(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.pages.order_templates.editor.as_mut()
-            && editor.target_count < MAXIMUM_BRACKET_TARGETS
+            && editor.shape.target_count < MAXIMUM_BRACKET_TARGETS
         {
-            editor.target_count += 1;
+            editor.shape.target_count += 1;
             editor.problem = None;
             cx.notify();
         }
+    }
+
+    /// Measures the template's distances in `unit`. The stop, target and trailing fields
+    /// restart at that unit's defaults, the further targets each one default target apart,
+    /// so no number typed as ticks is read as a percent or the other way round.
+    fn set_order_template_distance_unit(
+        &mut self,
+        unit: DistanceUnit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.pages.order_templates.editor.as_mut() else {
+            return;
+        };
+        if editor.shape.unit == unit {
+            return;
+        }
+        editor.shape.unit = unit;
+        editor.problem = None;
+        let (stop, target, trailing) = default_distances(unit);
+        let offsets = (1..=MAXIMUM_BRACKET_TARGETS)
+            .map(|step| target.saturating_mul(u32::try_from(step).unwrap_or(u32::MAX)))
+            .collect::<Vec<_>>();
+        for (field, value) in distance_values(unit, stop, &offsets, trailing) {
+            editor.input(field).update(cx, |input, input_cx| {
+                input.set_value(value, window, input_cx);
+            });
+        }
+        cx.notify();
     }
 
     /// Removes one target row; the further targets move up into its place.
@@ -525,12 +686,13 @@ impl TerminalApp {
         let Some(editor) = self.pages.order_templates.editor.as_mut() else {
             return;
         };
-        if editor.target_count <= 1 || target >= editor.target_count {
+        let count = editor.shape.target_count;
+        if count <= 1 || target >= count {
             return;
         }
-        for row in target..editor.target_count {
-            for field in [EditorField::TargetTicks, EditorField::TargetQuantity] {
-                let value = if row + 1 < editor.target_count {
+        for row in target..count {
+            for field in [EditorField::TargetOffset, EditorField::TargetQuantity] {
+                let value = if row + 1 < count {
                     editor.input(field(row + 1)).read(cx).value().to_string()
                 } else {
                     String::new()
@@ -540,14 +702,14 @@ impl TerminalApp {
                 });
             }
         }
-        editor.target_count -= 1;
+        editor.shape.target_count -= 1;
         editor.problem = None;
         cx.notify();
     }
 
     fn set_order_template_trailing(&mut self, trailing: bool, cx: &mut Context<Self>) {
         if let Some(editor) = self.pages.order_templates.editor.as_mut() {
-            editor.trailing = trailing;
+            editor.shape.trailing = trailing;
             editor.problem = None;
             cx.notify();
         }
@@ -566,10 +728,10 @@ impl TerminalApp {
         let draft = draft_template(
             editor.template_id.clone(),
             editor.revision,
-            editor.target_count,
-            editor.trailing,
+            editor.shape,
             |field| editor.input(field).read(cx).value().to_string(),
         );
+        let unit = editor.shape.unit;
         let template = match draft {
             Ok(template) => template,
             Err(problem) => {
@@ -588,7 +750,7 @@ impl TerminalApp {
                 service
                     .save_order_template(template)
                     .map(TemplateReply::Saved)
-                    .map_err(TemplateFailure::Save)
+                    .map_err(|error| TemplateFailure::Save(error, unit))
             },
             window,
             cx,
@@ -694,15 +856,16 @@ impl TerminalApp {
                     self.select_order_template(None, cx);
                 }
             }
-            Err(TemplateFailure::Save(error)) => match editor {
+            Err(TemplateFailure::Save(error, unit)) => match editor {
                 Some(editor) => {
                     editor.pending = None;
                     editor.problem = Some(EditorProblem::Refused(error));
                 }
-                None => feedback.record(Err(order_template_error_text(&error))),
+                None => feedback.record(Err(order_template_error_text(&error, unit))),
             },
             Err(TemplateFailure::Remove(error)) => {
-                let detail = order_template_error_text(&error);
+                // A removal names no distance, so its unit never shows.
+                let detail = order_template_error_text(&error, DistanceUnit::Ticks);
                 feedback.record(Err(tr!(order_templates::DELETE_FAILED, error = detail)));
             }
         }
@@ -784,7 +947,7 @@ fn editor_targets(
     theme: &AerisTheme,
 ) -> Div {
     let add = terminal.clone();
-    let rows = (0..editor.target_count).map(|target| {
+    let rows = (0..editor.shape.target_count).map(|target| {
         let remove = terminal.clone();
         let number = target + 1;
         div()
@@ -793,8 +956,15 @@ fn editor_targets(
             .gap_2()
             .child(editor_input(
                 editor,
-                EditorField::TargetTicks(target),
-                tr!(order_templates::TARGET_TICKS_LABEL, number = number),
+                EditorField::TargetOffset(target),
+                match editor.shape.unit {
+                    DistanceUnit::Ticks => {
+                        tr!(order_templates::TARGET_TICKS_LABEL, number = number)
+                    }
+                    DistanceUnit::Percent => {
+                        tr!(order_templates::TARGET_PERCENT_LABEL, number = number)
+                    }
+                },
                 theme,
             ))
             .child(editor_input(
@@ -808,7 +978,7 @@ fn editor_targets(
                     .variant(ButtonVariant::Ghost)
                     .icon(header_icon(HugeIcon::Close))
                     .aria_label(tr!(order_templates::REMOVE_TARGET_ARIA, number = number))
-                    .disabled(editor.target_count <= 1)
+                    .disabled(editor.shape.target_count <= 1)
                     .on_click(move |_, window, cx| {
                         remove.update(cx, |terminal, terminal_cx| {
                             terminal.remove_order_template_target(target, window, terminal_cx);
@@ -835,12 +1005,67 @@ fn editor_targets(
                     .button_size(ButtonSize::Sm)
                     .icon(header_icon(HugeIcon::Add))
                     .label(tr!(order_templates::ADD_TARGET))
-                    .disabled(editor.target_count >= MAXIMUM_BRACKET_TARGETS)
+                    .disabled(editor.shape.target_count >= MAXIMUM_BRACKET_TARGETS)
                     .on_click(move |_, _, cx| {
                         add.update(cx, TerminalApp::add_order_template_target);
                     }),
             ),
         )
+}
+
+/// A distance field's label in `unit`.
+fn unit_label(
+    unit: DistanceUnit,
+    ticks: aeris_localization::Text,
+    percent: aeris_localization::Text,
+) -> &'static str {
+    match unit {
+        DistanceUnit::Ticks => tr!(ticks),
+        DistanceUnit::Percent => tr!(percent),
+    }
+}
+
+/// Whether the template measures its stop, targets and trailing stop in ticks or in percent
+/// of the entry price.
+fn editor_unit_picker(
+    terminal: &Entity<TerminalApp>,
+    editor: &OrderTemplateEditor,
+    theme: &AerisTheme,
+) -> Div {
+    let mut picker = TabList::segmented(
+        "order_template_units",
+        tr!(order_templates::DISTANCE_UNIT_LABEL),
+        theme,
+    );
+    for (index, (unit, label)) in [
+        (DistanceUnit::Ticks, order_templates::UNIT_TICKS),
+        (DistanceUnit::Percent, order_templates::UNIT_PERCENT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let choose = terminal.clone();
+        picker = picker.child(
+            Tab::new(("order_template_unit", index), theme)
+                .segment()
+                .selected(editor.shape.unit == unit)
+                .on_click(move |_, window, cx| {
+                    choose.update(cx, |terminal, terminal_cx| {
+                        terminal.set_order_template_distance_unit(unit, window, terminal_cx);
+                    });
+                })
+                .child(tr!(label)),
+        );
+    }
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(field_label(
+            tr!(order_templates::DISTANCE_UNIT_LABEL),
+            theme,
+        ))
+        .child(picker)
 }
 
 /// The trailing stop switch and, while it is on, its activation and distance.
@@ -850,20 +1075,29 @@ fn editor_trailing(
     theme: &AerisTheme,
 ) -> Div {
     let trailing = terminal.clone();
-    let fields = editor.trailing.then(|| {
+    let unit = editor.shape.unit;
+    let fields = editor.shape.trailing.then(|| {
         div()
             .flex()
             .gap_2()
             .child(editor_input(
                 editor,
                 EditorField::TrailingActivation,
-                tr!(order_templates::TRAILING_ACTIVATION_LABEL),
+                unit_label(
+                    unit,
+                    order_templates::TRAILING_ACTIVATION_LABEL,
+                    order_templates::TRAILING_ACTIVATION_PERCENT_LABEL,
+                ),
                 theme,
             ))
             .child(editor_input(
                 editor,
                 EditorField::TrailingDistance,
-                tr!(order_templates::TRAILING_DISTANCE_LABEL),
+                unit_label(
+                    unit,
+                    order_templates::TRAILING_DISTANCE_LABEL,
+                    order_templates::TRAILING_DISTANCE_PERCENT_LABEL,
+                ),
                 theme,
             ))
     });
@@ -875,7 +1109,7 @@ fn editor_trailing(
             SwitchRow::new(
                 "order_template_trailing",
                 tr!(order_templates::TRAILING_LABEL),
-                editor.trailing,
+                editor.shape.trailing,
                 theme,
             )
             .description(tr!(order_templates::TRAILING_DESCRIPTION))
@@ -906,7 +1140,7 @@ fn order_template_editor_dialog(
             .debug_selector(|| "order_template_problem".into())
             .text_xs()
             .text_color(gpui_color(theme.colors.text_danger))
-            .child(problem.message())
+            .child(problem.message(editor.shape.unit))
     });
     Dialog::new(
         "order_template_dialog",
@@ -925,6 +1159,7 @@ fn order_template_editor_dialog(
         tr!(order_templates::NAME_LABEL),
         theme,
     ))
+    .child(editor_unit_picker(terminal, editor, theme))
     .child(
         div()
             .flex()
@@ -938,7 +1173,11 @@ fn order_template_editor_dialog(
             .child(editor_input(
                 editor,
                 EditorField::Stop,
-                tr!(order_templates::STOP_LABEL),
+                unit_label(
+                    editor.shape.unit,
+                    order_templates::STOP_LABEL,
+                    order_templates::STOP_PERCENT_LABEL,
+                ),
                 theme,
             )),
     )
@@ -983,18 +1222,36 @@ mod tests {
             revision: 1,
             name: format!("Template {value}"),
             quantity: targets.iter().map(|&(_, quantity)| quantity).sum(),
-            stop_offset_ticks: 8,
+            distance_unit: DistanceUnit::Ticks,
+            stop_offset: 8,
             targets: targets
                 .iter()
-                .map(|&(offset_ticks, quantity)| OrderTemplateTarget {
-                    offset_ticks,
-                    quantity,
-                })
+                .map(|&(offset, quantity)| OrderTemplateTarget { offset, quantity })
                 .collect(),
-            trailing_stop: trailing.then_some(TrailingStopRule {
-                activation_ticks: 6,
-                distance_ticks: 4,
+            trailing_stop: trailing.then_some(OrderTemplateTrailing {
+                activation: 6,
+                distance: 4,
             }),
+        }
+    }
+
+    const fn shape(unit: DistanceUnit, target_count: usize, trailing: bool) -> EditorShape {
+        EditorShape {
+            unit,
+            target_count,
+            trailing,
+        }
+    }
+
+    /// A 20,000.00 entry on a 0.25 grid, in price units.
+    const ENTRY: i64 = 2_000_000;
+    const QUARTER: Option<i64> = Some(25);
+
+    const fn ticks_bracket(stop: u32, target: u32) -> TicketBracketDistances {
+        TicketBracketDistances {
+            unit: DistanceUnit::Ticks,
+            stop,
+            target,
         }
     }
 
@@ -1023,46 +1280,78 @@ mod tests {
 
     #[test]
     fn the_ticket_uses_the_template_bracket_before_its_own() {
-        let own = TicketBracket {
-            stop_ticks: 4,
-            target_ticks: 12,
+        let own = ticks_bracket(4, 12);
+        let protection = |choice: &OrderTemplateChoice, ticket| {
+            choice.ticket_protection(ticket, Some(ENTRY), QUARTER)
         };
         assert_eq!(
-            OrderTemplateChoice::None.ticket_protection(Some(own)),
-            Ok(TicketProtection::Bracket(own))
+            protection(&OrderTemplateChoice::None, Some(own)),
+            Ok(TicketProtection::Bracket(TicketBracket {
+                stop_ticks: 4,
+                target_ticks: 12,
+            }))
         );
         assert_eq!(
-            OrderTemplateChoice::None.ticket_protection(None),
+            protection(&OrderTemplateChoice::None, None),
             Ok(TicketProtection::None)
+        );
+        // 0.10% and 0.25% of a 20,000.00 entry on a 0.25 grid are 80 and 200 ticks.
+        let percent = TicketBracketDistances {
+            unit: DistanceUnit::Percent,
+            stop: 10,
+            target: 25,
+        };
+        assert_eq!(
+            protection(&OrderTemplateChoice::None, Some(percent)),
+            Ok(TicketProtection::Bracket(TicketBracket {
+                stop_ticks: 80,
+                target_ticks: 200,
+            }))
+        );
+        assert!(
+            OrderTemplateChoice::None
+                .ticket_protection(Some(percent), Some(ENTRY), None)
+                .is_err(),
+            "a percent bracket needs the price increment"
         );
         let chosen = OrderTemplateChoice::Template(template(0x2a, &[(8, 1), (16, 1)], false));
         assert_eq!(
-            chosen.ticket_protection(Some(own)),
+            protection(&chosen, Some(percent)),
             Ok(TicketProtection::Template("user-2a".to_string()))
         );
         assert!(
-            OrderTemplateChoice::Missing
-                .ticket_protection(Some(own))
-                .is_err(),
+            protection(&OrderTemplateChoice::Missing, Some(own)).is_err(),
             "a vanished template never falls back to an unprotected or other bracket"
         );
     }
 
     #[test]
     fn a_replay_trades_only_a_single_target_template_without_trailing() {
-        let own = TicketBracket {
-            stop_ticks: 4,
-            target_ticks: 12,
-        };
+        let own = ticks_bracket(4, 12);
         assert_eq!(
-            OrderTemplateChoice::None.replay_bracket(Some(own)),
-            Ok(Some(own))
+            OrderTemplateChoice::None.replay_bracket(Some(own), ENTRY, QUARTER),
+            Ok(Some(TicketBracket {
+                stop_ticks: 4,
+                target_ticks: 12,
+            }))
         );
         assert_eq!(
-            OrderTemplateChoice::Template(template(1, &[(16, 2)], false)).replay_bracket(None),
+            OrderTemplateChoice::Template(template(1, &[(16, 2)], false))
+                .replay_bracket(None, ENTRY, QUARTER),
             Ok(Some(TicketBracket {
                 stop_ticks: 8,
                 target_ticks: 16
+            }))
+        );
+        // A percent template is measured from the replay entry.
+        let mut percent = template(1, &[(20, 2)], false);
+        percent.distance_unit = DistanceUnit::Percent;
+        percent.stop_offset = 10;
+        assert_eq!(
+            OrderTemplateChoice::Template(percent).replay_bracket(None, ENTRY, QUARTER),
+            Ok(Some(TicketBracket {
+                stop_ticks: 80,
+                target_ticks: 160
             }))
         );
         for unsupported in [
@@ -1070,12 +1359,16 @@ mod tests {
             template(1, &[(16, 1)], true),
         ] {
             assert_eq!(
-                OrderTemplateChoice::Template(unsupported).replay_bracket(Some(own)),
+                OrderTemplateChoice::Template(unsupported).replay_bracket(
+                    Some(own),
+                    ENTRY,
+                    QUARTER
+                ),
                 Err(tr!(order_templates::REPLAY_UNSUPPORTED))
             );
         }
         assert_eq!(
-            OrderTemplateChoice::Missing.replay_bracket(None),
+            OrderTemplateChoice::Missing.replay_bracket(None, ENTRY, QUARTER),
             Err(tr!(order_templates::SELECTED_MISSING))
         );
     }
@@ -1105,16 +1398,17 @@ mod tests {
             (EditorField::Name, "  Scalp  "),
             (EditorField::Quantity, "3"),
             (EditorField::Stop, "8"),
-            (EditorField::TargetTicks(0), "4"),
+            (EditorField::TargetOffset(0), "4"),
             (EditorField::TargetQuantity(0), "1"),
-            (EditorField::TargetTicks(1), "12"),
+            (EditorField::TargetOffset(1), "12"),
             (EditorField::TargetQuantity(1), "2"),
             // A hidden row and switched-off trailing fields are not read.
-            (EditorField::TargetTicks(2), "x"),
+            (EditorField::TargetOffset(2), "x"),
             (EditorField::TrailingActivation, "x"),
         ]);
+        let ticks = shape(DistanceUnit::Ticks, 2, false);
         let built =
-            draft_template("user-2a".to_string(), 3, 2, false, &fields).expect("a valid template");
+            draft_template("user-2a".to_string(), 3, ticks, &fields).expect("a valid template");
         assert_eq!(
             built,
             OrderTemplate {
@@ -1122,14 +1416,15 @@ mod tests {
                 revision: 3,
                 name: "Scalp".to_string(),
                 quantity: 3,
-                stop_offset_ticks: 8,
+                distance_unit: DistanceUnit::Ticks,
+                stop_offset: 8,
                 targets: vec![
                     OrderTemplateTarget {
-                        offset_ticks: 4,
+                        offset: 4,
                         quantity: 1
                     },
                     OrderTemplateTarget {
-                        offset_ticks: 12,
+                        offset: 12,
                         quantity: 2
                     },
                 ],
@@ -1137,8 +1432,89 @@ mod tests {
             }
         );
         assert_eq!(
-            draft_template("user-2a".to_string(), 3, 2, true, &fields),
-            Err(EditorProblem::NotANumber(EditorField::TrailingActivation))
+            draft_template(
+                "user-2a".to_string(),
+                3,
+                shape(DistanceUnit::Ticks, 2, true),
+                &fields
+            ),
+            Err(EditorProblem::NotAWholeNumber(
+                EditorField::TrailingActivation
+            ))
+        );
+    }
+
+    #[test]
+    fn a_percent_editor_reads_its_distances_in_hundredths_of_a_percent() {
+        let fields = texts(&[
+            (EditorField::Name, "Swing"),
+            (EditorField::Quantity, "2"),
+            (EditorField::Stop, "0.25"),
+            (EditorField::TargetOffset(0), ".5"),
+            (EditorField::TargetQuantity(0), "1"),
+            (EditorField::TargetOffset(1), "1"),
+            (EditorField::TargetQuantity(1), "1"),
+            (EditorField::TrailingActivation, "0.3"),
+            (EditorField::TrailingDistance, "0.15"),
+        ]);
+        let built = draft_template(
+            "user-2a".to_string(),
+            1,
+            shape(DistanceUnit::Percent, 2, true),
+            &fields,
+        )
+        .expect("a valid percent template");
+        assert_eq!(built.distance_unit, DistanceUnit::Percent);
+        assert_eq!(built.stop_offset, 25);
+        assert_eq!(
+            built
+                .targets
+                .iter()
+                .map(|target| target.offset)
+                .collect::<Vec<_>>(),
+            vec![50, 100]
+        );
+        assert_eq!(
+            built.trailing_stop,
+            Some(OrderTemplateTrailing {
+                activation: 30,
+                distance: 15,
+            })
+        );
+        // Its fields read back as the same percents.
+        let values = draft_values(Some(&built));
+        assert!(values.contains(&(EditorField::Stop, "0.25".to_string())));
+        assert!(values.contains(&(EditorField::TargetOffset(1), "1.00".to_string())));
+        let mut three_decimals = vec![(EditorField::Stop, "0.125")];
+        three_decimals.extend([
+            (EditorField::Quantity, "2"),
+            (EditorField::TargetOffset(0), "0.5"),
+            (EditorField::TargetQuantity(0), "2"),
+        ]);
+        let refused = draft_template(
+            "user-2a".to_string(),
+            1,
+            shape(DistanceUnit::Percent, 1, false),
+            texts(&three_decimals),
+        );
+        assert_eq!(refused, Err(EditorProblem::NotAPercent(EditorField::Stop)));
+        let too_far = texts(&[
+            (EditorField::Name, "Far"),
+            (EditorField::Quantity, "1"),
+            (EditorField::Stop, "60"),
+            (EditorField::TargetOffset(0), "1"),
+            (EditorField::TargetQuantity(0), "1"),
+        ]);
+        let problem = draft_template(
+            "user-2a".to_string(),
+            1,
+            shape(DistanceUnit::Percent, 1, false),
+            too_far,
+        )
+        .expect_err("beyond 50%");
+        assert_eq!(
+            problem.message(DistanceUnit::Percent),
+            tr!(order_templates::INVALID_STOP_PERCENT, maximum = "50.00")
         );
     }
 
@@ -1148,16 +1524,25 @@ mod tests {
             (EditorField::Name, "Scalp"),
             (EditorField::Quantity, "2"),
             (EditorField::Stop, "8"),
-            (EditorField::TargetTicks(0), "4"),
+            (EditorField::TargetOffset(0), "4"),
             (EditorField::TargetQuantity(0), "1"),
         ];
         let refused = |change: (EditorField, &'static str)| {
             let mut values = base.to_vec();
             values.push(change);
-            draft_template("user-2a".to_string(), 1, 1, false, texts(&values)).expect_err("refused")
+            draft_template(
+                "user-2a".to_string(),
+                1,
+                shape(DistanceUnit::Ticks, 1, false),
+                texts(&values),
+            )
+            .expect_err("refused")
         };
         let not_a_number = refused((EditorField::Stop, "-8"));
-        assert_eq!(not_a_number, EditorProblem::NotANumber(EditorField::Stop));
+        assert_eq!(
+            not_a_number,
+            EditorProblem::NotAWholeNumber(EditorField::Stop)
+        );
         assert!(not_a_number.marks(EditorField::Stop));
         assert!(!not_a_number.marks(EditorField::Quantity));
         let total = refused((EditorField::Quantity, "2"));
@@ -1173,7 +1558,7 @@ mod tests {
         let name = refused((EditorField::Name, "   "));
         assert!(name.marks(EditorField::Name));
         assert_eq!(
-            name.message(),
+            name.message(DistanceUnit::Ticks),
             tr!(
                 order_templates::INVALID_NAME,
                 maximum = MAXIMUM_ORDER_TEMPLATE_NAME_CHARS
@@ -1190,7 +1575,7 @@ mod tests {
             OrderTemplateError::Owner("disk full".to_string()),
         ]
         .iter()
-        .map(order_template_error_text)
+        .map(|error| order_template_error_text(error, DistanceUnit::Ticks))
         .collect::<Vec<_>>();
         assert_eq!(
             texts[0],
@@ -1208,8 +1593,7 @@ mod tests {
         let built = draft_template(
             saved.template_id.clone(),
             saved.revision,
-            saved.targets.len(),
-            true,
+            shape(DistanceUnit::Ticks, saved.targets.len(), true),
             |field| {
                 values
                     .iter()
@@ -1228,7 +1612,7 @@ mod tests {
         .into_iter()
         .chain((0..MAXIMUM_BRACKET_TARGETS).flat_map(|target| {
             [
-                EditorField::TargetTicks(target),
+                EditorField::TargetOffset(target),
                 EditorField::TargetQuantity(target),
             ]
         }))

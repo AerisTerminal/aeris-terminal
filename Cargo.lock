@@ -181,7 +181,7 @@ dependencies = [
 [[package]]
 name = "aeris_charts_core"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=c418318bbf47434eae6eeab62b4d0fe2e36ec737#c418318bbf47434eae6eeab62b4d0fe2e36ec737"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0#a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -192,7 +192,7 @@ dependencies = [
 [[package]]
 name = "aeris_charts_engine"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=c418318bbf47434eae6eeab62b4d0fe2e36ec737#c418318bbf47434eae6eeab62b4d0fe2e36ec737"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0#a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0"
 dependencies = [
  "aeris_charts_core",
  "aeris_charts_indicators",
@@ -204,12 +204,12 @@ dependencies = [
 [[package]]
 name = "aeris_charts_indicators"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=c418318bbf47434eae6eeab62b4d0fe2e36ec737#c418318bbf47434eae6eeab62b4d0fe2e36ec737"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0#a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0"
 
 [[package]]
 name = "aeris_charts_native"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=c418318bbf47434eae6eeab62b4d0fe2e36ec737#c418318bbf47434eae6eeab62b4d0fe2e36ec737"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0#a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0"
 dependencies = [
  "ab_glyph",
  "aeris_charts_core",
@@ -222,7 +222,7 @@ dependencies = [
 [[package]]
 name = "aeris_charts_render"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=c418318bbf47434eae6eeab62b4d0fe2e36ec737#c418318bbf47434eae6eeab62b4d0fe2e36ec737"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0#a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0"
 dependencies = [
  "aeris_charts_core",
 ]
@@ -230,7 +230,7 @@ dependencies = [
 [[package]]
 name = "aeris_charts_render_gpui"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=c418318bbf47434eae6eeab62b4d0fe2e36ec737#c418318bbf47434eae6eeab62b4d0fe2e36ec737"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0#a743e2b64141ec8cb00e3b7f1704b024b3a1c6a0"
 dependencies = [
  "aeris_charts_core",
  "aeris_charts_engine",
@@ -709,7 +709,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
  "x11rb",
 ]
 
@@ -2248,7 +2248,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5219,7 +5219,7 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
- "heck 0.5.0",
+ "heck 0.4.1",
  "itertools 0.15.0",
  "log",
  "multimap",
@@ -5837,7 +5837,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6525,7 +6525,7 @@ version = "0.2.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c2499c2d826531388872b2268718aed907a39bd785ab0dcfe57fab26283f92e"
 dependencies = [
- "skrifa 0.44.0",
+ "skrifa 0.40.0",
  "yazi",
  "zeno",
 ]
@@ -6649,7 +6649,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -7809,7 +7809,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

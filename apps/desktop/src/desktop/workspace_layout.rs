@@ -1006,7 +1006,7 @@ pub(super) fn apply_trading_snapshot(
         aeris_instruments::InstrumentId::try_new(product.instrument_id.clone()).ok()
     });
     // A replaying chart shows the replay's own trading in place of the account's.
-    let chart_snapshot = state
+    let mut chart_snapshot = state
         .bar_replay_chart_trading(state_cx)
         .or_else(|| {
             selected_account_id
@@ -1022,6 +1022,24 @@ pub(super) fn apply_trading_snapshot(
                 })
         })
         .map(|snapshot| apply_chart_trading_visibility(snapshot, state.chart_trading_visibility));
+    let draft_order = state.ticket_limit_draft_order(state_cx);
+    let draggable_draft_id = draft_order
+        .as_ref()
+        .map(|draft| draft.id.as_str().to_string());
+    if let Some(draft) = draft_order {
+        let target = chart_snapshot.get_or_insert_with(|| {
+            let instrument = state
+                .product
+                .as_ref()
+                .and_then(|product| crate::desktop::chart_instrument_metadata(product, "USD"))
+                .unwrap_or_default();
+            ChartTradingSnapshot {
+                instrument,
+                ..ChartTradingSnapshot::default()
+            }
+        });
+        target.orders.push(draft);
+    }
     let host_overlay =
         crate::desktop::chart_session_plan_overlay(snapshot, selected_account_id.as_ref());
     let session_plan_levels = crate::desktop::chart_session_plan_levels(
@@ -1038,6 +1056,9 @@ pub(super) fn apply_trading_snapshot(
             order_book.set_position_marker(position_marker, order_book_cx);
         });
     if let Some(chart) = state.chart.as_ref() {
+        chart.update(state_cx, |chart, _| {
+            chart.set_draggable_draft_order_id(draggable_draft_id);
+        });
         refresh_chart_trading_projection(
             chart,
             chart_snapshot,

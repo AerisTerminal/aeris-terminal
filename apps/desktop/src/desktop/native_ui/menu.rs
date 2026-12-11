@@ -17,7 +17,7 @@ use super::{
     platform_font_weight,
     popup_fit::fit_to_window,
     rem_scale::ROOT_REM_PX,
-    theme::{gpui_color, platform_border_width, popover_surface},
+    theme::{gpui_color, platform_border_width, popover_colors, popover_surface},
 };
 
 type Activation = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
@@ -318,7 +318,7 @@ impl MenuRow {
             scale: MenuScale::BASE,
             theme: *theme,
             resting_fill: match kind {
-                RowKind::Dense | RowKind::Compact => theme.colors.surface_secondary,
+                RowKind::Dense | RowKind::Compact => popover_colors(theme).fill,
                 RowKind::SearchResult => theme.colors.surface_primary,
             },
             label: label.into(),

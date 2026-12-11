@@ -1,6 +1,6 @@
 use super::native_ui::input::{SyntaxHighlighter, TextArea, TextareaState};
 use super::native_ui::menu::{MenuAlign, MenuAnchor, MenuPanel, MenuPlacement, MenuRow, MenuSide};
-use super::native_ui::theme::{platform_border_width, popover_surface};
+use super::native_ui::theme::{platform_border_width, popover_colors, popover_surface};
 use super::strategy_tester_panel::{
     StrategyReportKey, StrategyTesterSubtab, empty_curve_chart, strategy_tester_drawer,
 };
@@ -3087,6 +3087,7 @@ pub(super) fn study_editor_docked_panel(
             .map_or_default(|g| g.clone());
 
         let ac_popup = (!editor.autocomplete_items.is_empty()).then(|| {
+            let popover = popover_colors(theme);
             let input_state = editor.source_input.read(cx);
             let input_bounds = input_state.input_bounds();
             let (caret_left, caret_top) =
@@ -3126,10 +3127,8 @@ pub(super) fn study_editor_docked_panel(
                         .rounded(px(f32::from(
                             aeris_design_system::RadiusToken::Df.logical_pixels(),
                         )))
-                        .when(selected, |el| el.bg(gpui_color(colors.active_bg_secondary)))
-                        .when(!selected, |el| {
-                            el.hover(move |s| s.bg(gpui_color(colors.hover_bg_secondary)))
-                        })
+                        .when(selected, |el| el.bg(gpui_color(popover.active)))
+                        .when(!selected, |el| el.hover(move |s| s.bg(gpui_color(popover.hover))))
                         .on_click(move |_, window, cx| {
                             click_app.update(cx, |surface, surface_cx| {
                                 if let Some(ed) = surface.study_editor.as_mut() {

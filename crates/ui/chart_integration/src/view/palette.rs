@@ -128,8 +128,7 @@ impl PlatformPalette {
                 background: css(colors.surface_primary),
                 text: css(colors.text_default),
                 grid: border.clone(),
-                // Aeris Charts' crosshair is a translucent ink over the canvas.
-                crosshair: css(colors.active_bg),
+                crosshair: css(colors.crosshair),
                 bullish: css(colors.positive),
                 bearish: css(colors.negative),
                 axis_border: border,
