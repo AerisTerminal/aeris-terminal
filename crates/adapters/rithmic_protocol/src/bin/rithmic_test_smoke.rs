@@ -892,6 +892,7 @@ fn run_history(
         .ok_or("time_underflow")?;
     history
         .replay_time_bars(TimeBarReplayRequest {
+            correlation_id: None,
             symbol: &selected.symbol,
             exchange: &selected.exchange,
             bar_type: TimeBarType::Minute,
@@ -955,6 +956,7 @@ fn run_tick_history(
     const TRADES_PER_BAR: u16 = 100;
     history
         .replay_tick_bars(TickBarReplayRequest {
+            correlation_id: None,
             symbol: &selected.symbol,
             exchange: &selected.exchange,
             trades_per_bar: TRADES_PER_BAR,

@@ -214,6 +214,8 @@ fn describe(message: &DecodedOrderMessage) -> String {
         }
         DecodedOrderMessage::LoginInfo(_) => "kind=login_info".to_string(),
         DecodedOrderMessage::Account(_) => "kind=account".to_string(),
+        DecodedOrderMessage::AccountRmsInfo(_) => "kind=account_rms_info".to_string(),
+        DecodedOrderMessage::ExchangePermission(_) => "kind=exchange_permission".to_string(),
         DecodedOrderMessage::TradeRoute(_) | DecodedOrderMessage::TradeRouteUpdate(_) => {
             "kind=trade_route".to_string()
         }
