@@ -74,6 +74,29 @@ fn resting_at_resolves_on_touch_for_every_side() {
 }
 
 #[test]
+fn staged_limits_keep_the_chosen_price_on_both_sides() {
+    let price = |units| FixedPoint::try_new(units, 2).expect("price");
+    for (side, units, expected) in [
+        (OrderSide::Buy, 9_975, OrderType::Limit),
+        (OrderSide::Buy, 10_050, OrderType::StopLimit),
+        (OrderSide::Sell, 10_050, OrderType::Limit),
+        (OrderSide::Sell, 9_975, OrderType::StopLimit),
+    ] {
+        let mut request = crate::tests::market_order("staged-limit", side, 1, 1_000);
+        request.order_type = OrderType::RestingAt;
+        request.limit_price = Some(price(units));
+        request.stop_price = request.limit_price;
+        let resolved = resolve_resting_at(request, price(10_000), price(10_025)).expect("resolve");
+        assert_eq!(resolved.order_type, expected);
+        assert_eq!(resolved.limit_price, Some(price(units)));
+        assert_eq!(
+            resolved.stop_price,
+            (expected == OrderType::StopLimit).then_some(price(units))
+        );
+    }
+}
+
+#[test]
 fn route_capabilities_resolve_day_and_protection_policy() {
     let simulated = RouteCapabilities::for_route(VenueRoute::Simulated);
     let broker = RouteCapabilities::for_route(VenueRoute::Broker);

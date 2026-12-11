@@ -1289,6 +1289,17 @@ fn stop_limit_gap_through_triggers_then_rests_at_limit_across_restart() {
             10_140,
         ),
         (1, OrderSide::Sell, 9_900, 9_850, 9_700, 9_725, 9_860, 9_885),
+        (
+            2,
+            OrderSide::Buy,
+            10_100,
+            10_100,
+            10_275,
+            10_300,
+            10_075,
+            10_100,
+        ),
+        (3, OrderSide::Sell, 9_900, 9_900, 9_700, 9_725, 9_900, 9_925),
     ] {
         let directory = TestDirectory::new(&format!("stop-limit-gap-{index}"));
         let (service, clock) = feed_service(&directory);
@@ -1306,10 +1317,16 @@ fn stop_limit_gap_through_triggers_then_rests_at_limit_across_restart() {
             .expect("initial quote");
         service.status().expect("drain");
         let mut request = market_order(&format!("gap-{index}"), side, 1, 1_000_000_000_000);
-        request.order_type = OrderType::StopLimit;
+        request.order_type = if stop == limit {
+            OrderType::RestingAt
+        } else {
+            OrderType::StopLimit
+        };
         request.stop_price = Some(FixedPoint::try_new(stop, 2).unwrap());
         request.limit_price = Some(FixedPoint::try_new(limit, 2).unwrap());
         let placed = service.place_order(request, false).expect("working");
+        assert_eq!(placed.order_type, OrderType::StopLimit);
+        assert_eq!(placed.status, OrderStatus::Working);
         clock.advance(Duration::from_millis(2));
         feed.push(MarketFeedEvent::Quote(quote(1, 2, gap_bid, gap_ask)))
             .expect("gap");

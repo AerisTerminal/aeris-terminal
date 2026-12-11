@@ -1593,13 +1593,41 @@ impl AerisChartView {
         order_id: &str,
         price: f64,
     ) -> Option<gpui::Point<Pixels>> {
+        self.diagnostic_order_control_hit_point(
+            order_id,
+            price,
+            aeris_charts_engine::TradingHitKind::OrderLine,
+        )
+    }
+
+    /// Finds the chart's take-profit handle for an order in a pointer test.
+    #[cfg(feature = "diagnostics")]
+    pub fn diagnostic_take_profit_hit_point(
+        &self,
+        order_id: &str,
+        price: f64,
+    ) -> Option<gpui::Point<Pixels>> {
+        self.diagnostic_order_control_hit_point(
+            order_id,
+            price,
+            aeris_charts_engine::TradingHitKind::TakeProfitButton,
+        )
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn diagnostic_order_control_hit_point(
+        &self,
+        order_id: &str,
+        price: f64,
+        kind: aeris_charts_engine::TradingHitKind,
+    ) -> Option<gpui::Point<Pixels>> {
         let y = self.engine.series_price_to_coordinate(0, price)?;
         let x = (32..(self.engine.pane_w.to_i32()? - 32))
             .step_by(8)
             .map(f64::from)
             .find(|&x| {
                 self.engine.trading_hit_at(x, y).is_some_and(|hit| {
-                    hit.kind == aeris_charts_engine::TradingHitKind::OrderLine
+                    hit.kind == kind
                         && matches!(hit.object, aeris_charts_engine::TradingObjectId::Order(id) if id.as_str() == order_id)
                 })
             })?;

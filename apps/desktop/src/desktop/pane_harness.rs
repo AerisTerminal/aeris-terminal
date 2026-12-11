@@ -851,6 +851,57 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
         harness.pane.update(cx, |pane, cx| {
             pane.cancel_bar_replay_orders(cx);
             pane.set_ticket_order_type(order_ticket::TicketAction::Limit, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let handle = cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let draft = pane.ticket_limit_draft_order(cx).expect("draft");
+        pane.chart
+            .as_ref()
+            .expect("chart")
+            .read(cx)
+            .diagnostic_take_profit_hit_point(draft.id.as_str(), draft.price)
+            .expect("take-profit handle")
+    });
+    let higher = gpui::point(handle.x, handle.y - gpui::px(24.0));
+    cx.simulate_mouse_down(handle, button, modifiers);
+    cx.simulate_mouse_move(higher, Some(button), modifiers);
+    cx.simulate_mouse_up(higher, button, modifiers);
+    cx.run_until_parked();
+    let (stop_hit, initial_stop) = cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let draft = pane
+            .ticket_limit_draft_order(cx)
+            .expect("entry is still a draft");
+        let [stop, target] = pane
+            .ticket_limit_draft_protection(&draft, cx)
+            .expect("draft bracket");
+        assert!(stop.price < draft.price && draft.price < target.price);
+        let hit = pane
+            .chart
+            .as_ref()
+            .expect("chart")
+            .read(cx)
+            .diagnostic_trading_order_hit_point(stop.id.as_str(), stop.price)
+            .expect("stop-loss line");
+        (hit, stop.price)
+    });
+    let lower = gpui::point(stop_hit.x, stop_hit.y + gpui::px(18.0));
+    cx.simulate_mouse_down(stop_hit, button, modifiers);
+    cx.simulate_mouse_move(lower, Some(button), modifiers);
+    cx.simulate_mouse_up(lower, button, modifiers);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let draft = pane.ticket_limit_draft_order(cx).expect("draft");
+        let [stop, _] = pane
+            .ticket_limit_draft_protection(&draft, cx)
+            .expect("draft bracket");
+        assert!(stop.price < initial_stop, "drag moved the draft stop");
+    });
+    cx.update(|_, cx| {
+        harness.pane.update(cx, |pane, cx| {
             let touch = pane
                 .bar_replay_ticket(cx)
                 .and_then(|ticket| ticket.touch)
@@ -866,13 +917,18 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
                 cx,
             );
             let session = pane.bar_replay.trading.as_ref().expect("replay session");
-            assert!(
-                session.orders().is_empty(),
-                "crossing limit fills immediately"
+            let [order, stop, target] = session.orders() else {
+                panic!("staged limit and its two held protections");
+            };
+            assert_eq!(order.side, aeris_trading::OrderSide::Buy);
+            assert_eq!(
+                order.order_type,
+                aeris_trading_runtime::ReplayOrderType::StagedLimit
             );
-            let fill = session.fills().last().expect("limit fill");
-            assert_eq!(fill.side, aeris_trading::OrderSide::Buy);
-            assert_eq!(fill.price.units(), touch.close_units);
+            assert_eq!(order.price.units(), limit);
+            assert_eq!(stop.entry_id, Some(order.id));
+            assert_eq!(target.entry_id, Some(order.id));
+            assert_eq!(session.fills().count(), 2);
         });
     });
     assert!(
@@ -901,6 +957,7 @@ fn place_replay_ticket_bracket(harness: &PaneHarness, cx: &mut VisualTestContext
             side: aeris_trading::OrderSide::Buy,
             quantity: pane.trading_pnl.order_entry.quantity,
             limit: true,
+            stage_on_cross: false,
             bracket: Some(super::order_ticket::TicketBracketDistances {
                 unit: aeris_trading_runtime::DistanceUnit::Ticks,
                 stop: 4,

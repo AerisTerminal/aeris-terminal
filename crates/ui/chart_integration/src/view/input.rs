@@ -59,13 +59,17 @@ impl AerisChartView {
             return None;
         }
         if let Some(hit) = self.engine.trading_hit_at(x, y) {
-            if hit.kind == aeris_charts_engine::TradingHitKind::CancelButton {
+            if matches!(
+                hit.kind,
+                aeris_charts_engine::TradingHitKind::CancelButton
+                    | aeris_charts_engine::TradingHitKind::TakeProfitButton
+                    | aeris_charts_engine::TradingHitKind::StopLossButton
+            ) {
                 return None;
             }
-            if hit.kind == aeris_charts_engine::TradingHitKind::OrderLine
-                && matches!(&hit.object, aeris_charts_engine::TradingObjectId::Order(id) if id.as_str() == draft_id)
-            {
-                return Some(draft_id.to_string());
+            if hit.kind == aeris_charts_engine::TradingHitKind::OrderLine {
+                return matches!(&hit.object, aeris_charts_engine::TradingObjectId::Order(id) if id.as_str() == draft_id)
+                    .then(|| draft_id.to_string());
             }
         }
         if x < 0.0 || x > self.engine.pane_w {

@@ -45,6 +45,7 @@ pub enum ReplayOrderRole {
 pub enum ReplayOrderType {
     Limit,
     Stop,
+    StagedLimit,
 }
 
 /// A working replay order.
@@ -88,6 +89,8 @@ pub enum ReplayEntry {
     Market,
     /// A buy ceiling or sell floor. A marketable limit fills at the newest close.
     Limit(FixedPoint),
+    /// A limit that waits for a trigger when placed on the crossing side of the close.
+    LimitOnTouch(FixedPoint),
     /// Rests at the price: a limit on the favorable side of the close, a stop on the other.
     /// A price at the close fills there at once.
     At(FixedPoint),
@@ -99,7 +102,7 @@ impl ReplayEntry {
         match self {
             Self::Market => close,
             Self::Limit(price) if marketable(side, ReplayOrderType::Limit, price, close) => close,
-            Self::Limit(price) | Self::At(price) => price,
+            Self::Limit(price) | Self::LimitOnTouch(price) | Self::At(price) => price,
         }
     }
 }
@@ -332,7 +335,9 @@ impl BarReplayTrading {
         let quantity = self.checked_quantity(request.quantity)?;
         let price = match request.entry {
             ReplayEntry::Market => bar.close,
-            ReplayEntry::Limit(price) | ReplayEntry::At(price) => self.checked_price(price)?,
+            ReplayEntry::Limit(price)
+            | ReplayEntry::LimitOnTouch(price)
+            | ReplayEntry::At(price) => self.checked_price(price)?,
         };
         let reference = request.entry.reference_price(request.side, bar.close);
         let protections = [
@@ -362,6 +367,13 @@ impl BarReplayTrading {
                     .then_some(ReplayOrderType::Limit)
             }
             ReplayEntry::At(_) => resting_type(request.side, price, bar.close),
+            ReplayEntry::LimitOnTouch(_) => Some(
+                if marketable(request.side, ReplayOrderType::Limit, price, bar.close) {
+                    ReplayOrderType::StagedLimit
+                } else {
+                    ReplayOrderType::Limit
+                },
+            ),
         };
         self.orders.push(ReplayOrder {
             id: entry_id,
@@ -537,6 +549,25 @@ impl BarReplayTrading {
                 bar.high,
                 bar.low,
             ) {
+                let touch = if order.order_type == ReplayOrderType::StagedLimit
+                    && !marketable(order.side, ReplayOrderType::Limit, order.price, touch)
+                {
+                    let index = self.order_index(order.id)?;
+                    self.orders[index].order_type = ReplayOrderType::Limit;
+                    let Some(limit_touch) = bar_touch(
+                        order.side,
+                        RestingKind::Limit,
+                        order.price,
+                        bar.open,
+                        bar.high,
+                        bar.low,
+                    ) else {
+                        continue;
+                    };
+                    limit_touch
+                } else {
+                    touch
+                };
                 self.execute(order.id, touch, bar.open_unix_nanos)?;
             }
         }
@@ -755,6 +786,7 @@ const fn marketable(
 ) -> bool {
     let (price, close) = (price.units(), close.units());
     match (side, order_type) {
+        (_, ReplayOrderType::StagedLimit) => false,
         (OrderSide::Buy, ReplayOrderType::Limit) | (OrderSide::Sell, ReplayOrderType::Stop) => {
             price >= close
         }
@@ -767,7 +799,7 @@ const fn marketable(
 const fn resting_kind(order_type: ReplayOrderType) -> RestingKind {
     match order_type {
         ReplayOrderType::Limit => RestingKind::Limit,
-        ReplayOrderType::Stop => RestingKind::Stop,
+        ReplayOrderType::Stop | ReplayOrderType::StagedLimit => RestingKind::Stop,
     }
 }
 
@@ -941,6 +973,33 @@ mod tests {
             assert_eq!(fill.order_id, crossing_id);
             assert_eq!(fill.price, price(500_000));
         }
+    }
+
+    #[test]
+    fn a_staged_limit_waits_for_the_trigger_and_never_fills_past_the_limit() {
+        let mut replay = session();
+        replay
+            .advance([bar(0, 500_000, 500_500, 499_500, 500_000)])
+            .expect("initial bar");
+        let id = replay
+            .place(request(
+                OrderSide::Buy,
+                ReplayEntry::LimitOnTouch(price(501_000)),
+            ))
+            .expect("stage limit");
+        assert_eq!(replay.orders()[0].order_type, ReplayOrderType::StagedLimit);
+        assert_eq!(replay.fills().count(), 0);
+        replay
+            .advance([bar(1, 502_000, 502_500, 501_500, 502_000)])
+            .expect("gap through");
+        assert_eq!(replay.orders()[0].order_type, ReplayOrderType::Limit);
+        assert_eq!(replay.fills().count(), 0);
+        replay
+            .advance([bar(2, 501_500, 502_000, 500_900, 501_250)])
+            .expect("return");
+        let fill = replay.fills().next().expect("limit reached");
+        assert_eq!(fill.order_id, id);
+        assert_eq!(fill.price, price(501_000));
     }
 
     #[test]

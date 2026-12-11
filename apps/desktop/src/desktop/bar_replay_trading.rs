@@ -88,6 +88,7 @@ pub(super) struct ReplayTicketOrder {
     pub(super) side: aeris_trading::OrderSide,
     pub(super) quantity: aeris_desktop::trading::OrderQuantity,
     pub(super) limit: bool,
+    pub(super) stage_on_cross: bool,
     /// The ticket's own stop and target from the entry, or from the close for a market order;
     /// a selected order template replaces it.
     pub(super) bracket: Option<super::order_ticket::TicketBracketDistances>,
@@ -323,6 +324,7 @@ impl WorkspaceSurface {
             side,
             quantity,
             limit: false,
+            stage_on_cross: false,
             bracket: None,
         };
         self.place_bar_replay_ticket_order(order, |_| Ok(None), cx);
@@ -364,6 +366,9 @@ impl WorkspaceSurface {
         })
         .map_err(ReplayTradingRefusal::Ticket)?;
         let entry = match entry_units {
+            Some(units) if order.limit && order.stage_on_cross => {
+                ReplayEntry::LimitOnTouch(replay_price(Some(units), price_scale)?)
+            }
             Some(units) if order.limit => {
                 ReplayEntry::Limit(replay_price(Some(units), price_scale)?)
             }
@@ -619,6 +624,7 @@ fn replay_chart_order(
         kind: match order.order_type {
             ReplayOrderType::Limit => ChartOrderKind::Limit,
             ReplayOrderType::Stop => ChartOrderKind::Stop,
+            ReplayOrderType::StagedLimit => ChartOrderKind::StopLimit,
         },
         role: match order.role {
             ReplayOrderRole::Entry => ChartOrderRole::Working,
@@ -627,7 +633,7 @@ fn replay_chart_order(
         },
         status: ChartOrderStatus::Working,
         price,
-        stop_price: (order.order_type == ReplayOrderType::Stop).then_some(price),
+        stop_price: (order.order_type != ReplayOrderType::Limit).then_some(price),
         trailing_trigger_price: None,
         break_even_trigger_price: None,
         quantity: chart_quantity(order.quantity)?,

@@ -193,6 +193,7 @@ pub(crate) fn validate_owner_trigger_side(
 
 /// Turns a chart's price-relative instruction into one durable, executable order kind.
 /// An unresolved `RestingAt` never reaches the book, venue request or SQLite.
+/// Matching stop and limit prices request a stop-limit on the trigger side.
 pub(crate) fn resolve_resting_at(
     mut command: PlaceOrder,
     bid: FixedPoint,
@@ -202,7 +203,7 @@ pub(crate) fn resolve_resting_at(
         return Ok(command);
     }
     let price = command.limit_price.ok_or(RejectReason::OffGrid)?;
-    if price.units() <= 0 || command.stop_price.is_some() {
+    if price.units() <= 0 || command.stop_price.is_some_and(|trigger| trigger != price) {
         return Err(RejectReason::OffGrid);
     }
     let touch = match command.side {
@@ -211,16 +212,17 @@ pub(crate) fn resolve_resting_at(
     }
     .exact_rescale(price.scale())
     .map_err(|_| RejectReason::ScaleMismatch)?;
+    let limit_on_trigger = command.stop_price.is_some();
     let beyond = match command.side {
         OrderSide::Buy => price.units() > touch.units(),
         OrderSide::Sell => price.units() < touch.units(),
+    } || (limit_on_trigger && price == touch);
+    command.order_type = match (beyond, limit_on_trigger) {
+        (true, true) => OrderType::StopLimit,
+        (true, false) => OrderType::Stop,
+        (false, _) => OrderType::Limit,
     };
-    command.order_type = if beyond {
-        OrderType::Stop
-    } else {
-        OrderType::Limit
-    };
-    command.limit_price = (!beyond).then_some(price);
+    command.limit_price = (!beyond || limit_on_trigger).then_some(price);
     command.stop_price = beyond.then_some(price);
     Ok(command)
 }

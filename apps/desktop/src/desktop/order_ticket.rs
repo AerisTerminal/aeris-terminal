@@ -23,6 +23,8 @@ const MAXIMUM_TICKS: u32 = 999;
 const STOP_OFFSET_REQUIRED: Text = panels::TICKET_STOP_OFFSET_REQUIRED;
 /// Synthetic chart order identifier for the order ticket's unconfirmed Limit draft line.
 pub(super) const TICKET_LIMIT_DRAFT_ORDER_ID: &str = "ticket-draft:limit";
+const TICKET_LIMIT_DRAFT_STOP_ID: &str = "ticket-draft:stop";
+const TICKET_LIMIT_DRAFT_TARGET_ID: &str = "ticket-draft:target";
 
 /// The ticket's resting-order offset and bracket. Its offset, stop and target share one
 /// [`DistanceUnit`]: whole ticks, or hundredths of a percent of the price they are measured
@@ -354,6 +356,7 @@ pub(super) struct OrderTicketControls {
     /// Formatted price text queued from a chart drag (where no `Window` is available) and
     /// flushed into `price_inputs` at the start of the next frame.
     pending_price_sync: [Option<String>; 2],
+    pending_bracket_sync: bool,
     /// Whether the user has explicitly dragged, typed, or stepped the Limit price.
     limit_price_user_placed: bool,
     prices: TicketPrices,
@@ -377,6 +380,7 @@ impl OrderTicketControls {
             invalid: [false; 3],
             price_inputs,
             pending_price_sync: [None, None],
+            pending_bracket_sync: false,
             limit_price_user_placed: false,
             prices: TicketPrices::default(),
             open_menu: None,
@@ -457,6 +461,7 @@ impl WorkspaceSurface {
             Some(ticks) => {
                 number.set(&mut self.trading_pnl.order_entry.ticket, ticks);
                 self.order_ticket.invalid[number.index()] = false;
+                self.sync_chart_limit_draft(cx);
             }
             // An emptied field is mid-edit, not an error yet.
             None => self.order_ticket.invalid[number.index()] = !text.trim().is_empty(),
@@ -579,6 +584,10 @@ impl WorkspaceSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if std::mem::take(&mut self.order_ticket.pending_bracket_sync) {
+            self.show_ticket_number(TicketNumber::Stop, window, cx);
+            self.show_ticket_number(TicketNumber::Target, window, cx);
+        }
         for field in TicketPriceField::ALL {
             let Some(text) = self.order_ticket.pending_price_sync[field.index()].take() else {
                 continue;
@@ -726,6 +735,7 @@ impl WorkspaceSurface {
         self.order_ticket.pending_price_sync[TicketPriceField::Limit.index()] =
             Some(market_price_text(units, u32::from(scale)));
         self.order_ticket.limit_price_user_placed = true;
+        self.sync_chart_limit_draft(cx);
         cx.notify();
         true
     }
@@ -943,6 +953,7 @@ impl WorkspaceSurface {
             &product,
             frame.as_deref(),
             aeris_desktop::trading::TicketOrder {
+                stage_on_cross: ticks_diff.is_none(),
                 side,
                 order_type: action.order_type(),
                 account_key: account,
@@ -1017,43 +1028,135 @@ impl WorkspaceSurface {
         build_ticket_limit_draft_order(price_units, market.scale, settings.limit_side, quantity)
     }
 
-    /// Applies a drag (`ModifyOrder`) or remove (`CancelOrder`) gesture on the chart's Limit
-    /// draft line directly to the order ticket.
+    pub(super) fn ticket_limit_draft_protection(
+        &self,
+        entry: &ChartWorkingOrder,
+        cx: &App,
+    ) -> Option<[ChartWorkingOrder; 2]> {
+        if self.order_template_choice(cx) != OrderTemplateChoice::None {
+            return None;
+        }
+        let settings = self.trading_pnl.order_entry.ticket;
+        let market = self.current_ticket_market(cx)?;
+        let tick = market.touch.tick.filter(|tick| *tick > 0)?;
+        let reference = chart_price_fixed_point(entry.price, u32::from(market.scale))?.units();
+        let bracket = settings
+            .bracket()?
+            .ticks(Some(reference), Some(tick))
+            .ok()?;
+        let direction = i64::from(settings.limit_side.sign());
+        let leg = |id, role, kind, ticks, sign| {
+            let distance = tick.checked_mul(i64::from(ticks))?.checked_mul(sign)?;
+            let price = chart_decimal(reference.checked_add(distance)?, market.scale)?;
+            if price <= 0.0 {
+                return None;
+            }
+            Some(ChartWorkingOrder {
+                id: ChartOrderId::new(id).ok()?,
+                side: chart_order_side(match settings.limit_side {
+                    aeris_trading::OrderSide::Buy => aeris_trading::OrderSide::Sell,
+                    aeris_trading::OrderSide::Sell => aeris_trading::OrderSide::Buy,
+                }),
+                kind,
+                role,
+                price,
+                stop_price: (kind == ChartOrderKind::Stop).then_some(price),
+                parent_order_id: Some(entry.id.clone()),
+                ..entry.clone()
+            })
+        };
+        Some([
+            leg(
+                TICKET_LIMIT_DRAFT_STOP_ID,
+                ChartOrderRole::StopLoss,
+                ChartOrderKind::Stop,
+                bracket.stop_ticks,
+                -direction,
+            )?,
+            leg(
+                TICKET_LIMIT_DRAFT_TARGET_ID,
+                ChartOrderRole::TakeProfit,
+                ChartOrderKind::Limit,
+                bracket.target_ticks,
+                direction,
+            )?,
+        ])
+    }
+
+    fn set_ticket_draft_protection(
+        &mut self,
+        number: TicketNumber,
+        price: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Option<()> {
+        if self.order_template_choice(cx) != OrderTemplateChoice::None {
+            return None;
+        }
+        let market = self.current_ticket_market(cx)?;
+        let tick = market.touch.tick.filter(|tick| *tick > 0)?;
+        let entry = self.ticket_limit_draft_order(cx)?;
+        let reference = chart_price_fixed_point(entry.price, u32::from(market.scale))?.units();
+        let level = snapped_chart_price_units(price?, u32::from(market.scale), Some(tick))?;
+        let settings = &mut self.trading_pnl.order_entry.ticket;
+        let direction = i64::from(settings.limit_side.sign());
+        let signed = level.checked_sub(reference)?.checked_mul(direction)?;
+        let distance = if number == TicketNumber::Stop {
+            signed.checked_neg()?
+        } else {
+            signed
+        };
+        let value = match settings.distance_unit {
+            DistanceUnit::Ticks if distance % tick == 0 => u32::try_from(distance / tick).ok()?,
+            DistanceUnit::Ticks => return None,
+            DistanceUnit::Percent => u32::try_from(
+                (i128::from(distance) * 10_000 + i128::from(reference) / 2) / i128::from(reference),
+            )
+            .ok()?,
+        };
+        let maximum = match settings.distance_unit {
+            DistanceUnit::Ticks => MAXIMUM_TICKS,
+            DistanceUnit::Percent => settings.distance_unit.maximum(),
+        };
+        if !(number.minimum()..=maximum).contains(&value) {
+            return None;
+        }
+        number.set(settings, value);
+        settings.bracket_enabled = true;
+        self.order_ticket.pending_bracket_sync = true;
+        Some(())
+    }
+
+    /// Applies chart edits to the ticket's draft and its protection settings.
     pub(super) fn handle_ticket_limit_draft_intent(
         &mut self,
         chart: &Entity<AerisChartView>,
         intent: &ChartTradingIntent,
         cx: &mut Context<Self>,
     ) {
+        let leg = match intent.order_id.as_ref().map(ChartOrderId::as_str) {
+            Some(TICKET_LIMIT_DRAFT_STOP_ID) => Some(TicketNumber::Stop),
+            Some(TICKET_LIMIT_DRAFT_TARGET_ID) => Some(TicketNumber::Target),
+            _ => None,
+        };
         let accepted = match intent.action {
-            ChartTradingIntentAction::ModifyOrder => self
-                .product
-                .as_ref()
-                .and_then(|product| {
-                    let scale = u8::try_from(product.price_scale).ok()?;
-                    let price = intent.price?;
-                    let units = snapped_chart_price_units(
-                        price,
-                        product.price_scale,
-                        product.price_increment,
-                    )?;
-                    Some((product.instrument_id.clone(), scale, units))
-                })
-                .is_some_and(|(instrument, scale, units)| {
-                    self.order_ticket.prices.adopt(&instrument, scale);
-                    self.order_ticket.prices.entries[TicketPriceField::Limit.index()] =
-                        TicketPriceEntry::Typed(Some(units));
-                    self.order_ticket.pending_price_sync[TicketPriceField::Limit.index()] =
-                        Some(market_price_text(units, u32::from(scale)));
-                    self.order_ticket.limit_price_user_placed = true;
-                    true
-                }),
+            ChartTradingIntentAction::CreateStopLoss => self
+                .set_ticket_draft_protection(TicketNumber::Stop, intent.price, cx)
+                .is_some(),
+            ChartTradingIntentAction::CreateTakeProfit => self
+                .set_ticket_draft_protection(TicketNumber::Target, intent.price, cx)
+                .is_some(),
+            ChartTradingIntentAction::ModifyOrder if let Some(number) = leg => self
+                .set_ticket_draft_protection(number, intent.price, cx)
+                .is_some(),
+            ChartTradingIntentAction::CancelOrder if leg.is_some() => {
+                self.trading_pnl.order_entry.ticket.bracket_enabled = false;
+                true
+            }
+            ChartTradingIntentAction::ModifyOrder => intent.price.is_some_and(|price| {
+                self.apply_chart_limit_draft_price(TICKET_LIMIT_DRAFT_ORDER_ID, price, cx)
+            }),
             ChartTradingIntentAction::CancelOrder => {
-                self.trading_pnl.order_entry.ticket.order_type = TicketAction::Market;
-                self.order_ticket.prices.entries[TicketPriceField::Limit.index()] =
-                    TicketPriceEntry::Market;
-                self.order_ticket.pending_price_sync[TicketPriceField::Limit.index()] = None;
-                self.order_ticket.limit_price_user_placed = false;
+                self.dismiss_ticket_limit_draft(cx);
                 true
             }
             _ => false,
@@ -1081,6 +1184,7 @@ impl WorkspaceSurface {
             side,
             quantity,
             limit: settings.order_type == TicketAction::Limit,
+            stage_on_cross: settings.ticks_diff().is_none(),
             bracket: settings.bracket(),
         };
         self.place_bar_replay_ticket_order(
@@ -1101,6 +1205,7 @@ impl WorkspaceSurface {
 
     fn update_ticket(&mut self, change: impl FnOnce(&mut TicketSettings), cx: &mut Context<Self>) {
         change(&mut self.trading_pnl.order_entry.ticket);
+        self.sync_chart_limit_draft(cx);
         cx.notify();
     }
 
@@ -2144,10 +2249,12 @@ fn ticket_market(state: &TradingOrderControlsState<'_>) -> Option<TicketMarket> 
 
 /// Whether `intent` targets the order ticket's synthetic Limit draft line on the chart.
 pub(super) fn is_ticket_limit_draft_intent(intent: &ChartTradingIntent) -> bool {
-    intent
-        .order_id
-        .as_ref()
-        .is_some_and(|id| id.as_str() == TICKET_LIMIT_DRAFT_ORDER_ID)
+    intent.order_id.as_ref().is_some_and(|id| {
+        matches!(
+            id.as_str(),
+            TICKET_LIMIT_DRAFT_ORDER_ID | TICKET_LIMIT_DRAFT_STOP_ID | TICKET_LIMIT_DRAFT_TARGET_ID
+        )
+    })
 }
 
 /// How many ticks away from the touch a fresh Limit draft line starts at minimum.

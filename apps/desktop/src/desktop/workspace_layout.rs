@@ -1033,6 +1033,12 @@ pub(super) fn apply_trading_snapshot(
                 ..ChartTradingSnapshot::default()
             }
         });
+        target.orders.extend(
+            state
+                .ticket_limit_draft_protection(&draft, state_cx)
+                .into_iter()
+                .flatten(),
+        );
         target.orders.push(draft);
     }
     let host_overlay =

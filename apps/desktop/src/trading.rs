@@ -1200,6 +1200,7 @@ pub enum TicketProtection {
 pub struct TicketOrder {
     pub side: aeris_trading::OrderSide,
     pub order_type: aeris_trading::OrderType,
+    pub stage_on_cross: bool,
     pub account_key: Option<String>,
     pub quantity: OrderQuantity,
     pub price_units: Option<i64>,
@@ -1263,6 +1264,11 @@ pub fn dispatch_ticket_order(
             return;
         };
         (entry.limit_price, entry.stop_price) = price_fields(order.order_type, price);
+        if order.stage_on_cross && order.order_type == aeris_trading::OrderType::Limit {
+            // The owner resolves the price against its own quote.
+            entry.order_type = aeris_trading::OrderType::RestingAt;
+            entry.stop_price = Some(price);
+        }
         if let Some(limit_units) = order
             .limit_units
             .filter(|_| order.order_type == aeris_trading::OrderType::StopLimit)
