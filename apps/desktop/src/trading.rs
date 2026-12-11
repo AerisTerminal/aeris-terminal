@@ -485,6 +485,7 @@ impl TradingFeedback {
             let unseen = notices
                 .iter()
                 .filter(|notice| notice.sequence > state.venue_notice_seen)
+                .filter(|notice| !matches!(notice.kind, VenueNoticeKind::OrderEntryLoginFailed { .. }))
                 .map(|notice| venue_notice_text(&notice.kind))
                 .collect::<Vec<_>>()
                 .join(" · ");
@@ -814,6 +815,7 @@ pub fn venue_notice_text(kind: &VenueNoticeKind) -> String {
             .join(", ")
     };
     match kind {
+        VenueNoticeKind::OrderEntryLoginFailed { reason } => reason.clone(),
         VenueNoticeKind::PositionUnaccounted {
             instrument_id,
             cause,
@@ -1892,7 +1894,7 @@ mod tests {
         let instrument = InstrumentId::try_new("ESZ6").expect("instrument");
         let notice = |sequence: u64, kind: VenueNoticeKind| aeris_trading_runtime::VenueNotice {
             sequence,
-            account_id: aeris_trading::TradingAccountId::try_new("broker-demo-1").expect("id"),
+            account_id: Some(aeris_trading::TradingAccountId::try_new("broker-demo-1").expect("id")),
             observed_unix_nanos: 1,
             kind,
         };

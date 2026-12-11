@@ -298,7 +298,8 @@ agreement_rechecking = Comprobando
 
 # Broker plant status & entitlement
 connecting_status = Conectando…
-order_plant_offline_badge = Planta de órdenes desconectada
+search_connection_options = Buscar
+no_connection_options = No hay opciones que coincidan
 order_plant_connected = Planta de órdenes conectada
 order_plant_offline = Planta de órdenes desconectada
 order_plant_connecting = Conectando a la planta de órdenes del bróker…

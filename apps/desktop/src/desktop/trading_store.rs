@@ -20,6 +20,7 @@ const MAXIMUM_ANNOUNCED_TRADING_IDS: usize = 2_048;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TradingAnnouncement {
+    OrderEntryLoginFailed(String),
     Fill(Fill),
     Order {
         event: OrderEvent,
@@ -502,6 +503,20 @@ impl TradingStore {
 
     fn collect_announcements(&mut self, next: &WorkingSet) {
         self.announcements.clear();
+        let last_venue_sequence = self
+            .current
+            .as_ref()
+            .and_then(|current| current.venue_notices.last())
+            .map_or(0, |notice| notice.sequence);
+        for notice in &next.venue_notices {
+            if notice.sequence > last_venue_sequence
+                && let aeris_trading_runtime::VenueNoticeKind::OrderEntryLoginFailed { reason } =
+                    &notice.kind
+            {
+                self.announcements
+                    .push(TradingAnnouncement::OrderEntryLoginFailed(reason.clone()));
+            }
+        }
         let had_current = self.current.is_some();
         for fill in &next.fills {
             let id = format!("fill:{}", fill.id.as_str());
@@ -907,6 +922,32 @@ mod tests {
         assert!(store.slot.lock().expect("slot").offer(update(5, false)));
         store.drain().expect("empty next revision");
         assert_eq!(store.pane_view(&account, &instrument).orders().count(), 0);
+    }
+
+    #[test]
+    fn order_entry_failure_is_announced_once_from_the_venue_notice() {
+        let mut store = TradingStore::default();
+        let mut initial = update(2, false);
+        initial.event.working_set.broker_venue_status =
+            aeris_trading::venue::BrokerVenueStatus::Offline { reason: "P&L offline".into() };
+        store.apply_test_publication(initial);
+        assert!(store.take_announcements().is_empty());
+
+        let reason = "order plant permission denied".to_string();
+        let mut failed = update(3, false);
+        failed.event.working_set.venue_notices.push(aeris_trading_runtime::VenueNotice {
+            sequence: 1,
+            account_id: None,
+            observed_unix_nanos: 1,
+            kind: aeris_trading_runtime::VenueNoticeKind::OrderEntryLoginFailed {
+                reason: reason.clone(),
+            },
+        });
+        store.apply_test_publication(failed.clone());
+        assert_eq!(store.take_announcements(), [TradingAnnouncement::OrderEntryLoginFailed(reason)]);
+        failed.event.working_set.revision += 1;
+        store.apply_test_publication(failed);
+        assert!(store.take_announcements().is_empty());
     }
 
     #[test]

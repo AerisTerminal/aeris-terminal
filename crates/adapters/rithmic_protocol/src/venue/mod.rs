@@ -15,7 +15,7 @@ mod translate;
 
 use crate::{
     RITHMIC_APPLICATION_NAME, RITHMIC_LOGIN_VAULT_KEY, RITHMIC_VAULT_SERVICE, RithmicApplication,
-    RithmicCredentialBytes, RithmicLoginRevision,
+    RetryDisposition, RithmicCredentialBytes, RithmicLoginRevision,
 };
 use aeris_observability::diagnostic;
 use aeris_platform_runtime::{CredentialVault, NativeCredentialVault};
@@ -119,6 +119,7 @@ pub fn run(mut link: BrokerVenueLink, shutdown: &Arc<AtomicBool>, login: &Rithmi
     let clock = VenueClock::SYSTEM;
     let mut backoff = ReconnectBackoff::new(clock, BACKOFF_SEED);
     let mut reported_idle: Option<String> = None;
+    let mut reported_order_failure = None;
     while !shutdown.load(Ordering::Acquire) {
         let revision = login.current();
         let login_changed = || login.current() != revision;
@@ -152,6 +153,34 @@ pub fn run(mut link: BrokerVenueLink, shutdown: &Arc<AtomicBool>, login: &Rithmi
                 backoff.reset();
                 wait(shutdown, clock, Some(MINIMUM_REPLACEMENT_DELAY), &|| false);
             }
+            SessionEnd::OrderLoginFailed { reason, retry } => {
+                if login_changed() {
+                    continue;
+                }
+                if reported_order_failure != Some(revision)
+                    && report_update(
+                        &link,
+                        clock,
+                        VenueUpdate::OrderEntryLoginFailed {
+                            reason: reason.clone(),
+                        },
+                    )
+                {
+                    reported_order_failure = Some(revision);
+                }
+                report_status(&link, clock, BrokerVenueStatus::Offline { reason });
+                let delay = match retry {
+                    RetryDisposition::Transient => {
+                        backoff.healthy_for(started, clock);
+                        Some(backoff.transient_delay().max(MINIMUM_REPLACEMENT_DELAY))
+                    }
+                    RetryDisposition::Terminal => {
+                        backoff.reset();
+                        None
+                    }
+                };
+                wait(shutdown, clock, delay, &login_changed);
+            }
             SessionEnd::Lost(reason) => {
                 reported_idle = None;
                 diagnostic!("Aeris broker venue lost its Rithmic session: {reason}");
@@ -165,15 +194,21 @@ pub fn run(mut link: BrokerVenueLink, shutdown: &Arc<AtomicBool>, login: &Rithmi
 }
 
 pub(super) fn report_status(link: &BrokerVenueLink, clock: VenueClock, status: BrokerVenueStatus) {
+    report_update(link, clock, VenueUpdate::SessionStatus(status));
+}
+
+fn report_update(link: &BrokerVenueLink, clock: VenueClock, update: VenueUpdate) -> bool {
     let observed_unix_nanos = clock.wall_nanos().unwrap_or(0);
     if let Err(error) = (link.events)(VenueEvent {
         session_generation: 0,
         broker_account: String::new(),
-        update: VenueUpdate::SessionStatus(status),
+        update,
         observed_unix_nanos,
     }) {
-        diagnostic!("Aeris broker venue could not report status: {error}");
+        diagnostic!("Aeris broker venue could not report an update: {error}");
+        return false;
     }
+    true
 }
 
 /// Sleeps until shutdown, `until_changed` or the optional limit, whichever comes first.

@@ -285,7 +285,8 @@ agreement_rechecking = 確認中
 
 # Broker plant status & entitlement
 connecting_status = 接続中…
-order_plant_offline_badge = 注文プラントオフライン
+search_connection_options = 検索
+no_connection_options = 一致する項目がありません
 order_plant_connected = 注文プラント接続済み
 order_plant_offline = 注文プラントオフライン
 order_plant_connecting = ブローカー注文プラントに接続中…

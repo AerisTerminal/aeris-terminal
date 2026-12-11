@@ -64,6 +64,10 @@ pub(super) enum SessionEnd {
     /// The saved login cannot be routed; wait for the user to change it.
     Idle(String),
     LoginChanged,
+    OrderLoginFailed {
+        reason: String,
+        retry: RetryDisposition,
+    },
     /// The connection failed; reconnect after the backoff.
     Lost(String),
 }
@@ -339,7 +343,13 @@ fn open(
         RithmicSessionLimits::default(),
         Some(Arc::clone(shutdown)),
     )
-    .map_err(|error| login_failed("order", error))?;
+    .map_err(|error| match login_failed("order", error) {
+        SessionEnd::Lost(reason) | SessionEnd::Idle(reason) => SessionEnd::OrderLoginFailed {
+            reason,
+            retry: error.retry_disposition(),
+        },
+        end => end,
+    })?;
     let metadata = orders.login_metadata();
     let system_name = metadata.system_name.clone();
     let environment = translate::environment(metadata.gateway, &system_name);

@@ -1329,7 +1329,6 @@ const TEST_LOGIN_SCHEMA: descriptors::LoginSchema = descriptors::LoginSchema {
     discover_servers: true,
     default_system: None,
     helper_hint: None,
-    order_routing_notice: None,
 };
 
 #[cfg(test)]

@@ -180,7 +180,7 @@ pub(super) fn accounts_panel_content(
 ) -> impl IntoElement {
     let tab = app_state.chrome.accounts_tab();
     let groups = match tab {
-        AccountsTab::Connections => connections_groups(connections, working_set, theme),
+        AccountsTab::Connections => connections_groups(connections, theme, cx),
         AccountsTab::TradingAccounts => {
             trading_account_groups(app_state, app, connections, working_set, theme)
         }
@@ -347,8 +347,8 @@ fn panel_sidebar(
 
 fn connections_groups(
     connections: ConnectionsView<'_>,
-    working_set: Option<&aeris_trading_runtime::WorkingSet>,
     theme: &AerisTheme,
+    cx: &App,
 ) -> Vec<AnyElement> {
     let mut groups = Vec::new();
     let mut public_providers = Vec::new();
@@ -362,10 +362,10 @@ fn connections_groups(
             aeris_market_runtime::ConnectMethod::VaultCredentials { .. } => {
                 groups.push(credential_group(
                     connections,
-                    working_set,
                     provider,
                     index,
                     theme,
+                    cx,
                 ));
             }
             aeris_market_runtime::ConnectMethod::Public => {
@@ -471,10 +471,10 @@ fn credential_feed_level_pill(
 /// its status while the form is open.
 fn credential_group(
     connections: ConnectionsView<'_>,
-    working_set: Option<&aeris_trading_runtime::WorkingSet>,
     provider: ProviderId,
     index: usize,
     theme: &AerisTheme,
+    cx: &App,
 ) -> AnyElement {
     let colors = theme.colors;
     let descriptor = provider.descriptor().expect("published provider");
@@ -486,9 +486,6 @@ fn credential_group(
     let detected_feed_level = connected
         .then(|| connections.market.provider_detected_feed_level(provider.id()))
         .flatten();
-    let broker_status = presentation
-        .and_then(|presentation| presentation.broker_venue_id)
-        .and_then(|_| working_set.map(|set| &set.broker_venue_status));
     // A different login is a disconnect followed by a new connection, so a connected row
     // offers only Disconnect.
     let agreements_action = (!form_open && connected).then(|| {
@@ -507,7 +504,7 @@ fn credential_group(
     let action = (!form_open).then(|| {
         if connected {
             Button::new(("accounts_provider_disconnect", index), theme)
-                .variant(ButtonVariant::Secondary)
+                .variant(ButtonVariant::Danger)
                 .label(tr!(trading::DISCONNECT))
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(Box::new(DisconnectProvider(provider)), cx);
@@ -541,16 +538,6 @@ fn credential_group(
             theme,
         )
     };
-    let broker_plant_pill = connected.then_some(broker_status).flatten().and_then(|s| match s {
-        aeris_trading::venue::BrokerVenueStatus::Offline { .. } => Some(pill(
-            tr!(trading::ORDER_PLANT_OFFLINE_BADGE),
-            colors.warning_subtle,
-            colors.text_warning,
-            None,
-            theme,
-        )),
-        _ => None,
-    });
     let mut rows = vec![described_setting_row(
         descriptor.display_name,
         [SharedString::from(view.detail())],
@@ -558,7 +545,6 @@ fn credential_group(
             credential_feed_level_pill(connected, detected_feed_level, theme)
                 .into_iter()
                 .chain(std::iter::once(status))
-                .chain(broker_plant_pill)
                 .chain(agreements_action)
                 .chain(action),
         ),
@@ -576,46 +562,13 @@ fn credential_group(
             .child(message.clone())
             .into_any_element()
     }));
-    if connected
-        && !view.failed
-        && let Some(aeris_trading::venue::BrokerVenueStatus::Offline { reason }) = broker_status
-    {
-        rows.push(
-            div()
-                .pb_2()
-                .text_xs()
-                .text_color(gpui_color(colors.text_warning))
-                .child(reason.clone())
-                .into_any_element(),
-        );
-    }
-    if connected
-        && let aeris_market_runtime::ConnectMethod::VaultCredentials { schema } =
-            descriptor.connect
-        && let Some(notice) = schema.order_routing_notice
-    {
-        rows.push(
-            div()
-                .mb_2()
-                .px_3()
-                .py_2()
-                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-                .border(platform_border_width(theme))
-                .border_color(gpui_color(colors.text_warning))
-                .bg(gpui_color(colors.warning_subtle))
-                .text_xs()
-                .line_height(px(16.0))
-                .text_color(gpui_color(colors.text_warning))
-                .child(notice)
-                .into_any_element(),
-        );
-    }
     rows.extend(provider_login::provider_login_form(
         connections.terminal,
         connections.provider_login,
         provider,
         &view,
         theme,
+        cx,
     ));
     let attribution = presentation.and_then(|presentation| presentation.attribution);
     let marks = assets::AttributionMark::for_provider_logo_key(descriptor.logo_key);
@@ -802,8 +755,7 @@ fn practice_accounts(
 /// Broker accounts registered by the trading owner, demo and live alike.
 /// Only accounts reachable on the currently active broker connection are listed
 /// for trading so historical accounts from previous logins never appear as active
-/// ghost rows; if a credentialed broker login is saved while the order plant is
-/// connecting or offline, that real plant status is shown instead.
+/// ghost rows; while a saved broker login connects, the progress row fills their place.
 fn broker_accounts(
     app_state: &WorkspaceSurface,
     app: &Entity<WorkspaceSurface>,
@@ -853,20 +805,6 @@ fn broker_accounts(
                 });
         if has_saved_broker_login {
             match &set.broker_venue_status {
-                aeris_trading::venue::BrokerVenueStatus::Offline { reason } => {
-                    rows.push(described_setting_row(
-                        tr!(trading::ORDER_PLANT_OFFLINE),
-                        [SharedString::from(reason.clone())],
-                        pill(
-                            tr!(trading::ORDER_PLANT_OFFLINE_BADGE),
-                            theme.colors.warning_subtle,
-                            theme.colors.text_warning,
-                            None,
-                            theme,
-                        ),
-                        theme,
-                    ));
-                }
                 aeris_trading::venue::BrokerVenueStatus::Connecting => {
                     rows.push(described_setting_row(
                         tr!(trading::ORDER_PLANT_CONNECTING),

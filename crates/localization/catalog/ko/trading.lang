@@ -285,7 +285,8 @@ agreement_rechecking = 확인 중
 
 # Broker plant status & entitlement
 connecting_status = 연결 중…
-order_plant_offline_badge = 주문 플랜트 오프라인
+search_connection_options = 검색
+no_connection_options = 일치하는 옵션이 없습니다
 order_plant_connected = 주문 플랜트 연결됨
 order_plant_offline = 주문 플랜트 오프라인
 order_plant_connecting = 브로커 주문 플랜트에 연결 중…

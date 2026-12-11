@@ -54,9 +54,6 @@ pub const LOGIN_SCHEMA: LoginSchema = LoginSchema {
     helper_hint: Some(
         "Tip: Most futures prop firms (Bulenox, Apex, etc.) use Rithmic Paper Trading with Chicago (core)—not a firm-specific system name. First-time logins must accept Rithmic & CME agreements first.",
     ),
-    order_routing_notice: Some(
-        "Market data only: live order routing for Rithmic is currently unavailable while we finalize server support.",
-    ),
 };
 
 /// One Rithmic server (R | Protocol connect point) a login can sign in through.

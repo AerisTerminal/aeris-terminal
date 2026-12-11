@@ -284,7 +284,8 @@ agreement_rechecking = 正在检查
 
 # Broker plant status & entitlement
 connecting_status = 连接中…
-order_plant_offline_badge = 订单节点离线
+search_connection_options = 搜索
+no_connection_options = 没有匹配的选项
 order_plant_connected = 订单节点已连接
 order_plant_offline = 订单节点离线
 order_plant_connecting = 正在连接经纪商订单节点…

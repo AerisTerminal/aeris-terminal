@@ -684,6 +684,11 @@ impl TradingCore {
     }
 
     pub(crate) fn apply_venue_event(&mut self, event: &VenueEvent) -> Result<(), String> {
+        if let VenueUpdate::OrderEntryLoginFailed { reason } = &event.update {
+            self.notify_order_entry_login_failure(reason.clone());
+            self.mark_working_set_dirty();
+            return Ok(());
+        }
         if let VenueUpdate::SessionStatus(status) = &event.update {
             let disconnecting = matches!(
                 status,
@@ -793,7 +798,7 @@ impl TradingCore {
                 }
                 Ok(())
             }
-            VenueUpdate::SessionStatus(_) => Ok(()),
+            VenueUpdate::SessionStatus(_) | VenueUpdate::OrderEntryLoginFailed { .. } => Ok(()),
             VenueUpdate::Snapshot(snapshot) => {
                 self.apply_snapshot(&account_id, snapshot)?;
                 self.complete_flat_reverses(&account_id)

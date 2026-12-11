@@ -25,6 +25,7 @@ const RECONCILING: &str =
 /// `Display` is the English notice the diagnostics log records.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VenueNoticeKind {
+    OrderEntryLoginFailed { reason: String },
     /// A deal or position the owner could not account; new orders are blocked until a
     /// reconcile accounts it.
     PositionUnaccounted {
@@ -91,6 +92,7 @@ impl ReverseCancelCause {
 impl fmt::Display for VenueNoticeKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::OrderEntryLoginFailed { reason } => formatter.write_str(reason),
             Self::PositionUnaccounted {
                 instrument_id,
                 cause,
@@ -243,6 +245,14 @@ impl TradingCore {
 
     /// Records one venue outcome the user must see.
     pub(crate) fn notify_venue(&mut self, account_id: &TradingAccountId, kind: VenueNoticeKind) {
+        self.push_venue_notice(Some(account_id.clone()), kind);
+    }
+
+    pub(crate) fn notify_order_entry_login_failure(&mut self, reason: String) {
+        self.push_venue_notice(None, VenueNoticeKind::OrderEntryLoginFailed { reason });
+    }
+
+    fn push_venue_notice(&mut self, account_id: Option<TradingAccountId>, kind: VenueNoticeKind) {
         aeris_observability::diagnostic!("broker venue notice: {kind}");
         self.broker_sync.next_notice = self.broker_sync.next_notice.saturating_add(1);
         if self.broker_sync.notices.len() == VENUE_NOTICE_LIMIT {
@@ -250,7 +260,7 @@ impl TradingCore {
         }
         self.broker_sync.notices.push_back(VenueNotice {
             sequence: self.broker_sync.next_notice,
-            account_id: account_id.clone(),
+            account_id,
             observed_unix_nanos: self.command_now,
             kind,
         });

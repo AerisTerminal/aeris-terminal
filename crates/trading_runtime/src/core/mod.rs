@@ -507,7 +507,8 @@ pub enum RecoveryNoticeKind {
 pub struct VenueNotice {
     /// Increases by one per notice within this process, so a client shows each once.
     pub sequence: u64,
-    pub account_id: TradingAccountId,
+    /// Relay login failures occur before the broker supplies an account.
+    pub account_id: Option<TradingAccountId>,
     pub observed_unix_nanos: i64,
     pub kind: VenueNoticeKind,
 }

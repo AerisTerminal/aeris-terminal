@@ -118,6 +118,8 @@ struct ProviderLoginForm {
     systems: Systems,
     system: Option<String>,
     dropdown: Option<LoginDropdown>,
+    search: Entity<InputState>,
+    search_scroll: ScrollHandle,
     inputs: Vec<(&'static str, Entity<InputState>)>,
     message: Option<String>,
 }
@@ -261,6 +263,16 @@ impl TerminalApp {
         if let Some((_, first)) = inputs.first() {
             first.update(cx, |input, input_cx| input.focus(window, input_cx));
         }
+        let search = cx.new(|input_cx| {
+            InputState::new(window, input_cx).placeholder(tr!(trading::SEARCH_CONNECTION_OPTIONS))
+        });
+        cx.observe(&search, |terminal, _, cx| {
+            if let Some(form) = &terminal.provider_login.form {
+                form.search_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            }
+        })
+        .detach();
         self.provider_login.form = Some(ProviderLoginForm {
             provider,
             servers,
@@ -268,6 +280,8 @@ impl TerminalApp {
             systems: Systems::Discovering,
             system: initial_system,
             dropdown: None,
+            search,
+            search_scroll: ScrollHandle::new(),
             inputs,
             message: None,
         });
@@ -315,9 +329,20 @@ impl TerminalApp {
         }
     }
 
-    fn toggle_provider_login_dropdown(&mut self, dropdown: LoginDropdown, cx: &mut Context<Self>) {
+    fn toggle_provider_login_dropdown(
+        &mut self,
+        dropdown: LoginDropdown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(form) = &mut self.provider_login.form {
             form.dropdown = (form.dropdown != Some(dropdown)).then_some(dropdown);
+            if form.dropdown.is_some() {
+                form.search.update(cx, |input, input_cx| {
+                    input.set_value("", window, input_cx);
+                    input.focus(window, input_cx);
+                });
+            }
             cx.notify();
         }
     }
@@ -676,34 +701,12 @@ impl TerminalApp {
             return;
         };
         let provider_name = provider.display().to_string();
-        let routing_notice = provider.descriptor().and_then(|descriptor| {
-            let ConnectMethod::VaultCredentials { schema } = descriptor.connect else {
-                return None;
-            };
-            schema.order_routing_notice
-        });
-        let (severity, tone, detail) = if let Some(notice) = routing_notice {
-            (
-                notification_center::NoticeSeverity::Warning,
-                notification_center::NoticeTone::Warning,
-                format!(
-                    "{} — {notice}",
-                    tr!(trading::PROVIDER_CONNECTED_TITLE, provider = provider_name)
-                ),
-            )
-        } else {
-            (
-                notification_center::NoticeSeverity::Info,
-                notification_center::NoticeTone::Positive,
-                self.provider_login
-                    .connections
-                    .view(provider)
-                    .and_then(|view| view.message.clone())
-                    .unwrap_or_else(|| {
-                        tr!(trading::PROVIDER_CONNECTED_TITLE, provider = provider_name)
-                    }),
-            )
-        };
+        let detail = self
+            .provider_login
+            .connections
+            .view(provider)
+            .and_then(|view| view.message.clone())
+            .unwrap_or_else(|| tr!(trading::PROVIDER_CONNECTED_TITLE, provider = provider_name));
         self.notices.toaster_mut().post_notice(
             host,
             notification_center::UserNotice {
@@ -711,8 +714,8 @@ impl TerminalApp {
                     scope: 0,
                     kind: "provider_connection",
                 },
-                severity,
-                tone,
+                severity: notification_center::NoticeSeverity::Info,
+                tone: notification_center::NoticeTone::Positive,
                 source: notification_center::NoticeSource::Workspace,
                 title: tr!(trading::CONNECTED),
                 detail,
@@ -1182,6 +1185,7 @@ pub(super) fn provider_login_form(
     provider: ProviderId,
     view: &ProviderLoginView,
     theme: &AerisTheme,
+    cx: &App,
 ) -> Option<AnyElement> {
     let form = flow
         .form
@@ -1217,30 +1221,13 @@ pub(super) fn provider_login_form(
                 .into_any_element(),
         );
     }
-    if let Some(notice) = schema.order_routing_notice {
-        rows.push(
-            div()
-                .mb_2()
-                .px_3()
-                .py_2()
-                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-                .border(platform_border_width(theme))
-                .border_color(gpui_color(colors.text_warning))
-                .bg(gpui_color(colors.warning_subtle))
-                .text_xs()
-                .line_height(px(16.0))
-                .text_color(gpui_color(colors.text_warning))
-                .child(notice)
-                .into_any_element(),
-        );
-    }
     for definition in schema.fields {
         let control = match definition.kind {
             LoginFieldKind::Server => {
-                field(server_dropdown(terminal, form, theme).into_any_element())
+                field(server_dropdown(terminal, form, theme, cx).into_any_element())
             }
             LoginFieldKind::System => {
-                field(system_dropdown(terminal, form, theme).into_any_element())
+                field(system_dropdown(terminal, form, theme, cx).into_any_element())
             }
             LoginFieldKind::UserId | LoginFieldKind::Password => {
                 let Some((_, input)) = form
@@ -1272,7 +1259,13 @@ pub(super) fn provider_login_form(
             .flex_col()
             .on_key_down(move |event, _, cx| {
                 if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                    escape.update(cx, TerminalApp::close_provider_login_form);
+                    escape.update(cx, |terminal, cx| {
+                        if terminal.provider_login.form.as_ref().is_some_and(|form| form.dropdown.is_some()) {
+                            terminal.close_provider_login_dropdown(cx);
+                        } else {
+                            terminal.close_provider_login_form(cx);
+                        }
+                    });
                     cx.stop_propagation();
                 }
             })
@@ -1396,9 +1389,9 @@ fn dropdown_trigger(
         .aria_label(label.clone())
         .label(label)
         .caret(header_icon(HugeIcon::ChevronDown))
-        .on_press(move |_, _, cx| {
+        .on_press(move |_, window, cx| {
             toggle.update(cx, |terminal, terminal_cx| {
-                terminal.toggle_provider_login_dropdown(dropdown, terminal_cx);
+                terminal.toggle_provider_login_dropdown(dropdown, window, terminal_cx);
             });
         })
 }
@@ -1418,7 +1411,14 @@ fn select_field(
         })
 }
 
-fn select_menu(id: &'static str, theme: &AerisTheme) -> MenuPanel {
+fn select_menu(
+    id: &'static str,
+    form: &ProviderLoginForm,
+    theme: &AerisTheme,
+    rows: impl Iterator<Item = MenuRow>,
+) -> MenuPanel {
+    let mut rows = rows.peekable();
+    let empty = rows.peek().is_none();
     MenuPanel::new(
         id,
         MenuPlacement::Anchored {
@@ -1428,6 +1428,19 @@ fn select_menu(id: &'static str, theme: &AerisTheme) -> MenuPanel {
         theme,
     )
     .max_height(px(SELECT_MENU_MAX_HEIGHT))
+    .header(
+        div()
+            .p_2()
+            .border_b(platform_border_width(theme))
+            .border_color(gpui_color(theme.colors.border_secondary))
+            .child(Input::new(&form.search).platform(theme)),
+    )
+    .track_scroll(&form.search_scroll)
+    .children(rows)
+    .children(empty.then(|| {
+        MenuRow::compact("provider_login_no_results", tr!(trading::NO_CONNECTION_OPTIONS), theme)
+            .disabled(true)
+    }))
     .animate_from(PopupAnimationOrigin::TOP_LEFT)
 }
 
@@ -1435,11 +1448,17 @@ fn server_dropdown(
     terminal: &Entity<TerminalApp>,
     form: &ProviderLoginForm,
     theme: &AerisTheme,
+    cx: &App,
 ) -> MenuAnchor {
     let open = form.dropdown == Some(LoginDropdown::Server);
     let menu = open.then(|| {
-        select_menu("provider_login_server_menu", theme).children(
-            form.servers.iter().enumerate().map(|(index, server)| {
+        let query = form.search.read(cx).value().trim().to_lowercase();
+        let rows = form
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(_, server)| server.label.to_lowercase().contains(&query))
+            .map(|(index, server)| {
                 let choose = terminal.clone();
                 let server_id = server.id;
                 MenuRow::compact(("provider_login_server_option", index), server.label, theme)
@@ -1449,8 +1468,8 @@ fn server_dropdown(
                             terminal.select_provider_server(server_id, terminal_cx);
                         });
                     })
-            }),
-        )
+            });
+        select_menu("provider_login_server_menu", form, theme, rows)
     });
     select_field(
         terminal,
@@ -1475,6 +1494,7 @@ fn system_dropdown(
     terminal: &Entity<TerminalApp>,
     form: &ProviderLoginForm,
     theme: &AerisTheme,
+    cx: &App,
 ) -> MenuAnchor {
     let systems = match &form.systems {
         Systems::Listed(systems) => systems.as_slice(),
@@ -1482,8 +1502,12 @@ fn system_dropdown(
     };
     let open = form.dropdown == Some(LoginDropdown::System) && !systems.is_empty();
     let menu = open.then(|| {
-        select_menu("provider_login_system_menu", theme).children(systems.iter().enumerate().map(
-            |(index, system)| {
+        let query = form.search.read(cx).value().trim().to_lowercase();
+        let rows = systems
+            .iter()
+            .enumerate()
+            .filter(|(_, system)| system.to_lowercase().contains(&query))
+            .map(|(index, system)| {
                 let choose = terminal.clone();
                 let chosen = system.clone();
                 MenuRow::compact(
@@ -1497,8 +1521,8 @@ fn system_dropdown(
                         terminal.select_provider_system(chosen.clone(), terminal_cx);
                     });
                 })
-            },
-        ))
+            });
+        select_menu("provider_login_system_menu", form, theme, rows)
     });
     let label = match (&form.systems, &form.system) {
         (Systems::Discovering, _) => tr!(trading::FINDING_SYSTEMS).to_string(),

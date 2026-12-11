@@ -66,6 +66,7 @@ impl TradingCore {
             }),
             VenueUpdate::AccountObserved(_)
             | VenueUpdate::SessionStatus(_)
+            | VenueUpdate::OrderEntryLoginFailed { .. }
             | VenueUpdate::Refused { .. }
             | VenueUpdate::Position(_)
             | VenueUpdate::BracketLevelMoved { .. }

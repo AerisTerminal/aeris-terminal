@@ -2172,7 +2172,7 @@ fn a_refused_exit_is_reported_to_the_user() {
         .expect("refused exit");
     let snapshot = service.snapshot().expect("snapshot");
     assert_eq!(snapshot.venue_notices.len(), 1);
-    assert_eq!(snapshot.venue_notices[0].account_id, broker().id);
+    assert_eq!(snapshot.venue_notices[0].account_id, Some(broker().id));
     assert!(
         snapshot.venue_notices[0]
             .kind
@@ -2445,6 +2445,25 @@ fn session_status_publishes_immediately_without_durable_write() {
             reason: offline_reason,
         }
     );
+    assert!(offline.event.working_set.venue_notices.is_empty());
+    inbox
+        .push(VenueEvent {
+            session_generation: 0,
+            broker_account: String::new(),
+            update: VenueUpdate::OrderEntryLoginFailed {
+                reason: "order plant permission denied".to_string(),
+            },
+            observed_unix_nanos: 4_000_000,
+        })
+        .expect("report an actual order-entry login failure");
+    let failed = subscription
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("login failure publication");
+    let [notice] = failed.event.working_set.venue_notices.as_slice() else {
+        panic!("expected one order-entry notice");
+    };
+    assert_eq!(notice.account_id, None);
+    assert!(matches!(notice.kind, crate::VenueNoticeKind::OrderEntryLoginFailed { .. }));
     service
         .shutdown_after_owner_exit_for_test()
         .expect("shutdown");

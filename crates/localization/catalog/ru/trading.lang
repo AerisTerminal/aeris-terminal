@@ -311,7 +311,8 @@ agreement_rechecking = Проверка
 
 # Broker plant status & entitlement
 connecting_status = Подключение…
-order_plant_offline_badge = Ордерный узел отключён
+search_connection_options = Поиск
+no_connection_options = Нет подходящих вариантов
 order_plant_connected = Ордерный узел подключён
 order_plant_offline = Ордерный узел отключён
 order_plant_connecting = Подключение к ордерному узлу брокера…

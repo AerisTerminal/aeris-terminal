@@ -298,7 +298,8 @@ agreement_rechecking = जाँच हो रही है
 
 # Broker plant status & entitlement
 connecting_status = कनेक्ट हो रहा है…
-order_plant_offline_badge = ऑर्डर प्लांट ऑफ़लाइन
+search_connection_options = खोजें
+no_connection_options = कोई मेल खाता विकल्प नहीं
 order_plant_connected = ऑर्डर प्लांट कनेक्टेड
 order_plant_offline = ऑर्डर प्लांट ऑफ़लाइन
 order_plant_connecting = ब्रोकर ऑर्डर प्लांट से कनेक्ट हो रहा है…

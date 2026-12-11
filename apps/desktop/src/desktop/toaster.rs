@@ -24,7 +24,7 @@ use super::notification_center::{
 };
 use super::notification_feed::{FeedEntry, NotificationFeed};
 use super::*;
-use aeris_localization::{panels, tr};
+use aeris_localization::{panels, tr, trading};
 use gpui::{DispatchPhase, EntityId, MouseMoveEvent, MouseUpEvent};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -904,6 +904,20 @@ impl Toaster {
         let mut posted = false;
         for item in announcements {
             match item {
+                trading_store::TradingAnnouncement::OrderEntryLoginFailed(reason) => {
+                    self.announce(
+                        host,
+                        ToastContent {
+                            kind: ToastKind::Notice,
+                            notice_key: None,
+                            tone: ToastTone::Warning,
+                            title: tr!(trading::ORDER_PLANT_OFFLINE).into(),
+                            description: Some(reason.clone().into()),
+                            lifetime: Some(ORDER_END_LIFETIME),
+                        },
+                        now,
+                    );
+                }
                 trading_store::TradingAnnouncement::Fill(fill) => {
                     if now_unix_nanos.saturating_sub(fill.execution_unix_nanos)
                         > NEWS_FRESHNESS_NANOS
