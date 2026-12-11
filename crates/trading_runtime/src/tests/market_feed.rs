@@ -1633,14 +1633,19 @@ fn marketable_limit_amendments_fill_at_the_owner_touch_and_restore() {
         let directory = TestDirectory::new("marketable-amendment");
         let (service, _) = feed_service(&directory);
         install_liquidity_schedule(&service);
-        service.set_ticket_interest(vec![route()]).expect("interest");
+        service
+            .set_ticket_interest(vec![route()])
+            .expect("interest");
         let feed = service
             .attach_market_feed(Arc::new(RecordedInterest::default()))
             .expect("feed");
         feed.push(MarketFeedEvent::Terms(terms())).expect("terms");
-        feed.push(live_session(route().instrument_id, 1)).expect("session");
-        feed.push(feed_state(route().instrument_id, 1, FeedState::Live)).expect("live");
-        feed.push(MarketFeedEvent::Quote(quote(1, 1, 10_000, 10_025))).expect("quote");
+        feed.push(live_session(route().instrument_id, 1))
+            .expect("session");
+        feed.push(feed_state(route().instrument_id, 1, FeedState::Live))
+            .expect("live");
+        feed.push(MarketFeedEvent::Quote(quote(1, 1, 10_000, 10_025)))
+            .expect("quote");
         service.status().expect("drain feed");
 
         let price = |units| FixedPoint::try_new(units, 2).expect("price");
@@ -1673,13 +1678,17 @@ fn marketable_limit_amendments_fill_at_the_owner_touch_and_restore() {
         };
         assert_eq!(fill.price, price(expected));
         assert_fill_liquidity_fee(&directory, fill, false);
-        service.shutdown_after_owner_exit_for_test().expect("shutdown");
+        service
+            .shutdown_after_owner_exit_for_test()
+            .expect("shutdown");
         let restarted = start_service(&directory);
         let after = restarted.snapshot().expect("restored");
         assert_eq!(after.orders, before.orders);
         assert_eq!(after.fills, before.fills);
         assert_eq!(after.order_events, before.order_events);
-        restarted.shutdown_after_owner_exit_for_test().expect("shutdown");
+        restarted
+            .shutdown_after_owner_exit_for_test()
+            .expect("shutdown");
     }
 }
 

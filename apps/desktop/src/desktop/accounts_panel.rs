@@ -360,13 +360,7 @@ fn connections_groups(
         let descriptor = provider.descriptor().expect("published provider");
         match descriptor.connect {
             aeris_market_runtime::ConnectMethod::VaultCredentials { .. } => {
-                groups.push(credential_group(
-                    connections,
-                    provider,
-                    index,
-                    theme,
-                    cx,
-                ));
+                groups.push(credential_group(connections, provider, index, theme, cx));
             }
             aeris_market_runtime::ConnectMethod::Public => {
                 public_providers.push(provider);
@@ -484,7 +478,11 @@ fn credential_group(
     let form_open = provider_login::provider_login_form_open(connections.provider_login, provider);
     let presentation = provider_presentation(provider);
     let detected_feed_level = connected
-        .then(|| connections.market.provider_detected_feed_level(provider.id()))
+        .then(|| {
+            connections
+                .market
+                .provider_detected_feed_level(provider.id())
+        })
         .flatten();
     // A different login is a disconnect followed by a new connection, so a connected row
     // offers only Disconnect.
@@ -792,17 +790,16 @@ fn broker_accounts(
     if rows.is_empty()
         && let Some(set) = working_set
     {
-        let has_saved_broker_login =
-            aeris_market_providers::published_provider_descriptors()
-                .iter()
-                .any(|descriptor| {
-                    provider_presentation(ProviderId(descriptor.id))
-                        .is_some_and(|presentation| presentation.broker_venue_id.is_some())
-                        && connections
-                            .data
-                            .view(ProviderId(descriptor.id))
-                            .is_some_and(provider_login::ProviderLoginView::connected)
-                });
+        let has_saved_broker_login = aeris_market_providers::published_provider_descriptors()
+            .iter()
+            .any(|descriptor| {
+                provider_presentation(ProviderId(descriptor.id))
+                    .is_some_and(|presentation| presentation.broker_venue_id.is_some())
+                    && connections
+                        .data
+                        .view(ProviderId(descriptor.id))
+                        .is_some_and(provider_login::ProviderLoginView::connected)
+            });
         if has_saved_broker_login {
             match &set.broker_venue_status {
                 aeris_trading::venue::BrokerVenueStatus::Connecting => {

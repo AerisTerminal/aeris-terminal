@@ -1927,9 +1927,9 @@ mod tests {
 
         let mut pane_b = pane_a.clone();
         pane_b.selection_generation = 1;
-        coordinator
-            .install_provider_instrument(&pane_b)
-            .expect("second pane with lower consumer-local selection_generation must not fail as stale");
+        coordinator.install_provider_instrument(&pane_b).expect(
+            "second pane with lower consumer-local selection_generation must not fail as stale",
+        );
 
         let mut conflicting = pane_a.clone();
         conflicting.selection_generation = 1;

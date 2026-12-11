@@ -3,8 +3,7 @@ use super::lifecycle::CandleHandoffSeed;
 use super::{
     ActiveWorkerGuard, Arc, AtomicBool, BTreeSet, BarSeriesKey, Command, ConsumerId, Coordinator,
     DemandWaiter, EMPTY_CURRENT_HISTORY_DETAIL, EMPTY_CURRENT_HISTORY_RETAINED_DETAIL,
-    EmptyCurrentHistory, FailureStage, FormingBar, GenerationId,
-    HISTORY_CAPACITY_EXHAUSTED,
+    EmptyCurrentHistory, FailureStage, FormingBar, GenerationId, HISTORY_CAPACITY_EXHAUSTED,
     HISTORY_SERIES_HIGH_WATERMARK, HISTORY_SERIES_TARGET_BARS, HistoryRange, HistoryRequest,
     HistorySnapshot, HistorySource, INITIAL_HISTORY_BARS, InstallProviderInstrument,
     MAXIMUM_HISTORY_BARS_PER_REQUEST, MAXIMUM_HISTORY_RETRIES, MarketBar, Mutex, Ordering,
@@ -470,7 +469,8 @@ pub(super) fn run_history_worker(
             let coalesce_deadline =
                 std::time::Instant::now() + std::time::Duration::from_millis(15);
             while queued.len() < super::HISTORY_CAPACITY {
-                let remaining = coalesce_deadline.saturating_duration_since(std::time::Instant::now());
+                let remaining =
+                    coalesce_deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
                     break;
                 }

@@ -605,11 +605,9 @@ impl RithmicSession {
         }
         if matches!(
             result,
-            Err(
-                RithmicSessionError::LoginRejected
-                    | RithmicSessionError::SystemUnavailable
-                    | RithmicSessionError::Transport
-            )
+            Err(RithmicSessionError::LoginRejected
+                | RithmicSessionError::SystemUnavailable
+                | RithmicSessionError::Transport)
         ) {
             invalidate_gateway_systems(credentials.gateway);
         }

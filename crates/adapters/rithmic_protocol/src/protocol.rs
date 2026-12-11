@@ -1223,8 +1223,8 @@ mod kit {
         if let Some(unique_user_id) = response.unique_user_id.as_deref() {
             validate_field("unique_user_id", unique_user_id)?;
         }
-        let rejection = (!is_accepted)
-            .then(|| classify_login_rejection(&response.rp_code, &response.user_msg));
+        let rejection =
+            (!is_accepted).then(|| classify_login_rejection(&response.rp_code, &response.user_msg));
         Ok(DecodedControlMessage::Login {
             accepted: is_accepted,
             heartbeat_seconds,

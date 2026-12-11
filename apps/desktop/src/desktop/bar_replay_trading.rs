@@ -364,7 +364,9 @@ impl WorkspaceSurface {
         })
         .map_err(ReplayTradingRefusal::Ticket)?;
         let entry = match entry_units {
-            Some(units) if order.limit => ReplayEntry::Limit(replay_price(Some(units), price_scale)?),
+            Some(units) if order.limit => {
+                ReplayEntry::Limit(replay_price(Some(units), price_scale)?)
+            }
             Some(units) => ReplayEntry::At(replay_price(Some(units), price_scale)?),
             None => ReplayEntry::Market,
         };

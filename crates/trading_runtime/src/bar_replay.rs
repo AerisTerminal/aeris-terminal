@@ -357,13 +357,10 @@ impl BarReplayTrading {
         let entry_id = self.take_id();
         let order_type = match request.entry {
             ReplayEntry::Market => None,
-            ReplayEntry::Limit(_) => (!marketable(
-                request.side,
-                ReplayOrderType::Limit,
-                price,
-                bar.close,
-            ))
-            .then_some(ReplayOrderType::Limit),
+            ReplayEntry::Limit(_) => {
+                (!marketable(request.side, ReplayOrderType::Limit, price, bar.close))
+                    .then_some(ReplayOrderType::Limit)
+            }
             ReplayEntry::At(_) => resting_type(request.side, price, bar.close),
         };
         self.orders.push(ReplayOrder {

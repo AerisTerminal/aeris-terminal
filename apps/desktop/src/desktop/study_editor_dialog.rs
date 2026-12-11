@@ -3128,7 +3128,9 @@ pub(super) fn study_editor_docked_panel(
                             aeris_design_system::RadiusToken::Df.logical_pixels(),
                         )))
                         .when(selected, |el| el.bg(gpui_color(popover.active)))
-                        .when(!selected, |el| el.hover(move |s| s.bg(gpui_color(popover.hover))))
+                        .when(!selected, |el| {
+                            el.hover(move |s| s.bg(gpui_color(popover.hover)))
+                        })
                         .on_click(move |_, window, cx| {
                             click_app.update(cx, |surface, surface_cx| {
                                 if let Some(ed) = surface.study_editor.as_mut() {

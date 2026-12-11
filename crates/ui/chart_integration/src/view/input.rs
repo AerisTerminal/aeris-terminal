@@ -91,7 +91,11 @@ impl AerisChartView {
             return;
         }
         let mut snapshot = self.engine.trading_snapshot();
-        let price = match snapshot.instrument.tick_size.filter(|tick| tick.is_finite() && *tick > 0.0) {
+        let price = match snapshot
+            .instrument
+            .tick_size
+            .filter(|tick| tick.is_finite() && *tick > 0.0)
+        {
             Some(tick) => (raw_price / tick).round() * tick,
             None => raw_price,
         };

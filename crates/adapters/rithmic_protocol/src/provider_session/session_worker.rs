@@ -257,9 +257,7 @@ pub(super) fn collect_market(
     // Keep the WebSocket warm at least every 10 s even when Rithmic advertises
     // a longer heartbeat interval so dead sockets are detected quickly and RTT
     // telemetry stays fresh.
-    let heartbeat_interval = connection
-        .heartbeat_interval()
-        .min(Duration::from_secs(10));
+    let heartbeat_interval = connection.heartbeat_interval().min(Duration::from_secs(10));
     let silence_evidence_fault = config.silence_evidence_fault(generation);
     if let Some(fault) = silence_evidence_fault {
         return collect_authorized_silence_evidence(connection, config, stop, fault);
@@ -557,13 +555,13 @@ fn handle_session_message(
         RithmicSessionMessage::Control(
             DecodedControlMessage::MarketDataSubscription { .. }
             | DecodedControlMessage::DepthByOrderSubscription { .. }
-            | DecodedControlMessage::Heartbeat { accepted: false, .. }
+            | DecodedControlMessage::Heartbeat {
+                accepted: false, ..
+            }
             | DecodedControlMessage::Reject
             | DecodedControlMessage::Logout { .. },
         ) => {
-            diagnostic!(
-                "Aeris Rithmic ignoring out-of-phase control frame during active session"
-            );
+            diagnostic!("Aeris Rithmic ignoring out-of-phase control frame during active session");
         }
         _ => return Err(malformed()),
     }

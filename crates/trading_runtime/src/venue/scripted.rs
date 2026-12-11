@@ -2463,7 +2463,10 @@ fn session_status_publishes_immediately_without_durable_write() {
         panic!("expected one order-entry notice");
     };
     assert_eq!(notice.account_id, None);
-    assert!(matches!(notice.kind, crate::VenueNoticeKind::OrderEntryLoginFailed { .. }));
+    assert!(matches!(
+        notice.kind,
+        crate::VenueNoticeKind::OrderEntryLoginFailed { .. }
+    ));
     service
         .shutdown_after_owner_exit_for_test()
         .expect("shutdown");

@@ -106,13 +106,13 @@ impl RithmicCatalogCache {
 
     #[must_use]
     pub fn with_path(path: Option<PathBuf>) -> Self {
-        let document = path
-            .as_deref()
-            .and_then(load_document)
-            .unwrap_or_else(|| CatalogCacheDocument {
-                version: CACHE_VERSION,
-                ..CatalogCacheDocument::default()
-            });
+        let document =
+            path.as_deref()
+                .and_then(load_document)
+                .unwrap_or_else(|| CatalogCacheDocument {
+                    version: CACHE_VERSION,
+                    ..CatalogCacheDocument::default()
+                });
         Self { path, document }
     }
 
@@ -424,8 +424,7 @@ fn default_catalog_cache_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".aeris")));
     #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Caches"));
+    let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"));
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -555,18 +554,18 @@ mod tests {
         assert_eq!(reloaded.fresh_products(now).map(<[_]>::len), Some(1));
         assert!(!reloaded.needs_listing_refresh(now + 60));
         assert!(reloaded.needs_listing_refresh(now + LISTING_REFRESH_AGE_SECS));
-        assert!(reloaded.fresh_products(now + LISTING_MAX_AGE_SECS + 1).is_none());
+        assert!(
+            reloaded
+                .fresh_products(now + LISTING_MAX_AGE_SECS + 1)
+                .is_none()
+        );
         assert_eq!(
             reloaded
                 .fresh_selectable_search("NQZ6", None, now + 60)
                 .map(<[_]>::len),
             Some(2)
         );
-        assert!(
-            reloaded
-                .fresh_instrument("CME", "NQZ6", now + 60)
-                .is_some()
-        );
+        assert!(reloaded.fresh_instrument("CME", "NQZ6", now + 60).is_some());
         assert!(
             reloaded
                 .fresh_instrument("CME", "NQZ6", now + INSTRUMENT_MAX_AGE_SECS + 1)
@@ -583,8 +582,16 @@ mod tests {
         let cache = RithmicCatalogCache::with_path(None);
         let now = 1_796_600_000;
         let seeded = cache.products_or_core_seed(now);
-        assert!(seeded.iter().any(|p| p.product_code == "NQ" && p.exchange == "CME"));
-        assert!(seeded.iter().any(|p| p.product_code == "GC" && p.exchange == "COMEX"));
+        assert!(
+            seeded
+                .iter()
+                .any(|p| p.product_code == "NQ" && p.exchange == "CME")
+        );
+        assert!(
+            seeded
+                .iter()
+                .any(|p| p.product_code == "GC" && p.exchange == "COMEX")
+        );
 
         let gold = cache.search_products_by_description("Gold", None, 10, now);
         assert!(gold.len() >= 2);
@@ -592,8 +599,16 @@ mod tests {
         assert_eq!(gold[1].product_code, "MGC");
 
         // Exact product codes must not be intercepted by description search.
-        assert!(cache.search_products_by_description("MNQ", None, 10, now).is_empty());
-        assert!(cache.search_products_by_description("MGC", None, 10, now).is_empty());
+        assert!(
+            cache
+                .search_products_by_description("MNQ", None, 10, now)
+                .is_empty()
+        );
+        assert!(
+            cache
+                .search_products_by_description("MGC", None, 10, now)
+                .is_empty()
+        );
     }
 
     #[test]

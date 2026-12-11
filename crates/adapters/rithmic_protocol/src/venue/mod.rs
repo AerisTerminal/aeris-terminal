@@ -14,8 +14,8 @@ mod session;
 mod translate;
 
 use crate::{
-    RITHMIC_APPLICATION_NAME, RITHMIC_LOGIN_VAULT_KEY, RITHMIC_VAULT_SERVICE, RithmicApplication,
-    RetryDisposition, RithmicCredentialBytes, RithmicLoginRevision,
+    RITHMIC_APPLICATION_NAME, RITHMIC_LOGIN_VAULT_KEY, RITHMIC_VAULT_SERVICE, RetryDisposition,
+    RithmicApplication, RithmicCredentialBytes, RithmicLoginRevision,
 };
 use aeris_observability::diagnostic;
 use aeris_platform_runtime::{CredentialVault, NativeCredentialVault};

@@ -339,9 +339,7 @@ fn connect_address(address: SocketAddr, timeout: Duration) -> io::Result<TcpStre
         .with_time(Duration::from_secs(30))
         .with_interval(Duration::from_secs(10));
     if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
-        aeris_observability::diagnostic!(
-            "Aeris Rithmic TCP keepalive setup skipped: {error}"
-        );
+        aeris_observability::diagnostic!("Aeris Rithmic TCP keepalive setup skipped: {error}");
     }
     socket.connect_timeout(&address.into(), timeout)?;
     Ok(socket.into())

@@ -10,8 +10,8 @@ use crate::{OrderBookColumnLevel, OrderBookFrame};
 use super::analytics::percentile_90_quantity;
 use super::{
     BookColumnSide, HYPERLIQUID_DISPLAY_SIGNIFICANT_FIGURES, MAXIMUM_PRICE_GRID_ROWS,
-    MAXIMUM_TRADE_PRICES_FOR_GRID_INFERENCE, MINIMUM_PRICE_GRID_ROWS_PER_SIDE,
-    OrderBookLevelSide, OrderBookWorkingOrder,
+    MAXIMUM_TRADE_PRICES_FOR_GRID_INFERENCE, MINIMUM_PRICE_GRID_ROWS_PER_SIDE, OrderBookLevelSide,
+    OrderBookWorkingOrder,
 };
 
 /// Margin from the edge of the static grid runway before re-anchoring `top_price`.

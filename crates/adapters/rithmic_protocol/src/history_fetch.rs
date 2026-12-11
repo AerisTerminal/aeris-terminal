@@ -19,7 +19,6 @@ use crate::{
     collect_rithmic_session_history, collect_rithmic_trade_history, rithmic_chart_aggregation,
     tick_cache::{CachedTick, MAXIMUM_CACHED_TICKS_PER_SYMBOL, RithmicTickCache},
 };
-use std::collections::BTreeMap;
 use aeris_market_data::{
     BarPeriod, BarSeriesKey, ChartAggregation, ChartInterval, EventMetadata, MarketBar,
     MarketTrade, QualifiedTimestamp, RithmicChartAggregation, RithmicDailyAggregation,
@@ -29,6 +28,7 @@ use aeris_provider_spi::HistoryRange;
 use aeris_provider_spi::{
     FormingBar, HistoryFetchWindow, HistoryInstrument, ProviderHistorySnapshot,
 };
+use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -191,11 +191,9 @@ impl RithmicHistoryClient {
         for (index, bar) in bars.iter_mut().enumerate() {
             bar.source_sequence = u64::try_from(index).ok()?.checked_add(1)?;
         }
-        let boundary = bars
-            .last()
-            .map_or(plan.replay.range.end_unix_nanos, |bar| {
-                bar.exchange_timestamp_unix_nanos
-            });
+        let boundary = bars.last().map_or(plan.replay.range.end_unix_nanos, |bar| {
+            bar.exchange_timestamp_unix_nanos
+        });
         aeris_observability::diagnostic!(
             "Aeris Rithmic cached preview {}:{} {}s bars={} cache_read_ms={}",
             plan.instrument.descriptor.venue_id,
@@ -273,7 +271,11 @@ impl RithmicHistoryClient {
                 plan.instrument.descriptor.venue_id,
                 plan.instrument.descriptor.provider_symbol,
                 interval_seconds,
-                if cached_bars.is_some() { "tail" } else { "full" },
+                if cached_bars.is_some() {
+                    "tail"
+                } else {
+                    "full"
+                },
                 bars.len(),
                 forming.is_some(),
                 cache_read_ms,
@@ -547,10 +549,8 @@ impl RithmicHistoryClient {
                     .get_or_insert_with(RithmicTickCache::default_disk_backed);
                 cache.get_or_load(exchange, symbol)
             };
-            let chunk_ticks = if existing.covers(
-                chunk_start,
-                cursor_end.saturating_sub(freshness),
-            ) {
+            let chunk_ticks = if existing.covers(chunk_start, cursor_end.saturating_sub(freshness))
+            {
                 existing.ticks_in_range(chunk_start, cursor_end)
             } else {
                 let fetch_start = if existing.covered_start_seconds > 0
@@ -582,13 +582,8 @@ impl RithmicHistoryClient {
                 let cache = self
                     .tick_cache
                     .get_or_insert_with(RithmicTickCache::default_disk_backed);
-                let merged = cache.merge_and_persist(
-                    exchange,
-                    symbol,
-                    fetch_start,
-                    cursor_end,
-                    fetched,
-                );
+                let merged =
+                    cache.merge_and_persist(exchange, symbol, fetch_start, cursor_end, fetched);
                 merged.ticks_in_range(chunk_start, cursor_end)
             };
 
@@ -1585,21 +1580,23 @@ fn build_bar_cache_tail_envelope(
     else {
         return None;
     };
-    let minimum_cached_bars = (maximum_visible_bars / 2)
-        .max(64)
-        .min(maximum_visible_bars);
+    let minimum_cached_bars = (maximum_visible_bars / 2).max(64).min(maximum_visible_bars);
     if cached_bar_count < minimum_cached_bars {
         return None;
     }
     let closed_before_seconds = closed_before_unix_nanos.div_euclid(NANOS_PER_SECOND);
-    let end_seconds = full_replay.range.end_unix_nanos.div_euclid(NANOS_PER_SECOND);
-    if covered_end_seconds <= 0 || closed_before_seconds.saturating_sub(covered_end_seconds) > BAR_CACHE_TAIL_MAX_GAP_SECONDS {
+    let end_seconds = full_replay
+        .range
+        .end_unix_nanos
+        .div_euclid(NANOS_PER_SECOND);
+    if covered_end_seconds <= 0
+        || closed_before_seconds.saturating_sub(covered_end_seconds)
+            > BAR_CACHE_TAIL_MAX_GAP_SECONDS
+    {
         return None;
     }
     let overlap_seconds = i64::from(interval_seconds).saturating_mul(2);
-    let tail_start_seconds = covered_end_seconds
-        .saturating_sub(overlap_seconds)
-        .max(0);
+    let tail_start_seconds = covered_end_seconds.saturating_sub(overlap_seconds).max(0);
     if tail_start_seconds >= end_seconds {
         return None;
     }

@@ -476,7 +476,9 @@ pub enum VenueUpdate {
     /// regardless of whether a venue session generation is currently attached.
     SessionStatus(BrokerVenueStatus),
     /// An attempted order-entry login failed before an account could be attached.
-    OrderEntryLoginFailed { reason: String },
+    OrderEntryLoginFailed {
+        reason: String,
+    },
     Snapshot(VenueSnapshot),
     /// A request that did not complete. A refused order command is reported as
     /// [`VenueUpdate::Refused`]; every other failure is reported here.

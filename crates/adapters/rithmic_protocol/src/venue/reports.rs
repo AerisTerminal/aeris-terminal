@@ -474,11 +474,7 @@ impl Session<'_> {
         if let Some(balance) = row.account_balance.and_then(translate::money) {
             self.emit(account, VenueUpdate::Balance { balance })?;
         }
-        if let Some(day_pnl) = row
-            .day_pnl
-            .or(row.day_open_pnl)
-            .and_then(translate::money)
-        {
+        if let Some(day_pnl) = row.day_pnl.or(row.day_open_pnl).and_then(translate::money) {
             self.emit(account, VenueUpdate::DayPnl { day_pnl })?;
         }
         Ok(())

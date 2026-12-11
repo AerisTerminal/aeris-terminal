@@ -2027,9 +2027,7 @@ fn build_session_timeline(
                 segments.push((break_frac, SessionTimelineTone::Offline));
             }
             let marker_ratio = if now_unix_nanos >= start && now_unix_nanos <= start + DAY_NANOS {
-                Some(
-                    ((now_unix_nanos - start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0) as f32,
-                )
+                Some(((now_unix_nanos - start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0) as f32)
             } else {
                 None
             };
@@ -2058,15 +2056,13 @@ fn build_session_timeline(
             (post_ext, SessionTimelineTone::Post),
             (post_offline, SessionTimelineTone::Offline),
         ];
-        let marker_ratio =
-            if now_unix_nanos >= window_start && now_unix_nanos <= window_start + DAY_NANOS {
-                Some(
-                    ((now_unix_nanos - window_start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0)
-                        as f32,
-                )
-            } else {
-                None
-            };
+        let marker_ratio = if now_unix_nanos >= window_start
+            && now_unix_nanos <= window_start + DAY_NANOS
+        {
+            Some(((now_unix_nanos - window_start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0) as f32)
+        } else {
+            None
+        };
         return Some(SessionTimelineView {
             segments,
             marker_ratio,
@@ -2359,12 +2355,9 @@ mod tests {
             .unwrap();
             for density in super::assets::MarkDensity::ALL {
                 assert!(
-                    gpui::AssetSource::load(
-                        &super::assets::AerisAssets,
-                        &mark.path(mode, density)
-                    )
-                    .unwrap()
-                    .is_some()
+                    gpui::AssetSource::load(&super::assets::AerisAssets, &mark.path(mode, density))
+                        .unwrap()
+                        .is_some()
                 );
             }
         }

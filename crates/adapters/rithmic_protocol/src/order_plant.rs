@@ -692,9 +692,7 @@ mod kit {
             .encode_to_vec()),
             OrderPlantRequest::AccountList(request) => encode_account_list(request),
             OrderPlantRequest::AccountRmsInfo(request) => encode_account_rms_info(request),
-            OrderPlantRequest::ExchangePermissions(request) => {
-                encode_exchange_permissions(request)
-            }
+            OrderPlantRequest::ExchangePermissions(request) => encode_exchange_permissions(request),
             OrderPlantRequest::SubscribeOrderUpdates(account) => account_request!(
                 RequestSubscribeForOrderUpdates,
                 ORDER_UPDATES_REQUEST,
@@ -1494,26 +1492,24 @@ mod kit {
             {
                 Ok(None)
             }
-            ResponseFrame::Handler(RithmicRequestOutcome::Accepted) => {
-                Ok(Some(DecodedOrderMessage::AccountRmsInfo(
-                    RithmicAccountRmsInfo {
-                        fcm_id: optional_string("rms.fcm_id", message.fcm_id)?,
-                        ib_id: optional_string("rms.ib_id", message.ib_id)?,
-                        account_id: account_ref("rms.account_id", message.account_id)?,
-                        currency: optional_string("rms.currency", message.currency)?,
-                        status: optional_string("rms.status", message.status)?,
-                        loss_limit: optional_price("rms.loss_limit", message.loss_limit)?,
-                        min_account_balance: optional_price(
-                            "rms.min_account_balance",
-                            message.min_account_balance,
-                        )?,
-                        max_order_quantity: optional_count(
-                            "rms.max_order_quantity",
-                            message.max_order_quantity,
-                        )?,
-                    },
-                )))
-            }
+            ResponseFrame::Handler(RithmicRequestOutcome::Accepted) => Ok(Some(
+                DecodedOrderMessage::AccountRmsInfo(RithmicAccountRmsInfo {
+                    fcm_id: optional_string("rms.fcm_id", message.fcm_id)?,
+                    ib_id: optional_string("rms.ib_id", message.ib_id)?,
+                    account_id: account_ref("rms.account_id", message.account_id)?,
+                    currency: optional_string("rms.currency", message.currency)?,
+                    status: optional_string("rms.status", message.status)?,
+                    loss_limit: optional_price("rms.loss_limit", message.loss_limit)?,
+                    min_account_balance: optional_price(
+                        "rms.min_account_balance",
+                        message.min_account_balance,
+                    )?,
+                    max_order_quantity: optional_count(
+                        "rms.max_order_quantity",
+                        message.max_order_quantity,
+                    )?,
+                }),
+            )),
             ResponseFrame::Handler(_) => Err(ProtocolError::RejectedDataFrame),
         }
     }
@@ -1532,26 +1528,22 @@ mod kit {
                 RithmicRequestKind::ExchangePermissions,
                 outcome,
             ))),
-            ResponseFrame::Handler(RithmicRequestOutcome::NoData)
-                if message.exchange.is_none() =>
-            {
+            ResponseFrame::Handler(RithmicRequestOutcome::NoData) if message.exchange.is_none() => {
                 Ok(None)
             }
-            ResponseFrame::Handler(RithmicRequestOutcome::Accepted) => {
-                Ok(Some(DecodedOrderMessage::ExchangePermission(
-                    RithmicExchangePermission {
-                        exchange: required_string("exchange_permission.exchange", message.exchange)?,
-                        level_1_market_data: optional_string(
-                            "exchange_permission.level_1_market_data",
-                            message.level_1_market_data,
-                        )?,
-                        level_2_market_data: optional_string(
-                            "exchange_permission.level_2_market_data",
-                            message.level_2_market_data,
-                        )?,
-                    },
-                )))
-            }
+            ResponseFrame::Handler(RithmicRequestOutcome::Accepted) => Ok(Some(
+                DecodedOrderMessage::ExchangePermission(RithmicExchangePermission {
+                    exchange: required_string("exchange_permission.exchange", message.exchange)?,
+                    level_1_market_data: optional_string(
+                        "exchange_permission.level_1_market_data",
+                        message.level_1_market_data,
+                    )?,
+                    level_2_market_data: optional_string(
+                        "exchange_permission.level_2_market_data",
+                        message.level_2_market_data,
+                    )?,
+                }),
+            )),
             ResponseFrame::Handler(_) => Err(ProtocolError::RejectedDataFrame),
         }
     }

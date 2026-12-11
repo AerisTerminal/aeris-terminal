@@ -418,10 +418,13 @@ impl TerminalApp {
             self.discover_provider_systems(cx);
             return;
         }
-        let default_system = provider.descriptor().and_then(|descriptor| match descriptor.connect {
-            ConnectMethod::VaultCredentials { schema } => schema.default_system,
-            _ => None,
-        });
+        let default_system =
+            provider
+                .descriptor()
+                .and_then(|descriptor| match descriptor.connect {
+                    ConnectMethod::VaultCredentials { schema } => schema.default_system,
+                    _ => None,
+                });
         form.systems = match result {
             Ok(systems) if systems.is_empty() => {
                 Systems::Failed(tr!(trading::SERVER_OFFERS_NO_SYSTEMS).to_string())
@@ -1260,7 +1263,12 @@ pub(super) fn provider_login_form(
             .on_key_down(move |event, _, cx| {
                 if event.keystroke.key.eq_ignore_ascii_case("escape") {
                     escape.update(cx, |terminal, cx| {
-                        if terminal.provider_login.form.as_ref().is_some_and(|form| form.dropdown.is_some()) {
+                        if terminal
+                            .provider_login
+                            .form
+                            .as_ref()
+                            .is_some_and(|form| form.dropdown.is_some())
+                        {
                             terminal.close_provider_login_dropdown(cx);
                         } else {
                             terminal.close_provider_login_form(cx);
@@ -1438,8 +1446,12 @@ fn select_menu(
     .track_scroll(&form.search_scroll)
     .children(rows)
     .children(empty.then(|| {
-        MenuRow::compact("provider_login_no_results", tr!(trading::NO_CONNECTION_OPTIONS), theme)
-            .disabled(true)
+        MenuRow::compact(
+            "provider_login_no_results",
+            tr!(trading::NO_CONNECTION_OPTIONS),
+            theme,
+        )
+        .disabled(true)
     }))
     .animate_from(PopupAnimationOrigin::TOP_LEFT)
 }
@@ -1558,7 +1570,10 @@ mod tests {
             retained_system(Some("Gone".to_string()), Some("Paper"), &offered),
             Some("Paper".to_string())
         );
-        assert_eq!(retained_system(Some("Gone".to_string()), None, &offered), None);
+        assert_eq!(
+            retained_system(Some("Gone".to_string()), None, &offered),
+            None
+        );
         assert_eq!(retained_system(None, None, &offered), None);
         assert_eq!(
             retained_system(None, Some("Paper"), &offered),

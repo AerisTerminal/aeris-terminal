@@ -40,7 +40,10 @@ fn export_scale(css_width: f64, css_height: f64) -> f32 {
     let raw = f64::from(EXPORT_TARGET_SCALE).min(max_for_budget);
     // Snap to 0.25 increments for cleaner subpixel alignment of strokes and glyphs.
     let snapped = (raw * 4.0).floor() / 4.0;
-    snapped.clamp(1.0, f64::from(EXPORT_TARGET_SCALE)).to_f32().unwrap_or(2.0)
+    snapped
+        .clamp(1.0, f64::from(EXPORT_TARGET_SCALE))
+        .to_f32()
+        .unwrap_or(2.0)
 }
 /// The on-screen legend's `text_xs` size, gap between readouts, and row padding.
 const LEGEND_TEXT_SIZE: f32 = 12.0;
@@ -596,7 +599,9 @@ mod tests {
             chart.engine.axis_w,
         );
         let capture = chart.capture(0).expect("capture uses the bundled fonts");
-        assert!(f64::from(capture.image.size().0) < live.0 * f64::from(capture.image.pixel_ratio()));
+        assert!(
+            f64::from(capture.image.size().0) < live.0 * f64::from(capture.image.pixel_ratio())
+        );
         assert_eq!(
             (
                 chart.engine.css_width,

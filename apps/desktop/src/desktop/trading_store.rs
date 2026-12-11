@@ -929,22 +929,31 @@ mod tests {
         let mut store = TradingStore::default();
         let mut initial = update(2, false);
         initial.event.working_set.broker_venue_status =
-            aeris_trading::venue::BrokerVenueStatus::Offline { reason: "P&L offline".into() };
+            aeris_trading::venue::BrokerVenueStatus::Offline {
+                reason: "P&L offline".into(),
+            };
         store.apply_test_publication(initial);
         assert!(store.take_announcements().is_empty());
 
         let reason = "order plant permission denied".to_string();
         let mut failed = update(3, false);
-        failed.event.working_set.venue_notices.push(aeris_trading_runtime::VenueNotice {
-            sequence: 1,
-            account_id: None,
-            observed_unix_nanos: 1,
-            kind: aeris_trading_runtime::VenueNoticeKind::OrderEntryLoginFailed {
-                reason: reason.clone(),
-            },
-        });
+        failed
+            .event
+            .working_set
+            .venue_notices
+            .push(aeris_trading_runtime::VenueNotice {
+                sequence: 1,
+                account_id: None,
+                observed_unix_nanos: 1,
+                kind: aeris_trading_runtime::VenueNoticeKind::OrderEntryLoginFailed {
+                    reason: reason.clone(),
+                },
+            });
         store.apply_test_publication(failed.clone());
-        assert_eq!(store.take_announcements(), [TradingAnnouncement::OrderEntryLoginFailed(reason)]);
+        assert_eq!(
+            store.take_announcements(),
+            [TradingAnnouncement::OrderEntryLoginFailed(reason)]
+        );
         failed.event.working_set.revision += 1;
         store.apply_test_publication(failed);
         assert!(store.take_announcements().is_empty());

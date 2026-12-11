@@ -40,7 +40,12 @@ impl SeriesBarCache {
     /// Returns true when this cache has matching scale/interval metadata and at
     /// least one bar.
     #[must_use]
-    pub fn matches_scales(&self, interval_seconds: u32, price_scale: u8, quantity_scale: u8) -> bool {
+    pub fn matches_scales(
+        &self,
+        interval_seconds: u32,
+        price_scale: u8,
+        quantity_scale: u8,
+    ) -> bool {
         self.interval_seconds == interval_seconds
             && self.price_scale == price_scale
             && self.quantity_scale == quantity_scale
@@ -191,7 +196,9 @@ impl RithmicBarCache {
             let loaded = self
                 .file_path(exchange, symbol, interval_seconds)
                 .and_then(|path| load_cache_file(&path))
-                .filter(|cache| cache.matches_scales(interval_seconds, price_scale, quantity_scale));
+                .filter(|cache| {
+                    cache.matches_scales(interval_seconds, price_scale, quantity_scale)
+                });
             if let Some(cache) = loaded {
                 self.insert_bounded(key.clone(), cache);
             }
@@ -254,7 +261,9 @@ impl RithmicBarCache {
         if safe_exchange.is_empty() || safe_symbol.is_empty() {
             return None;
         }
-        Some(dir.join(format!("{safe_exchange}_{safe_symbol}_{interval_seconds}s.rbar")))
+        Some(dir.join(format!(
+            "{safe_exchange}_{safe_symbol}_{interval_seconds}s.rbar"
+        )))
     }
 }
 
@@ -272,8 +281,7 @@ fn default_bar_cache_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".aeris")));
     #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Caches"));
+    let base = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Caches"));
     #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
@@ -378,9 +386,7 @@ mod tests {
 
         let tail = vec![sample_bar(660, 101_50), sample_bar(720, 102_00)];
         reloaded.store_closed("CME", "NQZ6", 60, 2, 0, &tail);
-        let updated = reloaded
-            .get("CME", "NQZ6", 60, 2, 0)
-            .expect("updated hit");
+        let updated = reloaded.get("CME", "NQZ6", 60, 2, 0).expect("updated hit");
         assert_eq!(updated.bars.len(), 3);
         assert_eq!(updated.bars[1].close, 101_50);
         assert_eq!(updated.covered_end_seconds, 720);

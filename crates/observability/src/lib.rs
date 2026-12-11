@@ -10,16 +10,16 @@ pub use diagnostic_output::{
     DEFAULT_LOG_FILE_BYTES, LOG_CHANNEL_CAPACITY, LogSinkGuard, flush_diagnostics,
     install_log_sink, install_panic_hook, write_diagnostic,
 };
-pub use incident_report::{
-    DiagnosticIncident, DiagnosticIncidentKind, INCIDENT_CHANNEL_CAPACITY, IncidentSinkGuard,
-    install_incident_sink, read_redacted_log_tail, redact_diagnostic_text, report_incident,
-};
 pub use feed_diagnostics::{
     ClockRelativeAge, DiagnosticsError, DiagnosticsQueue, FeedConnectionState, FeedCounter,
     FeedCounterSnapshot, FeedDiagnostics, FeedDiagnosticsSnapshot, FeedIdentity, FeedRateSnapshot,
     FeedRecoveryReason, HistoryDiagnosticsState, LatencyHistogramSnapshot, LocalLatencyMetric,
     MAXIMUM_DIAGNOSTICS_IDENTITY_BYTES, MINIMUM_DIAGNOSTICS_SNAPSHOT_INTERVAL_NANOS,
     MemoryDiagnostics, OrderBookDiagnosticsState, QueueDiagnostics, TimingLabel,
+};
+pub use incident_report::{
+    DiagnosticIncident, DiagnosticIncidentKind, INCIDENT_CHANNEL_CAPACITY, IncidentSinkGuard,
+    install_incident_sink, read_redacted_log_tail, redact_diagnostic_text, report_incident,
 };
 pub use overhead::{
     DiagnosticsBenchmarkArm, DiagnosticsBenchmarkContext, DiagnosticsOverheadAssessment,

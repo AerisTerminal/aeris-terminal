@@ -9,8 +9,8 @@ use super::{
     photo::PHOTO_RETRY_DELAY,
     reconcile_profile_photo, signed_in_view,
 };
-use crate::{AccountDetail, AccountSessionState, AccountView, ProfilePhoto, ProfilePhotoStatus};
 use crate::model::AccountId;
+use crate::{AccountDetail, AccountSessionState, AccountView, ProfilePhoto, ProfilePhotoStatus};
 use aeris_platform_runtime::CredentialVault;
 use std::{
     collections::HashMap,

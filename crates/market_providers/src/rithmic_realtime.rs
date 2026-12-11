@@ -666,10 +666,8 @@ impl CatalogCommands {
         if products.is_empty() {
             return None;
         }
-        let summaries: Vec<ProviderInstrumentSummary> = products
-            .iter()
-            .map(cached_product_to_summary)
-            .collect();
+        let summaries: Vec<ProviderInstrumentSummary> =
+            products.iter().map(cached_product_to_summary).collect();
         let answer = listing_answer(
             &summaries,
             search.exchange.as_deref(),
@@ -730,10 +728,8 @@ impl CatalogCommands {
             now,
         );
         if !desc_matches.is_empty() {
-            let answer: Vec<ProviderInstrumentSummary> = desc_matches
-                .iter()
-                .map(cached_product_to_summary)
-                .collect();
+            let answer: Vec<ProviderInstrumentSummary> =
+                desc_matches.iter().map(cached_product_to_summary).collect();
             diagnostic!(
                 "Aeris Rithmic symbol description search HIT query={query:?} count={} symbol_search_ms={}",
                 answer.len(),

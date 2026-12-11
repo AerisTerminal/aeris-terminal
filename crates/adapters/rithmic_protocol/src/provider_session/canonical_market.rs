@@ -988,7 +988,10 @@ impl CanonicalSessionState {
             return Ok(None);
         };
         if trade.size == 0 {
-            self.withhold(&instrument.descriptor.instrument_id, WithheldFrame::ZeroQuantity);
+            self.withhold(
+                &instrument.descriptor.instrument_id,
+                WithheldFrame::ZeroQuantity,
+            );
             return Ok(None);
         }
         let Ok(price) = fixed_price(trade.price, instrument.descriptor.price_scale) else {

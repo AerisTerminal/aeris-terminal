@@ -475,30 +475,36 @@ fn enrich_account_currencies_from_rms(
     if accounts.is_empty() {
         return Ok(());
     }
-    if let Err(error) = plants.orders.request_account_rms_info(AccountRmsInfoRequest {
-        fcm_id: info.fcm_id.as_deref(),
-        ib_id: info.ib_id.as_deref(),
-        user_type: info.user_type,
-    }) {
+    if let Err(error) = plants
+        .orders
+        .request_account_rms_info(AccountRmsInfoRequest {
+            fcm_id: info.fcm_id.as_deref(),
+            ib_id: info.ib_id.as_deref(),
+            user_type: info.user_type,
+        })
+    {
         diagnostic!("Aeris broker venue could not send RequestAccountRmsInfo: {error}");
     } else {
         let mut rms_currencies = std::collections::BTreeMap::new();
-        let outcome = plants.await_order(context, "the account RMS info request", |message| {
-            match message {
-                DecodedOrderMessage::AccountRmsInfo(rms) => {
-                    if let Some(currency) = rms.currency {
-                        rms_currencies.insert(rms.account_id.as_str().to_string(), currency);
+        let outcome =
+            plants.await_order(
+                context,
+                "the account RMS info request",
+                |message| match message {
+                    DecodedOrderMessage::AccountRmsInfo(rms) => {
+                        if let Some(currency) = rms.currency {
+                            rms_currencies.insert(rms.account_id.as_str().to_string(), currency);
+                        }
+                        None
                     }
-                    None
-                }
-                DecodedOrderMessage::RequestComplete(completion)
-                    if completion.request == RithmicRequestKind::AccountRmsInfo =>
-                {
-                    Some(Ok(completion.outcome))
-                }
-                _ => None,
-            }
-        })?;
+                    DecodedOrderMessage::RequestComplete(completion)
+                        if completion.request == RithmicRequestKind::AccountRmsInfo =>
+                    {
+                        Some(Ok(completion.outcome))
+                    }
+                    _ => None,
+                },
+            )?;
         if let crate::RithmicRequestOutcome::Rejected { code, reason } = outcome {
             diagnostic!(
                 "Aeris broker venue RequestAccountRmsInfo rejected: code={code} reason={reason:?}"
@@ -548,20 +554,23 @@ fn query_exchange_permissions(
         return Ok(());
     }
     let mut permissions = Vec::new();
-    let outcome = plants.await_order(context, "the exchange permissions list", |message| {
-        match message {
-            DecodedOrderMessage::ExchangePermission(permission) => {
-                permissions.push(permission);
-                None
-            }
-            DecodedOrderMessage::RequestComplete(completion)
-                if completion.request == RithmicRequestKind::ExchangePermissions =>
-            {
-                Some(Ok(completion.outcome))
-            }
-            _ => None,
-        }
-    })?;
+    let outcome =
+        plants.await_order(
+            context,
+            "the exchange permissions list",
+            |message| match message {
+                DecodedOrderMessage::ExchangePermission(permission) => {
+                    permissions.push(permission);
+                    None
+                }
+                DecodedOrderMessage::RequestComplete(completion)
+                    if completion.request == RithmicRequestKind::ExchangePermissions =>
+                {
+                    Some(Ok(completion.outcome))
+                }
+                _ => None,
+            },
+        )?;
     match outcome {
         crate::RithmicRequestOutcome::Rejected { code, reason } => {
             diagnostic!(

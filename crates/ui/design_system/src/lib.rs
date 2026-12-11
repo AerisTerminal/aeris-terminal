@@ -802,10 +802,7 @@ mod tests {
             }
         }
         // The cool light control surface keeps its blue cast instead of becoming gray.
-        let (_, saturation, _, _) = AerisTheme::light()
-            .colors
-            .surface_control
-            .hsla_components();
+        let (_, saturation, _, _) = AerisTheme::light().colors.surface_control.hsla_components();
         assert!(saturation > 0.0);
     }
 

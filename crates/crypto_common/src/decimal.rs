@@ -139,10 +139,8 @@ pub fn multiply_fixed_decimal(lhs: i64, rhs: i64, scale: u32) -> CryptoResult<i6
 pub fn decimal_places_for_step(step: &str) -> u8 {
     let trimmed = step.trim();
     let expanded: std::borrow::Cow<'_, str> = if trimmed.bytes().any(|b| b == b'e' || b == b'E') {
-        expand_decimal_exponent(trimmed).map_or(
-            std::borrow::Cow::Borrowed(trimmed),
-            std::borrow::Cow::Owned,
-        )
+        expand_decimal_exponent(trimmed)
+            .map_or(std::borrow::Cow::Borrowed(trimmed), std::borrow::Cow::Owned)
     } else {
         std::borrow::Cow::Borrowed(trimmed)
     };

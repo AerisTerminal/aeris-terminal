@@ -135,7 +135,10 @@ pub fn read_redacted_log_tail(path: &Path, max_bytes: usize) -> String {
     let file_len = metadata.len();
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let truncated_head = file_len > max_u64;
-    if truncated_head && file.seek(SeekFrom::End(-i64::try_from(max_u64).unwrap_or(i64::MAX))).is_err()
+    if truncated_head
+        && file
+            .seek(SeekFrom::End(-i64::try_from(max_u64).unwrap_or(i64::MAX)))
+            .is_err()
     {
         return String::new();
     }
@@ -274,10 +277,11 @@ fn redact_sensitive_query_params(input: &str) -> String {
     while idx < bytes.len() {
         let mut matched_len = None;
         for key in KEYS {
-            if idx + key.len() <= bytes.len() && bytes[idx..idx + key.len()].eq_ignore_ascii_case(key)
+            if idx + key.len() <= bytes.len()
+                && bytes[idx..idx + key.len()].eq_ignore_ascii_case(key)
             {
-                let boundary_ok = idx == 0
-                    || matches!(bytes[idx - 1], b'?' | b'&' | b' ' | b'\t' | b';' | b',');
+                let boundary_ok =
+                    idx == 0 || matches!(bytes[idx - 1], b'?' | b'&' | b' ' | b'\t' | b';' | b',');
                 if boundary_ok {
                     matched_len = Some(key.len());
                     break;
@@ -326,7 +330,8 @@ fn redact_emails(input: &str) -> String {
 }
 
 fn looks_like_email(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ',' | ';' | '.'));
+    let trimmed = token
+        .trim_matches(|c: char| matches!(c, '<' | '>' | '"' | '\'' | '(' | ')' | ',' | ';' | '.'));
     let Some((local, domain)) = trimmed.split_once('@') else {
         return false;
     };
@@ -411,7 +416,12 @@ mod tests {
         assert!(!received.detail.contains("secret123"));
         drop(guard);
         // After dropping the guard, reporting is a safe no-op.
-        report_incident(DiagnosticIncidentKind::QueueOverflow, "binance", 5, "overflow");
+        report_incident(
+            DiagnosticIncidentKind::QueueOverflow,
+            "binance",
+            5,
+            "overflow",
+        );
         assert!(rx.try_recv().is_err());
     }
 }

@@ -414,11 +414,9 @@ fn process_default_select(
             .map_err(|send| send.to_string())?;
         return Ok(());
     }
-    record.selection.start_replacement(
-        sequence,
-        interval,
-        super::ReplacementOrigin::Default,
-    );
+    record
+        .selection
+        .start_replacement(sequence, interval, super::ReplacementOrigin::Default);
     Ok(())
 }
 

@@ -302,9 +302,10 @@ impl RithmicLogin {
         let credentials = encoded.credentials().map_err(|_| {
             ProviderAuthError::VaultUnavailable("Saved Rithmic login is unreadable; save it again")
         })?;
-        let agreements = fetch_pending_agreements(credentials, Arc::clone(&stop)).map_err(|error| {
-            ProviderAuthError::Rejected(agreement_check_error(error, credentials))
-        })?;
+        let agreements =
+            fetch_pending_agreements(credentials, Arc::clone(&stop)).map_err(|error| {
+                ProviderAuthError::Rejected(agreement_check_error(error, credentials))
+            })?;
         if agreements.is_empty() && from_pending {
             self.finalize_pending_sign_in(&vault, &encoded, stop)?;
         }
@@ -530,22 +531,19 @@ fn accept_on_repository_plant(
     usage_capacity: Option<MarketDataUsageCapacity>,
     stop: Arc<AtomicBool>,
 ) -> Result<Vec<PendingAgreement>, ProviderAuthError> {
-    let mut connection = open_repository_connection(credentials, stop).map_err(|error| {
-        ProviderAuthError::Rejected(agreement_check_error(error, credentials))
-    })?;
+    let mut connection = open_repository_connection(credentials, stop)
+        .map_err(|error| ProviderAuthError::Rejected(agreement_check_error(error, credentials)))?;
     let outcome = (|| -> Result<Vec<PendingAgreement>, ProviderAuthError> {
-        let summaries = connection
-            .list_unaccepted_agreements()
-            .map_err(|error| ProviderAuthError::Rejected(agreement_check_error(error, credentials)))?;
+        let summaries = connection.list_unaccepted_agreements().map_err(|error| {
+            ProviderAuthError::Rejected(agreement_check_error(error, credentials))
+        })?;
         if let Some(summary) = summaries
             .iter()
             .find(|item| item.agreement_id == agreement_id)
         {
-            let document = connection
-                .show_agreement(summary)
-                .map_err(|error| {
-                    ProviderAuthError::Rejected(agreement_check_error(error, credentials))
-                })?;
+            let document = connection.show_agreement(summary).map_err(|error| {
+                ProviderAuthError::Rejected(agreement_check_error(error, credentials))
+            })?;
             if document.requires_usage_capacity && usage_capacity.is_none() {
                 return Err(ProviderAuthError::InvalidFields(
                     "Choose Non-Professional or Professional market data status before accepting",
@@ -598,7 +596,10 @@ fn submit_agreement_acceptance(
     }
 }
 
-fn agreement_check_error(error: RithmicSessionError, credentials: RithmicCredentials<'_>) -> String {
+fn agreement_check_error(
+    error: RithmicSessionError,
+    credentials: RithmicCredentials<'_>,
+) -> String {
     let system = credentials.system_name;
     match error {
         RithmicSessionError::RequestRejected | RithmicSessionError::RequestNotPermitted => format!(
@@ -627,9 +628,9 @@ fn sign_in_error(error: RithmicSessionError, credentials: RithmicCredentials<'_>
             "Rithmic refused or ended this login for {system} because this account is already \
              signed in elsewhere. Close the other session and try again."
         ),
-        RithmicSessionError::AgreementRequired => format!(
-            "Rithmic requires accepting pending agreements for {system} before connecting."
-        ),
+        RithmicSessionError::AgreementRequired => {
+            format!("Rithmic requires accepting pending agreements for {system} before connecting.")
+        }
         RithmicSessionError::SystemUnavailable => {
             format!("The {label} server does not offer {system}. Choose another system.")
         }

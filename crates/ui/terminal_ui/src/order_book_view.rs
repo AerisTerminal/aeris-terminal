@@ -13,11 +13,6 @@ pub use columns::{
     OrderBookColumn, OrderBookColumnVisibility, OrderBookConnectionState, OrderBookHighlights,
     OrderBookRefreshCadence,
 };
-#[cfg(test)]
-use layout::{
-    effective_tick_size, grid_recenter_index, grouped_level_at_price, observed_price_increment,
-    price_grid_layout, real_level_at_price,
-};
 use layout::{
     GroupedBookLevels, LadderItemIndex, LadderLayout, PriceGridLayout, base_price_increment,
     ceil_price_to_tick, default_grouping_multiplier, display_best_ask, display_best_bid,
@@ -26,6 +21,11 @@ use layout::{
     ladder_visible_p90_quantity, ladder_visible_p90_trade_quantity,
     price_grid_visible_p90_quantity, price_grid_visible_p90_trade_quantity,
     resolve_static_price_grid, row_side_for_price,
+};
+#[cfg(test)]
+use layout::{
+    effective_tick_size, grid_recenter_index, grouped_level_at_price, observed_price_increment,
+    price_grid_layout, real_level_at_price,
 };
 use sticky_trades::{SizeChangeCueTracker, SizeChangeDirection, StickyInsideTrades};
 
@@ -390,7 +390,8 @@ impl ReadOnlyOrderBookView {
         }
         self.grouping_override = multiplier;
         if let Some(frame) = self.frame.clone() {
-            self.static_grid = resolve_static_price_grid(None, frame.as_ref(), self.grouping_override);
+            self.static_grid =
+                resolve_static_price_grid(None, frame.as_ref(), self.grouping_override);
             self.smoothed_depth_max.set(0.0);
             self.smoothed_trade_max.set(0.0);
             self.size_cues.clear();
@@ -602,12 +603,17 @@ impl ReadOnlyOrderBookView {
         }
 
         let prev_grid = self.static_grid;
-        let next_grid = resolve_static_price_grid(prev_grid, frame.as_ref(), self.grouping_override);
+        let next_grid =
+            resolve_static_price_grid(prev_grid, frame.as_ref(), self.grouping_override);
         let grid_reanchored = prev_grid != next_grid;
         let hard_recenter = self.frame.is_none()
             || instrument_changed
             || grid_reanchored
-            || (ladder_recenter_index_with_grid(prev_grid, self.frame.as_deref().unwrap_or(frame.as_ref())).is_none()
+            || (ladder_recenter_index_with_grid(
+                prev_grid,
+                self.frame.as_deref().unwrap_or(frame.as_ref()),
+            )
+            .is_none()
                 && ladder_recenter_index_with_grid(next_grid, frame.as_ref()).is_some());
 
         // Update sticky inside-market recent trades and resting size-change cues.
@@ -621,14 +627,26 @@ impl ReadOnlyOrderBookView {
                 .rows
                 .iter()
                 .filter_map(|r| r.bid.as_ref())
-                .chain(frame.rows.is_empty().then_some(frame.best_bid.as_ref()).flatten())
+                .chain(
+                    frame
+                        .rows
+                        .is_empty()
+                        .then_some(frame.best_bid.as_ref())
+                        .flatten(),
+                )
                 .filter_map(|l| floor_price_to_tick(l.price, grid.tick))
                 .filter_map(|p| grouped.quantity(BookColumnSide::Bid, p).map(|q| (p, q)));
             let ask_iter = frame
                 .rows
                 .iter()
                 .filter_map(|r| r.ask.as_ref())
-                .chain(frame.rows.is_empty().then_some(frame.best_ask.as_ref()).flatten())
+                .chain(
+                    frame
+                        .rows
+                        .is_empty()
+                        .then_some(frame.best_ask.as_ref())
+                        .flatten(),
+                )
                 .filter_map(|l| ceil_price_to_tick(l.price, grid.tick))
                 .filter_map(|p| grouped.quantity(BookColumnSide::Ask, p).map(|q| (p, q)));
             self.size_cues.observe_levels(bid_iter, ask_iter, now);
@@ -652,9 +670,9 @@ impl ReadOnlyOrderBookView {
                 self.last_auto_center = Some(now);
             }
         } else if self.follow_center && !self.is_hovered {
-            let cooldown_ready = self.last_auto_center.is_none_or(|last| {
-                now.saturating_duration_since(last) >= AUTO_CENTER_COOLDOWN
-            });
+            let cooldown_ready = self
+                .last_auto_center
+                .is_none_or(|last| now.saturating_duration_since(last) >= AUTO_CENTER_COOLDOWN);
             if cooldown_ready
                 && let Some(target) = self
                     .frame
@@ -728,13 +746,15 @@ impl Render for ReadOnlyOrderBookView {
                     for row in &f.rows {
                         if let Some(b) = row.bid.as_ref()
                             && let Some(p) = floor_price_to_tick(b.price, grid.tick)
-                            && let Some(cue) = self.size_cues.active_cue(BookColumnSide::Bid, p, now)
+                            && let Some(cue) =
+                                self.size_cues.active_cue(BookColumnSide::Bid, p, now)
                         {
                             map.insert((BookColumnSide::Bid, p), cue);
                         }
                         if let Some(a) = row.ask.as_ref()
                             && let Some(p) = ceil_price_to_tick(a.price, grid.tick)
-                            && let Some(cue) = self.size_cues.active_cue(BookColumnSide::Ask, p, now)
+                            && let Some(cue) =
+                                self.size_cues.active_cue(BookColumnSide::Ask, p, now)
                         {
                             map.insert((BookColumnSide::Ask, p), cue);
                         }
@@ -742,13 +762,15 @@ impl Render for ReadOnlyOrderBookView {
                     if f.rows.is_empty() {
                         if let Some(b) = f.best_bid.as_ref()
                             && let Some(p) = floor_price_to_tick(b.price, grid.tick)
-                            && let Some(cue) = self.size_cues.active_cue(BookColumnSide::Bid, p, now)
+                            && let Some(cue) =
+                                self.size_cues.active_cue(BookColumnSide::Bid, p, now)
                         {
                             map.insert((BookColumnSide::Bid, p), cue);
                         }
                         if let Some(a) = f.best_ask.as_ref()
                             && let Some(p) = ceil_price_to_tick(a.price, grid.tick)
-                            && let Some(cue) = self.size_cues.active_cue(BookColumnSide::Ask, p, now)
+                            && let Some(cue) =
+                                self.size_cues.active_cue(BookColumnSide::Ask, p, now)
                         {
                             map.insert((BookColumnSide::Ask, p), cue);
                         }
@@ -903,9 +925,8 @@ fn render_header(
                 .filter(|delta| *delta >= 0)
                 .map(|delta| grouped_fixed_point_text(delta, frame.price_scale))
         });
-        let tick_label = effective_tick.map(|tick| {
-            fixed_tick_price_text(tick, frame.price_scale, tick)
-        });
+        let tick_label =
+            effective_tick.map(|tick| fixed_tick_price_text(tick, frame.price_scale, tick));
         let cycle_step = order_book.clone();
         let reset_trades = order_book.clone();
         div()
@@ -1004,8 +1025,7 @@ fn render_header(
                             .cursor_pointer()
                             .hover(move |el| el.bg(gpui_color(colors.hover_bg)))
                             .on_click(move |_, _, cx| {
-                                reset_trades
-                                    .update(cx, ReadOnlyOrderBookView::reset_sticky_trades);
+                                reset_trades.update(cx, ReadOnlyOrderBookView::reset_sticky_trades);
                                 cx.stop_propagation();
                             })
                             .child("CLR")
@@ -1246,8 +1266,7 @@ fn render_virtualized_ladder_list(
             move |range, _, _| {
                 visible_range.set(Some((range.start, range.end)));
                 let levels = GroupedBookLevels::new(list_frame.as_ref(), grid.tick);
-                let sample_depth =
-                    price_grid_visible_p90_quantity(&levels, grid, range.clone());
+                let sample_depth = price_grid_visible_p90_quantity(&levels, grid, range.clone());
                 let next_depth = smooth_reference_max(smoothed_depth_max.get(), sample_depth);
                 smoothed_depth_max.set(next_depth);
                 let maximum_quantity = (next_depth.round() as i64).max(sample_depth.min(1));
@@ -1265,8 +1284,10 @@ fn render_virtualized_ladder_list(
                     .filter_map(|index| {
                         let price = grid.price_at(index)?;
                         let side = row_side_for_price(list_frame.as_ref(), price, grid.tick);
-                        let bid_level = levels.level(list_frame.as_ref(), BookColumnSide::Bid, price);
-                        let ask_level = levels.level(list_frame.as_ref(), BookColumnSide::Ask, price);
+                        let bid_level =
+                            levels.level(list_frame.as_ref(), BookColumnSide::Bid, price);
+                        let ask_level =
+                            levels.level(list_frame.as_ref(), BookColumnSide::Ask, price);
                         let sticky_vol = grouped_trade_volumes_at_price(
                             sticky_volumes.as_ref(),
                             price,
@@ -1328,7 +1349,8 @@ fn render_virtualized_ladder_list(
         layout.item_count(),
         move |range, _, _| {
             visible_range.set(Some((range.start, range.end)));
-            let sample_depth = ladder_visible_p90_quantity(list_frame.as_ref(), layout, range.clone());
+            let sample_depth =
+                ladder_visible_p90_quantity(list_frame.as_ref(), layout, range.clone());
             let next_depth = smooth_reference_max(smoothed_depth_max.get(), sample_depth);
             smoothed_depth_max.set(next_depth);
             let maximum_quantity = (next_depth.round() as i64).max(sample_depth.min(1));
@@ -1403,7 +1425,8 @@ fn render_static_price_row(
     let click_side = order_book_level_side(side);
     let order_book = interaction.order_book.clone();
     let drop_order_book = interaction.order_book.clone();
-    let working_order = grouped_working_order_at(interaction.working_orders, click_side, price, tick);
+    let working_order =
+        grouped_working_order_at(interaction.working_orders, click_side, price, tick);
     let drag = working_order
         .as_ref()
         .map(|order| working_order_drag(order, price, frame.price_scale, theme));
@@ -1577,7 +1600,10 @@ fn render_ladder_item(
                 BookColumnSide::Ask,
                 columns,
                 interaction,
-                sticky_volumes.get(&level.price).copied().unwrap_or_default(),
+                sticky_volumes
+                    .get(&level.price)
+                    .copied()
+                    .unwrap_or_default(),
                 last_traded_price == Some(level.price),
                 RowRenderStats::raw(maximum_quantity, maximum_trade_quantity),
             )
@@ -1590,7 +1616,10 @@ fn render_ladder_item(
                 BookColumnSide::Bid,
                 columns,
                 interaction,
-                sticky_volumes.get(&level.price).copied().unwrap_or_default(),
+                sticky_volumes
+                    .get(&level.price)
+                    .copied()
+                    .unwrap_or_default(),
                 last_traded_price == Some(level.price),
                 RowRenderStats::raw(maximum_quantity, maximum_trade_quantity),
             )
@@ -2266,7 +2295,11 @@ fn resting_quantity_cell_direct(
 ) -> AnyElement {
     let appearance = order_book_side_appearance(theme, column_side);
     let large_lot = level.is_some_and(|level| {
-        is_large_lot(level.quantity, quantity_scale, highlights.large_lot_quantity())
+        is_large_lot(
+            level.quantity,
+            quantity_scale,
+            highlights.large_lot_quantity(),
+        )
     });
     let mut cell = quantity_cell(
         width,
@@ -2278,7 +2311,9 @@ fn resting_quantity_cell_direct(
     if let Some((direction, intensity)) = size_cue {
         let cue_color = match direction {
             SizeChangeDirection::Increased => appearance.edge.with_alpha(0.22 * intensity),
-            SizeChangeDirection::Decreased => theme.colors.text_secondary.with_alpha(0.14 * intensity),
+            SizeChangeDirection::Decreased => {
+                theme.colors.text_secondary.with_alpha(0.14 * intensity)
+            }
         };
         cell = cell.bg(gpui_color(cue_color));
     }
@@ -3200,14 +3235,26 @@ mod tests {
             ask: btc.best_ask.clone(),
         }];
         let mult = default_grouping_multiplier(&btc, 10_000_000);
-        assert!(mult >= 50, "BTC $0.10 tick auto-groups to at least $5 (got mult={mult})");
+        assert!(
+            mult >= 50,
+            "BTC $0.10 tick auto-groups to at least $5 (got mult={mult})"
+        );
         let tick = effective_tick_size(&btc, None).expect("effective tick");
         let grouped = GroupedBookLevels::new(&btc, tick);
         let bid_bucket = floor_price_to_tick(7_000_000_000_000, tick).unwrap();
         let ask_bucket = ceil_price_to_tick(7_000_010_000_000, tick).unwrap();
-        assert!(bid_bucket < ask_bucket, "grouped bids floor and asks ceil without crossing");
-        assert_eq!(grouped.quantity(BookColumnSide::Bid, bid_bucket), Some(150_000_000_000));
-        assert_eq!(grouped.quantity(BookColumnSide::Ask, ask_bucket), Some(200_000_000_000));
+        assert!(
+            bid_bucket < ask_bucket,
+            "grouped bids floor and asks ceil without crossing"
+        );
+        assert_eq!(
+            grouped.quantity(BookColumnSide::Bid, bid_bucket),
+            Some(150_000_000_000)
+        );
+        assert_eq!(
+            grouped.quantity(BookColumnSide::Ask, ask_bucket),
+            Some(200_000_000_000)
+        );
         assert_eq!(compact_dom_quantity_text(150_000_000_000, 8), "1.5K");
         assert_eq!(compact_dom_quantity_text(480_000_000_000_000, 8), "4.8M");
     }
@@ -3865,11 +3912,19 @@ mod tests {
             );
             let frame = view.frame().expect("installed frame");
             assert_eq!(
-                price_delta(grouped_trade_volumes_at_price(&frame.traded_volumes, 20_025, 25)),
+                price_delta(grouped_trade_volumes_at_price(
+                    &frame.traded_volumes,
+                    20_025,
+                    25
+                )),
                 0
             );
             assert_eq!(
-                price_delta(grouped_trade_volumes_at_price(&frame.traded_volumes, 20_050, 25)),
+                price_delta(grouped_trade_volumes_at_price(
+                    &frame.traded_volumes,
+                    20_050,
+                    25
+                )),
                 1
             );
 

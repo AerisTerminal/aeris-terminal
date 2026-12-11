@@ -25,7 +25,9 @@ const RECONCILING: &str =
 /// `Display` is the English notice the diagnostics log records.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VenueNoticeKind {
-    OrderEntryLoginFailed { reason: String },
+    OrderEntryLoginFailed {
+        reason: String,
+    },
     /// A deal or position the owner could not account; new orders are blocked until a
     /// reconcile accounts it.
     PositionUnaccounted {

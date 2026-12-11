@@ -100,11 +100,19 @@ pub struct AgreementBodyChunk {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DecodedRepositoryMessage {
     UnacceptedAgreement(UnacceptedAgreementSummary),
-    UnacceptedAgreementsComplete { accepted: bool },
+    UnacceptedAgreementsComplete {
+        accepted: bool,
+    },
     AgreementChunk(AgreementBodyChunk),
-    AgreementComplete { accepted: bool },
-    AcceptAgreement { accepted: bool },
-    SetMarketDataSelfCertStatus { accepted: bool },
+    AgreementComplete {
+        accepted: bool,
+    },
+    AcceptAgreement {
+        accepted: bool,
+    },
+    SetMarketDataSelfCertStatus {
+        accepted: bool,
+    },
     /// Handler frame carrying `rp_code` 7 ("no data") with no payload row.
     NoData,
 }

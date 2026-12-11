@@ -71,13 +71,15 @@ impl DiagnosticsUploaderConfig {
         install_generation: u64,
         readiness_mode: bool,
     ) -> Self {
-        let env_enabled = std::env::var("AERIS_DIAGNOSTICS_UPLOAD").ok().is_none_or(|v| {
-            let trimmed = v.trim();
-            !(trimmed == "0"
-                || trimmed.eq_ignore_ascii_case("false")
-                || trimmed.eq_ignore_ascii_case("off")
-                || trimmed.eq_ignore_ascii_case("no"))
-        });
+        let env_enabled = std::env::var("AERIS_DIAGNOSTICS_UPLOAD")
+            .ok()
+            .is_none_or(|v| {
+                let trimmed = v.trim();
+                !(trimmed == "0"
+                    || trimmed.eq_ignore_ascii_case("false")
+                    || trimmed.eq_ignore_ascii_case("off")
+                    || trimmed.eq_ignore_ascii_case("no"))
+            });
         let endpoint = std::env::var("AERIS_DIAGNOSTICS_ENDPOINT")
             .ok()
             .map(|v| v.trim().to_string())
@@ -425,7 +427,9 @@ mod tests {
         sync::Mutex,
     };
 
-    fn spawn_mock_server(expected_requests: usize) -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    fn spawn_mock_server(
+        expected_requests: usize,
+    ) -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let addr = listener.local_addr().expect("local addr");
         let received = Arc::new(Mutex::new(Vec::new()));

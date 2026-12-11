@@ -602,7 +602,9 @@ impl WorkspaceSurface {
         cx: &mut Context<Self>,
     ) {
         self.trading_pnl.order_entry.ticket.order_type = action;
-        if action != TicketAction::Limit && self.order_ticket.open_menu == Some(TicketMenu::LimitSide) {
+        if action != TicketAction::Limit
+            && self.order_ticket.open_menu == Some(TicketMenu::LimitSide)
+        {
             self.order_ticket.open_menu = None;
         }
         if action == TicketAction::Limit && !self.trading_pnl.order_entry.ticket.offset_enabled {
@@ -810,8 +812,10 @@ impl WorkspaceSurface {
             let touch = frame.as_deref().map_or_default(TicketTouch::of_frame);
             let pricing = match (settings.order_type, frame.as_deref()) {
                 (TicketAction::Market, _) => TicketPricing::default(),
-                (_, Some(_)) => ticket_pricing(settings.order_type, side, ticks_diff, entries, touch)
-                    .map_err(str::to_string)?,
+                (_, Some(_)) => {
+                    ticket_pricing(settings.order_type, side, ticks_diff, entries, touch)
+                        .map_err(str::to_string)?
+                }
                 (_, None) => {
                     return Err(tr!(aeris_localization::trading::NO_ORDER_BOOK).to_string());
                 }
@@ -835,7 +839,11 @@ impl WorkspaceSurface {
             let kind = settings.order_type.label().get();
             match offset.unit {
                 DistanceUnit::Ticks => {
-                    tr!(panels::TICKET_SUMMARY_RESTING, kind = kind, ticks = offset.distance)
+                    tr!(
+                        panels::TICKET_SUMMARY_RESTING,
+                        kind = kind,
+                        ticks = offset.distance
+                    )
                 }
                 DistanceUnit::Percent => tr!(
                     panels::TICKET_SUMMARY_RESTING_PERCENT,
@@ -1637,7 +1645,12 @@ fn quantity_field(state: &TradingOrderControlsState<'_>) -> impl IntoElement + u
 
 /// A ghost button sized to sit inside the quantity or price field; its glyph is smaller than
 /// a button icon, so it is a child rather than the button's icon.
-fn step_button(id: &'static str, plus: bool, aria_label: &'static str, theme: &AerisTheme) -> Button {
+fn step_button(
+    id: &'static str,
+    plus: bool,
+    aria_label: &'static str,
+    theme: &AerisTheme,
+) -> Button {
     Button::new(id, theme)
         .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Sm)
@@ -2140,7 +2153,6 @@ pub(super) fn is_ticket_limit_draft_intent(intent: &ChartTradingIntent) -> bool 
 /// How many ticks away from the touch a fresh Limit draft line starts at minimum.
 const INITIAL_LIMIT_OFFSET_TICKS: i64 = 4;
 
-
 /// The initial limit price anchored when entering Limit mode: resting at least
 /// `INITIAL_LIMIT_OFFSET_TICKS` (or ~0.10% of the price, snapped to the tick grid) below the bid
 /// for a Buy Limit or above the ask for a Sell Limit, so the line is visibly clear of the live
@@ -2165,9 +2177,10 @@ fn initial_limit_price(market: &TicketMarket, side: aeris_trading::OrderSide) ->
             (pct > 0).then_some(pct)
         });
     match (side, offset) {
-        (aeris_trading::OrderSide::Buy, Some(offset)) => {
-            base.checked_sub(offset).filter(|price| *price > 0).or(Some(base))
-        }
+        (aeris_trading::OrderSide::Buy, Some(offset)) => base
+            .checked_sub(offset)
+            .filter(|price| *price > 0)
+            .or(Some(base)),
         (aeris_trading::OrderSide::Sell, Some(offset)) => base.checked_add(offset).or(Some(base)),
         (_, None) => Some(base),
     }
@@ -2356,19 +2369,22 @@ fn limit_side_picker(state: &TradingOrderControlsState<'_>) -> MenuAnchor {
     };
     let menu = open.then(|| {
         select_menu("ticket_limit_side_menu", theme).children(
-            [aeris_trading::OrderSide::Buy, aeris_trading::OrderSide::Sell]
-                .into_iter()
-                .enumerate()
-                .map(|(index, side)| {
-                    let choose = state.app.clone();
-                    MenuRow::compact(("ticket_limit_side_option", index), side_label(side), theme)
-                        .checked(side == selected)
-                        .on_click(move |_, window, cx| {
-                            choose.update(cx, |surface, surface_cx| {
-                                surface.set_ticket_limit_side(side, window, surface_cx);
-                            });
-                        })
-                }),
+            [
+                aeris_trading::OrderSide::Buy,
+                aeris_trading::OrderSide::Sell,
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, side)| {
+                let choose = state.app.clone();
+                MenuRow::compact(("ticket_limit_side_option", index), side_label(side), theme)
+                    .checked(side == selected)
+                    .on_click(move |_, window, cx| {
+                        choose.update(cx, |surface, surface_cx| {
+                            surface.set_ticket_limit_side(side, window, surface_cx);
+                        });
+                    })
+            }),
         )
     });
     let trigger = Button::new("ticket_limit_side", theme)
@@ -2400,16 +2416,19 @@ fn price_step_buttons(
     current_units: Option<i64>,
 ) -> Div {
     let theme = state.theme;
-    let tick = market.and_then(|market| market.touch.tick).filter(|tick| *tick > 0);
+    let tick = market
+        .and_then(|market| market.touch.tick)
+        .filter(|tick| *tick > 0);
     let step = |id: &'static str, plus: bool| {
         let app = state.app.clone();
-        let next = market
-            .cloned()
-            .zip(current_units)
-            .zip(tick)
-            .and_then(|((market, units), tick)| {
-                stepped_ticket_price(units, tick, plus).map(|price| (market, price))
-            });
+        let next =
+            market
+                .cloned()
+                .zip(current_units)
+                .zip(tick)
+                .and_then(|((market, units), tick)| {
+                    stepped_ticket_price(units, tick, plus).map(|price| (market, price))
+                });
         let aria = if plus {
             tr!(panels::TICKET_INCREASE_PRICE)
         } else {
@@ -2424,7 +2443,13 @@ fn price_step_buttons(
                 };
                 app.update(cx, |surface, surface_cx| {
                     surface.hold_ticket_price(
-                        field, market, Some(*price), false, true, window, surface_cx,
+                        field,
+                        market,
+                        Some(*price),
+                        false,
+                        true,
+                        window,
+                        surface_cx,
                     );
                 });
             })

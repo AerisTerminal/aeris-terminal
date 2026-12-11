@@ -992,12 +992,7 @@ pub(super) fn apply_trading_snapshot(
                 account.environment != aeris_trading::AccountEnvironment::Simulated
                     && snapshot.connected_broker_accounts.contains(&account.id)
             })
-            .or_else(|| {
-                snapshot
-                    .accounts
-                    .iter()
-                    .find(|account| selectable(account))
-            })
+            .or_else(|| snapshot.accounts.iter().find(|account| selectable(account)))
             .or_else(|| snapshot.accounts.first())
             .map(|account| account.id.clone());
     }

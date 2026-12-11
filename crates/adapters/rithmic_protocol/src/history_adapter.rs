@@ -958,8 +958,12 @@ pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
         };
     }
     collected.sort_unstable_by_key(|tick| (tick.exchange_unix_nanos, tick.price, tick.quantity));
-    let earliest = collected.first().map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
-    let latest = collected.last().map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
+    let earliest = collected
+        .first()
+        .map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
+    let latest = collected
+        .last()
+        .map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
     aeris_observability::diagnostic!(
         "Aeris Rithmic footprint backfill complete for {}:{}: chunks={} ticks={} earliest_sec={:?} latest_sec={:?} truncated={}",
         instrument.descriptor.venue_id,

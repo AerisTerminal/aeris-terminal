@@ -19,7 +19,8 @@ pub(super) fn dense_overlay_height(rows: f32) -> f32 {
 
 pub(super) fn scaled_dense_overlay_height(rows: f32, scale: MenuScale) -> f32 {
     // The `MenuPanel` inset plus a 1px border allowance on each side, around dense rows.
-    2.0 * (scale.len(MENU_PANEL_INSET) + 1.0) + scale.len(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT) * rows
+    2.0 * (scale.len(MENU_PANEL_INSET) + 1.0)
+        + scale.len(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT) * rows
 }
 
 /// Top of a panel's first row below its origin: the 1px border allowance and the scaled inset.
