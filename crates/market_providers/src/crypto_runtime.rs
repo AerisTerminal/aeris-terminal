@@ -1053,7 +1053,7 @@ impl CryptoTradeBatcher {
         self.last_flush = Instant::now();
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }

@@ -1394,8 +1394,8 @@ mod tests {
             .expect("snapshot succeeds")
             .expect("first snapshot publishes");
         assert_eq!(snapshot.counters.coalesced_ui_updates, 3);
-        assert!(snapshot.memory.current_bytes > 0);
-        assert!(snapshot.memory.configured_bound_bytes >= snapshot.memory.current_bytes);
+        assert!(snapshot.memory.current > 0);
+        assert!(snapshot.memory.configured_bound >= snapshot.memory.current);
         assert_eq!(
             snapshot.queues[DiagnosticsQueue::UiUpdate as usize].high_water_items,
             2

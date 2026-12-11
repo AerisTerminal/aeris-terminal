@@ -284,9 +284,9 @@ impl QueueDiagnostics {
 /// Current and high-water approximate runtime memory.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MemoryDiagnostics {
-    pub current_bytes: usize,
-    pub high_water_bytes: usize,
-    pub configured_bound_bytes: usize,
+    pub current: usize,
+    pub high_water: usize,
+    pub configured_bound: usize,
 }
 
 impl MemoryDiagnostics {
@@ -304,12 +304,12 @@ impl MemoryDiagnostics {
                 maximum: bound_bytes,
             });
         }
-        if self.configured_bound_bytes != 0 && self.configured_bound_bytes != bound_bytes {
+        if self.configured_bound != 0 && self.configured_bound != bound_bytes {
             return Err(DiagnosticsError::CapacityChanged);
         }
-        self.current_bytes = current_bytes;
-        self.high_water_bytes = self.high_water_bytes.max(current_bytes);
-        self.configured_bound_bytes = bound_bytes;
+        self.current = current_bytes;
+        self.high_water = self.high_water.max(current_bytes);
+        self.configured_bound = bound_bytes;
         Ok(())
     }
 }
@@ -357,10 +357,10 @@ impl From<[u64; FeedCounter::COUNT]> for FeedCounterSnapshot {
 /// Per-second rates expressed in milli-events per second without floating point.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct FeedRateSnapshot {
-    pub trades_per_second_milli: u64,
-    pub quotes_per_second_milli: u64,
-    pub depth_updates_per_second_milli: u64,
-    pub publications_per_second_milli: u64,
+    pub trades: u64,
+    pub quotes: u64,
+    pub depth_updates: u64,
+    pub publications: u64,
 }
 
 /// Bounded approximate percentile evidence from one fixed histogram.
@@ -792,10 +792,10 @@ impl FeedDiagnostics {
                     .saturating_add(baseline.counters[FeedCounter::DepthDeltas as usize]),
             );
         FeedRateSnapshot {
-            trades_per_second_milli: rate(FeedCounter::Trades),
-            quotes_per_second_milli: rate(FeedCounter::Quotes),
-            depth_updates_per_second_milli: events_per_second_milli(depth, elapsed),
-            publications_per_second_milli: rate(FeedCounter::Publications),
+            trades: rate(FeedCounter::Trades),
+            quotes: rate(FeedCounter::Quotes),
+            depth_updates: events_per_second_milli(depth, elapsed),
+            publications: rate(FeedCounter::Publications),
         }
     }
 }
@@ -902,7 +902,7 @@ mod tests {
             .expect("cadence boundary publishes");
         assert_eq!(first.counters.trades, 1);
         assert_eq!(second.counters.trades, 2);
-        assert_eq!(second.rates.trades_per_second_milli, 4_000);
+        assert_eq!(second.rates.trades, 4_000);
     }
 
     #[test]
@@ -921,8 +921,8 @@ mod tests {
             .expect("rate snapshot succeeds")
             .expect("rate snapshot publishes");
         assert_eq!(snapshot.counters.gaps, u64::MAX);
-        assert_eq!(snapshot.rates.depth_updates_per_second_milli, 10_000);
-        assert_eq!(snapshot.rates.publications_per_second_milli, 10_000);
+        assert_eq!(snapshot.rates.depth_updates, 10_000);
+        assert_eq!(snapshot.rates.publications, 10_000);
     }
 
     #[test]
@@ -948,8 +948,8 @@ mod tests {
         assert_eq!(queue.current_items, 2);
         assert_eq!(queue.high_water_items, 4);
         assert_eq!(queue.high_water_bytes, 400);
-        assert_eq!(snapshot.memory.current_bytes, 2_048);
-        assert_eq!(snapshot.memory.high_water_bytes, 4_096);
+        assert_eq!(snapshot.memory.current, 2_048);
+        assert_eq!(snapshot.memory.high_water, 4_096);
         assert_eq!(
             diagnostics.observe_queue(DiagnosticsQueue::UiUpdate, 9, 8, 1, 800),
             Err(DiagnosticsError::OccupancyExceedsCapacity)

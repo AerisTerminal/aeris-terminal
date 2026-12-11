@@ -204,10 +204,18 @@ fn run_monitor(
     }
     target.scheduled_on = Some(run_loop);
     let _published = PublishedRunLoop::publish(run_loop_slot, run_loop)?;
+    monitor_changes(&target, callback, cancelled, ready)
+}
 
+fn monitor_changes(
+    target: &ReachabilityTarget,
+    callback: &ChangeCallback,
+    cancelled: &AtomicBool,
+    ready: &SyncSender<Result<(), RegistrationError>>,
+) -> Result<(), RegistrationError> {
     let mut flags = 0_u32;
     // SAFETY: The target is live and `flags` is a writable out-parameter.
-    if unsafe { SCNetworkReachabilityGetFlags(reachability, &raw mut flags) } == 0 {
+    if unsafe { SCNetworkReachabilityGetFlags(target.reachability, &raw mut flags) } == 0 {
         return Err(RegistrationError::new(
             "SCNetworkReachabilityGetFlags",
             None,
