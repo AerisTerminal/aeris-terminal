@@ -282,14 +282,9 @@ impl TerminalApp {
         self.track_fullscreen_hint(window, cx);
         self.update_toasts(window, cx);
         self.absorb_render_requests(window, cx);
-        let active_surface = self.active_surface();
-        let pending_limit_commit = active_surface.update(cx, |surface, surface_cx| {
+        self.active_surface().update(cx, |surface, surface_cx| {
             surface.flush_pending_ticket_price_inputs(window, surface_cx);
-            surface.take_pending_limit_commit()
         });
-        if let Some(side) = pending_limit_commit {
-            self.request_ticket_order(active_surface, side, window, cx);
-        }
         self.synchronize_linked_charts(cx);
         self.sync_layout_drawings(cx);
         self.sync_drawing_context_toolbar(cx);

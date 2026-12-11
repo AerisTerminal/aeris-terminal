@@ -81,7 +81,7 @@ impl AerisChartView {
     }
 
     fn move_active_draft_order(&mut self, y_pane: f64, cx: &mut Context<Self>) {
-        let Some(order_id) = self.active_draft_order_drag.clone() else {
+        let Some((order_id, _)) = self.active_draft_order_drag.clone() else {
             return;
         };
         let Some(raw_price) = self.engine.series_coordinate_to_price(0, y_pane) else {
@@ -245,8 +245,15 @@ impl AerisChartView {
         cx.emit(ChartHostEvent::Activate);
         if event.button == gpui::MouseButton::Left {
             let (x, y) = self.pane_coords(event.position);
-            if let Some(order_id) = self.draft_order_hit_at(x, y) {
-                self.active_draft_order_drag = Some(order_id);
+            if let Some(order_id) = self.draft_order_hit_at(x, y)
+                && let Some(order) = self
+                    .engine
+                    .trading_snapshot()
+                    .orders
+                    .into_iter()
+                    .find(|order| order.id.as_str() == order_id)
+            {
+                self.active_draft_order_drag = Some((order_id, order.price));
                 self.hovering_draft_order = true;
                 cx.notify();
                 return;
@@ -306,7 +313,7 @@ impl AerisChartView {
         if self.pointer_suspended() {
             return;
         }
-        if let Some(order_id) = self.active_draft_order_drag.take() {
+        if let Some((order_id, initial_price)) = self.active_draft_order_drag.take() {
             let price = self
                 .engine
                 .trading_snapshot()
@@ -314,7 +321,9 @@ impl AerisChartView {
                 .iter()
                 .find(|order| order.id.as_str() == order_id)
                 .map(|order| order.price);
-            if let Some(price) = price {
+            if let Some(price) = price
+                && (price - initial_price).abs() > f64::EPSILON
+            {
                 cx.emit(ChartHostEvent::OrderDraftCommitted { order_id, price });
             }
             cx.stop_propagation();

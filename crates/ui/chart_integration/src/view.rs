@@ -951,7 +951,7 @@ pub struct AerisChartView {
     /// Host-owned draft order identifier (if any) that can be dragged vertically on the chart.
     draggable_draft_order_id: Option<String>,
     /// Active drag gesture on `draggable_draft_order_id`.
-    active_draft_order_drag: Option<String>,
+    active_draft_order_drag: Option<(String, f64)>,
     /// Whether the pointer currently hovers over the draggable draft order line.
     hovering_draft_order: bool,
     /// Monotonic revision of stable user-authored chart presentation state.
@@ -2193,10 +2193,8 @@ impl AerisChartView {
             return;
         }
         self.draggable_draft_order_id = order_id;
-        if self.active_draft_order_drag != self.draggable_draft_order_id {
-            self.active_draft_order_drag = None;
-            self.hovering_draft_order = false;
-        }
+        self.active_draft_order_drag = None;
+        self.hovering_draft_order = false;
     }
 
     /// Replaces the chart trading layer from host-authoritative runtime state.

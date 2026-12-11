@@ -1558,7 +1558,7 @@ fn chart_working_orders<'a>(
                 parent_order_id: semantics.parent_order_id,
                 bracket_id: semantics.bracket_id.clone(),
                 oco_group_id: semantics.bracket_id,
-                revision: 0,
+                revision: order.revision,
                 annotations: semantics.annotations,
             })
         })
@@ -2212,6 +2212,7 @@ fn app_stale_order_notice_and_line(
                 line.price = price;
                 line.stop_price = chart_price(current.stop_price);
                 line.quantity = chart_quantity(current.quantity).unwrap_or(line.quantity);
+                line.revision = current.revision;
                 snapshot.orders.push(line.clone());
             }
         }
@@ -2401,7 +2402,7 @@ fn dispatch_chart_modify(
     cx: &mut Context<WorkspaceSurface>,
 ) {
     let sequence = intent.sequence;
-    let order_revision = order.revision;
+    let order_revision = intent.base_revision;
     let prepared = chart_modify_from_intent(intent, order, app, cx)
         .map(|command| (command, app.lifecycle.trading().clone()));
     let (command, service) = match prepared {

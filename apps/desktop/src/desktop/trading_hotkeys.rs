@@ -282,8 +282,7 @@ impl TerminalApp {
         }
     }
 
-    /// Places an order from the order ticket or its interactive chart Limit line: sends
-    /// immediately when one-click trading is enabled, otherwise opens the confirmation dialog.
+    /// Submits an order through the ticket buttons using the configured confirmation preference.
     pub(super) fn request_ticket_order(
         &mut self,
         surface: Entity<WorkspaceSurface>,

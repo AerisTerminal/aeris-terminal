@@ -356,8 +356,6 @@ pub(super) struct OrderTicketControls {
     pending_price_sync: [Option<String>; 2],
     /// Whether the user has explicitly dragged, typed, or stepped the Limit price.
     limit_price_user_placed: bool,
-    /// Set when the user drops the chart Limit line to commit it on the next frame with `Window`.
-    pending_limit_commit: bool,
     prices: TicketPrices,
     open_menu: Option<TicketMenu>,
 }
@@ -380,7 +378,6 @@ impl OrderTicketControls {
             price_inputs,
             pending_price_sync: [None, None],
             limit_price_user_placed: false,
-            pending_limit_commit: false,
             prices: TicketPrices::default(),
             open_menu: None,
         }
@@ -598,7 +595,7 @@ impl WorkspaceSurface {
     /// Switches the ticket's order type. Entering Limit mode anchors an unset limit price
     /// away from the market touch on the chosen side so the chart draft line is immediately
     /// visible and ready to drag.
-    fn set_ticket_order_type(
+    pub(super) fn set_ticket_order_type(
         &mut self,
         action: TicketAction,
         window: &mut Window,
@@ -700,20 +697,24 @@ impl WorkspaceSurface {
         order_id: &str,
         price: f64,
         cx: &mut Context<Self>,
-    ) {
-        if order_id != TICKET_LIMIT_DRAFT_ORDER_ID {
-            return;
+    ) -> bool {
+        let settings = self.trading_pnl.order_entry.ticket;
+        if order_id != TICKET_LIMIT_DRAFT_ORDER_ID
+            || settings.order_type != TicketAction::Limit
+            || settings.offset_enabled
+        {
+            return false;
         }
         let Some(product) = self.product.as_ref() else {
-            return;
+            return false;
         };
         let Ok(scale) = u8::try_from(product.price_scale) else {
-            return;
+            return false;
         };
         let Some(units) =
             snapped_chart_price_units(price, product.price_scale, product.price_increment)
         else {
-            return;
+            return false;
         };
         self.order_ticket
             .prices
@@ -724,35 +725,29 @@ impl WorkspaceSurface {
             Some(market_price_text(units, u32::from(scale)));
         self.order_ticket.limit_price_user_placed = true;
         cx.notify();
+        true
     }
 
-    /// Commits a chart Limit line drop so the next frame opens the confirmation dialog (or
-    /// places the working Limit order immediately when one-click trading is enabled).
+    /// Submits the Limit order placed by the chart gesture.
     pub(super) fn commit_chart_limit_draft_price(
         &mut self,
         order_id: &str,
         price: f64,
         cx: &mut Context<Self>,
     ) {
-        if order_id != TICKET_LIMIT_DRAFT_ORDER_ID {
+        if !self.apply_chart_limit_draft_price(order_id, price, cx) {
             return;
         }
-        self.apply_chart_limit_draft_price(order_id, price, cx);
-        if self.trading_pnl.order_entry.ticket.order_type == TicketAction::Limit
-            && !self.trading_pnl.order_entry.ticket.offset_enabled
-        {
-            self.order_ticket.pending_limit_commit = true;
-            cx.notify();
+        let side = self.trading_pnl.order_entry.ticket.limit_side;
+        match self.summarize_ticket_order(side, cx) {
+            Ok(_) => self.dispatch_ticket_order_now(side, cx),
+            Err(reason) => {
+                self.lifecycle
+                    .trading_feedback()
+                    .record_for_pane(&self.trading_pane_token, Err(reason));
+                cx.notify();
+            }
         }
-    }
-
-    /// Consumes a pending chart Limit drop, returning the user-chosen side to place.
-    pub(super) fn take_pending_limit_commit(&mut self) -> Option<aeris_trading::OrderSide> {
-        if self.order_ticket.pending_limit_commit {
-            self.order_ticket.pending_limit_commit = false;
-            return Some(self.trading_pnl.order_entry.ticket.limit_side);
-        }
-        None
     }
 
     /// Validates the order ticket's current order for `side` and formats its confirmation message.
@@ -1897,7 +1892,7 @@ fn offset_field(state: &TradingOrderControlsState<'_>) -> Div {
 
 /// The order type the ticket's picker selects; Buy and Sell send it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum TicketAction {
+pub(super) enum TicketAction {
     /// At the market.
     Market,
     /// A limit order at the Limit field, or with Ticks diff on `offset` ticks behind the

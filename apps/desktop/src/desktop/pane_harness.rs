@@ -782,6 +782,71 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
         assert!(session.position().is_none(), "flatten closes the position");
         assert_eq!(session.fills().count(), 2);
     });
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.set_ticket_order_type(order_ticket::TicketAction::Limit, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let (hit, draft_price) = cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let draft = pane.ticket_limit_draft_order(cx).expect("Limit draft");
+        let hit = pane
+            .chart
+            .as_ref()
+            .expect("chart")
+            .read(cx)
+            .diagnostic_trading_order_hit_point(draft.id.as_str(), draft.price)
+            .expect("painted draft line");
+        (hit, draft.price)
+    });
+    let button = gpui::MouseButton::Left;
+    let modifiers = gpui::Modifiers::none();
+    cx.simulate_mouse_down(hit, button, modifiers);
+    cx.simulate_mouse_up(hit, button, modifiers);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let ticket = harness.pane.read(cx).bar_replay_ticket(cx).expect("ticket");
+        assert_eq!(ticket.working_orders, 0, "a plain click never submits");
+    });
+    let lower = gpui::point(hit.x, hit.y + gpui::px(18.0));
+    cx.simulate_mouse_down(hit, button, modifiers);
+    cx.simulate_mouse_move(lower, Some(button), modifiers);
+    cx.simulate_mouse_up(lower, button, modifiers);
+    cx.run_until_parked();
+    let (working_id, working_price, working_hit) = cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let session = pane.bar_replay.trading.as_ref().expect("replay session");
+        let [order] = session.orders() else {
+            panic!("dropping the draft should submit one working order");
+        };
+        assert_eq!(order.side, aeris_trading::OrderSide::Buy);
+        let price = chart_price(Some(order.price)).expect("order price");
+        assert!(price < draft_price);
+        let chart = pane.chart.as_ref().expect("chart").read(cx);
+        let projected = chart.trading_snapshot();
+        let [line] = projected.orders.as_slice() else {
+            panic!("the chart should show the working order");
+        };
+        let hit = chart
+            .diagnostic_trading_order_hit_point(line.id.as_str(), price)
+            .expect("painted working order");
+        (order.id, order.price, hit)
+    });
+    let lower = gpui::point(working_hit.x, working_hit.y + gpui::px(18.0));
+    cx.simulate_mouse_down(working_hit, button, modifiers);
+    cx.simulate_mouse_move(lower, Some(button), modifiers);
+    cx.simulate_mouse_up(lower, button, modifiers);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let session = pane.bar_replay.trading.as_ref().expect("replay session");
+        let [order] = session.orders() else {
+            panic!("amending a limit should keep one working order");
+        };
+        assert_eq!(order.id, working_id);
+        assert!(order.price.units() < working_price.units());
+    });
     assert!(
         subscription
             .recv_timeout(Duration::from_millis(300))
