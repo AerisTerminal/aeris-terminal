@@ -115,7 +115,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aeris_account_runtime"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_observability",
  "aeris_platform_runtime",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_binance_market_adapter"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_bybit_market_adapter"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_chart_integration"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_charts_engine",
  "aeris_charts_native",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_coinbase_market_adapter"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
@@ -256,14 +256,14 @@ dependencies = [
 
 [[package]]
 name = "aeris_contracts"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "prost",
 ]
 
 [[package]]
 name = "aeris_crypto_common"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_market_data",
  "aeris_provider_spi",
@@ -273,11 +273,11 @@ dependencies = [
 
 [[package]]
 name = "aeris_design_system"
-version = "1.16.0"
+version = "1.17.0"
 
 [[package]]
 name = "aeris_desktop"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_account_runtime",
  "aeris_chart_integration",
@@ -316,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_hyperliquid_market_adapter"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_market_data",
  "aeris_platform_runtime",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_instruments"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -336,15 +336,15 @@ dependencies = [
 
 [[package]]
 name = "aeris_localization"
-version = "1.16.0"
+version = "1.17.0"
 
 [[package]]
 name = "aeris_market_data"
-version = "1.16.0"
+version = "1.17.0"
 
 [[package]]
 name = "aeris_market_providers"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_binance_market_adapter",
  "aeris_bybit_market_adapter",
@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_market_runtime"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_charts_indicators",
  "aeris_contracts",
@@ -388,11 +388,11 @@ dependencies = [
 
 [[package]]
 name = "aeris_naming_check"
-version = "1.16.0"
+version = "1.17.0"
 
 [[package]]
 name = "aeris_observability"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_platform_sys",
  "chrono",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_okx_market_adapter"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_crypto_common",
  "aeris_market_data",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_platform_runtime"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_observability",
  "aeris_platform_sys",
@@ -434,14 +434,14 @@ dependencies = [
 
 [[package]]
 name = "aeris_platform_sys"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "windows-sys 0.101.0",
 ]
 
 [[package]]
 name = "aeris_probes"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_instruments",
  "aeris_market_data",
@@ -458,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_provider_spi"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_instruments",
  "aeris_market_data",
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_release_lifecycle"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_observability",
  "aeris_platform_runtime",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_release_packager"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_platform_runtime",
  "aeris_release_lifecycle",
@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_rithmic_protocol_adapter"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_instruments",
  "aeris_market_data",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_study_sdk"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_charts_indicators",
  "aeris_market_data",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "aeris_terminal_ui"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_design_system",
  "aeris_instruments",
@@ -550,14 +550,14 @@ dependencies = [
 
 [[package]]
 name = "aeris_trading"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_instruments",
 ]
 
 [[package]]
 name = "aeris_trading_runtime"
-version = "1.16.0"
+version = "1.17.0"
 dependencies = [
  "aeris_instruments",
  "aeris_observability",
