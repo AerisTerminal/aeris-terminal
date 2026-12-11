@@ -5,9 +5,32 @@
 
 use crate::TradingCore;
 use aeris_trading::{
-    FixedPoint, TradingAccountId,
+    FixedPoint, TradingAccountId, TradingValidationError,
     venue::{BrokerFill, BrokerOrder, VenueSnapshot, VenueUpdate},
 };
+
+#[derive(Debug)]
+pub(super) enum VenueScaleError {
+    UnknownAccount,
+    Inexact {
+        field: &'static str,
+        source: TradingValidationError,
+    },
+}
+
+impl std::fmt::Display for VenueScaleError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownAccount => formatter.write_str("trading account is not registered"),
+            Self::Inexact { field, source } => {
+                write!(
+                    formatter,
+                    "the broker's {field} does not fit the owner's scale: {source}"
+                )
+            }
+        }
+    }
+}
 
 impl TradingCore {
     /// The update with order and fill prices and quantities at their instrument's scales and
@@ -22,7 +45,7 @@ impl TradingCore {
         &self,
         account_id: &TradingAccountId,
         update: &VenueUpdate,
-    ) -> Result<VenueUpdate, String> {
+    ) -> Result<VenueUpdate, VenueScaleError> {
         Ok(match update {
             VenueUpdate::Order {
                 order,
@@ -39,7 +62,7 @@ impl TradingCore {
                     .state
                     .accounts
                     .get(account_id)
-                    .ok_or("trading account is not registered")?
+                    .ok_or(VenueScaleError::UnknownAccount)?
                     .currency_scale;
                 VenueUpdate::Balance {
                     balance: exact(*balance, currency_scale, "balance")?,
@@ -50,7 +73,7 @@ impl TradingCore {
                     .state
                     .accounts
                     .get(account_id)
-                    .ok_or("trading account is not registered")?
+                    .ok_or(VenueScaleError::UnknownAccount)?
                     .currency_scale;
                 VenueUpdate::DayPnl {
                     day_pnl: exact(*day_pnl, currency_scale, "day P&L")?,
@@ -74,7 +97,7 @@ impl TradingCore {
         })
     }
 
-    fn scaled_order(&self, order: &BrokerOrder) -> Result<BrokerOrder, String> {
+    fn scaled_order(&self, order: &BrokerOrder) -> Result<BrokerOrder, VenueScaleError> {
         let Some(instrument) = self.state.instruments.get(&order.instrument_id) else {
             return Ok(order.clone());
         };
@@ -94,7 +117,7 @@ impl TradingCore {
         })
     }
 
-    fn scaled_fill(&self, fill: &BrokerFill) -> Result<BrokerFill, String> {
+    fn scaled_fill(&self, fill: &BrokerFill) -> Result<BrokerFill, VenueScaleError> {
         let Some(instrument) = self.state.instruments.get(&fill.instrument_id) else {
             return Ok(fill.clone());
         };
@@ -106,8 +129,8 @@ impl TradingCore {
     }
 }
 
-fn exact(value: FixedPoint, scale: u8, field: &str) -> Result<FixedPoint, String> {
+fn exact(value: FixedPoint, scale: u8, field: &'static str) -> Result<FixedPoint, VenueScaleError> {
     value
         .exact_rescale(scale)
-        .map_err(|error| format!("the broker's {field} does not fit the owner's scale: {error}"))
+        .map_err(|source| VenueScaleError::Inexact { field, source })
 }

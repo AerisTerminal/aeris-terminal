@@ -643,7 +643,7 @@ pub fn create_practice_account(
     let starting_equity = match parse_usd_equity(equity) {
         Ok(value) => value,
         Err(error) => {
-            feedback.record(Err(error));
+            feedback.record(Err(error.message().to_string()));
             return;
         }
     };
@@ -688,7 +688,26 @@ pub fn delete_practice_account(
         .detach();
 }
 
-fn parse_usd_equity(value: &str) -> Result<aeris_trading::FixedPoint, String> {
+#[derive(Debug)]
+enum PracticeEquityError {
+    InvalidAmount,
+    TooLarge,
+    InvalidEquity,
+    OutOfRange,
+}
+
+impl PracticeEquityError {
+    fn message(&self) -> &'static str {
+        match self {
+            Self::InvalidAmount => tr!(trading::EQUITY_AMOUNT_INVALID),
+            Self::TooLarge => tr!(trading::EQUITY_TOO_LARGE),
+            Self::InvalidEquity => tr!(trading::EQUITY_INVALID),
+            Self::OutOfRange => tr!(trading::EQUITY_OUT_OF_RANGE),
+        }
+    }
+}
+
+fn parse_usd_equity(value: &str) -> Result<aeris_trading::FixedPoint, PracticeEquityError> {
     let value = value.trim().trim_start_matches('$').replace(',', "");
     let (whole, fraction) = value.split_once('.').unwrap_or((&value, ""));
     if whole.is_empty()
@@ -696,30 +715,29 @@ fn parse_usd_equity(value: &str) -> Result<aeris_trading::FixedPoint, String> {
         || fraction.len() > 2
         || !fraction.bytes().all(|byte| byte.is_ascii_digit())
     {
-        return Err(tr!(trading::EQUITY_AMOUNT_INVALID).to_string());
+        return Err(PracticeEquityError::InvalidAmount);
     }
     let whole = whole
         .parse::<i64>()
-        .map_err(|_| tr!(trading::EQUITY_TOO_LARGE).to_string())?;
+        .map_err(|_| PracticeEquityError::TooLarge)?;
     let fractional = match fraction.len() {
         0 => 0,
         1 => {
             fraction
                 .parse::<i64>()
-                .map_err(|_| tr!(trading::EQUITY_INVALID))?
+                .map_err(|_| PracticeEquityError::InvalidEquity)?
                 * 10
         }
         _ => fraction
             .parse::<i64>()
-            .map_err(|_| tr!(trading::EQUITY_INVALID))?,
+            .map_err(|_| PracticeEquityError::InvalidEquity)?,
     };
     let units = whole
         .checked_mul(100)
         .and_then(|units| units.checked_add(fractional))
         .filter(|units| *units > 0)
-        .ok_or_else(|| tr!(trading::EQUITY_OUT_OF_RANGE).to_string())?;
-    aeris_trading::FixedPoint::try_new(units, 2)
-        .map_err(|_| tr!(trading::EQUITY_INVALID).to_string())
+        .ok_or(PracticeEquityError::OutOfRange)?;
+    aeris_trading::FixedPoint::try_new(units, 2).map_err(|_| PracticeEquityError::InvalidEquity)
 }
 
 /// Why a desktop-held account key is not a valid trading account identity.

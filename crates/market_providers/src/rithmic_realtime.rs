@@ -954,7 +954,7 @@ fn run_catalog_session(
             }
             Ok(false) => {}
             Err(()) => {
-                let _ = runtime.stop();
+                stop_runtime(&mut runtime);
                 return CatalogSessionExit::Closed;
             }
         }
@@ -983,7 +983,7 @@ fn run_catalog_session(
             Ok(RithmicRealtimeControl::Subscribe(_) | RithmicRealtimeControl::Stop)
             | Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                let _ = runtime.stop();
+                stop_runtime(&mut runtime);
                 return CatalogSessionExit::Closed;
             }
         }
@@ -1005,7 +1005,7 @@ fn run_catalog_session(
                 ),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    let _ = runtime.stop();
+                    stop_runtime(&mut runtime);
                     return CatalogSessionExit::Closed;
                 }
             }
@@ -1844,8 +1844,14 @@ fn retire_pending_catalog_generation(
 }
 
 fn retry_catalog_session(runtime: &mut Runtime, generation: u64) -> CatalogSessionExit {
-    let _ = runtime.stop();
+    stop_runtime(runtime);
     CatalogSessionExit::Retry(generation)
+}
+
+fn stop_runtime(runtime: &mut Runtime) {
+    if let Err(error) = runtime.stop() {
+        diagnostic!("Aeris Rithmic session shutdown failed: {error}");
+    }
 }
 
 const fn protocol_rejection(reason: RithmicCatalogRejection) -> ProviderCatalogRejectionReason {
@@ -2023,7 +2029,7 @@ fn serve_demand(
                     generation,
                     &mut handoff.commands,
                 );
-                let _ = handoff.runtime.stop();
+                stop_runtime(&mut handoff.runtime);
             }
             return DemandExit::Idle(generation);
         }
@@ -2211,7 +2217,7 @@ fn handle_live_catalog(
             ),
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
-                let _ = runtime.stop();
+                stop_runtime(runtime);
                 return Some(SelectionExit::Closed { generation });
             }
         }
@@ -2330,7 +2336,7 @@ fn run_demand(
     }
     let end = 'session: loop {
         if channels.coordinator_wake.overflowed("rithmic", generation) {
-            let _ = runtime.stop();
+            stop_runtime(&mut runtime);
             break LiveSessionEnd::Exit(SelectionExit::Replace {
                 demand,
                 generation,
@@ -2356,7 +2362,7 @@ fn run_demand(
             }
             Ok(None) => {}
             Err(()) => {
-                let _ = runtime.stop();
+                stop_runtime(&mut runtime);
                 break LiveSessionEnd::Exit(SelectionExit::Closed { generation });
             }
         }
@@ -2383,7 +2389,7 @@ fn run_demand(
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    let _ = runtime.stop();
+                    stop_runtime(&mut runtime);
                     break 'session LiveSessionEnd::Exit(SelectionExit::Closed { generation });
                 }
             }
@@ -2419,7 +2425,7 @@ fn run_demand(
                 ) => subscription_generation = None,
                 Err(RithmicProviderCommandError::InvalidRequest) => {
                     channels.publish_realtime(RithmicRealtimeEvent::Disconnected(generation, None));
-                    let _ = runtime.stop();
+                    stop_runtime(&mut runtime);
                     break LiveSessionEnd::Failed {
                         transport_recovery: false,
                     };
@@ -2445,7 +2451,7 @@ fn run_demand(
                 diagnostic!("Aeris Rithmic reconnect start failed: {error}");
                 if retries.ticket().is_none() {
                     channels.publish_realtime(RithmicRealtimeEvent::Failed(generation, error));
-                    let _ = runtime.stop();
+                    stop_runtime(&mut runtime);
                     break LiveSessionEnd::Failed {
                         transport_recovery: false,
                     };
@@ -2608,14 +2614,14 @@ fn drain_live_events(
                 diagnostic!("Aeris Rithmic live session failed: {reason:?}");
                 channels
                     .publish_realtime(RithmicRealtimeEvent::Disconnected(generation, Some(reason)));
-                let _ = runtime.stop();
+                stop_runtime(runtime);
                 return LiveDrain::SessionEnded;
             }
             Err(error) => {
                 pending.flush(channels, generation);
                 diagnostic!("Aeris Rithmic live callback failed: {error}");
                 channels.publish_realtime(RithmicRealtimeEvent::Disconnected(generation, None));
-                let _ = runtime.stop();
+                stop_runtime(runtime);
                 return LiveDrain::SessionEnded;
             }
             Ok(None) => {
@@ -2741,7 +2747,7 @@ fn publish_heartbeat(
 }
 
 fn stop_selection(runtime: &mut Runtime, generation: u64) -> SelectionExit {
-    let _ = runtime.stop();
+    stop_runtime(runtime);
     SelectionExit::Idle { generation }
 }
 

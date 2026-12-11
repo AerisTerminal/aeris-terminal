@@ -22,7 +22,7 @@ use std::{
 };
 
 use aeris_observability::{
-    DiagnosticIncident, IncidentSinkGuard, flush_diagnostics, install_incident_sink,
+    DiagnosticIncident, IncidentSinkGuard, diagnostic, flush_diagnostics, install_incident_sink,
     read_redacted_log_tail, redact_diagnostic_text,
 };
 use serde::Serialize;
@@ -110,8 +110,10 @@ impl Drop for DiagnosticsUploaderGuard {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.incident_guard.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            diagnostic!("Aeris diagnostics uploader stopped after a worker panic");
         }
     }
 }
@@ -218,7 +220,9 @@ fn run_uploader(
                     continue;
                 }
                 // Flush the rotating log writer so lines preceding the incident are captured.
-                let _ = flush_diagnostics();
+                if !flush_diagnostics() {
+                    diagnostic!("Aeris diagnostics log could not flush before incident capture");
+                }
                 let log_tail = read_redacted_log_tail(&config.log_path, MAX_LOG_TAIL_BYTES);
                 let report_id = hash_id(&format!(
                     "incident:{session_id}:{}:{}:{}",
@@ -367,8 +371,13 @@ fn save_shipped_crashes(path: &Path, shipped: &BTreeSet<String>) {
         let drop_count = items.len() - MAX_TRACKED_SHIPPED_CRASHES;
         items.drain(..drop_count);
     }
-    if let Ok(encoded) = serde_json::to_vec(&items) {
-        let _ = aeris_platform_sys::fs::write_file_durably(path, &encoded);
+    match serde_json::to_vec(&items) {
+        Ok(encoded) => {
+            if let Err(error) = aeris_platform_sys::fs::write_file_durably(path, &encoded) {
+                diagnostic!("Aeris crash upload history could not be saved: {error}");
+            }
+        }
+        Err(error) => diagnostic!("Aeris crash upload history could not be encoded: {error}"),
     }
 }
 
@@ -401,7 +410,7 @@ fn hash_id(seed: &str) -> String {
     let mut out = String::with_capacity(24);
     for byte in &digest[..12] {
         use std::fmt::Write as _;
-        let _ = write!(&mut out, "{byte:02x}");
+        write!(&mut out, "{byte:02x}").expect("formatting a byte into a String is infallible");
     }
     out
 }

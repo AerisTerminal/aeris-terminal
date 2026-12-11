@@ -18,6 +18,21 @@ use std::time::Duration;
 
 const MAXIMUM_ANNOUNCED_TRADING_IDS: usize = 2_048;
 
+#[derive(Debug)]
+pub(super) enum TradingBridgeStartError {
+    Stopping,
+    Spawn(std::io::Error),
+}
+
+impl std::fmt::Display for TradingBridgeStartError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopping => formatter.write_str("trading bridge is already stopping"),
+            Self::Spawn(error) => write!(formatter, "trading bridge could not start: {error}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TradingAnnouncement {
     OrderEntryLoginFailed(String),
@@ -329,7 +344,7 @@ impl TradingStore {
         &mut self,
         subscription: TradingSubscription,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TradingBridgeStartError> {
         self.start_bridge(
             subscription,
             wake,
@@ -345,9 +360,9 @@ impl TradingStore {
         wake: Arc<dyn Fn() + Send + Sync>,
         receive_timeout: Duration,
         #[cfg(test)] timeout_tick: Option<std::sync::mpsc::Sender<()>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), TradingBridgeStartError> {
         if self.stop.load(Ordering::Acquire) {
-            return Err("trading bridge is already stopping".to_string());
+            return Err(TradingBridgeStartError::Stopping);
         }
         let slot = Arc::clone(&self.slot);
         let stop = Arc::clone(&self.stop);
@@ -384,7 +399,7 @@ impl TradingStore {
                 }
                 // Dropping the subscription unsubscribes on the owner thread.
             })
-            .map_err(|error| format!("trading bridge could not start: {error}"))?;
+            .map_err(TradingBridgeStartError::Spawn)?;
         self.bridge = Some(bridge);
         Ok(())
     }

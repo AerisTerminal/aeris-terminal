@@ -740,7 +740,10 @@ impl TradingCore {
                 UnaccountedCause::InstrumentNotRegistered,
             );
         }
-        match &self.owner_scaled(&account_id, &event.update)? {
+        let update = self
+            .owner_scaled(&account_id, &event.update)
+            .map_err(|error| error.to_string())?;
+        match &update {
             VenueUpdate::AccountObserved(_) => Ok(()),
             VenueUpdate::Order {
                 order,

@@ -2644,8 +2644,9 @@ impl WorkspaceSurface {
                     }
                 }
                 Err(_) => {
-                    let _ = self.chart_pane_controller.reject(sequence);
-                    cx.notify();
+                    if self.chart_pane_controller.reject(sequence) {
+                        cx.notify();
+                    }
                 }
             },
             LocalCommandOutcome::SelectedInstrument {

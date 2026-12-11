@@ -252,7 +252,9 @@ fn run_writer(receiver: &Receiver<Command>, mut file: File, path: &Path, maximum
             }
         }
     }
-    let _ = file.flush();
+    if let Err(error) = file.flush() {
+        write_stderr_line(&format!("Aeris diagnostics log could not flush: {error}"));
+    }
 }
 
 fn write_rotating(file: &mut File, path: &Path, maximum_bytes: u64, size: &mut u64, line: &str) {
