@@ -1625,6 +1625,65 @@ fn wrong_side_stops_share_owner_quote_refusal_across_both_routes() {
 }
 
 #[test]
+fn marketable_limit_amendments_fill_at_the_owner_touch_and_restore() {
+    for (side, resting, crossing, expected) in [
+        (OrderSide::Buy, 9_900, 10_300, 10_025),
+        (OrderSide::Sell, 10_300, 9_900, 10_000),
+    ] {
+        let directory = TestDirectory::new("marketable-amendment");
+        let (service, _) = feed_service(&directory);
+        install_liquidity_schedule(&service);
+        service.set_ticket_interest(vec![route()]).expect("interest");
+        let feed = service
+            .attach_market_feed(Arc::new(RecordedInterest::default()))
+            .expect("feed");
+        feed.push(MarketFeedEvent::Terms(terms())).expect("terms");
+        feed.push(live_session(route().instrument_id, 1)).expect("session");
+        feed.push(feed_state(route().instrument_id, 1, FeedState::Live)).expect("live");
+        feed.push(MarketFeedEvent::Quote(quote(1, 1, 10_000, 10_025))).expect("quote");
+        service.status().expect("drain feed");
+
+        let price = |units| FixedPoint::try_new(units, 2).expect("price");
+        let mut request = market_order("amended-limit", side, 1, 1_000_000_000_000);
+        request.order_type = OrderType::Limit;
+        request.time_in_force = TimeInForce::GoodTillCancelled;
+        request.limit_price = Some(price(resting));
+        let working = service.place_order(request, false).expect("resting order");
+        assert_eq!(working.status, OrderStatus::Working);
+
+        let filled = service
+            .modify_order_checked(RevisionedModifyOrder {
+                order: ModifyOrder {
+                    client_order_id: working.client_order_id.clone(),
+                    time_in_force: working.time_in_force,
+                    limit_price: Some(price(crossing)),
+                    stop_price: None,
+                    modified_unix_nanos: working.updated_unix_nanos + 1,
+                    provenance: working.provenance.clone(),
+                },
+                expected_revision: Some(working.revision),
+            })
+            .expect("amendment");
+        assert_eq!(filled.id, working.id);
+        assert_eq!(filled.status, OrderStatus::Filled);
+        assert_eq!(filled.limit_price, Some(price(crossing)));
+        let before = service.snapshot().expect("before restart");
+        let [fill] = before.fills.as_slice() else {
+            panic!("the amendment should produce exactly one fill without another quote");
+        };
+        assert_eq!(fill.price, price(expected));
+        assert_fill_liquidity_fee(&directory, fill, false);
+        service.shutdown_after_owner_exit_for_test().expect("shutdown");
+        let restarted = start_service(&directory);
+        let after = restarted.snapshot().expect("restored");
+        assert_eq!(after.orders, before.orders);
+        assert_eq!(after.fills, before.fills);
+        assert_eq!(after.order_events, before.order_events);
+        restarted.shutdown_after_owner_exit_for_test().expect("shutdown");
+    }
+}
+
+#[test]
 fn chart_modify_checks_revision_before_reading_quote_or_writing_facts() {
     let directory = TestDirectory::new("chart-stale-revision");
     let (service, clock) = feed_service(&directory);

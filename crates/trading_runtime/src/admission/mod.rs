@@ -2,10 +2,10 @@ use super::{
     AccountEnvironment, BROKER_VENUE_UNAVAILABLE, BracketStrategyTemplate, BracketView,
     CreatePracticeAccount, FixedPoint, InstrumentId, LedgerEntry, LedgerEntryKind,
     MAXIMUM_OPEN_ORDERS, Order, OrderEvent, OrderEventId, OrderEventKind, OrderId, OrderStatus,
-    OrderStep, OrderType, PlaceOrder, PlaceProtection, ProtectionRole, TradeCopyDispatch,
-    TradingAccount, TradingAccountId, TradingCore, TradingInstrument, VenueRequestReceiver,
-    VenueRoute, instrument_tick_units, mirrored_client_order_id, multiply_quantity,
-    order_acceptance_detail, shifted_price, venue,
+    OrderStep, OrderType, PlaceOrder, PlaceProtection, ProtectionRole, SimulatedMarketObservation,
+    TradeCopyDispatch, TradingAccount, TradingAccountId, TradingCore, TradingInstrument,
+    VenueRequestReceiver, VenueRoute, instrument_tick_units, mirrored_client_order_id,
+    multiply_quantity, order_acceptance_detail, shifted_price, venue,
 };
 use aeris_instruments::PriceGrid;
 use aeris_trading::venue::VenueCapabilities;
@@ -225,9 +225,8 @@ pub(crate) fn resolve_resting_at(
     Ok(command)
 }
 
-/// The owner touch used for placement-time taker execution. Resting limit
-/// candidates use their stated limit instead, not this price.
-pub(crate) fn placement_touch_price(
+/// The owner touch for immediate execution of market orders and marketable limits.
+pub(crate) fn taker_touch_price(
     order: &Order,
     bid: FixedPoint,
     ask: FixedPoint,
@@ -786,27 +785,29 @@ impl TradingCore {
                 dispatches.push(dispatch);
             }
         }
-        self.commit_placement_step(step, dispatches, source)
+        self.commit_order_step_with_taker_fills(step, dispatches, source, None)
     }
 
-    /// Compose acceptance, copied orders and any taker fills on a private projection.
+    /// Compose an acceptance or amendment and its immediate fills on a private projection.
     /// The same fact writer used for quote execution commits the entire step once.
-    fn commit_placement_step(
+    pub(super) fn commit_order_step_with_taker_fills(
         &mut self,
         step: OrderStep,
         dispatches: Vec<TradeCopyDispatch>,
         source: Order,
+        amendment_fill: Option<(SimulatedMarketObservation, FixedPoint)>,
     ) -> Result<Order, String> {
-        self.pending_equity_samples.clear();
         let candidates = step
             .inserted
             .iter()
             .filter_map(|(order, _)| {
                 let quote = self.quote_book.observation(&order.instrument_id)?;
-                let price = placement_touch_price(order, quote.bid, quote.ask)?;
+                let price = taker_touch_price(order, quote.bid, quote.ask)?;
                 Some((order.id.clone(), quote, price))
             })
+            .chain(amendment_fill.map(|(quote, price)| (source.id.clone(), quote, price)))
             .collect::<Vec<_>>();
+        self.pending_equity_samples.clear();
         if candidates.is_empty() {
             self.commit_order_step(step, dispatches)?;
             return Ok(source);
@@ -822,7 +823,7 @@ impl TradingCore {
                     .state
                     .instruments
                     .get(&observation.instrument_id)
-                    .ok_or("placement instrument disappeared")?
+                    .ok_or("execution instrument disappeared")?
                     .clone();
                 self.validate_mark_to_market(&observation, &instrument)?;
                 let fills =
@@ -857,7 +858,7 @@ impl TradingCore {
             .orders
             .get(&source.id)
             .cloned()
-            .ok_or_else(|| "placed order disappeared".to_string())
+            .ok_or_else(|| "executed order disappeared".to_string())
     }
 
     pub(super) fn stage_single_order(
@@ -885,7 +886,7 @@ impl TradingCore {
             TimeInForce::ImmediateOrCancel | TimeInForce::FillOrKill
         ) && order.order_type == OrderType::Limit
             && let Some(quote) = self.quote_book.observation(&order.instrument_id)
-            && placement_touch_price(&order, quote.bid, quote.ask).is_none()
+            && taker_touch_price(&order, quote.bid, quote.ask).is_none()
         {
             let (cancelled, reason) = crate::book::lifecycle::cancel_with_cause(
                 order,

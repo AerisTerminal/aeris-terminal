@@ -847,6 +847,34 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
         assert_eq!(order.id, working_id);
         assert!(order.price.units() < working_price.units());
     });
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.cancel_bar_replay_orders(cx);
+            pane.set_ticket_order_type(order_ticket::TicketAction::Limit, window, cx);
+            let touch = pane
+                .bar_replay_ticket(cx)
+                .and_then(|ticket| ticket.touch)
+                .expect("replay touch");
+            let limit = touch.close_units + 10 * touch.tick_units.expect("tick size");
+            let price = chart_price(Some(
+                aeris_trading::FixedPoint::try_new(limit, 2).expect("limit price"),
+            ))
+            .expect("chart price");
+            pane.commit_chart_limit_draft_price(
+                order_ticket::TICKET_LIMIT_DRAFT_ORDER_ID,
+                price,
+                cx,
+            );
+            let session = pane.bar_replay.trading.as_ref().expect("replay session");
+            assert!(
+                session.orders().is_empty(),
+                "crossing limit fills immediately"
+            );
+            let fill = session.fills().last().expect("limit fill");
+            assert_eq!(fill.side, aeris_trading::OrderSide::Buy);
+            assert_eq!(fill.price.units(), touch.close_units);
+        });
+    });
     assert!(
         subscription
             .recv_timeout(Duration::from_millis(300))
@@ -872,6 +900,7 @@ fn place_replay_ticket_bracket(harness: &PaneHarness, cx: &mut VisualTestContext
         let order = ReplayTicketOrder {
             side: aeris_trading::OrderSide::Buy,
             quantity: pane.trading_pnl.order_entry.quantity,
+            limit: true,
             bracket: Some(super::order_ticket::TicketBracketDistances {
                 unit: aeris_trading_runtime::DistanceUnit::Ticks,
                 stop: 4,

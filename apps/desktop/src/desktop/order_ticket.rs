@@ -782,12 +782,6 @@ impl WorkspaceSurface {
             let touch = TicketTouch::of_replay(replay);
             let pricing = ticket_pricing(settings.order_type, side, ticks_diff, entries, touch)
                 .map_err(str::to_string)?;
-            if settings.order_type == TicketAction::Limit
-                && ticks_diff.is_none()
-                && let Some(price_units) = pricing.price_units
-            {
-                validate_resting_limit_side(side, price_units, touch).map_err(str::to_string)?;
-            }
             self.order_template_choice(cx)
                 .replay_bracket(
                     settings.bracket(),
@@ -816,19 +810,8 @@ impl WorkspaceSurface {
             let touch = frame.as_deref().map_or_default(TicketTouch::of_frame);
             let pricing = match (settings.order_type, frame.as_deref()) {
                 (TicketAction::Market, _) => TicketPricing::default(),
-                (_, Some(_)) => {
-                    let pricing =
-                        ticket_pricing(settings.order_type, side, ticks_diff, entries, touch)
-                            .map_err(str::to_string)?;
-                    if settings.order_type == TicketAction::Limit
-                        && ticks_diff.is_none()
-                        && let Some(price_units) = pricing.price_units
-                    {
-                        validate_resting_limit_side(side, price_units, touch)
-                            .map_err(str::to_string)?;
-                    }
-                    pricing
-                }
+                (_, Some(_)) => ticket_pricing(settings.order_type, side, ticks_diff, entries, touch)
+                    .map_err(str::to_string)?,
                 (_, None) => {
                     return Err(tr!(aeris_localization::trading::NO_ORDER_BOOK).to_string());
                 }
@@ -903,21 +886,6 @@ impl WorkspaceSurface {
                     .entries(&market.instrument, market.scale)
             });
         if self.bar_replay_on(cx) {
-            if action == TicketAction::Limit
-                && ticks_diff.is_none()
-                && let Some(replay_touch) = self.bar_replay_ticket(cx).and_then(|r| r.touch)
-            {
-                let touch = TicketTouch::of_replay(replay_touch);
-                if let Ok(pricing) = ticket_pricing(action, side, None, entries, touch)
-                    && let Some(price_units) = pricing.price_units
-                    && let Err(reason) = validate_resting_limit_side(side, price_units, touch)
-                {
-                    self.lifecycle
-                        .trading_feedback()
-                        .record_for_pane(&self.trading_pane_token, Err(reason.to_string()));
-                    return;
-                }
-            }
             self.place_replay_ticket_order(settings, side, quantity, entries, cx);
             if action == TicketAction::Limit && ticks_diff.is_none() {
                 self.dismiss_ticket_limit_draft(cx);
@@ -941,17 +909,7 @@ impl WorkspaceSurface {
         let pricing = match (action, frame.as_deref()) {
             (TicketAction::Market, _) => TicketPricing::default(),
             (_, Some(_)) => match ticket_pricing(action, side, ticks_diff, entries, touch) {
-                Ok(pricing) => {
-                    if action == TicketAction::Limit
-                        && ticks_diff.is_none()
-                        && let Some(price_units) = pricing.price_units
-                        && let Err(reason) = validate_resting_limit_side(side, price_units, touch)
-                    {
-                        feedback.record_for_pane(&pane, Err(reason.to_string()));
-                        return;
-                    }
-                    pricing
-                }
+                Ok(pricing) => pricing,
                 Err(reason) => {
                     feedback.record_for_pane(&pane, Err(reason.to_string()));
                     return;
@@ -1114,6 +1072,7 @@ impl WorkspaceSurface {
         let order = super::bar_replay_trading::ReplayTicketOrder {
             side,
             quantity,
+            limit: settings.order_type == TicketAction::Limit,
             bracket: settings.bracket(),
         };
         self.place_bar_replay_ticket_order(
@@ -2181,28 +2140,6 @@ pub(super) fn is_ticket_limit_draft_intent(intent: &ChartTradingIntent) -> bool 
 /// How many ticks away from the touch a fresh Limit draft line starts at minimum.
 const INITIAL_LIMIT_OFFSET_TICKS: i64 = 4;
 
-/// Ensures an explicit Limit order sits on the resting side of the touch so it never silently
-/// fills at Market: a Buy Limit must be strictly below the ask, and a Sell Limit strictly above
-/// the bid.
-fn validate_resting_limit_side(
-    side: aeris_trading::OrderSide,
-    price_units: i64,
-    touch: TicketTouch,
-) -> Result<(), &'static str> {
-    match side {
-        aeris_trading::OrderSide::Buy => {
-            if touch.ask.is_some_and(|ask| price_units >= ask) {
-                return Err(tr!(panels::TICKET_BUY_LIMIT_BELOW_ASK));
-            }
-        }
-        aeris_trading::OrderSide::Sell => {
-            if touch.bid.is_some_and(|bid| price_units <= bid) {
-                return Err(tr!(panels::TICKET_SELL_LIMIT_ABOVE_BID));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// The initial limit price anchored when entering Limit mode: resting at least
 /// `INITIAL_LIMIT_OFFSET_TICKS` (or ~0.10% of the price, snapped to the tick grid) below the bid
@@ -3620,32 +3557,6 @@ mod tests {
         assert_eq!(
             initial_limit_price(&crypto, aeris_trading::OrderSide::Sell),
             Some(7_007_001)
-        );
-
-        // Resting limit validation refuses marketable prices so they never silently fill at market.
-        assert_eq!(
-            validate_resting_limit_side(aeris_trading::OrderSide::Buy, 10_000, touch),
-            Ok(())
-        );
-        assert_eq!(
-            validate_resting_limit_side(aeris_trading::OrderSide::Buy, 10_025, touch),
-            Err(tr!(panels::TICKET_BUY_LIMIT_BELOW_ASK))
-        );
-        assert_eq!(
-            validate_resting_limit_side(aeris_trading::OrderSide::Buy, 10_150, touch),
-            Err(tr!(panels::TICKET_BUY_LIMIT_BELOW_ASK))
-        );
-        assert_eq!(
-            validate_resting_limit_side(aeris_trading::OrderSide::Sell, 10_025, touch),
-            Ok(())
-        );
-        assert_eq!(
-            validate_resting_limit_side(aeris_trading::OrderSide::Sell, 10_000, touch),
-            Err(tr!(panels::TICKET_SELL_LIMIT_ABOVE_BID))
-        );
-        assert_eq!(
-            validate_resting_limit_side(aeris_trading::OrderSide::Sell, 9_900, touch),
-            Err(tr!(panels::TICKET_SELL_LIMIT_ABOVE_BID))
         );
 
         // User-selected Buy stays Buy even above the ask; Sell stays Sell even below the bid.

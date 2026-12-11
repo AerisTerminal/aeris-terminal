@@ -87,6 +87,7 @@ pub(super) struct ReplayTouch {
 pub(super) struct ReplayTicketOrder {
     pub(super) side: aeris_trading::OrderSide,
     pub(super) quantity: aeris_desktop::trading::OrderQuantity,
+    pub(super) limit: bool,
     /// The ticket's own stop and target from the entry, or from the close for a market order;
     /// a selected order template replaces it.
     pub(super) bracket: Option<super::order_ticket::TicketBracketDistances>,
@@ -321,6 +322,7 @@ impl WorkspaceSurface {
         let order = ReplayTicketOrder {
             side,
             quantity,
+            limit: false,
             bracket: None,
         };
         self.place_bar_replay_ticket_order(order, |_| Ok(None), cx);
@@ -352,27 +354,26 @@ impl WorkspaceSurface {
             .quantity
             .fixed_point(session.instrument().quantity_scale)
             .ok_or(ChartIntentRejection::InvalidQuantity)?;
-        let close_units = session
+        let close = session
             .last_bar()
             .ok_or(BarReplayTradingError::NoBar)?
-            .close
-            .units();
+            .close;
         let entry_units = price(ReplayTouch {
-            close_units,
+            close_units: close.units(),
             tick_units,
         })
         .map_err(ReplayTradingRefusal::Ticket)?;
-        // A percent distance is measured from the entry: its price, or the close it fills at.
-        let reference = entry_units.unwrap_or(close_units);
+        let entry = match entry_units {
+            Some(units) if order.limit => ReplayEntry::Limit(replay_price(Some(units), price_scale)?),
+            Some(units) => ReplayEntry::At(replay_price(Some(units), price_scale)?),
+            None => ReplayEntry::Market,
+        };
+        let reference = entry.reference_price(order.side, close).units();
         let bracket = choice
             .replay_bracket(order.bracket, reference, tick_units)
             .map_err(ReplayTradingRefusal::Ticket)?;
         let (stop_loss, take_profit) =
             replay_protection(order.side, bracket, reference, tick_units, price_scale)?;
-        let entry = match entry_units {
-            Some(units) => ReplayEntry::At(replay_price(Some(units), price_scale)?),
-            None => ReplayEntry::Market,
-        };
         session.place(ReplayOrderRequest {
             side: order.side,
             entry,

@@ -81,8 +81,8 @@ impl TradingCore {
             .ok_or_else(|| "practice order is not registered".to_string())
             .and_then(|current| self.market_observation(&current.instrument_id))
             .and_then(|quote| {
-                order.provenance = quote.provenance;
-                self.modify_order(order)
+                order.provenance = quote.provenance.clone();
+                self.modify_order(order, Some(quote))
             })
     }
 
@@ -114,8 +114,8 @@ impl TradingCore {
                     .by_client(&command.order.client_order_id)
                     .ok_or("order client identifier is not registered")?;
                 let quote = self.market_observation(&current.instrument_id)?;
-                command.order.provenance = quote.provenance;
-                self.modify_order(command.order).map(Ok)
+                command.order.provenance = quote.provenance.clone();
+                self.modify_order(command.order, Some(quote)).map(Ok)
             }
             Err(current) => Ok(Err(current)),
         }
@@ -512,7 +512,11 @@ impl TradingCore {
         self.commit_order_step(step, Vec::new())
     }
 
-    pub(super) fn modify_order(&mut self, mut command: ModifyOrder) -> Result<Order, String> {
+    pub(super) fn modify_order(
+        &mut self,
+        mut command: ModifyOrder,
+        quote: Option<SimulatedMarketObservation>,
+    ) -> Result<Order, String> {
         let order = self
             .state
             .orders
@@ -591,6 +595,19 @@ impl TradingCore {
         let modified = crate::book::lifecycle::modify(modified, self.command_now)
             .map_err(|error| error.to_string())?;
         modified.validate().map_err(|error| error.to_string())?;
+        let taker_fill = quote.and_then(|quote| {
+            if modified.order_type != OrderType::Limit
+                || (modified.time_in_force == TimeInForce::Day
+                    && modified
+                        .expires_at_unix_nanos
+                        .is_none_or(|deadline| deadline <= self.command_now))
+                || self.check_practice_market(instrument).is_err()
+            {
+                return None;
+            }
+            let price = crate::core::admission::taker_touch_price(&modified, quote.bid, quote.ask)?;
+            Some((quote, price))
+        });
         let sequence = self.state.next_sequence;
         let event = OrderEvent {
             id: OrderEventId::try_new(format!("sim-event-{sequence}"))
@@ -609,8 +626,7 @@ impl TradingCore {
         step.updated.push((modified.clone(), event));
         // A pending group bracket's held legs keep their tick offsets and follow the entry.
         self.stage_owned_leg_reprices(&mut step, &modified)?;
-        self.commit_order_step(step, Vec::new())?;
-        Ok(modified)
+        self.commit_order_step_with_taker_fills(step, Vec::new(), modified, taker_fill)
     }
 
     pub(super) fn cancel_all(
@@ -703,7 +719,7 @@ impl TradingCore {
         candidates: Vec<(OrderId, FixedPoint)>,
         observation: &SimulatedMarketObservation,
         instrument: &TradingInstrument,
-        placement: bool,
+        immediate: bool,
     ) -> Result<Vec<Fill>, String> {
         let mut fills = Vec::with_capacity(candidates.len());
         for (order_id, price) in candidates {
@@ -713,9 +729,9 @@ impl TradingCore {
                 .get(&order_id)
                 .cloned()
                 .ok_or_else(|| "working order disappeared".to_string())?;
-            // A resting limit filled by the quote is the maker; a placement fill, a stop
+            // A resting limit filled by the quote is the maker; an immediate fill, a stop
             // trigger and a market order are the taker.
-            let liquidity = if !placement
+            let liquidity = if !immediate
                 && (matches!(order.order_type, OrderType::Limit)
                     || (matches!(order.order_type, OrderType::StopLimit)
                         && order.triggered_unix_nanos.is_some_and(|triggered| {

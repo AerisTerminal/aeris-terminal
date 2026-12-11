@@ -86,9 +86,22 @@ pub struct ReplayPosition {
 pub enum ReplayEntry {
     /// At the close of the newest revealed bar.
     Market,
+    /// A buy ceiling or sell floor. A marketable limit fills at the newest close.
+    Limit(FixedPoint),
     /// Rests at the price: a limit on the favorable side of the close, a stop on the other.
     /// A price at the close fills there at once.
     At(FixedPoint),
+}
+
+impl ReplayEntry {
+    /// Price from which protection for the entry is measured.
+    pub const fn reference_price(self, side: OrderSide, close: FixedPoint) -> FixedPoint {
+        match self {
+            Self::Market => close,
+            Self::Limit(price) if marketable(side, ReplayOrderType::Limit, price, close) => close,
+            Self::Limit(price) | Self::At(price) => price,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -317,10 +330,11 @@ impl BarReplayTrading {
     pub fn place(&mut self, request: ReplayOrderRequest) -> Result<u64, BarReplayTradingError> {
         let bar = self.last_bar.ok_or(BarReplayTradingError::NoBar)?;
         let quantity = self.checked_quantity(request.quantity)?;
-        let reference = match request.entry {
+        let price = match request.entry {
             ReplayEntry::Market => bar.close,
-            ReplayEntry::At(price) => self.checked_price(price)?,
+            ReplayEntry::Limit(price) | ReplayEntry::At(price) => self.checked_price(price)?,
         };
+        let reference = request.entry.reference_price(request.side, bar.close);
         let protections = [
             (ReplayOrderRole::StopLoss, request.stop_loss),
             (ReplayOrderRole::TakeProfit, request.take_profit),
@@ -341,13 +355,23 @@ impl BarReplayTrading {
             return Err(BarReplayTradingError::WorkingOrderLimit);
         }
         let entry_id = self.take_id();
-        let order_type = resting_type(request.side, reference, bar.close);
+        let order_type = match request.entry {
+            ReplayEntry::Market => None,
+            ReplayEntry::Limit(_) => (!marketable(
+                request.side,
+                ReplayOrderType::Limit,
+                price,
+                bar.close,
+            ))
+            .then_some(ReplayOrderType::Limit),
+            ReplayEntry::At(_) => resting_type(request.side, price, bar.close),
+        };
         self.orders.push(ReplayOrder {
             id: entry_id,
             side: request.side,
             order_type: order_type.unwrap_or(ReplayOrderType::Limit),
             role: ReplayOrderRole::Entry,
-            price: reference,
+            price,
             quantity,
             entry_id: None,
         });
@@ -895,6 +919,31 @@ mod tests {
         assert_eq!(replay.realized_pnl(), money(50_000));
         assert_eq!(replay.balance(), money(10_050_000));
         assert_eq!(replay.fills().count(), 2);
+    }
+
+    #[test]
+    fn explicit_limits_cross_the_close_or_rest_as_limits() {
+        for (side, resting, crossing) in [
+            (OrderSide::Buy, 499_000, 501_000),
+            (OrderSide::Sell, 501_000, 499_000),
+        ] {
+            let mut replay = session();
+            replay
+                .advance([bar(0, 500_000, 500_500, 499_500, 500_000)])
+                .expect("bar");
+            let resting_id = replay
+                .place(request(side, ReplayEntry::Limit(price(resting))))
+                .expect("resting limit");
+            let crossing_id = replay
+                .place(request(side, ReplayEntry::Limit(price(crossing))))
+                .expect("marketable limit");
+            assert_eq!(replay.orders().len(), 1);
+            assert_eq!(replay.orders()[0].id, resting_id);
+            assert_eq!(replay.orders()[0].order_type, ReplayOrderType::Limit);
+            let fill = replay.fills().next().expect("immediate fill");
+            assert_eq!(fill.order_id, crossing_id);
+            assert_eq!(fill.price, price(500_000));
+        }
     }
 
     #[test]

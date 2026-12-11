@@ -2049,7 +2049,7 @@ impl TradingCore {
                 respond(&reply, self.place_protective_order(order));
             }
             #[cfg(test)]
-            Command::CallerModify(order, reply) => respond(&reply, self.modify_order(order)),
+            Command::CallerModify(order, reply) => respond(&reply, self.modify_order(order, None)),
             Command::Place(order, at_touch, reply) => {
                 respond(
                     &reply,
