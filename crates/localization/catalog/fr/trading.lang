@@ -243,7 +243,9 @@ cancel_all_summary = Annuler tous les ordres actifs sur tous les comptes d'entra
 flatten_account_summary = Annuler les ordres actifs et fermer toutes les positions sur {account} aux cotations actuelles du propriétaire du trading.
 kill_switch_summary = Verrouiller tous les comptes d'entraînement et annuler leurs ordres actifs. Les comptes restent verrouillés jusqu'à ce que vous les déverrouilliez.
 skip_confirmation = Ne plus me demander
-skip_confirmation_description = Active le trading en un clic : les raccourcis et les ordres de dessin sont envoyés immédiatement. Désactivez-le depuis la palette de commandes.
+skip_confirmation_description = Active le trading en un clic pour les ordres, modifications, annulations et raccourcis. Désactivez-le dans la palette de commandes.
+chart_modify_order = Modifier l’ordre
+chart_cancel_order = Annuler l’ordre
 
 # Session du compte de bureau
 state_signed_out = Déconnecté

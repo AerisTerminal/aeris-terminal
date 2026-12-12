@@ -225,7 +225,7 @@ mod tests {
             [1700000000000,"50000.0","50100.0","49900.0","50050.0","12.34",1700000059999,"0",100,"0","0","0"],
             [1700000060000,"50050.0","50200.0","50000.0","50150.0","5.5",1700000119999,"0",42,"0","0","0"]
         ]"#;
-        let page = decode_candle_page(json, 1_700_000_080_000).unwrap();
+        let page = decode_candle_page(json, 1_700_000_080_000).expect("decode candle page");
         assert_eq!(page.bars.len(), 1);
         assert!(page.forming.is_some());
         assert_eq!(page.bars[0].open, 5_000_000_000_000);

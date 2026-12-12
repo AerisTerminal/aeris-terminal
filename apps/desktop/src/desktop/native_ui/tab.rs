@@ -116,7 +116,7 @@ impl TabList {
         }
     }
 
-    /// The Theme System segmented control (the trading panel's order-type picker): a
+    /// The Theme System segmented control (such as the bracket distance unit picker): a
     /// `--border-primary` frame with 4px padding and `--radius-df`, holding [`Tab::segment`]s.
     pub(crate) fn segmented(
         id: impl Into<ElementId>,

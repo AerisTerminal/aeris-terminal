@@ -914,6 +914,7 @@ pub struct AerisChartView {
     input_wake: Option<Task<()>>,
     focus_handle: Option<FocusHandle>,
     pointer_interaction: PointerInteractionState,
+    action_menu_origin: gpui::Point<Pixels>,
     instrument_price_precision: u8,
     instrument_price_increment: Option<i64>,
     instrument_price_scale: u8,
@@ -1057,6 +1058,7 @@ impl AerisChartView {
             input_wake: None,
             focus_handle: None,
             pointer_interaction: PointerInteractionState::Active,
+            action_menu_origin: gpui::Point::default(),
             instrument_price_precision: 2,
             instrument_price_increment: None,
             instrument_price_scale: 2,
@@ -1182,6 +1184,7 @@ impl AerisChartView {
             input_wake: None,
             focus_handle: None,
             pointer_interaction: PointerInteractionState::Active,
+            action_menu_origin: gpui::Point::default(),
             instrument_price_precision: replay_display_precision(replay),
             instrument_price_increment: replay.instrument().price_increment,
             instrument_price_scale: replay.instrument().precision.price_scale(),
@@ -1611,6 +1614,20 @@ impl AerisChartView {
             order_id,
             price,
             aeris_charts_engine::TradingHitKind::TakeProfitButton,
+        )
+    }
+
+    /// Finds the chart's stop-loss handle for a pointer test.
+    #[cfg(feature = "diagnostics")]
+    pub fn diagnostic_stop_loss_hit_point(
+        &self,
+        order_id: &str,
+        price: f64,
+    ) -> Option<gpui::Point<Pixels>> {
+        self.diagnostic_order_control_hit_point(
+            order_id,
+            price,
+            aeris_charts_engine::TradingHitKind::StopLossButton,
         )
     }
 
@@ -2206,6 +2223,12 @@ impl AerisChartView {
     /// crosshair action chip.
     pub fn take_alert_create_requests(&mut self) -> Vec<AlertCreateRequest> {
         self.engine.take_alert_create_requests()
+    }
+
+    /// Window coordinate of the last chart press that can open a cursor action menu.
+    #[must_use]
+    pub const fn action_menu_origin(&self) -> gpui::Point<Pixels> {
+        self.action_menu_origin
     }
 
     /// Drains host-facing alert-remove requests produced by Aeris Charts'

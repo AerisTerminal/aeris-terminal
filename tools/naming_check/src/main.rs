@@ -736,6 +736,94 @@ fn out_of_line_modules(source: &str) -> Vec<ModuleDeclaration> {
     declarations
 }
 
+const CALENDAR_BOUNDARY_PATHS: &[&str] = &[
+    "crates/market_runtime/src/market_service/calendar/mod.rs",
+    "crates/market_runtime/src/market_service/mod.rs",
+    "crates/market_runtime/src/market_service/realtime.rs",
+    "crates/market_runtime/src/market_service/history.rs",
+    "crates/market_runtime/src/market_service/coordinator.rs",
+    "crates/market_runtime/src/market_service/runtime.rs",
+];
+
+const SERIES_LIFECYCLE_PATHS: &[&str] = &[
+    "crates/market_runtime/src/market_service/coordinator.rs",
+    "crates/market_runtime/src/market_service/realtime.rs",
+    "crates/market_runtime/src/market_service/lifecycle/mod.rs",
+    "crates/market_runtime/src/market_service/lifecycle/handlers.rs",
+];
+
+fn collect_file_boundary_violations(
+    root: &Path,
+    paths: &[&str],
+    boundary_name: &str,
+    violates: fn(&str, &str) -> bool,
+    violations: &mut Vec<PathBuf>,
+) -> bool {
+    for path in paths {
+        let file = root.join(path);
+        match read_source(&file) {
+            Ok(source) if violates(path, &source) => {
+                violations.push(relative_to(root, &file));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("failed to read {boundary_name} at {path}: {error}");
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn collect_market_provider_violations(root: &Path, violations: &mut Vec<PathBuf>) -> bool {
+    if !collect_file_boundary_violations(
+        root,
+        CALENDAR_BOUNDARY_PATHS,
+        "calendar boundary",
+        violates_calendar_boundary,
+        violations,
+    ) {
+        return false;
+    }
+    match generic_market_provider_violations(root) {
+        Ok(found) => violations.extend(found),
+        Err(error) => {
+            eprintln!("failed to inspect generic market provider boundary: {error}");
+            return false;
+        }
+    }
+    true
+}
+
+fn collect_series_and_consumer_violations(root: &Path, violations: &mut Vec<PathBuf>) -> bool {
+    if !collect_file_boundary_violations(
+        root,
+        SERIES_LIFECYCLE_PATHS,
+        "series lifecycle boundary",
+        violates_series_lifecycle_boundary,
+        violations,
+    ) {
+        return false;
+    }
+    let event_path = "crates/market_runtime/src/market_service/provider_event.rs";
+    let event_file = root.join(event_path);
+    match read_source(&event_file) {
+        Ok(source) if public_provider_event_has_raw_generation(&source) => {
+            violations.push(relative_to(root, &event_file));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("failed to read provider event boundary: {error}");
+            return false;
+        }
+    }
+    if let Err(error) = inspect_consumer_delivery(root, violations) {
+        eprintln!("failed to inspect consumer event fencing boundary: {error}");
+        return false;
+    }
+    true
+}
+
 fn main() -> ExitCode {
     let root = match env::current_dir() {
         Ok(root) => root,
@@ -754,32 +842,8 @@ fn main() -> ExitCode {
         eprintln!("failed to inspect the trading snapshot boundary: {error}");
         return ExitCode::FAILURE;
     }
-    for path in [
-        "crates/market_runtime/src/market_service/calendar/mod.rs",
-        "crates/market_runtime/src/market_service/mod.rs",
-        "crates/market_runtime/src/market_service/realtime.rs",
-        "crates/market_runtime/src/market_service/history.rs",
-        "crates/market_runtime/src/market_service/coordinator.rs",
-        "crates/market_runtime/src/market_service/runtime.rs",
-    ] {
-        let file = root.join(path);
-        match read_source(&file) {
-            Ok(source) if violates_calendar_boundary(path, &source) => {
-                violations.push(relative_to(&root, &file));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("failed to read calendar boundary at {path}: {error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    match generic_market_provider_violations(&root) {
-        Ok(found) => violations.extend(found),
-        Err(error) => {
-            eprintln!("failed to inspect generic market provider boundary: {error}");
-            return ExitCode::FAILURE;
-        }
+    if !collect_market_provider_violations(&root, &mut violations) {
+        return ExitCode::FAILURE;
     }
     if let Err(error) =
         inspect_desktop_boundaries(&root, &root.join("apps/desktop/src"), &mut violations)
@@ -794,38 +858,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    for path in [
-        "crates/market_runtime/src/market_service/coordinator.rs",
-        "crates/market_runtime/src/market_service/realtime.rs",
-        "crates/market_runtime/src/market_service/lifecycle/mod.rs",
-        "crates/market_runtime/src/market_service/lifecycle/handlers.rs",
-    ] {
-        let file = root.join(path);
-        match read_source(&file) {
-            Ok(source) if violates_series_lifecycle_boundary(path, &source) => {
-                violations.push(relative_to(&root, &file));
-            }
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("failed to read series lifecycle boundary at {path}: {error}");
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    let event_path = "crates/market_runtime/src/market_service/provider_event.rs";
-    let event_file = root.join(event_path);
-    match read_source(&event_file) {
-        Ok(source) if public_provider_event_has_raw_generation(&source) => {
-            violations.push(relative_to(&root, &event_file));
-        }
-        Ok(_) => {}
-        Err(error) => {
-            eprintln!("failed to read provider event boundary: {error}");
-            return ExitCode::FAILURE;
-        }
-    }
-    if let Err(error) = inspect_consumer_delivery(&root, &mut violations) {
-        eprintln!("failed to inspect consumer event fencing boundary: {error}");
+    if !collect_series_and_consumer_violations(&root, &mut violations) {
         return ExitCode::FAILURE;
     }
 
@@ -1251,84 +1284,101 @@ fn production_source_prefix(contents: &str) -> String {
     production
 }
 
+fn skip_line_comment(bytes: &[u8], mut index: usize) -> usize {
+    index += 2;
+    while index < bytes.len() && bytes[index] != b'\n' {
+        index += 1;
+    }
+    index
+}
+
+fn skip_block_comment(bytes: &[u8], mut index: usize) -> usize {
+    index += 2;
+    let mut comment_depth = 1_u32;
+    while index < bytes.len() && comment_depth > 0 {
+        if bytes[index..].starts_with(b"/*") {
+            comment_depth += 1;
+            index += 2;
+        } else if bytes[index..].starts_with(b"*/") {
+            comment_depth -= 1;
+            index += 2;
+        } else {
+            index += 1;
+        }
+    }
+    index
+}
+
+fn skip_string_literal(bytes: &[u8], mut index: usize) -> usize {
+    index += 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index = index.saturating_add(2);
+        } else {
+            let quote = bytes[index] == b'"';
+            index += 1;
+            if quote {
+                break;
+            }
+        }
+    }
+    index
+}
+
+fn skip_char_literal(source: &str, index: usize) -> usize {
+    let bytes = source.as_bytes();
+    let character_end = if bytes.get(index + 1) == Some(&b'\\') {
+        index.saturating_add(3)
+    } else {
+        source[index + 1..]
+            .chars()
+            .next()
+            .map_or(index + 1, |character| index + 1 + character.len_utf8())
+    };
+    if bytes.get(character_end) == Some(&b'\'') {
+        character_end + 1
+    } else {
+        index + 1
+    }
+}
+
+fn skip_raw_string_literal(bytes: &[u8], index: usize) -> usize {
+    let mut marker_end = index + 1;
+    while bytes.get(marker_end) == Some(&b'#') {
+        marker_end += 1;
+    }
+    if bytes.get(marker_end) != Some(&b'"') {
+        return index + 1;
+    }
+    let hashes = marker_end - index - 1;
+    let mut cursor = marker_end + 1;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'"'
+            && bytes
+                .get(cursor + 1..cursor + 1 + hashes)
+                .is_some_and(|suffix| suffix.iter().all(|byte| *byte == b'#'))
+        {
+            return cursor + 1 + hashes;
+        }
+        cursor += 1;
+    }
+    cursor
+}
+
 fn source_block_end(source: &str, open: usize) -> Option<usize> {
     let bytes = source.as_bytes();
     let mut depth = 0_u32;
     let mut index = open;
     while index < bytes.len() {
         match bytes[index] {
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => index = skip_line_comment(bytes, index),
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                let mut comment_depth = 1_u32;
-                while index < bytes.len() && comment_depth > 0 {
-                    if bytes[index..].starts_with(b"/*") {
-                        comment_depth += 1;
-                        index += 2;
-                    } else if bytes[index..].starts_with(b"*/") {
-                        comment_depth -= 1;
-                        index += 2;
-                    } else {
-                        index += 1;
-                    }
-                }
+                index = skip_block_comment(bytes, index);
             }
-            b'"' => {
-                index += 1;
-                while index < bytes.len() {
-                    if bytes[index] == b'\\' {
-                        index = index.saturating_add(2);
-                    } else {
-                        let quote = bytes[index] == b'"';
-                        index += 1;
-                        if quote {
-                            break;
-                        }
-                    }
-                }
-            }
-            b'\'' => {
-                let character_end = if bytes.get(index + 1) == Some(&b'\\') {
-                    index.saturating_add(3)
-                } else {
-                    source[index + 1..]
-                        .chars()
-                        .next()
-                        .map_or(index + 1, |character| index + 1 + character.len_utf8())
-                };
-                if bytes.get(character_end) == Some(&b'\'') {
-                    index = character_end + 1;
-                } else {
-                    index += 1;
-                }
-            }
-            b'r' if bytes.get(index + 1) == Some(&b'"') || bytes.get(index + 1) == Some(&b'#') => {
-                let mut marker_end = index + 1;
-                while bytes.get(marker_end) == Some(&b'#') {
-                    marker_end += 1;
-                }
-                if bytes.get(marker_end) == Some(&b'"') {
-                    let hashes = marker_end - index - 1;
-                    index = marker_end + 1;
-                    while index < bytes.len() {
-                        if bytes[index] == b'"'
-                            && bytes
-                                .get(index + 1..index + 1 + hashes)
-                                .is_some_and(|suffix| suffix.iter().all(|byte| *byte == b'#'))
-                        {
-                            index += 1 + hashes;
-                            break;
-                        }
-                        index += 1;
-                    }
-                } else {
-                    index += 1;
-                }
+            b'"' => index = skip_string_literal(bytes, index),
+            b'\'' => index = skip_char_literal(source, index),
+            b'r' if matches!(bytes.get(index + 1), Some(b'"' | b'#')) => {
+                index = skip_raw_string_literal(bytes, index);
             }
             b'{' => {
                 depth += 1;
@@ -3064,8 +3114,7 @@ mod tests {
         assert!(!release_producer_is_allowed("apps/desktop/Cargo.toml"));
     }
 
-    #[test]
-    fn release_lifecycle_has_only_allowed_dependents_and_signers() {
+    fn assert_release_lifecycle_manifest_boundaries() {
         for path in workspace_manifests() {
             let contents = fs::read_to_string(&path).expect("manifest");
             let relative = relative_string(&path);
@@ -3099,6 +3148,9 @@ mod tests {
                 "platform_runtime must not depend on {moved}; release code lives in release_lifecycle"
             );
         }
+    }
+
+    fn assert_release_signers_and_retired_paths() {
         for retired in [
             "crates/platform_runtime/src/lifecycle.rs",
             "crates/platform_runtime/src/release_delivery.rs",
@@ -3137,6 +3189,12 @@ mod tests {
                 "{signer} must compile only for tests or the producer feature"
             );
         }
+    }
+
+    #[test]
+    fn release_lifecycle_has_only_allowed_dependents_and_signers() {
+        assert_release_lifecycle_manifest_boundaries();
+        assert_release_signers_and_retired_paths();
     }
 
     #[test]
@@ -4394,72 +4452,99 @@ mod tests {
         }
     }
 
+    type PatternException = (&'static str, &'static str);
+    type OwnedUiPattern = (&'static str, &'static [PatternException]);
+
+    // Retired helpers, built with `concat!` so this rule never matches itself.
+    const RETIRED_UI_HELPERS: &[&str] = &[
+        concat!("flat_compact_", "menu_panel"),
+        concat!("flush_", "in_panel"),
+        concat!("round_panel_", "ends"),
+        concat!("round_icon_", "button"),
+        concat!("chrome_icon_", "button"),
+        concat!("chrome_button_", "style"),
+        concat!("button_", "activation"),
+        concat!("Modal", "Layer"),
+        concat!("modal_", "header("),
+        concat!("modal_", "footer("),
+        concat!("native_ui::", "control"),
+    ];
+
+    // Each entry: a hand-built pattern, and the files that may still use it with the reason.
+    const OWNED_UI_PATTERNS: &[OwnedUiPattern] = &[
+        (
+            concat!(".cursor_", "pointer()"),
+            &[
+                ("accounts_panel.rs", "selectable account rows"),
+                ("market_scan_view.rs", "sortable headers and match rows"),
+                (
+                    "market_screener_view.rs",
+                    "sortable column headers and market rows",
+                ),
+                ("platform_menu.rs", "theme radio cards"),
+                ("watchlist_panel.rs", "selectable watchlist rows"),
+            ],
+        ),
+        (
+            concat!("Role::", "Button"),
+            &[
+                ("accounts_panel.rs", "selectable account rows"),
+                ("drawing_toolbar.rs", "favorites toolbar drag handle"),
+                ("market_scan_view.rs", "sortable headers and match rows"),
+                (
+                    "market_screener_view.rs",
+                    "sortable column headers and market rows",
+                ),
+                (
+                    "terminal_chrome.rs",
+                    "window caption controls own native hit-testing",
+                ),
+                ("watchlist_panel.rs", "selectable watchlist rows"),
+            ],
+        ),
+        (concat!("Role::", "Tab)"), &[]),
+        (
+            concat!("Role::", "TabList"),
+            &[(
+                "terminal_view.rs",
+                "draggable, closable workspace tab strip",
+            )],
+        ),
+        (
+            concat!("gpui_base::", "Button"),
+            &[("platform_menu.rs", "theme radio cards")],
+        ),
+        (concat!("surface_", "overlay"), &[]),
+    ];
+
+    fn assert_desktop_module_uses_native_ui(relative: &str, production: &str) {
+        let file = relative.rsplit('/').next().unwrap_or_default();
+        for retired in RETIRED_UI_HELPERS {
+            assert!(
+                !production.contains(retired),
+                "{relative} restores the retired UI helper {retired}; use the native_ui component"
+            );
+        }
+        for (pattern, allowed) in OWNED_UI_PATTERNS {
+            if allowed
+                .iter()
+                .any(|(allowed_file, _)| *allowed_file == file)
+            {
+                continue;
+            }
+            assert!(
+                !production.contains(pattern),
+                "{relative} hand-builds {pattern}; use the native_ui Button, MenuPanel, \
+                 Dialog, TabList/Tab or Switch component"
+            );
+        }
+    }
+
     /// Buttons, menus, dialogs, tabs and switches are `native_ui` components. Desktop modules
     /// compose them; they never hand-build a click target, menu panel, scrim or tab, and the
     /// retired per-file helpers stay gone. The few remaining exceptions are listed with why.
     #[test]
     fn desktop_controls_come_from_native_ui_components() {
-        // Retired helpers, built with `concat!` so this rule never matches itself.
-        const RETIRED_HELPERS: &[&str] = &[
-            concat!("flat_compact_", "menu_panel"),
-            concat!("flush_", "in_panel"),
-            concat!("round_panel_", "ends"),
-            concat!("round_icon_", "button"),
-            concat!("chrome_icon_", "button"),
-            concat!("chrome_button_", "style"),
-            concat!("button_", "activation"),
-            concat!("Modal", "Layer"),
-            concat!("modal_", "header("),
-            concat!("modal_", "footer("),
-            concat!("native_ui::", "control"),
-        ];
-        // Each entry: a hand-built pattern, and the files that may still use it with the reason.
-        let owned_patterns: &[(&str, &[(&str, &str)])] = &[
-            (
-                concat!(".cursor_", "pointer()"),
-                &[
-                    ("accounts_panel.rs", "selectable account rows"),
-                    ("market_scan_view.rs", "sortable headers and match rows"),
-                    (
-                        "market_screener_view.rs",
-                        "sortable column headers and market rows",
-                    ),
-                    ("platform_menu.rs", "theme radio cards"),
-                    ("watchlist_panel.rs", "selectable watchlist rows"),
-                ],
-            ),
-            (
-                concat!("Role::", "Button"),
-                &[
-                    ("accounts_panel.rs", "selectable account rows"),
-                    ("drawing_toolbar.rs", "favorites toolbar drag handle"),
-                    ("market_scan_view.rs", "sortable headers and match rows"),
-                    (
-                        "market_screener_view.rs",
-                        "sortable column headers and market rows",
-                    ),
-                    (
-                        "terminal_chrome.rs",
-                        "window caption controls own native hit-testing",
-                    ),
-                    ("watchlist_panel.rs", "selectable watchlist rows"),
-                ],
-            ),
-            (concat!("Role::", "Tab)"), &[]),
-            (
-                concat!("Role::", "TabList"),
-                &[(
-                    "terminal_view.rs",
-                    "draggable, closable workspace tab strip",
-                )],
-            ),
-            (
-                concat!("gpui_base::", "Button"),
-                &[("platform_menu.rs", "theme radio cards")],
-            ),
-            (concat!("surface_", "overlay"), &[]),
-        ];
-
         // Every production module under `desktop/` except `native_ui`, which owns these primitives.
         let sources = production_sources_under("apps/desktop/src");
         let test_only =
@@ -4472,28 +4557,10 @@ mod tests {
         }) {
             let contents = fs::read_to_string(path)
                 .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-            let production = production_prefix(&contents);
-            let relative = relative_string(path);
-            let file = relative.rsplit('/').next().unwrap_or_default();
-            for retired in RETIRED_HELPERS {
-                assert!(
-                    !production.contains(retired),
-                    "{relative} restores the retired UI helper {retired}; use the native_ui component"
-                );
-            }
-            for (pattern, allowed) in owned_patterns {
-                if allowed
-                    .iter()
-                    .any(|(allowed_file, _)| *allowed_file == file)
-                {
-                    continue;
-                }
-                assert!(
-                    !production.contains(pattern),
-                    "{relative} hand-builds {pattern}; use the native_ui Button, MenuPanel, \
-                     Dialog, TabList/Tab or Switch component"
-                );
-            }
+            assert_desktop_module_uses_native_ui(
+                &relative_string(path),
+                &production_prefix(&contents),
+            );
         }
     }
 
@@ -5813,9 +5880,7 @@ jobs:
         }
     }
 
-    #[test]
-    fn hosted_push_ci_keeps_bounded_environment_and_pinned_actions() {
-        let workflow = manifest(".github/workflows/ci.yml");
+    fn assert_ci_jobs_use_pinned_toolchain(workflow: &str) {
         // The toolchain comes from rust-toolchain.toml on every lane, and
         // hosted runs emulate a machine without the licensed provider kit.
         for (job, next) in [
@@ -5836,21 +5901,9 @@ jobs:
                 "{job} must install the pinned toolchain from rust-toolchain.toml"
             );
         }
-        assert!(
-            workflow
-                .contains("market_performance:\n    if: github.event_name == 'workflow_dispatch'"),
-            "market benchmarks must run only on a manual dispatch"
-        );
-        for environment in [
-            "AERIS_RITHMIC_KIT_DISABLED: \"1\"",
-            "CARGO_INCREMENTAL: \"0\"",
-            "CARGO_PROFILE_DEV_DEBUG: line-tables-only",
-        ] {
-            assert!(
-                workflow.contains(environment),
-                "hosted lanes lost the bounded-build environment {environment}"
-            );
-        }
+    }
+
+    fn assert_pinned_workflow_actions(workflow: &str) {
         // Every third-party action is pinned to a full 40-hex commit SHA.
         let uses_lines = workflow
             .lines()
@@ -5873,6 +5926,28 @@ jobs:
                 "third-party action must pin a full 40-hex commit SHA: {line}"
             );
         }
+    }
+
+    #[test]
+    fn hosted_push_ci_keeps_bounded_environment_and_pinned_actions() {
+        let workflow = manifest(".github/workflows/ci.yml");
+        assert_ci_jobs_use_pinned_toolchain(&workflow);
+        assert!(
+            workflow
+                .contains("market_performance:\n    if: github.event_name == 'workflow_dispatch'"),
+            "market benchmarks must run only on a manual dispatch"
+        );
+        for environment in [
+            "AERIS_RITHMIC_KIT_DISABLED: \"1\"",
+            "CARGO_INCREMENTAL: \"0\"",
+            "CARGO_PROFILE_DEV_DEBUG: line-tables-only",
+        ] {
+            assert!(
+                workflow.contains(environment),
+                "hosted lanes lost the bounded-build environment {environment}"
+            );
+        }
+        assert_pinned_workflow_actions(&workflow);
         // The public chart dependency must not require runner credentials.
         assert!(
             !workflow.contains("NUCLEUS_CHARTS_TOKEN")
@@ -5936,18 +6011,20 @@ jobs:
         );
     }
 
-    #[test]
-    fn macos_preview_build_stays_an_unpublished_manual_artifact() {
-        let workflow = manifest(".github/workflows/macos_preview.yml");
+    fn assert_preview_workflow_manual_and_kit_contract(
+        workflow: &str,
+        platform: &str,
+        runner: &str,
+    ) {
         assert!(workflow.contains("workflow_dispatch:") && workflow.contains("contents: read"));
         for trigger in ["push:", "schedule:", "workflow_run", "repository_dispatch"] {
             assert!(
                 !workflow.contains(trigger),
-                "the macOS preview build must stay manual-dispatch only, found {trigger}"
+                "the {platform} preview build must stay manual-dispatch only, found {trigger}"
             );
         }
         assert_eq!(workflow.matches("runs-on:").count(), 1);
-        assert!(workflow.contains("runs-on: macos-latest"));
+        assert!(workflow.contains(&format!("runs-on: {runner}")));
         // The licensed kit reaches the hosted runner only for an explicit tester
         // build: an opt-in input gates the one secret, every other run disables
         // the kit, and the kit is deleted after the build, before packaging.
@@ -5977,12 +6054,17 @@ jobs:
              and proven compiled in"
         );
         assert!(!workflow.contains("RITHMIC_KIT_ROOT"));
-        // A preview is an expiring workflow artifact, never a published or
-        // updater-visible release, and it is signed ad hoc without identities.
+    }
+
+    fn assert_preview_workflow_has_no_release_publishing(
+        workflow: &str,
+        platform: &str,
+        signing_tool: &str,
+    ) {
         for forbidden in [
             "gh release",
             "action-gh-release",
-            "notarytool",
+            signing_tool,
             "release-pair",
             "continue-on-error",
             "git config --global",
@@ -5992,19 +6074,12 @@ jobs:
         {
             assert!(
                 !workflow.contains(forbidden),
-                "the macOS preview build must stay an unpublished artifact, found {forbidden}"
+                "the {platform} preview build must stay an unpublished artifact, found {forbidden}"
             );
         }
-        assert!(workflow.contains("codesign --force --sign - --timestamp=none"));
-        assert!(workflow.contains("codesign --verify --strict"));
-        assert!(
-            workflow.contains("hdiutil verify")
-                && workflow.contains("Aeris-Terminal-$PREVIEW_VERSION.dmg")
-                && workflow.contains("ln -s /Applications")
-                && !workflow.contains(".zip"),
-            "the macOS preview ships as one verified disk image with an Applications link"
-        );
-        assert!(workflow.contains("retention-days: 14"));
+    }
+
+    fn assert_macos_preview_bundle_contract(workflow: &str) {
         for bundled in [
             "apps/desktop/packaging/macos/Info.plist",
             "apps/desktop/assets/aeris_assets/icons/desktop/macos/aeris.icns",
@@ -6034,81 +6109,7 @@ jobs:
         );
     }
 
-    #[test]
-    fn windows_preview_build_stays_an_unpublished_manual_artifact() {
-        let workflow = manifest(".github/workflows/windows_preview.yml");
-        assert!(workflow.contains("workflow_dispatch:") && workflow.contains("contents: read"));
-        for trigger in ["push:", "schedule:", "workflow_run", "repository_dispatch"] {
-            assert!(
-                !workflow.contains(trigger),
-                "the Windows preview build must stay manual-dispatch only, found {trigger}"
-            );
-        }
-        assert_eq!(workflow.matches("runs-on:").count(), 1);
-        assert!(workflow.contains("runs-on: windows-latest"));
-        assert!(!workflow.contains("self-hosted"));
-        // The same opt-in kit contract as the macOS preview: one secret behind
-        // the input, a kitless build otherwise, and the kit deleted after the build.
-        assert!(
-            workflow.contains("rithmic_kit:")
-                && workflow.contains("type: boolean")
-                && workflow.contains("default: false"),
-            "the Rithmic kit must stay an opt-in input of the preview build"
-        );
-        assert!(
-            workflow.contains("if: ${{ !inputs.rithmic_kit }}")
-                && workflow.contains("echo \"AERIS_RITHMIC_KIT_DISABLED=1\" >> \"$GITHUB_ENV\""),
-            "a preview without the Rithmic input must build kitless"
-        );
-        assert_eq!(
-            workflow.matches("secrets.").count(),
-            1,
-            "the preview build may read only the Rithmic kit secret"
-        );
-        assert!(
-            workflow.contains("RITHMIC_KIT_ARCHIVE: ${{ secrets.AERIS_RITHMIC_KIT_TAR_XZ_B64 }}")
-                && workflow.contains("if: ${{ inputs.rithmic_kit }}")
-                && workflow.contains("if: ${{ always() && inputs.rithmic_kit }}")
-                && workflow.contains("rm -rf rithmic_proto_kit")
-                && workflow.contains("rithmic.protobuf.rs"),
-            "the Rithmic kit must be unpacked only on request, deleted after the build, \
-             and proven compiled in"
-        );
-        assert!(!workflow.contains("RITHMIC_KIT_ROOT"));
-        for forbidden in [
-            "gh release",
-            "action-gh-release",
-            "signtool",
-            "release-pair",
-            "continue-on-error",
-            "git config --global",
-        ]
-        .into_iter()
-        .chain(RELEASE_CONFIG_VARIABLES)
-        {
-            assert!(
-                !workflow.contains(forbidden),
-                "the Windows preview build must stay an unpublished artifact, found {forbidden}"
-            );
-        }
-        assert!(
-            workflow.contains("cargo build -p aeris_desktop --release --locked")
-                && workflow.contains("apps\\desktop\\packaging\\windows\\aeris_terminal.iss")
-                && workflow.contains("Aeris-Terminal-Setup-$version.exe")
-                && workflow.contains("sha256sum"),
-            "the Windows preview ships the per-user installer with its checksum"
-        );
-        // The smoke test runs what a user gets: a silent install, the
-        // installed executable, then an uninstall that leaves nothing behind.
-        assert!(
-            workflow.contains("Smoke install, launch and uninstall")
-                && workflow.contains("'/VERYSILENT'")
-                && workflow.contains("unins000.exe")
-                && workflow.contains("Uninstall left Aeris Terminal behind"),
-            "the Windows preview must install, launch and uninstall its installer"
-        );
-        assert!(workflow.contains("retention-days: 14"));
-
+    fn assert_windows_preview_installer_contract() {
         let setup = manifest("apps/desktop/packaging/windows/aeris_terminal.iss");
         let lifecycle = manifest("tools/windows/aeris_setup.iss");
         let app_id = "AppId={{08131BC4-8BBC-48B4-A67A-A032EE62FBD4}";
@@ -6141,6 +6142,52 @@ jobs:
                 "Windows preview installer must not contain {forbidden}"
             );
         }
+    }
+
+    #[test]
+    fn macos_preview_build_stays_an_unpublished_manual_artifact() {
+        let workflow = manifest(".github/workflows/macos_preview.yml");
+        assert_preview_workflow_manual_and_kit_contract(&workflow, "macOS", "macos-latest");
+        // A preview is an expiring workflow artifact, never a published or
+        // updater-visible release, and it is signed ad hoc without identities.
+        assert_preview_workflow_has_no_release_publishing(&workflow, "macOS", "notarytool");
+        assert!(workflow.contains("codesign --force --sign - --timestamp=none"));
+        assert!(workflow.contains("codesign --verify --strict"));
+        assert!(
+            workflow.contains("hdiutil verify")
+                && workflow.contains("Aeris-Terminal-$PREVIEW_VERSION.dmg")
+                && workflow.contains("ln -s /Applications")
+                && !workflow.contains(".zip"),
+            "the macOS preview ships as one verified disk image with an Applications link"
+        );
+        assert!(workflow.contains("retention-days: 14"));
+        assert_macos_preview_bundle_contract(&workflow);
+    }
+
+    #[test]
+    fn windows_preview_build_stays_an_unpublished_manual_artifact() {
+        let workflow = manifest(".github/workflows/windows_preview.yml");
+        assert_preview_workflow_manual_and_kit_contract(&workflow, "Windows", "windows-latest");
+        assert!(!workflow.contains("self-hosted"));
+        assert_preview_workflow_has_no_release_publishing(&workflow, "Windows", "signtool");
+        assert!(
+            workflow.contains("cargo build -p aeris_desktop --release --locked")
+                && workflow.contains("apps\\desktop\\packaging\\windows\\aeris_terminal.iss")
+                && workflow.contains("Aeris-Terminal-Setup-$version.exe")
+                && workflow.contains("sha256sum"),
+            "the Windows preview ships the per-user installer with its checksum"
+        );
+        // The smoke test runs what a user gets: a silent install, the
+        // installed executable, then an uninstall that leaves nothing behind.
+        assert!(
+            workflow.contains("Smoke install, launch and uninstall")
+                && workflow.contains("'/VERYSILENT'")
+                && workflow.contains("unins000.exe")
+                && workflow.contains("Uninstall left Aeris Terminal behind"),
+            "the Windows preview must install, launch and uninstall its installer"
+        );
+        assert!(workflow.contains("retention-days: 14"));
+        assert_windows_preview_installer_contract();
     }
     #[test]
     fn workflows_never_use_pull_request_target() {
@@ -6768,8 +6815,7 @@ jobs:
         }
     }
 
-    #[test]
-    fn gpui_base_retains_only_the_desktop_behavior_surface() {
+    fn assert_gpui_base_api_surface() {
         let source = manifest("third_party/gpui_base/src/lib.rs");
         for retained in [
             "mod button;",
@@ -6812,6 +6858,9 @@ jobs:
                 );
             }
         }
+    }
+
+    fn assert_gpui_base_manifest_and_unsafe_boundary() {
         let manifest_text = manifest("third_party/gpui_base/Cargo.toml");
         for removed in [
             "chrono =",
@@ -6860,5 +6909,11 @@ jobs:
             ]),
             "only the macOS Objective-C bridges in gpui_base may allow unsafe code"
         );
+    }
+
+    #[test]
+    fn gpui_base_retains_only_the_desktop_behavior_surface() {
+        assert_gpui_base_api_surface();
+        assert_gpui_base_manifest_and_unsafe_boundary();
     }
 }

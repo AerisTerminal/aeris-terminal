@@ -36,6 +36,17 @@ impl Default for OkxHttpConfig {
     }
 }
 
+/// Parameters for fetching a bounded page of OKX V5 historical candles.
+#[derive(Clone, Copy, Debug)]
+pub struct OkxCandlesRequest<'a> {
+    pub kind: OkxMarketKind,
+    pub inst_id: &'a str,
+    pub period: BarPeriod,
+    pub after_millis: Option<i64>,
+    pub limit: usize,
+    pub config: OkxHttpConfig,
+}
+
 /// Reusable cancellable HTTP client owned by one worker thread.
 #[derive(Default)]
 pub struct OkxHttpClient {
@@ -48,15 +59,9 @@ impl OkxHttpClient {
     ///
     /// # Errors
     /// Returns an error on cancellation, unsupported interval, transport failure, or malformed JSON.
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch_candles(
         &mut self,
-        kind: OkxMarketKind,
-        inst_id: &str,
-        period: BarPeriod,
-        after_millis: Option<i64>,
-        limit: usize,
-        config: OkxHttpConfig,
+        request: OkxCandlesRequest<'_>,
         stop: &Arc<AtomicBool>,
     ) -> CryptoResult<OkxCandlePage> {
         if stop.load(Ordering::Acquire) {
@@ -64,20 +69,53 @@ impl OkxHttpClient {
                 "okx history request was cancelled".to_string(),
             ));
         }
-        let bar = okx_interval_for_period(period)?;
-        let cap = limit.clamp(1, MAXIMUM_OKX_CANDLES);
-        let url = match after_millis {
+        let bar = okx_interval_for_period(request.period)?;
+        let cap = request.limit.clamp(1, MAXIMUM_OKX_CANDLES);
+        let url = match request.after_millis {
             Some(after) => format!(
-                "{OKX_REST_URL}/api/v5/market/history-candles?instId={inst_id}&bar={bar}&after={after}&limit={cap}"
+                "{OKX_REST_URL}/api/v5/market/history-candles?instId={}&bar={bar}&after={after}&limit={cap}",
+                request.inst_id
             ),
             None => format!(
-                "{OKX_REST_URL}/api/v5/market/candles?instId={inst_id}&bar={bar}&limit={cap}"
+                "{OKX_REST_URL}/api/v5/market/candles?instId={}&bar={bar}&limit={cap}",
+                request.inst_id
             ),
         };
         self.http.set_cancellation(stop);
-        let bytes = get_with_agent(self.http.agent(), &url, config)?;
-        decode_candle_page(&bytes, kind, period)
+        let bytes = get_with_agent(self.http.agent(), &url, request.config)?;
+        decode_candle_page(&bytes, request.kind, request.period)
     }
+}
+
+fn fetch_segment_volumes(
+    agent: &ureq::Agent,
+    kind: OkxMarketKind,
+    config: OkxHttpConfig,
+) -> std::collections::BTreeMap<String, u64> {
+    get_with_agent(
+        agent,
+        &format!(
+            "{OKX_REST_URL}/api/v5/market/tickers?instType={}",
+            kind.inst_type()
+        ),
+        config,
+    )
+    .map_or_default(|bytes| decode_ticker_volumes(&bytes, kind))
+}
+
+fn fetch_segment_instruments(
+    agent: &ureq::Agent,
+    kind: OkxMarketKind,
+    config: OkxHttpConfig,
+) -> CryptoResult<Vec<u8>> {
+    get_with_agent(
+        agent,
+        &format!(
+            "{OKX_REST_URL}/api/v5/public/instruments?instType={}",
+            kind.inst_type()
+        ),
+        config,
+    )
 }
 
 /// Fetches the combined OKX Linear Perpetual Swap + Spot catalog.
@@ -88,52 +126,15 @@ pub fn fetch_catalog(config: OkxHttpConfig) -> CryptoResult<OkxCatalog> {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
 
-    let mut instruments = Vec::new();
-    let mut errors = Vec::new();
-
     let (swap_tickers, swap_info, spot_tickers, spot_info) = std::thread::scope(|scope| {
-        let swap_tickers_task = scope.spawn(|| {
-            get_with_agent(
-                agent,
-                &format!(
-                    "{OKX_REST_URL}/api/v5/market/tickers?instType={}",
-                    OkxMarketKind::Swap.inst_type()
-                ),
-                config,
-            )
-            .map_or_default(|bytes| decode_ticker_volumes(&bytes, OkxMarketKind::Swap))
-        });
-        let swap_info_task = scope.spawn(|| {
-            get_with_agent(
-                agent,
-                &format!(
-                    "{OKX_REST_URL}/api/v5/public/instruments?instType={}",
-                    OkxMarketKind::Swap.inst_type()
-                ),
-                config,
-            )
-        });
-        let spot_tickers_task = scope.spawn(|| {
-            get_with_agent(
-                agent,
-                &format!(
-                    "{OKX_REST_URL}/api/v5/market/tickers?instType={}",
-                    OkxMarketKind::Spot.inst_type()
-                ),
-                config,
-            )
-            .map_or_default(|bytes| decode_ticker_volumes(&bytes, OkxMarketKind::Spot))
-        });
-        let spot_info_task = scope.spawn(|| {
-            get_with_agent(
-                agent,
-                &format!(
-                    "{OKX_REST_URL}/api/v5/public/instruments?instType={}",
-                    OkxMarketKind::Spot.inst_type()
-                ),
-                config,
-            )
-        });
+        let swap_tickers_task =
+            scope.spawn(|| fetch_segment_volumes(agent, OkxMarketKind::Swap, config));
+        let swap_info_task =
+            scope.spawn(|| fetch_segment_instruments(agent, OkxMarketKind::Swap, config));
+        let spot_tickers_task =
+            scope.spawn(|| fetch_segment_volumes(agent, OkxMarketKind::Spot, config));
+        let spot_info_task =
+            scope.spawn(|| fetch_segment_instruments(agent, OkxMarketKind::Spot, config));
         (
             swap_tickers_task.join().unwrap_or_default(),
             swap_info_task.join().unwrap_or_else(|_| {
@@ -150,15 +151,16 @@ pub fn fetch_catalog(config: OkxHttpConfig) -> CryptoResult<OkxCatalog> {
         )
     });
 
-    match swap_info.and_then(|bytes| decode_instruments(&bytes, OkxMarketKind::Swap, &swap_tickers))
-    {
-        Ok(mut items) => instruments.append(&mut items),
-        Err(error) => errors.push(error),
-    }
-    match spot_info.and_then(|bytes| decode_instruments(&bytes, OkxMarketKind::Spot, &spot_tickers))
-    {
-        Ok(mut items) => instruments.append(&mut items),
-        Err(error) => errors.push(error),
+    let mut instruments = Vec::new();
+    let mut errors = Vec::new();
+    for (info_result, kind, tickers) in [
+        (swap_info, OkxMarketKind::Swap, swap_tickers),
+        (spot_info, OkxMarketKind::Spot, spot_tickers),
+    ] {
+        match info_result.and_then(|bytes| decode_instruments(&bytes, kind, &tickers)) {
+            Ok(mut items) => instruments.append(&mut items),
+            Err(error) => errors.push(error),
+        }
     }
 
     if instruments.is_empty() {

@@ -313,6 +313,13 @@ mod tests {
         assert_eq!(ExchangeCalendar::for_code("UNKNOWN"), None);
     }
 
+    fn rfc3339_nanos(timestamp: &str) -> i64 {
+        chrono::DateTime::parse_from_rfc3339(timestamp)
+            .expect("valid RFC3339 test timestamp")
+            .timestamp_nanos_opt()
+            .expect("test timestamp fits in nanoseconds")
+    }
+
     #[test]
     fn weekly_acceptance_session_ends_at_historical_dst_close() {
         use super::weekly_hours::{WeeklyPhase, weekly_status};
@@ -331,15 +338,9 @@ mod tests {
             close_seconds,
             timezone: "America/New_York".into(),
         });
-        let accepted = chrono::DateTime::parse_from_rfc3339("2026-11-04T15:30:00Z")
-            .unwrap()
-            .timestamp_nanos_opt()
-            .unwrap();
-        let expected = chrono::DateTime::parse_from_rfc3339("2026-11-06T22:00:00Z")
-            .unwrap()
-            .timestamp_nanos_opt()
-            .unwrap();
-        let status = weekly_status(&hours, accepted).unwrap();
+        let accepted = rfc3339_nanos("2026-11-04T15:30:00Z");
+        let expected = rfc3339_nanos("2026-11-06T22:00:00Z");
+        let status = weekly_status(&hours, accepted).expect("weekly status resolves");
         assert_eq!(status.phase, WeeklyPhase::Open);
         assert_eq!(status.end, Some(expected));
     }
@@ -354,27 +355,15 @@ mod tests {
             close_seconds: 17 * 3_600,
             timezone: "America/Chicago".into(),
         }];
-        let instant = chrono::DateTime::parse_from_rfc3339("2026-11-03T01:00:00Z")
-            .unwrap()
-            .timestamp_nanos_opt()
-            .unwrap();
-        let end = chrono::DateTime::parse_from_rfc3339("2026-11-03T23:00:00Z")
-            .unwrap()
-            .timestamp_nanos_opt()
-            .unwrap();
-        let status = weekly_status(&hours, instant).unwrap();
+        let instant = rfc3339_nanos("2026-11-03T01:00:00Z");
+        let end = rfc3339_nanos("2026-11-03T23:00:00Z");
+        let status = weekly_status(&hours, instant).expect("weekly status resolves");
         assert_eq!(status.phase, WeeklyPhase::Open);
         assert_eq!(status.end, Some(end));
         assert_eq!(
-            weekly_status(
-                &hours,
-                chrono::DateTime::parse_from_rfc3339("2026-11-04T01:00:00Z")
-                    .unwrap()
-                    .timestamp_nanos_opt()
-                    .unwrap()
-            )
-            .unwrap()
-            .phase,
+            weekly_status(&hours, rfc3339_nanos("2026-11-04T01:00:00Z"))
+                .expect("weekly status resolves")
+                .phase,
             WeeklyPhase::Closed
         );
     }

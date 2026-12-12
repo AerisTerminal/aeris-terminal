@@ -27,7 +27,8 @@ fn provider_variable_price_grid_round_trips_and_old_terms_remain_unknown() {
         })),
         ..Default::default()
     };
-    let decoded = InstallProviderInstrument::decode(instrument.encode_to_vec().as_slice()).unwrap();
+    let decoded = InstallProviderInstrument::decode(instrument.encode_to_vec().as_slice())
+        .expect("instrument with variable price grid decodes");
     assert_eq!(decoded, instrument);
     let legacy = aeris_contracts::ProviderContractMetadata::decode(
         aeris_contracts::ProviderContractMetadata {
@@ -37,14 +38,14 @@ fn provider_variable_price_grid_round_trips_and_old_terms_remain_unknown() {
         .encode_to_vec()
         .as_slice(),
     )
-    .unwrap();
+    .expect("legacy contract metadata decodes");
     assert_eq!(legacy.price_significant_figures, None);
     assert_eq!(legacy.price_max_decimals, None);
     assert_eq!(legacy.instrument_class, None);
 }
 
-fn workspace_tab() -> WorkspaceTabState {
-    let instrument = InstallProviderInstrument {
+fn sample_instrument() -> InstallProviderInstrument {
+    InstallProviderInstrument {
         provider: "rithmic".into(),
         session_generation: 2,
         selection_generation: 3,
@@ -57,7 +58,35 @@ fn workspace_tab() -> WorkspaceTabState {
         entitlement_id: "rithmic-test:CME-Delayed:MNQU6".into(),
         price_increment: Some(25),
         ..Default::default()
-    };
+    }
+}
+
+fn sample_chart_state() -> WorkspaceChartState {
+    WorkspaceChartState {
+        studies: vec![WorkspaceChartStudyState {
+            local_id: 1,
+            identifier: "builtin.sma".into(),
+            implementation_revision: 1,
+            settings: vec![WorkspaceStudySettingState {
+                identifier: "period".into(),
+                value: Some(workspace_study_setting_state::Value::Integer(20)),
+            }],
+            dependencies: vec![WorkspaceStudyDependencyState {
+                kind: WorkspaceStudyDependencyKind::CurrentChartSeries as i32,
+                streams: vec![WorkspaceStudyMarketStream::Bars as i32],
+                ..WorkspaceStudyDependencyState::default()
+            }],
+            visible: true,
+            output_identifiers: vec!["sma".into()],
+            line_width: 3,
+            output_colors: vec!["#2962ff".into()],
+        }],
+        ..WorkspaceChartState::default()
+    }
+}
+
+fn workspace_tab() -> WorkspaceTabState {
+    let instrument = sample_instrument();
     let series = SeriesKey {
         provider: "rithmic".into(),
         instrument_id: instrument.instrument_id.clone(),
@@ -89,27 +118,7 @@ fn workspace_tab() -> WorkspaceTabState {
                 imbalance_ratio: 4,
                 large_lot_quantity: 50,
             }),
-            chart: Some(WorkspaceChartState {
-                studies: vec![WorkspaceChartStudyState {
-                    local_id: 1,
-                    identifier: "builtin.sma".into(),
-                    implementation_revision: 1,
-                    settings: vec![WorkspaceStudySettingState {
-                        identifier: "period".into(),
-                        value: Some(workspace_study_setting_state::Value::Integer(20)),
-                    }],
-                    dependencies: vec![WorkspaceStudyDependencyState {
-                        kind: WorkspaceStudyDependencyKind::CurrentChartSeries as i32,
-                        streams: vec![WorkspaceStudyMarketStream::Bars as i32],
-                        ..WorkspaceStudyDependencyState::default()
-                    }],
-                    visible: true,
-                    output_identifiers: vec!["sma".into()],
-                    line_width: 3,
-                    output_colors: vec!["#2962ff".into()],
-                }],
-                ..WorkspaceChartState::default()
-            }),
+            chart: Some(sample_chart_state()),
         }],
         active_pane_id: 7,
         generation: 6,
@@ -125,7 +134,7 @@ fn workspace_tab() -> WorkspaceTabState {
 #[test]
 fn retired_process_lifecycle_workspace_fields_are_ignored_when_loading_old_bytes() {
     #[derive(Clone, PartialEq, prost::Message)]
-    struct LegacyWorkspaceState {
+    struct LegacyWarmWorkspaceFields {
         #[prost(string, tag = "1")]
         provider: String,
         #[prost(bool, tag = "6")]
@@ -136,6 +145,9 @@ fn retired_process_lifecycle_workspace_fields_are_ignored_when_loading_old_bytes
         schema_revision: u32,
         #[prost(uint32, tag = "9")]
         cache_manifest_revision: u32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct LegacyAutostartWorkspaceFields {
         #[prost(int32, tag = "11")]
         lifetime_mode: i32,
         #[prost(bool, tag = "12")]
@@ -144,18 +156,22 @@ fn retired_process_lifecycle_workspace_fields_are_ignored_when_loading_old_bytes
         markets_live_permitted: bool,
     }
 
-    let legacy = LegacyWorkspaceState {
+    let warm = LegacyWarmWorkspaceFields {
         provider: "rithmic".into(),
         warm_mode_enabled: true,
         resource_mode: 4,
         schema_revision: 7,
         cache_manifest_revision: 9,
+    };
+    let autostart = LegacyAutostartWorkspaceFields {
         lifetime_mode: 2,
         autostart_enabled: true,
         markets_live_permitted: true,
     };
-    let decoded = WorkspaceState::decode(legacy.encode_to_vec().as_slice())
-        .expect("retired tags decode as unknown fields");
+    let mut encoded = warm.encode_to_vec();
+    encoded.extend(autostart.encode_to_vec());
+    let decoded =
+        WorkspaceState::decode(encoded.as_slice()).expect("retired tags decode as unknown fields");
     assert_eq!(decoded.provider, "rithmic");
     assert_eq!(decoded.schema_revision, 7);
 }
@@ -187,6 +203,76 @@ fn chart_settings_templates_saved_with_a_chart_type_load_their_styling_only() {
     assert_eq!(decoded.time_zone, "Europe/London");
 }
 
+fn sample_screener_scan() -> WorkspaceScreenerScanState {
+    WorkspaceScreenerScanState {
+        name: "Oversold".into(),
+        interval: "1D".into(),
+        match_mode: WorkspaceScanMatchMode::All as i32,
+        universe_limit: 100,
+        conditions: vec![WorkspaceScanConditionState {
+            left: Some(WorkspaceScanOperandState {
+                kind: WorkspaceScanOperandKind::Study as i32,
+                study: "macd".into(),
+                study_parameters: vec![
+                    WorkspaceScanStudyParameterState {
+                        name: "fast".into(),
+                        units: 12,
+                        scale: 0,
+                    },
+                    WorkspaceScanStudyParameterState {
+                        name: "slow".into(),
+                        units: 26,
+                        scale: 0,
+                    },
+                ],
+                study_output: "signal".into(),
+                ..WorkspaceScanOperandState::default()
+            }),
+            comparison: WorkspaceScanComparison::Between as i32,
+            right: Some(WorkspaceScanOperandState {
+                kind: WorkspaceScanOperandKind::Number as i32,
+                number_units: -125,
+                number_scale: 2,
+                ..WorkspaceScanOperandState::default()
+            }),
+            upper: Some(WorkspaceScanOperandState {
+                kind: WorkspaceScanOperandKind::Study as i32,
+                study: "bollinger".into(),
+                study_parameters: vec![WorkspaceScanStudyParameterState {
+                    name: "deviation".into(),
+                    units: 25,
+                    scale: 1,
+                }],
+                study_output: "upper".into(),
+                ..WorkspaceScanOperandState::default()
+            }),
+        }],
+    }
+}
+
+fn sample_indicator_template() -> WorkspaceIndicatorTemplateState {
+    WorkspaceIndicatorTemplateState {
+        name: "Scalping".into(),
+        indicators: vec![WorkspaceChartIndicatorState {
+            kind: "volume".into(),
+            visible: true,
+            volume: None,
+            session_profile: None,
+        }],
+        studies: vec![WorkspaceChartStudyState {
+            local_id: 1,
+            identifier: "builtin.sma".into(),
+            visible: true,
+            ..WorkspaceChartStudyState::default()
+        }],
+        order_flow: Some(WorkspaceOrderFlowSettingsState {
+            show_cumulative_delta: true,
+            ..WorkspaceOrderFlowSettingsState::default()
+        }),
+        favorite: true,
+    }
+}
+
 #[test]
 fn workspace_contract_round_trips_directly_as_protobuf() {
     let tab = workspace_tab();
@@ -214,70 +300,8 @@ fn workspace_contract_round_trips_directly_as_protobuf() {
         }],
         saved_layouts: Vec::new(),
         chart_chrome: None,
-        screener_scans: vec![WorkspaceScreenerScanState {
-            name: "Oversold".into(),
-            interval: "1D".into(),
-            match_mode: WorkspaceScanMatchMode::All as i32,
-            universe_limit: 100,
-            conditions: vec![WorkspaceScanConditionState {
-                left: Some(WorkspaceScanOperandState {
-                    kind: WorkspaceScanOperandKind::Study as i32,
-                    study: "macd".into(),
-                    study_parameters: vec![
-                        WorkspaceScanStudyParameterState {
-                            name: "fast".into(),
-                            units: 12,
-                            scale: 0,
-                        },
-                        WorkspaceScanStudyParameterState {
-                            name: "slow".into(),
-                            units: 26,
-                            scale: 0,
-                        },
-                    ],
-                    study_output: "signal".into(),
-                    ..WorkspaceScanOperandState::default()
-                }),
-                comparison: WorkspaceScanComparison::Between as i32,
-                right: Some(WorkspaceScanOperandState {
-                    kind: WorkspaceScanOperandKind::Number as i32,
-                    number_units: -125,
-                    number_scale: 2,
-                    ..WorkspaceScanOperandState::default()
-                }),
-                upper: Some(WorkspaceScanOperandState {
-                    kind: WorkspaceScanOperandKind::Study as i32,
-                    study: "bollinger".into(),
-                    study_parameters: vec![WorkspaceScanStudyParameterState {
-                        name: "deviation".into(),
-                        units: 25,
-                        scale: 1,
-                    }],
-                    study_output: "upper".into(),
-                    ..WorkspaceScanOperandState::default()
-                }),
-            }],
-        }],
-        indicator_templates: vec![WorkspaceIndicatorTemplateState {
-            name: "Scalping".into(),
-            indicators: vec![WorkspaceChartIndicatorState {
-                kind: "volume".into(),
-                visible: true,
-                volume: None,
-                session_profile: None,
-            }],
-            studies: vec![WorkspaceChartStudyState {
-                local_id: 1,
-                identifier: "builtin.sma".into(),
-                visible: true,
-                ..WorkspaceChartStudyState::default()
-            }],
-            order_flow: Some(WorkspaceOrderFlowSettingsState {
-                show_cumulative_delta: true,
-                ..WorkspaceOrderFlowSettingsState::default()
-            }),
-            favorite: true,
-        }],
+        screener_scans: vec![sample_screener_scan()],
+        indicator_templates: vec![sample_indicator_template()],
         market_recording: None,
         drawing_tool_defaults: vec![WorkspaceDrawingToolDefaultState {
             kind: "trend_line".into(),
@@ -314,77 +338,81 @@ fn market_recording_round_trips_and_older_workspaces_keep_their_bytes() {
     assert_eq!(decoded, workspace);
 }
 
-#[test]
-fn semantic_study_settings_round_trip_and_older_studies_keep_their_bytes() {
+fn sample_semantic_study_settings() -> Vec<WorkspaceStudySettingState> {
     use aeris_contracts::{
         WorkspaceStudyDecimalState, WorkspaceStudySessionState, WorkspaceStudySourceState,
         WorkspaceStudySymbolState, WorkspaceStudyTimeframeState,
     };
 
+    vec![
+        WorkspaceStudySettingState {
+            identifier: "bull_color".into(),
+            value: Some(workspace_study_setting_state::Value::Color(0x22c5_5eff)),
+        },
+        WorkspaceStudySettingState {
+            identifier: "rs_symbol".into(),
+            value: Some(workspace_study_setting_state::Value::Symbol(
+                WorkspaceStudySymbolState {
+                    provider_id: "rithmic".into(),
+                    instrument_id: "ES".into(),
+                },
+            )),
+        },
+        WorkspaceStudySettingState {
+            identifier: "adr_tf".into(),
+            value: Some(workspace_study_setting_state::Value::Timeframe(
+                WorkspaceStudyTimeframeState {
+                    interval: "1D".into(),
+                },
+            )),
+        },
+        WorkspaceStudySettingState {
+            identifier: "rth".into(),
+            value: Some(workspace_study_setting_state::Value::Session(
+                WorkspaceStudySessionState {
+                    start_minute: 570,
+                    end_minute: 960,
+                    time_zone: "America/New_York".into(),
+                },
+            )),
+        },
+        WorkspaceStudySettingState {
+            identifier: "anchor".into(),
+            value: Some(workspace_study_setting_state::Value::Timestamp(
+                1_700_000_000_000_000_000,
+            )),
+        },
+        WorkspaceStudySettingState {
+            identifier: "level".into(),
+            value: Some(workspace_study_setting_state::Value::Price(
+                WorkspaceStudyDecimalState {
+                    mantissa: 500_025,
+                    scale: 2,
+                },
+            )),
+        },
+        WorkspaceStudySettingState {
+            identifier: "src".into(),
+            value: Some(workspace_study_setting_state::Value::Source(
+                WorkspaceStudySourceState {
+                    kind: 9,
+                    study_local_id: 2,
+                    output_identifier: "ema".into(),
+                },
+            )),
+        },
+    ]
+}
+
+#[test]
+fn semantic_study_settings_round_trip_and_older_studies_keep_their_bytes() {
     let study = WorkspaceChartStudyState {
         local_id: 7,
         identifier: "corpus.ksr6".into(),
         implementation_revision: 1,
         visible: true,
         output_identifiers: vec!["ma_10".into()],
-        settings: vec![
-            WorkspaceStudySettingState {
-                identifier: "bull_color".into(),
-                value: Some(workspace_study_setting_state::Value::Color(0x22c5_5eff)),
-            },
-            WorkspaceStudySettingState {
-                identifier: "rs_symbol".into(),
-                value: Some(workspace_study_setting_state::Value::Symbol(
-                    WorkspaceStudySymbolState {
-                        provider_id: "rithmic".into(),
-                        instrument_id: "ES".into(),
-                    },
-                )),
-            },
-            WorkspaceStudySettingState {
-                identifier: "adr_tf".into(),
-                value: Some(workspace_study_setting_state::Value::Timeframe(
-                    WorkspaceStudyTimeframeState {
-                        interval: "1D".into(),
-                    },
-                )),
-            },
-            WorkspaceStudySettingState {
-                identifier: "rth".into(),
-                value: Some(workspace_study_setting_state::Value::Session(
-                    WorkspaceStudySessionState {
-                        start_minute: 570,
-                        end_minute: 960,
-                        time_zone: "America/New_York".into(),
-                    },
-                )),
-            },
-            WorkspaceStudySettingState {
-                identifier: "anchor".into(),
-                value: Some(workspace_study_setting_state::Value::Timestamp(
-                    1_700_000_000_000_000_000,
-                )),
-            },
-            WorkspaceStudySettingState {
-                identifier: "level".into(),
-                value: Some(workspace_study_setting_state::Value::Price(
-                    WorkspaceStudyDecimalState {
-                        mantissa: 500_025,
-                        scale: 2,
-                    },
-                )),
-            },
-            WorkspaceStudySettingState {
-                identifier: "src".into(),
-                value: Some(workspace_study_setting_state::Value::Source(
-                    WorkspaceStudySourceState {
-                        kind: 9,
-                        study_local_id: 2,
-                        output_identifier: "ema".into(),
-                    },
-                )),
-            },
-        ],
+        settings: sample_semantic_study_settings(),
         ..WorkspaceChartStudyState::default()
     };
 

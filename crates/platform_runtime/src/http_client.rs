@@ -248,23 +248,26 @@ mod tests {
     use std::{net::TcpListener, sync::mpsc, thread};
 
     fn cancellation_interrupts_stalled_http(body: bool) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let address = listener.local_addr().expect("listener local addr");
         let (accepted, ready) = mpsc::sync_channel(1);
         let (release, wait) = mpsc::sync_channel(1);
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            let (mut stream, _) = listener.accept().expect("accept test stream");
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
+                .expect("set server read timeout");
             let mut request = [0; 4096];
-            assert!(stream.read(&mut request).unwrap() > 0);
+            assert!(
+                stream.read(&mut request).expect("read http request") > 0,
+                "request bytes received"
+            );
             if body {
                 stream
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nx")
-                    .unwrap();
+                    .expect("write partial http body");
             }
-            accepted.send(()).unwrap();
+            accepted.send(()).expect("signal accepted request");
             let _ = wait.recv_timeout(Duration::from_secs(3));
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -288,19 +291,21 @@ mod tests {
                     .map(|_| ())
                     .map_err(|_| ())
             });
-            result.send(outcome).unwrap();
+            result.send(outcome).expect("send worker outcome");
         });
-        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        ready
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server accepts request");
         stop.store(true, Ordering::Release);
         assert!(
             received
                 .recv_timeout(Duration::from_secs(2))
-                .unwrap()
+                .expect("worker returns cancelled outcome")
                 .is_err()
         );
-        release.send(()).unwrap();
-        worker.join().unwrap();
-        server.join().unwrap();
+        release.send(()).expect("release server thread");
+        worker.join().expect("join http worker");
+        server.join().expect("join test server");
     }
 
     #[test]

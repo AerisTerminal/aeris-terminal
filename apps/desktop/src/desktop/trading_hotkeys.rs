@@ -1,11 +1,12 @@
 //! Keyboard trading: the held-key guard and the order confirmation that one-click trading skips.
-//! Orders from a position drawing's toolbar share the confirmation. Clicks on the order ticket
-//! never pass through here. While the active chart replays, orders, cancels and flattens trade
+//! Drawing, panel and cursor orders share the confirmation. While the active chart replays,
+//! orders, cancels and flattens trade
 //! the replay's session instead of the account; the kill switch still locks every account.
 
 use super::chart_chrome::TradingShortcutMode;
 use super::*;
 use aeris_localization::{panels, tr, trading};
+use std::fmt::Write as _;
 
 /// A trading command sent by a shortcut or the command palette.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,6 +61,7 @@ impl TradingHotkey {
 /// Keyboard trading state for this run of the app.
 #[derive(Default)]
 pub(super) struct KeyboardTrading {
+    focus_confirmation: bool,
     /// Set when a shortcut runs and cleared by the next key release, so holding a chord sends
     /// once instead of once per key repeat.
     key_latched: bool,
@@ -86,8 +88,91 @@ impl KeyboardTrading {
     }
 }
 
+pub(super) enum ChartTradeRequest {
+    Edit(Entity<AerisChartView>, Box<ChartTradingIntent>),
+    Limit(aeris_trading::OrderSide, order_ticket::ChartLimit),
+}
+
+#[derive(PartialEq)]
+struct TicketContext {
+    product: Option<InstallProviderInstrument>,
+    entry: TradingOrderEntryState,
+    template: order_templates_view::OrderTemplateChoice,
+    chart: Option<Entity<AerisChartView>>,
+}
+
+impl TicketContext {
+    fn capture(pane: &WorkspaceSurface, cx: &App) -> Self {
+        Self {
+            product: pane.product.clone(),
+            entry: pane.trading_pnl.order_entry.clone(),
+            template: pane.order_template_choice(cx),
+            chart: pane.chart.clone(),
+        }
+    }
+}
+
+/// Only the order family being edited affects whether a confirmation is still current.
+#[derive(PartialEq)]
+struct ChartEditContext {
+    instrument: ChartInstrumentMetadata,
+    orders: Vec<ChartWorkingOrder>,
+    position: Option<ChartTradingPosition>,
+}
+
+impl ChartEditContext {
+    fn proposed_change(&self, intent: &ChartTradingIntent) -> Option<(ChartOrderRole, f64, f64)> {
+        let order = self
+            .orders
+            .iter()
+            .find(|o| Some(&o.id) == intent.order_id.as_ref());
+        let role = match intent.action {
+            ChartTradingIntentAction::CreateStopLoss => ChartOrderRole::StopLoss,
+            ChartTradingIntentAction::CreateTakeProfit => ChartOrderRole::TakeProfit,
+            _ => order?.role,
+        };
+        let quantity = intent
+            .quantity
+            .or_else(|| order.map(|o| o.quantity - o.filled_quantity))
+            .or_else(|| self.position.as_ref().map(|p| p.quantity.abs()))?;
+        let price = intent.price.or_else(|| order.map(|o| o.price))?;
+        Some((role, quantity, price))
+    }
+
+    fn anchor(&self) -> Option<(f64, bool)> {
+        if let Some(entry) = self
+            .orders
+            .iter()
+            .find(|o| o.role == ChartOrderRole::Working)
+        {
+            return Some((entry.price, entry.side == ChartOrderSide::Buy));
+        }
+        let position = self.position.as_ref()?;
+        Some((
+            position.average_price,
+            position.side == ChartPositionSide::Long,
+        ))
+    }
+
+    fn related_exits(
+        &self,
+        intent: &ChartTradingIntent,
+    ) -> impl Iterator<Item = &ChartWorkingOrder> {
+        let edited = intent.order_id.clone();
+        self.orders.iter().filter(move |leg| {
+            leg.role != ChartOrderRole::Working && Some(&leg.id) != edited.as_ref()
+        })
+    }
+}
+
 /// What an accepted confirmation sends.
 enum ConfirmedTrade {
+    ChartEdit {
+        context: Box<ChartEditContext>,
+        surface: Entity<WorkspaceSurface>,
+        chart: Entity<AerisChartView>,
+        intent: Box<ChartTradingIntent>,
+    },
     Hotkey(TradingHotkey),
     /// The bracket a long or short position drawing describes, at the ticket quantity.
     DrawingBracket {
@@ -98,12 +183,20 @@ enum ConfirmedTrade {
     TicketOrder {
         surface: Entity<WorkspaceSurface>,
         side: aeris_trading::OrderSide,
+        limit: Option<order_ticket::ChartLimit>,
     },
 }
 
 impl ConfirmedTrade {
     fn title(&self) -> &'static str {
         match self {
+            Self::ChartEdit { intent, .. } => {
+                if intent.action == ChartTradingIntentAction::CancelOrder {
+                    tr!(trading::CHART_CANCEL_ORDER)
+                } else {
+                    tr!(trading::CHART_MODIFY_ORDER)
+                }
+            }
             Self::Hotkey(hotkey) => hotkey.title(),
             Self::DrawingBracket { .. } => tr!(trading::TITLE_PLACE_BRACKET),
             Self::TicketOrder { .. } => tr!(trading::CONFIRM_PLACE_ORDER),
@@ -112,6 +205,7 @@ impl ConfirmedTrade {
 
     fn confirm_label(&self) -> &'static str {
         match self {
+            Self::ChartEdit { .. } => self.title(),
             Self::Hotkey(hotkey) => hotkey.confirm_label(),
             Self::DrawingBracket { .. } => tr!(trading::CONFIRM_PLACE_ORDER),
             Self::TicketOrder { side, .. } => match side {
@@ -123,6 +217,10 @@ impl ConfirmedTrade {
 
     const fn tone(&self) -> ConfirmationTone {
         match self {
+            Self::ChartEdit { intent, .. } => match intent.action {
+                ChartTradingIntentAction::CancelOrder => ConfirmationTone::Destructive,
+                _ => ConfirmationTone::Positive,
+            },
             Self::Hotkey(hotkey) => hotkey.tone(),
             Self::DrawingBracket { .. } | Self::TicketOrder { .. } => ConfirmationTone::Positive,
         }
@@ -177,6 +275,7 @@ pub(super) fn risk_increasing_trade_refusal(account: &str, reason: Option<&str>)
 }
 
 struct TradingConfirmation {
+    context: Option<TicketContext>,
     trade: ConfirmedTrade,
     message: String,
     skip_next_time: bool,
@@ -186,6 +285,213 @@ struct TradingConfirmation {
 }
 
 impl TerminalApp {
+    pub(super) fn focus_chart_confirmation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.keyboard_trading.focus_confirmation)
+            && self.keyboard_trading.confirming()
+        {
+            self.window.chrome_focus().focus(window, cx);
+        }
+    }
+
+    pub(super) fn request_chart_trade(
+        &mut self,
+        surface: Entity<WorkspaceSurface>,
+        request: &ChartTradeRequest,
+        cx: &mut Context<Self>,
+    ) {
+        if self.keyboard_trading.confirming() || surface != self.active_surface() {
+            return;
+        }
+        let (trade, message) = match request {
+            ChartTradeRequest::Edit(chart, intent) => {
+                let Some((message, context)) = self.chart_edit_message(&surface, chart, intent, cx)
+                else {
+                    self.lifecycle.trading_feedback().record_for_pane(
+                        &surface.read(cx).trading_pane_token,
+                        Err(aeris_desktop::trading::stale_order_notice().to_string()),
+                    );
+                    return;
+                };
+                (
+                    ConfirmedTrade::ChartEdit {
+                        context: Box::new(context),
+                        surface,
+                        chart: chart.clone(),
+                        intent: intent.clone(),
+                    },
+                    message,
+                )
+            }
+            ChartTradeRequest::Limit(side, limit) => {
+                let message = surface.update(cx, |pane, cx| {
+                    pane.summarize_ticket_order(*side, Some(limit), cx)
+                });
+                let message = match message {
+                    Ok(message) => message,
+                    Err(error) => {
+                        self.lifecycle
+                            .trading_feedback()
+                            .record_for_pane(&surface.read(cx).trading_pane_token, Err(error));
+                        return;
+                    }
+                };
+                (
+                    ConfirmedTrade::TicketOrder {
+                        surface,
+                        side: *side,
+                        limit: Some(limit.clone()),
+                    },
+                    message,
+                )
+            }
+        };
+        self.open_trade_confirmation(trade, message, cx);
+        self.keyboard_trading.focus_confirmation = true;
+        cx.notify();
+    }
+
+    fn chart_edit_message(
+        &self,
+        surface: &Entity<WorkspaceSurface>,
+        chart: &Entity<AerisChartView>,
+        intent: &ChartTradingIntent,
+        cx: &App,
+    ) -> Option<(String, ChartEditContext)> {
+        let pane = surface.read(cx);
+        if pane.chart.as_ref() != Some(chart) || surface != &self.active_surface() {
+            return None;
+        }
+        let product = pane.product.as_ref()?;
+        let account = if pane.bar_replay_on(cx) {
+            tr!(panels::REPLAY_ACCOUNT).to_string()
+        } else {
+            self.selected_trading_account_name(cx)?
+        };
+        let snapshot = chart.read(cx).trading_snapshot();
+        let context = Self::chart_edit_context(&snapshot, intent)?;
+        let message = Self::describe_chart_edit(&context, product, &account, intent)?;
+        Some((message, context))
+    }
+
+    fn chart_edit_context(
+        snapshot: &ChartTradingSnapshot,
+        intent: &ChartTradingIntent,
+    ) -> Option<ChartEditContext> {
+        let order = snapshot
+            .orders
+            .iter()
+            .find(|order| Some(&order.id) == intent.order_id.as_ref());
+        if intent.order_id.is_some()
+            && order.is_none_or(|order| order.revision != intent.base_revision)
+        {
+            return None;
+        }
+        let parent = order.and_then(|leg| {
+            snapshot
+                .orders
+                .iter()
+                .find(|parent| Some(&parent.id) == leg.parent_order_id.as_ref())
+        });
+        let position_id = intent
+            .position_id
+            .as_ref()
+            .or_else(|| order.and_then(|order| order.position_id.as_ref()));
+        let position = snapshot
+            .positions
+            .iter()
+            .find(|p| Some(&p.id) == position_id);
+        let entry = parent.or(order.filter(|o| o.role == ChartOrderRole::Working));
+        let mut orders: Vec<_> = order.into_iter().chain(parent).cloned().collect();
+        for leg in &snapshot.orders {
+            if leg.role == ChartOrderRole::Working || Some(&leg.id) == intent.order_id.as_ref() {
+                continue;
+            }
+            if entry.is_some_and(|o| leg.parent_order_id.as_ref() == Some(&o.id))
+                || position_id.is_some_and(|id| leg.position_id.as_ref() == Some(id))
+            {
+                orders.push(leg.clone());
+            }
+        }
+        let mut position = position.cloned();
+        if let Some(position) = &mut position {
+            // A new mark changes open P&L without changing the trade under review.
+            position.display_pnl = None;
+        }
+        Some(ChartEditContext {
+            instrument: snapshot.instrument.clone(),
+            orders,
+            position,
+        })
+    }
+
+    fn describe_chart_edit(
+        context: &ChartEditContext,
+        product: &InstallProviderInstrument,
+        account: &str,
+        intent: &ChartTradingIntent,
+    ) -> Option<String> {
+        let (anchor, long) = context.anchor()?;
+        let (role, quantity, price) = context.proposed_change(intent)?;
+        let side = if long {
+            tr!(trading::BUY_ACTION)
+        } else {
+            tr!(trading::SELL_ACTION)
+        };
+        let label = match role {
+            ChartOrderRole::Working => tr!(panels::TICKET_TYPE_LIMIT),
+            ChartOrderRole::StopLoss => "SL",
+            ChartOrderRole::TakeProfit => "TP",
+        };
+        let fmt = |p| {
+            chart_price_fixed_point(p, product.price_scale)
+                .map(|value| market_price_text(value.units(), product.price_scale))
+        };
+        let mut message = format!(
+            "{account} · {}\n{side} {quantity} · {}",
+            product.display_symbol,
+            fmt(anchor)?
+        );
+        let reference = if role == ChartOrderRole::Working {
+            price
+        } else {
+            anchor
+        };
+        let append_exit = |message: &mut String, name: &str, level, size| -> Option<()> {
+            write!(message, "\n{name} {}", fmt(level)?).ok()?;
+            if let Some(value) = context
+                .instrument
+                .projected_pnl(reference, level, long, size)
+                && let Some(currency) = context.instrument.currency.as_deref()
+            {
+                write!(message, " · {value:+.2} {currency}").ok()?;
+            }
+            Some(())
+        };
+        if role == ChartOrderRole::Working {
+            write!(message, " · {label}").ok()?;
+            if intent.action == ChartTradingIntentAction::ModifyOrder {
+                write!(message, " → {}", fmt(price)?).ok()?;
+            }
+        } else {
+            append_exit(&mut message, label, price, quantity)?;
+        }
+        for leg in context.related_exits(intent) {
+            let level = leg.price + (reference - anchor);
+            let name = if leg.role == ChartOrderRole::TakeProfit {
+                "TP"
+            } else {
+                "SL"
+            };
+            append_exit(
+                &mut message,
+                name,
+                level,
+                leg.quantity - leg.filled_quantity,
+            )?;
+        }
+        Some(message)
+    }
+
     pub(super) fn toggle_one_click_trading(
         &mut self,
         _: &ToggleOneClickTrading,
@@ -287,15 +593,22 @@ impl TerminalApp {
         &mut self,
         surface: Entity<WorkspaceSurface>,
         side: aeris_trading::OrderSide,
+        limit: Option<order_ticket::ChartLimit>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.keyboard_trading.confirming() {
             return;
         }
-        match surface.read(cx).summarize_ticket_order(side, cx) {
+        match surface.update(cx, |pane, cx| {
+            pane.summarize_ticket_order(side, limit.as_ref(), cx)
+        }) {
             Ok(message) => self.confirm_or_send_trade(
-                ConfirmedTrade::TicketOrder { surface, side },
+                ConfirmedTrade::TicketOrder {
+                    surface,
+                    side,
+                    limit,
+                },
                 message,
                 window,
                 cx,
@@ -321,16 +634,27 @@ impl TerminalApp {
         if self.chrome.preferences().trading_shortcuts.one_click() {
             self.send_confirmed_trade(&trade, cx);
         } else {
-            self.keyboard_trading.confirmation = Some(TradingConfirmation {
-                trade,
-                message,
-                skip_next_time: false,
-                replaying: self.active_surface().read(cx).bar_replay_on(cx),
-            });
-            // Enter and Escape answer the dialog from the shell, ahead of a focused chart.
+            self.open_trade_confirmation(trade, message, cx);
             self.window.chrome_focus().focus(window, cx);
         }
         cx.notify();
+    }
+
+    fn open_trade_confirmation(&mut self, trade: ConfirmedTrade, message: String, cx: &App) {
+        let context = match &trade {
+            ConfirmedTrade::TicketOrder { surface, .. }
+            | ConfirmedTrade::ChartEdit { surface, .. } => {
+                Some(TicketContext::capture(surface.read(cx), cx))
+            }
+            _ => None,
+        };
+        self.keyboard_trading.confirmation = Some(TradingConfirmation {
+            context,
+            trade,
+            message,
+            skip_next_time: false,
+            replaying: self.active_surface().read(cx).bar_replay_on(cx),
+        });
     }
 
     fn selected_trading_account_name(&self, cx: &App) -> Option<String> {
@@ -441,6 +765,14 @@ impl TerminalApp {
 
     fn send_confirmed_trade(&self, trade: &ConfirmedTrade, cx: &mut Context<Self>) {
         match trade {
+            ConfirmedTrade::ChartEdit {
+                surface,
+                chart,
+                intent,
+                ..
+            } => surface.update(cx, |pane, cx| {
+                dispatch_chart_trading_intent(chart.clone(), intent, pane, cx);
+            }),
             ConfirmedTrade::Hotkey(hotkey) => self.send_trading_hotkey(*hotkey, cx),
             ConfirmedTrade::DrawingBracket { chart, drawing } => {
                 // A replaying chart sends the bracket to its replay session, which no account
@@ -466,10 +798,14 @@ impl TerminalApp {
                         .record_for_pane(&pane, Err(reason));
                 }
             }
-            ConfirmedTrade::TicketOrder { surface, side } => {
+            ConfirmedTrade::TicketOrder {
+                surface,
+                side,
+                limit,
+            } => {
                 let side = *side;
                 surface.update(cx, |surface, surface_cx| {
-                    surface.dispatch_ticket_order_now(side, surface_cx);
+                    surface.dispatch_ticket_order_now(side, limit.as_ref(), surface_cx);
                 });
             }
         }
@@ -571,9 +907,6 @@ impl TerminalApp {
         let Some(confirmation) = self.keyboard_trading.confirmation.take() else {
             return;
         };
-        if confirmation.skip_next_time {
-            self.set_trading_shortcut_mode(TradingShortcutMode::OneClick, cx);
-        }
         let surface = self.active_surface().read(cx);
         if surface.bar_replay_on(cx) != confirmation.replaying {
             self.lifecycle.trading_feedback().record_for_pane(
@@ -584,13 +917,56 @@ impl TerminalApp {
             cx.notify();
             return;
         }
-        self.send_confirmed_trade(&confirmation.trade, cx);
+        let valid = match &confirmation.trade {
+            ConfirmedTrade::ChartEdit {
+                surface,
+                chart,
+                intent,
+                context,
+            } => self
+                .chart_edit_message(surface, chart, intent, cx)
+                .is_some_and(|(_, current)| current == **context),
+            ConfirmedTrade::TicketOrder { surface, limit, .. } => {
+                surface == &self.active_surface()
+                    && limit
+                        .as_ref()
+                        .is_none_or(|limit| surface.read(cx).current_chart_limit() == Some(limit))
+            }
+            _ => true,
+        };
+        if !valid
+            || confirmation
+                .context
+                .is_some_and(|prior| prior != TicketContext::capture(surface, cx))
+        {
+            self.lifecycle.trading_feedback().record_for_pane(
+                &surface.trading_pane_token,
+                Err(aeris_desktop::trading::stale_order_notice().to_string()),
+            );
+        } else {
+            if confirmation.skip_next_time {
+                self.set_trading_shortcut_mode(TradingShortcutMode::OneClick, cx);
+            }
+            self.send_confirmed_trade(&confirmation.trade, cx);
+        }
         self.focus_workspace(window, cx);
         cx.notify();
     }
 
     pub(super) fn cancel_trading_hotkey(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.keyboard_trading.confirmation.take().is_some() {
+        if let Some(confirmation) = self.keyboard_trading.confirmation.take() {
+            if let ConfirmedTrade::TicketOrder {
+                surface,
+                limit: Some(limit),
+                ..
+            } = confirmation.trade
+            {
+                surface.update(cx, |pane, cx| {
+                    if pane.current_chart_limit() == Some(&limit) {
+                        pane.dismiss_ticket_limit_draft(cx);
+                    }
+                });
+            }
             self.focus_workspace(window, cx);
             cx.notify();
         }

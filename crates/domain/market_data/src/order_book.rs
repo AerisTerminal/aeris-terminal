@@ -724,11 +724,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn stale_generations_and_sequences_cannot_mutate_current_book() {
-        let mut book = OrderBook::new(NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN));
-        book.install_snapshot(&snapshot(10))
-            .expect("snapshot installs");
+    fn assert_stale_events_cannot_mutate_current_book(book: &mut OrderBook) {
         let before = book.publication();
         let mut stale_metadata = metadata(11, 1);
         stale_metadata.instrument_id = "instrument:fixture:nq".to_string();
@@ -739,7 +735,7 @@ mod tests {
                 level: DepthLevel {
                     price: 100,
                     quantity: 99,
-                    order_count: None
+                    order_count: None,
                 },
             }),
             Ok(OrderBookApplyOutcome::IgnoredStale)
@@ -769,11 +765,9 @@ mod tests {
             Ok(OrderBookApplyOutcome::IgnoredStale)
         );
         assert_eq!(book.publication(), before);
+    }
 
-        let mut newer = snapshot(20);
-        newer.metadata.session_generation = 3;
-        book.install_snapshot(&newer)
-            .expect("newer generation snapshot installs");
+    fn assert_generation_recovery_ignores_older_generations(book: &mut OrderBook) {
         let current = book.publication();
         let mut delayed = snapshot(30);
         delayed.metadata.session_generation = 2;
@@ -827,6 +821,20 @@ mod tests {
             book.install_snapshot(&covering),
             Ok(OrderBookApplyOutcome::Published)
         ));
+    }
+
+    #[test]
+    fn stale_generations_and_sequences_cannot_mutate_current_book() {
+        let mut book = OrderBook::new(NonZeroUsize::new(2).unwrap_or(NonZeroUsize::MIN));
+        book.install_snapshot(&snapshot(10))
+            .expect("snapshot installs");
+        assert_stale_events_cannot_mutate_current_book(&mut book);
+
+        let mut newer = snapshot(20);
+        newer.metadata.session_generation = 3;
+        book.install_snapshot(&newer)
+            .expect("newer generation snapshot installs");
+        assert_generation_recovery_ignores_older_generations(&mut book);
     }
 
     #[test]

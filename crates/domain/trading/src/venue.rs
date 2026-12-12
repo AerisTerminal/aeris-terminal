@@ -363,6 +363,10 @@ pub enum BrokerOrderState {
 /// One broker order as reported, identified by the broker's order id.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrokerOrder {
+    #[expect(
+        clippy::struct_field_names,
+        reason = "Public BrokerOrder field distinguishes broker_order_id from client_order_id"
+    )]
     pub broker_order_id: String,
     /// The client order id the broker echoes; brokers also assign one to orders they
     /// create, so it identifies an owner order only together with the account.

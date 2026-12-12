@@ -230,7 +230,9 @@ cancel_all_summary = 모든 모의 계좌의 미체결 주문을 모두 취소�
 flatten_account_summary = {account}의 미체결 주문을 취소하고 트레이딩 소유자의 현재 시세로 모든 포지션을 청산합니다.
 kill_switch_summary = 모든 모의 계좌를 잠그고 미체결 주문을 취소합니다. 직접 잠금 해제할 때까지 계좌는 잠긴 상태로 유지됩니다.
 skip_confirmation = 다시 묻지 않기
-skip_confirmation_description = 원클릭 주문을 켭니다: 단축키와 드로잉 주문이 즉시 전송됩니다. 명령 팔레트에서 끌 수 있습니다.
+skip_confirmation_description = 주문, 수정, 취소 및 단축키에 원클릭 거래를 활성화합니다. 명령 팔레트에서 끌 수 있습니다.
+chart_modify_order = 주문 수정
+chart_cancel_order = 주문 취소
 
 # 데스크톱 계정 세션
 state_signed_out = 로그아웃됨

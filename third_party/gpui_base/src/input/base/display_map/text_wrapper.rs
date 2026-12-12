@@ -484,6 +484,14 @@ impl WrapDisplayPoint {
     }
 }
 
+/// Shared layout parameters for painting a wrapped line and its whitespace markers.
+#[derive(Clone, Copy)]
+pub(crate) struct LinePaintOptions {
+    pub(crate) line_height: Pixels,
+    pub(crate) text_align: TextAlign,
+    pub(crate) align_width: Option<Pixels>,
+}
+
 /// The layout info of a line with soft wrapped lines.
 pub(crate) struct LineLayout {
     /// Total bytes length of this line.
@@ -718,18 +726,16 @@ impl LineLayout {
     pub(crate) fn paint(
         &self,
         pos: Point<Pixels>,
-        line_height: Pixels,
-        text_align: TextAlign,
-        align_width: Option<Pixels>,
+        options: LinePaintOptions,
         window: &mut Window,
         cx: &mut App,
     ) {
         for (ix, line) in self.wrapped_lines.iter().enumerate() {
             _ = line.paint(
-                pos + point(self.line_indent(ix), ix * line_height),
-                line_height,
-                text_align,
-                align_width,
+                pos + point(self.line_indent(ix), ix * options.line_height),
+                options.line_height,
+                options.text_align,
+                options.align_width,
                 window,
                 cx,
             );
@@ -746,10 +752,17 @@ impl LineLayout {
 
                 let origin = point(
                     pos.x + *x_position + self.line_indent(*line_index),
-                    pos.y + *line_index as f32 * line_height,
+                    pos.y + *line_index as f32 * options.line_height,
                 );
 
-                _ = invisible.paint(origin, line_height, text_align, align_width, window, cx);
+                _ = invisible.paint(
+                    origin,
+                    options.line_height,
+                    options.text_align,
+                    options.align_width,
+                    window,
+                    cx,
+                );
             }
         }
     }

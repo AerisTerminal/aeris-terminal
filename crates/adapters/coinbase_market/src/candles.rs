@@ -158,22 +158,26 @@ mod tests {
     #[test]
     fn maps_supported_intervals_and_rejects_unsupported() {
         assert_eq!(
-            coinbase_interval_for_period(BarPeriod::time(60).unwrap()).unwrap(),
+            coinbase_interval_for_period(BarPeriod::time(60).expect("1m period"))
+                .expect("1m interval"),
             "ONE_MINUTE"
         );
         assert_eq!(
-            coinbase_interval_for_period(BarPeriod::time(300).unwrap()).unwrap(),
+            coinbase_interval_for_period(BarPeriod::time(300).expect("5m period"))
+                .expect("5m interval"),
             "FIVE_MINUTE"
         );
         assert_eq!(
-            coinbase_interval_for_period(BarPeriod::time(3_600).unwrap()).unwrap(),
+            coinbase_interval_for_period(BarPeriod::time(3_600).expect("1h period"))
+                .expect("1h interval"),
             "ONE_HOUR"
         );
         assert_eq!(
-            coinbase_interval_for_period(BarPeriod::session(1).unwrap()).unwrap(),
+            coinbase_interval_for_period(BarPeriod::session(1).expect("1d period"))
+                .expect("1d interval"),
             "ONE_DAY"
         );
-        assert!(coinbase_interval_for_period(BarPeriod::time(180).unwrap()).is_err());
+        assert!(coinbase_interval_for_period(BarPeriod::time(180).expect("3m period")).is_err());
         assert_eq!(
             period_for_coinbase_interval("FIFTEEN_MINUTE"),
             BarPeriod::time(900).ok()
@@ -188,7 +192,7 @@ mod tests {
                 {"start": "1700000060", "low": "99.0", "high": "102.0", "open": "100.0", "close": "101.0", "volume": "8.0"}
             ]
         }"#;
-        let period = BarPeriod::time(60).unwrap();
+        let period = BarPeriod::time(60).expect("1m period");
         let now_millis = 1_700_000_150_000;
         let page = decode_candle_page(raw, period, now_millis).expect("decode candles");
         assert_eq!(page.bars.len(), 1);

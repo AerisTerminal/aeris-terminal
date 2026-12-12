@@ -13,6 +13,7 @@ include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 
 /// A user-interface language with a complete catalog.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[repr(u8)]
 pub enum Language {
     #[default]
     English,
@@ -102,6 +103,10 @@ impl Language {
         self as usize
     }
 
+    const fn atomic_index(self) -> u8 {
+        self as u8
+    }
+
     fn from_index(index: u8) -> Self {
         Self::ALL
             .get(usize::from(index))
@@ -138,8 +143,7 @@ static DISPLAY_LANGUAGE: AtomicU8 = AtomicU8::new(0);
 
 /// Sets the process's display language. Windows re-render to pick it up.
 pub fn set_language(language: Language) {
-    #[allow(clippy::cast_possible_truncation)] // `Language` has ten variants.
-    DISPLAY_LANGUAGE.store(language.index() as u8, Ordering::Relaxed);
+    DISPLAY_LANGUAGE.store(language.atomic_index(), Ordering::Relaxed);
 }
 
 /// The process's display language.
@@ -292,27 +296,25 @@ mod tests {
 
     #[test]
     fn locale_tags_pick_a_catalog_language_or_english() {
-        assert_eq!(Language::from_locale_tag("ru-RU"), Language::Russian);
-        assert_eq!(Language::from_locale_tag("ru_UA.UTF-8"), Language::Russian);
-        assert_eq!(Language::from_locale_tag("RU"), Language::Russian);
-        assert_eq!(Language::from_locale_tag("en-GB"), Language::English);
-        assert_eq!(Language::from_locale_tag("de-DE"), Language::German);
-        assert_eq!(Language::from_locale_tag("es-419"), Language::Spanish);
-        assert_eq!(Language::from_locale_tag("fr_CA"), Language::French);
-        assert_eq!(Language::from_locale_tag("pt-PT"), Language::Portuguese);
-        assert_eq!(Language::from_locale_tag("hi-IN"), Language::Hindi);
-        assert_eq!(
-            Language::from_locale_tag("zh-CN"),
-            Language::ChineseSimplified
-        );
-        assert_eq!(
-            Language::from_locale_tag("zh-Hant-TW"),
-            Language::ChineseSimplified
-        );
-        assert_eq!(Language::from_locale_tag("ja-JP"), Language::Japanese);
-        assert_eq!(Language::from_locale_tag("ko-KR"), Language::Korean);
-        assert_eq!(Language::from_locale_tag("it-IT"), Language::English);
-        assert_eq!(Language::from_locale_tag(""), Language::English);
+        for (tag, expected) in [
+            ("ru-RU", Language::Russian),
+            ("ru_UA.UTF-8", Language::Russian),
+            ("RU", Language::Russian),
+            ("en-GB", Language::English),
+            ("de-DE", Language::German),
+            ("es-419", Language::Spanish),
+            ("fr_CA", Language::French),
+            ("pt-PT", Language::Portuguese),
+            ("hi-IN", Language::Hindi),
+            ("zh-CN", Language::ChineseSimplified),
+            ("zh-Hant-TW", Language::ChineseSimplified),
+            ("ja-JP", Language::Japanese),
+            ("ko-KR", Language::Korean),
+            ("it-IT", Language::English),
+            ("", Language::English),
+        ] {
+            assert_eq!(Language::from_locale_tag(tag), expected, "{tag}");
+        }
         for language in Language::ALL {
             assert_eq!(Language::from_code(language.code()), Some(language));
         }
@@ -366,8 +368,8 @@ mod tests {
     #[test]
     fn the_display_language_index_round_trips() {
         for language in Language::ALL {
-            #[allow(clippy::cast_possible_truncation)]
-            let index = language.index() as u8;
+            let index = language.atomic_index();
+            assert_eq!(usize::from(index), language.index());
             assert_eq!(Language::from_index(index), language);
         }
         assert_eq!(Language::from_index(u8::MAX), Language::English);

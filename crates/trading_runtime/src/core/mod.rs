@@ -341,9 +341,11 @@ pub struct PlaceOco {
     pub second: PlaceOrder,
 }
 
-/// One standalone reduce-only protection command from a chart or order surface.
+/// Protects a working entry, or reduces an open position when no entry is specified.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlaceProtection {
+    /// Client identity and revision of the working entry shown to the trader.
+    pub working_entry: Option<(ClientOrderId, u32)>,
     pub order: PlaceOrder,
     pub role: ProtectionRole,
 }
@@ -405,6 +407,18 @@ impl std::fmt::Display for OrderCommandError {
 }
 
 impl std::error::Error for OrderCommandError {}
+
+impl From<String> for OrderCommandError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for OrderCommandError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
 
 /// One complete top-of-book observation used by the touch-fill simulator.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1177,7 +1191,20 @@ impl TradingService {
         &self,
         command: RevisionedModifyOrder,
     ) -> Result<Order, OrderCommandError> {
-        self.request(|reply| Command::ModifyChecked(command, reply))
+        self.request(|reply| Command::ModifyChecked(command, false, reply))
+            .map_err(OrderCommandError::Other)?
+            .map_err(|current| OrderCommandError::StaleRevision { current })
+    }
+
+    /// Moves a chart entry, staging a crossing limit against the owner's current quote.
+    ///
+    /// # Errors
+    /// Returns the current order on stale revision or a refusal if the venue cannot amend it.
+    pub fn move_chart_order(
+        &self,
+        command: RevisionedModifyOrder,
+    ) -> Result<Order, OrderCommandError> {
+        self.request(|reply| Command::ModifyChecked(command, true, reply))
             .map_err(OrderCommandError::Other)?
             .map_err(|current| OrderCommandError::StaleRevision { current })
     }
@@ -2028,6 +2055,7 @@ impl TradingCore {
                 self.place_protective_order(PlaceProtection {
                     order: order_command,
                     role: order.role,
+                    working_entry: order.working_entry,
                 })
             })
     }
@@ -2050,7 +2078,9 @@ impl TradingCore {
                 respond(&reply, self.place_protective_order(order));
             }
             #[cfg(test)]
-            Command::CallerModify(order, reply) => respond(&reply, self.modify_order(order, None)),
+            Command::CallerModify(order, reply) => {
+                respond(&reply, self.modify_order(order, None, false));
+            }
             Command::Place(order, at_touch, reply) => {
                 respond(
                     &reply,
@@ -2097,10 +2127,10 @@ impl TradingCore {
             Command::Modify(order, reply) => {
                 respond(&reply, self.modify_order_from_market(order));
             }
-            Command::ModifyChecked(command, reply) => {
+            Command::ModifyChecked(command, chart_move, reply) => {
                 respond(
                     &reply,
-                    self.modify_order_from_market_checked_internal(command),
+                    self.modify_order_from_market_checked_internal(command, chart_move),
                 );
             }
             Command::MovePlannedLeg(command, reply) => {

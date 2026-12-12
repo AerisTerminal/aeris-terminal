@@ -620,14 +620,16 @@ pub(super) fn workspace_market_area(
 /// The price alert dialog of whichever pane of the workspace has one open. It is a window-level
 /// layer: chart-only fullscreen shows the pane grid without the market area.
 pub(super) fn workspace_price_alert_dialog(
+    terminal: &Entity<TerminalApp>,
     workspace: &WorkspaceTab,
+    viewport: gpui::Size<Pixels>,
     theme: &AerisTheme,
     cx: &App,
 ) -> Option<AnyElement> {
     workspace.panes.iter().find_map(|pane| {
         let surface = pane.surface.read(cx);
         surface.alerts.dialog().map(|dialog| {
-            price_alert_dialog_layer(&pane.surface, dialog, surface.alerts.alerts(), theme)
+            price_alert_dialog_layer(terminal, &pane.surface, dialog, surface, viewport, theme)
         })
     })
 }
@@ -1017,7 +1019,7 @@ pub(super) fn apply_trading_snapshot(
                 })
         })
         .map(|snapshot| apply_chart_trading_visibility(snapshot, state.chart_trading_visibility));
-    let draft_order = state.ticket_limit_draft_order(state_cx);
+    let draft_order = state.ticket_limit_draft_order();
     let draggable_draft_id = draft_order
         .as_ref()
         .map(|draft| draft.id.as_str().to_string());

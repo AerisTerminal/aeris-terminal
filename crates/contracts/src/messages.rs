@@ -313,7 +313,10 @@ pub struct WorkspaceScanStudyParameterState {
 /// Durable shell chrome that follows the user across charts and workspaces. Enum values are
 /// the same stable identifiers the legacy chart-chrome key=value file carried, so the
 /// schema 4 fold copies them verbatim and unknown identifiers fall back to the defaults.
-#[allow(clippy::struct_excessive_bools)] // Protobuf mirrors independent persisted UI toggles.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Protobuf wire schema mirrors independent persisted UI toggles"
+)]
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct WorkspaceChromeState {
     #[prost(bool, tag = "1")]
@@ -708,7 +711,10 @@ pub struct WorkspaceChartLegendState {
 }
 
 /// Tags 4 and 5 held the retired footprint trade-bubble toggle and threshold; never reuse them.
-#[allow(clippy::struct_excessive_bools)] // Protobuf mirrors independent persisted UI toggles.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Protobuf wire schema mirrors independent persisted UI toggles"
+)]
 #[derive(Clone, PartialEq, Eq, prost::Message)]
 pub struct WorkspaceOrderFlowSettingsState {
     #[prost(uint32, tag = "1")]
@@ -873,8 +879,11 @@ pub struct WorkspaceBigTradesState {
 /// Colors are stored as bounded CSS strings understood by Aeris Charts. Numeric line
 /// widths/styles use integers because current product controls expose discrete
 /// professional chart choices rather than arbitrary floating-point values.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Protobuf wire schema mirrors independent persisted UI toggles"
+)]
 #[derive(Clone, PartialEq, Eq, prost::Message)]
-#[allow(clippy::struct_excessive_bools)] // Protobuf mirrors independent persisted UI toggles.
 pub struct WorkspaceChartAppearanceState {
     #[prost(bool, tag = "1")]
     pub grid_visible: bool,

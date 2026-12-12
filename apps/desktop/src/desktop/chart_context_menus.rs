@@ -107,8 +107,18 @@ pub(super) fn clamp_price_axis_flyout_origin(
     flyout: PriceAxisMenuFlyout,
 ) -> gpui::Point<Pixels> {
     let (rows, row) = flyout.geometry();
+    clamp_chart_flyout_origin(root, viewport, rows, row, PRICE_AXIS_FLYOUT_WIDTH)
+}
+
+pub(super) fn clamp_chart_flyout_origin(
+    root: gpui::Point<Pixels>,
+    viewport: gpui::Size<Pixels>,
+    rows: f32,
+    row: f32,
+    width: f32,
+) -> gpui::Point<Pixels> {
     let scale = MenuScale::BASE;
-    let width = scale.px(PRICE_AXIS_FLYOUT_WIDTH);
+    let width = scale.px(width);
     let height = px(scaled_overlay_height(rows, scale));
     let margin = px(OVERLAY_EDGE_MARGIN);
     let gap = px(PRICE_AXIS_FLYOUT_GAP);

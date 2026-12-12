@@ -371,58 +371,63 @@ impl TradingStore {
     }
 }
 
+struct PositionCheckpointRow {
+    account: String,
+    instrument: String,
+    net_units: i64,
+    net_scale: u8,
+    average_units: Option<i64>,
+    average_scale: Option<u8>,
+    realized_units: i64,
+    realized_scale: u8,
+    basis_hi: Option<i64>,
+    basis_lo: Option<i64>,
+    basis_scale: Option<u8>,
+    last_fill: i64,
+    fill_count: i64,
+}
+
+fn query_position_checkpoint_rows(
+    connection: &Connection,
+) -> rusqlite::Result<Vec<PositionCheckpointRow>> {
+    let mut statement = connection.prepare(
+        "SELECT account_id, instrument_id, net_quantity_units, net_quantity_scale,
+                average_entry_units, average_entry_scale, realized_units, realized_scale,
+                cost_basis_hi, cost_basis_lo, cost_basis_scale,
+                last_fill_unix_nanos, fill_count FROM position_checkpoints",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok(PositionCheckpointRow {
+            account: row.get(0)?,
+            instrument: row.get(1)?,
+            net_units: row.get(2)?,
+            net_scale: row.get(3)?,
+            average_units: row.get(4)?,
+            average_scale: row.get(5)?,
+            realized_units: row.get(6)?,
+            realized_scale: row.get(7)?,
+            basis_hi: row.get(8)?,
+            basis_lo: row.get(9)?,
+            basis_scale: row.get(10)?,
+            last_fill: row.get(11)?,
+            fill_count: row.get(12)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// Loads every position checkpoint; accepts a transaction so the retention fold reads a
 /// consistent view inside its own commit.
 pub(super) fn load_position_checkpoints(
     connection: &Connection,
 ) -> Result<BTreeMap<(TradingAccountId, InstrumentId), PositionCheckpoint>, String> {
     let mut output = BTreeMap::new();
-    let mut statement = connection
-        .prepare(
-            "SELECT account_id, instrument_id, net_quantity_units, net_quantity_scale,
-                    average_entry_units, average_entry_scale, realized_units, realized_scale,
-                    cost_basis_hi, cost_basis_lo, cost_basis_scale,
-                    last_fill_unix_nanos, fill_count FROM position_checkpoints",
-        )
-        .map_err(database_error)?;
-    let rows = statement
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, u8>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, Option<u8>>(5)?,
-                row.get::<_, i64>(6)?,
-                row.get::<_, u8>(7)?,
-                row.get::<_, Option<i64>>(8)?,
-                row.get::<_, Option<i64>>(9)?,
-                row.get::<_, Option<u8>>(10)?,
-                row.get::<_, i64>(11)?,
-                row.get::<_, i64>(12)?,
-            ))
-        })
-        .map_err(database_error)?;
-    for row in rows {
-        let (
-            account,
-            instrument,
-            net_units,
-            net_scale,
-            average_units,
-            average_scale,
-            realized_units,
-            realized_scale,
-            basis_hi,
-            basis_lo,
-            basis_scale,
-            last_fill,
-            fill_count,
-        ) = row.map_err(database_error)?;
-        let account_id = TradingAccountId::try_new(account).map_err(|error| error.to_string())?;
-        let instrument_id = InstrumentId::try_new(instrument).map_err(|error| error.to_string())?;
-        let cost_basis = match (basis_hi, basis_lo, basis_scale) {
+    for row in query_position_checkpoint_rows(connection).map_err(database_error)? {
+        let account_id =
+            TradingAccountId::try_new(row.account).map_err(|error| error.to_string())?;
+        let instrument_id =
+            InstrumentId::try_new(row.instrument).map_err(|error| error.to_string())?;
+        let cost_basis = match (row.basis_hi, row.basis_lo, row.basis_scale) {
             (Some(hi), Some(lo), Some(scale)) => Some(CostBasis {
                 units: join_i128(hi, lo),
                 scale,
@@ -435,12 +440,12 @@ pub(super) fn load_position_checkpoints(
             PositionCheckpoint {
                 account_id,
                 instrument_id,
-                net_quantity: fixed(net_units, net_scale)?,
-                average_entry_price: optional_fixed(average_units, average_scale)?,
-                realized_pnl: fixed(realized_units, realized_scale)?,
+                net_quantity: fixed(row.net_units, row.net_scale)?,
+                average_entry_price: optional_fixed(row.average_units, row.average_scale)?,
+                realized_pnl: fixed(row.realized_units, row.realized_scale)?,
                 cost_basis,
-                last_fill_unix_nanos: last_fill,
-                fill_count: u64::try_from(fill_count)
+                last_fill_unix_nanos: row.last_fill,
+                fill_count: u64::try_from(row.fill_count)
                     .map_err(|_| "stored checkpoint fill count is negative".to_string())?,
             },
         );

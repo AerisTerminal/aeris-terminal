@@ -299,7 +299,8 @@ mod tests {
             ]
         }"#;
         let volumes = BTreeMap::from([("BTCUSDT".to_string(), 15_000_000_000_u64)]);
-        let items = decode_exchange_info(json, BinanceMarketKind::UsdmPerp, &volumes).unwrap();
+        let items = decode_exchange_info(json, BinanceMarketKind::UsdmPerp, &volumes)
+            .expect("decode exchange info");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].display_symbol, "BTCUSDT.P");
         assert_eq!(items[0].price_decimals, 1);

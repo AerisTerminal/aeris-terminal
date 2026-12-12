@@ -275,6 +275,7 @@ impl TerminalApp {
     }
 
     fn prepare_terminal_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_chart_confirmation(window, cx);
         self.start_market_wake_listener(window, cx);
         self.start_community_script_update_checker(cx);
         self.reconcile_active_drags(cx);
@@ -283,7 +284,7 @@ impl TerminalApp {
         self.update_toasts(window, cx);
         self.absorb_render_requests(window, cx);
         self.active_surface().update(cx, |surface, surface_cx| {
-            surface.flush_pending_ticket_price_inputs(window, surface_cx);
+            surface.flush_pending_bracket_inputs(window, surface_cx);
         });
         self.synchronize_linked_charts(cx);
         self.sync_layout_drawings(cx);
@@ -695,7 +696,7 @@ impl TerminalApp {
         };
         let drawing_favorites = self.drawing_favorites_overlay(&terminal, chart_top, window, cx);
         let drawing_context = self.drawing_context_overlay(&terminal, chart_top, window, cx);
-        let dialogs = self.terminal_dialog_layers(&terminal, cx);
+        let dialogs = self.terminal_dialog_layers(&terminal, window.viewport_size(), cx);
         let (title_bar, frameless_reveal_zone) =
             self.rendered_title_bars(&terminal, window, placement, now, cx);
         let header = self.rendered_header(&terminal, &active, cx);
@@ -764,6 +765,7 @@ impl TerminalApp {
     fn terminal_dialog_layers(
         &self,
         terminal: &Entity<Self>,
+        viewport: gpui::Size<Pixels>,
         cx: &App,
     ) -> impl Iterator<Item = AnyElement> + use<> {
         [
@@ -771,7 +773,7 @@ impl TerminalApp {
             self.market_recording_layer(terminal, cx),
             self.rendered_command_palette(terminal, cx),
             self.trading_confirmation_layer(terminal),
-            workspace_price_alert_dialog(self.tabs.active(), &self.theme, cx),
+            workspace_price_alert_dialog(terminal, self.tabs.active(), viewport, &self.theme, cx),
             workspace_cloud_toolchain_dialog(self.tabs.active(), &self.theme, cx),
             self.layouts_dialog_layer(terminal, cx),
             self.indicator_templates_dialog_layer(terminal),

@@ -182,9 +182,10 @@ impl WorkspaceSurface {
         cx.notify();
     }
 
-    pub(super) fn open_price_alert_dialog(
+    pub(super) fn open_cursor_price_menu(
         &mut self,
         request: ChartAlertCreateRequest,
+        origin: gpui::Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
         let Some(instrument) = self.product.clone() else {
@@ -192,6 +193,7 @@ impl WorkspaceSurface {
             return;
         };
         self.alerts.open_dialog(PriceAlertDialogState {
+            cursor_menu: Some((origin, None)),
             instrument,
             condition: persisted_condition(request.condition),
             frequency: match request.frequency {
@@ -554,10 +556,149 @@ fn price_alert_dialog_body(
         .into_any_element()
 }
 
-pub(super) fn price_alert_dialog_layer(
+fn cursor_quantity_menu(
+    terminal: &Entity<TerminalApp>,
     app: &Entity<WorkspaceSurface>,
     dialog: &PriceAlertDialogState,
-    alerts: &[WorkspacePriceAlertState],
+    side: aeris_trading::OrderSide,
+    quantities: &[aeris_desktop::trading::OrderQuantity],
+    theme: &AerisTheme,
+) -> MenuPanel {
+    let mut panel = MenuPanel::new(
+        ("cursor_quantities", side as usize),
+        MenuPlacement::InFlow,
+        theme,
+    )
+    .scale(MenuScale::BASE)
+    .width(MenuScale::BASE.px(QUANTITY_WIDTH));
+    for (index, &quantity) in quantities.iter().enumerate() {
+        let app = app.clone();
+        let terminal = terminal.clone();
+        let instrument = dialog.instrument.clone();
+        let price = dialog.request.price;
+        panel = panel.child(
+            MenuRow::compact(("cursor_quantity", index), quantity.to_string(), theme)
+                .checked(index == 0)
+                .on_click(move |_, window, cx| {
+                    let ready = app.update(cx, |surface, cx| {
+                        surface.close_price_alert_dialog(cx);
+                        if surface.product.as_ref() != Some(&instrument) {
+                            return None;
+                        }
+                        let limit = surface.prepare_cursor_limit(side, price, cx)?;
+                        surface.set_order_quantity(quantity, window, cx);
+                        Some(limit)
+                    });
+                    if let Some(limit) = ready {
+                        terminal.update(cx, |terminal, cx| {
+                            terminal.request_ticket_order(
+                                app.clone(),
+                                side,
+                                Some(limit),
+                                window,
+                                cx,
+                            );
+                        });
+                    }
+                }),
+        );
+    }
+    panel
+}
+
+const QUANTITY_WIDTH: f32 = 164.0;
+
+fn select_cursor_side(
+    app: &Entity<WorkspaceSurface>,
+    side: Option<aeris_trading::OrderSide>,
+    cx: &mut App,
+) {
+    app.update(cx, |surface, cx| {
+        if let Some(dialog) = surface.alerts.dialog_mut()
+            && let Some((_, selected)) = &mut dialog.cursor_menu
+            && *selected != side
+        {
+            *selected = side;
+            cx.notify();
+        }
+    });
+}
+
+fn cursor_actions_menu(
+    app: &Entity<WorkspaceSurface>,
+    selected: Option<aeris_trading::OrderSide>,
+    limit: Option<&str>,
+    price: &str,
+    theme: &AerisTheme,
+) -> MenuPanel {
+    let scale = MenuScale::BASE;
+    let mut panel = MenuPanel::new("cursor_price_actions", MenuPlacement::InFlow, theme)
+        .scale(scale)
+        .width(scale.px(CHART_CONTEXT_MENU_WIDTH));
+    if let Some(limit) = limit {
+        use aeris_localization::trading::{BUY_ACTION, SELL_ACTION};
+        use aeris_trading::OrderSide;
+        for (side, label) in [(OrderSide::Buy, BUY_ACTION), (OrderSide::Sell, SELL_ACTION)] {
+            let hover = app.clone();
+            let click = app.clone();
+            panel = panel.child(
+                MenuRow::compact(
+                    label.get(),
+                    format!(
+                        "{} {} · {limit}",
+                        label.get(),
+                        tr!(panels::TICKET_TYPE_LIMIT)
+                    ),
+                    theme,
+                )
+                .scale(scale)
+                .highlighted(selected == Some(side))
+                .trailing(
+                    header_icon(HugeIcon::ArrowRight)
+                        .with_size(scale.px(16.0))
+                        .color(gpui_color(theme.colors.text_secondary)),
+                )
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        select_cursor_side(&hover, Some(side), cx);
+                    }
+                })
+                .on_click(move |_, _, cx| select_cursor_side(&click, Some(side), cx)),
+            );
+        }
+    }
+    let hover = app.clone();
+    let app = app.clone();
+    panel = panel.child(
+        MenuRow::compact(
+            "cursor_alert",
+            format!("{} · {price}", tr!(drawing::CREATE_ALERT)),
+            theme,
+        )
+        .scale(scale)
+        .on_hover(move |hovered, _, cx| {
+            if *hovered {
+                select_cursor_side(&hover, None, cx);
+            }
+        })
+        .on_click(move |_, _, cx| {
+            app.update(cx, |surface, cx| {
+                if let Some(dialog) = surface.alerts.dialog_mut() {
+                    dialog.cursor_menu = None;
+                }
+                cx.notify();
+            });
+        }),
+    );
+    panel
+}
+
+pub(super) fn price_alert_dialog_layer(
+    terminal: &Entity<TerminalApp>,
+    app: &Entity<WorkspaceSurface>,
+    dialog: &PriceAlertDialogState,
+    surface: &WorkspaceSurface,
+    viewport: gpui::Size<Pixels>,
     theme: &AerisTheme,
 ) -> AnyElement {
     let dismiss = app.clone();
@@ -568,6 +709,21 @@ pub(super) fn price_alert_dialog_layer(
         || tr!(drawing::UNAVAILABLE).to_string(),
         |price| market_price_text(price, dialog.instrument.price_scale),
     );
+    if let Some((trigger, side)) = dialog.cursor_menu {
+        return CursorMenu {
+            terminal,
+            app,
+            dialog,
+            viewport,
+            theme,
+        }
+        .render(
+            trigger,
+            side,
+            &price,
+            surface.trading_pnl.order_entry.quantity,
+        );
+    }
     Dialog::new("price_alert_dialog", DialogSize::Md, theme, move |_, cx| {
         dismiss.update(cx, WorkspaceSurface::close_price_alert_dialog);
     })
@@ -587,12 +743,135 @@ pub(super) fn price_alert_dialog_layer(
             .variant(ButtonVariant::Accent)
             .icon(header_icon(HugeIcon::Add))
             .label(tr!(drawing::CREATE_ALERT))
-            .disabled(alerts.len() >= MAXIMUM_PRICE_ALERTS_PER_CONSUMER)
+            .disabled(surface.alerts.alerts().len() >= MAXIMUM_PRICE_ALERTS_PER_CONSUMER)
             .on_click(move |_, _, cx| {
                 create.update(cx, WorkspaceSurface::create_price_alert);
             }),
     )
     .into_any_element()
+}
+
+struct CursorMenu<'a> {
+    terminal: &'a Entity<TerminalApp>,
+    app: &'a Entity<WorkspaceSurface>,
+    dialog: &'a PriceAlertDialogState,
+    viewport: gpui::Size<Pixels>,
+    theme: &'a AerisTheme,
+}
+
+impl CursorMenu<'_> {
+    fn render(
+        &self,
+        trigger: gpui::Point<Pixels>,
+        side: Option<aeris_trading::OrderSide>,
+        price: &str,
+        quantity: aeris_desktop::trading::OrderQuantity,
+    ) -> AnyElement {
+        let dialog = self.dialog;
+        let dismiss = self.app.clone();
+        let limit = (dialog.request.pane_index == 0
+            && dialog.request.price_scale == ChartAlertPriceScale::Right)
+            .then(|| {
+                order_ticket::snapped_chart_price_units(
+                    dialog.request.price,
+                    dialog.instrument.price_scale,
+                    dialog.instrument.price_increment,
+                )
+            })
+            .flatten()
+            .map(|units| market_price_text(units, dialog.instrument.price_scale));
+        let scale = MenuScale::BASE;
+        let margin = px(OVERLAY_EDGE_MARGIN);
+        let root_size = size(
+            scale.px(CHART_CONTEXT_MENU_WIDTH),
+            px(overlay_height(if limit.is_some() { 3.0 } else { 1.0 })),
+        );
+        let origin = clamp_panel_origin_within(trigger, self.viewport, root_size, margin);
+        let mut layer = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_any_mouse_down(move |_, _, cx| {
+                dismiss.update(cx, WorkspaceSurface::close_price_alert_dialog);
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left(origin.x)
+                    .top(origin.y)
+                    .debug_selector(|| "cursor_price_panel".into())
+                    .child(
+                        cursor_actions_menu(self.app, side, limit.as_deref(), price, self.theme)
+                            .animate_from(PopupAnimationOrigin::from_trigger(
+                                trigger,
+                                Bounds::new(origin, root_size),
+                            )),
+                    ),
+            );
+        if let Some(side) = side.filter(|_| limit.is_some()) {
+            layer = layer.child(self.quantity_panel(side, quantity, origin, root_size.width));
+        }
+        layer.into_any_element()
+    }
+
+    fn quantity_panel(
+        &self,
+        side: aeris_trading::OrderSide,
+        quantity: aeris_desktop::trading::OrderQuantity,
+        origin: gpui::Point<Pixels>,
+        width: Pixels,
+    ) -> AnyElement {
+        let scale = MenuScale::BASE;
+        let viewport = self.viewport;
+        let margin = px(OVERLAY_EDGE_MARGIN);
+        let row = if side == aeris_trading::OrderSide::Buy {
+            0.0
+        } else {
+            1.0
+        };
+        let quantities = order_quantity::cursor_quantities(quantity);
+        let rows = f32::from(u16::try_from(quantities.len()).expect("bounded quantity presets"));
+        let flyout = chart_context_menus::clamp_chart_flyout_origin(
+            origin,
+            viewport,
+            rows,
+            row,
+            QUANTITY_WIDTH,
+        );
+        let bounds = Bounds::new(
+            flyout,
+            size(scale.px(QUANTITY_WIDTH), px(overlay_height(rows))),
+        );
+        let parent = point(
+            if flyout.x < origin.x {
+                origin.x
+            } else {
+                origin.x + width
+            },
+            origin.y
+                + px(overlay_height(1.0)) / 2.0
+                + scale.px(CHART_CONTEXT_MENU_ROW_HEIGHT) * row,
+        );
+        div()
+            .absolute()
+            .left(flyout.x)
+            .top(flyout.y)
+            .debug_selector(|| "cursor_quantity_panel".into())
+            .child(
+                cursor_quantity_menu(
+                    self.terminal,
+                    self.app,
+                    self.dialog,
+                    side,
+                    &quantities,
+                    self.theme,
+                )
+                .max_height((viewport.height - margin * 2.0).max(px(0.0)))
+                .animate_from(PopupAnimationOrigin::from_trigger(parent, bounds)),
+            )
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]

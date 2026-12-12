@@ -11,7 +11,18 @@ use aeris_localization::{tr, trading};
 use gpui::{anchored, deferred};
 
 /// The quantities the chart's quantity menu offers under its custom field.
-const QUANTITY_PRESETS: [u64; 8] = [1, 2, 3, 5, 10, 15, 20, 25];
+pub(super) const QUANTITY_PRESETS: [u64; 8] = [1, 2, 3, 5, 10, 15, 20, 25];
+
+pub(super) fn cursor_quantities(current: OrderQuantity) -> Vec<OrderQuantity> {
+    std::iter::once(current)
+        .chain(
+            QUANTITY_PRESETS
+                .into_iter()
+                .filter_map(OrderQuantity::whole)
+                .filter(|&preset| preset != current),
+        )
+        .collect()
+}
 const QUANTITY_MENU_WIDTH: f32 = 168.0;
 const QUANTITY_FIELD_HEIGHT: f32 = 28.0;
 const TRADE_BAR_BUTTON_WIDTH: f32 = 56.0;
@@ -589,6 +600,19 @@ pub(super) fn order_quantity_menu_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_defaults_to_panel_quantity_without_duplicates() {
+        for value in ["1", "10", "1000", "0.025"] {
+            let current = OrderQuantity::parse(value).expect("valid fixture quantity");
+            let choices = cursor_quantities(current);
+            assert_eq!(choices[0], current);
+            assert_eq!(choices.iter().filter(|&&q| q == current).count(), 1);
+            for preset in QUANTITY_PRESETS {
+                assert!(choices.contains(&OrderQuantity::whole(preset).expect("valid preset")));
+            }
+        }
+    }
 
     #[test]
     fn every_preset_is_an_accepted_quantity() {

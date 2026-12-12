@@ -4,6 +4,35 @@ use aeris_provider_spi::{
 };
 use std::num::{NonZeroU64, NonZeroUsize};
 
+fn snapshot_range(
+    generation: u64,
+    range: std::ops::RangeInclusive<u64>,
+    label: &'static str,
+) -> VerifiedHistorySnapshot<&'static str> {
+    VerifiedHistorySnapshot::try_new(
+        nonzero_u64(generation),
+        range.map(|sequence| sequenced(sequence, label)).collect(),
+    )
+    .expect("test snapshot fixture is contiguous")
+}
+
+fn assert_recovery_rejects_stale_and_regressed_snapshots(
+    coordinator: &mut HandoffCoordinator<&'static str>,
+) {
+    assert_eq!(
+        coordinator.install_snapshot(snapshot_range(1, 1..=1, "stale")),
+        Err(ProviderHistoryError::InvalidPage(
+            "snapshot generation did not advance"
+        ))
+    );
+    assert_eq!(
+        coordinator.install_snapshot(snapshot_range(2, 1..=5, "incomplete")),
+        Err(ProviderHistoryError::InvalidPage(
+            "snapshot sequence watermark regressed"
+        ))
+    );
+}
+
 #[test]
 fn snapshot_cutover_discards_overlap_and_releases_only_contiguous_live_data() {
     let mut coordinator = HandoffCoordinator::new(nonzero_usize(4));
@@ -62,62 +91,10 @@ fn snapshot_cutover_discards_overlap_and_releases_only_contiguous_live_data() {
             minimum_watermark: 7,
         }
     );
-    assert_eq!(
-        coordinator.install_snapshot(
-            VerifiedHistorySnapshot::try_new(nonzero_u64(1), vec![sequenced(1, "stale")])
-                .expect("stale fixture is contiguous"),
-        ),
-        Err(ProviderHistoryError::InvalidPage(
-            "snapshot generation did not advance"
-        ))
-    );
-    assert_eq!(
-        coordinator.install_snapshot(
-            VerifiedHistorySnapshot::try_new(
-                nonzero_u64(2),
-                (1..=5)
-                    .map(|sequence| sequenced(sequence, "incomplete"))
-                    .collect(),
-            )
-            .expect("incomplete recovery fixture is contiguous"),
-        ),
-        Err(ProviderHistoryError::InvalidPage(
-            "snapshot sequence watermark regressed"
-        ))
-    );
+    assert_recovery_rejects_stale_and_regressed_snapshots(&mut coordinator);
 }
 
-#[test]
-fn live_buffer_overflow_and_snapshot_gaps_fail_closed() {
-    let mut coordinator = HandoffCoordinator::new(nonzero_usize(1));
-    coordinator
-        .push_live(sequenced(5, "live-5"))
-        .expect("first item buffers");
-    assert_eq!(
-        coordinator.push_live(sequenced(6, "overflow")),
-        Err(ProviderHistoryError::LiveBufferFull { maximum: 1 })
-    );
-    assert_eq!(
-        coordinator.state(),
-        HandoffState::SnapshotRequired {
-            minimum_generation: 0,
-            minimum_watermark: 6,
-        }
-    );
-    assert_eq!(
-        coordinator.install_snapshot(
-            VerifiedHistorySnapshot::try_new(
-                nonzero_u64(1),
-                (1..=4)
-                    .map(|sequence| sequenced(sequence, "history"))
-                    .collect(),
-            )
-            .expect("overflow recovery fixture is contiguous"),
-        ),
-        Err(ProviderHistoryError::InvalidPage(
-            "snapshot sequence watermark regressed"
-        ))
-    );
+fn assert_snapshot_validation_rejects_gaps_and_max_sequences() {
     assert_eq!(
         VerifiedHistorySnapshot::try_new(
             nonzero_u64(1),
@@ -140,38 +117,51 @@ fn live_buffer_overflow_and_snapshot_gaps_fail_closed() {
             "snapshot sequence cannot advance beyond the maximum"
         ))
     );
+}
 
+fn assert_buffered_live_retry_recovers_with_covering_snapshot() {
     let mut retry = HandoffCoordinator::new(nonzero_usize(2));
     retry
         .push_live(sequenced(5, "live-5"))
         .expect("live item buffers");
     assert_eq!(
-        retry.install_snapshot(
-            VerifiedHistorySnapshot::try_new(
-                nonzero_u64(1),
-                (1..=3)
-                    .map(|sequence| sequenced(sequence, "history"))
-                    .collect(),
-            )
-            .expect("first retry fixture is contiguous"),
-        ),
+        retry.install_snapshot(snapshot_range(1, 1..=3, "history")),
         Err(ProviderHistoryError::SequenceGap {
             expected: 4,
             actual: 5,
         })
     );
     let recovered = retry
-        .install_snapshot(
-            VerifiedHistorySnapshot::try_new(
-                nonzero_u64(2),
-                (1..=4)
-                    .map(|sequence| sequenced(sequence, "history"))
-                    .collect(),
-            )
-            .expect("replacement snapshot is contiguous"),
-        )
+        .install_snapshot(snapshot_range(2, 1..=4, "history"))
         .expect("replacement snapshot retains buffered live data");
     assert_eq!(recovered.live, vec![sequenced(5, "live-5")]);
+}
+
+#[test]
+fn live_buffer_overflow_and_snapshot_gaps_fail_closed() {
+    let mut coordinator = HandoffCoordinator::new(nonzero_usize(1));
+    coordinator
+        .push_live(sequenced(5, "live-5"))
+        .expect("first item buffers");
+    assert_eq!(
+        coordinator.push_live(sequenced(6, "overflow")),
+        Err(ProviderHistoryError::LiveBufferFull { maximum: 1 })
+    );
+    assert_eq!(
+        coordinator.state(),
+        HandoffState::SnapshotRequired {
+            minimum_generation: 0,
+            minimum_watermark: 6,
+        }
+    );
+    assert_eq!(
+        coordinator.install_snapshot(snapshot_range(1, 1..=4, "history")),
+        Err(ProviderHistoryError::InvalidPage(
+            "snapshot sequence watermark regressed"
+        ))
+    );
+    assert_snapshot_validation_rejects_gaps_and_max_sequences();
+    assert_buffered_live_retry_recovers_with_covering_snapshot();
 }
 
 #[test]

@@ -193,18 +193,19 @@ fn package_into(
     for name in &executables {
         let destination = directory.join(name);
         let (size, sha256) = copy_staged(&request.payload.join(name), &destination)?;
-        files.push(ReleaseFile {
-            role: if *name == desktop {
-                ReleaseFileRole::Desktop
-            } else {
-                ReleaseFileRole::RuntimeAsset
-            },
-            path: name.clone(),
-            url: format!("{release_url}/{name}"),
+        let role = if *name == desktop {
+            ReleaseFileRole::Desktop
+        } else {
+            ReleaseFileRole::RuntimeAsset
+        };
+        files.push(release_file_entry(
+            role,
+            name.clone(),
+            release_url,
             size,
             sha256,
-            executable: true,
-        });
+            true,
+        ));
     }
     let compatibility = serde_json::to_vec(&RollbackCompatibilityMetadata::for_store_schema(
         request.max_store_schema,
@@ -215,27 +216,17 @@ fn package_into(
         &compatibility,
     )
     .map_err(|_| "the rollback-compatibility data could not be written".to_string())?;
-    files.push(ReleaseFile {
-        role: ReleaseFileRole::RuntimeAsset,
-        path: ROLLBACK_COMPATIBILITY_FILENAME.to_string(),
-        url: format!("{release_url}/{ROLLBACK_COMPATIBILITY_FILENAME}"),
-        size: compatibility.len() as u64,
-        sha256: URL_SAFE_NO_PAD.encode(Sha256::digest(&compatibility)),
-        executable: false,
-    });
+    files.push(release_file_entry(
+        ReleaseFileRole::RuntimeAsset,
+        ROLLBACK_COMPATIBILITY_FILENAME.to_string(),
+        release_url,
+        compatibility.len() as u64,
+        URL_SAFE_NO_PAD.encode(Sha256::digest(&compatibility)),
+        false,
+    ));
     files.sort_by(|left, right| left.path.cmp(&right.path));
 
-    let manifest = ReleaseManifest {
-        schema_version: RELEASE_MANIFEST_SCHEMA_VERSION,
-        release_identity: request.release_identity.to_string(),
-        install_generation: request.install_generation,
-        channel: RELEASE_CHANNEL.to_string(),
-        minimum_launcher_protocol: LAUNCHER_PROTOCOL_VERSION,
-        platform: std::env::consts::OS.to_string(),
-        architecture: std::env::consts::ARCH.to_string(),
-        files,
-        rollout: request.rollout.clone(),
-    };
+    let manifest = build_release_manifest(request, files);
     let unsigned = UnsignedReleaseManifest::new(manifest)
         .map_err(|error| format!("the release manifest was refused: {error}"))?;
     let manifest_signature = key
@@ -256,6 +247,41 @@ fn package_into(
         Some(previous) => write_block_plan(previous, directory, &signed, key)?,
     };
     Ok((signed, block_plan))
+}
+
+fn release_file_entry(
+    role: ReleaseFileRole,
+    path: String,
+    release_url: &str,
+    size: u64,
+    sha256: String,
+    executable: bool,
+) -> ReleaseFile {
+    ReleaseFile {
+        role,
+        url: format!("{release_url}/{path}"),
+        path,
+        size,
+        sha256,
+        executable,
+    }
+}
+
+fn build_release_manifest(
+    request: &ReleaseRequest<'_>,
+    files: Vec<ReleaseFile>,
+) -> ReleaseManifest {
+    ReleaseManifest {
+        schema_version: RELEASE_MANIFEST_SCHEMA_VERSION,
+        release_identity: request.release_identity.to_string(),
+        install_generation: request.install_generation,
+        channel: RELEASE_CHANNEL.to_string(),
+        minimum_launcher_protocol: LAUNCHER_PROTOCOL_VERSION,
+        platform: std::env::consts::OS.to_string(),
+        architecture: std::env::consts::ARCH.to_string(),
+        files,
+        rollout: request.rollout.clone(),
+    }
 }
 
 fn write_block_plan(

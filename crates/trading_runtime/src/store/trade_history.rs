@@ -36,17 +36,42 @@ fn exit_query(has_cursor: bool) -> String {
     )
 }
 
-pub(crate) fn trade_history_page(
+struct PageInstrumentRow {
+    id: aeris_instruments::InstrumentId,
+    price_scale: u8,
+    quantity_scale: u8,
+    contract: String,
+}
+
+struct PageError(String);
+
+impl From<rusqlite::Error> for PageError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self(database_error(error))
+    }
+}
+
+impl From<String> for PageError {
+    fn from(error: String) -> Self {
+        Self(error)
+    }
+}
+
+impl From<&'static str> for PageError {
+    fn from(error: &'static str) -> Self {
+        Self(error.to_string())
+    }
+}
+
+type ExitRow = (String, i64, i64, i64);
+
+fn fetch_page_exits(
     connection: &Connection,
     query: &TradeHistoryQuery,
-) -> Result<TradeHistoryPage, String> {
-    let transaction = connection.unchecked_transaction().map_err(database_error)?;
-    let limit = query
-        .limit
-        .unwrap_or(crate::MAXIMUM_HISTORY_PAGE)
-        .clamp(1, crate::MAXIMUM_HISTORY_PAGE);
+    limit: usize,
+) -> Result<Vec<ExitRow>, PageError> {
     let sql = exit_query(query.after.is_some());
-    let mut statement = transaction.prepare(&sql).map_err(database_error)?;
+    let mut statement = connection.prepare(&sql)?;
     let mut parameters = vec![rusqlite::types::Value::from(
         query.account_id.as_str().to_owned(),
     )];
@@ -59,21 +84,51 @@ pub(crate) fn trade_history_page(
             .map_err(|error| error.to_string())?
             .into(),
     );
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(parameters), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(database_error)?;
+    let rows = statement.query_map(rusqlite::params_from_iter(parameters), |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
     let mut exits = Vec::with_capacity(limit + 1);
     for row in rows {
-        exits.push(row.map_err(database_error)?);
+        exits.push(row?);
     }
-    drop(statement);
+    Ok(exits)
+}
+
+fn next_trade_cursor(
+    trades: &[crate::TradeRoundTrip],
+    has_more: bool,
+) -> Result<Option<TradeHistoryCursor>, &'static str> {
+    if !has_more {
+        return Ok(None);
+    }
+    let trade = trades.last().ok_or("empty historical page")?;
+    Ok(Some(TradeHistoryCursor {
+        exit_unix_nanos: trade
+            .exit
+            .ok_or("historical trade has no exit")?
+            .last_unix_nanos,
+        exit_fill_id: trade
+            .exit_fill_id
+            .clone()
+            .ok_or("historical trade has no identity")?,
+    }))
+}
+
+pub(crate) fn trade_history_page(
+    connection: &Connection,
+    query: &TradeHistoryQuery,
+) -> Result<TradeHistoryPage, String> {
+    let transaction = connection.unchecked_transaction().map_err(database_error)?;
+    let limit = query
+        .limit
+        .unwrap_or(crate::MAXIMUM_HISTORY_PAGE)
+        .clamp(1, crate::MAXIMUM_HISTORY_PAGE);
+    let mut exits = fetch_page_exits(&transaction, query, limit).map_err(|error| error.0)?;
     let has_more = exits.len() > limit;
     exits.truncate(limit);
     let mut trades = Vec::with_capacity(exits.len());
@@ -88,31 +143,15 @@ pub(crate) fn trade_history_page(
             cycle_id,
         )?);
     }
-    let next = if has_more {
-        let trade = trades
-            .last()
-            .ok_or_else(|| "empty historical page".to_string())?;
-        Some(TradeHistoryCursor {
-            exit_unix_nanos: trade
-                .exit
-                .ok_or_else(|| "historical trade has no exit".to_string())?
-                .last_unix_nanos,
-            exit_fill_id: trade
-                .exit_fill_id
-                .clone()
-                .ok_or_else(|| "historical trade has no identity".to_string())?,
-        })
-    } else {
-        None
-    };
+    let next = next_trade_cursor(&trades, has_more).map_err(str::to_owned)?;
     let rows = page_instrument_rows(&transaction, &trades).map_err(database_error)?;
     let mut instruments = Vec::with_capacity(rows.len());
-    for (instrument_id, price_scale, quantity_scale, contract) in rows {
+    for row in rows {
         instruments.push(crate::TradingInstrument {
-            instrument_id,
-            price_scale,
-            quantity_scale,
-            contract: super::orders::decode_contract(&contract)?,
+            instrument_id: row.id,
+            price_scale: row.price_scale,
+            quantity_scale: row.quantity_scale,
+            contract: super::orders::decode_contract(&row.contract)?,
         });
     }
     transaction.commit().map_err(database_error)?;
@@ -127,7 +166,7 @@ pub(crate) fn trade_history_page(
 fn page_instrument_rows(
     connection: &Connection,
     trades: &[crate::TradeRoundTrip],
-) -> rusqlite::Result<Vec<(aeris_instruments::InstrumentId, u8, u8, String)>> {
+) -> rusqlite::Result<Vec<PageInstrumentRow>> {
     let ids = trades
         .iter()
         .map(|trade| &trade.instrument_id)
@@ -139,12 +178,46 @@ fn page_instrument_rows(
     for id in ids {
         let row = statement
             .query_row(params![id.as_str()], |row| {
-                Ok((id.clone(), row.get(0)?, row.get(1)?, row.get(2)?))
+                Ok(PageInstrumentRow {
+                    id: id.clone(),
+                    price_scale: row.get(0)?,
+                    quantity_scale: row.get(1)?,
+                    contract: row.get(2)?,
+                })
             })
             .optional()?;
         rows.extend(row);
     }
     Ok(rows)
+}
+
+fn cycle_net_after(
+    connection: &Connection,
+    account_id: &TradingAccountId,
+    exit_id: &FillId,
+    time: i64,
+    rowid: i64,
+    cycle_id: i64,
+) -> Result<crate::FixedPoint, PageError> {
+    // The cycle's signed net immediately after this exit is needed for partial exits and
+    // reversals. SUM is exact integer SQLite arithmetic; mixed quantity scales are refused.
+    let (net, minimum_scale, maximum_scale): (i64, u8, u8) = connection.query_row(
+        "SELECT SUM(CASE f.side WHEN 'buy' THEN f.quantity_units
+                        ELSE -f.quantity_units END),
+            MIN(f.quantity_scale), MAX(f.quantity_scale)
+     FROM fills f JOIN fill_accounting a ON a.fill_id = f.id
+     WHERE f.account_id = ?1 AND f.instrument_id = (
+         SELECT instrument_id FROM fills WHERE id = ?2)
+       AND a.cycle_id = ?3
+       AND (f.execution_unix_nanos < ?4
+            OR (f.execution_unix_nanos = ?4 AND f.rowid <= ?5))",
+        params![account_id.as_str(), exit_id.as_str(), cycle_id, time, rowid],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if minimum_scale != maximum_scale {
+        return Err("historical cycle contains mixed quantity scales".into());
+    }
+    Ok(fixed(net, minimum_scale)?)
 }
 
 fn project_exit(
@@ -155,27 +228,8 @@ fn project_exit(
     rowid: i64,
     cycle_id: i64,
 ) -> Result<crate::TradeRoundTrip, String> {
-    // The cycle's signed net immediately after this exit is needed for partial exits and
-    // reversals. SUM is exact integer SQLite arithmetic; mixed quantity scales are refused.
-    let (net, minimum_scale, maximum_scale): (i64, u8, u8) = connection
-        .query_row(
-            "SELECT SUM(CASE f.side WHEN 'buy' THEN f.quantity_units
-                            ELSE -f.quantity_units END),
-                MIN(f.quantity_scale), MAX(f.quantity_scale)
-         FROM fills f JOIN fill_accounting a ON a.fill_id = f.id
-         WHERE f.account_id = ?1 AND f.instrument_id = (
-             SELECT instrument_id FROM fills WHERE id = ?2)
-           AND a.cycle_id = ?3
-           AND (f.execution_unix_nanos < ?4
-                OR (f.execution_unix_nanos = ?4 AND f.rowid <= ?5))",
-            params![account_id.as_str(), exit_id.as_str(), cycle_id, time, rowid],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .map_err(database_error)?;
-    if minimum_scale != maximum_scale {
-        return Err("historical cycle contains mixed quantity scales".to_string());
-    }
-    let net_after = fixed(net, minimum_scale)?;
+    let net_after = cycle_net_after(connection, account_id, exit_id, time, rowid, cycle_id)
+        .map_err(|error| error.0)?;
     let mut statement = connection
         .prepare(
             "SELECT f.id, f.order_id, f.account_id, f.instrument_id, f.side, f.price_units,

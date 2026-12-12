@@ -222,7 +222,7 @@ mod tests {
             &mut seq,
             1_700_000_001_000_000_000,
         )
-        .unwrap();
+        .expect("decode rest aggTrades");
         assert_eq!(trades.len(), 2);
         assert_eq!(trades[0].0, 100);
         assert_eq!(trades[0].1.aggressor, AggressorSide::Buy);
@@ -235,7 +235,7 @@ mod tests {
         let raw = serde_json::value::RawValue::from_string(
             r#"{"e":"aggTrade","E":1700000000001,"s":"BTCUSDT","a":42,"p":"65000.5","q":"0.25","T":1700000000000,"m":true}"#.to_string(),
         )
-        .unwrap();
+        .expect("parse aggTrade raw fixture");
         let (sym, id, trade) = decode_agg_trade(
             &raw,
             "binance:usdm:BTCUSDT",
@@ -244,7 +244,7 @@ mod tests {
             1,
             1_700_000_000_002_000_000,
         )
-        .unwrap();
+        .expect("decode aggTrade");
         assert_eq!(sym, "BTCUSDT");
         assert_eq!(id, 42);
         assert_eq!(trade.aggressor, AggressorSide::Sell);

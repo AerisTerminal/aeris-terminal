@@ -18,70 +18,25 @@ use aeris_provider_spi::{
 };
 
 use crate::{
-    candles::{MAXIMUM_BYBIT_CANDLES, bybit_interval_for_period},
-    http::{BybitHttpClient, BybitHttpConfig},
+    candles::{BybitCandlePage, MAXIMUM_BYBIT_CANDLES, bybit_interval_for_period},
+    http::{BybitHttpClient, BybitHttpConfig, BybitKlinesRequest},
     identity::parse_provider_symbol,
 };
 
 const NANOS_PER_MILLI: i64 = 1_000_000;
 
-/// Fetches one bounded candle page for a demanded Bybit series.
-///
-/// # Errors
-/// Returns an error for inconsistent identity, unsupported intervals, cancellation,
-/// transport failure, or an empty initial page.
-pub fn fetch(
-    client: &mut BybitHttpClient,
-    series: &BarSeriesKey,
-    _provider_generation: u64,
-    installed: &HistoryInstrument,
-    window: HistoryFetchWindow,
-    stop: &Arc<AtomicBool>,
-) -> CryptoResult<ProviderHistorySnapshot> {
-    if stop.load(Ordering::Acquire) {
-        return Err(CryptoError::History(
-            "Bybit history request was cancelled".to_string(),
-        ));
-    }
-    if installed.provider != "bybit"
-        || installed.instrument_id != series.instrument_id
-        || installed.entitlement_id != series.entitlement_id
-        || series.definition_version != 1
-    {
-        return Err(CryptoError::History(
-            "Bybit history identity is inconsistent".to_string(),
-        ));
-    }
-    bybit_interval_for_period(series.period)?;
-    let sym_ref = parse_provider_symbol(&installed.provider_symbol)?;
-    let maximum_bars = window.maximum_bars.clamp(1, MAXIMUM_BYBIT_CANDLES);
-    let now_millis = SystemTime::now()
+fn now_unix_millis() -> CryptoResult<i64> {
+    let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| CryptoError::History("system clock is invalid".to_string()))?
         .as_millis();
-    let now_millis = i64::try_from(now_millis)
-        .map_err(|_| CryptoError::History("system clock is invalid".to_string()))?;
-    let ranged = window.range.is_some();
-    let (start_millis, end_millis) = match window.range {
-        Some(range) => history_window_for_range(series.period, maximum_bars, range, now_millis)?,
-        None => history_window(series.period, maximum_bars, now_millis)?,
-    };
-    let page = client.fetch_klines(
-        sym_ref.kind,
-        &sym_ref.wire_symbol,
-        series.period,
-        start_millis,
-        end_millis,
-        maximum_bars,
-        now_millis,
-        BybitHttpConfig::default(),
-        stop,
-    )?;
-    if stop.load(Ordering::Acquire) {
-        return Err(CryptoError::History(
-            "Bybit history request was cancelled".to_string(),
-        ));
-    }
+    i64::try_from(millis).map_err(|_| CryptoError::History("system clock is invalid".to_string()))
+}
+
+fn snapshot_from_page(
+    page: BybitCandlePage,
+    ranged: bool,
+) -> CryptoResult<ProviderHistorySnapshot> {
     let price_scale = u8::try_from(NORMALIZED_PRICE_SCALE)
         .map_err(|_| CryptoError::History("Bybit price scale is invalid".to_string()))?;
     let quantity_scale = u8::try_from(NORMALIZED_QUANTITY_SCALE)
@@ -113,4 +68,61 @@ pub fn fetch(
         handoff_boundary_unix_nanos: Some(handoff_boundary_unix_nanos),
         backwards_exhausted: false,
     })
+}
+
+/// Fetches one bounded candle page for a demanded Bybit series.
+///
+/// # Errors
+/// Returns an error for inconsistent identity, unsupported intervals, cancellation,
+/// transport failure, or an empty initial page.
+pub fn fetch(
+    client: &mut BybitHttpClient,
+    series: &BarSeriesKey,
+    _provider_generation: u64,
+    installed: &HistoryInstrument,
+    window: HistoryFetchWindow,
+    stop: &Arc<AtomicBool>,
+) -> CryptoResult<ProviderHistorySnapshot> {
+    if stop.load(Ordering::Acquire) {
+        return Err(CryptoError::History(
+            "Bybit history request was cancelled".to_string(),
+        ));
+    }
+    if installed.provider != "bybit"
+        || installed.instrument_id != series.instrument_id
+        || installed.entitlement_id != series.entitlement_id
+        || series.definition_version != 1
+    {
+        return Err(CryptoError::History(
+            "Bybit history identity is inconsistent".to_string(),
+        ));
+    }
+    bybit_interval_for_period(series.period)?;
+    let sym_ref = parse_provider_symbol(&installed.provider_symbol)?;
+    let maximum_bars = window.maximum_bars.clamp(1, MAXIMUM_BYBIT_CANDLES);
+    let now_millis = now_unix_millis()?;
+    let ranged = window.range.is_some();
+    let (start_millis, end_millis) = match window.range {
+        Some(range) => history_window_for_range(series.period, maximum_bars, range, now_millis)?,
+        None => history_window(series.period, maximum_bars, now_millis)?,
+    };
+    let page = client.fetch_klines(
+        BybitKlinesRequest {
+            kind: sym_ref.kind,
+            wire_symbol: &sym_ref.wire_symbol,
+            period: series.period,
+            start_millis,
+            end_millis,
+            limit: maximum_bars,
+            now_millis,
+            config: BybitHttpConfig::default(),
+        },
+        stop,
+    )?;
+    if stop.load(Ordering::Acquire) {
+        return Err(CryptoError::History(
+            "Bybit history request was cancelled".to_string(),
+        ));
+    }
+    snapshot_from_page(page, ranged)
 }

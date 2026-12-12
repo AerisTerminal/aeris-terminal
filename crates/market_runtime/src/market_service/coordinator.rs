@@ -8052,7 +8052,8 @@ mod tests {
                 .events
                 .insert(consumer_id, ConsumerEvents::default());
         }
-        for value in 1..=300 {
+        for value in 1..=(REALTIME_DRAIN_BUDGET + 44) {
+            let value = u64::try_from(value).expect("event index fits in u64");
             coordinator
                 .events
                 .get_mut(&first)

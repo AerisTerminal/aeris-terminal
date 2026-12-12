@@ -243,7 +243,9 @@ cancel_all_summary = Alle aktiven Orders auf allen Übungskonten stornieren.
 flatten_account_summary = Aktive Orders stornieren und alle Positionen auf {account} zu den aktuellen Kursen des Handelsdienstes schließen.
 kill_switch_summary = Alle Übungskonten sperren und ihre aktiven Orders stornieren. Die Konten bleiben gesperrt, bis Sie sie entsperren.
 skip_confirmation = Nicht mehr fragen
-skip_confirmation_description = Aktiviert One-Click-Trading: Tastenkürzel und Zeichnungsorders werden sofort gesendet. Deaktivieren Sie es über die Befehlspalette.
+skip_confirmation_description = Aktiviert One-Click-Trading für Orders, Änderungen, Stornierungen und Tastenkürzel. In der Befehlspalette deaktivierbar.
+chart_modify_order = Order ändern
+chart_cancel_order = Order stornieren
 
 # Kontositzung der Desktop-App
 state_signed_out = Abgemeldet

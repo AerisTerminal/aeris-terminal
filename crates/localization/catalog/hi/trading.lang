@@ -243,7 +243,9 @@ cancel_all_summary = सभी प्रैक्टिस अकाउंट �
 flatten_account_summary = {account} पर वर्किंग ऑर्डर रद्द करें और ट्रेडिंग ओनर के मौजूदा कोट पर हर पोजीशन बंद करें।
 kill_switch_summary = हर प्रैक्टिस अकाउंट लॉक करें और उसके वर्किंग ऑर्डर रद्द करें। अकाउंट तब तक लॉक रहेंगे जब तक आप उन्हें अनलॉक नहीं करते।
 skip_confirmation = मुझसे दोबारा न पूछें
-skip_confirmation_description = वन-क्लिक ट्रेडिंग चालू करता है: शॉर्टकट और ड्रॉइंग ऑर्डर तुरंत भेजे जाते हैं। इसे कमांड पैलेट से बंद करें।
+skip_confirmation_description = ऑर्डर, बदलाव, रद्द करने और शॉर्टकट के लिए वन-क्लिक ट्रेडिंग चालू करता है। कमांड पैलेट से बंद करें।
+chart_modify_order = ऑर्डर बदलें
+chart_cancel_order = ऑर्डर रद्द करें
 
 # Desktop account session
 state_signed_out = साइन आउट

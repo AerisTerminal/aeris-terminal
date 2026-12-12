@@ -337,9 +337,11 @@ mod tests {
             (ChartInterval::Second15, 15),
             (ChartInterval::Second30, 30),
         ] {
+            let nonzero_seconds =
+                NonZeroU16::new(seconds).expect("seconds fixture must be non-zero");
             assert_eq!(
                 interval.aggregation(),
-                ChartAggregation::FixedSeconds(NonZeroU32::from(NonZeroU16::new(seconds).unwrap()))
+                ChartAggregation::FixedSeconds(NonZeroU32::from(nonzero_seconds))
             );
             assert_eq!(interval.label(), format!("{seconds}s"));
         }
@@ -351,33 +353,44 @@ mod tests {
 
     #[test]
     fn typeahead_keeps_minutes_and_months_case_sensitive() {
-        assert!(ChartInterval::Minute1.matches_typeahead("1"));
-        assert!(ChartInterval::Minute1.matches_typeahead("1m"));
-        assert!(!ChartInterval::Minute1.matches_typeahead("1M"));
-        assert!(ChartInterval::Month1.matches_typeahead("1M"));
-        assert!(!ChartInterval::Month1.matches_typeahead("1m"));
-        assert!(ChartInterval::Minute15.matches_typeahead("1"));
-        assert!(ChartInterval::Minute15.matches_typeahead("15"));
-        assert!(ChartInterval::Minute15.matches_typeahead("15m"));
-        assert!(!ChartInterval::Minute15.matches_typeahead("1m"));
-        assert!(ChartInterval::Hour1.matches_typeahead("1h"));
-        assert!(ChartInterval::Hour1.matches_typeahead("1H"));
-        assert!(ChartInterval::Week1.matches_typeahead("1w"));
-        assert!(ChartInterval::Week1.matches_typeahead("1W"));
-        assert!(ChartInterval::Tick100.matches_typeahead("100t"));
-        assert!(!ChartInterval::Minute5.matches_typeahead("m"));
-        assert!(!ChartInterval::Minute1.matches_typeahead("1mx"));
+        let cases = [
+            (ChartInterval::Minute1, "1", true),
+            (ChartInterval::Minute1, "1m", true),
+            (ChartInterval::Minute1, "1M", false),
+            (ChartInterval::Month1, "1M", true),
+            (ChartInterval::Month1, "1m", false),
+            (ChartInterval::Minute15, "1", true),
+            (ChartInterval::Minute15, "15", true),
+            (ChartInterval::Minute15, "15m", true),
+            (ChartInterval::Minute15, "1m", false),
+            (ChartInterval::Hour1, "1h", true),
+            (ChartInterval::Hour1, "1H", true),
+            (ChartInterval::Week1, "1w", true),
+            (ChartInterval::Week1, "1W", true),
+            (ChartInterval::Tick100, "100t", true),
+            (ChartInterval::Minute5, "m", false),
+            (ChartInterval::Minute1, "1mx", false),
+        ];
+        for (interval, query, expected) in cases {
+            assert_eq!(
+                interval.matches_typeahead(query),
+                expected,
+                "typeahead match mismatch for {interval:?} with query {query:?}"
+            );
+        }
     }
 
     #[test]
     fn provider_neutral_aggregation_preserves_tick_and_calendar_boundaries() {
         assert_eq!(
             ChartInterval::Tick100.aggregation(),
-            ChartAggregation::Trades(NonZeroU32::new(100).unwrap())
+            ChartAggregation::Trades(NonZeroU32::new(100).expect("tick count must be non-zero"))
         );
         assert_eq!(
             ChartInterval::Hour12.aggregation(),
-            ChartAggregation::FixedSeconds(NonZeroU32::new(43_200).unwrap())
+            ChartAggregation::FixedSeconds(
+                NonZeroU32::new(43_200).expect("12h seconds must be non-zero")
+            )
         );
         assert_eq!(
             ChartInterval::Month1.aggregation(),

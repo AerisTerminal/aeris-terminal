@@ -18,119 +18,94 @@ const LOAD_ORDERS_SQL: &str = "SELECT id, client_order_id, account_id, instrumen
     triggered_unix_nanos, expires_at_unix_nanos
     FROM orders ORDER BY submitted_unix_nanos";
 
-/// The decoded column tuple of one `orders` row, in `LOAD_ORDERS_SQL` column order.
-#[allow(clippy::type_complexity)]
-type OrderColumns = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    String,
-    i64,
-    u8,
-    Option<i64>,
-    Option<u8>,
-    Option<i64>,
-    Option<u8>,
-    String,
-    i64,
-    String,
-    i64,
-    u8,
-    Option<i64>,
-    u32,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-    Option<i64>,
-);
+/// Decoded columns of one `orders` row, in `LOAD_ORDERS_SQL` column order.
+struct OrderColumns {
+    id: String,
+    client_order_id: String,
+    account_id: String,
+    instrument_id: String,
+    side: String,
+    order_type: String,
+    time_in_force: String,
+    quantity_units: i64,
+    quantity_scale: u8,
+    limit_units: Option<i64>,
+    limit_scale: Option<u8>,
+    stop_units: Option<i64>,
+    stop_scale: Option<u8>,
+    status: String,
+    submitted_unix_nanos: i64,
+    provenance_json: String,
+    filled_units: i64,
+    filled_scale: u8,
+    terminal_unix_nanos: Option<i64>,
+    revision: u32,
+    accepted_unix_nanos: Option<i64>,
+    updated_unix_nanos: Option<i64>,
+    eligible_after_unix_nanos: Option<i64>,
+    triggered_unix_nanos: Option<i64>,
+    expires_at_unix_nanos: Option<i64>,
+}
 
 fn order_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrderColumns> {
-    Ok((
-        row.get::<_, String>(0)?,
-        row.get::<_, String>(1)?,
-        row.get::<_, String>(2)?,
-        row.get::<_, String>(3)?,
-        row.get::<_, String>(4)?,
-        row.get::<_, String>(5)?,
-        row.get::<_, String>(6)?,
-        row.get::<_, i64>(7)?,
-        row.get::<_, u8>(8)?,
-        row.get::<_, Option<i64>>(9)?,
-        row.get::<_, Option<u8>>(10)?,
-        row.get::<_, Option<i64>>(11)?,
-        row.get::<_, Option<u8>>(12)?,
-        row.get::<_, String>(13)?,
-        row.get::<_, i64>(14)?,
-        row.get::<_, String>(15)?,
-        row.get::<_, i64>(16)?,
-        row.get::<_, u8>(17)?,
-        row.get::<_, Option<i64>>(18)?,
-        row.get::<_, u32>(19)?,
-        row.get::<_, Option<i64>>(20)?,
-        row.get::<_, Option<i64>>(21)?,
-        row.get::<_, Option<i64>>(22)?,
-        row.get::<_, Option<i64>>(23)?,
-        row.get::<_, Option<i64>>(24)?,
-    ))
+    Ok(OrderColumns {
+        id: row.get(0)?,
+        client_order_id: row.get(1)?,
+        account_id: row.get(2)?,
+        instrument_id: row.get(3)?,
+        side: row.get(4)?,
+        order_type: row.get(5)?,
+        time_in_force: row.get(6)?,
+        quantity_units: row.get(7)?,
+        quantity_scale: row.get(8)?,
+        limit_units: row.get(9)?,
+        limit_scale: row.get(10)?,
+        stop_units: row.get(11)?,
+        stop_scale: row.get(12)?,
+        status: row.get(13)?,
+        submitted_unix_nanos: row.get(14)?,
+        provenance_json: row.get(15)?,
+        filled_units: row.get(16)?,
+        filled_scale: row.get(17)?,
+        terminal_unix_nanos: row.get(18)?,
+        revision: row.get(19)?,
+        accepted_unix_nanos: row.get(20)?,
+        updated_unix_nanos: row.get(21)?,
+        eligible_after_unix_nanos: row.get(22)?,
+        triggered_unix_nanos: row.get(23)?,
+        expires_at_unix_nanos: row.get(24)?,
+    })
 }
 
 fn decode_order_columns(columns: OrderColumns) -> Result<Order, String> {
-    let (
-        id,
-        client,
-        account,
-        instrument,
-        side,
-        order_type,
-        tif,
-        quantity_units,
-        quantity_scale,
-        limit_units,
-        limit_scale,
-        stop_units,
-        stop_scale,
-        status,
-        submitted,
-        provenance,
-        filled_units,
-        filled_scale,
-        terminal_unix_nanos,
-        revision,
-        accepted_unix_nanos,
-        updated_unix_nanos,
-        eligible_after_unix_nanos,
-        triggered_unix_nanos,
-        expires_at_unix_nanos,
-    ) = columns;
+    let submitted = columns.submitted_unix_nanos;
+    let accepted = columns.accepted_unix_nanos;
     let order = Order {
-        id: OrderId::try_new(id).map_err(|error| error.to_string())?,
-        client_order_id: ClientOrderId::try_new(client).map_err(|error| error.to_string())?,
-        account_id: TradingAccountId::try_new(account).map_err(|error| error.to_string())?,
-        instrument_id: InstrumentId::try_new(instrument).map_err(|error| error.to_string())?,
-        side: parse_side(&side)?,
-        order_type: parse_order_type(&order_type)?,
-        time_in_force: parse_time_in_force(&tif)?,
-        quantity: fixed(quantity_units, quantity_scale)?,
-        filled_quantity: fixed(filled_units, filled_scale)?,
-        limit_price: optional_fixed(limit_units, limit_scale)?,
-        stop_price: optional_fixed(stop_units, stop_scale)?,
-        status: parse_status(&status)?,
+        id: OrderId::try_new(columns.id).map_err(|error| error.to_string())?,
+        client_order_id: ClientOrderId::try_new(columns.client_order_id)
+            .map_err(|error| error.to_string())?,
+        account_id: TradingAccountId::try_new(columns.account_id)
+            .map_err(|error| error.to_string())?,
+        instrument_id: InstrumentId::try_new(columns.instrument_id)
+            .map_err(|error| error.to_string())?,
+        side: parse_side(&columns.side)?,
+        order_type: parse_order_type(&columns.order_type)?,
+        time_in_force: parse_time_in_force(&columns.time_in_force)?,
+        quantity: fixed(columns.quantity_units, columns.quantity_scale)?,
+        filled_quantity: fixed(columns.filled_units, columns.filled_scale)?,
+        limit_price: optional_fixed(columns.limit_units, columns.limit_scale)?,
+        stop_price: optional_fixed(columns.stop_units, columns.stop_scale)?,
+        status: parse_status(&columns.status)?,
         submitted_unix_nanos: submitted,
-        revision,
+        revision: columns.revision,
         // Early V22 builds wrote this nullable column only at migration.
-        accepted_unix_nanos: accepted_unix_nanos.unwrap_or(submitted),
-        updated_unix_nanos: updated_unix_nanos
-            .or(accepted_unix_nanos)
-            .unwrap_or(submitted),
-        eligible_after_unix_nanos: eligible_after_unix_nanos.unwrap_or(submitted),
-        triggered_unix_nanos,
-        expires_at_unix_nanos,
-        terminal_unix_nanos,
-        provenance: decode_provenance(&provenance)?,
+        accepted_unix_nanos: accepted.unwrap_or(submitted),
+        updated_unix_nanos: columns.updated_unix_nanos.or(accepted).unwrap_or(submitted),
+        eligible_after_unix_nanos: columns.eligible_after_unix_nanos.unwrap_or(submitted),
+        triggered_unix_nanos: columns.triggered_unix_nanos,
+        expires_at_unix_nanos: columns.expires_at_unix_nanos,
+        terminal_unix_nanos: columns.terminal_unix_nanos,
+        provenance: decode_provenance(&columns.provenance_json)?,
     };
     order.validate().map_err(|error| error.to_string())?;
     Ok(order)
@@ -243,7 +218,7 @@ impl TradingStore {
                     stop_scale = ?6, provenance_json = ?7, terminal_unix_nanos = ?8,
                     revision = ?9, updated_unix_nanos = ?10,
                     eligible_after_unix_nanos = ?11, triggered_unix_nanos = ?12,
-                    expires_at_unix_nanos = ?13 WHERE id = ?14",
+                    expires_at_unix_nanos = ?13, order_type = ?15 WHERE id = ?14",
                 params![
                     order.status.as_str(),
                     order.time_in_force.as_str(),
@@ -259,6 +234,7 @@ impl TradingStore {
                     order.triggered_unix_nanos,
                     order.expires_at_unix_nanos,
                     order.id.as_str(),
+                    order.order_type.as_str(),
                 ],
             )
             .map_err(database_error)?;
@@ -917,32 +893,36 @@ pub(super) fn instrument_class_parse(text: Option<&str>) -> Result<InstrumentCla
     })
 }
 
+fn decode_contract_sessions(value: &Value) -> Result<Vec<SessionHours>, String> {
+    let entries = value
+        .get("session_hours")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "stored session hours are invalid".to_string())?;
+    let mut sessions = Vec::with_capacity(entries.len());
+    for session in entries {
+        sessions.push(SessionHours {
+            weekday: json_u64(session, "weekday")?
+                .try_into()
+                .map_err(|_| "weekday is invalid".to_string())?,
+            open_seconds: json_u64(session, "open_seconds")?
+                .try_into()
+                .map_err(|_| "open time is invalid".to_string())?,
+            close_seconds: json_u64(session, "close_seconds")?
+                .try_into()
+                .map_err(|_| "close time is invalid".to_string())?,
+            timezone: json_string(session, "timezone")?,
+        });
+    }
+    Ok(sessions)
+}
+
 pub(super) fn decode_contract(raw: &str) -> Result<ContractMetadata, String> {
     let value: Value =
         serde_json::from_str(raw).map_err(|_| "stored contract metadata is invalid".to_string())?;
     let provenance = value
         .get("provenance")
         .ok_or_else(|| "stored contract provenance is missing".to_string())?;
-    let sessions = value
-        .get("session_hours")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "stored session hours are invalid".to_string())?
-        .iter()
-        .map(|session| {
-            Ok(SessionHours {
-                weekday: json_u64(session, "weekday")?
-                    .try_into()
-                    .map_err(|_| "weekday is invalid".to_string())?,
-                open_seconds: json_u64(session, "open_seconds")?
-                    .try_into()
-                    .map_err(|_| "open time is invalid".to_string())?,
-                close_seconds: json_u64(session, "close_seconds")?
-                    .try_into()
-                    .map_err(|_| "close time is invalid".to_string())?,
-                timezone: json_string(session, "timezone")?,
-            })
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let sessions = decode_contract_sessions(&value)?;
     let contract = ContractMetadata {
         tick_size: decode_decimal(value.get("tick_size"))?,
         price_grid: match value

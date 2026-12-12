@@ -144,7 +144,6 @@ pub fn decode_ws_trades(
 ///
 /// # Errors
 /// Returns an error if the JSON or any trade field is malformed.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_ticker_trades(
     raw: &[u8],
     instrument_id: &str,
@@ -185,7 +184,7 @@ mod tests {
             ]}]"#
             .to_string(),
         )
-        .unwrap();
+        .expect("parse ws trade fixture");
         let mut seq = 0;
         let decoded = decode_ws_trades(
             &raw,

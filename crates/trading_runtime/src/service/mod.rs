@@ -49,7 +49,11 @@ pub(crate) enum Command {
     Modify(ModifyOrder, Reply<Order>),
     #[cfg(test)]
     CallerModify(ModifyOrder, Reply<Order>),
-    ModifyChecked(RevisionedModifyOrder, Reply<Result<Order, Box<Order>>>),
+    ModifyChecked(
+        RevisionedModifyOrder,
+        bool,
+        Reply<Result<Order, Box<Order>>>,
+    ),
     MovePlannedLeg(MovePlannedLeg, Reply<PlannedLeg>),
     Cancel(ClientOrderId, Reply<Order>),
     CancelChecked(RevisionedCancelOrder, Reply<Result<Order, Box<Order>>>),

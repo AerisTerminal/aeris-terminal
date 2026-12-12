@@ -6,8 +6,18 @@
 /// smoke tools, and protocol fixtures cannot drift in capitalization.
 pub const RITHMIC_APPLICATION_NAME: &str = "Aeris";
 
+// Kitless builds still retain `prost` in Cargo's non-optional dependencies
+// because `build.rs` detects `rithmic_proto_kit/proto` after dependency resolution.
+#[cfg(not(rithmic_kit))]
+use prost as _;
+
 #[cfg(rithmic_kit)]
-#[allow(dead_code, clippy::all, clippy::pedantic)]
+#[allow(
+    dead_code,
+    clippy::all,
+    clippy::pedantic,
+    reason = "Generated prost protobuf bindings"
+)]
 mod generated {
     include!(concat!(env!("OUT_DIR"), "/rithmic.protobuf.rs"));
 }

@@ -3,6 +3,7 @@
 
 use std::{
     ffi::c_void,
+    marker::PhantomData,
     ptr,
     sync::{
         Arc, Mutex,
@@ -141,74 +142,14 @@ fn run_monitor(
     cancelled: &AtomicBool,
     ready: &SyncSender<Result<(), RegistrationError>>,
 ) -> Result<(), RegistrationError> {
-    let address = SockAddrIn {
-        len: SOCKADDR_IN_LEN,
-        family: AF_INET,
-        port: 0,
-        address: 0,
-        zero: [0; 8],
-    };
-    // SAFETY: `address` has Darwin's `sockaddr_in` layout and outlives the
-    // call, which copies it.
-    let reachability = unsafe {
-        SCNetworkReachabilityCreateWithAddress(ptr::null(), ptr::from_ref(&address).cast())
-    };
-    if reachability.is_null() {
-        return Err(RegistrationError::new(
-            "SCNetworkReachabilityCreateWithAddress",
-            None,
-        ));
-    }
-    let mut target = ReachabilityTarget {
-        reachability,
-        scheduled_on: None,
-    };
-    let mut context = ReachabilityContext {
-        version: 0,
-        info: ptr::from_ref(callback).cast_mut().cast(),
-        retain: None,
-        release: None,
-        copy_description: None,
-    };
-    // SAFETY: The call copies `context`. Its `info` callback outlives the
-    // target, which `target` unschedules and releases before this function
-    // returns, and callbacks fire only on this thread's run loop.
-    if unsafe {
-        SCNetworkReachabilitySetCallback(
-            reachability,
-            Some(reachability_callback),
-            &raw mut context,
-        )
-    } == 0
-    {
-        return Err(RegistrationError::new(
-            "SCNetworkReachabilitySetCallback",
-            None,
-        ));
-    }
-    // SAFETY: CFRunLoopGetCurrent has no preconditions.
-    let run_loop = unsafe { CFRunLoopGetCurrent() };
-    if run_loop.is_null() {
-        return Err(RegistrationError::new("CFRunLoopGetCurrent", None));
-    }
-    // SAFETY: The target and this thread's run loop are live, and the mode is
-    // CoreFoundation's exported default.
-    if unsafe {
-        SCNetworkReachabilityScheduleWithRunLoop(reachability, run_loop, kCFRunLoopDefaultMode)
-    } == 0
-    {
-        return Err(RegistrationError::new(
-            "SCNetworkReachabilityScheduleWithRunLoop",
-            None,
-        ));
-    }
-    target.scheduled_on = Some(run_loop);
+    let mut target = ReachabilityTarget::open(callback)?;
+    let run_loop = target.schedule_on_current_run_loop()?;
     let _published = PublishedRunLoop::publish(run_loop_slot, run_loop)?;
     monitor_changes(&target, callback, cancelled, ready)
 }
 
 fn monitor_changes(
-    target: &ReachabilityTarget,
+    target: &ReachabilityTarget<'_>,
     callback: &ChangeCallback,
     cancelled: &AtomicBool,
     ready: &SyncSender<Result<(), RegistrationError>>,
@@ -241,12 +182,90 @@ fn monitor_changes(
 }
 
 /// Owns the create-rule reference and, once scheduled, the run-loop schedule.
-struct ReachabilityTarget {
+struct ReachabilityTarget<'a> {
     reachability: ReachabilityRef,
     scheduled_on: Option<RunLoopRef>,
+    _callback: PhantomData<&'a ChangeCallback>,
 }
 
-impl Drop for ReachabilityTarget {
+impl<'a> ReachabilityTarget<'a> {
+    fn open(callback: &'a ChangeCallback) -> Result<Self, RegistrationError> {
+        let address = SockAddrIn {
+            len: SOCKADDR_IN_LEN,
+            family: AF_INET,
+            port: 0,
+            address: 0,
+            zero: [0; 8],
+        };
+        // SAFETY: `address` has Darwin's `sockaddr_in` layout and outlives the
+        // call, which copies it.
+        let reachability = unsafe {
+            SCNetworkReachabilityCreateWithAddress(ptr::null(), ptr::from_ref(&address).cast())
+        };
+        if reachability.is_null() {
+            return Err(RegistrationError::new(
+                "SCNetworkReachabilityCreateWithAddress",
+                None,
+            ));
+        }
+        let target = Self {
+            reachability,
+            scheduled_on: None,
+            _callback: PhantomData,
+        };
+        let mut context = ReachabilityContext {
+            version: 0,
+            info: ptr::from_ref(callback).cast_mut().cast(),
+            retain: None,
+            release: None,
+            copy_description: None,
+        };
+        // SAFETY: The call copies `context`. Its `info` callback outlives the
+        // target, which `target` unschedules and releases before dropping,
+        // and callbacks fire only on this thread's run loop.
+        if unsafe {
+            SCNetworkReachabilitySetCallback(
+                target.reachability,
+                Some(reachability_callback),
+                &raw mut context,
+            )
+        } == 0
+        {
+            return Err(RegistrationError::new(
+                "SCNetworkReachabilitySetCallback",
+                None,
+            ));
+        }
+        Ok(target)
+    }
+
+    fn schedule_on_current_run_loop(&mut self) -> Result<RunLoopRef, RegistrationError> {
+        // SAFETY: CFRunLoopGetCurrent has no preconditions.
+        let run_loop = unsafe { CFRunLoopGetCurrent() };
+        if run_loop.is_null() {
+            return Err(RegistrationError::new("CFRunLoopGetCurrent", None));
+        }
+        // SAFETY: The target and this thread's run loop are live, and the mode is
+        // CoreFoundation's exported default.
+        if unsafe {
+            SCNetworkReachabilityScheduleWithRunLoop(
+                self.reachability,
+                run_loop,
+                kCFRunLoopDefaultMode,
+            )
+        } == 0
+        {
+            return Err(RegistrationError::new(
+                "SCNetworkReachabilityScheduleWithRunLoop",
+                None,
+            ));
+        }
+        self.scheduled_on = Some(run_loop);
+        Ok(run_loop)
+    }
+}
+
+impl Drop for ReachabilityTarget<'_> {
     fn drop(&mut self) {
         if let Some(run_loop) = self.scheduled_on {
             // SAFETY: This is the target/run-loop pair scheduled in

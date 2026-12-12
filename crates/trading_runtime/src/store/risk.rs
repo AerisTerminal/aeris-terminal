@@ -67,11 +67,29 @@ fn update_prop_firm_rules(connection: &Connection, profile: &RiskProfile) -> rus
         .map(drop)
 }
 
+fn decode_economic_event_rule(
+    stored: &StoredRiskProfile,
+) -> Result<Option<EconomicEventRiskRule>, String> {
+    stored
+        .event_action
+        .as_deref()
+        .zip(stored.event_minimum_importance)
+        .zip(stored.event_lead_seconds)
+        .map(|((action, importance), lead_seconds)| {
+            Ok(EconomicEventRiskRule {
+                action: EconomicEventRiskAction::parse(action)?,
+                minimum_importance: EconomicEventRiskImportance::from_i64(importance)?,
+                lead_seconds,
+            })
+        })
+        .transpose()
+}
+
 pub(super) fn decode_risk_profile(
     stored: StoredRiskProfile,
 ) -> Result<(TradingAccountId, RiskProfile), String> {
     let account_id =
-        TradingAccountId::try_new(stored.account).map_err(|error| error.to_string())?;
+        TradingAccountId::try_new(&stored.account).map_err(|error| error.to_string())?;
     let daily_loss_limit = FixedPoint::try_new(stored.daily_loss_units, stored.daily_loss_scale)
         .map_err(|error| error.to_string())?;
     let trailing_drawdown = stored
@@ -87,20 +105,7 @@ pub(super) fn decode_risk_profile(
         stored.session_start_realized_scale,
     )
     .map_err(|error| error.to_string())?;
-    let economic_event_rule = stored
-        .event_action
-        .zip(stored.event_minimum_importance)
-        .zip(stored.event_lead_seconds)
-        .map(
-            |((action, importance), lead_seconds)| -> Result<_, String> {
-                Ok(EconomicEventRiskRule {
-                    action: EconomicEventRiskAction::parse(&action)?,
-                    minimum_importance: EconomicEventRiskImportance::from_i64(importance)?,
-                    lead_seconds,
-                })
-            },
-        )
-        .transpose()?;
+    let economic_event_rule = decode_economic_event_rule(&stored)?;
     let maximum_drawdown =
         match optional_fixed(stored.max_drawdown_units, stored.max_drawdown_scale)? {
             Some(amount) => Some(MaximumDrawdownRule {
@@ -142,6 +147,61 @@ pub(super) fn decode_risk_profile(
     Ok((account_id, profile))
 }
 
+fn upsert_risk_profile_row(
+    transaction: &Connection,
+    profile: &RiskProfile,
+) -> rusqlite::Result<()> {
+    transaction
+        .execute(
+            "INSERT INTO risk_profiles(account_id, profile_id, version, daily_loss_units,
+                daily_loss_scale, trailing_units, trailing_scale, trailing_mode,
+                max_contracts_units, max_contracts_scale, consistency_percent,
+                restricted_until_unix_nanos, enabled, session_start_unix_nanos,
+                session_start_realized_units, session_start_realized_scale, event_action,
+                event_minimum_importance, event_lead_seconds)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(account_id) DO UPDATE SET profile_id=excluded.profile_id,
+                version=excluded.version, daily_loss_units=excluded.daily_loss_units,
+                daily_loss_scale=excluded.daily_loss_scale, trailing_units=excluded.trailing_units,
+                trailing_scale=excluded.trailing_scale, trailing_mode=excluded.trailing_mode,
+                max_contracts_units=excluded.max_contracts_units,
+                max_contracts_scale=excluded.max_contracts_scale,
+                consistency_percent=excluded.consistency_percent,
+                restricted_until_unix_nanos=excluded.restricted_until_unix_nanos,
+                enabled=excluded.enabled,
+                session_start_unix_nanos=excluded.session_start_unix_nanos,
+                session_start_realized_units=excluded.session_start_realized_units,
+                session_start_realized_scale=excluded.session_start_realized_scale,
+                event_action=excluded.event_action,
+                event_minimum_importance=excluded.event_minimum_importance,
+                event_lead_seconds=excluded.event_lead_seconds",
+            params![
+                profile.account_id.as_str(),
+                profile.profile_id,
+                profile.version,
+                profile.daily_loss_limit.units(),
+                profile.daily_loss_limit.scale(),
+                profile.trailing_drawdown.map(FixedPoint::units),
+                profile.trailing_drawdown.map(FixedPoint::scale),
+                profile.trailing_mode.as_str(),
+                profile.max_contracts.units(),
+                profile.max_contracts.scale(),
+                profile.consistency_max_single_trade_percent,
+                profile.restricted_until_unix_nanos,
+                i64::from(profile.enabled),
+                profile.session_start_unix_nanos,
+                profile.session_start_realized_pnl.units(),
+                profile.session_start_realized_pnl.scale(),
+                profile.economic_event_rule.map(|rule| rule.action.as_str()),
+                profile
+                    .economic_event_rule
+                    .map(|rule| rule.minimum_importance.as_i64()),
+                profile.economic_event_rule.map(|rule| rule.lead_seconds),
+            ],
+        )
+        .map(drop)
+}
+
 impl TradingStore {
     pub(crate) fn put_risk_profile_and_state(
         &mut self,
@@ -163,55 +223,7 @@ impl TradingStore {
             return Err(PROP_FIRM_RULES_NEED_MIGRATION.to_string());
         }
         let transaction = self.connection.transaction().map_err(database_error)?;
-        transaction
-            .execute(
-                "INSERT INTO risk_profiles(account_id, profile_id, version, daily_loss_units,
-                    daily_loss_scale, trailing_units, trailing_scale, trailing_mode,
-                    max_contracts_units, max_contracts_scale, consistency_percent,
-                    restricted_until_unix_nanos, enabled, session_start_unix_nanos,
-                    session_start_realized_units, session_start_realized_scale, event_action,
-                    event_minimum_importance, event_lead_seconds)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-                 ON CONFLICT(account_id) DO UPDATE SET profile_id=excluded.profile_id,
-                    version=excluded.version, daily_loss_units=excluded.daily_loss_units,
-                    daily_loss_scale=excluded.daily_loss_scale, trailing_units=excluded.trailing_units,
-                    trailing_scale=excluded.trailing_scale, trailing_mode=excluded.trailing_mode,
-                    max_contracts_units=excluded.max_contracts_units,
-                    max_contracts_scale=excluded.max_contracts_scale,
-                    consistency_percent=excluded.consistency_percent,
-                    restricted_until_unix_nanos=excluded.restricted_until_unix_nanos,
-                    enabled=excluded.enabled,
-                    session_start_unix_nanos=excluded.session_start_unix_nanos,
-                    session_start_realized_units=excluded.session_start_realized_units,
-                    session_start_realized_scale=excluded.session_start_realized_scale,
-                    event_action=excluded.event_action,
-                    event_minimum_importance=excluded.event_minimum_importance,
-                    event_lead_seconds=excluded.event_lead_seconds",
-                params![
-                    profile.account_id.as_str(),
-                    profile.profile_id,
-                    profile.version,
-                    profile.daily_loss_limit.units(),
-                    profile.daily_loss_limit.scale(),
-                    profile.trailing_drawdown.map(FixedPoint::units),
-                    profile.trailing_drawdown.map(FixedPoint::scale),
-                    profile.trailing_mode.as_str(),
-                    profile.max_contracts.units(),
-                    profile.max_contracts.scale(),
-                    profile.consistency_max_single_trade_percent,
-                    profile.restricted_until_unix_nanos,
-                    i64::from(profile.enabled),
-                    profile.session_start_unix_nanos,
-                    profile.session_start_realized_pnl.units(),
-                    profile.session_start_realized_pnl.scale(),
-                    profile.economic_event_rule.map(|rule| rule.action.as_str()),
-                    profile
-                        .economic_event_rule
-                        .map(|rule| rule.minimum_importance.as_i64()),
-                    profile.economic_event_rule.map(|rule| rule.lead_seconds),
-                ],
-            )
-            .map_err(database_error)?;
+        upsert_risk_profile_row(&transaction, profile).map_err(database_error)?;
         if prop_firm_columns {
             update_prop_firm_rules(&transaction, profile).map_err(database_error)?;
         }

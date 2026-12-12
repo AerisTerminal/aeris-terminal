@@ -242,56 +242,16 @@ impl DurableContainer {
         mut decode: impl FnMut(DurableCandidate<'_>) -> Result<T, E>,
     ) -> DurableLoad<T> {
         let mut rejected = Vec::new();
-        match self.read_bounded(&self.path) {
-            ReadOutcome::Missing => {}
-            ReadOutcome::Failed(error) => rejected.push(DurableRejection {
-                path: self.path.clone(),
-                reason: format!("could not be read: {error}"),
-                quarantined_as: None,
-            }),
-            ReadOutcome::Unusable(reason) => rejected.push(self.reject_primary(mode, reason)),
-            ReadOutcome::Bytes(bytes) => match self.decode_candidate(&bytes, &mut decode) {
-                Ok(Decoded::Value(value)) => {
-                    return DurableLoad {
-                        restored: Some((value, DurableSource::Primary)),
-                        rejected,
-                        newer_version: None,
-                    };
-                }
-                Ok(Decoded::NewerVersion(schema_version)) => {
-                    return Self::newer_load(&self.path, schema_version, rejected);
-                }
-                Err(reason) => rejected.push(self.reject_primary(mode, reason)),
-            },
+        if let Some(outcome) = self.load_primary(mode, &mut decode, &mut rejected) {
+            return outcome;
         }
 
         let backup = self.backup_path();
         let backup_modified = fs::metadata(&backup)
             .and_then(|metadata| metadata.modified())
             .ok();
-        match self.staged_candidates(backup_modified) {
-            Ok(candidates) => {
-                for staged in candidates {
-                    match self.try_candidate(&staged, &mut decode, &mut rejected) {
-                        Some(Decoded::Value(value)) => {
-                            return DurableLoad {
-                                restored: Some((value, DurableSource::Staged(staged))),
-                                rejected,
-                                newer_version: None,
-                            };
-                        }
-                        Some(Decoded::NewerVersion(schema_version)) => {
-                            return Self::newer_load(&staged, schema_version, rejected);
-                        }
-                        None => {}
-                    }
-                }
-            }
-            Err(error) => rejected.push(DurableRejection {
-                path: self.path.clone(),
-                reason: format!("staged-file recovery scan failed: {error}"),
-                quarantined_as: None,
-            }),
+        if let Some(outcome) = self.load_staged(backup_modified, &mut decode, &mut rejected) {
+            return outcome;
         }
 
         match self.try_candidate(&backup, &mut decode, &mut rejected) {
@@ -309,6 +269,78 @@ impl DurableContainer {
                 newer_version: None,
             },
         }
+    }
+
+    fn load_primary<T, E: fmt::Display>(
+        &self,
+        mode: LoadMode,
+        decode: &mut impl FnMut(DurableCandidate<'_>) -> Result<T, E>,
+        rejected: &mut Vec<DurableRejection>,
+    ) -> Option<DurableLoad<T>> {
+        match self.read_bounded(&self.path) {
+            ReadOutcome::Missing => {}
+            ReadOutcome::Failed(error) => rejected.push(DurableRejection {
+                path: self.path.clone(),
+                reason: format!("could not be read: {error}"),
+                quarantined_as: None,
+            }),
+            ReadOutcome::Unusable(reason) => rejected.push(self.reject_primary(mode, reason)),
+            ReadOutcome::Bytes(bytes) => match self.decode_candidate(&bytes, decode) {
+                Ok(Decoded::Value(value)) => {
+                    return Some(DurableLoad {
+                        restored: Some((value, DurableSource::Primary)),
+                        rejected: std::mem::take(rejected),
+                        newer_version: None,
+                    });
+                }
+                Ok(Decoded::NewerVersion(schema_version)) => {
+                    return Some(Self::newer_load(
+                        &self.path,
+                        schema_version,
+                        std::mem::take(rejected),
+                    ));
+                }
+                Err(reason) => rejected.push(self.reject_primary(mode, reason)),
+            },
+        }
+        None
+    }
+
+    fn load_staged<T, E: fmt::Display>(
+        &self,
+        backup_modified: Option<SystemTime>,
+        decode: &mut impl FnMut(DurableCandidate<'_>) -> Result<T, E>,
+        rejected: &mut Vec<DurableRejection>,
+    ) -> Option<DurableLoad<T>> {
+        match self.staged_candidates(backup_modified) {
+            Ok(candidates) => {
+                for staged in candidates {
+                    match self.try_candidate(&staged, decode, rejected) {
+                        Some(Decoded::Value(value)) => {
+                            return Some(DurableLoad {
+                                restored: Some((value, DurableSource::Staged(staged))),
+                                rejected: std::mem::take(rejected),
+                                newer_version: None,
+                            });
+                        }
+                        Some(Decoded::NewerVersion(schema_version)) => {
+                            return Some(Self::newer_load(
+                                &staged,
+                                schema_version,
+                                std::mem::take(rejected),
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+            }
+            Err(error) => rejected.push(DurableRejection {
+                path: self.path.clone(),
+                reason: format!("staged-file recovery scan failed: {error}"),
+                quarantined_as: None,
+            }),
+        }
+        None
     }
 
     fn newer_load<T>(

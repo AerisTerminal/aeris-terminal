@@ -982,6 +982,7 @@ enum PaneNoticeEvent {
 }
 
 impl gpui::EventEmitter<PaneNoticeEvent> for WorkspaceSurface {}
+impl gpui::EventEmitter<trading_hotkeys::ChartTradeRequest> for WorkspaceSurface {}
 
 /// A pane changed durable chart chrome; the window folds the change into its one workspace
 /// save through `DesktopServices`' workspace writer.
@@ -1536,7 +1537,16 @@ fn chart_working_orders<'a>(
             let price = chart_price(order.limit_price.or(order.stop_price))?;
             let id = ChartOrderId::new(order.client_order_id.as_str()).ok()?;
             let side = chart_order_side(order.side);
-            let kind = chart_order_kind(order.order_type);
+            // The terminal stages a crossing chart limit with one shared trigger and limit.
+            // Keep the venue's real order type for execution, including distinct stop limits.
+            let staged = order.order_type == aeris_trading::OrderType::StopLimit
+                && order.stop_price == order.limit_price
+                && order.client_order_id.as_str().starts_with("ui-");
+            let kind = if staged {
+                ChartOrderKind::Limit
+            } else {
+                chart_order_kind(order.order_type)
+            };
             let status = aeris_chart_integration::chart_order_status(order.status);
             let semantics = chart_order_semantics(&snapshot, order, price_increment);
             Some(ChartWorkingOrder {
@@ -1549,7 +1559,11 @@ fn chart_working_orders<'a>(
                 role: semantics.role,
                 status,
                 price,
-                stop_price: chart_price(order.stop_price),
+                stop_price: if staged {
+                    None
+                } else {
+                    chart_price(order.stop_price)
+                },
                 trailing_trigger_price: semantics.trailing_trigger_price,
                 break_even_trigger_price: semantics.break_even_trigger_price,
                 quantity: chart_quantity(order.quantity)?,
@@ -1618,7 +1632,7 @@ fn chart_planned_legs<'a>(
                 parent_order_id: Some(ChartOrderId::new(leg.entry_client_order_id.as_str()).ok()?),
                 bracket_id: bracket_id.clone(),
                 oco_group_id: bracket_id,
-                revision: 0,
+                revision: leg.revision,
                 annotations: Vec::new(),
             })
         })
@@ -1841,7 +1855,17 @@ fn chart_trading_snapshot(
         .iter()
         .find(|account| &account.id == account_id)?;
     let instrument_id = product.instrument_id.as_str();
-    let instrument = chart_instrument_metadata(product, &account.currency)?;
+    let mut instrument = chart_instrument_metadata(product, &account.currency)?;
+    if let Some(terms) = snapshot
+        .instruments
+        .iter()
+        .find(|terms| terms.instrument_id.as_str() == instrument_id)
+    {
+        instrument.point_value = terms
+            .contract
+            .point_value
+            .and_then(|value| chart_decimal(value.units(), value.scale()));
+    }
     let price_increment = instrument.tick_size;
 
     let orders = chart_working_orders_from_pane(pane, account_id, instrument_id, price_increment);
@@ -2351,6 +2375,16 @@ fn dispatch_chart_create_protection(
     cx: &mut Context<WorkspaceSurface>,
 ) {
     let sequence = intent.sequence;
+    let entry_client_order_id = intent
+        .order_id
+        .as_ref()
+        .map(|id| aeris_trading::ClientOrderId::try_new(id.as_str()))
+        .transpose();
+    let Ok(working_entry) = entry_client_order_id.map(|id| id.map(|id| (id, intent.base_revision)))
+    else {
+        reject_chart_intent(&chart, sequence, ChartIntentRejection::NotOnChart, app, cx);
+        return;
+    };
     let prepared = chart_protection_from_intent(intent, app, cx)
         .map(|prepared| (prepared, app.lifecycle.trading().clone()));
     let (order, service) = match prepared {
@@ -2373,8 +2407,11 @@ fn dispatch_chart_create_protection(
         return;
     };
     let task = cx.background_executor().spawn(async move {
-        let result =
-            service.place_protective_order(aeris_trading_runtime::PlaceProtection { order, role });
+        let result = service.place_protective_order(aeris_trading_runtime::PlaceProtection {
+            order,
+            role,
+            working_entry,
+        });
         feedback.finish_pane_result(
             request_id,
             result.map(|order| {
@@ -2422,7 +2459,7 @@ fn dispatch_chart_modify(
     let lost_pane_feedback = feedback.clone();
     let task = cx.background_executor().spawn(async move {
         let result = aeris_desktop::trading::ChartOrderResult::from_checked(
-            service.modify_order_checked(aeris_trading_runtime::RevisionedModifyOrder {
+            service.move_chart_order(aeris_trading_runtime::RevisionedModifyOrder {
                 order: command,
                 expected_revision: Some(order_revision),
             }),
@@ -2474,6 +2511,9 @@ fn chart_modify_from_intent(
         .ok_or(ChartIntentRejection::InvalidPrice)?;
     let (limit_price, stop_price) = match order.order_type {
         aeris_trading::OrderType::Limit => (Some(price), None),
+        aeris_trading::OrderType::StopLimit if order.stop_price == order.limit_price => {
+            (Some(price), Some(price))
+        }
         aeris_trading::OrderType::Stop => (None, Some(price)),
         aeris_trading::OrderType::Market
         | aeris_trading::OrderType::StopLimit
@@ -2646,9 +2686,18 @@ fn dispatch_chart_trading_intent(
         dispatch_chart_create_protection(chart, intent, app, cx);
         return;
     }
-    if let Some(client_order_id) = chart_intent_planned_leg(intent, app, cx) {
+    if let Some((client_order_id, detachable)) = chart_intent_planned_leg(intent, app, cx) {
         if action == ChartTradingIntentAction::ModifyOrder {
             dispatch_chart_move_planned_leg(chart, intent, client_order_id, app, cx);
+        } else if action == ChartTradingIntentAction::CancelOrder && detachable {
+            dispatch_chart_cancel(
+                chart,
+                sequence,
+                client_order_id,
+                intent.base_revision,
+                app,
+                cx,
+            );
         } else {
             reject_chart_intent(
                 &chart,
@@ -2675,7 +2724,7 @@ fn dispatch_chart_trading_intent(
         chart,
         sequence,
         order.client_order_id.clone(),
-        order.revision,
+        intent.base_revision,
         app,
         cx,
     );
@@ -2686,7 +2735,7 @@ fn chart_intent_planned_leg(
     intent: &ChartTradingIntent,
     app: &WorkspaceSurface,
     cx: &App,
-) -> Option<aeris_trading::ClientOrderId> {
+) -> Option<(aeris_trading::ClientOrderId, bool)> {
     let order_id = intent.order_id.as_ref()?;
     let selected_account = app.trading_pnl.order_entry.selected_account_id.as_ref()?;
     let product = app.product.as_ref()?;
@@ -2698,7 +2747,7 @@ fn chart_intent_planned_leg(
         .pane_view(selected_account, &instrument)
         .planned_legs()
         .find(|leg| leg.client_order_id.as_str() == order_id.as_str())
-        .map(|leg| leg.client_order_id.clone())
+        .map(|leg| (leg.client_order_id.clone(), leg.detachable))
 }
 
 fn dispatch_chart_move_planned_leg(
@@ -2709,6 +2758,7 @@ fn dispatch_chart_move_planned_leg(
     cx: &mut Context<WorkspaceSurface>,
 ) {
     let sequence = intent.sequence;
+    let expected_revision = intent.base_revision;
     let prepared = app
         .product
         .as_ref()
@@ -2740,6 +2790,7 @@ fn dispatch_chart_move_planned_leg(
             service
                 .move_planned_leg(aeris_trading_runtime::MovePlannedLeg {
                     client_order_id,
+                    expected_revision,
                     price,
                 })
                 .map(|_| tr!(workspace::BRACKET_LEG_MOVED).to_string()),
@@ -2903,7 +2954,28 @@ fn observe_chart(chart: Option<&Entity<AerisChartView>>, cx: &mut Context<Worksp
                 app.pending_chart_sync_events.push_back(event);
             }
             for intent in intents {
-                dispatch_chart_trading_intent(chart.clone(), &intent, app, cx);
+                if !app.chart_chrome.trading_shortcuts.one_click()
+                    && matches!(
+                        intent.action,
+                        ChartTradingIntentAction::ModifyOrder
+                            | ChartTradingIntentAction::CancelOrder
+                            | ChartTradingIntentAction::CreateTakeProfit
+                            | ChartTradingIntentAction::CreateStopLoss
+                    )
+                    && !order_ticket::is_ticket_limit_draft_intent(&intent)
+                    && !app.recording_replay_on()
+                {
+                    // Keep the last accepted state while the modal owns the proposed change.
+                    chart.update(cx, |chart, cx| {
+                        chart.resolve_trading_intent(intent.sequence, false, cx)
+                    });
+                    cx.emit(trading_hotkeys::ChartTradeRequest::Edit(
+                        chart.clone(),
+                        Box::new(intent),
+                    ));
+                } else {
+                    dispatch_chart_trading_intent(chart.clone(), &intent, app, cx);
+                }
             }
             let (alert_create_requests, alert_remove_requests) = chart.update(cx, |chart, _| {
                 (
@@ -2917,7 +2989,7 @@ fn observe_chart(chart: Option<&Entity<AerisChartView>>, cx: &mut Context<Worksp
                 app.delete_price_alert(removal.id.as_str(), cx);
             }
             if let Some(request) = alert_request {
-                app.open_price_alert_dialog(request, cx);
+                app.open_cursor_price_menu(request, chart.read(cx).action_menu_origin(), cx);
             }
             if had_alert_request || had_sync_events {
                 cx.notify();

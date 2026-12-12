@@ -243,7 +243,9 @@ cancel_all_summary = Cancel every working order on all practice accounts.
 flatten_account_summary = Cancel working orders and close every position on {account} at the trading owner's current quotes.
 kill_switch_summary = Lock every practice account and cancel its working orders. Accounts stay locked until you unlock them.
 skip_confirmation = Don't ask me again
-skip_confirmation_description = Turns on one-click trading: shortcuts and drawing orders send at once. Turn it off from the command palette.
+skip_confirmation_description = Enables one-click trading for orders, edits, cancellations and shortcuts. Turn it off in the command palette.
+chart_modify_order = Modify order
+chart_cancel_order = Cancel order
 
 # Desktop account session
 state_signed_out = Signed out

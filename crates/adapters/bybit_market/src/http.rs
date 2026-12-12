@@ -38,6 +38,19 @@ impl Default for BybitHttpConfig {
     }
 }
 
+/// Parameters for fetching a bounded Bybit V5 klines page.
+#[derive(Clone, Copy, Debug)]
+pub struct BybitKlinesRequest<'a> {
+    pub kind: BybitMarketKind,
+    pub wire_symbol: &'a str,
+    pub period: BarPeriod,
+    pub start_millis: i64,
+    pub end_millis: i64,
+    pub limit: usize,
+    pub now_millis: i64,
+    pub config: BybitHttpConfig,
+}
+
 /// Reusable cancellable HTTP client owned by one worker thread.
 #[derive(Default)]
 pub struct BybitHttpClient {
@@ -49,17 +62,9 @@ impl BybitHttpClient {
     ///
     /// # Errors
     /// Returns an error on cancellation, unsupported interval, transport failure, or malformed JSON.
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch_klines(
         &mut self,
-        kind: BybitMarketKind,
-        wire_symbol: &str,
-        period: BarPeriod,
-        start_millis: i64,
-        end_millis: i64,
-        limit: usize,
-        now_millis: i64,
-        config: BybitHttpConfig,
+        request: BybitKlinesRequest<'_>,
         stop: &Arc<AtomicBool>,
     ) -> CryptoResult<BybitCandlePage> {
         if stop.load(Ordering::Acquire) {
@@ -67,15 +72,18 @@ impl BybitHttpClient {
                 "bybit history request was cancelled".to_string(),
             ));
         }
-        let interval = bybit_interval_for_period(period)?;
-        let cap = limit.clamp(1, MAXIMUM_BYBIT_CANDLES);
+        let interval = bybit_interval_for_period(request.period)?;
+        let cap = request.limit.clamp(1, MAXIMUM_BYBIT_CANDLES);
         let url = format!(
-            "{BYBIT_REST_URL}/v5/market/kline?category={}&symbol={wire_symbol}&interval={interval}&start={start_millis}&end={end_millis}&limit={cap}",
-            kind.category()
+            "{BYBIT_REST_URL}/v5/market/kline?category={}&symbol={}&interval={interval}&start={}&end={}&limit={cap}",
+            request.kind.category(),
+            request.wire_symbol,
+            request.start_millis,
+            request.end_millis
         );
         self.http.set_cancellation(stop);
-        let bytes = get_with_agent(self.http.agent(), &url, config)?;
-        decode_candle_page(&bytes, period, now_millis)
+        let bytes = get_with_agent(self.http.agent(), &url, request.config)?;
+        decode_candle_page(&bytes, request.period, request.now_millis)
     }
 }
 

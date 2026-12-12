@@ -91,8 +91,9 @@ mod tests {
 
     #[test]
     fn history_window_computes_expected_span() {
-        let period = BarPeriod::time(60).unwrap();
-        let (start, end) = history_window(period, 100, 1_700_000_000_000).unwrap();
+        let period = BarPeriod::time(60).expect("60s bar period is valid");
+        let (start, end) =
+            history_window(period, 100, 1_700_000_000_000).expect("history window is valid");
         assert_eq!(end, 1_700_000_000_000);
         assert_eq!(end - start, 99 * 60_000);
     }

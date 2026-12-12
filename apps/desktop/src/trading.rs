@@ -1213,17 +1213,12 @@ pub enum TicketProtection {
     Template(String),
 }
 
-/// One order-ticket instruction. A market order carries no price; a resting order carries
-/// its exact price on the instrument's grid (a stop limit's stop price).
+/// Panel actions send market orders. Chart limits carry their exact selected price.
 pub struct TicketOrder {
     pub side: aeris_trading::OrderSide,
-    pub order_type: aeris_trading::OrderType,
-    pub stage_on_cross: bool,
     pub account_key: Option<String>,
     pub quantity: OrderQuantity,
     pub price_units: Option<i64>,
-    /// A stop limit's own limit price; `None` sets its limit at its stop price.
-    pub limit_units: Option<i64>,
     pub protection: TicketProtection,
 }
 
@@ -1233,38 +1228,24 @@ pub fn dispatch_ticket_order(
     feedback: &TradingFeedback,
     pane: &TradingPaneToken,
     product: &aeris_contracts::InstallProviderInstrument,
-    frame: Option<&aeris_market_data::OrderBookFrame>,
     order: TicketOrder,
     cx: &mut gpui::App,
 ) {
     let service = service.clone();
     let feedback = feedback.clone();
-    let entry =
-        if order.price_units.is_none() && order.order_type == aeris_trading::OrderType::Market {
-            prepare_product_order(
-                feedback.now(),
-                product,
-                order.side,
-                order.account_key,
-                order.quantity,
-                order.order_type,
-                aeris_trading::TimeInForce::Day,
-            )
+    let entry = prepare_product_order(
+        feedback.now(),
+        product,
+        order.side,
+        order.account_key,
+        order.quantity,
+        if order.price_units.is_some() {
+            aeris_trading::OrderType::Limit
         } else {
-            frame
-                .ok_or(OrderEntryRefusal::Incomplete)
-                .and_then(|frame| {
-                    prepare_simulated_order(
-                        feedback.now(),
-                        frame,
-                        order.side,
-                        order.account_key,
-                        order.quantity,
-                        order.order_type,
-                        aeris_trading::TimeInForce::Day,
-                    )
-                })
-        };
+            aeris_trading::OrderType::Market
+        },
+        aeris_trading::TimeInForce::Day,
+    );
     let mut entry = match entry {
         Ok(entry) => entry,
         Err(refusal) => {
@@ -1281,22 +1262,9 @@ pub fn dispatch_ticket_order(
             feedback.record_for_pane(pane, Err(tr!(trading::ORDER_PRICE_INVALID).to_string()));
             return;
         };
-        (entry.limit_price, entry.stop_price) = price_fields(order.order_type, price);
-        if order.stage_on_cross && order.order_type == aeris_trading::OrderType::Limit {
-            // The owner resolves the price against its own quote.
-            entry.order_type = aeris_trading::OrderType::RestingAt;
-            entry.stop_price = Some(price);
-        }
-        if let Some(limit_units) = order
-            .limit_units
-            .filter(|_| order.order_type == aeris_trading::OrderType::StopLimit)
-        {
-            let Ok(limit) = aeris_trading::FixedPoint::try_new(limit_units, scale) else {
-                feedback.record_for_pane(pane, Err(tr!(trading::ORDER_PRICE_INVALID).to_string()));
-                return;
-            };
-            entry.limit_price = Some(limit);
-        }
+        entry.order_type = aeris_trading::OrderType::RestingAt;
+        entry.limit_price = Some(price);
+        entry.stop_price = Some(price);
     }
     let at_touch = order.price_units.is_none();
     let Some(request_id) = feedback.begin_request(pane) else {

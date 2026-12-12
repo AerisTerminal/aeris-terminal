@@ -243,7 +243,9 @@ cancel_all_summary = Cancelar todas as ordens pendentes em todas as contas simul
 flatten_account_summary = Cancelar as ordens pendentes e fechar todas as posições em {account} pelas cotações atuais do responsável pela negociação.
 kill_switch_summary = Bloquear todas as contas simuladas e cancelar suas ordens pendentes. As contas ficam bloqueadas até você desbloqueá-las.
 skip_confirmation = Não perguntar novamente
-skip_confirmation_description = Ativa a negociação com um clique: atalhos e ordens de desenho são enviados na hora. Desative pela paleta de comandos.
+skip_confirmation_description = Ativa a negociação com um clique para ordens, alterações, cancelamentos e atalhos. Desative na paleta de comandos.
+chart_modify_order = Modificar ordem
+chart_cancel_order = Cancelar ordem
 
 # Sessão da conta no desktop
 state_signed_out = Desconectado

@@ -55,6 +55,186 @@ struct HeldLeg {
 }
 
 impl TradingCore {
+    fn working_protection_entry(
+        &self,
+        entry_id: &aeris_trading::ClientOrderId,
+        command: &PlaceOrder,
+    ) -> Result<Order, &'static str> {
+        let entry = self
+            .state
+            .orders
+            .by_client(entry_id)
+            .filter(|entry| {
+                entry.status == OrderStatus::Working
+                    && entry.account_id == command.account_id
+                    && entry.instrument_id == command.instrument_id
+                    && entry.side != command.side
+                    && command.quantity.exact_rescale(entry.quantity.scale()) == Ok(entry.quantity)
+            })
+            .ok_or("the selected entry is no longer working")?
+            .clone();
+        if self
+            .state
+            .order_groups
+            .values()
+            .any(|group| group.legs.iter().any(|leg| leg.order_id == entry.id))
+        {
+            return Err("a protective or linked order cannot be used as an entry");
+        }
+        Ok(entry)
+    }
+
+    fn entry_protection_group(&self, entry: &Order) -> Result<OrderGroup, &'static str> {
+        let group_id = entry.client_order_id.as_str().to_string();
+        let group = self
+            .state
+            .order_groups
+            .get(&group_id)
+            .cloned()
+            .unwrap_or_else(|| OrderGroup {
+                group_id,
+                account_id: entry.account_id.clone(),
+                instrument_id: entry.instrument_id.clone(),
+                kind: GroupKind::Bracket,
+                status: GroupStatus::Pending,
+                entry: Some(entry.id.clone()),
+                legs: Vec::new(),
+                management: Default::default(),
+                template: None,
+                revision: 0,
+            });
+        if group.entry.as_ref() != Some(&entry.id)
+            || group.status != GroupStatus::Pending
+            || group.template.is_some()
+        {
+            return Err("the selected order already has a managed strategy");
+        }
+        Ok(group)
+    }
+
+    fn entry_protection_step(
+        &self,
+        group: &OrderGroup,
+        sequence: u64,
+    ) -> Result<OrderStep, RejectReason> {
+        let mut step = OrderStep::new(sequence + 1);
+        if self.state.orders.open_orders().count() >= MAXIMUM_OPEN_ORDERS {
+            return Err(RejectReason::CapacityExceeded);
+        }
+        if group.legs.is_empty()
+            && self
+                .state
+                .order_groups
+                .values()
+                .filter(|g| g.kind == GroupKind::Bracket)
+                .count()
+                >= MAXIMUM_MANAGED_BRACKETS
+        {
+            step.deleted_groups.push(
+                self.retired_owned_group()
+                    .ok_or(RejectReason::CapacityExceeded)?,
+            );
+        }
+        Ok(step)
+    }
+
+    pub(crate) fn attach_entry_protection(
+        &mut self,
+        entry_id: &aeris_trading::ClientOrderId,
+        revision: u32,
+        command: &PlaceOrder,
+        role: ProtectionRole,
+    ) -> Result<Order, crate::OrderCommandError> {
+        let entry = self.working_protection_entry(entry_id, command)?;
+        if entry.revision != revision {
+            return Err(crate::OrderCommandError::StaleRevision {
+                current: Box::new(entry),
+            });
+        }
+        let (leg_role, order_type, price) = match role {
+            ProtectionRole::StopLoss => (LegRole::StopLoss, OrderType::Stop, command.stop_price),
+            ProtectionRole::TakeProfit => (
+                LegRole::TakeProfit { index: 0 },
+                OrderType::Limit,
+                command.limit_price,
+            ),
+        };
+        let price = price
+            .filter(|p| p.units() > 0 && command.order_type == order_type)
+            .ok_or("invalid protective price")?;
+        let mut group = self.entry_protection_group(&entry)?;
+        if let Some(existing) = self.state.orders.by_client(&command.client_order_id) {
+            return group
+                .legs
+                .iter()
+                .any(|leg| leg.role == leg_role && leg.order_id == existing.id)
+                .then(|| existing.clone())
+                .filter(|order| order.limit_price.or(order.stop_price) == Some(price))
+                .ok_or_else(|| "protective client identifier has conflicting semantics".into());
+        }
+        if group.legs.iter().any(|leg| leg.role == leg_role) {
+            return Err("the entry already has this protection".into());
+        }
+        let sequence = self.state.next_sequence;
+        let mut step = self
+            .entry_protection_step(&group, sequence)
+            .map_err(|reason| reason.to_string())?;
+        let (order, event) = self.prepare_inactive_leg(
+            &entry,
+            HeldLeg {
+                client_order_id: command.client_order_id.clone(),
+                order_type,
+                price: Some(price),
+                quantity: entry.quantity,
+                detail: "held until the entry fills".into(),
+            },
+            sequence,
+        )?;
+        self.add_held_protection_leg(&mut group, &entry, &order, leg_role, price)?;
+        step.groups.push(group);
+        step.inserted.push((order.clone(), event));
+        self.commit_order_step(step, Vec::new())?;
+        Ok(order)
+    }
+
+    fn add_held_protection_leg(
+        &self,
+        group: &mut OrderGroup,
+        entry: &Order,
+        order: &Order,
+        leg_role: LegRole,
+        price: FixedPoint,
+    ) -> Result<(), crate::OrderCommandError> {
+        let index = if leg_role == LegRole::StopLoss {
+            0
+        } else {
+            group.legs.len()
+        };
+        group.legs.insert(
+            index,
+            GroupLeg {
+                order_id: order.id.clone(),
+                role: leg_role,
+                offset_ticks: None,
+                allocation_percent: matches!(leg_role, LegRole::TakeProfit { .. }).then_some(100),
+            },
+        );
+        let instrument = self
+            .state
+            .instruments
+            .get(&entry.instrument_id)
+            .ok_or("trading instrument is not registered")?;
+        group.legs[index].offset_ticks =
+            Some(self.checked_owned_leg_move(group, index, entry, instrument, price)?);
+        group.revision = group
+            .revision
+            .checked_add(1)
+            .ok_or("order group revision overflowed")?;
+        group.validate().map_err(|error| {
+            crate::OrderCommandError::Other(format!("invalid order group: {error:?}"))
+        })
+    }
+
     /// Places a simulated bracket under group authority: the entry, its held legs and the
     /// pending group are one order step, so a failed commit leaves none of them behind.
     pub(super) fn place_owned_bracket(
@@ -605,8 +785,11 @@ impl TradingCore {
                 quantity_percent: leg.allocation_percent.unwrap_or(100),
             })
             .collect::<Vec<_>>();
-        let target_quantities =
-            allocated_target_quantities(opened, &targets, order_increment_units(instrument))?;
+        let target_quantities = if targets.is_empty() {
+            Vec::new()
+        } else {
+            allocated_target_quantities(opened, &targets, order_increment_units(instrument))?
+        };
         let mut activations = Vec::with_capacity(group.legs.len());
         let mut rounded_out = Vec::new();
         for leg in &group.legs {
@@ -636,7 +819,14 @@ impl TradingCore {
                 rounded_out.push(order);
                 continue;
             };
-            let price = shifted_price(entry_fill.price, offset, direction, tick_units)?;
+            let price = if group.template.is_none() {
+                order
+                    .limit_price
+                    .or(order.stop_price)
+                    .ok_or("attached exit price is missing")?
+            } else {
+                shifted_price(entry_fill.price, offset, direction, tick_units)?
+            };
             let repriced = Order {
                 limit_price: (order.order_type == OrderType::Limit).then_some(price),
                 stop_price: (order.order_type == OrderType::Stop).then_some(price),
@@ -994,6 +1184,9 @@ impl TradingCore {
         else {
             return Ok(None);
         };
+        if order.revision != command.expected_revision {
+            return Err("the pending exit changed before the edit was confirmed".to_string());
+        }
         let Some((group, leg_index)) = self.state.order_groups.values().find_map(|group| {
             (group.kind == GroupKind::Bracket && group.status == GroupStatus::Pending)
                 .then(|| {
@@ -1062,6 +1255,8 @@ impl TradingCore {
         step.groups.push(group.clone());
         self.commit_order_step(step, Vec::new())?;
         Ok(Some(PlannedLeg {
+            revision: moved.revision,
+            detachable: group.template.is_none(),
             bracket_id: group.group_id.clone(),
             entry_client_order_id: entry.client_order_id.clone(),
             account_id: entry.account_id.clone(),
@@ -1248,6 +1443,8 @@ impl TradingCore {
                     continue;
                 };
                 planned.push(PlannedLeg {
+                    revision: order.revision,
+                    detachable: group.template.is_none(),
                     bracket_id: group.group_id.clone(),
                     entry_client_order_id: entry.client_order_id.clone(),
                     account_id: order.account_id.clone(),
@@ -1314,7 +1511,7 @@ impl TradingCore {
             },
             entry_price: group.management.entry_price,
         };
-        bracket.validate()?;
+        bracket.validate_child_orders(group.template.is_none())?;
         Ok(bracket)
     }
 
@@ -1341,7 +1538,7 @@ impl TradingCore {
             .iter()
             .find(|leg| matches!(leg.role, LegRole::StopLoss))
             .and_then(|leg| leg.offset_ticks)
-            .unwrap_or(1);
+            .unwrap_or(0);
         let targets = group
             .legs
             .iter()

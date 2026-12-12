@@ -82,6 +82,10 @@ impl StreamRequirements {
     }
 }
 
+#[expect(
+    clippy::struct_field_names,
+    reason = "public identity fields preserve explicit *_id names for callers"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConsumerIdentity {
     pub client_id: ClientId,

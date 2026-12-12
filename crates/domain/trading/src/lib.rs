@@ -475,6 +475,10 @@ pub struct Order {
     pub account_id: TradingAccountId,
     pub instrument_id: InstrumentId,
     pub side: OrderSide,
+    #[expect(
+        clippy::struct_field_names,
+        reason = "Public Order field preserves the canonical order_type contract name"
+    )]
     pub order_type: OrderType,
     pub time_in_force: TimeInForce,
     pub quantity: FixedPoint,
@@ -506,6 +510,13 @@ impl Order {
     /// # Errors
     /// Returns an error for non-positive quantity/time or missing/extraneous prices.
     pub fn validate(&self) -> Result<(), TradingValidationError> {
+        self.validate_quantities()?;
+        self.validate_timestamps()?;
+        self.provenance.validate()?;
+        self.validate_prices()
+    }
+
+    fn validate_quantities(&self) -> Result<(), TradingValidationError> {
         if self.quantity.units() <= 0 {
             return Err(TradingValidationError::NonPositiveQuantity);
         }
@@ -521,10 +532,10 @@ impl Order {
                 if self.filled_quantity.units() == 0
                     || self.filled_quantity.units() == self.quantity.units() =>
             {
-                return Err(TradingValidationError::InvalidFilledQuantity);
+                Err(TradingValidationError::InvalidFilledQuantity)
             }
             OrderStatus::Filled if self.filled_quantity != self.quantity => {
-                return Err(TradingValidationError::InvalidFilledQuantity);
+                Err(TradingValidationError::InvalidFilledQuantity)
             }
             OrderStatus::Inactive
             | OrderStatus::Pending
@@ -532,10 +543,13 @@ impl Order {
             | OrderStatus::Rejected
                 if self.filled_quantity.units() != 0 =>
             {
-                return Err(TradingValidationError::InvalidFilledQuantity);
+                Err(TradingValidationError::InvalidFilledQuantity)
             }
-            _ => {}
+            _ => Ok(()),
         }
+    }
+
+    fn validate_timestamps(&self) -> Result<(), TradingValidationError> {
         if self.submitted_unix_nanos <= 0
             || self.accepted_unix_nanos <= 0
             || self.updated_unix_nanos <= 0
@@ -552,7 +566,10 @@ impl Order {
         {
             return Err(TradingValidationError::InvalidTimestamp);
         }
-        self.provenance.validate()?;
+        Ok(())
+    }
+
+    fn validate_prices(&self) -> Result<(), TradingValidationError> {
         if self.limit_price.is_some_and(|price| price.units() <= 0)
             || self.stop_price.is_some_and(|price| price.units() <= 0)
         {
@@ -1333,15 +1350,15 @@ mod tests {
     #[test]
     fn inactive_market_entry_children_can_wait_without_a_price() {
         let mut order = Order {
-            id: OrderId::try_new("held-stop").unwrap(),
-            client_order_id: ClientOrderId::try_new("held-stop-client").unwrap(),
-            account_id: TradingAccountId::try_new("sim").unwrap(),
-            instrument_id: InstrumentId::try_new("BTC-USDC").unwrap(),
+            id: OrderId::try_new("held-stop").expect("valid order id"),
+            client_order_id: ClientOrderId::try_new("held-stop-client").expect("valid client id"),
+            account_id: TradingAccountId::try_new("sim").expect("valid account id"),
+            instrument_id: InstrumentId::try_new("BTC-USDC").expect("valid instrument id"),
             side: OrderSide::Sell,
             order_type: OrderType::Stop,
             time_in_force: TimeInForce::GoodTillCancelled,
-            quantity: FixedPoint::try_new(2, 0).unwrap(),
-            filled_quantity: FixedPoint::try_new(0, 0).unwrap(),
+            quantity: FixedPoint::try_new(2, 0).expect("valid order quantity"),
+            filled_quantity: FixedPoint::try_new(0, 0).expect("valid zero filled quantity"),
             limit_price: None,
             stop_price: None,
             status: OrderStatus::Inactive,
@@ -1373,7 +1390,7 @@ mod tests {
         order.status = OrderStatus::Cancelled;
         order.terminal_unix_nanos = Some(2);
         assert!(order.validate().is_ok());
-        order.filled_quantity = FixedPoint::try_new(1, 0).unwrap();
+        order.filled_quantity = FixedPoint::try_new(1, 0).expect("valid partial filled quantity");
         assert_eq!(
             order.validate(),
             Err(TradingValidationError::InvalidOrderPrices)

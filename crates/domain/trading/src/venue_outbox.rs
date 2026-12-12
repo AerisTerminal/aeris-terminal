@@ -44,7 +44,7 @@ pub fn bounded_venue_requests(capacity: usize) -> (VenueRequestSender, VenueRequ
         capacity,
     });
     (
-        VenueRequestSender(shared.clone()),
+        VenueRequestSender(Arc::clone(&shared)),
         VenueRequestReceiver(shared),
     )
 }
@@ -56,7 +56,7 @@ impl Clone for VenueRequestSender {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .senders += 1;
-        Self(self.0.clone())
+        Self(Arc::clone(&self.0))
     }
 }
 

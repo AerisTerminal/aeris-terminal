@@ -186,75 +186,99 @@ fn run_uploader(
     http.set_cancellation(stop);
 
     // Wait briefly so app launch / market connects get priority, while staying interruptible.
-    let delay_deadline = Instant::now() + config.startup_delay;
-    while Instant::now() < delay_deadline {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let wait = delay_deadline
-            .saturating_duration_since(Instant::now())
-            .min(INCIDENT_POLL_INTERVAL);
-        thread::sleep(wait);
+    if !wait_for_startup_delay(config.startup_delay, stop) {
+        return;
     }
 
     ship_pending_crashes(config, &session_id, &http, stop);
 
-    let mut last_sent: BTreeMap<(String, &'static str), Instant> = BTreeMap::new();
-    let mut incidents_sent = 0usize;
-
+    let mut throttle = IncidentThrottle::default();
     loop {
         if stop.load(Ordering::Acquire) {
             return;
         }
         match incident_rx.recv_timeout(INCIDENT_POLL_INTERVAL) {
             Ok(incident) => {
-                if incidents_sent >= MAX_INCIDENTS_PER_SESSION {
-                    continue;
-                }
-                let key = (incident.provider.clone(), incident.kind.as_str());
-                let now = Instant::now();
-                if last_sent
-                    .get(&key)
-                    .is_some_and(|at| now.saturating_duration_since(*at) < config.incident_cooldown)
-                {
-                    continue;
-                }
-                // Flush the rotating log writer so lines preceding the incident are captured.
-                if !flush_diagnostics() {
-                    diagnostic!("Aeris diagnostics log could not flush before incident capture");
-                }
-                let log_tail = read_redacted_log_tail(&config.log_path, MAX_LOG_TAIL_BYTES);
-                let report_id = hash_id(&format!(
-                    "incident:{session_id}:{}:{}:{}",
-                    incident.provider,
-                    incident.kind.as_str(),
-                    incident.timestamp_unix_ms
-                ));
-                let payload = DiagnosticUploadPayload {
-                    schema_version: 1,
-                    kind: "feed_incident",
-                    report_id,
-                    timestamp_unix_ms: incident.timestamp_unix_ms,
-                    app_version: config.app_version.clone(),
-                    release_identity: config.release_identity.clone(),
-                    install_generation: config.install_generation,
-                    os: std::env::consts::OS,
-                    arch: std::env::consts::ARCH,
-                    session_id: session_id.clone(),
-                    provider: Some(incident.provider),
-                    incident_type: Some(incident.kind.as_str().to_string()),
-                    generation: Some(incident.generation),
-                    detail: Some(incident.detail),
-                    crash_report: None,
-                    log_tail,
-                };
-                if post_report(&http, config, &payload) {
-                    last_sent.insert(key, now);
-                    incidents_sent += 1;
-                }
+                throttle.try_ship(config, &session_id, &http, incident);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn wait_for_startup_delay(delay: Duration, stop: &AtomicBool) -> bool {
+    let delay_deadline = Instant::now() + delay;
+    while Instant::now() < delay_deadline {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let wait = delay_deadline
+            .saturating_duration_since(Instant::now())
+            .min(INCIDENT_POLL_INTERVAL);
+        thread::sleep(wait);
+    }
+    true
+}
+
+#[derive(Default)]
+struct IncidentThrottle {
+    last_sent: BTreeMap<(String, &'static str), Instant>,
+    incidents_sent: usize,
+}
+
+impl IncidentThrottle {
+    fn try_ship(
+        &mut self,
+        config: &DiagnosticsUploaderConfig,
+        session_id: &str,
+        http: &CancellableHttpClient,
+        incident: DiagnosticIncident,
+    ) {
+        if self.incidents_sent >= MAX_INCIDENTS_PER_SESSION {
+            return;
+        }
+        let key = (incident.provider.clone(), incident.kind.as_str());
+        let now = Instant::now();
+        if self
+            .last_sent
+            .get(&key)
+            .is_some_and(|at| now.saturating_duration_since(*at) < config.incident_cooldown)
+        {
+            return;
+        }
+        // Flush the rotating log writer so lines preceding the incident are captured.
+        if !flush_diagnostics() {
+            diagnostic!("Aeris diagnostics log could not flush before incident capture");
+        }
+        let log_tail = read_redacted_log_tail(&config.log_path, MAX_LOG_TAIL_BYTES);
+        let report_id = hash_id(&format!(
+            "incident:{session_id}:{}:{}:{}",
+            incident.provider,
+            incident.kind.as_str(),
+            incident.timestamp_unix_ms
+        ));
+        let payload = DiagnosticUploadPayload {
+            schema_version: 1,
+            kind: "feed_incident",
+            report_id,
+            timestamp_unix_ms: incident.timestamp_unix_ms,
+            app_version: config.app_version.clone(),
+            release_identity: config.release_identity.clone(),
+            install_generation: config.install_generation,
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            session_id: session_id.to_string(),
+            provider: Some(incident.provider),
+            incident_type: Some(incident.kind.as_str().to_string()),
+            generation: Some(incident.generation),
+            detail: Some(incident.detail),
+            crash_report: None,
+            log_tail,
+        };
+        if post_report(http, config, &payload) {
+            self.last_sent.insert(key, now);
+            self.incidents_sent += 1;
         }
     }
 }
@@ -436,9 +460,9 @@ mod tests {
         sync::Mutex,
     };
 
-    fn spawn_mock_server(
-        expected_requests: usize,
-    ) -> (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+    type MockServer = (String, Arc<Mutex<Vec<String>>>, JoinHandle<()>);
+
+    fn spawn_mock_server(expected_requests: usize) -> MockServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let addr = listener.local_addr().expect("local addr");
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -491,8 +515,22 @@ mod tests {
         (format!("http://{addr}/v1/reports"), received, handle)
     }
 
-    #[test]
-    fn uploader_ships_pending_crashes_once_and_debounces_runtime_incidents() {
+    fn wait_for_payloads(received: &Mutex<Vec<String>>, min_count: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if received
+                .lock()
+                .expect("received payloads mutex locks")
+                .len()
+                >= min_count
+            {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn setup_uploader_fixture() -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "aeris-diag-upload-{}-{}",
             std::process::id(),
@@ -510,30 +548,36 @@ mod tests {
             "timestamp_unix_ms=1700000000123\nmessage=panic at C:\\Users\\devraj\\src\\lib.rs\n",
         )
         .expect("write crash");
+        (dir, log_path)
+    }
+
+    #[test]
+    fn uploader_ships_pending_crashes_once_and_debounces_runtime_incidents() {
+        let (dir, log_path) = setup_uploader_fixture();
 
         let (endpoint, received, server) = spawn_mock_server(2);
         let config = DiagnosticsUploaderConfig {
             logs_directory: dir.clone(),
-            log_path: log_path.clone(),
+            log_path,
             app_version: "1.16.0".to_string(),
             release_identity: "rel-test".to_string(),
             install_generation: 1,
-            endpoint: endpoint.clone(),
+            endpoint,
             enabled: true,
             startup_delay: Duration::from_millis(10),
             incident_cooldown: Duration::from_secs(60),
         };
-        let guard = start_diagnostics_uploader(config.clone());
+        let guard = start_diagnostics_uploader(config);
 
         // Wait for crash upload to land, then fire two duplicate feed incidents (only 1 should ship).
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if !received.lock().unwrap().is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(received.lock().unwrap().len(), 1);
+        wait_for_payloads(&received, 1);
+        assert_eq!(
+            received
+                .lock()
+                .expect("received payloads mutex locks")
+                .len(),
+            1
+        );
 
         aeris_observability::report_incident(
             DiagnosticIncidentKind::FeedRecovering,
@@ -548,17 +592,11 @@ mod tests {
             "Duplicate within cooldown must be suppressed",
         );
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if received.lock().unwrap().len() >= 2 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait_for_payloads(&received, 2);
         drop(guard);
         let _ = server.join();
 
-        let payloads = received.lock().unwrap();
+        let payloads = received.lock().expect("received payloads mutex locks");
         assert_eq!(payloads.len(), 2);
         let crash_json: serde_json::Value = serde_json::from_str(&payloads[0]).expect("crash json");
         assert_eq!(crash_json["kind"], "crash");

@@ -288,7 +288,7 @@ mod tests {
     fn route() -> MarketRoute {
         MarketRoute {
             provider_id: "provider".into(),
-            instrument_id: InstrumentId::try_new("spot/BTC").unwrap(),
+            instrument_id: InstrumentId::try_new("spot/BTC").expect("valid test instrument id"),
             provider_symbol: "BTC".into(),
             display_symbol: "BTC".into(),
             venue_id: "venue".into(),
@@ -303,9 +303,9 @@ mod tests {
         let route = route();
         let mut quote = TradingQuote {
             instrument_id: route.instrument_id.clone(),
-            bid: FixedPoint::try_new(1234, 2).unwrap(),
-            ask: FixedPoint::try_new(1235, 2).unwrap(),
-            bid_size: Some(FixedPoint::try_new(10, 3).unwrap()),
+            bid: FixedPoint::try_new(1234, 2).expect("valid bid price"),
+            ask: FixedPoint::try_new(1235, 2).expect("valid ask price"),
+            bid_size: Some(FixedPoint::try_new(10, 3).expect("valid bid size")),
             ask_size: None,
             last: None,
             provider_id: route.provider_id.clone(),
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(quote.validate(&route), Ok(()));
         quote.bid = quote.ask;
         assert_eq!(quote.validate(&route), Err(MarketFeedError::InvalidSpread));
-        quote.bid = FixedPoint::try_new(1234, 3).unwrap();
+        quote.bid = FixedPoint::try_new(1234, 3).expect("valid mismatched-scale bid");
         assert_eq!(quote.validate(&route), Err(MarketFeedError::InvalidScale));
     }
 

@@ -66,40 +66,53 @@ fn compile_tokens() -> Result<(), String> {
     if resolve(&root, "radius-circle")? != "50%" {
         return Err("--radius-circle must be 50%".into());
     }
-    let mut output = String::new();
 
-    let stack = resolve(&root, "font-sans")?;
-    emit_string(&mut output, "FONT_STACK", &stack);
+    let mut output = String::new();
+    emit_typography(&mut output, &root)?;
+    emit_palette(&mut output, &root, &dark)?;
+    emit_layout_metrics(&mut output, &root, &dark)?;
+
+    let path = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is unavailable")?)
+        .join("platform_tokens.rs");
+    fs::write(path, output).map_err(|error| error.to_string())
+}
+
+fn emit_typography(output: &mut String, root: &Declarations) -> Result<(), String> {
+    let stack = resolve(root, "font-sans")?;
+    emit_string(output, "FONT_STACK", &stack);
+    emit_string(output, "FONT_FAMILY", primary_family(&stack, "font-sans")?);
+    let numeric_stack = resolve(root, "font-numeric")?;
+    emit_string(output, "NUMERIC_FONT_STACK", &numeric_stack);
     emit_string(
-        &mut output,
-        "FONT_FAMILY",
-        primary_family(&stack, "font-sans")?,
-    );
-    let numeric_stack = resolve(&root, "font-numeric")?;
-    emit_string(&mut output, "NUMERIC_FONT_STACK", &numeric_stack);
-    emit_string(
-        &mut output,
+        output,
         "NUMERIC_FONT_FAMILY",
         primary_family(&numeric_stack, "font-numeric")?,
     );
     emit_u16(
-        &mut output,
+        output,
         "FONT_WEIGHT_NORMAL",
-        &resolve(&root, "font-weight-normal")?,
+        &resolve(root, "font-weight-normal")?,
     )?;
     emit_u16(
-        &mut output,
+        output,
         "FONT_WEIGHT_EMPHASIS",
-        &resolve(&root, "font-weight-emphasis")?,
+        &resolve(root, "font-weight-emphasis")?,
     )?;
     emit_u16(
-        &mut output,
+        output,
         "FONT_WEIGHT_STRONG",
-        &resolve(&root, "font-weight-strong")?,
+        &resolve(root, "font-weight-strong")?,
     )?;
-    let feature = resolve(&root, "font-feature-tabular-numerals")?;
-    emit_string(&mut output, "TABULAR_FEATURE", feature.trim_matches('"'));
+    let feature = resolve(root, "font-feature-tabular-numerals")?;
+    emit_string(output, "TABULAR_FEATURE", feature.trim_matches('"'));
+    Ok(())
+}
 
+fn emit_palette(
+    output: &mut String,
+    root: &Declarations,
+    dark: &Declarations,
+) -> Result<(), String> {
     writeln!(
         output,
         "/// Number of color tokens `platform.css` declares.
@@ -107,25 +120,25 @@ pub const PLATFORM_COLOR_COUNT: usize = {};",
         COLORS.len()
     )
     .expect("writing generated tokens to a String cannot fail");
-    emit_colors(&mut output, "LIGHT_COLORS", &root)?;
-    emit_colors(&mut output, "DARK_COLORS", &dark)?;
-    emit_sources(&mut output, "LIGHT_COLOR_SOURCES", &root)?;
-    emit_sources(&mut output, "DARK_COLOR_SOURCES", &dark)?;
+    emit_colors(output, "LIGHT_COLORS", root)?;
+    emit_colors(output, "DARK_COLORS", dark)?;
+    emit_sources(output, "LIGHT_COLOR_SOURCES", root)?;
+    emit_sources(output, "DARK_COLOR_SOURCES", dark)
+}
+
+fn emit_layout_metrics(
+    output: &mut String,
+    root: &Declarations,
+    dark: &Declarations,
+) -> Result<(), String> {
     for (constant, token) in RADII {
-        emit_pixel_u16(&mut output, constant, &resolve(&root, token)?)?;
+        emit_pixel_u16(output, constant, &resolve(root, token)?)?;
     }
-    emit_pixel_u16(
-        &mut output,
-        "BORDER_WIDTH",
-        &resolve(&root, "border-width")?,
-    )?;
-    if resolve(&dark, "border-width")? != resolve(&root, "border-width")? {
+    emit_pixel_u16(output, "BORDER_WIDTH", &resolve(root, "border-width")?)?;
+    if resolve(dark, "border-width")? != resolve(root, "border-width")? {
         return Err("--border-width must be the same in light and dark".into());
     }
-
-    let path = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR is unavailable")?)
-        .join("platform_tokens.rs");
-    fs::write(path, output).map_err(|error| error.to_string())
+    Ok(())
 }
 
 /// Every color the stylesheet declares must be projected natively, and every

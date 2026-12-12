@@ -62,19 +62,7 @@ fn resolve_with(
     deadline: Instant,
     stop: Option<&AtomicBool>,
 ) -> Resolution {
-    let check = || {
-        if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
-            Err(io::Error::new(io::ErrorKind::Interrupted, "DNS cancelled"))
-        } else if Instant::now() >= deadline {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "DNS deadline expired",
-            ))
-        } else {
-            Ok(())
-        }
-    };
-    check()?;
+    check_dns_deadline(deadline, stop)?;
     let host = host
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -89,16 +77,39 @@ fn resolve_with(
         return Ok(vec![SocketAddr::new(address, port)]);
     }
     let (reply, receiver) = mpsc::sync_channel(1);
-    let mut request = Request {
+    let request = Request {
         host: host.into(),
         port,
         deadline,
         reply,
     };
+    enqueue_dns_request(resolver, request, deadline, stop)?;
+    wait_dns_reply(&receiver, deadline, stop)
+}
+
+fn check_dns_deadline(deadline: Instant, stop: Option<&AtomicBool>) -> io::Result<()> {
+    if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+        Err(io::Error::new(io::ErrorKind::Interrupted, "DNS cancelled"))
+    } else if Instant::now() >= deadline {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DNS deadline expired",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn enqueue_dns_request(
+    resolver: &mpsc::SyncSender<Request>,
+    mut request: Request,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> io::Result<()> {
     loop {
-        check()?;
+        check_dns_deadline(deadline, stop)?;
         match resolver.try_send(request) {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(mpsc::TrySendError::Full(returned)) => {
                 request = returned;
                 thread::sleep(
@@ -114,11 +125,18 @@ fn resolve_with(
             }
         }
     }
+}
+
+fn wait_dns_reply(
+    receiver: &mpsc::Receiver<Resolution>,
+    deadline: Instant,
+    stop: Option<&AtomicBool>,
+) -> Resolution {
     loop {
-        check()?;
+        check_dns_deadline(deadline, stop)?;
         match receiver.recv_timeout(POLL.min(deadline.saturating_duration_since(Instant::now()))) {
             Ok(result) => {
-                check()?;
+                check_dns_deadline(deadline, stop)?;
                 return result;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -145,7 +163,10 @@ mod tests {
             Instant::now() + Duration::from_millis(10),
             None,
         );
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            result.expect_err("stalled resolution times out").kind(),
+            io::ErrorKind::TimedOut
+        );
         let result = resolve_with(
             &sender,
             "example.invalid",
@@ -153,7 +174,12 @@ mod tests {
             Instant::now() + Duration::from_millis(10),
             None,
         );
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            result
+                .expect_err("subsequent stalled resolution times out")
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
         let stop = AtomicBool::new(true);
         let result = resolve_with(
             &sender,
@@ -162,6 +188,11 @@ mod tests {
             Instant::now() + Duration::from_secs(1),
             Some(&stop),
         );
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            result
+                .expect_err("cancelled resolution is interrupted")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 }

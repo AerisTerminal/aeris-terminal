@@ -87,8 +87,7 @@ pub(super) struct ReplayTouch {
 pub(super) struct ReplayTicketOrder {
     pub(super) side: aeris_trading::OrderSide,
     pub(super) quantity: aeris_desktop::trading::OrderQuantity,
-    pub(super) limit: bool,
-    pub(super) stage_on_cross: bool,
+    pub(super) limit_units: Option<i64>,
     /// The ticket's own stop and target from the entry, or from the close for a market order;
     /// a selected order template replaces it.
     pub(super) bracket: Option<super::order_ticket::TicketBracketDistances>,
@@ -181,6 +180,13 @@ impl WorkspaceSurface {
         if let Err(error) = result {
             diagnostic!("Bar replay trading could not follow the replay: {error}");
         }
+    }
+
+    /// Confirmation needs the newest revealed close even before the first order is sent.
+    pub(super) fn prepare_replay_ticket(&mut self, cx: &App) -> Result<(), &'static str> {
+        self.bar_replay_trading_session(cx)
+            .map(|_| ())
+            .map_err(|error| error.message())
     }
 
     /// The replay session, opened on the chart instrument's verified terms at the first order.
@@ -281,20 +287,24 @@ impl WorkspaceSurface {
             }
             ChartTradingIntentAction::CreateStopLoss
             | ChartTradingIntentAction::CreateTakeProfit => {
-                let position_id = replay_position_id(session);
-                if position_id.is_none() || intent.position_id != position_id {
-                    return Err(ChartIntentRejection::NotOnChart.into());
-                }
                 let role = if intent.action == ChartTradingIntentAction::CreateStopLoss {
                     ReplayOrderRole::StopLoss
                 } else {
                     ReplayOrderRole::TakeProfit
                 };
-                session.protect(role, price(intent.price)?)?;
+                if intent.order_id.is_some() {
+                    session.protect_entry(replay_order_id(intent)?, role, price(intent.price)?)?;
+                } else if intent.position_id.is_some()
+                    && intent.position_id == replay_position_id(session)
+                {
+                    session.protect(role, price(intent.price)?)?;
+                } else {
+                    return Err(ChartIntentRejection::NotOnChart.into());
+                }
                 Ok(tr!(panels::REPLAY_PROTECTION_PLACED))
             }
             ChartTradingIntentAction::ModifyOrder => {
-                session.modify(replay_order_id(intent)?, price(intent.price)?)?;
+                session.move_chart_order(replay_order_id(intent)?, price(intent.price)?)?;
                 Ok(tr!(panels::REPLAY_ORDER_MOVED))
             }
             ChartTradingIntentAction::CancelOrder => {
@@ -323,29 +333,25 @@ impl WorkspaceSurface {
         let order = ReplayTicketOrder {
             side,
             quantity,
-            limit: false,
-            stage_on_cross: false,
+            limit_units: None,
             bracket: None,
         };
-        self.place_bar_replay_ticket_order(order, |_| Ok(None), cx);
+        self.place_bar_replay_ticket_order(order, cx);
     }
 
-    /// An order on a replaying chart. `price` turns the newest revealed close into the entry
-    /// price in price units, or `None` for a market order.
+    /// The panel sends a market order and the chart supplies an explicit limit.
     pub(super) fn place_bar_replay_ticket_order(
         &mut self,
         order: ReplayTicketOrder,
-        price: impl FnOnce(ReplayTouch) -> Result<Option<i64>, &'static str>,
         cx: &mut Context<Self>,
     ) {
-        let result = self.apply_bar_replay_ticket_order(order, price, cx);
+        let result = self.apply_bar_replay_ticket_order(order, cx);
         self.record_bar_replay_result(result, cx);
     }
 
     fn apply_bar_replay_ticket_order(
         &mut self,
         order: ReplayTicketOrder,
-        price: impl FnOnce(ReplayTouch) -> Result<Option<i64>, &'static str>,
         cx: &App,
     ) -> Result<&'static str, ReplayTradingRefusal> {
         let choice = self.order_template_choice(cx);
@@ -360,19 +366,8 @@ impl WorkspaceSurface {
             .last_bar()
             .ok_or(BarReplayTradingError::NoBar)?
             .close;
-        let entry_units = price(ReplayTouch {
-            close_units: close.units(),
-            tick_units,
-        })
-        .map_err(ReplayTradingRefusal::Ticket)?;
-        let entry = match entry_units {
-            Some(units) if order.limit && order.stage_on_cross => {
-                ReplayEntry::LimitOnTouch(replay_price(Some(units), price_scale)?)
-            }
-            Some(units) if order.limit => {
-                ReplayEntry::Limit(replay_price(Some(units), price_scale)?)
-            }
-            Some(units) => ReplayEntry::At(replay_price(Some(units), price_scale)?),
+        let entry = match order.limit_units {
+            Some(units) => ReplayEntry::LimitOnTouch(replay_price(Some(units), price_scale)?),
             None => ReplayEntry::Market,
         };
         let reference = entry.reference_price(order.side, close).units();
@@ -482,7 +477,11 @@ impl WorkspaceSurface {
             net_quantity: position.map(|position| position.net_quantity),
             open_pnl: Some(session.unrealized_pnl()),
             realized_pnl: Some(session.realized_pnl()),
-            working_orders: session.orders().len(),
+            working_orders: session
+                .orders()
+                .iter()
+                .filter(|order| order.entry_id.is_none())
+                .count(),
             touch: session.last_bar().map(|bar| ReplayTouch {
                 close_units: bar.close.units(),
                 tick_units: tick_units(session.instrument()),
@@ -507,11 +506,16 @@ impl WorkspaceSurface {
         let Some(session) = self.bar_replay.trading.as_ref() else {
             return Some(ChartTradingSnapshot::default());
         };
-        let instrument = self
+        let mut instrument = self
             .product
             .as_ref()
             .and_then(|product| chart_instrument_metadata(product, session.currency()))
             .unwrap_or_default();
+        instrument.point_value = session
+            .instrument()
+            .contract
+            .point_value
+            .and_then(|value| chart_decimal(value.units(), value.scale()));
         let position_id = replay_position_id(session);
         let orders = session
             .orders()
@@ -622,9 +626,8 @@ fn replay_chart_order(
         price_scale: ChartTradingPriceScale::Right,
         side: chart_order_side(order.side),
         kind: match order.order_type {
-            ReplayOrderType::Limit => ChartOrderKind::Limit,
+            ReplayOrderType::Limit | ReplayOrderType::StagedLimit => ChartOrderKind::Limit,
             ReplayOrderType::Stop => ChartOrderKind::Stop,
-            ReplayOrderType::StagedLimit => ChartOrderKind::StopLimit,
         },
         role: match order.role {
             ReplayOrderRole::Entry => ChartOrderRole::Working,
@@ -633,7 +636,7 @@ fn replay_chart_order(
         },
         status: ChartOrderStatus::Working,
         price,
-        stop_price: (order.order_type != ReplayOrderType::Limit).then_some(price),
+        stop_price: (order.order_type == ReplayOrderType::Stop).then_some(price),
         trailing_trigger_price: None,
         break_even_trigger_price: None,
         quantity: chart_quantity(order.quantity)?,

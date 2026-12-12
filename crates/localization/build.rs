@@ -127,51 +127,96 @@ fn parse_catalog(path: &Path, categories: &[&str]) -> Result<Vec<Message>, Strin
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let (name, value) = line
-            .split_once('=')
-            .ok_or_else(|| format!("{location}: expected `key = text`"))?;
-        let (name, value) = (name.trim(), unescape(value.trim(), &location)?);
-        if value.is_empty() {
-            return Err(format!("{location}: `{name}` has no text"));
-        }
-        placeholders(&value, &location)?;
-        let (key, category) = match name.split_once('[') {
-            Some((key, rest)) => {
-                let category = rest
-                    .strip_suffix(']')
-                    .ok_or_else(|| format!("{location}: unterminated plural category"))?;
-                if !categories.contains(&category) {
-                    return Err(format!(
-                        "{location}: `{category}` is not one of this language's plural categories {categories:?}"
-                    ));
-                }
-                (key.trim(), Some(category))
-            }
-            None => (name, None),
-        };
-        if !is_identifier(key) {
-            return Err(format!("{location}: `{key}` is not a snake_case key"));
-        }
-        let existing = messages.iter_mut().find(|message| message.key == key);
-        match (existing, category) {
-            (None, None) => messages.push(Message {
-                key: key.to_string(),
-                forms: Forms::Simple(value),
-            }),
-            (None, Some(category)) => messages.push(Message {
-                key: key.to_string(),
-                forms: Forms::Plural(BTreeMap::from([(category.to_string(), value)])),
-            }),
-            (Some(message), Some(category)) => match &mut message.forms {
-                Forms::Plural(forms) if !forms.contains_key(category) => {
-                    forms.insert(category.to_string(), value);
-                }
-                _ => return Err(format!("{location}: `{name}` is defined twice")),
-            },
-            (Some(_), None) => return Err(format!("{location}: `{key}` is defined twice")),
-        }
+        let entry = parse_catalog_line(line, &location, categories)?;
+        insert_catalog_message(&mut messages, entry, &location)?;
     }
-    for message in &messages {
+    ensure_required_plural_categories(path, &messages, categories)?;
+    Ok(messages)
+}
+
+struct ParsedLine<'a> {
+    name: &'a str,
+    key: &'a str,
+    category: Option<&'a str>,
+    value: String,
+}
+
+fn parse_catalog_line<'a>(
+    line: &'a str,
+    location: &str,
+    categories: &[&str],
+) -> Result<ParsedLine<'a>, String> {
+    let (name, value) = line
+        .split_once('=')
+        .ok_or_else(|| format!("{location}: expected `key = text`"))?;
+    let (name, value) = (name.trim(), unescape(value.trim(), location)?);
+    if value.is_empty() {
+        return Err(format!("{location}: `{name}` has no text"));
+    }
+    placeholders(&value, location)?;
+    let (key, category) = split_key_and_category(name, location, categories)?;
+    if !is_identifier(key) {
+        return Err(format!("{location}: `{key}` is not a snake_case key"));
+    }
+    Ok(ParsedLine {
+        name,
+        key,
+        category,
+        value,
+    })
+}
+
+fn split_key_and_category<'a>(
+    name: &'a str,
+    location: &str,
+    categories: &[&str],
+) -> Result<(&'a str, Option<&'a str>), String> {
+    let Some((key, rest)) = name.split_once('[') else {
+        return Ok((name, None));
+    };
+    let category = rest
+        .strip_suffix(']')
+        .ok_or_else(|| format!("{location}: unterminated plural category"))?;
+    if !categories.contains(&category) {
+        return Err(format!(
+            "{location}: `{category}` is not one of this language's plural categories {categories:?}"
+        ));
+    }
+    Ok((key.trim(), Some(category)))
+}
+
+fn insert_catalog_message(
+    messages: &mut Vec<Message>,
+    entry: ParsedLine<'_>,
+    location: &str,
+) -> Result<(), String> {
+    let existing = messages.iter_mut().find(|message| message.key == entry.key);
+    match (existing, entry.category) {
+        (None, None) => messages.push(Message {
+            key: entry.key.to_string(),
+            forms: Forms::Simple(entry.value),
+        }),
+        (None, Some(category)) => messages.push(Message {
+            key: entry.key.to_string(),
+            forms: Forms::Plural(BTreeMap::from([(category.to_string(), entry.value)])),
+        }),
+        (Some(message), Some(category)) => match &mut message.forms {
+            Forms::Plural(forms) if !forms.contains_key(category) => {
+                forms.insert(category.to_string(), entry.value);
+            }
+            _ => return Err(format!("{location}: `{}` is defined twice", entry.name)),
+        },
+        (Some(_), None) => return Err(format!("{location}: `{}` is defined twice", entry.key)),
+    }
+    Ok(())
+}
+
+fn ensure_required_plural_categories(
+    path: &Path,
+    messages: &[Message],
+    categories: &[&str],
+) -> Result<(), String> {
+    for message in messages {
         if let Forms::Plural(forms) = &message.forms {
             let missing: Vec<_> = categories
                 .iter()
@@ -186,7 +231,7 @@ fn parse_catalog(path: &Path, categories: &[&str]) -> Result<Vec<Message>, Strin
             }
         }
     }
-    Ok(messages)
+    Ok(())
 }
 
 fn unescape(value: &str, location: &str) -> Result<String, String> {
@@ -316,74 +361,115 @@ fn doc_span(reference: &str) -> String {
     format!("`{}`", reference.replace('\n', " "))
 }
 
-fn generate(areas: &[Area]) -> Result<String, fmt::Error> {
-    let mut code = String::new();
-    let mut texts = String::new();
-    let mut plurals = String::new();
-    let (mut text_count, mut plural_count) = (0_usize, 0_usize);
-    for area in areas {
+#[derive(Default)]
+struct CatalogOutput {
+    code: String,
+    texts: String,
+    plurals: String,
+    text_count: usize,
+    plural_count: usize,
+}
+
+impl CatalogOutput {
+    fn emit_area(&mut self, area: &Area) -> Result<(), fmt::Error> {
         let name = &area.name;
         write!(
-            code,
+            self.code,
             "/// Text keys of the `{name}` catalog.\npub mod {name} {{\n"
         )?;
         for (index, english) in area.languages[0].iter().enumerate() {
             let constant = english.key.to_ascii_uppercase();
             match &english.forms {
-                Forms::Simple(reference) => {
-                    let doc = doc_span(reference);
-                    write!(
-                        code,
-                        "    #[doc = {doc:?}]\n    pub const {constant}: crate::Text = crate::Text({text_count});\n"
-                    )?;
-                    texts.push_str("    [");
-                    for language in &area.languages {
-                        if let Forms::Simple(text) = &language[index].forms {
-                            write!(texts, "{text:?}, ")?;
-                        }
-                    }
-                    texts.push_str("],\n");
-                    text_count += 1;
-                }
-                Forms::Plural(reference) => {
-                    let summary = reference
-                        .values()
-                        .map(|form| doc_span(form))
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    write!(
-                        code,
-                        "    #[doc = {summary:?}]\n    pub const {constant}: crate::PluralText = crate::PluralText({plural_count});\n"
-                    )?;
-                    plurals.push_str("    [");
-                    for (language, (_, required)) in area.languages.iter().zip(LANGUAGES) {
-                        if let Forms::Plural(forms) = &language[index].forms {
-                            // A category the language does not use falls back to its last
-                            // required form (`other` in English, `many` in Russian).
-                            let fallback = &forms[*required.last().unwrap_or(&"other")];
-                            plurals.push('[');
-                            for category in CATEGORIES {
-                                let form = forms.get(category).unwrap_or(fallback);
-                                write!(plurals, "{form:?}, ")?;
-                            }
-                            plurals.push_str("], ");
-                        }
-                    }
-                    plurals.push_str("],\n");
-                    plural_count += 1;
-                }
+                Forms::Simple(reference) => self.emit_simple(area, index, &constant, reference)?,
+                Forms::Plural(reference) => self.emit_plural(area, index, &constant, reference)?,
             }
         }
-        code.push_str("}\n");
+        self.code.push_str("}\n");
+        Ok(())
     }
-    let languages = LANGUAGES.len();
-    write!(
-        code,
-        "static TEXTS: [[&str; {languages}]; {text_count}] = [\n{texts}];\n"
-    )?;
-    write!(
-        code,
-        "static PLURALS: [[[&str; 4]; {languages}]; {plural_count}] = [\n{plurals}];\n"
-    )?;
-    Ok(code)
+
+    fn emit_simple(
+        &mut self,
+        area: &Area,
+        index: usize,
+        constant: &str,
+        reference: &str,
+    ) -> Result<(), fmt::Error> {
+        let doc = doc_span(reference);
+        let text_count = self.text_count;
+        write!(
+            self.code,
+            "    #[doc = {doc:?}]\n    pub const {constant}: crate::Text = crate::Text({text_count});\n"
+        )?;
+        self.texts.push_str("    [");
+        for language in &area.languages {
+            if let Forms::Simple(text) = &language[index].forms {
+                write!(self.texts, "{text:?}, ")?;
+            }
+        }
+        self.texts.push_str("],\n");
+        self.text_count += 1;
+        Ok(())
+    }
+
+    fn emit_plural(
+        &mut self,
+        area: &Area,
+        index: usize,
+        constant: &str,
+        reference: &BTreeMap<String, String>,
+    ) -> Result<(), fmt::Error> {
+        let summary = reference
+            .values()
+            .map(|form| doc_span(form))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let plural_count = self.plural_count;
+        write!(
+            self.code,
+            "    #[doc = {summary:?}]\n    pub const {constant}: crate::PluralText = crate::PluralText({plural_count});\n"
+        )?;
+        self.plurals.push_str("    [");
+        for (language, (_, required)) in area.languages.iter().zip(LANGUAGES) {
+            if let Forms::Plural(forms) = &language[index].forms {
+                // A category the language does not use falls back to its last
+                // required form (`other` in English, `many` in Russian).
+                let fallback = &forms[*required.last().unwrap_or(&"other")];
+                self.plurals.push('[');
+                for category in CATEGORIES {
+                    let form = forms.get(category).unwrap_or(fallback);
+                    write!(self.plurals, "{form:?}, ")?;
+                }
+                self.plurals.push_str("], ");
+            }
+        }
+        self.plurals.push_str("],\n");
+        self.plural_count += 1;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<String, fmt::Error> {
+        let languages = LANGUAGES.len();
+        let text_count = self.text_count;
+        let plural_count = self.plural_count;
+        write!(
+            self.code,
+            "static TEXTS: [[&str; {languages}]; {text_count}] = [\n{}];\n",
+            self.texts
+        )?;
+        write!(
+            self.code,
+            "static PLURALS: [[[&str; 4]; {languages}]; {plural_count}] = [\n{}];\n",
+            self.plurals
+        )?;
+        Ok(self.code)
+    }
+}
+
+fn generate(areas: &[Area]) -> Result<String, fmt::Error> {
+    let mut output = CatalogOutput::default();
+    for area in areas {
+        output.emit_area(area)?;
+    }
+    output.finish()
 }

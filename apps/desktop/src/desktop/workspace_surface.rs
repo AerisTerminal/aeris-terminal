@@ -1675,6 +1675,15 @@ impl WorkspaceSurface {
         cx: &mut Context<Self>,
     ) -> Option<bool> {
         let escape = event.keystroke.key.eq_ignore_ascii_case("escape");
+        if escape
+            && self
+                .alerts
+                .dialog()
+                .is_some_and(|dialog| dialog.cursor_menu.is_some())
+        {
+            self.close_price_alert_dialog(cx);
+            return Some(true);
+        }
         if self.trading_pnl.account_creator.is_some() {
             if escape {
                 self.trading_pnl.account_creator = None;

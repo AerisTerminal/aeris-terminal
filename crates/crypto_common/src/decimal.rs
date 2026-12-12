@@ -61,9 +61,20 @@ pub fn parse_aggregate_decimal_to_fixed(raw: &str, scale: u32) -> CryptoResult<i
     if fraction.len() <= scale_len {
         return parse_decimal_to_fixed(&text, scale).map_err(CryptoError::Decimal);
     }
+    round_aggregate_decimal(negative, whole, fraction, scale, scale_len)
+}
+
+fn round_aggregate_decimal(
+    negative: bool,
+    whole: &str,
+    fraction: &str,
+    scale: u32,
+    scale_len: usize,
+) -> CryptoResult<i64> {
     let retained = &fraction[..scale_len];
     let discarded = &fraction[scale_len..];
-    let mut truncated = String::with_capacity(text.len());
+    let extra_len = usize::from(negative) + usize::from(scale_len > 0);
+    let mut truncated = String::with_capacity(whole.len().max(1) + retained.len() + extra_len);
     if negative {
         truncated.push('-');
     }
@@ -239,23 +250,28 @@ mod tests {
     #[test]
     fn aggregate_decimal_rounds_half_away_from_zero() {
         assert_eq!(
-            parse_aggregate_decimal_to_fixed("1.234567895", 8).unwrap(),
+            parse_aggregate_decimal_to_fixed("1.234567895", 8)
+                .expect("positive decimal rounds away from zero"),
             123_456_790
         );
         assert_eq!(
-            parse_aggregate_decimal_to_fixed("-1.234567895", 8).unwrap(),
+            parse_aggregate_decimal_to_fixed("-1.234567895", 8)
+                .expect("negative decimal rounds away from zero"),
             -123_456_790
         );
-        assert_eq!(parse_aggregate_decimal_to_fixed("1e-7", 8).unwrap(), 10);
+        assert_eq!(
+            parse_aggregate_decimal_to_fixed("1e-7", 8).expect("scientific decimal parses"),
+            10
+        );
     }
 
     #[test]
     fn multiply_fixed_decimal_scales_contract_quantities_exactly() {
         // 15 contracts * 0.01 BTC/contract = 0.15 BTC at scale 8
-        let contracts = parse_decimal_to_fixed("15", 8).unwrap();
-        let ct_val = parse_decimal_to_fixed("0.01", 8).unwrap();
+        let contracts = parse_decimal_to_fixed("15", 8).expect("contracts decimal parses");
+        let ct_val = parse_decimal_to_fixed("0.01", 8).expect("contract value decimal parses");
         assert_eq!(
-            multiply_fixed_decimal(contracts, ct_val, 8).unwrap(),
+            multiply_fixed_decimal(contracts, ct_val, 8).expect("fixed multiplication succeeds"),
             15_000_000
         );
     }
@@ -284,9 +300,21 @@ mod tests {
 
         let json = r#"{"quoted":"64250.50","bare":0.125,"sci":"1.5e-5","neg":"-0.0025"}"#;
         let wire: Wire<'_> = serde_json::from_str(json).expect("valid wire json");
-        assert_eq!(wire.quoted.to_fixed(8).unwrap(), 6_425_050_000_000);
-        assert_eq!(wire.bare.to_fixed(8).unwrap(), 12_500_000);
-        assert_eq!(wire.sci.to_fixed(8).unwrap(), 1_500);
-        assert_eq!(wire.neg.to_fixed(8).unwrap(), -250_000);
+        assert_eq!(
+            wire.quoted.to_fixed(8).expect("quoted decimal parses"),
+            6_425_050_000_000
+        );
+        assert_eq!(
+            wire.bare.to_fixed(8).expect("bare decimal parses"),
+            12_500_000
+        );
+        assert_eq!(
+            wire.sci.to_fixed(8).expect("scientific decimal parses"),
+            1_500
+        );
+        assert_eq!(
+            wire.neg.to_fixed(8).expect("negative decimal parses"),
+            -250_000
+        );
     }
 }

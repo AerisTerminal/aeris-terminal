@@ -41,12 +41,15 @@ impl std::fmt::Display for BookError {
     }
 }
 
+type BookLevelEntry = (i64, Option<u32>);
+type BookLevelUndo = (i64, Option<BookLevelEntry>);
+
 /// Bounded local L2 order book maintaining sorted bids (best-first) and asks (best-first).
 #[derive(Clone, Debug)]
 pub struct LocalOrderBook {
     max_levels: usize,
-    bids: BTreeMap<Reverse<i64>, (i64, Option<u32>)>,
-    asks: BTreeMap<i64, (i64, Option<u32>)>,
+    bids: BTreeMap<Reverse<i64>, BookLevelEntry>,
+    asks: BTreeMap<i64, BookLevelEntry>,
     synced: bool,
 }
 
@@ -138,8 +141,8 @@ impl LocalOrderBook {
                 return Err(BookError::InvalidQuantity(level.quantity));
             }
         }
-        let mut undo_bids: Vec<(i64, Option<(i64, Option<u32>)>)> = Vec::with_capacity(bids.len());
-        let mut undo_asks: Vec<(i64, Option<(i64, Option<u32>)>)> = Vec::with_capacity(asks.len());
+        let mut undo_bids: Vec<BookLevelUndo> = Vec::with_capacity(bids.len());
+        let mut undo_asks: Vec<BookLevelUndo> = Vec::with_capacity(asks.len());
         for level in bids {
             let prev = if level.quantity == 0 {
                 self.bids.remove(&Reverse(level.price))
@@ -303,28 +306,53 @@ pub fn merge_books<'a>(
     let mut asks: BTreeMap<i64, i64> = BTreeMap::new();
 
     for book in books {
-        if !book.is_synced() {
-            continue;
-        }
-        for (price, qty, _) in book.bids_iter() {
-            let bucket = (price / tick_size) * tick_size;
-            if bucket > 0 {
-                let entry = bids.entry(Reverse(bucket)).or_insert(0);
-                *entry = entry.saturating_add(qty);
-            }
-        }
-        for (price, qty, _) in book.asks_iter() {
-            let bucket = price
-                .saturating_add(tick_size - 1)
-                .div_euclid(tick_size)
-                .saturating_mul(tick_size);
-            if bucket > 0 {
-                let entry = asks.entry(bucket).or_insert(0);
-                *entry = entry.saturating_add(qty);
-            }
+        if book.is_synced() {
+            accumulate_merged_book(book, tick_size, &mut bids, &mut asks);
         }
     }
+    uncross_merged_levels(&mut bids, &mut asks);
 
+    let snapshot = DepthSnapshot {
+        metadata,
+        bids: collect_depth_levels(
+            bids.into_iter()
+                .map(|(Reverse(price), quantity)| (price, quantity)),
+            cap,
+        ),
+        asks: collect_depth_levels(asks.into_iter(), cap),
+    };
+    snapshot
+        .validate(cap)
+        .map_err(|error| CryptoError::OrderBook(error.to_string()))?;
+    Ok(snapshot)
+}
+
+fn accumulate_merged_book(
+    book: &LocalOrderBook,
+    tick_size: i64,
+    bids: &mut BTreeMap<Reverse<i64>, i64>,
+    asks: &mut BTreeMap<i64, i64>,
+) {
+    for (price, qty, _) in book.bids_iter() {
+        let bucket = (price / tick_size) * tick_size;
+        if bucket > 0 {
+            let entry = bids.entry(Reverse(bucket)).or_insert(0);
+            *entry = entry.saturating_add(qty);
+        }
+    }
+    for (price, qty, _) in book.asks_iter() {
+        let bucket = price
+            .saturating_add(tick_size - 1)
+            .div_euclid(tick_size)
+            .saturating_mul(tick_size);
+        if bucket > 0 {
+            let entry = asks.entry(bucket).or_insert(0);
+            *entry = entry.saturating_add(qty);
+        }
+    }
+}
+
+fn uncross_merged_levels(bids: &mut BTreeMap<Reverse<i64>, i64>, asks: &mut BTreeMap<i64, i64>) {
     // Resolve momentary cross-venue quote overlap cleanly by trimming crossed edge levels.
     while let (Some((&Reverse(best_bid), _)), Some((&best_ask, _))) =
         (bids.first_key_value(), asks.first_key_value())
@@ -340,32 +368,17 @@ pub fn merge_books<'a>(
             asks.remove(&best_ask);
         }
     }
+}
 
-    let snapshot = DepthSnapshot {
-        metadata,
-        bids: bids
-            .into_iter()
-            .take(cap)
-            .map(|(Reverse(price), quantity)| DepthLevel {
-                price,
-                quantity,
-                order_count: None,
-            })
-            .collect(),
-        asks: asks
-            .into_iter()
-            .take(cap)
-            .map(|(price, quantity)| DepthLevel {
-                price,
-                quantity,
-                order_count: None,
-            })
-            .collect(),
-    };
-    snapshot
-        .validate(cap)
-        .map_err(|error| CryptoError::OrderBook(error.to_string()))?;
-    Ok(snapshot)
+fn collect_depth_levels(levels: impl Iterator<Item = (i64, i64)>, cap: usize) -> Vec<DepthLevel> {
+    levels
+        .take(cap)
+        .map(|(price, quantity)| DepthLevel {
+            price,
+            quantity,
+            order_count: None,
+        })
+        .collect()
 }
 
 fn trim_side<K: Ord, V>(side: &mut BTreeMap<K, V>, max_levels: usize) {
@@ -375,8 +388,8 @@ fn trim_side<K: Ord, V>(side: &mut BTreeMap<K, V>, max_levels: usize) {
 }
 
 fn check_uncrossed(
-    bids: &BTreeMap<Reverse<i64>, (i64, Option<u32>)>,
-    asks: &BTreeMap<i64, (i64, Option<u32>)>,
+    bids: &BTreeMap<Reverse<i64>, BookLevelEntry>,
+    asks: &BTreeMap<i64, BookLevelEntry>,
 ) -> Result<(), BookError> {
     if let (Some((&Reverse(best_bid), _)), Some((&best_ask, _))) =
         (bids.first_key_value(), asks.first_key_value())
@@ -441,7 +454,7 @@ mod tests {
                 },
             ],
         )
-        .unwrap();
+        .expect("snapshot should apply");
         assert_eq!(book.best_bid(), Some((100, 5)));
         assert_eq!(book.best_ask(), Some((101, 7)));
 
@@ -458,11 +471,13 @@ mod tests {
                 order_count: None,
             }],
         )
-        .unwrap();
+        .expect("delta should apply");
         assert_eq!(book.best_bid(), Some((99, 10)));
         assert_eq!(book.best_ask(), Some((101, 12)));
 
-        let snap = book.to_depth_snapshot(test_metadata(), 10).unwrap();
+        let snap = book
+            .to_depth_snapshot(test_metadata(), 10)
+            .expect("depth snapshot should validate");
         assert_eq!(snap.bids.len(), 1);
         assert_eq!(snap.asks.len(), 2);
     }
@@ -482,7 +497,7 @@ mod tests {
                 order_count: None,
             }],
         )
-        .unwrap();
+        .expect("initial snapshot should apply");
         let err = book
             .apply_delta(
                 &[BookLevelUpdate {
@@ -492,7 +507,7 @@ mod tests {
                 }],
                 &[],
             )
-            .unwrap_err();
+            .expect_err("crossed delta should fail");
         assert_eq!(
             err,
             BookError::Crossed {
@@ -518,7 +533,7 @@ mod tests {
                     order_count: None,
                 }],
             )
-            .unwrap();
+            .expect("binance snapshot should apply");
         let mut bybit = LocalOrderBook::new(10);
         bybit
             .apply_snapshot(
@@ -533,9 +548,10 @@ mod tests {
                     order_count: None,
                 }],
             )
-            .unwrap();
+            .expect("bybit snapshot should apply");
 
-        let merged = merge_books([&binance, &bybit], 10, 50, test_metadata()).unwrap();
+        let merged = merge_books([&binance, &bybit], 10, 50, test_metadata())
+            .expect("merged book should validate");
         // Both bids floor to 10_000 -> 30 + 15 = 45
         assert_eq!(merged.bids[0].price, 10_000);
         assert_eq!(merged.bids[0].quantity, 45);

@@ -205,6 +205,13 @@ impl TerminalApp {
     }
 
     fn wire_pane_notices(surface: &Entity<WorkspaceSurface>, cx: &mut Context<Self>) {
+        cx.subscribe(
+            surface,
+            |app, pane, request: &trading_hotkeys::ChartTradeRequest, cx| {
+                app.request_chart_trade(pane, request, cx);
+            },
+        )
+        .detach();
         cx.observe(surface, |app, pane, cx| {
             app.refresh_trading_pane_for_selection(&pane, cx);
         })

@@ -230,7 +230,9 @@ cancel_all_summary = すべての練習口座の未約定注文をすべて取�
 flatten_account_summary = {account} の未約定注文を取り消し、取引オーナーの現在の気配ですべてのポジションを決済します。
 kill_switch_summary = すべての練習口座をロックし、その未約定注文を取り消します。口座はロックを解除するまでロックされたままです。
 skip_confirmation = 今後は確認しない
-skip_confirmation_description = ワンクリック取引をオンにします：ショートカットと描画からの注文が即座に送信されます。オフにするにはコマンドパレットを使用します。
+skip_confirmation_description = 注文、変更、取消、ショートカットのワンクリック取引を有効にします。コマンドパレットで解除できます。
+chart_modify_order = 注文を変更
+chart_cancel_order = 注文を取り消す
 
 # デスクトップのアカウントセッション
 state_signed_out = サインアウト済み

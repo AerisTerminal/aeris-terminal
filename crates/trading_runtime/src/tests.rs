@@ -2972,6 +2972,232 @@ fn managed_bracket_activates_after_entry_and_oco_survives_restart() {
 }
 
 #[test]
+fn chart_limits_restage_on_every_move_and_restore_their_kind() {
+    for (side, resting, crossing) in [
+        (OrderSide::Buy, 9_900, 10_100),
+        (OrderSide::Sell, 10_100, 9_900),
+    ] {
+        let directory = TestDirectory::new("chart-limit-move");
+        let (service, clock, _feed) = quoted_fixture(
+            &directory,
+            &instrument(),
+            market_feed::route(),
+            9_975,
+            10_000,
+        );
+        service
+            .register_instrument(instrument())
+            .expect("instrument");
+        let mut entry = market_order("chart-limit", side, 1, 1_000);
+        entry.order_type = OrderType::RestingAt;
+        entry.limit_price = Some(price(crossing));
+        entry.stop_price = entry.limit_price;
+        entry.time_in_force = TimeInForce::GoodTillCancelled;
+        let mut order = service.place_order(entry, false).expect("staged order");
+        let id = order.id.clone();
+        assert_eq!(order.order_type, OrderType::StopLimit);
+        for level in [resting, crossing, resting, crossing] {
+            order = service
+                .move_chart_order(RevisionedModifyOrder {
+                    order: ModifyOrder {
+                        client_order_id: order.client_order_id.clone(),
+                        time_in_force: order.time_in_force,
+                        limit_price: Some(price(level)),
+                        stop_price: None,
+                        modified_unix_nanos: order.updated_unix_nanos + 1,
+                        provenance: order.provenance.clone(),
+                    },
+                    expected_revision: Some(order.revision),
+                })
+                .expect("move across market");
+            assert_eq!(order.id, id);
+            assert_eq!(order.status, OrderStatus::Working);
+            assert_eq!(
+                order.stop_price,
+                (level == crossing).then_some(price(level))
+            );
+            assert_eq!(service.snapshot().expect("snapshot").fills.len(), 0);
+        }
+        service.shutdown_after_owner_exit_for_test().expect("stop");
+        let (service, feed) =
+            reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
+        assert_eq!(
+            service.snapshot().expect("restored").orders[0].order_type,
+            OrderType::StopLimit
+        );
+        let initial_fills = deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000);
+        assert_eq!(initial_fills.len(), 0);
+        let bid = if side == OrderSide::Buy {
+            crossing - 25
+        } else {
+            crossing
+        };
+        let fills = deliver_quote(&service, &feed, &instrument(), 3, bid, bid + 25);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].price, price(crossing));
+        service.shutdown_after_owner_exit_for_test().expect("stop");
+    }
+}
+
+#[test]
+fn manual_pending_exits_can_be_removed_independently() {
+    let directory = TestDirectory::new("pending-exit-removal");
+    let (service, _clock, _feed) = quoted_fixture(
+        &directory,
+        &instrument(),
+        market_feed::route(),
+        9_975,
+        10_000,
+    );
+    service
+        .register_instrument(instrument())
+        .expect("instrument");
+    let mut entry = market_order("pending-sell", OrderSide::Sell, 1, 1_000);
+    entry.order_type = OrderType::Limit;
+    entry.limit_price = Some(price(10_100));
+    let parent = service.place_order(entry, false).expect("limit");
+    let mut legs = Vec::new();
+    for role in [ProtectionRole::StopLoss, ProtectionRole::TakeProfit] {
+        let mut order = market_order(role.as_str(), OrderSide::Buy, 2, 2_000);
+        match role {
+            ProtectionRole::StopLoss => {
+                order.order_type = OrderType::Stop;
+                order.stop_price = Some(price(10_200));
+            }
+            ProtectionRole::TakeProfit => {
+                order.order_type = OrderType::Limit;
+                order.limit_price = Some(price(9_900));
+            }
+        }
+        legs.push(
+            service
+                .place_protective_order(PlaceProtection {
+                    order,
+                    role,
+                    working_entry: Some((parent.client_order_id.clone(), parent.revision)),
+                })
+                .expect("attach"),
+        );
+    }
+    for (index, leg) in legs.into_iter().enumerate() {
+        service
+            .cancel_order_checked(RevisionedCancelOrder {
+                client_order_id: leg.client_order_id,
+                expected_revision: Some(leg.revision),
+            })
+            .expect("remove just one exit");
+        let state = service.snapshot().expect("snapshot");
+        assert_eq!(state.planned_legs.len(), 1 - index);
+        assert!(state.orders.contains(&parent));
+        assert_eq!(state.fills.len(), 0);
+    }
+    service.shutdown_after_owner_exit_for_test().expect("stop");
+}
+
+#[test]
+fn attach_target_then_stop_to_working_limit() {
+    let directory = TestDirectory::new("attach-limit-exits");
+    let (mut service, clock, mut feed) = quoted_fixture(
+        &directory,
+        &instrument(),
+        market_feed::route(),
+        9_975,
+        10_000,
+    );
+    service
+        .register_instrument(instrument())
+        .expect("instrument registers");
+    let mut entry = market_order("pending-limit", OrderSide::Buy, 1, 1_000);
+    entry.order_type = OrderType::Limit;
+    entry.limit_price = Some(price(9_900));
+    let parent = service.place_order(entry, false).expect("limit accepted");
+    for (role, level) in [
+        (ProtectionRole::TakeProfit, 10_100),
+        (ProtectionRole::StopLoss, 9_800),
+    ] {
+        let mut order = market_order(role.as_str(), OrderSide::Sell, 2, 2_000);
+        match role {
+            ProtectionRole::StopLoss => {
+                order.order_type = OrderType::Stop;
+                order.stop_price = Some(price(level));
+            }
+            ProtectionRole::TakeProfit => {
+                order.order_type = OrderType::Limit;
+                order.limit_price = Some(price(level));
+            }
+        }
+        let leg = service
+            .place_protective_order(PlaceProtection {
+                order,
+                role,
+                working_entry: Some((parent.client_order_id.clone(), parent.revision)),
+            })
+            .expect("attach exit before fill");
+        assert_eq!(leg.status, OrderStatus::Inactive);
+        assert_eq!(service.snapshot().expect("snapshot").fills.len(), 0);
+        if role == ProtectionRole::TakeProfit {
+            service
+                .shutdown_after_owner_exit_for_test()
+                .expect("save held target");
+            (service, feed) =
+                reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
+            assert_eq!(
+                deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000).len(),
+                0
+            );
+            let restored = service.snapshot().expect("reopened account");
+            assert!(
+                restored
+                    .orders
+                    .iter()
+                    .any(|order| order.id == leg.id && order.status == OrderStatus::Inactive)
+            );
+        }
+    }
+    check_attached_exits(&service, &feed);
+    service
+        .shutdown_after_owner_exit_for_test()
+        .expect("service stops");
+}
+
+fn check_attached_exits(
+    service: &TradingService,
+    feed: &crate::core::market::feed::MarketFeedInbox,
+) {
+    assert_eq!(
+        deliver_quote(service, feed, &instrument(), 3, 9_850, 9_875).len(),
+        1
+    );
+    assert_eq!(
+        service.snapshot().expect("snapshot").managed_brackets[0].status,
+        BracketViewStatus::Active
+    );
+    let armed = service.snapshot().expect("active exits");
+    assert!(
+        armed
+            .orders
+            .iter()
+            .any(|order| order.limit_price == Some(price(10_100))
+                && order.status == OrderStatus::Working)
+    );
+    assert!(armed.orders.iter().any(
+        |order| order.stop_price == Some(price(9_800)) && order.status == OrderStatus::Working
+    ));
+    assert_eq!(
+        deliver_quote(service, feed, &instrument(), 4, 10_100, 10_125).len(),
+        1
+    );
+    assert!(
+        service
+            .snapshot()
+            .expect("snapshot")
+            .orders
+            .iter()
+            .all(|order| !order.status.is_open())
+    );
+}
+
+#[test]
 fn stop_entry_bracket_rests_above_the_market_and_arms_at_its_entry() {
     let directory = TestDirectory::new("stop-entry-bracket");
     let (service, _clock, feed) = quoted_fixture(
@@ -3257,15 +3483,28 @@ fn a_pending_bracket_carries_its_held_legs_and_arms_them_where_they_were_moved()
         .expect("bracket accepted");
 
     let (stop_client, stop_order) = pending_held_stop(&service);
+    let expected_revision = service
+        .snapshot()
+        .expect("pending bracket")
+        .planned_legs
+        .iter()
+        .find(|leg| leg.client_order_id == stop_client)
+        .expect("held stop")
+        .revision;
     let move_stop = |units| {
         service.move_planned_leg(MovePlannedLeg {
             client_order_id: stop_client.clone(),
+            expected_revision,
             price: price(units),
         })
     };
     assert!(move_stop(10_150).is_err(), "a stop cannot cross its entry");
     assert!(move_stop(9_960).is_err(), "a stop stays on whole ticks");
     assert_eq!(move_stop(9_950).expect("stop moves").price, price(9_950));
+    assert!(
+        move_stop(9_925).is_err(),
+        "a stale drag cannot overwrite the accepted edit"
+    );
     let after_move = service.snapshot().expect("moved-leg snapshot");
     assert_leg_event(
         &after_move,
@@ -4059,6 +4298,7 @@ fn protective_orders_reduce_locked_positions_without_reopening_risk() {
     service
         .place_protective_order_caller_priced(PlaceProtection {
             order: protective,
+            working_entry: None,
             role: ProtectionRole::StopLoss,
         })
         .expect("reduce-only protection remains available");
@@ -4075,6 +4315,7 @@ fn protective_orders_reduce_locked_positions_without_reopening_risk() {
         service
             .place_protective_order_caller_priced(PlaceProtection {
                 order: oversized,
+                working_entry: None,
                 role: ProtectionRole::StopLoss,
             })
             .expect_err("oversized protection rejected")
@@ -4137,7 +4378,11 @@ fn position_protection_reports_the_stop_and_target_that_trigger_first() {
             }
         }
         service
-            .place_protective_order_caller_priced(PlaceProtection { order, role })
+            .place_protective_order_caller_priced(PlaceProtection {
+                order,
+                role,
+                working_entry: None,
+            })
             .expect("protection accepted");
     };
     protect("stop", 3, ProtectionRole::StopLoss, 9_800);
@@ -4198,7 +4443,11 @@ fn protected_long(
             order.limit_price = price;
         }
         service
-            .place_protective_order_caller_priced(PlaceProtection { order, role })
+            .place_protective_order_caller_priced(PlaceProtection {
+                order,
+                role,
+                working_entry: None,
+            })
             .expect("protection accepted");
     }
 }
@@ -7517,6 +7766,7 @@ fn cancelling_a_protective_stop_leaves_it_cancelled() {
     service
         .place_protective_order_caller_priced(PlaceProtection {
             order: stop,
+            working_entry: None,
             role: ProtectionRole::StopLoss,
         })
         .expect("protective stop");

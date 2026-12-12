@@ -243,7 +243,9 @@ cancel_all_summary = Cancelar todas las órdenes activas en todas las cuentas de
 flatten_account_summary = Cancelar las órdenes activas y cerrar todas las posiciones de {account} a las cotizaciones actuales del propietario de trading.
 kill_switch_summary = Bloquear todas las cuentas de práctica y cancelar sus órdenes activas. Las cuentas siguen bloqueadas hasta que las desbloquee.
 skip_confirmation = No volver a preguntar
-skip_confirmation_description = Activa el trading con un clic: los atajos y las órdenes de dibujo se envían al instante. Desactívelo desde la paleta de comandos.
+skip_confirmation_description = Activa la operativa con un clic para órdenes, cambios, cancelaciones y atajos. Desactívala en la paleta de comandos.
+chart_modify_order = Modificar orden
+chart_cancel_order = Cancelar orden
 
 # Sesión de cuenta de escritorio
 state_signed_out = Sesión cerrada

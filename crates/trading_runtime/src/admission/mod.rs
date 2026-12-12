@@ -206,25 +206,34 @@ pub(crate) fn resolve_resting_at(
     if price.units() <= 0 || command.stop_price.is_some_and(|trigger| trigger != price) {
         return Err(RejectReason::OffGrid);
     }
-    let touch = match command.side {
+    command.order_type = resting_kind(command.side, price, bid, ask, command.stop_price.is_some())?;
+    command.limit_price = (command.order_type != OrderType::Stop).then_some(price);
+    command.stop_price = (command.order_type != OrderType::Limit).then_some(price);
+    Ok(command)
+}
+
+pub(crate) fn resting_kind(
+    side: OrderSide,
+    price: FixedPoint,
+    bid: FixedPoint,
+    ask: FixedPoint,
+    limit_on_trigger: bool,
+) -> Result<OrderType, RejectReason> {
+    let touch = match side {
         OrderSide::Buy => ask,
         OrderSide::Sell => bid,
     }
     .exact_rescale(price.scale())
     .map_err(|_| RejectReason::ScaleMismatch)?;
-    let limit_on_trigger = command.stop_price.is_some();
-    let beyond = match command.side {
+    let beyond = match side {
         OrderSide::Buy => price.units() > touch.units(),
         OrderSide::Sell => price.units() < touch.units(),
-    } || (limit_on_trigger && price == touch);
-    command.order_type = match (beyond, limit_on_trigger) {
+    };
+    Ok(match (beyond, limit_on_trigger) {
         (true, true) => OrderType::StopLimit,
         (true, false) => OrderType::Stop,
         (false, _) => OrderType::Limit,
-    };
-    command.limit_price = (!beyond || limit_on_trigger).then_some(price);
-    command.stop_price = beyond.then_some(price);
-    Ok(command)
+    })
 }
 
 /// The owner touch for immediate execution of market orders and marketable limits.
@@ -923,6 +932,11 @@ impl TradingCore {
     ) -> Result<Order, String> {
         if self.route(&command.order.account_id)? != VenueRoute::Simulated {
             return Err("managed protective orders are unavailable for broker accounts".into());
+        }
+        if let Some((entry_id, revision)) = &command.working_entry {
+            return self
+                .attach_entry_protection(entry_id, *revision, &command.order, command.role)
+                .map_err(|error| error.to_string());
         }
         if let Some(existing) = self.state.orders.by_client(&command.order.client_order_id) {
             let existing = existing_client_order(existing, &command.order)

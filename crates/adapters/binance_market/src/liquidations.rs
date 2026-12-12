@@ -138,8 +138,8 @@ mod tests {
         let sell_raw: Box<serde_json::value::RawValue> = serde_json::from_str(
             r#"{"e":"forceOrder","E":1710000000000,"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","f":"IOC","q":"0.50","p":"60000.0","ap":"60100.0","X":"FILLED","l":"0.50","z":"0.50","T":1710000000123}}"#,
         )
-        .unwrap();
-        let (sym, evt) = decode_force_order(&sell_raw).unwrap();
+        .expect("parse sell fixture");
+        let (sym, evt) = decode_force_order(&sell_raw).expect("decode sell forceOrder");
         assert_eq!(sym, "BTCUSDT");
         assert!(evt.is_long, "SELL forceOrder closes a liquidated long");
         assert!((evt.contracts - 0.5).abs() < 1e-9);
@@ -148,8 +148,8 @@ mod tests {
         let buy_raw: Box<serde_json::value::RawValue> = serde_json::from_str(
             r#"{"e":"forceOrder","E":1710000005000,"o":{"s":"ETHUSDT","S":"BUY","o":"LIMIT","f":"IOC","q":"10.0","p":"3000.0","ap":"3010.0","X":"FILLED","l":"10.0","z":"10.0","T":1710000005000}}"#,
         )
-        .unwrap();
-        let (sym, evt) = decode_force_order(&buy_raw).unwrap();
+        .expect("parse buy fixture");
+        let (sym, evt) = decode_force_order(&buy_raw).expect("decode buy forceOrder");
         assert_eq!(sym, "ETHUSDT");
         assert!(!evt.is_long, "BUY forceOrder closes a liquidated short");
         assert!((evt.usd - 30_100.0).abs() < 1e-6);

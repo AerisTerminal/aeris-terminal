@@ -78,8 +78,10 @@ fn staged_limits_keep_the_chosen_price_on_both_sides() {
     let price = |units| FixedPoint::try_new(units, 2).expect("price");
     for (side, units, expected) in [
         (OrderSide::Buy, 9_975, OrderType::Limit),
+        (OrderSide::Buy, 10_025, OrderType::Limit),
         (OrderSide::Buy, 10_050, OrderType::StopLimit),
         (OrderSide::Sell, 10_050, OrderType::Limit),
+        (OrderSide::Sell, 10_000, OrderType::Limit),
         (OrderSide::Sell, 9_975, OrderType::StopLimit),
     ] {
         let mut request = crate::tests::market_order("staged-limit", side, 1, 1_000);

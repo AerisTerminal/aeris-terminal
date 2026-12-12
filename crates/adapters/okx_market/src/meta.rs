@@ -215,76 +215,83 @@ pub fn decode_instruments(
             env.code
         )));
     }
-    let mut out = Vec::new();
-    for item in env.data {
-        if item.state != "live" {
-            continue;
-        }
-        let (base_asset, quote_asset, ct_val_fixed) = match kind {
-            OkxMarketKind::Swap => {
-                if item.ct_type != "linear" || !matches!(item.settle_ccy.as_str(), "USDT" | "USDC")
-                {
-                    continue;
-                }
-                let ct_val = parse_decimal_to_fixed(&item.ct_val, NORMALIZED_QUANTITY_SCALE)
-                    .ok()
-                    .filter(|&v| v > 0)
-                    .unwrap_or(ONE_FIXED);
-                (
-                    item.ct_val_ccy.to_ascii_uppercase(),
-                    item.settle_ccy.to_ascii_uppercase(),
-                    ct_val,
-                )
-            }
-            OkxMarketKind::Spot => {
-                if !matches!(item.quote_ccy.as_str(), "USDT" | "USDC") {
-                    continue;
-                }
-                (
-                    item.base_ccy.to_ascii_uppercase(),
-                    item.quote_ccy.to_ascii_uppercase(),
-                    ONE_FIXED,
-                )
-            }
-        };
-        if base_asset.is_empty() || quote_asset.is_empty() {
-            continue;
-        }
-        let price_decimals = decimal_places_for_step(&item.tick_sz);
-        let quantity_decimals =
-            decimal_places_for_step(&item.lot_sz).max(if kind == OkxMarketKind::Swap {
-                decimal_places_for_step(&item.ct_val)
-            } else {
-                0
-            });
-        let tick_size_fixed = parse_decimal_to_fixed(&item.tick_sz, NORMALIZED_PRICE_SCALE)
-            .ok()
-            .filter(|&v| v > 0)
-            .unwrap_or(1);
-        let inst_id = item.inst_id.to_ascii_uppercase();
-        let display_symbol = match kind {
-            OkxMarketKind::Swap => format!("{base_asset}{quote_asset}.P"),
-            OkxMarketKind::Spot => format!("{base_asset}{quote_asset}"),
-        };
-        let provider_symbol = format!("{}:{inst_id}", kind.prefix());
-        let instrument_id = instrument_id_for(kind, &inst_id);
-        let volume_24h_quote = volumes.get(&inst_id).copied().unwrap_or(0);
-        out.push(OkxInstrument {
-            kind,
-            inst_id,
-            base_asset,
-            quote_asset,
-            display_symbol,
-            provider_symbol,
-            instrument_id,
-            price_decimals,
-            quantity_decimals,
-            tick_size_fixed,
-            ct_val_fixed,
-            volume_24h_quote,
-        });
+    Ok(env
+        .data
+        .iter()
+        .filter_map(|item| decode_instrument_item(item, kind, volumes))
+        .collect())
+}
+
+fn decode_instrument_item(
+    item: &WireInstrument,
+    kind: OkxMarketKind,
+    volumes: &BTreeMap<String, u64>,
+) -> Option<OkxInstrument> {
+    if item.state != "live" {
+        return None;
     }
-    Ok(out)
+    let (base_asset, quote_asset, ct_val_fixed) = match kind {
+        OkxMarketKind::Swap => {
+            if item.ct_type != "linear" || !matches!(item.settle_ccy.as_str(), "USDT" | "USDC") {
+                return None;
+            }
+            let ct_val = parse_decimal_to_fixed(&item.ct_val, NORMALIZED_QUANTITY_SCALE)
+                .ok()
+                .filter(|&v| v > 0)
+                .unwrap_or(ONE_FIXED);
+            (
+                item.ct_val_ccy.to_ascii_uppercase(),
+                item.settle_ccy.to_ascii_uppercase(),
+                ct_val,
+            )
+        }
+        OkxMarketKind::Spot => {
+            if !matches!(item.quote_ccy.as_str(), "USDT" | "USDC") {
+                return None;
+            }
+            (
+                item.base_ccy.to_ascii_uppercase(),
+                item.quote_ccy.to_ascii_uppercase(),
+                ONE_FIXED,
+            )
+        }
+    };
+    if base_asset.is_empty() || quote_asset.is_empty() {
+        return None;
+    }
+    let price_decimals = decimal_places_for_step(&item.tick_sz);
+    let quantity_decimals =
+        decimal_places_for_step(&item.lot_sz).max(if kind == OkxMarketKind::Swap {
+            decimal_places_for_step(&item.ct_val)
+        } else {
+            0
+        });
+    let tick_size_fixed = parse_decimal_to_fixed(&item.tick_sz, NORMALIZED_PRICE_SCALE)
+        .ok()
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+    let inst_id = item.inst_id.to_ascii_uppercase();
+    let display_symbol = match kind {
+        OkxMarketKind::Swap => format!("{base_asset}{quote_asset}.P"),
+        OkxMarketKind::Spot => format!("{base_asset}{quote_asset}"),
+    };
+    let provider_symbol = format!("{}:{inst_id}", kind.prefix());
+    let instrument_id = instrument_id_for(kind, &inst_id);
+    let volume_24h_quote = volumes.get(&inst_id).copied().unwrap_or(0);
+    Some(OkxInstrument {
+        kind,
+        inst_id,
+        base_asset,
+        quote_asset,
+        display_symbol,
+        provider_symbol,
+        instrument_id,
+        price_decimals,
+        quantity_decimals,
+        tick_size_fixed,
+        ct_val_fixed,
+        volume_24h_quote,
+    })
 }
 
 /// Decodes `/api/v5/market/tickers` into approximate 24h quote volume per `instId`.
@@ -305,8 +312,13 @@ pub fn decode_ticker_volumes(raw: &[u8], kind: OkxMarketKind) -> BTreeMap<String
             OkxMarketKind::Spot => vol_f,
         };
         if approx_usd.is_finite() && approx_usd >= 0.0 {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let whole = approx_usd as u64;
+            let whole = if approx_usd >= 1.0 {
+                format!("{:.0}", approx_usd.trunc())
+                    .parse::<u64>()
+                    .unwrap_or(u64::MAX)
+            } else {
+                0
+            };
             map.insert(ticker.inst_id.to_ascii_uppercase(), whole);
         }
     }

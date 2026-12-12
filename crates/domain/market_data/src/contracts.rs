@@ -41,6 +41,10 @@ impl EventMetadata {
 }
 
 /// Provider and local timestamps retained without conflating their meanings.
+#[expect(
+    clippy::struct_field_names,
+    reason = "Public timestamp fields carry the explicit unix_nanos unit to prevent clock-unit confusion"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QualifiedTimestamp {
     /// Exchange matching-engine time, present only when the provider reports

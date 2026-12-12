@@ -6758,11 +6758,9 @@ fn bar_replay_playback_steps_reach_the_host_from_the_frame_tick(cx: &mut gpui::T
 #[test]
 fn study_point_colors_markers_and_bar_colors_project_to_engine() {
     let mut chart = AerisChartView::new();
-    let timestamps = [
-        60_i64 * 1_000_000_000,
-        120_i64 * 1_000_000_000,
-        180_i64 * 1_000_000_000,
-    ];
+    // External samples outside the primary series are discarded before coloring.
+    let bars = chart.engine.series_data(0);
+    let timestamps = [0, 1, 2].map(|i| bars[i].time.saturating_mul(1_000_000_000));
     let values = [Some(10.0), Some(20.0), Some(30.0)];
     let descriptor = ChartStudyOutputDescriptor {
         title: "Signal Dots",
@@ -6796,10 +6794,7 @@ fn study_point_colors_markers_and_bar_colors_project_to_engine() {
     assert!(chart.set_study_output_point_colors(77, 0, Some(vec![0, 0x22C5_5EFF, 0xEF44_44FF])));
     assert!(chart.set_study_output_point_colors(77, 0, None));
 
-    let first_bar_ns = chart.engine.series_data(0)[0]
-        .time
-        .saturating_mul(1_000_000_000);
-    assert!(chart.set_study_bar_colors(&[(first_bar_ns, 0x22C5_5EFF)]));
+    assert!(chart.set_study_bar_colors(&[(timestamps[0], 0x22C5_5EFF)]));
     assert!(chart.set_study_bar_colors(&[]));
 }
 

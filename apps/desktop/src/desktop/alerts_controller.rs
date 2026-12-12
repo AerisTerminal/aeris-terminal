@@ -17,6 +17,7 @@ const PENDING_ANNOUNCEMENTS: usize = 8;
 
 #[derive(Clone)]
 pub(super) struct PriceAlertDialogState {
+    pub(super) cursor_menu: Option<(gpui::Point<gpui::Pixels>, Option<aeris_trading::OrderSide>)>,
     pub(super) request: ChartAlertCreateRequest,
     pub(super) instrument: InstallProviderInstrument,
     pub(super) condition: PriceAlertCondition,

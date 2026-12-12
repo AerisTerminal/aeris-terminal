@@ -96,6 +96,13 @@ pub fn fetch_linear_open_interest(
         cursor = next_cursor;
     }
 
+    Ok(aggregate_open_interest_buckets(raw_samples, period))
+}
+
+fn aggregate_open_interest_buckets(
+    mut raw_samples: Vec<OpenInterestSample>,
+    period: BarPeriod,
+) -> Vec<OpenInterestSample> {
     // Sort oldest-first so folding each bar bucket leaves the latest sub-bar sample as close
     // while tracking genuine intra-bar high/low wicks.
     raw_samples.sort_by_key(|sample| sample.timestamp_unix_nanos);
@@ -127,8 +134,7 @@ pub fn fetch_linear_open_interest(
                 notional_usd: None,
             });
     }
-
-    Ok(by_bucket.into_values().collect())
+    by_bucket.into_values().collect()
 }
 
 fn bybit_oi_interval(period: BarPeriod) -> &'static str {

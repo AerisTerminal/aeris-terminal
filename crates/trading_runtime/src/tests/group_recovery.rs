@@ -314,6 +314,7 @@ fn start_migrated_protection(
     service
         .place_protective_order_caller_priced(PlaceProtection {
             order: protective,
+            working_entry: None,
             role: ProtectionRole::StopLoss,
         })
         .expect("protective stop placed");

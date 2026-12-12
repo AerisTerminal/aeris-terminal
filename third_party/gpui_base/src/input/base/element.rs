@@ -16,7 +16,11 @@ use std::{ops::Range, rc::Rc};
 
 use crate::{
     Scrollbar,
-    input::{RopeExt as _, blink_cursor::CURSOR_WIDTH, display_map::LineLayout},
+    input::{
+        RopeExt as _,
+        blink_cursor::CURSOR_WIDTH,
+        display_map::{LineLayout, LinePaintOptions},
+    },
 };
 
 use super::{
@@ -831,13 +835,16 @@ impl<M: InputModeKind> TextElement<M> {
 
     fn layout_lines(
         state: &InputBaseState<M>,
-        display_text: &Rope,
         last_layout: &LastLayout,
-        font_size: Pixels,
-        runs: &[TextRun],
-        whitespace_indicators: Option<WhitespaceIndicators>,
+        input: LineShapingInput<'_>,
         window: &mut Window,
     ) -> Vec<LineLayout> {
+        let LineShapingInput {
+            display_text,
+            font_size,
+            runs,
+            whitespace_indicators,
+        } = input;
         let is_single_line = state.is_single_line();
 
         if is_single_line {
@@ -935,6 +942,13 @@ impl<M: InputModeKind> TextElement<M> {
 
         lines
     }
+}
+
+struct LineShapingInput<'a> {
+    display_text: &'a Rope,
+    font_size: Pixels,
+    runs: &'a [TextRun],
+    whitespace_indicators: Option<WhitespaceIndicators>,
 }
 
 pub(super) struct PrepaintState {
@@ -1196,11 +1210,13 @@ impl<M: InputModeKind> Element for TextElement<M> {
 
         let lines = Self::layout_lines(
             state,
-            display_text,
             &last_layout,
-            text_size,
-            &runs,
-            whitespace_indicators,
+            LineShapingInput {
+                display_text,
+                font_size: text_size,
+                runs: &runs,
+                whitespace_indicators,
+            },
             window,
         );
 
@@ -1461,17 +1477,15 @@ impl<M: InputModeKind> Element for TextElement<M> {
                     window.paint_path(path, editor_style.selection);
                 }
 
+                let paint_options = LinePaintOptions {
+                    line_height,
+                    text_align,
+                    align_width: Some(prepaint.last_layout.content_width),
+                };
                 let mut offset_y = prepaint.last_layout.visible_top;
                 for line in prepaint.last_layout.lines.iter() {
                     let p = point(origin.x + scroll_offset, origin.y + offset_y);
-                    line.paint(
-                        p,
-                        line_height,
-                        text_align,
-                        Some(prepaint.last_layout.content_width),
-                        window,
-                        cx,
-                    );
+                    line.paint(p, paint_options, window, cx);
                     offset_y += line.size(line_height).height;
                 }
 

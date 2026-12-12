@@ -33,7 +33,7 @@ const LOGIND_MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
 #[cfg(target_os = "linux")]
 const PREPARE_FOR_SLEEP_SIGNAL: &str = "PrepareForSleep";
 #[cfg(target_os = "linux")]
-const MAX_QUEUED_POWER_EVENTS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
+const MAX_QUEUED_POWER_EVENTS: NonZeroUsize = NonZeroUsize::MIN.saturating_add(15);
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 struct PowerEventPublisher {

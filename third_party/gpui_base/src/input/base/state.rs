@@ -292,6 +292,15 @@ type ContextMenuHandler =
 pub type SyntaxHighlighter =
     std::sync::Arc<dyn Fn(&str, &gpui::TextRun) -> Vec<gpui::TextRun> + Send + Sync>;
 
+struct HistoryEdit<'a> {
+    text: &'a Rope,
+    range: &'a Range<usize>,
+    new_text: &'a str,
+    requested_intent: Option<EditIntent>,
+    selection_before: Selection,
+    selection_after: Option<Selection>,
+}
+
 pub struct InputBaseState<M: InputModeKind> {
     pub(super) focus_handle: FocusHandle,
     pub(super) mode: LayoutMode,
@@ -1741,18 +1750,19 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
     }
 
-    fn push_history(
-        &mut self,
-        text: &Rope,
-        range: &Range<usize>,
-        new_text: &str,
-        requested_intent: Option<EditIntent>,
-        selection_before: Selection,
-        selection_after: Option<Selection>,
-    ) {
+    fn push_history(&mut self, edit: HistoryEdit<'_>) {
         if self.undo_manager.is_ignoring() {
             return;
         }
+
+        let HistoryEdit {
+            text,
+            range,
+            new_text,
+            requested_intent,
+            selection_before,
+            selection_after,
+        } = edit;
 
         let range =
             text.clip_offset(range.start, Bias::Left)..text.clip_offset(range.end, Bias::Right);
@@ -2547,23 +2557,24 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             // A segment-based history entry no longer matches the masked
             // document, record a whole-document change instead, so that
             // undo/redo can restore the text exactly.
-            self.push_history(
-                &old_text,
-                &(0..old_text.len()),
-                &self.text.to_string(),
-                Some(EditIntent::Atomic),
+            let masked_text = self.text.to_string();
+            self.push_history(HistoryEdit {
+                text: &old_text,
+                range: &(0..old_text.len()),
+                new_text: &masked_text,
+                requested_intent: Some(EditIntent::Atomic),
                 selection_before,
-                Some(Selection::new(new_offset, new_offset)),
-            );
+                selection_after: Some(Selection::new(new_offset, new_offset)),
+            });
         } else {
-            self.push_history(
-                &old_text,
-                &range,
+            self.push_history(HistoryEdit {
+                text: &old_text,
+                range: &range,
                 new_text,
                 requested_intent,
                 selection_before,
-                None,
-            );
+                selection_after: None,
+            });
         }
         // A commit ends the IME composition: macOS delivers `insertText:` for
         // the confirmed candidate without a following `unmarkText`, so close
@@ -2658,14 +2669,14 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
         if self.is_multi_line() {
             self.mode.update_auto_grow(&self.display_map);
         }
-        self.push_history(
-            &old_text,
-            &range,
+        self.push_history(HistoryEdit {
+            text: &old_text,
+            range: &range,
             new_text,
             requested_intent,
             selection_before,
-            Some(self.selected_range),
-        );
+            selection_after: Some(self.selected_range),
+        });
         if new_text.is_empty() {
             self.undo_manager.commit_transaction();
         }

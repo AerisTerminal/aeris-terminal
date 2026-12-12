@@ -1944,7 +1944,7 @@ mod timeframe_input {
         assert!(cx.read(|cx| terminal.read(cx).window.chart_fullscreen()));
         cx.update(|_, cx| {
             surface.update(cx, |surface, cx| {
-                surface.open_price_alert_dialog(
+                surface.open_cursor_price_menu(
                     ChartAlertCreateRequest {
                         sequence: 1,
                         pane_index: 0,
@@ -1953,6 +1953,7 @@ mod timeframe_input {
                         condition: ChartAlertCondition::Crossing,
                         frequency: ChartAlertFrequency::OnlyOnce,
                     },
+                    gpui::point(px(200.0), px(180.0)),
                     cx,
                 );
                 cx.notify();
@@ -1960,10 +1961,107 @@ mod timeframe_input {
         });
         cx.run_until_parked();
         assert!(cx.read(|cx| surface.read(cx).alerts.dialog().is_some()));
+        let menu = cx
+            .debug_bounds("cursor_price_panel")
+            .expect("cursor price menu");
+        cx.simulate_click(
+            gpui::point(menu.center().x, menu.bottom() - px(16.0)),
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
         assert!(
             cx.debug_bounds("price_alert_dialog").is_some(),
             "chart-only fullscreen draws the open alert dialog"
         );
+    }
+
+    fn open_buy_limit_menu(surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext) {
+        publish_snapshot(surface, cx);
+        cx.update(|window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.set_order_quantity(
+                    aeris_desktop::trading::OrderQuantity::whole(1000).expect("valid quantity"),
+                    window,
+                    cx,
+                );
+                surface.open_cursor_price_menu(
+                    ChartAlertCreateRequest {
+                        sequence: 1,
+                        pane_index: 0,
+                        price_scale: ChartAlertPriceScale::Right,
+                        price: 100.0,
+                        condition: ChartAlertCondition::Crossing,
+                        frequency: ChartAlertFrequency::OnlyOnce,
+                    },
+                    gpui::point(px(200.0), px(180.0)),
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn cursor_buy_limit_quantity_selects_the_clicked_price(cx: &mut TestAppContext) {
+        let (terminal, cx) = terminal_harness(cx);
+        let surface = cx.read(|cx| terminal.read(cx).active_surface());
+        open_buy_limit_menu(&surface, cx);
+        let menu = cx
+            .debug_bounds("cursor_price_panel")
+            .expect("price actions");
+        for (offset, expected) in [(48.0, Some(aeris_trading::OrderSide::Sell)), (80.0, None)] {
+            cx.simulate_mouse_move(
+                gpui::point(menu.center().x, menu.top() + px(offset)),
+                None,
+                gpui::Modifiers::none(),
+            );
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read(|cx| surface
+                    .read(cx)
+                    .alerts
+                    .dialog()
+                    .expect("cursor dialog open")
+                    .cursor_menu
+                    .expect("cursor menu open")
+                    .1),
+                expected
+            );
+        }
+        cx.simulate_mouse_move(
+            gpui::point(menu.center().x, menu.top() + px(16.0)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        assert!(cx.read(|cx| {
+            surface.read(cx).alerts.dialog().is_some_and(|dialog| {
+                matches!(
+                    dialog.cursor_menu,
+                    Some((_, Some(aeris_trading::OrderSide::Buy)))
+                )
+            })
+        }));
+        let quantities = cx
+            .debug_bounds("cursor_quantity_panel")
+            .expect("quantity menu");
+        assert!(quantities.left() >= menu.right() || quantities.right() <= menu.left());
+        assert_eq!(cx.debug_bounds("cursor_price_panel"), Some(menu));
+        cx.simulate_click(
+            gpui::point(quantities.center().x, quantities.top() + px(16.0)),
+            gpui::Modifiers::none(),
+        );
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let pane = surface.read(cx);
+            assert!(pane.alerts.dialog().is_none());
+            assert_eq!(pane.trading_pnl.order_entry.quantity.to_string(), "1000");
+            let order = pane
+                .ticket_limit_draft_order()
+                .expect("limit prepared for confirmation");
+            assert_eq!((order.side, order.price), (ChartOrderSide::Buy, 100.0));
+        });
     }
 
     #[gpui::test]
@@ -2307,6 +2405,126 @@ mod timeframe_input {
             assert_eq!(chrome.overlay(), Some(ChromeOverlay::Timeframe));
             assert_eq!(chrome.timeframe_flyout(), Some(TimeframeMenuGroup::Minutes));
         });
+    }
+
+    #[gpui::test]
+    fn chart_limit_confirmation_stages_once_and_exit_drag_waits_for_enter(cx: &mut TestAppContext) {
+        let (owner, root, account, _, instrument, _, _clock) =
+            trading_store::real_owner_fill_fixture_for_with_clock("hyperliquid");
+        let subscription = owner.subscribe().expect("subscribe to trading owner");
+        let mut product = aeris_desktop::test_support::fixture_public_crypto();
+        product.instrument_id = instrument.as_str().to_string();
+        product.quantity_scale = 0;
+        product.price_scale = 2;
+        product.price_increment = Some(1);
+        let (terminal, cx) = terminal_harness_with_product(
+            cx,
+            DesktopLifecycle::new_for_test_with_trading(owner.clone()),
+            None,
+            product,
+        );
+        let surface = cx.read(|cx| terminal.read(cx).active_surface());
+        publish_snapshot(&surface, cx);
+        adopt_trading_until(&terminal, &subscription, |set| set.accounts.len() == 2, cx);
+        let request = |cx: &mut VisualTestContext| {
+            update_terminal(&terminal, cx, |terminal, window, cx| {
+                let limit = surface.update(cx, |pane, cx| {
+                    pane.select_trading_account(account.clone(), cx);
+                    pane.prepare_cursor_limit(aeris_trading::OrderSide::Buy, 184.0, cx)
+                        .expect("valid limit")
+                });
+                terminal.request_ticket_order(
+                    surface.clone(),
+                    aeris_trading::OrderSide::Buy,
+                    Some(limit),
+                    window,
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            assert!(cx.read(|cx| terminal.read(cx).keyboard_trading.confirming()));
+        };
+        request(cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.read(|cx| surface.read(cx).current_chart_limit().is_none()));
+        assert_eq!(owner.snapshot().expect("cancelled draft").orders.len(), 0);
+        request(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let state = owner.snapshot().expect("staged limit");
+        assert_eq!(state.orders.len(), 1);
+        assert_eq!(state.fills.len(), 0);
+        let id = state.orders[0].client_order_id.clone();
+        adopt_trading_until(
+            &terminal,
+            &subscription,
+            |set| set.orders.iter().any(|o| o.client_order_id == id),
+            cx,
+        );
+        surface.update(cx, WorkspaceSurface::sync_chart_limit_draft);
+        check_exit_confirmation(&terminal, &surface, &owner, id.as_str(), cx);
+        owner
+            .shutdown(aeris_desktop::test_support::TRADING_OWNER_TEST_SHUTDOWN)
+            .expect("stop owner");
+        std::fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    fn check_exit_confirmation(
+        terminal: &Entity<TerminalApp>,
+        surface: &Entity<WorkspaceSurface>,
+        owner: &aeris_trading_runtime::TradingService,
+        id: &str,
+        cx: &mut VisualTestContext,
+    ) {
+        cx.run_until_parked();
+        let chart = cx.read(|cx| surface.read(cx).chart.clone().expect("active chart"));
+        let events = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&events);
+        terminal.update(cx, |_, cx| {
+            cx.subscribe(
+                surface,
+                move |_, _, _: &trading_hotkeys::ChartTradeRequest, _| seen.set(seen.get() + 1),
+            )
+            .detach();
+        });
+        for key in ["escape", "enter"] {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            cx.update(Window::simulate_next_frame);
+            cx.run_until_parked();
+            let hit = cx
+                .read(|cx| chart.read(cx).diagnostic_take_profit_hit_point(id, 184.0))
+                .expect("entry TP handle");
+            let end = gpui::point(hit.x, hit.y - px(24.0));
+            let button = gpui::MouseButton::Left;
+            let modifiers = gpui::Modifiers::none();
+            cx.simulate_mouse_move(hit, None, modifiers);
+            cx.simulate_mouse_down(hit, button, modifiers);
+            cx.simulate_mouse_move(end, Some(button), modifiers);
+            cx.simulate_mouse_up(end, button, modifiers);
+            cx.run_until_parked();
+            assert!(
+                cx.read(|cx| terminal.read(cx).keyboard_trading.confirming()),
+                "exit edit requires confirmation ({key}, pointer {hit:?}, requests {}, owner legs {})",
+                events.get(),
+                owner.snapshot().expect("owner state").planned_legs.len()
+            );
+            assert_eq!(
+                owner
+                    .snapshot()
+                    .expect("before confirmation")
+                    .planned_legs
+                    .len(),
+                0
+            );
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+        }
+        assert_eq!(events.get(), 2, "one confirmation request per drag");
+        assert_eq!(
+            owner.snapshot().expect("confirmed exit").planned_legs.len(),
+            1
+        );
     }
 
     #[gpui::test]

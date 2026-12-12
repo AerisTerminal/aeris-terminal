@@ -229,7 +229,9 @@ cancel_all_summary = 撤销所有模拟账户上的全部挂单。
 flatten_account_summary = 按交易引擎当前报价撤销 {account} 上的挂单并平掉所有持仓。
 kill_switch_summary = 锁定所有模拟账户并撤销其挂单。账户将保持锁定，直到您手动解锁。
 skip_confirmation = 不再询问
-skip_confirmation_description = 开启一键交易：快捷键和绘图订单将立即发送。可在命令面板中关闭。
+skip_confirmation_description = 开启一键交易后，下单、修改、撤单和快捷键操作将立即执行。可在命令面板中关闭。
+chart_modify_order = 修改订单
+chart_cancel_order = 取消订单
 
 # 桌面账户会话
 state_signed_out = 已退出登录

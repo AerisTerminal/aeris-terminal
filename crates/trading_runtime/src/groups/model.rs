@@ -115,6 +115,17 @@ impl OrderGroup {
             }
             return Ok(());
         }
+        if self.template.is_none()
+            && self.entry.is_some()
+            && let [leg] = self.legs.as_slice()
+            && leg.offset_ticks.is_some_and(|ticks| ticks > 0)
+            && matches!(
+                (leg.role, leg.allocation_percent),
+                (LegRole::StopLoss, None) | (LegRole::TakeProfit { index: 0 }, Some(100))
+            )
+        {
+            return Ok(());
+        }
         let Some((stop, targets)) = self.legs.split_first() else {
             return Err(GroupValidationError::InvalidBracketLegs);
         };
@@ -148,6 +159,8 @@ impl OrderGroup {
 /// group's held legs are the only stored form of that protection.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlannedLeg {
+    pub revision: u32,
+    pub detachable: bool,
     pub bracket_id: String,
     pub entry_client_order_id: ClientOrderId,
     pub account_id: TradingAccountId,
@@ -166,6 +179,7 @@ pub struct PlannedLeg {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MovePlannedLeg {
     pub client_order_id: ClientOrderId,
+    pub expected_revision: u32,
     pub price: FixedPoint,
 }
 

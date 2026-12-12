@@ -100,12 +100,19 @@ impl BracketView {
     pub const MANAGEMENT_LABEL: &'static str = BracketStrategyTemplate::MANAGEMENT_LABEL;
 
     pub(super) fn validate(&self) -> Result<(), String> {
+        self.validate_child_orders(false).map_err(str::to_owned)
+    }
+
+    pub(super) fn validate_child_orders(
+        &self,
+        allows_single_exit: bool,
+    ) -> Result<(), &'static str> {
         if self.bracket_id.trim().is_empty() || self.bracket_id.len() > 256 {
-            return Err("managed bracket identity is invalid".to_string());
+            return Err("managed bracket identity is invalid");
         }
-        self.template.validate()?;
+        self.template.validate_exit_plan(allows_single_exit)?;
         if self.target_client_order_ids.len() > MAXIMUM_BRACKET_TARGETS {
-            return Err("managed bracket target count exceeds the limit".to_string());
+            return Err("managed bracket target count exceeds the limit");
         }
         match self.status {
             BracketViewStatus::AwaitingEntry
@@ -113,14 +120,15 @@ impl BracketView {
                     || !self.target_client_order_ids.is_empty()
                     || self.entry_price.is_some() =>
             {
-                Err("awaiting bracket cannot contain active child state".to_string())
+                Err("awaiting bracket cannot contain active child state")
             }
             BracketViewStatus::Active
-                if self.stop_client_order_id.is_none()
-                    || self.target_client_order_ids.is_empty()
+                if (self.template.stop_offset_ticks > 0) != self.stop_client_order_id.is_some()
+                    || self.template.targets.is_empty()
+                        != self.target_client_order_ids.is_empty()
                     || self.entry_price.is_none() =>
             {
-                Err("active bracket requires its entry price and child orders".to_string())
+                Err("active bracket requires its entry price and child orders")
             }
             _ => Ok(()),
         }
@@ -136,55 +144,60 @@ impl BracketStrategyTemplate {
     /// # Errors
     /// Returns an error when the template cannot produce deterministic child orders.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_exit_plan(false).map_err(str::to_owned)
+    }
+
+    fn validate_exit_plan(&self, allows_single_exit: bool) -> Result<(), &'static str> {
         if self.template_id.trim().is_empty() || self.template_id.len() > 256 {
-            return Err("strategy template identity is invalid".to_string());
+            return Err("strategy template identity is invalid");
         }
         if self.name.trim().is_empty() || self.name.len() > 128 {
-            return Err("strategy template name is invalid".to_string());
+            return Err("strategy template name is invalid");
         }
         if self.revision == 0 {
-            return Err("strategy template revision must be positive".to_string());
+            return Err("strategy template revision must be positive");
         }
-        if self.stop_offset_ticks == 0 {
-            return Err("strategy template stop offset must be positive".to_string());
+        if self.stop_offset_ticks == 0
+            && (!allows_single_exit
+                || self.targets.is_empty()
+                || self.trailing_stop.is_some()
+                || self.break_even.is_some())
+        {
+            return Err("strategy template stop offset must be positive");
         }
-        if self.targets.is_empty() || self.targets.len() > MAXIMUM_BRACKET_TARGETS {
-            return Err(format!(
-                "strategy template must contain 1..={MAXIMUM_BRACKET_TARGETS} targets"
-            ));
+        if (self.targets.is_empty() && !allows_single_exit)
+            || self.targets.len() > MAXIMUM_BRACKET_TARGETS
+        {
+            return Err("strategy template has an invalid target count");
         }
         let mut previous_offset = 0;
         let mut allocated_percent = 0_u16;
         for target in &self.targets {
             if target.offset_ticks == 0 || target.offset_ticks <= previous_offset {
-                return Err(
-                    "strategy template targets must have increasing positive offsets".to_string(),
-                );
+                return Err("strategy template targets must have increasing positive offsets");
             }
             if target.quantity_percent == 0 {
-                return Err("strategy template target allocation must be positive".to_string());
+                return Err("strategy template target allocation must be positive");
             }
             previous_offset = target.offset_ticks;
             allocated_percent = allocated_percent
                 .checked_add(u16::from(target.quantity_percent))
-                .ok_or_else(|| "strategy template target allocation overflowed".to_string())?;
+                .ok_or("strategy template target allocation overflowed")?;
         }
-        if allocated_percent != 100 {
-            return Err("strategy template target allocation must total 100 percent".to_string());
+        if !self.targets.is_empty() && allocated_percent != 100 {
+            return Err("strategy template target allocation must total 100 percent");
         }
         if let Some(trailing) = self.trailing_stop
             && (trailing.activation_ticks == 0 || trailing.distance_ticks == 0)
         {
-            return Err("strategy template trailing rule must use positive ticks".to_string());
+            return Err("strategy template trailing rule must use positive ticks");
         }
         if let Some(break_even) = self.break_even {
             if break_even.activation_ticks == 0 {
-                return Err("strategy template break-even activation must be positive".to_string());
+                return Err("strategy template break-even activation must be positive");
             }
             if break_even.offset_ticks.unsigned_abs() > break_even.activation_ticks {
-                return Err(
-                    "strategy template break-even offset exceeds its activation".to_string()
-                );
+                return Err("strategy template break-even offset exceeds its activation");
             }
         }
         Ok(())

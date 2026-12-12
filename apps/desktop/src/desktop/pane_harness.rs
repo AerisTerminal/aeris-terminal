@@ -335,6 +335,10 @@ impl PaneHarness {
                 window,
                 cx,
             );
+            // This isolated pane has no terminal shell to host a confirmation dialog.
+            pane.update(cx, |pane, _| {
+                pane.chart_chrome.trading_shortcuts = chart_chrome::TradingShortcutMode::OneClick;
+            });
             cx.observe(&pane, |_, _, cx| cx.notify()).detach();
             cx.subscribe(
                 &pane,
@@ -757,10 +761,19 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
 
     let close = place_replay_ticket_bracket(&harness, cx);
     harness.pane.update(cx, |pane, cx| {
-        let quantity = pane.trading_pnl.order_entry.quantity;
-        pane.place_bar_replay_market_order(aeris_trading::OrderSide::Buy, quantity, cx);
+        let price = chart_decimal(close, 2).expect("replay close") * 0.999;
+        pane.prepare_cursor_limit(aeris_trading::OrderSide::Buy, price, cx)
+            .expect("replay limit");
+        pane.dispatch_ticket_order_now(aeris_trading::OrderSide::Buy, None, cx);
+        assert!(
+            pane.ticket_limit_draft_order().is_some(),
+            "market entry leaves the chart draft alone"
+        );
         let ticket = pane.bar_replay_ticket(cx).expect("replay ticket");
-        assert_eq!(ticket.working_orders, 3, "the market order filled at once");
+        assert_eq!(
+            ticket.working_orders, 1,
+            "held exits are not working entries"
+        );
         assert_eq!(
             ticket.net_quantity.map(aeris_trading::FixedPoint::units),
             Some(1),
@@ -782,15 +795,10 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
         assert!(session.position().is_none(), "flatten closes the position");
         assert_eq!(session.fills().count(), 2);
     });
-    cx.update(|window, cx| {
-        harness.pane.update(cx, |pane, cx| {
-            pane.set_ticket_order_type(order_ticket::TicketAction::Limit, window, cx);
-        });
-    });
     cx.run_until_parked();
     let (hit, draft_price) = cx.read(|cx| {
         let pane = harness.pane.read(cx);
-        let draft = pane.ticket_limit_draft_order(cx).expect("Limit draft");
+        let draft = pane.ticket_limit_draft_order().expect("Limit draft");
         let hit = pane
             .chart
             .as_ref()
@@ -847,16 +855,17 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
         assert_eq!(order.id, working_id);
         assert!(order.price.units() < working_price.units());
     });
-    cx.update(|window, cx| {
+    cx.update(|_, cx| {
         harness.pane.update(cx, |pane, cx| {
             pane.cancel_bar_replay_orders(cx);
-            pane.set_ticket_order_type(order_ticket::TicketAction::Limit, window, cx);
+            pane.prepare_cursor_limit(aeris_trading::OrderSide::Buy, draft_price, cx)
+                .expect("draft limit");
         });
     });
     cx.run_until_parked();
     let handle = cx.read(|cx| {
         let pane = harness.pane.read(cx);
-        let draft = pane.ticket_limit_draft_order(cx).expect("draft");
+        let draft = pane.ticket_limit_draft_order().expect("draft");
         pane.chart
             .as_ref()
             .expect("chart")
@@ -872,7 +881,7 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
     let (stop_hit, initial_stop) = cx.read(|cx| {
         let pane = harness.pane.read(cx);
         let draft = pane
-            .ticket_limit_draft_order(cx)
+            .ticket_limit_draft_order()
             .expect("entry is still a draft");
         let [stop, target] = pane
             .ticket_limit_draft_protection(&draft, cx)
@@ -894,7 +903,7 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
     cx.run_until_parked();
     cx.read(|cx| {
         let pane = harness.pane.read(cx);
-        let draft = pane.ticket_limit_draft_order(cx).expect("draft");
+        let draft = pane.ticket_limit_draft_order().expect("draft");
         let [stop, _] = pane
             .ticket_limit_draft_protection(&draft, cx)
             .expect("draft bracket");
@@ -953,30 +962,26 @@ fn place_replay_ticket_bracket(harness: &PaneHarness, cx: &mut VisualTestContext
             pane.bar_replay_ticket(cx).is_some(),
             "a replaying chart's ticket trades the replay"
         );
+        pane.summarize_ticket_order(aeris_trading::OrderSide::Buy, None, cx)
+            .expect("the first market order can be confirmed before a replay trade exists");
+        let touch = pane
+            .bar_replay_ticket(cx)
+            .expect("replay ticket")
+            .touch
+            .expect("replay touch");
+        let tick = touch.tick_units.expect("instrument tick");
+        let entry = touch.close_units - 2 * tick;
         let order = ReplayTicketOrder {
             side: aeris_trading::OrderSide::Buy,
             quantity: pane.trading_pnl.order_entry.quantity,
-            limit: true,
-            stage_on_cross: false,
+            limit_units: Some(entry),
             bracket: Some(super::order_ticket::TicketBracketDistances {
                 unit: aeris_trading_runtime::DistanceUnit::Ticks,
                 stop: 4,
                 target: 8,
             }),
         };
-        let mut touched = None;
-        pane.place_bar_replay_ticket_order(
-            order,
-            |touch| {
-                touched = Some(touch);
-                let tick = touch.tick_units.expect("instrument tick");
-                Ok(Some(touch.close_units - 2 * tick))
-            },
-            cx,
-        );
-        let touch = touched.expect("the ticket priced from the replay");
-        let tick = touch.tick_units.expect("instrument tick");
-        let entry = touch.close_units - 2 * tick;
+        pane.place_bar_replay_ticket_order(order, cx);
         let session = pane.bar_replay.trading.as_ref().expect("replay session");
         let prices = session
             .orders()
@@ -1231,6 +1236,7 @@ fn place_owner_protective_target(
     let protected = owner
         .place_protective_order(PlaceProtection {
             order: target,
+            working_entry: None,
             role: ProtectionRole::TakeProfit,
         })
         .expect("owner protection");
@@ -1343,6 +1349,124 @@ fn assert_stale_protection_notice(harness: &PaneHarness, cx: &VisualTestContext)
             aeris_desktop::trading::stale_order_notice()
         );
         assert!(!notices[0].detail.contains("StaleRevision"));
+    });
+}
+
+#[gpui::test]
+fn pane_harness_working_limit_accepts_both_exit_drags_before_fill(cx: &mut TestAppContext) {
+    use aeris_trading::{FixedPoint, OrderSide, OrderType, TimeInForce};
+    let (owner, root, account, _, instrument, _, _clock) =
+        trading_store::real_owner_fill_fixture_for_with_clock("hyperliquid");
+    let subscription = owner.subscribe().expect("owner subscription");
+    let mut product = aeris_desktop::test_support::fixture_public_crypto();
+    product.instrument_id = instrument.as_str().into();
+    product.price_scale = 2;
+    product.quantity_scale = 0;
+    product.price_increment = Some(1);
+    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
+        WorkspaceSurfaceRestore::default(),
+        false,
+        product.clone(),
+        ChartInterval::Minute1,
+        Some(owner.clone()),
+        cx,
+    );
+    harness.publish_snapshot(120, cx);
+    harness.adopt_owner_publication(&subscription, cx);
+    let mut entry = aeris_desktop::trading::prepare_product_order(
+        1_000_000_000_000,
+        &product,
+        OrderSide::Buy,
+        Some(account.as_str().into()),
+        aeris_desktop::trading::OrderQuantity::ONE,
+        OrderType::Limit,
+        TimeInForce::Day,
+    )
+    .expect("entry");
+    entry.order_type = OrderType::RestingAt;
+    entry.limit_price = Some(FixedPoint::try_new(17_700, 2).expect("limit"));
+    entry.stop_price = entry.limit_price;
+    let parent = owner.place_order(entry, false).expect("staged entry");
+    let chart = cx.read(|cx| harness.pane.read(cx).chart.clone().expect("chart"));
+    drag_both_exits(&mut harness, &owner, &subscription, &chart, &parent, cx);
+    let mut previous = parent;
+    for _ in 0..2 {
+        let price = chart_price(previous.limit_price).expect("entry price");
+        let hit = cx.read(|cx| {
+            chart
+                .read(cx)
+                .diagnostic_trading_order_hit_point(previous.client_order_id.as_str(), price)
+                .expect("entry stays draggable with protection")
+        });
+        drag_pane_protection(cx, hit);
+        let state = owner.snapshot().expect("changed order");
+        assert_eq!(state.fills.len(), 0);
+        let current = state
+            .orders
+            .iter()
+            .find(|order| order.id == previous.id)
+            .expect("same entry");
+        assert!(current.revision > previous.revision);
+        assert_ne!(current.limit_price, previous.limit_price);
+        assert_eq!(state.planned_legs.len(), 2);
+        previous = current.clone();
+        harness.adopt_owner_publication(&subscription, cx);
+        cx.run_until_parked();
+    }
+    owner
+        .shutdown(aeris_desktop::test_support::TRADING_OWNER_TEST_SHUTDOWN)
+        .expect("stop");
+    std::fs::remove_dir_all(root).expect("remove test root");
+}
+
+fn drag_both_exits(
+    harness: &mut PaneHarness,
+    owner: &aeris_trading_runtime::TradingService,
+    subscription: &aeris_trading_runtime::TradingSubscription,
+    chart: &Entity<AerisChartView>,
+    parent: &aeris_trading::Order,
+    cx: &mut VisualTestContext,
+) {
+    for (target, delta) in [(true, -24.0), (false, 24.0)] {
+        harness.adopt_owner_publication(subscription, cx);
+        cx.run_until_parked();
+        let hit = cx.read(|cx| {
+            let chart = chart.read(cx);
+            let id = parent.client_order_id.as_str();
+            if target {
+                chart.diagnostic_take_profit_hit_point(id, 177.0)
+            } else {
+                chart.diagnostic_stop_loss_hit_point(id, 177.0)
+            }
+            .expect("working entry handle")
+        });
+        let end = gpui::point(hit.x, hit.y + gpui::px(delta));
+        let modifiers = gpui::Modifiers::none();
+        let button = gpui::MouseButton::Left;
+        cx.simulate_mouse_move(hit, None, modifiers);
+        cx.simulate_mouse_down(hit, button, modifiers);
+        cx.simulate_mouse_move(end, Some(button), modifiers);
+        cx.simulate_mouse_up(end, button, modifiers);
+        cx.run_until_parked();
+        let state = owner.snapshot().expect("owner state");
+        assert_eq!(state.fills.len(), 0);
+        assert_eq!(state.planned_legs.len(), if target { 1 } else { 2 });
+    }
+    harness.adopt_owner_publication(subscription, cx);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let snapshot = chart.read(cx).trading_snapshot();
+        assert_eq!(snapshot.orders.len(), 3);
+        let entries: Vec<_> = snapshot
+            .orders
+            .iter()
+            .filter(|o| o.role == ChartOrderRole::Working)
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].kind, ChartOrderKind::Limit);
+        assert_eq!(entries[0].stop_price, None);
+        assert_eq!(entries[0].quantity, 1.0);
+        assert!(snapshot.instrument.point_value.is_some());
     });
 }
 

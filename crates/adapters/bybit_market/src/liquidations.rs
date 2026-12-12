@@ -111,8 +111,8 @@ mod tests {
                 {"T":1739502303929,"s":"BTCUSDT","S":"Sell","v":"0.20","p":"76600.00"}
             ]"#,
         )
-        .unwrap();
-        let events = decode_liquidations(&raw).unwrap();
+        .expect("parse liquidation fixture");
+        let events = decode_liquidations(&raw).expect("decode liquidations");
         assert_eq!(events.len(), 2);
         assert!(events[0].is_long, "Bybit Buy indicates long liquidated");
         assert!((events[0].usd - 11_475.075).abs() < 1e-6);

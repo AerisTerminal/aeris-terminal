@@ -157,22 +157,9 @@ pub enum MarketDataValidationError {
     OrderLevelLimitExceeded { maximum: usize },
 }
 
-impl fmt::Display for MarketDataValidationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyBarDefinitionId => {
-                formatter.write_str("bar definition id must not be empty")
-            }
-            Self::ZeroBarDefinitionVersion => {
-                formatter.write_str("bar definition version must be non-zero")
-            }
-            Self::ZeroBarInterval => formatter.write_str("bar interval must be non-zero"),
-            Self::InvalidBarCadence => {
-                formatter.write_str(
-                    "bar cadence must be fixed time, non-zero trade count, or non-zero calendar-month count",
-                )
-            }
-            Self::ZeroSourceSequence => formatter.write_str("source sequence must be non-zero"),
+impl MarketDataValidationError {
+    fn fmt_parameterized(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        Some(match self {
             Self::InvalidOhlc { source_sequence } => {
                 write!(
                     formatter,
@@ -190,24 +177,6 @@ impl fmt::Display for MarketDataValidationError {
                 write!(formatter, "{field} exceeds the maximum {maximum} bytes")
             }
             Self::InvalidTimestamp(field) => write!(formatter, "{field} timestamp is invalid"),
-            Self::InvalidPrice => formatter.write_str("market-data price is invalid"),
-            Self::InvalidQuantity => formatter.write_str("market-data quantity is invalid"),
-            Self::InvalidQuote => formatter.write_str("top-of-book quote is invalid"),
-            Self::InvalidDepth => formatter.write_str("depth update is invalid"),
-            Self::DuplicateDepthPrice => {
-                formatter.write_str("depth prices must be unique per side")
-            }
-            Self::InvalidPeriod => formatter.write_str("bar period is invalid"),
-            Self::InvalidRevision => formatter.write_str("publication revision must be non-zero"),
-            Self::BarSeriesMetadataMismatch => {
-                formatter.write_str("bar series identity does not match event metadata")
-            }
-            Self::BarSourceSequenceMismatch => {
-                formatter.write_str("bar source sequence does not match event metadata")
-            }
-            Self::SourceSequenceRegression => {
-                formatter.write_str("source sequence did not advance")
-            }
             Self::DepthGap { expected, actual } => {
                 write!(
                     formatter,
@@ -220,11 +189,6 @@ impl fmt::Display for MarketDataValidationError {
                     "depth level count exceeds configured maximum {maximum}"
                 )
             }
-            Self::DuplicateOrderId => formatter.write_str("order id is already resting"),
-            Self::UnknownOrderId => formatter.write_str("order id is not resting"),
-            Self::EmptyOrderLevelUpdate => {
-                formatter.write_str("order-level update carries no changes")
-            }
             Self::OrderLevelGap { expected, actual } => write!(
                 formatter,
                 "order-level continuity gap: expected {expected}, received {actual}"
@@ -232,7 +196,65 @@ impl fmt::Display for MarketDataValidationError {
             Self::OrderLevelLimitExceeded { maximum } => {
                 write!(formatter, "order-level bound {maximum} exceeded")
             }
+            Self::EmptyBarDefinitionId
+            | Self::ZeroBarDefinitionVersion
+            | Self::ZeroBarInterval
+            | Self::InvalidBarCadence
+            | Self::ZeroSourceSequence
+            | Self::InvalidPrice
+            | Self::InvalidQuantity
+            | Self::InvalidQuote
+            | Self::InvalidDepth
+            | Self::DuplicateDepthPrice
+            | Self::InvalidPeriod
+            | Self::InvalidRevision
+            | Self::BarSeriesMetadataMismatch
+            | Self::BarSourceSequenceMismatch
+            | Self::SourceSequenceRegression
+            | Self::DuplicateOrderId
+            | Self::UnknownOrderId
+            | Self::EmptyOrderLevelUpdate => return None,
+        })
+    }
+}
+
+impl fmt::Display for MarketDataValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(result) = self.fmt_parameterized(formatter) {
+            return result;
         }
+        let message = match self {
+            Self::EmptyBarDefinitionId => "bar definition id must not be empty",
+            Self::ZeroBarDefinitionVersion => "bar definition version must be non-zero",
+            Self::ZeroBarInterval => "bar interval must not be zero",
+            Self::InvalidBarCadence => {
+                "bar cadence must be fixed time, non-zero trade count, or non-zero calendar-month count"
+            }
+            Self::ZeroSourceSequence => "source sequence must be non-zero",
+            Self::InvalidPrice => "market-data price is invalid",
+            Self::InvalidQuantity => "market-data quantity is invalid",
+            Self::InvalidQuote => "top-of-book quote is invalid",
+            Self::InvalidDepth => "depth update is invalid",
+            Self::DuplicateDepthPrice => "depth prices must be unique per side",
+            Self::InvalidPeriod => "bar period is invalid",
+            Self::InvalidRevision => "publication revision must be non-zero",
+            Self::BarSeriesMetadataMismatch => "bar series identity does not match event metadata",
+            Self::BarSourceSequenceMismatch => "bar source sequence does not match event metadata",
+            Self::SourceSequenceRegression => "source sequence did not advance",
+            Self::DuplicateOrderId => "order id is already resting",
+            Self::UnknownOrderId => "order id is not resting",
+            Self::EmptyOrderLevelUpdate => "order-level update carries no changes",
+            Self::InvalidOhlc { .. }
+            | Self::NegativeVolume { .. }
+            | Self::EmptyField(_)
+            | Self::FieldTooLong { .. }
+            | Self::InvalidTimestamp(_)
+            | Self::DepthGap { .. }
+            | Self::DepthLimitExceeded { .. }
+            | Self::OrderLevelGap { .. }
+            | Self::OrderLevelLimitExceeded { .. } => return Ok(()),
+        };
+        formatter.write_str(message)
     }
 }
 

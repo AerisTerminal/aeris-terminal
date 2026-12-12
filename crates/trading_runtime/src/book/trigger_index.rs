@@ -10,13 +10,15 @@ pub(super) struct TriggerIndex {
     instruments: BTreeMap<InstrumentId, Sides>,
 }
 
+type PriceLevelOrders = BTreeMap<i64, BTreeSet<OrderId>>;
+
 #[derive(Clone, Default)]
 struct Sides {
     market: BTreeSet<OrderId>,
-    buy_stops: BTreeMap<i64, BTreeSet<OrderId>>,
-    sell_stops: BTreeMap<i64, BTreeSet<OrderId>>,
-    buy_limits: BTreeMap<i64, BTreeSet<OrderId>>,
-    sell_limits: BTreeMap<i64, BTreeSet<OrderId>>,
+    buy_stops: PriceLevelOrders,
+    sell_stops: PriceLevelOrders,
+    buy_limits: PriceLevelOrders,
+    sell_limits: PriceLevelOrders,
 }
 
 #[derive(Clone, Copy)]
@@ -59,7 +61,7 @@ impl Key {
 }
 
 impl Sides {
-    fn map(&mut self, key: Key) -> Option<(&mut BTreeMap<i64, BTreeSet<OrderId>>, i64)> {
+    fn map(&mut self, key: Key) -> Option<(&mut PriceLevelOrders, i64)> {
         match key {
             Key::Market => None,
             Key::BuyStop(price) => Some((&mut self.buy_stops, price)),

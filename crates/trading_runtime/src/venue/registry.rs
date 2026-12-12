@@ -143,7 +143,7 @@ impl BrokerVenueRegistry {
     }
 
     /// Returns the attached venue for an exact `(venue_id, connection_id)` key.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn get(&self, key: &BrokerVenueKey) -> Option<&AttachedBrokerVenue> {
         self.venues.get(key)
     }
@@ -231,7 +231,7 @@ mod tests {
             .attach(prop_key.clone(), 2, tx_b, CAPS_B)
             .expect("attach second rithmic connection");
         registry
-            .attach(tradovate_key.clone(), 3, tx_c, CAPS_B)
+            .attach(tradovate_key, 3, tx_c, CAPS_B)
             .expect("attach second broker venue");
 
         assert_eq!(registry.keys().len(), 3);

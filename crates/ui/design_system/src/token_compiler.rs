@@ -246,13 +246,14 @@ mod tests {
     fn aliases_resolve_after_dark_mode_cascade() {
         let (root, dark) =
             parse_theme_blocks(":root { --a: #fff; --b: var(--a); } .dark { --a: #00000080; }")
-                .unwrap();
+                .expect("theme blocks parse");
         assert_eq!(
-            parse_hex(&resolve(&root, "b").unwrap()).unwrap(),
+            parse_hex(&resolve(&root, "b").expect("root b resolves")).expect("root hex parses"),
             [255, 255, 255, 255]
         );
         assert_eq!(
-            parse_hex(&resolve(&cascade(&root, &dark), "b").unwrap()).unwrap(),
+            parse_hex(&resolve(&cascade(&root, &dark), "b").expect("dark b resolves"))
+                .expect("dark hex parses"),
             [0, 0, 0, 128]
         );
     }
@@ -264,7 +265,7 @@ mod tests {
         );
         let (root, _) =
             parse_theme_blocks(":root { --a: var(--b); --b: var(--a); } .dark { --a: #000; }")
-                .unwrap();
+                .expect("cyclic fixture parses");
         assert!(resolve(&root, "a").is_err());
         assert!(resolve(&root, "missing").is_err());
         assert!(parse_hex("red").is_err());
@@ -275,18 +276,19 @@ mod tests {
     fn color_choices_are_rejected_outside_root() {
         let (root, dark) =
             parse_theme_blocks(":root { --a: #fff; --swatch-blue: #335cff; } .dark { --a: #000; }")
-                .unwrap();
+                .expect("root swatch fixture parses");
         assert!(root.contains_key("swatch-blue"));
         assert!(reject_mode_invariant_tokens(&dark, ".dark").is_ok());
         let (_, dark) =
             parse_theme_blocks(":root { --a: #fff; } .dark { --session-plan-level: #000; }")
-                .unwrap();
+                .expect("dark mode-invariant fixture parses");
         assert!(reject_mode_invariant_tokens(&dark, ".dark").is_err());
     }
     #[test]
     fn color_mix_with_transparency_resolves_to_rgba() {
         assert_eq!(
-            parse_color("color-mix(in srgb, #c2c2c2 50%, transparent)").unwrap(),
+            parse_color("color-mix(in srgb, #c2c2c2 50%, transparent)")
+                .expect("transparent color-mix parses"),
             [194, 194, 194, 128]
         );
     }
@@ -296,17 +298,19 @@ mod tests {
         let (root, dark) = parse_theme_blocks(
             ":root { --primary: #006edd; --surface: #ffffff; --subtle: color-mix(in srgb, var(--primary) 12%, var(--surface)); } .dark { --surface: #1f1f1f; --subtle: color-mix(in srgb, var(--primary) 22%, var(--surface)); }",
         )
-        .unwrap();
+        .expect("color-mix fixture parses");
         assert_eq!(
-            parse_color(&resolve(&root, "subtle").unwrap()).unwrap(),
+            parse_color(&resolve(&root, "subtle").expect("light subtle resolves"))
+                .expect("light subtle parses"),
             [224, 238, 251, 255]
         );
         assert_eq!(
-            parse_color(&resolve(&cascade(&root, &dark), "subtle").unwrap()).unwrap(),
+            parse_color(&resolve(&cascade(&root, &dark), "subtle").expect("dark subtle resolves"))
+                .expect("dark subtle parses"),
             [24, 48, 73, 255]
         );
         assert_eq!(
-            parse_color("color-mix(in srgb, #006edd 65%, white)").unwrap(),
+            parse_color("color-mix(in srgb, #006edd 65%, white)").expect("opaque color-mix parses"),
             [89, 161, 233, 255]
         );
     }

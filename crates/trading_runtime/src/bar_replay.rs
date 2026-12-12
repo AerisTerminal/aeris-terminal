@@ -367,13 +367,7 @@ impl BarReplayTrading {
                     .then_some(ReplayOrderType::Limit)
             }
             ReplayEntry::At(_) => resting_type(request.side, price, bar.close),
-            ReplayEntry::LimitOnTouch(_) => Some(
-                if marketable(request.side, ReplayOrderType::Limit, price, bar.close) {
-                    ReplayOrderType::StagedLimit
-                } else {
-                    ReplayOrderType::Limit
-                },
-            ),
+            ReplayEntry::LimitOnTouch(_) => Some(chart_limit_kind(request.side, price, bar.close)),
         };
         self.orders.push(ReplayOrder {
             id: entry_id,
@@ -414,6 +408,27 @@ impl BarReplayTrading {
         order_id: u64,
         price: FixedPoint,
     ) -> Result<(), BarReplayTradingError> {
+        self.modify_price(order_id, price, false)
+    }
+
+    /// Re-evaluates the trigger side when a chart entry is dragged through the replay close.
+    ///
+    /// # Errors
+    /// Returns the same validation errors as [`Self::modify`].
+    pub fn move_chart_order(
+        &mut self,
+        order_id: u64,
+        price: FixedPoint,
+    ) -> Result<(), BarReplayTradingError> {
+        self.modify_price(order_id, price, true)
+    }
+
+    fn modify_price(
+        &mut self,
+        order_id: u64,
+        price: FixedPoint,
+        chart_move: bool,
+    ) -> Result<(), BarReplayTradingError> {
         let bar = self.last_bar.ok_or(BarReplayTradingError::NoBar)?;
         let price = self.checked_price(price)?;
         let index = self.order_index(order_id)?;
@@ -427,6 +442,36 @@ impl BarReplayTrading {
             return Ok(());
         }
         if order.role == ReplayOrderRole::Entry {
+            if chart_move
+                && matches!(
+                    order.order_type,
+                    ReplayOrderType::Limit | ReplayOrderType::StagedLimit
+                )
+            {
+                let shift = price
+                    .units()
+                    .checked_sub(order.price.units())
+                    .ok_or(BarReplayTradingError::ProtectionOnWrongSide)?;
+                let mut updates = Vec::new();
+                for (child_index, child) in self.orders.iter().enumerate() {
+                    if child.entry_id == Some(order_id) {
+                        let units = child
+                            .price
+                            .units()
+                            .checked_add(shift)
+                            .ok_or(BarReplayTradingError::ProtectionOnWrongSide)?;
+                        let moved = FixedPoint::try_new(units, price.scale())
+                            .map_err(|_| BarReplayTradingError::ProtectionOnWrongSide)?;
+                        updates.push((child_index, self.checked_price(moved)?));
+                    }
+                }
+                for (child_index, moved) in updates {
+                    self.orders[child_index].price = moved;
+                }
+                self.orders[index].price = price;
+                self.orders[index].order_type = chart_limit_kind(order.side, price, bar.close);
+                return Ok(());
+            }
             for child in &self.orders {
                 if child.entry_id == Some(order_id)
                     && !protects(order.side, child.role, child.price, price)
@@ -451,6 +496,47 @@ impl BarReplayTrading {
         self.orders
             .retain(|order| order.id != order_id && order.entry_id != Some(order_id));
         Ok(())
+    }
+
+    /// Attaches a held exit to a working replay entry.
+    ///
+    /// # Errors
+    /// Rejects an unknown entry, invalid protection price, or a full order book.
+    pub fn protect_entry(
+        &mut self,
+        entry_id: u64,
+        role: ReplayOrderRole,
+        price: FixedPoint,
+    ) -> Result<u64, BarReplayTradingError> {
+        let entry = self.orders[self.order_index(entry_id)?];
+        if entry.role != ReplayOrderRole::Entry {
+            return Err(BarReplayTradingError::UnknownOrder);
+        }
+        let price = self.checked_price(price)?;
+        if role == ReplayOrderRole::Entry || !protects(entry.side, role, price, entry.price) {
+            return Err(BarReplayTradingError::ProtectionOnWrongSide);
+        }
+        if let Some(leg) = self
+            .orders
+            .iter_mut()
+            .find(|leg| leg.entry_id == Some(entry_id) && leg.role == role)
+        {
+            leg.price = price;
+            return Ok(leg.id);
+        }
+        if self.orders.len() >= MAXIMUM_REPLAY_WORKING_ORDERS {
+            return Err(BarReplayTradingError::WorkingOrderLimit);
+        }
+        let id = self.take_id();
+        self.orders.push(protection(
+            id,
+            opposite(entry.side),
+            role,
+            price,
+            entry.quantity,
+            Some(entry_id),
+        ));
+        Ok(id)
     }
 
     /// Protects the open position with a stop loss or take profit for its whole quantity,
@@ -778,6 +864,14 @@ const fn resting_type(
     })
 }
 
+fn chart_limit_kind(side: OrderSide, price: FixedPoint, close: FixedPoint) -> ReplayOrderType {
+    if marketable(side, ReplayOrderType::Limit, price, close) {
+        ReplayOrderType::StagedLimit
+    } else {
+        ReplayOrderType::Limit
+    }
+}
+
 const fn marketable(
     side: OrderSide,
     order_type: ReplayOrderType,
@@ -1069,6 +1163,36 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_a_replay_limit_removes_both_attached_exits() {
+        let mut replay = session();
+        replay
+            .advance([bar(0, 500_000, 500_500, 499_500, 500_000)])
+            .expect("bar");
+        let entry = replay
+            .place(request(OrderSide::Buy, ReplayEntry::Limit(price(499_000))))
+            .expect("working limit");
+        for (role, level) in [
+            (ReplayOrderRole::StopLoss, 498_000),
+            (ReplayOrderRole::TakeProfit, 503_000),
+        ] {
+            replay
+                .protect_entry(entry, role, price(level))
+                .expect("attach while flat");
+        }
+        assert_eq!(
+            replay
+                .orders()
+                .iter()
+                .filter(|order| order.entry_id == Some(entry))
+                .count(),
+            2
+        );
+        replay.cancel(entry).expect("cancel entry");
+        assert!(replay.orders().is_empty());
+        assert!(replay.fills().next().is_none());
+    }
+
+    #[test]
     fn protections_must_sit_where_they_do_not_fill_at_once() {
         let mut replay = session();
         replay
@@ -1096,6 +1220,39 @@ mod tests {
             .expect("replaced stop");
         assert_ne!(stop, replacement);
         assert_eq!(replay.orders().len(), 1);
+    }
+
+    #[test]
+    fn replay_chart_moves_restage_limits_and_keep_both_exit_distances() {
+        let mut replay = session();
+        replay
+            .advance([bar(0, 500_000, 500_500, 499_500, 500_000)])
+            .expect("bar");
+        let id = replay
+            .place(request(
+                OrderSide::Buy,
+                ReplayEntry::LimitOnTouch(price(499_000)),
+            ))
+            .expect("limit");
+        replay
+            .protect_entry(id, ReplayOrderRole::StopLoss, price(498_000))
+            .expect("stop");
+        replay
+            .protect_entry(id, ReplayOrderRole::TakeProfit, price(500_000))
+            .expect("target");
+        for units in [501_000, 499_000, 501_000] {
+            replay.move_chart_order(id, price(units)).expect("move");
+            assert!(replay.position().is_none());
+            assert_eq!(replay.orders()[1].price, price(units - 1_000));
+            assert_eq!(replay.orders()[2].price, price(units + 1_000));
+        }
+        replay
+            .advance([bar(1, 500_000, 501_000, 500_000, 501_000)])
+            .expect("trigger");
+        assert_eq!(
+            replay.position().expect("position").average_entry_price,
+            price(501_000)
+        );
     }
 
     #[test]

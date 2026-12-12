@@ -82,7 +82,7 @@ impl TradingCore {
             .and_then(|current| self.market_observation(&current.instrument_id))
             .and_then(|quote| {
                 order.provenance = quote.provenance.clone();
-                self.modify_order(order, Some(quote))
+                self.modify_order(order, Some(quote), false)
             })
     }
 
@@ -105,6 +105,7 @@ impl TradingCore {
     pub(super) fn modify_order_from_market_checked_internal(
         &mut self,
         mut command: RevisionedModifyOrder,
+        chart_move: bool,
     ) -> Result<Result<Order, Box<Order>>, String> {
         match self.checked_order(&command.order.client_order_id, command.expected_revision)? {
             Ok(()) => {
@@ -115,7 +116,8 @@ impl TradingCore {
                     .ok_or("order client identifier is not registered")?;
                 let quote = self.market_observation(&current.instrument_id)?;
                 command.order.provenance = quote.provenance.clone();
-                self.modify_order(command.order, Some(quote)).map(Ok)
+                self.modify_order(command.order, Some(quote), chart_move)
+                    .map(Ok)
             }
             Err(current) => Ok(Err(current)),
         }
@@ -157,10 +159,37 @@ impl TradingCore {
             return Ok(order);
         }
         let mut step = OrderStep::new(self.state.next_sequence);
+        // A manually attached exit can be removed independently. Strategy-owned
+        // brackets retain their cascade rules, as do parent and bulk cancellations.
+        let mut detached = false;
+        if reconcile_bracket
+            && let Some(group) = self.state.order_groups.values().find(|group| {
+                group.kind == super::GroupKind::Bracket
+                    && group.template.is_none()
+                    && matches!(
+                        group.status,
+                        super::GroupStatus::Pending | super::GroupStatus::Active
+                    )
+                    && group.legs.iter().any(|leg| leg.order_id == order.id)
+            })
+        {
+            let mut group = group.clone();
+            group.legs.retain(|leg| leg.order_id != order.id);
+            if group.legs.is_empty() {
+                step.deleted_groups.push(group.group_id);
+            } else {
+                group.revision = group
+                    .revision
+                    .checked_add(1)
+                    .ok_or("order group revision overflowed")?;
+                step.groups.push(group);
+            }
+            detached = true;
+        }
         let cancelled = self.stage_cancellation(
             &mut step,
             order,
-            reconcile_bracket,
+            reconcile_bracket && !detached,
             crate::book::lifecycle::CancellationCause::User,
         )?;
         self.commit_order_step(step, Vec::new())?;
@@ -516,8 +545,9 @@ impl TradingCore {
         &mut self,
         mut command: ModifyOrder,
         quote: Option<SimulatedMarketObservation>,
+        chart_move: bool,
     ) -> Result<Order, String> {
-        let order = self
+        let mut order = self
             .state
             .orders
             .by_client(&command.client_order_id)
@@ -528,7 +558,29 @@ impl TradingCore {
             .accounts
             .get(&order.account_id)
             .ok_or_else(|| "trading account is not registered".to_string())?;
-        match VenueRoute::from_account(account)? {
+        let route = VenueRoute::from_account(account)?;
+        if chart_move
+            && let Some(price) = command.limit_price
+            && matches!(order.order_type, OrderType::Limit | OrderType::StopLimit)
+            && self.owned_leg_role(&order.client_order_id).is_none()
+        {
+            let observation = quote.as_ref().ok_or("a current quote is required")?;
+            let kind = crate::core::admission::resting_kind(
+                order.side,
+                price,
+                observation.bid,
+                observation.ask,
+                true,
+            )
+            .map_err(|reason| reason.to_string())?;
+            if route == VenueRoute::Broker && kind != order.order_type {
+                return Err("the broker cannot change the order type on amendment".into());
+            }
+            order.order_type = kind;
+            order.triggered_unix_nanos = None;
+            command.stop_price = (kind == OrderType::StopLimit).then_some(price);
+        }
+        match route {
             VenueRoute::Simulated => {}
             VenueRoute::Broker => return self.modify_broker_order(order, &command),
         }

@@ -36,13 +36,14 @@ static OKX_LIQ_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
 /// Converts a fixed-point (`1e8`) OKX `ctVal` into a floating-point contract multiplier.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn ct_val_scale(fixed: i64) -> f64 {
-    if fixed > 0 {
-        fixed as f64 / FIXED_SCALE
-    } else {
-        1.0
+    if fixed <= 0 {
+        return 1.0;
     }
+    let raw = fixed.cast_unsigned();
+    let hi = u32::try_from(raw >> 32).unwrap_or(0);
+    let lo = u32::try_from(raw & u64::from(u32::MAX)).unwrap_or(0);
+    (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / FIXED_SCALE
 }
 
 #[derive(Deserialize)]
@@ -343,7 +344,8 @@ mod tests {
             ],
             "msg": ""
         }"#;
-        let (events, oldest) = decode_rest_page(payload, "BTC-USDT-SWAP", 0.01).unwrap();
+        let (events, oldest) =
+            decode_rest_page(payload, "BTC-USDT-SWAP", 0.01).expect("decode okx rest page");
         assert_eq!(events.len(), 3);
         assert_eq!(oldest, Some(1_710_000_001_000));
         assert!(events[0].is_long);

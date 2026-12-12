@@ -12,7 +12,7 @@ use ropey::Rope;
 
 use self::text_wrapper::TextWrapper;
 pub use self::text_wrapper::WrappingIndent;
-pub(crate) use self::text_wrapper::{LineItem, LineLayout, WrapDisplayPoint};
+pub(crate) use self::text_wrapper::{LineItem, LineLayout, LinePaintOptions, WrapDisplayPoint};
 
 /// Maps buffer offsets and lines to soft-wrapped display rows.
 pub(crate) struct DisplayMap {

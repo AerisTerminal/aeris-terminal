@@ -174,17 +174,21 @@ struct WirePagination {
     has_next: bool,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(transparent)]
+struct WireFlag(bool);
+
 #[derive(Deserialize)]
 struct WireProduct {
     product_id: String,
     #[serde(default)]
     status: String,
     #[serde(default)]
-    is_disabled: bool,
+    is_disabled: WireFlag,
     #[serde(default)]
-    trading_disabled: bool,
+    trading_disabled: WireFlag,
     #[serde(default)]
-    view_only: bool,
+    view_only: WireFlag,
     #[serde(default)]
     product_type: String,
     #[serde(default)]
@@ -224,69 +228,75 @@ pub fn decode_products_page(raw: &[u8]) -> CryptoResult<(Vec<CoinbaseInstrument>
     })?;
     let mut out = Vec::with_capacity(response.products.len());
     for item in response.products {
-        if !item.product_type.eq_ignore_ascii_case("SPOT")
-            || !item.status.eq_ignore_ascii_case("online")
-            || item.is_disabled
-            || item.trading_disabled
-            || item.view_only
-            || !item.alias.trim().is_empty()
-        {
-            continue;
+        if let Some(instrument) = decode_product(item) {
+            out.push(instrument);
         }
-        let base_asset = item.base_currency_id.trim().to_ascii_uppercase();
-        let quote_asset = item.quote_currency_id.trim().to_ascii_uppercase();
-        if base_asset.is_empty() || !matches!(quote_asset.as_str(), "USD" | "USDC" | "USDT") {
-            continue;
-        }
-        let product_id = item.product_id.trim().to_ascii_uppercase();
-        if product_id.is_empty() {
-            continue;
-        }
-        let tick_str = if item.price_increment.is_empty() {
-            item.quote_increment.as_str()
-        } else {
-            item.price_increment.as_str()
-        };
-        let price_decimals = decimal_places_for_step(tick_str);
-        let quantity_decimals = decimal_places_for_step(&item.base_increment);
-        let tick_size_fixed = parse_decimal_to_fixed(tick_str, NORMALIZED_PRICE_SCALE)
-            .ok()
-            .filter(|&v| v > 0)
-            .unwrap_or(1);
-        let volume_24h_quote = parse_quote_volume(
-            &item.approximate_quote_24h_volume,
-            &item.volume_24h,
-            &item.price,
-        );
-        let alias_to = item
-            .alias_to
-            .into_iter()
-            .map(|entry| entry.trim().to_ascii_uppercase())
-            .filter(|entry| !entry.is_empty())
-            .collect();
-        let kind = CoinbaseMarketKind::Spot;
-        let provider_symbol = format!("{}:{product_id}", kind.prefix());
-        let instrument_id = instrument_id_for(kind, &product_id);
-        out.push(CoinbaseInstrument {
-            kind,
-            display_symbol: product_id.clone(),
-            product_id,
-            alias_to,
-            base_asset,
-            quote_asset,
-            provider_symbol,
-            instrument_id,
-            price_decimals,
-            quantity_decimals,
-            tick_size_fixed,
-            volume_24h_quote,
-        });
     }
     let next_cursor = response
         .pagination
         .filter(|page| page.has_next && !page.next_cursor.is_empty())
         .map(|page| page.next_cursor);
     Ok((out, next_cursor))
+}
+
+fn decode_product(item: WireProduct) -> Option<CoinbaseInstrument> {
+    if !item.product_type.eq_ignore_ascii_case("SPOT")
+        || !item.status.eq_ignore_ascii_case("online")
+        || item.is_disabled.0
+        || item.trading_disabled.0
+        || item.view_only.0
+        || !item.alias.trim().is_empty()
+    {
+        return None;
+    }
+    let base_asset = item.base_currency_id.trim().to_ascii_uppercase();
+    let quote_asset = item.quote_currency_id.trim().to_ascii_uppercase();
+    if base_asset.is_empty() || !matches!(quote_asset.as_str(), "USD" | "USDC" | "USDT") {
+        return None;
+    }
+    let product_id = item.product_id.trim().to_ascii_uppercase();
+    if product_id.is_empty() {
+        return None;
+    }
+    let tick_str = if item.price_increment.is_empty() {
+        item.quote_increment.as_str()
+    } else {
+        item.price_increment.as_str()
+    };
+    let price_decimals = decimal_places_for_step(tick_str);
+    let quantity_decimals = decimal_places_for_step(&item.base_increment);
+    let tick_size_fixed = parse_decimal_to_fixed(tick_str, NORMALIZED_PRICE_SCALE)
+        .ok()
+        .filter(|&v| v > 0)
+        .unwrap_or(1);
+    let volume_24h_quote = parse_quote_volume(
+        &item.approximate_quote_24h_volume,
+        &item.volume_24h,
+        &item.price,
+    );
+    let alias_to = item
+        .alias_to
+        .into_iter()
+        .map(|entry| entry.trim().to_ascii_uppercase())
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    let kind = CoinbaseMarketKind::Spot;
+    let provider_symbol = format!("{}:{product_id}", kind.prefix());
+    let instrument_id = instrument_id_for(kind, &product_id);
+    Some(CoinbaseInstrument {
+        kind,
+        display_symbol: product_id.clone(),
+        product_id,
+        alias_to,
+        base_asset,
+        quote_asset,
+        provider_symbol,
+        instrument_id,
+        price_decimals,
+        quantity_decimals,
+        tick_size_fixed,
+        volume_24h_quote,
+    })
 }
 
 fn parse_quote_volume(approx_quote: &str, base_vol: &str, price: &str) -> u64 {
@@ -296,10 +306,10 @@ fn parse_quote_volume(approx_quote: &str, base_vol: &str, price: &str) -> u64 {
         let px = price.parse::<f64>().unwrap_or(0.0);
         vol * px
     });
-    if approx_usd.is_finite() && approx_usd >= 0.0 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let whole = approx_usd as u64;
-        whole
+    if approx_usd.is_finite() && approx_usd >= 1.0 {
+        format!("{:.0}", approx_usd.trunc())
+            .parse::<u64>()
+            .unwrap_or(u64::MAX)
     } else {
         0
     }
@@ -309,75 +319,76 @@ fn parse_quote_volume(approx_quote: &str, base_vol: &str, price: &str) -> u64 {
 mod tests {
     use super::*;
 
+    const TEST_PRODUCTS_JSON: &[u8] = br#"{
+        "products": [
+            {
+                "product_id": "ETH-USD",
+                "status": "online",
+                "is_disabled": false,
+                "trading_disabled": false,
+                "view_only": false,
+                "product_type": "SPOT",
+                "base_currency_id": "ETH",
+                "quote_currency_id": "USD",
+                "price_increment": "0.01",
+                "base_increment": "0.00000001",
+                "approximate_quote_24h_volume": "250000000.5"
+            },
+            {
+                "product_id": "BTC-USD",
+                "status": "online",
+                "is_disabled": false,
+                "trading_disabled": false,
+                "view_only": false,
+                "product_type": "SPOT",
+                "base_currency_id": "BTC",
+                "quote_currency_id": "USD",
+                "price_increment": "0.01",
+                "base_increment": "0.00000001",
+                "approximate_quote_24h_volume": "800000000.2",
+                "alias": "",
+                "alias_to": ["BTC-USDC"]
+            },
+            {
+                "product_id": "BTC-USDC",
+                "status": "online",
+                "is_disabled": false,
+                "trading_disabled": false,
+                "view_only": false,
+                "product_type": "SPOT",
+                "base_currency_id": "BTC",
+                "quote_currency_id": "USDC",
+                "price_increment": "0.01",
+                "base_increment": "0.00000001",
+                "approximate_quote_24h_volume": "800000000.2",
+                "alias": "BTC-USD",
+                "alias_to": []
+            },
+            {
+                "product_id": "BTC-EUR",
+                "status": "online",
+                "product_type": "SPOT",
+                "base_currency_id": "BTC",
+                "quote_currency_id": "EUR",
+                "price_increment": "0.01",
+                "base_increment": "0.00000001"
+            },
+            {
+                "product_id": "OLD-USD",
+                "status": "delisted",
+                "product_type": "SPOT",
+                "base_currency_id": "OLD",
+                "quote_currency_id": "USD",
+                "price_increment": "0.01",
+                "base_increment": "0.01"
+            }
+        ],
+        "pagination": {"has_next": true, "next_cursor": "cursor-2"}
+    }"#;
+
     #[test]
     fn decodes_online_usd_spot_products_and_ranks_by_volume() {
-        let raw = br#"{
-            "products": [
-                {
-                    "product_id": "ETH-USD",
-                    "status": "online",
-                    "is_disabled": false,
-                    "trading_disabled": false,
-                    "view_only": false,
-                    "product_type": "SPOT",
-                    "base_currency_id": "ETH",
-                    "quote_currency_id": "USD",
-                    "price_increment": "0.01",
-                    "base_increment": "0.00000001",
-                    "approximate_quote_24h_volume": "250000000.5"
-                },
-                {
-                    "product_id": "BTC-USD",
-                    "status": "online",
-                    "is_disabled": false,
-                    "trading_disabled": false,
-                    "view_only": false,
-                    "product_type": "SPOT",
-                    "base_currency_id": "BTC",
-                    "quote_currency_id": "USD",
-                    "price_increment": "0.01",
-                    "base_increment": "0.00000001",
-                    "approximate_quote_24h_volume": "800000000.2",
-                    "alias": "",
-                    "alias_to": ["BTC-USDC"]
-                },
-                {
-                    "product_id": "BTC-USDC",
-                    "status": "online",
-                    "is_disabled": false,
-                    "trading_disabled": false,
-                    "view_only": false,
-                    "product_type": "SPOT",
-                    "base_currency_id": "BTC",
-                    "quote_currency_id": "USDC",
-                    "price_increment": "0.01",
-                    "base_increment": "0.00000001",
-                    "approximate_quote_24h_volume": "800000000.2",
-                    "alias": "BTC-USD",
-                    "alias_to": []
-                },
-                {
-                    "product_id": "BTC-EUR",
-                    "status": "online",
-                    "product_type": "SPOT",
-                    "base_currency_id": "BTC",
-                    "quote_currency_id": "EUR",
-                    "price_increment": "0.01",
-                    "base_increment": "0.00000001"
-                },
-                {
-                    "product_id": "OLD-USD",
-                    "status": "delisted",
-                    "product_type": "SPOT",
-                    "base_currency_id": "OLD",
-                    "quote_currency_id": "USD",
-                    "price_increment": "0.01",
-                    "base_increment": "0.01"
-                }
-            ],
-            "pagination": {"has_next": true, "next_cursor": "cursor-2"}
-        }"#;
-        let (items, next) = decode_products_page(raw).expect("decode products");
+        let (items, next) = decode_products_page(TEST_PRODUCTS_JSON).expect("decode products");
         assert_eq!(next.as_deref(), Some("cursor-2"));
         assert_eq!(items.len(), 2);
 

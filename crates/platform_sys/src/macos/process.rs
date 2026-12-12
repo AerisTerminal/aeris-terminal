@@ -20,7 +20,7 @@ pub(crate) fn process_ids() -> io::Result<Vec<u32>> {
     // SAFETY: A null buffer with zero size asks only for the process count.
     let count = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
     let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
-    let mut pids = vec![0 as c_int; count + PROCESS_LIST_HEADROOM];
+    let mut pids: Vec<c_int> = vec![0; count + PROCESS_LIST_HEADROOM];
     let bytes = c_int::try_from(pids.len() * std::mem::size_of::<c_int>())
         .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     // SAFETY: `pids` is writable for exactly `bytes` bytes for this call.

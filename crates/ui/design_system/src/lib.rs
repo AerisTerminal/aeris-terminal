@@ -386,7 +386,11 @@ impl ThemeColor {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "channel is clamped to 0.0..=1.0 before scaling by 255 and rounding"
+)]
 fn channel_to_u8(channel: f32) -> u8 {
     (channel.clamp(0.0, 1.0) * 255.0).round() as u8
 }
@@ -624,71 +628,59 @@ mod tests {
             .expect("theme color token exists")
     }
 
+    fn assert_rgb8_entries(entries: &[(ThemeColor, [u8; 3])]) {
+        for (index, &(actual, [red, green, blue])) in entries.iter().enumerate() {
+            assert_eq!(
+                actual,
+                ThemeColor::from_rgb8(red, green, blue),
+                "entry {index}"
+            );
+        }
+    }
+
+    fn assert_light_palette(light: &super::ThemeColors) {
+        assert_rgb8_entries(&[
+            (light.surface_primary, [255, 255, 255]),
+            (light.surface_secondary, [0xee, 0xee, 0xee]),
+            (light.surface_control, [0xf5, 0xf6, 0xf7]),
+            (light.border_primary, [0xc3, 0xc3, 0xc3]),
+            (light.border_primary_hover, [0x9b, 0x9b, 0x9b]),
+            (light.border_secondary, [0xc3, 0xc3, 0xc3]),
+            (light.border_secondary_hover, [0x8a, 0x8a, 0x8a]),
+            (light.border_divider, [0xdd, 0xdd, 0xdd]),
+            (light.border_divider_hover, [0xb8, 0xb8, 0xb8]),
+            (light.border_divider_strong, [0xc3, 0xc3, 0xc3]),
+            (light.text_primary, [0x26, 0x25, 0x21]),
+            (light.text_inverse, [255, 255, 255]),
+            (light.accent, [0, 0x66, 0xff]),
+            (light.danger, [0xf7, 0x52, 0x5f]),
+            (light.positive, [0x55, 0xb8, 0x91]),
+            (light.negative, [0xb9, 0x5d, 0x6f]),
+            (light.text_positive, [0x1f, 0x8a, 0x5e]),
+            (light.text_negative, [0xf2, 0x36, 0x45]),
+        ]);
+    }
+
+    fn assert_dark_palette(dark: &super::ThemeColors) {
+        assert_rgb8_entries(&[
+            (dark.surface_primary, [0, 0, 0]),
+            (dark.surface_secondary, [12, 12, 12]),
+            (dark.surface_control, [0x19, 0x19, 0x17]),
+            (dark.border_primary, [0x33, 0x33, 0x33]),
+            (dark.border_secondary, [0x55, 0x55, 0x55]),
+            (dark.text_primary, [0xee, 0xee, 0xee]),
+            (dark.text_default, [0xc1, 0xc1, 0xc1]),
+            (dark.text_positive, [0x3c, 0xc9, 0x81]),
+        ]);
+    }
+
     #[test]
     fn native_palettes_match_the_platform_contract() {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;
+        assert_light_palette(&light);
+        assert_dark_palette(&dark);
 
-        assert_eq!(light.surface_primary, ThemeColor::from_rgb8(255, 255, 255));
-        assert_eq!(
-            light.surface_secondary,
-            ThemeColor::from_rgb8(0xee, 0xee, 0xee)
-        );
-        assert_eq!(
-            light.surface_control,
-            ThemeColor::from_rgb8(0xf5, 0xf6, 0xf7)
-        );
-        assert_eq!(
-            light.border_primary,
-            ThemeColor::from_rgb8(0xc3, 0xc3, 0xc3)
-        );
-        assert_eq!(
-            light.border_primary_hover,
-            ThemeColor::from_rgb8(0x9b, 0x9b, 0x9b)
-        );
-        assert_eq!(
-            light.border_secondary,
-            ThemeColor::from_rgb8(0xc3, 0xc3, 0xc3)
-        );
-        assert_eq!(
-            light.border_secondary_hover,
-            ThemeColor::from_rgb8(0x8a, 0x8a, 0x8a)
-        );
-        assert_eq!(
-            light.border_divider,
-            ThemeColor::from_rgb8(0xdd, 0xdd, 0xdd)
-        );
-        assert_eq!(
-            light.border_divider_hover,
-            ThemeColor::from_rgb8(0xb8, 0xb8, 0xb8)
-        );
-        assert_eq!(
-            light.border_divider_strong,
-            ThemeColor::from_rgb8(0xc3, 0xc3, 0xc3)
-        );
-        assert_eq!(light.text_primary, ThemeColor::from_rgb8(0x26, 0x25, 0x21));
-        assert_eq!(light.text_inverse, ThemeColor::from_rgb8(255, 255, 255));
-        assert_eq!(light.accent, ThemeColor::from_rgb8(0, 0x66, 0xff));
-        assert_eq!(light.danger, ThemeColor::from_rgb8(0xf7, 0x52, 0x5f));
-        assert_eq!(light.positive, ThemeColor::from_rgb8(0x55, 0xb8, 0x91));
-        assert_eq!(light.negative, ThemeColor::from_rgb8(0xb9, 0x5d, 0x6f));
-        assert_eq!(light.text_positive, ThemeColor::from_rgb8(0x1f, 0x8a, 0x5e));
-        assert_eq!(light.text_negative, ThemeColor::from_rgb8(0xf2, 0x36, 0x45));
-
-        assert_eq!(dark.surface_primary, ThemeColor::from_rgb8(0, 0, 0));
-        assert_eq!(dark.surface_secondary, ThemeColor::from_rgb8(12, 12, 12));
-        assert_eq!(
-            dark.surface_control,
-            ThemeColor::from_rgb8(0x19, 0x19, 0x17)
-        );
-        assert_eq!(dark.border_primary, ThemeColor::from_rgb8(0x33, 0x33, 0x33));
-        assert_eq!(
-            dark.border_secondary,
-            ThemeColor::from_rgb8(0x55, 0x55, 0x55)
-        );
-        assert_eq!(dark.text_primary, ThemeColor::from_rgb8(0xee, 0xee, 0xee));
-        assert_eq!(dark.text_default, ThemeColor::from_rgb8(0xc1, 0xc1, 0xc1));
-        assert_eq!(dark.text_positive, ThemeColor::from_rgb8(0x3c, 0xc9, 0x81));
         // The accent, danger, positive and negative fills are one value in both modes.
         assert_eq!(dark.accent, light.accent);
         assert_eq!(dark.danger, light.danger);
@@ -713,26 +705,16 @@ mod tests {
     fn interaction_fills_step_from_hover_to_pressed() {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;
-        assert_eq!(light.hover_bg, ThemeColor::from_rgb8(0xf2, 0xf2, 0xf2));
-        assert_eq!(light.active_bg, ThemeColor::from_rgb8(0xeb, 0xeb, 0xeb));
-        assert_eq!(dark.hover_bg, ThemeColor::from_rgb8(0x27, 0x27, 0x27));
-        assert_eq!(dark.active_bg, ThemeColor::from_rgb8(0x2e, 0x2e, 0x2e));
-        assert_eq!(
-            light.hover_bg_secondary,
-            ThemeColor::from_rgb8(0xdc, 0xdc, 0xdc)
-        );
-        assert_eq!(
-            light.active_bg_secondary,
-            ThemeColor::from_rgb8(0xd0, 0xd0, 0xd0)
-        );
-        assert_eq!(
-            dark.hover_bg_secondary,
-            ThemeColor::from_rgb8(0x26, 0x26, 0x26)
-        );
-        assert_eq!(
-            dark.active_bg_secondary,
-            ThemeColor::from_rgb8(0x30, 0x30, 0x30)
-        );
+        assert_rgb8_entries(&[
+            (light.hover_bg, [0xf2, 0xf2, 0xf2]),
+            (light.active_bg, [0xeb, 0xeb, 0xeb]),
+            (dark.hover_bg, [0x27, 0x27, 0x27]),
+            (dark.active_bg, [0x2e, 0x2e, 0x2e]),
+            (light.hover_bg_secondary, [0xdc, 0xdc, 0xdc]),
+            (light.active_bg_secondary, [0xd0, 0xd0, 0xd0]),
+            (dark.hover_bg_secondary, [0x26, 0x26, 0x26]),
+            (dark.active_bg_secondary, [0x30, 0x30, 0x30]),
+        ]);
         // The pressed fill reads a step stronger than hover in both modes.
         assert!(light.active_bg.red() < light.hover_bg.red());
         assert!(dark.active_bg.red() > dark.hover_bg.red());

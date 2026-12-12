@@ -163,6 +163,45 @@ mod tests {
         ));
     }
 
+    fn apply_live_ws_text(
+        text: &str,
+        got_hb: &mut bool,
+        trade_count: &mut usize,
+        book: &mut crate::CoinbaseBookState,
+        seq: &mut u64,
+    ) {
+        use crate::{decode_l2_events, decode_ws_trades};
+        match parse_ws_frame(text).expect("valid ws json") {
+            CoinbaseWsEvent::Heartbeat { .. } => *got_hb = true,
+            CoinbaseWsEvent::MarketTrades { events, .. } => {
+                let decoded = decode_ws_trades(
+                    &events,
+                    |p| Some((format!("coinbase:spot:{p}"), "coinbase-public".to_string())),
+                    1,
+                    seq,
+                    1_795_617_600_000_000_000,
+                )
+                .expect("decode live ws trades");
+                *trade_count += decoded
+                    .into_iter()
+                    .filter(|(product_id, _, _)| product_id == "BTC-USD")
+                    .count();
+            }
+            CoinbaseWsEvent::L2Data {
+                timestamp_nanos,
+                events,
+                ..
+            } => {
+                for msg in decode_l2_events(&events, timestamp_nanos).expect("decode live l2") {
+                    if msg.product_id == "BTC-USD" {
+                        let _ = book.apply(&msg);
+                    }
+                }
+            }
+            CoinbaseWsEvent::Subscriptions { .. } | CoinbaseWsEvent::Ignored { .. } => {}
+        }
+    }
+
     #[test]
     #[ignore = "drives live public Coinbase WebSocket feed"]
     fn live_coinbase_ws_streams_heartbeat_trades_and_l2() {
@@ -173,7 +212,7 @@ mod tests {
 
         use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
 
-        use crate::{COINBASE_WS_URL, CoinbaseBookState, decode_l2_events, decode_ws_trades};
+        use crate::{COINBASE_WS_URL, CoinbaseBookState};
 
         let stop = Arc::new(AtomicBool::new(false));
         let (mut sock, _) = MarketSocket::connect(COINBASE_WS_URL, Duration::from_secs(10), &stop)
@@ -194,44 +233,7 @@ mod tests {
         while Instant::now() < deadline {
             match sock.read_event(Instant::now() + Duration::from_millis(500)) {
                 Ok(MarketSocketEvent::Text(text)) => {
-                    match parse_ws_frame(&text).expect("valid ws json") {
-                        CoinbaseWsEvent::Heartbeat { .. } => got_hb = true,
-                        CoinbaseWsEvent::MarketTrades { events, .. } => {
-                            let decoded = decode_ws_trades(
-                                &events,
-                                |p| {
-                                    Some((
-                                        format!("coinbase:spot:{p}"),
-                                        "coinbase-public".to_string(),
-                                    ))
-                                },
-                                1,
-                                &mut seq,
-                                1_795_617_600_000_000_000,
-                            )
-                            .expect("decode live ws trades");
-                            for (product_id, _, _) in decoded {
-                                if product_id == "BTC-USD" {
-                                    trade_count += 1;
-                                }
-                            }
-                        }
-                        CoinbaseWsEvent::L2Data {
-                            timestamp_nanos,
-                            events,
-                            ..
-                        } => {
-                            let msgs =
-                                decode_l2_events(&events, timestamp_nanos).expect("decode live l2");
-                            for msg in msgs {
-                                if msg.product_id == "BTC-USD" {
-                                    let _ = book.apply(&msg);
-                                }
-                            }
-                        }
-                        CoinbaseWsEvent::Subscriptions { .. } | CoinbaseWsEvent::Ignored { .. } => {
-                        }
-                    }
+                    apply_live_ws_text(&text, &mut got_hb, &mut trade_count, &mut book, &mut seq);
                     if got_hb && trade_count > 0 && book.is_synced() {
                         break;
                     }

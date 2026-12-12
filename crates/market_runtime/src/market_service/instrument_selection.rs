@@ -800,10 +800,13 @@ impl Coordinator<'_> {
                 && self.provisional_default.as_ref() != Some(&key)
             {
                 let same_terms = installed.provider_symbol == instrument.provider_symbol
+                    && installed.display_symbol == instrument.display_symbol
                     && installed.venue_id == instrument.venue_id
                     && installed.entitlement_id == instrument.entitlement_id
                     && installed.price_scale == instrument.price_scale
-                    && installed.quantity_scale == instrument.quantity_scale;
+                    && installed.quantity_scale == instrument.quantity_scale
+                    && installed.price_increment == instrument.price_increment
+                    && installed.contract_metadata == instrument.contract_metadata;
                 if same_terms {
                     // Selection generations are consumer-local and may arrive out
                     // of order when multiple panes resolve the same instrument

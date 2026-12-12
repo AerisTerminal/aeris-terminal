@@ -77,7 +77,6 @@ pub(crate) struct CheckboxRow {
     label: SharedString,
     checked: bool,
     disabled: bool,
-    compact: bool,
     theme: AerisTheme,
     on_change: Option<ChangeHandler>,
 }
@@ -94,17 +93,9 @@ impl CheckboxRow {
             label: label.into(),
             checked,
             disabled: false,
-            compact: false,
             theme: *theme,
             on_change: None,
         }
-    }
-
-    /// The dense size for a label inside a compact form field: a smaller box and
-    /// secondary label text, with no minimum row height.
-    pub(crate) fn compact(mut self) -> Self {
-        self.compact = true;
-        self
     }
 
     /// A checkbox that shows its value but cannot be changed.
@@ -128,13 +119,8 @@ impl RenderOnce for CheckboxRow {
         let ink = checkbox_ink(&self.theme, self.checked, self.disabled);
         let checked = self.checked;
         let disabled = self.disabled;
-        let compact = self.compact;
-        let (box_size, tick_size) = if compact { (12.0, 10.0) } else { (16.0, 12.0) };
-        let label_color = if compact && !disabled {
-            self.theme.colors.text_secondary
-        } else {
-            ink.label
-        };
+        let (box_size, tick_size) = (16.0, 12.0);
+        let label_color = ink.label;
         let focus_ring = self.theme.colors.ring_primary;
         let focus_handle = window
             .use_keyed_state(self.id.clone(), cx, |_, cx| cx.focus_handle())
@@ -176,10 +162,10 @@ impl RenderOnce for CheckboxRow {
                 Toggled::False
             })
             .aria_label(self.label.clone())
-            .when(!compact, |row| row.min_h(design_rems(30.0)))
+            .min_h(design_rems(30.0))
             .flex()
             .items_center()
-            .map(|row| if compact { row.gap_1p5() } else { row.gap_2() })
+            .gap_2()
             .rounded(radius)
             .border(platform_border_width(&self.theme))
             .border_color(gpui::transparent_black())
@@ -204,13 +190,7 @@ impl RenderOnce for CheckboxRow {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .map(|label| {
-                        if compact {
-                            label.text_xs()
-                        } else {
-                            label.text_sm()
-                        }
-                    })
+                    .text_sm()
                     .text_color(gpui_color(label_color))
                     .child(self.label),
             )

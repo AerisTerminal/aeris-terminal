@@ -100,11 +100,11 @@ mod tests {
     #[test]
     fn parses_combined_stream_kline_and_agg_trade_frames() {
         let kline_frame = r#"{"stream":"btcusdt@kline_1m","data":{"e":"kline","E":1795365615768,"s":"BTCUSDT","k":{"t":1795365600000,"T":1795365659999,"s":"BTCUSDT","i":"1m","o":"61240.0","h":"61275.0","l":"61220.0","c":"61260.5","v":"12.345","x":false}}}"#;
-        let parsed = parse_ws_frame(kline_frame).unwrap();
+        let parsed = parse_ws_frame(kline_frame).expect("parse kline frame");
         let BinanceWsEvent::Kline(raw) = parsed else {
             panic!("expected kline event");
         };
-        let (sym, interval, live) = decode_live_candle(&raw).unwrap();
+        let (sym, interval, live) = decode_live_candle(&raw).expect("decode live candle");
         assert_eq!(sym, "BTCUSDT");
         assert_eq!(interval, "1m");
         assert_eq!(live.bar.close, 6_126_050_000_000);
@@ -112,7 +112,7 @@ mod tests {
 
         let trade_frame = r#"{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":1795365615895,"a":3542566480,"s":"BTCUSDT","p":"61249.30","q":"0.014","T":1795365615890,"m":false}}"#;
         assert!(matches!(
-            parse_ws_frame(trade_frame).unwrap(),
+            parse_ws_frame(trade_frame).expect("parse trade frame"),
             BinanceWsEvent::AggTrade(_)
         ));
     }

@@ -252,6 +252,7 @@ impl AerisChartView {
         self.clear_active_legend_item();
         cx.emit(ChartHostEvent::Activate);
         if event.button == gpui::MouseButton::Left {
+            self.action_menu_origin = event.position;
             let (x, y) = self.pane_coords(event.position);
             if let Some(order_id) = self.draft_order_hit_at(x, y)
                 && let Some(order) = self

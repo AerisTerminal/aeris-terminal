@@ -318,6 +318,59 @@ pub(crate) fn fill_simulated(
     Ok(order)
 }
 
+pub(crate) type MissingBrokerOutcome =
+    (Order, OrderEventKind, &'static str, Option<OrderEventNote>);
+
+fn broker_report_status_and_kind(
+    current_status: OrderStatus,
+    report_filled: FixedPoint,
+    state: BrokerOrderState,
+    resolve_pending: bool,
+) -> (OrderStatus, OrderEventKind) {
+    let pending_request = !resolve_pending
+        && matches!(
+            current_status,
+            OrderStatus::PendingModify | OrderStatus::PendingCancel
+        );
+    let working = if report_filled.units() == 0 {
+        OrderStatus::Working
+    } else {
+        OrderStatus::PartiallyFilled
+    };
+    match state {
+        BrokerOrderState::Accepted if pending_request => (current_status, OrderEventKind::Accepted),
+        BrokerOrderState::Accepted => (working, OrderEventKind::Accepted),
+        BrokerOrderState::Replaced if current_status == OrderStatus::PendingCancel => {
+            (current_status, OrderEventKind::Modified)
+        }
+        BrokerOrderState::Replaced => (working, OrderEventKind::Modified),
+        BrokerOrderState::PartiallyFilled if pending_request => {
+            (current_status, OrderEventKind::Filled)
+        }
+        BrokerOrderState::PartiallyFilled => (working, OrderEventKind::Filled),
+        BrokerOrderState::Filled => (OrderStatus::Filled, OrderEventKind::Filled),
+        BrokerOrderState::Cancelled => (OrderStatus::Cancelled, OrderEventKind::Cancelled),
+        BrokerOrderState::Expired => (OrderStatus::Expired, OrderEventKind::Expired),
+        BrokerOrderState::CancelRejected if current_status == OrderStatus::PendingCancel => {
+            (working, OrderEventKind::Rejected)
+        }
+        BrokerOrderState::CancelRejected => (current_status, OrderEventKind::Rejected),
+        BrokerOrderState::Rejected if report_filled.units() > 0 => {
+            (OrderStatus::Cancelled, OrderEventKind::Rejected)
+        }
+        BrokerOrderState::Rejected => (OrderStatus::Rejected, OrderEventKind::Rejected),
+    }
+}
+
+fn broker_report_changed(binding: bool, current: &Order, updated: &Order) -> bool {
+    binding
+        || updated.status != current.status
+        || updated.quantity != current.quantity
+        || updated.filled_quantity != current.filled_quantity
+        || updated.limit_price != current.limit_price
+        || updated.stop_price != current.stop_price
+}
+
 /// Applies a broker report (or reconcile confirmation) only when a binding or fact changes.
 pub(crate) fn broker_report(
     current: &Order,
@@ -337,39 +390,12 @@ pub(crate) fn broker_report(
     ) {
         return Err(LifecycleError::InvalidTransition(current.status));
     }
-    let pending_request = !resolve_pending
-        && matches!(
-            current.status,
-            OrderStatus::PendingModify | OrderStatus::PendingCancel
-        );
-    let working = if report.filled_quantity.units() == 0 {
-        OrderStatus::Working
-    } else {
-        OrderStatus::PartiallyFilled
-    };
-    let (status, kind) = match state {
-        BrokerOrderState::Accepted if pending_request => (current.status, OrderEventKind::Accepted),
-        BrokerOrderState::Accepted => (working, OrderEventKind::Accepted),
-        BrokerOrderState::Replaced if current.status == OrderStatus::PendingCancel => {
-            (current.status, OrderEventKind::Modified)
-        }
-        BrokerOrderState::Replaced => (working, OrderEventKind::Modified),
-        BrokerOrderState::PartiallyFilled if pending_request => {
-            (current.status, OrderEventKind::Filled)
-        }
-        BrokerOrderState::PartiallyFilled => (working, OrderEventKind::Filled),
-        BrokerOrderState::Filled => (OrderStatus::Filled, OrderEventKind::Filled),
-        BrokerOrderState::Cancelled => (OrderStatus::Cancelled, OrderEventKind::Cancelled),
-        BrokerOrderState::Expired => (OrderStatus::Expired, OrderEventKind::Expired),
-        BrokerOrderState::CancelRejected if current.status == OrderStatus::PendingCancel => {
-            (working, OrderEventKind::Rejected)
-        }
-        BrokerOrderState::CancelRejected => (current.status, OrderEventKind::Rejected),
-        BrokerOrderState::Rejected if report.filled_quantity.units() > 0 => {
-            (OrderStatus::Cancelled, OrderEventKind::Rejected)
-        }
-        BrokerOrderState::Rejected => (OrderStatus::Rejected, OrderEventKind::Rejected),
-    };
+    let (status, kind) = broker_report_status_and_kind(
+        current.status,
+        report.filled_quantity,
+        state,
+        resolve_pending,
+    );
     let mut updated = Order {
         status,
         quantity: report.quantity,
@@ -391,13 +417,7 @@ pub(crate) fn broker_report(
     if status == OrderStatus::Filled {
         updated.filled_quantity = updated.quantity;
     }
-    if !binding
-        && updated.status == current.status
-        && updated.quantity == current.quantity
-        && updated.filled_quantity == current.filled_quantity
-        && updated.limit_price == current.limit_price
-        && updated.stop_price == current.stop_price
-    {
+    if !broker_report_changed(binding, current, &updated) {
         return Ok(None);
     }
     advance(&mut updated, owner_unix_nanos)?;
@@ -435,7 +455,7 @@ pub(crate) fn broker_missing(
     mut order: Order,
     bound: bool,
     owner_unix_nanos: i64,
-) -> Result<(Order, OrderEventKind, &'static str, Option<OrderEventNote>), LifecycleError> {
+) -> Result<MissingBrokerOutcome, LifecycleError> {
     if !matches!(
         order.status,
         OrderStatus::Pending
