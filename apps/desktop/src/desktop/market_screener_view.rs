@@ -343,7 +343,8 @@ fn header_cell(
     column_cell(spec, theme).child(
         div()
             .id(SharedString::from(format!("screener_sort_{}", spec.label)))
-            .h_full()
+            .size_full()
+            .when(numeric, gpui::Styled::justify_end)
             .flex()
             .items_center()
             .gap_1()
@@ -450,6 +451,11 @@ fn symbol_cell(row: &ScreenerRow, logo: Option<assets::ExchangeLogo>, theme: &Ae
         )
         .children(kind)
 }
+/// Keep GPUI pointer state with the instrument when a live sort reorders rows.
+pub(super) fn market_row_id(table: &str, exchange: &str, symbol: &str) -> SharedString {
+    format!("{table}:{}:{exchange}:{symbol}", exchange.len()).into()
+}
+
 fn table_row(
     terminal: &Entity<TerminalApp>,
     index: usize,
@@ -462,7 +468,7 @@ fn table_row(
     let open_terminal = terminal.clone();
     let open_row = row.clone();
     table_row_frame(ROW_HEIGHT)
-        .id(("market_screener_row", index))
+        .id(market_row_id("screener", &row.exchange, &row.symbol))
         // The final row meets the container's rounded border, which also separates it.
         .map(|frame| {
             if last {
@@ -638,34 +644,17 @@ pub(super) fn screener_row_menu_layer(
         });
     });
     let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
-    div()
-        .id("market_screener_row_menu_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, _, cx| {
-            dismiss.update(cx, |terminal, terminal_cx| {
-                terminal.close_screener_row_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            dismiss_right.update(cx, |terminal, terminal_cx| {
-                terminal.close_screener_row_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .child(
-            MenuPanel::new("market_screener_row_menu", MenuPlacement::At(origin), theme)
-                .width(px(ROW_MENU_WIDTH))
-                .animate_from(animation_origin)
-                .child(add),
-        )
-        .into_any_element()
+
+    menu_scrim("market_screener_row_menu_scrim", move |_, cx| {
+        dismiss.update(cx, TerminalApp::close_screener_row_menu);
+    })
+    .child(
+        MenuPanel::new("market_screener_row_menu", MenuPlacement::At(origin), theme)
+            .width(px(ROW_MENU_WIDTH))
+            .animate_from(animation_origin)
+            .child(add),
+    )
+    .into_any_element()
 }
 
 /// Opens a row's menu at a right click on it.

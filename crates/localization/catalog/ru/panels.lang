@@ -451,6 +451,13 @@ study_inputs = Входные параметры
 study_style = Стиль
 study_settings = Настройки индикатора
 study_editor = Редактор индикаторов
+study_editor_dock = Закрепить редактор справа
+study_editor_float = Показывать редактор поверх графика
+study_editor_bottom = Закрепить редактор снизу
+study_editor_expand = Развернуть редактор
+study_editor_restore = Восстановить размер редактора
+study_editor_hide = Скрыть редактор
+study_editor_close = Закрыть редактор
 study_editor_revert = Вернуть последнюю рабочую версию
 study_editor_no_projects = Пользовательских проектов пока нет. Выберите шаблон для создания.
 

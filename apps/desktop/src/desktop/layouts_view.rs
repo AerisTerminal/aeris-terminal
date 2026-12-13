@@ -2,16 +2,17 @@
 //! copying, creating and deleting saved layouts, and the prompts that ask whether to save a
 //! layout with unsaved changes before its tab or the window closes.
 
+use super::market_screener::AppView;
 use super::*;
 use aeris_desktop::command_registry::CommandId;
-use aeris_localization::{common, shell, tr, tr_count};
+use aeris_localization::{common, panels, shell, tr, tr_count};
 use chart_sync::ChartSyncKind;
 use layout_library::MAXIMUM_SAVED_LAYOUTS;
 
-const START_PAGE_WIDTH: f32 = 720.0;
+const START_PAGE_WIDTH: f32 = 880.0;
 const START_PAGE_PADDING_Y: f32 = 48.0;
 const START_PAGE_PADDING_X: f32 = 24.0;
-const START_PAGE_GAP: f32 = 12.0;
+const START_PAGE_GAP: f32 = 6.0;
 const START_PAGE_SEARCH_WIDTH: f32 = 260.0;
 const START_PAGE_SEARCH_HEIGHT: f32 = 28.0;
 const LAYOUT_CARD_ICON_SIZE: f32 = 36.0;
@@ -589,6 +590,9 @@ impl TerminalApp {
             .flex()
             .items_center()
             .justify_between()
+            .mt_6()
+            .mb_2()
+            .flex_wrap()
             .gap_4()
             .child(
                 div()
@@ -656,9 +660,9 @@ impl TerminalApp {
                         .gap(px(START_PAGE_GAP))
                         .py(px(START_PAGE_PADDING_Y))
                         .px(px(START_PAGE_PADDING_X))
-                        .child(header)
+                        .child(Self::start_page_actions(terminal, &theme))
                         .children(error)
-                        .child(Self::create_layout_card(terminal, &theme))
+                        .child(header)
                         .children(cards)
                         .children(empty),
                 )
@@ -666,24 +670,80 @@ impl TerminalApp {
         )
     }
 
-    fn create_layout_card(terminal: &Entity<Self>, theme: &AerisTheme) -> AnyElement {
-        let create = terminal.clone();
-        layout_card_frame(("create_layout_card", 0), theme)
+    fn start_page_actions(terminal: &Entity<Self>, theme: &AerisTheme) -> Div {
+        let actions = [
+            (
+                AppView::Terminal,
+                HugeIcon::Add,
+                tr!(shell::LAYOUT_CREATE_TITLE),
+                tr!(shell::CREATE_LAYOUT_DETAIL),
+            ),
+            (
+                AppView::Screener,
+                AppView::Screener.icon(),
+                AppView::Screener.label(),
+                tr!(panels::SCREENER_CATEGORY_ALL),
+            ),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
             .child(
-                layout_card_body(
-                    ("create_layout_card_body", 0),
-                    HugeIcon::Add,
-                    tr!(shell::LAYOUT_CREATE_TITLE),
-                    tr!(shell::CREATE_LAYOUT_DETAIL).to_string(),
-                    theme,
-                )
-                .on_click(move |_, window, cx| {
-                    create.update(cx, |terminal, cx| {
-                        terminal.create_layout_from_start_page(window, cx);
-                    });
-                }),
+                div()
+                    .text_2xl()
+                    .font_weight(platform_font_weight(TypographyRole::Strong))
+                    .text_color(gpui_color(theme.colors.text_default))
+                    .child(tr!(panels::NEW_TAB)),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .children(actions.into_iter().enumerate().map(
+                        |(index, (view, icon, title, detail))| {
+                            let open = terminal.clone();
+                            let id = u64::try_from(index).expect("two page actions");
+                            layout_card_frame(("create_layout_card", id))
+                                .flex_1()
+                                .min_w(px(240.0))
+                                .border(platform_border_width(theme))
+                                .border_color(gpui_color(theme.colors.border_secondary))
+                                .bg(gpui_color(theme.colors.surface_secondary))
+                                .child(
+                                    layout_card_body(
+                                        ("create_layout_card_body", id),
+                                        icon,
+                                        title,
+                                        detail.to_owned(),
+                                        theme,
+                                    )
+                                    .on_secondary_surface()
+                                    .py_5()
+                                    .on_click(
+                                        move |_, window, cx| {
+                                            open.update(cx, |terminal, cx| {
+                                                terminal.create_page_from_start(view, window, cx);
+                                            });
+                                        },
+                                    ),
+                                )
+                        },
+                    )),
+            )
+    }
+
+    pub(super) fn create_page_from_start(
+        &mut self,
+        view: AppView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_layout_from_start_page(window, cx);
+        if !self.start_page_shown() {
+            self.switch_page(view, window, cx);
+        }
     }
 
     fn layout_card(
@@ -712,7 +772,7 @@ impl TerminalApp {
             .on_dismiss(move |_, cx| {
                 dismiss.update(cx, TerminalApp::close_layout_menus);
             });
-        layout_card_frame(("layout_card", layout_id), theme)
+        layout_card_frame(("layout_card", layout_id))
             .child(
                 layout_card_body(
                     ("layout_card_body", layout_id),
@@ -1083,17 +1143,13 @@ impl TerminalApp {
     }
 }
 
-fn layout_card_frame(id: (&'static str, u64), theme: &AerisTheme) -> Stateful<Div> {
-    let colors = theme.colors;
+fn layout_card_frame(id: (&'static str, u64)) -> Stateful<Div> {
     div()
         .id(id)
         .w_full()
         .flex()
         .items_center()
         .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
-        .border(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary))
-        .bg(gpui_color(colors.surface_secondary))
 }
 
 fn layout_card_body(
@@ -1106,7 +1162,6 @@ fn layout_card_body(
     let colors = theme.colors;
     Button::new(id, theme)
         .variant(ButtonVariant::Ghost)
-        .on_secondary_surface()
         .flex_1()
         .min_w_0()
         .h_auto()
@@ -1122,8 +1177,8 @@ fn layout_card_body(
                 .items_center()
                 .justify_center()
                 .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
-                .bg(gpui_color(colors.surface_primary))
-                .child(header_icon(icon)),
+                .bg(gpui_color(colors.surface_secondary))
+                .child(header_icon(icon).color(gpui_color(colors.accent))),
         )
         .child(
             div()

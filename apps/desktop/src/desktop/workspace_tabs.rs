@@ -2258,8 +2258,9 @@ impl TerminalApp {
     pub(super) fn drawing_favorites_overlay(
         &self,
         terminal: &Entity<Self>,
+        title_height: f32,
         chart_top: f32,
-        window: &Window,
+        viewport: gpui::Size<gpui::Pixels>,
         cx: &App,
     ) -> Option<AnyElement> {
         drawing_favorites_toolbar_layer(
@@ -2269,7 +2270,8 @@ impl TerminalApp {
                 menu: self.chrome.tool_menu(),
                 state: self.active_surface().read(cx).drawing_toolbar_state(cx),
                 default_origin: drawing_favorites_default_origin(chart_top),
-                viewport: window.viewport_size(),
+                title_height: px(title_height),
+                viewport,
             },
             &self.theme,
         )

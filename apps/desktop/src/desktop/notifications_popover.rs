@@ -338,25 +338,12 @@ fn notifications_layer(
         .header(header)
         .children(rows);
     let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
-    div()
-        .id("notifications_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, _, cx| {
-            dismiss.update(cx, TerminalApp::close_notifications);
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            dismiss_right.update(cx, TerminalApp::close_notifications);
-            cx.stop_propagation();
-        })
-        .child(div().absolute().left(left).bottom(bottom).child(panel))
-        .into_any_element()
+
+    menu_scrim("notifications_scrim", move |_, cx| {
+        dismiss.update(cx, TerminalApp::close_notifications);
+    })
+    .child(div().absolute().left(left).bottom(bottom).child(panel))
+    .into_any_element()
 }
 
 impl TerminalApp {

@@ -442,6 +442,13 @@ study_inputs = 入力
 study_style = スタイル
 study_settings = スタディ設定
 study_editor = スタディエディタ
+study_editor_dock = エディタを右に固定
+study_editor_float = チャートの上にエディタを重ねる
+study_editor_bottom = エディタを下に固定
+study_editor_expand = エディタを最大化
+study_editor_restore = エディタのサイズを戻す
+study_editor_hide = エディタを隠す
+study_editor_close = エディタを閉じる
 study_editor_revert = 前回の正常版に戻す
 study_editor_no_projects = カスタムスタディプロジェクトはまだありません。テンプレートを選択して作成してください。
 

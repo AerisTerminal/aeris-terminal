@@ -11,8 +11,9 @@ use super::market_scan::{
 use super::market_screener::{MarketScreener, ScreenerTab};
 use super::market_screener_view::{
     CONTROL_HEIGHT, EXCHANGE_LOGO_SIZE, FOOTER_HEIGHT, MARKET_MIN_WIDTH, ROW_HEIGHT,
-    SORT_ICON_SIZE, TABLE_HEADER_HEIGHT, direction_color, rank_cell, row_menu_on_right_click,
-    table_cell, table_inner_radius, table_row_frame, watchlist_status_line,
+    SORT_ICON_SIZE, TABLE_HEADER_HEIGHT, direction_color, market_row_id, rank_cell,
+    row_menu_on_right_click, table_cell, table_inner_radius, table_row_frame,
+    watchlist_status_line,
 };
 use super::saved_scans::MAXIMUM_SAVED_SCANS;
 use super::*;
@@ -903,7 +904,8 @@ fn header_cell(ui: Ui<'_>, index: usize, column: &ResultColumn, last: bool) -> D
     result_cell(column, last, ui.theme).child(
         div()
             .id(("market_scan_sort", index))
-            .h_full()
+            .size_full()
+            .when(numeric, gpui::Styled::justify_end)
             .min_w_0()
             .flex()
             .items_center()
@@ -1025,7 +1027,7 @@ fn result_row(
         Some(cell(LEADING_RESULT_COLUMNS + offset)?.child(value.clone()))
     });
     table_row_frame(ROW_HEIGHT)
-        .id(("market_scan_row", index))
+        .id(market_row_id("scan", &row.exchange, &row.symbol))
         // The final row meets the container's rounded border, which also separates it.
         .map(|frame| {
             if last {

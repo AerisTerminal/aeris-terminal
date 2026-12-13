@@ -80,6 +80,8 @@ pub(super) struct RemovedTab {
 }
 
 pub(super) struct TabStrip {
+    /// Width occupied by non-tab title controls, independent of window resizing.
+    pub(super) reserved_width: gpui::Pixels,
     /// Never empty: closing the last tab closes the window instead.
     tabs: Vec<WorkspaceTab>,
     active: usize,
@@ -94,6 +96,7 @@ impl TabStrip {
             .and_then(|id| tabs.iter().position(|tab| tab.id == id))
             .unwrap_or(0);
         let mut strip = Self {
+            reserved_width: gpui::px(0.0),
             tabs,
             active,
             drag: None,

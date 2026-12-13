@@ -184,7 +184,15 @@ pub(super) fn terminal_header(
 ) -> impl IntoElement + use<> {
     let theme = state.theme;
     let controls = header_controls(app, state, menus);
+    let dismiss = app.clone();
     div()
+        .id("terminal_header")
+        .debug_selector(|| "terminal_header".into())
+        // The chart overlay scrim begins below the header. Controls consume their
+        // own clicks, so a click reaching this row is on unoccupied header space.
+        .on_click(move |_, window, cx| {
+            dismiss.update(cx, |surface, cx| surface.close_chrome_overlay(window, cx));
+        })
         .w_full()
         .h(px(theme.dimensions.app_header_height))
         .flex()
@@ -217,6 +225,7 @@ fn header_brand(theme: &AerisTheme) -> Stateful<Div> {
 
 #[derive(Clone, Copy)]
 pub(super) struct WorkspaceTabBarState<'a> {
+    pub(super) reserved_width: Pixels,
     pub(super) workspaces: &'a [WorkspaceTab],
     /// Whether each workspace's layout has unsaved changes, in workspace order.
     pub(super) unsaved: &'a [bool],
@@ -296,6 +305,37 @@ pub(super) fn title_bar_fill(theme: &AerisTheme) -> ThemeColor {
         .over(theme.colors.surface_primary)
 }
 
+const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+const MIN_DRAG_WIDTH: f32 = 12.0;
+
+// Measure the space left by the actual profile, localized page selector and
+// platform window controls. The drag region takes all spare width after the tabs.
+fn title_bar_content(terminal: &Entity<TerminalApp>, previous: Pixels) -> Div {
+    let owner = terminal.clone();
+    div()
+        .h_full()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .items_center()
+        .overflow_x_hidden()
+        .on_children_prepainted(move |bounds, window, cx| {
+            let [_, tabs, drag] = bounds.as_slice() else {
+                return;
+            };
+            let reserved =
+                (window.viewport_size().width - drag.right() + tabs.left() + px(MIN_DRAG_WIDTH))
+                    .ceil();
+            if reserved == previous {
+                return;
+            }
+            owner.update(cx, |app, cx| {
+                app.tabs.reserved_width = reserved;
+                cx.notify();
+            });
+        })
+}
+
 pub(super) fn workspace_title_bar(
     terminal: &Entity<TerminalApp>,
     state: &WorkspaceTabBarState<'_>,
@@ -308,7 +348,7 @@ pub(super) fn workspace_title_bar(
         div()
             .id("workspace_window_drag_region")
             .h_full()
-            .min_w(px(12.0))
+            .min_w(px(MIN_DRAG_WIDTH))
             .flex_1(),
         terminal,
     );
@@ -352,13 +392,7 @@ pub(super) fn workspace_title_bar(
                 .bg(gpui_color(theme.colors.border_primary)),
         )
         .child(
-            div()
-                .h_full()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .items_center()
-                .overflow_x_hidden()
+            title_bar_content(terminal, state.reserved_width)
                 .child(profile_region)
                 .child(tabs)
                 .child(drag_region),
@@ -393,7 +427,7 @@ fn workspace_caption_control(
     let focus_border = platform_border_width(theme);
     let control = div()
         .id(id)
-        .w(px(46.0))
+        .w(px(CAPTION_BUTTON_WIDTH))
         .h_full()
         .flex_none()
         .flex()
@@ -600,6 +634,7 @@ pub(super) fn header_controls(
 }
 fn header_track() -> Div {
     div()
+        .gap_1()
         .w_full()
         .h_full()
         .min_w_0()
@@ -1004,7 +1039,6 @@ fn connection_headline(presentation: &ConnectionPresentation, theme: &AerisTheme
         .map(SharedString::from);
     let dot_color = (presentation.color)(theme);
     let halo_color = (presentation.pill_bg)(theme);
-    let headline_color = (presentation.pill_text)(theme);
     div()
         .flex()
         .flex_col()
@@ -1029,17 +1063,11 @@ fn connection_headline(presentation: &ConnectionPresentation, theme: &AerisTheme
                     div()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui_color(headline_color))
                         .child(headline),
                 ),
         )
         .when_some(countdown_summary, |col, summary| {
-            col.child(
-                div()
-                    .text_xs()
-                    .text_color(gpui_color(theme.colors.text_secondary))
-                    .child(summary),
-            )
+            col.child(div().text_xs().child(summary))
         })
 }
 fn connection_tooltip(presentation: ConnectionPresentation, theme: &AerisTheme) -> TooltipSpec {
@@ -1073,22 +1101,19 @@ fn connection_tooltip(presentation: ConnectionPresentation, theme: &AerisTheme) 
                             tr!(shell::CONNECTION_PROVIDER),
                             presentation.provider.into(),
                             false,
-                            theme,
                         ))
                         .child(connection_tooltip_status_row(
                             tr!(shell::CONNECTION_STATUS),
                             presentation.status.into(),
                             feed_dot_color,
-                            theme,
                         ))
                         .child(connection_tooltip_row(
                             tr!(shell::CONNECTION_LATENCY),
                             presentation.latency.clone().into(),
                             true,
-                            theme,
                         ))
                         .children(presentation.market_rows.iter().map(|(label, value)| {
-                            connection_tooltip_row(label, value.clone().into(), false, theme)
+                            connection_tooltip_row(label, value.clone().into(), false)
                         })),
                 )
                 .into_any_element()
@@ -1105,13 +1130,7 @@ fn session_timeline_element(
     let start_label = SharedString::from(timeline.start_label.clone());
     let end_label = SharedString::from(timeline.end_label.clone());
     let time_zone = SharedString::from(timeline.time_zone.clone());
-    let time_label = |label: SharedString| {
-        div()
-            .map(numeric_text)
-            .text_size(px(10.0))
-            .text_color(gpui_color(theme.colors.text_tertiary))
-            .child(label)
-    };
+    let time_label = |label: SharedString| div().map(numeric_text).text_size(px(10.0)).child(label);
     div()
         .w_full()
         .flex()
@@ -1159,12 +1178,7 @@ fn session_timeline_element(
                 .items_center()
                 .justify_between()
                 .child(time_label(start_label))
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(gpui_color(theme.colors.text_tertiary))
-                        .child(time_zone),
-                )
+                .child(div().text_size(px(10.0)).child(time_zone))
                 .child(time_label(end_label)),
         )
 }
@@ -1173,19 +1187,13 @@ fn connection_tooltip_status_row(
     label: &'static str,
     value: SharedString,
     dot_color: ThemeColor,
-    theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap_4()
-        .child(
-            div()
-                .text_xs()
-                .text_color(gpui_color(theme.colors.text_tertiary))
-                .child(label),
-        )
+        .child(div().text_xs().child(label))
         .child(
             div()
                 .flex()
@@ -1198,12 +1206,7 @@ fn connection_tooltip_status_row(
                         .rounded_full()
                         .bg(gpui_color(dot_color)),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(gpui_color(theme.colors.text_default))
-                        .child(value),
-                ),
+                .child(div().text_xs().child(value)),
         )
 }
 
@@ -1211,31 +1214,14 @@ fn connection_tooltip_row(
     label: &'static str,
     value: SharedString,
     numeric: bool,
-    theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap_4()
-        .child(
-            div()
-                .text_xs()
-                .text_color(gpui_color(theme.colors.text_tertiary))
-                .child(label),
-        )
-        .child(if numeric {
-            div()
-                .map(numeric_text)
-                .text_xs()
-                .text_color(gpui_color(theme.colors.text_default))
-                .child(value)
-        } else {
-            div()
-                .text_xs()
-                .text_color(gpui_color(theme.colors.text_default))
-                .child(value)
-        })
+        .child(div().text_xs().child(label))
+        .child(div().when(numeric, numeric_text).text_xs().child(value))
 }
 
 #[derive(Clone)]

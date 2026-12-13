@@ -442,6 +442,13 @@ study_inputs = 입력값
 study_style = 스타일
 study_settings = 지표 설정
 study_editor = 지표 편집기
+study_editor_dock = 편집기를 오른쪽에 고정
+study_editor_float = 차트 위에 편집기 띄우기
+study_editor_bottom = 편집기를 아래에 고정
+study_editor_expand = 편집기 최대화
+study_editor_restore = 편집기 크기 복원
+study_editor_hide = 편집기 숨기기
+study_editor_close = 편집기 닫기
 study_editor_revert = 마지막 정상 버전으로 되돌리기
 study_editor_no_projects = 아직 사용자 지정 지표 프로젝트가 없습니다. 템플릿을 선택하여 생성하세요.
 

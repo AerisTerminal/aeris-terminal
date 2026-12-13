@@ -112,18 +112,7 @@ impl TooltipPlacement {
     }
 }
 
-/// The tail triangle with its two sides moved `offset` outward (inward when negative) and its
-/// base `depth` past the body edge toward the trigger (into the body when negative).
-fn tail_triangle(
-    base: Point<Pixels>,
-    outward: (f32, f32),
-    offset: f32,
-    depth: f32,
-) -> [Point<Pixels>; 3] {
-    let (half_width, length) = (TOOLTIP_TAIL_HALF_WIDTH, TOOLTIP_TAIL_LENGTH);
-    let side = half_width.hypot(length);
-    let tip = length + offset * side / half_width;
-    let half = half_width + offset * side / length - depth * half_width / length;
+fn tail_triangle(base: Point<Pixels>, outward: (f32, f32)) -> [Point<Pixels>; 3] {
     let along = (outward.1.abs(), outward.0.abs());
     let at = |across: f32, out: f32| {
         point(
@@ -131,12 +120,14 @@ fn tail_triangle(
             base.y + px(along.1 * across + outward.1 * out),
         )
     };
-    [at(-half, depth), at(0.0, tip), at(half, depth)]
+    [
+        at(-TOOLTIP_TAIL_HALF_WIDTH, 0.0),
+        at(0.0, TOOLTIP_TAIL_LENGTH),
+        at(TOOLTIP_TAIL_HALF_WIDTH, 0.0),
+    ]
 }
 
-/// Paints the tail in the body's own layers so its edges continue the body's: the
-/// `border-secondary` edge (starting at the body's outer edge, so a translucent edge is never
-/// doubled) and the `surface-secondary` fill that opens the body edge under the tail.
+/// The tail and body share one borderless surface.
 fn paint_tail(
     window: &mut Window,
     body: Bounds<Pixels>,
@@ -145,7 +136,7 @@ fn paint_tail(
     theme: &AerisTheme,
 ) {
     let colors = theme.colors;
-    let edge = theme.dimensions.border_width;
+
     let scale = window.scale_factor();
     let snap = |value: Pixels| px((f32::from(value) * scale).round() / scale);
     let base = placement.tail_base(body, trigger);
@@ -154,20 +145,14 @@ fn paint_tail(
         TooltipPlacement::Left | TooltipPlacement::Right => point(base.x, snap(base.y)),
     };
     let outward = placement.toward_trigger();
-    let layers = [
-        (0.0, 0.0, colors.border_secondary),
-        (-edge, -edge, colors.surface_secondary),
-    ];
-    for (offset, depth, color) in layers {
-        let [start, tip, end] = tail_triangle(base, outward, offset, depth);
-        let mut path = PathBuilder::fill();
-        path.move_to(start);
-        path.line_to(tip);
-        path.line_to(end);
-        path.close();
-        if let Ok(path) = path.build() {
-            window.paint_path(path, gpui_color(color));
-        }
+    let [start, tip, end] = tail_triangle(base, outward);
+    let mut path = PathBuilder::fill();
+    path.move_to(start);
+    path.line_to(tip);
+    path.line_to(end);
+    path.close();
+    if let Ok(path) = path.build() {
+        window.paint_path(path, gpui_color(colors.surface_secondary));
     }
 }
 
@@ -175,7 +160,7 @@ fn paint_tail(
 #[derive(Clone)]
 pub struct TooltipSpec {
     content: TooltipContent,
-    theme: AerisTheme,
+    mode: aeris_design_system::ThemeMode,
     show_delay: Duration,
     placement: TooltipPlacement,
 }
@@ -212,7 +197,7 @@ impl TooltipSpec {
     fn with_content(content: TooltipContent, theme: &AerisTheme) -> Self {
         Self {
             content,
-            theme: *theme,
+            mode: theme.mode.toggled(),
             show_delay: Duration::from_millis(500),
             placement: TooltipPlacement::default(),
         }
@@ -235,27 +220,22 @@ impl TooltipSpec {
         self.show_delay
     }
 
-    /// The Theme System floating-layer look: `surface-secondary` with a 1px
-    /// `border-secondary` edge.
-    fn surface(&self, cx: &App) -> Div {
-        let colors = self.theme.colors;
-        let edge = px(self.theme.dimensions.border_width);
+    fn surface(&self, theme: &AerisTheme, cx: &App) -> Div {
+        let colors = theme.colors;
         let base = div()
             .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
-            .border(edge)
-            .border_color(gpui_color(colors.border_secondary))
             .bg(gpui_color(colors.surface_secondary))
             .font_family(platform_font_family())
             .font_weight(gpui::FontWeight(f32::from(
                 platform_typography().weight(TypographyRole::Normal),
             )))
             .text_xs()
-            .text_color(gpui_color(colors.text_default));
+            .text_color(gpui_color(colors.text_primary));
         let label = match &self.content {
             TooltipContent::Static(label) => label.clone(),
             TooltipContent::Dynamic(label) => label(cx),
             TooltipContent::Rich(content) => {
-                return base.px_3().py_2().child(content(&self.theme));
+                return base.px_3().py_2().child(content(theme));
             }
         };
         base.px(px(10.0))
@@ -413,7 +393,7 @@ fn tooltip_layer(
     let motion = SpringAnimation::new(TOOLTIP_SPRING)
         .to(if showing { 1.0_f32 } else { 0.0 })
         .from(0.0);
-    let theme = spec.theme;
+    let theme = AerisTheme::for_mode(spec.mode);
     // Pinned to the body: an absolute element without insets sits after the body instead.
     let tail = div()
         .debug_selector(|| "TOOLTIP_TAIL".into())
@@ -428,7 +408,7 @@ fn tooltip_layer(
         );
     let surface = div()
         .relative()
-        .child(spec.surface(cx))
+        .child(spec.surface(&theme, cx))
         .child(tail)
         .with_spring("tooltip_motion", motion, move |surface, progress| {
             let travel = TOOLTIP_SLIDE * (1.0 - progress);
@@ -663,11 +643,27 @@ mod tests {
     #[test]
     fn the_tail_tip_reaches_into_the_gap_toward_the_trigger() {
         let base = point(px(150.0), px(76.0));
-        let [start, tip, end] =
-            tail_triangle(base, TooltipPlacement::Top.toward_trigger(), 0.0, 0.0);
+        let [start, tip, end] = tail_triangle(base, TooltipPlacement::Top.toward_trigger());
         assert_eq!(tip, point(px(150.0), px(76.0 + TOOLTIP_TAIL_LENGTH)));
         assert_eq!((start.y, end.y), (px(76.0), px(76.0)));
         assert!(start.x < base.x && end.x > base.x);
+    }
+
+    #[test]
+    fn tooltip_uses_the_opposite_palette() {
+        for (app, tip) in [
+            (AerisTheme::light(), AerisTheme::dark()),
+            (AerisTheme::dark(), AerisTheme::light()),
+        ] {
+            let spec = TooltipSpec::new("test", &app);
+            let palette = AerisTheme::for_mode(spec.mode);
+            assert_eq!(palette.mode, tip.mode);
+            assert_eq!(palette.colors.text_primary, tip.colors.text_primary);
+            assert_eq!(
+                palette.colors.surface_secondary,
+                tip.colors.surface_secondary
+            );
+        }
     }
 
     #[test]

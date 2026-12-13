@@ -446,6 +446,13 @@ study_inputs = Entradas
 study_style = Estilo
 study_settings = Configurações do estudo
 study_editor = Editor de estudos
+study_editor_dock = Acoplar editor à direita
+study_editor_float = Sobrepor editor ao gráfico
+study_editor_bottom = Acoplar editor embaixo
+study_editor_expand = Expandir editor
+study_editor_restore = Restaurar tamanho do editor
+study_editor_hide = Ocultar editor
+study_editor_close = Fechar editor
 study_editor_revert = Reverter para última versão válida
 study_editor_no_projects = Nenhum projeto personalizado ainda. Escolha um modelo para criar um.
 

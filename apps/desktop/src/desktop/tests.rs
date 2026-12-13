@@ -1427,6 +1427,155 @@ mod timeframe_input {
         (terminal, requests, cx)
     }
 
+    fn editor_control_click(cx: &mut VisualTestContext, selector: &'static str) {
+        let panel = cx
+            .debug_bounds("study_editor_panel")
+            .expect("editor visible");
+        let button = cx.debug_bounds(selector).expect(selector);
+        assert!(button.size.width >= px(20.0) && button.left() >= panel.left());
+        assert!(button.right() <= panel.right());
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn editor_does_not_push_favorites_across_the_header(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        update_terminal(&terminal, cx, |app, _, cx| {
+            let favorites = &mut app.chrome.preferences_mut().drawing_favorites;
+            favorites.toggle_kind(aeris_chart_integration::ChartDrawingKind::TrendLine);
+            favorites.toolbar_origin = Some((1100.0, 52.0));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let original = cx
+            .debug_bounds("drawing_favorites_toolbar")
+            .expect("favorites");
+        update_terminal(&terminal, cx, |app, window, cx| {
+            let root =
+                std::env::temp_dir().join(format!("aeris-editor-favorites-{}", std::process::id()));
+            app.study_editor = Some(
+                crate::desktop::study_editor_dialog::StudyEditorDialogState::open(
+                    &root, &app.theme, window, cx,
+                ),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("study_editor_panel")
+                .expect("editor")
+                .left()
+                < original.left()
+        );
+        assert_eq!(cx.debug_bounds("drawing_favorites_toolbar"), Some(original));
+    }
+
+    #[gpui::test]
+    fn blank_header_space_dismisses_the_indicator_menu(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.simulate_resize(gpui::size(px(1600.0), px(900.0)));
+        let surface = cx.read(|cx| terminal.read(cx).active_surface());
+        cx.update(|window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.open_chrome_overlay(ChromeOverlay::Indicator, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read(|cx| surface.read(cx).chrome.open_overlay()),
+            Some(ChromeOverlay::Indicator)
+        );
+        let header = cx.debug_bounds("terminal_header").expect("header");
+        cx.simulate_click(header.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.read(|cx| surface.read(cx).chrome.open_overlay().is_none()));
+    }
+
+    #[gpui::test]
+    fn outside_press_dismisses_navigation_before_release(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        update_terminal(&terminal, cx, |app, _, cx| {
+            app.toggle_app_navigation_at(gpui::point(px(110.0), px(20.0)), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| terminal.read(cx).app_navigation_open()));
+        let empty = gpui::point(px(900.0), px(500.0));
+        cx.simulate_mouse_down(empty, gpui::MouseButton::Left, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(!cx.read(|cx| terminal.read(cx).app_navigation_open()));
+    }
+
+    #[gpui::test]
+    fn study_editor_panel_resizes_docks_and_keeps_draft_on_hide(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+        let body = "editor_workspace_body";
+        let original = cx.debug_bounds(body).expect("workspace");
+        let source = update_terminal(&terminal, cx, |app, window, cx| {
+            let root =
+                std::env::temp_dir().join(format!("aeris-editor-test-{}", std::process::id()));
+            let editor = crate::desktop::study_editor_dialog::StudyEditorDialogState::open(
+                &root, &app.theme, window, cx,
+            );
+            let source = editor.source_input.entity_id();
+            app.study_editor = Some(editor);
+            cx.notify();
+            source
+        });
+        cx.run_until_parked();
+        let floating = cx.debug_bounds("study_editor_panel").expect("floating");
+        assert_eq!(cx.debug_bounds(body), Some(original));
+        assert_eq!(floating.top(), original.top());
+        assert_eq!(floating.bottom(), original.bottom());
+        let hit = cx
+            .debug_bounds("study_editor_width_handle")
+            .expect("grip")
+            .center();
+        let end = gpui::point(floating.right() - px(100.0), hit.y);
+        let button = gpui::MouseButton::Left;
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_move(hit, None, modifiers);
+        cx.simulate_mouse_down(hit, button, modifiers);
+        cx.simulate_mouse_move(gpui::point(hit.x + px(8.0), hit.y), Some(button), modifiers);
+        cx.simulate_mouse_move(end, Some(button), modifiers);
+        cx.simulate_mouse_up(end, button, modifiers);
+        cx.run_until_parked();
+        let narrow = cx.debug_bounds("study_editor_panel").expect("resized");
+        assert_eq!(narrow.size.width, px(380.0));
+        editor_control_click(cx, "study_editor_dock_toggle");
+        assert!(cx.debug_bounds(body).expect("docked workspace").right() < narrow.left());
+        editor_control_click(cx, "study_editor_expand_toggle");
+        assert_eq!(cx.debug_bounds("study_editor_panel"), Some(original));
+        editor_control_click(cx, "study_editor_expand_toggle");
+        assert_eq!(cx.debug_bounds("study_editor_panel"), Some(narrow));
+        editor_control_click(cx, "study_editor_hide_btn");
+        assert_eq!(cx.debug_bounds(body), Some(original));
+        assert!(cx.debug_bounds("study_editor_panel").is_none());
+        update_terminal(&terminal, cx, TerminalApp::toggle_study_editor_panel);
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert_eq!(
+                terminal
+                    .read(cx)
+                    .visible_study_editor()
+                    .expect("restored")
+                    .source_input
+                    .entity_id(),
+                source
+            );
+        });
+        editor_control_click(cx, "study_editor_close_btn");
+        cx.read(|cx| assert!(terminal.read(cx).study_editor.is_none()));
+    }
+
     fn frames_idle(terminal: &Entity<TerminalApp>, cx: &VisualTestContext) -> bool {
         cx.read(|cx| terminal.read(cx).frames.is_idle())
     }
@@ -3084,6 +3233,57 @@ mod timeframe_input {
             2,
             "closing the placeholder closes no workspace"
         );
+    }
+
+    #[gpui::test]
+    fn chart_screener_and_new_tab_share_width_after_resizing(cx: &mut TestAppContext) {
+        use super::super::market_screener::AppView;
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
+        cx.run_until_parked();
+        let viewport = cx.debug_bounds("workspace_tab_viewport").expect("strip");
+        let only = cx.debug_bounds("workspace_tab_0").expect("only tab");
+        assert!(viewport.right() - only.right() >= px(15.0));
+        update_terminal(&terminal, cx, TerminalApp::open_start_page);
+        update_terminal(&terminal, cx, |terminal, window, cx| {
+            terminal.create_page_from_start(AppView::Screener, window, cx);
+        });
+        update_terminal(&terminal, cx, TerminalApp::open_start_page);
+        for width in [1440.0, 800.0, 1440.0] {
+            cx.simulate_resize(gpui::size(px(width), px(800.0)));
+            cx.run_until_parked();
+            let first = cx.debug_bounds("workspace_tab_0").expect("chart tab");
+            let second = cx.debug_bounds("workspace_tab_1").expect("screener tab");
+            let placeholder = cx.debug_bounds("start_page_tab").expect("new tab");
+            let viewport = cx.debug_bounds("workspace_tab_viewport").expect("strip");
+            assert!(
+                viewport.right() - placeholder.right() >= px(15.0),
+                "window {width}, viewport {viewport:?}, new tab {placeholder:?}, first {first:?}"
+            );
+            assert_eq!(first.size.width, second.size.width);
+            assert_eq!(first.size.width, placeholder.size.width);
+            assert!(first.right() <= second.left() && second.right() <= placeholder.left());
+            assert_eq!(first.size.width < px(224.0), width < 1000.0);
+        }
+    }
+
+    #[gpui::test]
+    fn new_tab_screener_preserves_the_previous_workspace(cx: &mut TestAppContext) {
+        use super::super::market_screener::AppView;
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
+        let first = cx.read(|cx| terminal.read(cx).tabs.active().id);
+        update_terminal(&terminal, cx, TerminalApp::open_start_page);
+        update_terminal(&terminal, cx, |terminal, window, cx| {
+            terminal.create_page_from_start(AppView::Screener, window, cx);
+        });
+        cx.read(|cx| {
+            let app = terminal.read(cx);
+            assert_eq!(app.tabs.len(), 2);
+            assert_eq!(app.tabs[0].id, first);
+            assert_eq!(app.pages.view, AppView::Screener);
+            assert!(!app.start_page_shown());
+        });
     }
 
     #[gpui::test]

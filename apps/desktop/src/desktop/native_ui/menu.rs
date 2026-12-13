@@ -24,6 +24,23 @@ type Activation = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type Hover = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 type Dismiss = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// The menu panel consumes presses inside it. Dismiss on the first outside
+/// press, even if the pointer moves before release, and shield the chart below.
+pub(crate) fn menu_scrim(
+    id: &'static str,
+    dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_any_mouse_down(move |_, window, cx| {
+            dismiss(window, cx);
+            cx.stop_propagation();
+        })
+}
+
 // Row geometry is in rems (26px / 32px / 36px at the root rem) so rows also follow an
 // enclosing `RemScale` panel, not only an explicit `MenuRow::scale`.
 const DENSE_ROW_HEIGHT: Rems = Rems(1.625);

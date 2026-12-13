@@ -62,6 +62,8 @@ pub(crate) enum ButtonVariant {
     Inverse,
     /// `accent`: the `accent` fill, for the action that commits and for buying.
     Accent,
+    /// Accent fill that clears to an accent outline on hover.
+    AccentHollow,
     /// `danger`: the `danger` fill, for irreversible actions and for selling.
     Danger,
     /// `ghost`: no fill or outline, `text-primary`; hover fills with `hover-bg`.
@@ -191,7 +193,19 @@ fn button_appearance(
     danger_on_hover: bool,
 ) -> ButtonAppearance {
     let colors = theme.colors;
-    let mut appearance = match variant {
+    let mut appearance = variant_appearance(theme, variant);
+    if danger_on_hover {
+        appearance.hover_fill = colors.danger;
+        appearance.hover_foreground = colors.danger_foreground;
+        appearance.selected_fill = colors.danger_hover;
+        appearance.selected_foreground = colors.danger_foreground;
+    }
+    appearance
+}
+
+fn variant_appearance(theme: &AerisTheme, variant: ButtonVariant) -> ButtonAppearance {
+    let colors = theme.colors;
+    match variant {
         ButtonVariant::Default => surface_button(theme, false),
         ButtonVariant::Secondary => surface_button(theme, true),
         // `.button-inverse`: the inverse fill; hover and press empty it and draw the text
@@ -208,6 +222,19 @@ fn button_appearance(
                 ThemeColor::TRANSPARENT,
                 colors.disabled_bg,
                 colors.text_tertiary,
+            )
+        },
+        ButtonVariant::AccentHollow => ButtonAppearance {
+            border: Some(colors.accent),
+            hover_border: Some(colors.accent),
+            hover_foreground: colors.accent,
+            ..ramp(
+                colors.accent,
+                colors.text_inverse,
+                ThemeColor::TRANSPARENT,
+                colors.accent_active,
+                colors.accent_disabled,
+                colors.accent_disabled_foreground,
             )
         },
         ButtonVariant::Accent => ButtonAppearance {
@@ -243,12 +270,7 @@ fn button_appearance(
             disabled_fill: None,
             disabled_foreground: colors.text_tertiary,
         },
-    };
-    if danger_on_hover {
-        appearance.hover_fill = colors.danger;
-        appearance.hover_foreground = colors.danger_foreground;
     }
-    appearance
 }
 
 /// A text toggle rests on secondary text and turns on to primary text, so its on state differs
@@ -358,7 +380,9 @@ impl ResolvedStyle {
         // A text toggle's hover is the fill alone, in both states: `text-hover` equals
         // `text-active`, so a hover that changed the text would make a toggle that was just
         // switched off look on while the pointer stays over it.
-        let hover = if text_toggle {
+        let hover = if disabled {
+            None
+        } else if text_toggle {
             Some(HoverStyle {
                 fill: appearance.hover_fill,
                 foreground,
@@ -789,7 +813,11 @@ fn paint_states(
         } else {
             appearance.selected_fill
         },
-        foreground: hover.foreground,
+        foreground: if text_toggle {
+            hover.foreground
+        } else {
+            appearance.selected_foreground
+        },
     });
     // Every variant keeps a 1px border, transparent unless it is outlined, so a
     // state change never shifts the layout.
@@ -901,7 +929,10 @@ impl RenderOnce for Button {
         );
         let button = attach_activation(button, self.activation.filter(|_| accepts_input));
         let mut button = content.attach(button, flags.has(ButtonFlags::TRIGGER));
-        if let Some(hover) = self.hover {
+        if let Some(hover) = self
+            .hover
+            .filter(|_| !flags.has(ButtonFlags::DISABLED | ButtonFlags::LOADING))
+        {
             let hover_id = ElementId::NamedChild(Arc::new(self.id.clone()), "hover".into());
             button = button.child(
                 div()
@@ -1215,6 +1246,19 @@ mod tests {
             let resolved = ResolvedStyle::new(&secondary, disabled);
             assert_eq!(resolved.fill, Some(c.disabled_bg));
             assert_eq!(resolved.foreground, c.text_tertiary);
+        }
+    }
+
+    #[test]
+    fn hollow_accent_keeps_its_outline_and_disables_hover_when_inactive() {
+        for theme in [AerisTheme::light(), AerisTheme::dark()] {
+            let appearance = button_appearance(&theme, ButtonVariant::AccentHollow, false);
+            assert_eq!(appearance.fill, Some(theme.colors.accent));
+            assert_eq!(appearance.hover_border, Some(theme.colors.accent));
+            assert_eq!(appearance.hover_fill, ThemeColor::TRANSPARENT);
+            assert_eq!(appearance.hover_foreground, theme.colors.accent);
+            let disabled = ResolvedStyle::new(&appearance, ButtonFlags(ButtonFlags::DISABLED));
+            assert_eq!(disabled.hover, None);
         }
     }
 

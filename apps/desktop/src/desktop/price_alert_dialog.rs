@@ -652,6 +652,10 @@ fn cursor_actions_menu(
                     theme,
                 )
                 .scale(scale)
+                .leading_icon(header_icon(match side {
+                    OrderSide::Buy => HugeIcon::ChevronUp,
+                    OrderSide::Sell => HugeIcon::ChevronDown,
+                }))
                 .highlighted(selected == Some(side))
                 .trailing(
                     header_icon(HugeIcon::ArrowRight)
@@ -676,6 +680,7 @@ fn cursor_actions_menu(
             theme,
         )
         .scale(scale)
+        .leading_icon(header_icon(HugeIcon::AlarmClock))
         .on_hover(move |hovered, _, cx| {
             if *hovered {
                 select_cursor_side(&hover, None, cx);

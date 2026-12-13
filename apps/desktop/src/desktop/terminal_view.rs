@@ -299,7 +299,7 @@ impl TerminalApp {
         self.sync_layout_drawings(cx);
         self.sync_drawing_context_toolbar(cx);
         self.sync_market_summaries(cx);
-        if self.study_editor.is_some() {
+        if self.visible_study_editor().is_some() {
             self.sync_strategy_tester_charts(true, cx);
         }
     }
@@ -309,6 +309,7 @@ impl TerminalApp {
         workspace_title_bar(
             terminal,
             &WorkspaceTabBarState {
+                reserved_width: self.tabs.reserved_width,
                 workspaces: self.tabs.as_slice(),
                 unsaved: &unsaved,
                 start_page: self
@@ -432,7 +433,7 @@ impl TerminalApp {
                         favorites: self.chrome.preferences().drawing_favorites,
                         drawings: self.chrome.preferences().drawings,
                     }),
-                study_editor: self.study_editor.as_ref(),
+                study_editor_open: self.visible_study_editor().is_some(),
                 watchlist,
                 toaster: self.notices.toaster(),
                 unread_notifications: self.unread_notifications(),
@@ -686,8 +687,13 @@ impl TerminalApp {
         } else {
             title_bar_row_height + chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP
         };
-        let drawing_favorites = self.drawing_favorites_overlay(terminal, chart_top, window, cx);
-        let drawing_context = self.drawing_context_overlay(terminal, chart_top, window, cx);
+        let drawing_tools = self.chart_drawing_tools(
+            terminal,
+            title_bar_row_height,
+            chart_top,
+            window.viewport_size(),
+            cx,
+        );
         let dialogs = self.terminal_dialog_layers(terminal, window.viewport_size(), cx);
         let (title_bar, frameless_reveal_zone) =
             self.rendered_title_bars(terminal, window, placement, now, cx);
@@ -696,13 +702,12 @@ impl TerminalApp {
         let body = if fullscreen {
             self.fullscreen_charts(terminal, cx)
         } else {
-            self.docked_workspace(terminal, &active, cx)
+            self.workspace_with_editor(terminal, &active, window.viewport_size(), cx)
         };
         self.page_root()
             .children(title_bar)
             .child(body)
-            .children(drawing_favorites)
-            .children(drawing_context)
+            .children(drawing_tools)
             .children(fullscreen_hint)
             .children(overlay)
             .children(frameless_reveal_zone)
@@ -715,6 +720,119 @@ impl TerminalApp {
             })
             .children(dialogs)
     }
+
+    // Drawing palettes use window coordinates. Keep them over the visible chart
+    // without changing their saved positions when the editor covers the chart.
+    fn chart_drawing_tools(
+        &self,
+        terminal: &Entity<Self>,
+        title_height: f32,
+        chart_top: f32,
+        mut viewport: gpui::Size<Pixels>,
+        cx: &App,
+    ) -> Option<Div> {
+        let window_size = viewport;
+        if let Some(editor) = self
+            .visible_study_editor()
+            .filter(|_| !self.window.chart_fullscreen())
+        {
+            if editor.maximized {
+                return None;
+            }
+            match editor.dock {
+                StudyEditorDock::Bottom => viewport.height -= px(editor.height),
+                StudyEditorDock::Right | StudyEditorDock::Floating => {
+                    viewport.width -= px(editor
+                        .dock
+                        .panel_width(editor.width, f32::from(viewport.width)));
+                }
+            }
+            if viewport.width <= px(0.0) || viewport.height <= px(chart_top) {
+                return None;
+            }
+        }
+        let favorites =
+            self.drawing_favorites_overlay(terminal, title_height, chart_top, window_size, cx);
+        let context = self.drawing_context_overlay(terminal, chart_top, viewport, cx);
+        (favorites.is_some() || context.is_some()).then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(viewport.width)
+                .h(viewport.height)
+                .overflow_hidden()
+                .children(favorites)
+                .children(context)
+        })
+    }
+
+    fn workspace_with_editor(
+        &self,
+        terminal: &Entity<Self>,
+        active: &Entity<WorkspaceSurface>,
+        viewport: gpui::Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(editor) = self.visible_study_editor() else {
+            return self.docked_workspace(terminal, active, cx);
+        };
+        let width = f32::from(viewport.width);
+        let workspace = (!editor.maximized).then(|| self.docked_workspace(terminal, active, cx));
+        let panel = study_editor_dialog::study_editor_panel(
+            terminal,
+            editor,
+            &active.read(cx).study_editor_symbol_timeframe(),
+            width,
+            &self.theme,
+            cx,
+        );
+        let mut row = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(gpui_color(self.theme.colors.surface_backdrop));
+        if editor.maximized {
+            use super::toaster::{ToastLayer, ToastStack, toast_stack};
+            return row.child(panel).children(toast_stack(&ToastLayer {
+                host: terminal,
+                toaster: self.notices.toaster(),
+                stack: ToastStack::of(active),
+                price_axis_width: 0.0,
+                plot_width: None,
+                theme: &self.theme,
+                now: Instant::now(),
+            }));
+        }
+        let owner = terminal.clone();
+        row = if editor.dock == StudyEditorDock::Bottom {
+            row.flex_col()
+                .gap(px(PANEL_GAP))
+                .on_drag_move::<StudyEditorHeightDrag>(move |event, _, cx| {
+                    let available =
+                        f32::from(event.bounds.size.height) - BOTTOM_PANEL_MINIMUM_CHART_HEIGHT;
+                    let height = f32::from(event.bounds.bottom() - event.event.position.y);
+                    owner.update(cx, |app, cx| {
+                        app.set_study_editor_height(height.min(available), cx);
+                    });
+                })
+        } else {
+            row.when(editor.dock == StudyEditorDock::Right, |row| {
+                row.gap(px(PANEL_GAP))
+            })
+            .on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
+                let width = f32::from(event.bounds.right() - event.event.position.x);
+                owner.update(cx, |app, cx| {
+                    app.set_study_editor_width(width, f32::from(event.bounds.size.width), cx);
+                });
+            })
+        };
+        row.children(workspace).child(panel)
+    }
+
     fn docked_workspace(
         &self,
         terminal: &Entity<Self>,
@@ -725,6 +843,9 @@ impl TerminalApp {
         let bottom_panel = self.rendered_bottom_panel(terminal, active, cx);
         let market = self.rendered_market_area(terminal, active, cx);
         self.terminal_page_body()
+            .debug_selector(|| "editor_workspace_body".into())
+            .min_w_0()
+            .overflow_hidden()
             .child(header)
             .child(div().flex_1().min_h_0().overflow_hidden().child(market))
             .child(bottom_panel)
@@ -1003,10 +1124,12 @@ fn workspace_tab_content(
     workspace: &WorkspaceTab,
     page: super::market_screener::AppView,
     unsaved: bool,
-    market_summaries: &BTreeMap<MarketSummaryKey, MarketSummaryEntry>,
-    theme: &AerisTheme,
+    width: f32,
+    state: &WorkspaceTabBarState<'_>,
     cx: &App,
 ) -> (String, String, Div, Option<String>) {
+    let theme = &state.theme;
+    let market_summaries = state.market_summaries;
     if page != super::market_screener::AppView::Terminal {
         return workspace_tab_page_content(page, unsaved, theme);
     }
@@ -1031,7 +1154,9 @@ fn workspace_tab_content(
                 std::cmp::Ordering::Equal => theme.colors.text_secondary,
             });
     let content = div()
-        .flex_none()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap_1()
@@ -1041,17 +1166,22 @@ fn workspace_tab_content(
             false,
             &theme.colors,
         ))
-        .child(div().flex_none().whitespace_nowrap().child(label.clone()))
+        .child(div().min_w_0().truncate().child(label.clone()))
         .children(unsaved.then(|| layouts_view::unsaved_layout_dot(theme)))
-        .children(change_label.clone().map(|change| {
-            div()
-                .flex_none()
-                .text_xs()
-                .whitespace_nowrap()
-                .map(numeric_text)
-                .text_color(gpui_color(change_color))
-                .child(change)
-        }));
+        .children(
+            change_label
+                .clone()
+                .filter(|_| width >= 176.0)
+                .map(|change| {
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .map(numeric_text)
+                        .text_color(gpui_color(change_color))
+                        .child(change)
+                }),
+        );
     (label, aria_label, content, change_label)
 }
 
@@ -1063,7 +1193,9 @@ fn workspace_tab_page_content(
     let label = page.label().to_string();
     let aria_label = workspace_tab_aria_label(&label, unsaved, None);
     let content = div()
-        .flex_none()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap_1()
@@ -1072,102 +1204,20 @@ fn workspace_tab_page_content(
                 .with_size(px(WORKSPACE_TAB_EXCHANGE_GLYPH))
                 .color(gpui_color(theme.colors.text_secondary)),
         )
-        .child(div().flex_none().whitespace_nowrap().child(label.clone()))
+        .child(div().min_w_0().truncate().child(label.clone()))
         .children(unsaved.then(|| layouts_view::unsaved_layout_dot(theme)));
     (label, aria_label, content, None)
 }
 
-fn workspace_tab_width(
-    label: &str,
-    unsaved: bool,
-    change: Option<&str>,
-    show_close: bool,
-    border_width: f32,
-    window: &Window,
-) -> f32 {
-    let mut font = gpui::font(aeris_design_system::platform_font_family());
-    font.weight = platform_font_weight(TypographyRole::Normal);
-    let measure = |text: &str, size: f32, font: gpui::Font| {
-        f32::from(
-            window
-                .text_system()
-                .layout_line(
-                    text,
-                    px(size),
-                    &[gpui::TextRun {
-                        len: text.len(),
-                        font,
-                        ..Default::default()
-                    }],
-                    None,
-                )
-                .width,
-        )
-    };
-    let rem = f32::from(window.rem_size());
-    let label_width = measure(label, rem * 0.875, font.clone());
-    let change_width = change.map(|change| {
-        font.family = aeris_design_system::platform_numeric_font_family().into();
-        font.features = platform_tabular_numerals();
-        measure(change, rem * 0.75, font)
-    });
-    let marker_width = unsaved.then_some(layouts_view::UNSAVED_LAYOUT_DOT_SIZE);
-    workspace_tab_width_from_measurements(
-        label_width,
-        marker_width,
-        change_width,
-        show_close,
-        border_width,
-    )
-}
-
-fn workspace_tab_width_from_measurements(
-    label_width: f32,
-    marker_width: Option<f32>,
-    change_width: Option<f32>,
-    show_close: bool,
-    border_width: f32,
-) -> f32 {
-    let mut width = border_width * 2.0
-        + WORKSPACE_TAB_HORIZONTAL_PADDING * 2.0
-        + WORKSPACE_TAB_EXCHANGE_GLYPH
-        + WORKSPACE_TAB_CONTENT_GAP
-        + label_width;
-    if let Some(marker_width) = marker_width {
-        width += WORKSPACE_TAB_CONTENT_GAP + marker_width;
-    }
-    if let Some(change_width) = change_width {
-        width += WORKSPACE_TAB_CONTENT_GAP + change_width;
-    }
-    if show_close {
-        // The close control is the shared `close_button`, a small square button.
-        width += WORKSPACE_TAB_CLOSE_GAP + ButtonSize::Sm.logical_height();
-    }
-    width.ceil()
-}
-
-fn workspace_tab_widths(
-    visuals: &[(String, String, Div, Option<String>)],
-    unsaved: &[bool],
-    show_close: bool,
-    border_width: f32,
-    window: &Window,
-) -> Vec<f32> {
-    visuals
-        .iter()
-        .enumerate()
-        .map(|(index, (label, _, _, change))| {
-            let unsaved = unsaved.get(index).copied().unwrap_or(false);
-            workspace_tab_width(
-                label,
-                unsaved,
-                change.as_deref(),
-                show_close,
-                border_width,
-                window,
-            )
-        })
-        .collect()
+// Allocate the same space to every page. Symbols and live quotes never move hit targets.
+fn workspace_tab_width(available: f32, count: usize) -> f32 {
+    let count = f32::from(u16::try_from(count.max(1)).unwrap_or(u16::MAX));
+    let end = ButtonSize::Sm.logical_height() + 16.0;
+    let space = available
+        - 2.0 * tab_strip::WORKSPACE_TAB_STRIP_PADDING_LEFT
+        - end
+        - (count + 1.0) * tab_strip::WORKSPACE_TAB_GAP;
+    (space / count).floor().clamp(88.0, 224.0)
 }
 
 fn workspace_tab_change_label(values: MarketSummaryValues) -> Option<String> {
@@ -1196,15 +1246,17 @@ fn workspace_tab_surface_colors(theme: &AerisTheme) -> (ThemeColor, ThemeColor) 
 fn tab_chrome(state: &WorkspaceTabRenderState, tab_id: u64, width: f32) -> Tab {
     let theme = state.theme;
     let (resting_fill, selected_fill) = workspace_tab_surface_colors(&theme);
+    let index = state.index;
     Tab::new(("workspace_tab", tab_id), &theme)
+        .debug_selector(move || format!("workspace_tab_{index}"))
         .chrome(resting_fill, selected_fill)
         .selected(Some(state.index) == state.active)
-        .min_w(px(width))
+        .w(px(width))
         .flex_none()
         .flex()
         .items_center()
-        .gap_2()
-        .px_3()
+        .gap_1()
+        .px(px(if width < 144.0 { 4.0 } else { 12.0 }))
         .text_sm()
 }
 fn workspace_tab(
@@ -1276,20 +1328,21 @@ fn workspace_tab_list() -> gpui::Stateful<Div> {
     div()
         .id("workspace_tab_list")
         .h_full()
-        .min_w_0()
         .flex_none()
         .flex()
         .items_end()
         .gap(px(tab_strip::WORKSPACE_TAB_GAP))
-        .pl(px(tab_strip::WORKSPACE_TAB_STRIP_PADDING_LEFT))
-        .overflow_x_hidden()
+        .px(px(tab_strip::WORKSPACE_TAB_STRIP_PADDING_LEFT))
         .role(Role::TabList)
         .aria_label(tr!(panels::WORKSPACES))
         .aria_orientation(Orientation::Horizontal)
         .tab_group()
 }
-fn workspace_tab_visuals(state: &WorkspaceTabBarState<'_>, cx: &App) -> Vec<WorkspaceTabVisual> {
-    let theme = state.theme;
+fn workspace_tab_visuals(
+    state: &WorkspaceTabBarState<'_>,
+    width: f32,
+    cx: &App,
+) -> Vec<WorkspaceTabVisual> {
     state
         .workspaces
         .iter()
@@ -1301,7 +1354,7 @@ fn workspace_tab_visuals(state: &WorkspaceTabBarState<'_>, cx: &App) -> Vec<Work
             } else {
                 workspace.page
             };
-            workspace_tab_content(workspace, page, unsaved, state.market_summaries, &theme, cx)
+            workspace_tab_content(workspace, page, unsaved, width, state, cx)
         })
         .collect()
 }
@@ -1339,14 +1392,12 @@ pub(super) fn workspace_tab_strip(
     let enabled = state.enabled;
     let theme = state.theme;
     let close_drag_enabled = workspace_tab_close_drag_enabled(workspaces.len());
-    let visuals = workspace_tab_visuals(state, cx);
-    let tab_widths = workspace_tab_widths(
-        &visuals,
-        state.unsaved,
-        close_drag_enabled,
-        theme.dimensions.border_width,
-        window,
+    let width = workspace_tab_width(
+        f32::from(window.viewport_size().width - state.reserved_width),
+        workspaces.len() + usize::from(state.start_page.is_some()),
     );
+    let visuals = workspace_tab_visuals(state, width, cx);
+    let tab_widths = vec![width; workspaces.len()];
     let selected_tab = (state.start_page != Some(true)).then_some(state.active);
     let drag_widths = tab_widths.clone();
     let tabs = workspaces
@@ -1373,14 +1424,15 @@ pub(super) fn workspace_tab_strip(
             )
         });
     let add_enabled = enabled && workspaces.len() < MAXIMUM_OPEN_WORKSPACES;
-    draggable_tab_list(terminal, drag_widths)
+    let list = draggable_tab_list(terminal, drag_widths)
         .children(enabled.then_some(tabs).into_iter().flatten())
         .children(
             state
                 .start_page
                 .filter(|_| enabled)
-                .map(|shown| start_page_tab(terminal, shown, &theme)),
-        )
+                .map(|shown| start_page_tab(terminal, shown, width, &theme)),
+        );
+    tab_strip_viewport(list)
         .children(
             enabled
                 .then(|| workspace_tab_strip_end(terminal, add_enabled, &theme))
@@ -1391,6 +1443,27 @@ pub(super) fn workspace_tab_strip(
             state
                 .error
                 .map(|error| workspace_creation_error(error, &theme)),
+        )
+}
+
+fn tab_strip_viewport(list: gpui::Stateful<Div>) -> Div {
+    // Scroll the list as a unit so drag coordinates include its horizontal offset.
+    // Keep the add button outside the viewport, reachable at minimum tab width.
+    div()
+        .h_full()
+        .flex()
+        .items_end()
+        .min_w_0()
+        .gap(px(tab_strip::WORKSPACE_TAB_GAP))
+        .child(
+            div()
+                .id("workspace_tab_viewport")
+                .debug_selector(|| "workspace_tab_viewport".into())
+                .h_full()
+                .min_w_0()
+                .flex()
+                .overflow_x_scroll()
+                .child(list),
         )
 }
 
@@ -1416,7 +1489,6 @@ fn workspace_tab_strip_end(
     [
         div()
             .flex_none()
-            .pl(px(12.0))
             .mb(px(9.0))
             .child(chrome_tooltip(
                 "add_workspace",
@@ -1436,24 +1508,37 @@ fn workspace_tab_strip_end(
 
 /// The "New tab" placeholder: selected while the start page shows, closable, never a
 /// workspace.
-fn start_page_tab(terminal: &Entity<TerminalApp>, shown: bool, theme: &AerisTheme) -> AnyElement {
+fn start_page_tab(
+    terminal: &Entity<TerminalApp>,
+    shown: bool,
+    width: f32,
+    theme: &AerisTheme,
+) -> AnyElement {
     let (resting_fill, selected_fill) = workspace_tab_surface_colors(theme);
     let show = terminal.clone();
     let close = terminal.clone();
     Tab::new("start_page_tab", theme)
+        .debug_selector(|| "start_page_tab".into())
         .chrome(resting_fill, selected_fill)
         .selected(shown)
+        .w(px(width))
         .flex_none()
         .flex()
         .items_center()
-        .gap_2()
-        .px_3()
+        .gap_1()
+        .px(px(if width < 144.0 { 4.0 } else { 12.0 }))
         .text_sm()
         .aria_label(tr!(panels::NEW_TAB))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             show.update(cx, |terminal, cx| terminal.open_start_page(window, cx));
         })
-        .child(div().whitespace_nowrap().child(tr!(panels::NEW_TAB)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(tr!(panels::NEW_TAB)),
+        )
         .child(
             close_button("close_start_page", theme, move |window, cx| {
                 close.update(cx, |terminal, cx| terminal.close_start_page(window, cx));
@@ -1741,7 +1826,7 @@ mod tests {
     use super::{
         MarketSummaryValues, workspace_tab_aria_label, workspace_tab_change_label,
         workspace_tab_close_drag_enabled, workspace_tab_page_content, workspace_tab_surface_colors,
-        workspace_tab_width_from_measurements,
+        workspace_tab_width,
     };
 
     #[test]
@@ -1801,27 +1886,13 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tab_width_tracks_content_and_preserves_trailing_space() {
-        let border_width = AerisTheme::dark().dimensions.border_width;
-        let without_close =
-            workspace_tab_width_from_measurements(100.0, None, Some(50.0), false, border_width);
-        assert!((without_close - 200.0).abs() < f32::EPSILON);
-        let with_close =
-            workspace_tab_width_from_measurements(100.0, None, Some(50.0), true, border_width);
-        assert!((with_close - 232.0).abs() < f32::EPSILON);
-        let unsaved = workspace_tab_width_from_measurements(
-            100.0,
-            Some(6.0),
-            Some(50.0),
-            false,
-            border_width,
-        );
-        assert!(unsaved > without_close, "the unsaved marker gets room");
-        let long_asset =
-            workspace_tab_width_from_measurements(1_000.0, None, None, false, border_width);
-        assert!(
-            long_asset > 1_000.0,
-            "long asset labels never cap and always keep room for the full name"
-        );
+    fn tabs_share_the_row_and_shrink_before_scrolling() {
+        let one = workspace_tab_width(1200.0, 1);
+        assert_eq!(one, workspace_tab_width(1200.0, 4));
+        let crowded = workspace_tab_width(1200.0, 8);
+        assert!(crowded < one);
+        assert!(workspace_tab_width(1200.0, 9) < crowded);
+        assert!(crowded * 8.0 + 16.0 + 52.0 + 9.0 * 8.0 <= 1200.0);
+        assert_eq!(workspace_tab_width(400.0, 8), 88.0);
     }
 }

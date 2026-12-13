@@ -254,9 +254,9 @@ use native_ui::{
     menu::{
         ANCHOR_GAP, MENU_PANEL_INSET, MENU_SEPARATOR_HEIGHT, MenuAlign, MenuAnchor, MenuPanel,
         MenuPlacement, MenuRow, MenuScale, MenuSide, PopupAnimationOrigin,
-        animate_popup_from_origin, menu_panel_chrome_height, menu_panel_height,
+        animate_popup_from_origin, menu_panel_chrome_height, menu_panel_height, menu_scrim,
     },
-    numeric_text, platform_font_weight, platform_tabular_numerals,
+    numeric_text, platform_font_weight,
     rem_scale::{ROOT_REM_PX, design_rems, rem_scaled},
     scroll::{ThinScrollbar, tracked_overflow_y_scrollbar},
     switch::{Switch, SwitchRow},
@@ -293,7 +293,6 @@ use std::{
 };
 use study_editor_dialog::{
     StudyEditorDialogState, StudyEditorDock, StudyEditorHeightDrag, StudyEditorWidthDrag,
-    study_editor_docked_panel,
 };
 use study_settings_dialog::study_settings_dialog_layer;
 use symbol_browser::{
@@ -596,9 +595,6 @@ const WORKSPACE_PANE_BOTTOM_INSET: f32 = 2.0;
 // messages stay queued and wake the next GPUI frame.
 const MARKET_MESSAGES_PER_FRAME: usize = 64;
 const CHART_SYNC_EVENTS_PER_SURFACE: usize = 32;
-const WORKSPACE_TAB_HORIZONTAL_PADDING: f32 = 12.0;
-const WORKSPACE_TAB_CONTENT_GAP: f32 = 4.0;
-const WORKSPACE_TAB_CLOSE_GAP: f32 = 8.0;
 const WORKSPACE_TAB_EXCHANGE_GLYPH: f32 = 16.0;
 const TOOLTIP_OPEN_DELAY: Duration = Duration::from_millis(400);
 const CHROME_OVERLAY_TRANSITION_DURATION: Duration = Duration::from_millis(140);

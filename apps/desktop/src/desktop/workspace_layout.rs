@@ -463,7 +463,7 @@ pub(super) struct WorkspaceMarketArea<'a> {
     pub(super) workspace: &'a WorkspaceTab,
     pub(super) active_surface: &'a Entity<WorkspaceSurface>,
     pub(super) expanded_drawing_toolbar: Option<DrawingSidebar<'a>>,
-    pub(super) study_editor: Option<&'a StudyEditorDialogState>,
+    pub(super) study_editor_open: bool,
     pub(super) watchlist: WatchlistPanelState,
     pub(super) toaster: &'a Toaster,
     pub(super) unread_notifications: usize,
@@ -476,11 +476,10 @@ pub(super) fn workspace_market_area(
 ) -> impl IntoElement + use<> {
     let center_edges =
         PanelEdges::INNER.with(PanelEdges::LEFT, area.expanded_drawing_toolbar.is_some());
-    let study_editor_right = area.right_editor(center_edges, cx);
     let WorkspaceMarketArea {
         terminal,
         active_surface,
-        study_editor,
+        study_editor_open,
         unread_notifications,
         theme,
         ..
@@ -491,15 +490,12 @@ pub(super) fn workspace_market_area(
         active_surface,
         super::terminal_chrome::PanelSidebarState::of(
             surface,
-            study_editor.is_some(),
+            study_editor_open,
             unread_notifications,
         ),
         theme,
     );
-    let study_editor_maximized = study_editor
-        .is_some_and(|editor| editor.dock == StudyEditorDock::Right && editor.maximized);
     let expanded_drawing_toolbar = area.expanded_drawing_toolbar.take();
-    let editor_width_drag_terminal = terminal.clone();
     div()
         .relative()
         .flex()
@@ -507,20 +503,8 @@ pub(super) fn workspace_market_area(
         .gap(px(PANEL_GAP))
         .overflow_hidden()
         .track_focus(&surface.chrome_focus)
-        .on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
-            let right = f32::from(event.bounds.right())
-                - super::terminal_chrome::PANEL_SIDEBAR_WIDTH
-                - PANEL_GAP;
-            let width = right - f32::from(event.event.position.x);
-            editor_width_drag_terminal.update(cx, |terminal, terminal_cx| {
-                terminal.set_study_editor_width(width, terminal_cx);
-            });
-        })
-        .when(!study_editor_maximized, |el| {
-            el.child(area.center(center_edges, cx))
-                .children(area.side_panel(cx))
-        })
-        .children(study_editor_right)
+        .child(area.center(center_edges, cx))
+        .children(area.side_panel(cx))
         .child(panel_sidebar)
         .when_some(expanded_drawing_toolbar, |market, sidebar| {
             market.child(drawing_toolbar(
@@ -544,78 +528,10 @@ impl WorkspaceMarketArea<'_> {
             self.theme,
             cx,
         );
-        let editor = self
-            .study_editor
-            .filter(|editor| editor.dock == StudyEditorDock::Bottom)
-            .map(|editor| {
-                study_editor_docked_panel(
-                    self.terminal,
-                    editor,
-                    &self.active_surface.read(cx).study_editor_symbol_timeframe(),
-                    self.theme,
-                    cx,
-                )
-            });
-        let below = [
-            docked_replay_panel(self.active_surface, self.theme, cx),
-            editor,
-        ];
-        workspace_center_column(grid, below, edges, self.terminal, self.theme)
+        let replay = docked_replay_panel(self.active_surface, self.theme, cx);
+        workspace_center_column(grid, replay, edges, self.theme)
     }
 
-    fn right_editor(&self, center_edges: PanelEdges, cx: &App) -> Option<Div> {
-        let editor = self
-            .study_editor
-            .filter(|editor| editor.dock == StudyEditorDock::Right)?;
-        let terminal = self.terminal;
-        let active_surface = self.active_surface;
-        let theme = self.theme;
-        let mut container = div().relative().h_full().flex().flex_col();
-        container = if editor.maximized {
-            container
-                .flex_1()
-                .min_w_0()
-                .when(center_edges.has(PanelEdges::LEFT), |el| {
-                    el.ml(px(chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP))
-                })
-        } else {
-            container
-                .flex_none()
-                .border_l(super::native_ui::theme::platform_border_width(theme))
-                .border_color(gpui_color(theme.colors.border_primary))
-        };
-        let edges = if editor.maximized {
-            center_edges
-        } else {
-            PanelEdges::INNER
-        };
-        let editor_toasts = editor.maximized.then(|| {
-            toast_stack(&ToastLayer {
-                host: terminal,
-                toaster: self.toaster,
-                stack: ToastStack::of(active_surface),
-                price_axis_width: 0.0,
-                plot_width: None,
-                theme,
-                now: Instant::now(),
-            })
-        });
-        Some(
-            container
-                .child(study_editor_docked_panel(
-                    terminal,
-                    editor,
-                    &active_surface.read(cx).study_editor_symbol_timeframe(),
-                    theme,
-                    cx,
-                ))
-                .children(editor_toasts.flatten())
-                .children(panel_corners(theme, edges)),
-        )
-    }
-}
-
-impl WorkspaceMarketArea<'_> {
     fn side_panel(self, cx: &App) -> Option<impl IntoElement + use<>> {
         let Self {
             terminal,
@@ -722,13 +638,12 @@ pub(super) fn workspace_cloud_toolchain_dialog(
 /// the toolbar it meets the window's left edge.
 fn workspace_center_column(
     grid: impl IntoElement,
-    below: [Option<AnyElement>; 2],
+    replay: Option<AnyElement>,
     edges: PanelEdges,
-    terminal: &Entity<TerminalApp>,
     theme: &AerisTheme,
 ) -> Div {
     let grid = div().flex_1().min_w_0().min_h_0().child(grid);
-    let below = below.into_iter().flatten().map(|panel| {
+    let below = replay.map(|panel| {
         div()
             .relative()
             .flex_none()
@@ -737,9 +652,7 @@ fn workspace_center_column(
             .child(panel)
             .children(panel_corners(theme, edges))
     });
-    let editor_height_drag_terminal = terminal.clone();
-    // The drawing toolbar overlays the left edge of the whole center column, so
-    // the chart grid and any docked bottom panel share one inset.
+    // The drawing toolbar overlays the chart grid and replay controls.
     div()
         .h_full()
         .flex_1()
@@ -753,14 +666,6 @@ fn workspace_center_column(
         })
         .child(grid)
         .children(below)
-        .on_drag_move::<StudyEditorHeightDrag>(move |event, _, cx| {
-            let bottom = f32::from(event.bounds.bottom());
-            let available = f32::from(event.bounds.size.height) - BOTTOM_PANEL_MINIMUM_CHART_HEIGHT;
-            let height = (bottom - f32::from(event.event.position.y)).min(available);
-            editor_height_drag_terminal.update(cx, |terminal, terminal_cx| {
-                terminal.set_study_editor_height(height, terminal_cx);
-            });
-        })
 }
 
 /// The active pane's recording replay controls, or else its bar replay controls.

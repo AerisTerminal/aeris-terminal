@@ -333,29 +333,12 @@ fn update_callback(terminal: &Entity<TerminalApp>) -> UpdateActivate {
 
 fn platform_menu_scrim(terminal: &Entity<TerminalApp>, panel: MenuPanel) -> AnyElement {
     let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
-    div()
-        .id("platform_menu_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, window, cx| {
-            dismiss.update(cx, |terminal, terminal_cx| {
-                terminal.close_platform_menu(window, terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            dismiss_right.update(cx, |terminal, terminal_cx| {
-                terminal.close_platform_menu(window, terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .child(panel)
-        .into_any_element()
+
+    menu_scrim("platform_menu_scrim", move |window, cx| {
+        dismiss.update(cx, |terminal, cx| terminal.close_platform_menu(window, cx));
+    })
+    .child(panel)
+    .into_any_element()
 }
 
 /// Keeps a panel of known size inside the viewport with the overlay edge margin.

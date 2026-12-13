@@ -446,6 +446,13 @@ study_inputs = Inputs
 study_style = Style
 study_settings = Study settings
 study_editor = Study editor
+study_editor_dock = Dock editor on right
+study_editor_float = Float editor over chart
+study_editor_bottom = Dock editor at bottom
+study_editor_expand = Expand editor
+study_editor_restore = Restore editor size
+study_editor_hide = Hide editor
+study_editor_close = Close editor
 study_editor_revert = Revert to last good
 study_editor_no_projects = No custom study projects yet. Choose a template to create one.
 

@@ -108,33 +108,16 @@ pub(super) fn app_navigation_layer(
         })
     });
     let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
+
     let panel = MenuPanel::new("app_navigation_menu", MenuPlacement::At(origin), theme)
         .width(px(APP_NAVIGATION_MENU_WIDTH))
         .animate_from(animation_origin)
         .children(rows);
-    div()
-        .id("app_navigation_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, window, cx| {
-            dismiss.update(cx, |terminal, terminal_cx| {
-                terminal.close_app_navigation(window, terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-            dismiss_right.update(cx, |terminal, terminal_cx| {
-                terminal.close_app_navigation(window, terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .child(panel)
-        .into_any_element()
+    menu_scrim("app_navigation_scrim", move |window, cx| {
+        dismiss.update(cx, |terminal, cx| terminal.close_app_navigation(window, cx));
+    })
+    .child(panel)
+    .into_any_element()
 }
 
 impl TerminalApp {

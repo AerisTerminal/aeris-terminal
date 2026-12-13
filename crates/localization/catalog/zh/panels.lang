@@ -442,6 +442,13 @@ study_inputs = 输入
 study_style = 样式
 study_settings = 指标设置
 study_editor = 指标编辑器
+study_editor_dock = 将编辑器停靠在右侧
+study_editor_float = 在图表上方浮动显示编辑器
+study_editor_bottom = 将编辑器停靠在底部
+study_editor_expand = 最大化编辑器
+study_editor_restore = 还原编辑器大小
+study_editor_hide = 隐藏编辑器
+study_editor_close = 关闭编辑器
 study_editor_revert = 恢复上一有效版本
 study_editor_no_projects = 暂无自定义指标项目。请选择一个模板创建。
 

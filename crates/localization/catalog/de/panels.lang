@@ -446,6 +446,13 @@ study_inputs = Eingaben
 study_style = Stil
 study_settings = Studieneinstellungen
 study_editor = Studien-Editor
+study_editor_dock = Editor rechts andocken
+study_editor_float = Editor über dem Chart anzeigen
+study_editor_bottom = Editor unten andocken
+study_editor_expand = Editor vergrößern
+study_editor_restore = Editorgröße wiederherstellen
+study_editor_hide = Editor ausblenden
+study_editor_close = Editor schließen
 study_editor_revert = Letzten gültigen Stand wiederherstellen
 study_editor_no_projects = Noch keine eigenen Studienprojekte. Wähle eine Vorlage zum Erstellen.
 

@@ -103,7 +103,7 @@ fn overlay_scrim(
             ChromeOverlaySurface::Primary if floating => scrim,
             ChromeOverlaySurface::Primary => scrim.items_center().justify_center(),
         })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        .on_any_mouse_down(move |_, window, cx| {
             close_app.update(cx, |app, app_cx| {
                 app.close_chrome_overlay(window, app_cx);
             });
@@ -388,7 +388,7 @@ pub(super) fn chrome_overlay_panel(
                 .overflow_y_scroll(),
         })
         .occlude()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .child(content)
         .children(closing.then(|| {
             div()

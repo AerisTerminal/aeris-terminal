@@ -5,12 +5,11 @@ use super::{
     AerisTheme, Div, Entity, HugeIcon, InteractiveElement, IntoElement, MenuPanel, MenuPlacement,
     MenuRow, OrderBookColumn, OrderBookColumnVisibility, OrderBookHighlights, ParentElement,
     PopupAnimationOrigin, ReadOnlyOrderBookView, SidePanel, Styled, WorkspaceOrderBookState,
-    WorkspaceSurface, div, gpui_color, px,
+    WorkspaceSurface, div, gpui_color, menu_scrim, px,
 };
 use aeris_localization::{panels, tr};
 use aeris_market_runtime::RECENT_LADDER_TRADE_RETENTION_NANOS;
 use aeris_terminal_ui::OrderBookRefreshCadence;
-use gpui::StatefulInteractiveElement;
 
 #[derive(Clone, Copy)]
 pub(super) struct OrderBookPanelState<'a> {
@@ -184,17 +183,9 @@ fn order_book_column_menu_layer(
         .id("order_book_column_menu_layer")
         .absolute()
         .inset_0()
-        .child(
-            div()
-                .id("order_book_column_menu_scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_click(move |_, _, cx| {
-                    app.update(cx, WorkspaceSurface::close_order_book_column_menu);
-                    cx.stop_propagation();
-                }),
-        )
+        .child(menu_scrim("order_book_column_menu_scrim", move |_, cx| {
+            app.update(cx, WorkspaceSurface::close_order_book_column_menu);
+        }))
         // The menu opens under the header's column control at the panel's right edge.
         .child(div().absolute().top(px(28.0)).right(px(30.0)).child(panel))
 }

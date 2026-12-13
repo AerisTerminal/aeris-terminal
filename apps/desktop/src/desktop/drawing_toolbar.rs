@@ -777,6 +777,7 @@ impl TerminalApp {
     fn move_drawing_favorites(
         &mut self,
         pointer: gpui::Point<Pixels>,
+        title_height: Pixels,
         viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) {
@@ -786,7 +787,7 @@ impl TerminalApp {
         let favorites = &mut self.chrome.preferences_mut().drawing_favorites;
         let count = favorite_entries(favorites).count();
         let toolbar = floating_toolbar_size(count, self.theme.dimensions.border_width);
-        let origin = clamp_floating_toolbar_origin(pointer - grab, viewport, toolbar);
+        let origin = favorites_origin(pointer - grab, title_height, viewport, toolbar);
         let origin = Some((f32::from(origin.x), f32::from(origin.y)));
         if favorites.toolbar_origin != origin {
             favorites.toolbar_origin = origin;
@@ -1078,29 +1079,12 @@ pub(super) fn drawing_tool_menu_layer(
 
 fn drawing_menu_scrim(terminal: &Entity<TerminalApp>, panel: MenuPanel) -> AnyElement {
     let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
-    div()
-        .id("drawing_tool_menu_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, _, cx| {
-            dismiss.update(cx, |terminal, terminal_cx| {
-                terminal.close_drawing_tool_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            dismiss_right.update(cx, |terminal, terminal_cx| {
-                terminal.close_drawing_tool_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .child(panel)
-        .into_any_element()
+
+    menu_scrim("drawing_tool_menu_scrim", move |_, cx| {
+        dismiss.update(cx, TerminalApp::close_drawing_tool_menu);
+    })
+    .child(panel)
+    .into_any_element()
 }
 
 const FLOATING_TOOLBAR_PADDING_X: f32 = 4.0;
@@ -1132,6 +1116,17 @@ pub(super) fn clamp_floating_toolbar_origin(
     toolbar: gpui::Size<Pixels>,
 ) -> gpui::Point<Pixels> {
     clamp_panel_origin_within(origin, viewport, toolbar, px(0.0))
+}
+
+fn favorites_origin(
+    origin: gpui::Point<Pixels>,
+    title_height: Pixels,
+    viewport: gpui::Size<Pixels>,
+    toolbar: gpui::Size<Pixels>,
+) -> gpui::Point<Pixels> {
+    let mut origin = clamp_floating_toolbar_origin(origin, viewport, toolbar);
+    origin.y = origin.y.max(title_height);
+    origin
 }
 
 fn floating_toolbar_radius() -> Pixels {
@@ -1220,6 +1215,7 @@ pub(super) fn drawing_favorites_default_origin(chart_top: f32) -> gpui::Point<Pi
 
 /// Inputs for the floating favorites toolbar, read from the terminal before it renders.
 pub(super) struct DrawingFavoritesToolbar<'a> {
+    pub(super) title_height: Pixels,
     pub(super) favorites: chart_chrome::DrawingFavorites,
     pub(super) menu: &'a DrawingToolMenu,
     /// The active workspace's chart, whose armed tool the toolbar highlights.
@@ -1228,7 +1224,17 @@ pub(super) struct DrawingFavoritesToolbar<'a> {
     pub(super) viewport: gpui::Size<Pixels>,
 }
 
-/// The floating toolbar of starred tools. It sits above the workspace anywhere in the window,
+impl DrawingFavoritesToolbar<'_> {
+    fn origin(&self, panel_size: gpui::Size<Pixels>) -> gpui::Point<Pixels> {
+        let stored = self
+            .favorites
+            .toolbar_origin
+            .map_or(self.default_origin, |(x, y)| point(px(x), px(y)));
+        favorites_origin(stored, self.title_height, self.viewport, panel_size)
+    }
+}
+
+/// The floating toolbar of starred tools. It sits below the window tabs,
 /// moves by its grip, and arms a tool on the active workspace like the sidebar does.
 pub(super) fn drawing_favorites_toolbar_layer(
     terminal: &Entity<TerminalApp>,
@@ -1246,10 +1252,9 @@ pub(super) fn drawing_favorites_toolbar_layer(
     let armed = toolbar.menu.armed_choice(toolbar.state.active_tool);
     let enabled = toolbar.state.availability == DrawingToolbarAvailability::Available;
     let panel_size = floating_toolbar_size(entries.len(), theme.dimensions.border_width);
-    let stored = favorites
-        .toolbar_origin
-        .map_or(toolbar.default_origin, |(x, y)| point(px(x), px(y)));
-    let origin = clamp_floating_toolbar_origin(stored, toolbar.viewport, panel_size);
+    let viewport = toolbar.viewport;
+    let title_height = toolbar.title_height;
+    let origin = toolbar.origin(panel_size);
     let buttons = entries.into_iter().enumerate().map(|(index, entry)| {
         let arm = terminal.clone();
         let selected = entry.choice == armed;
@@ -1276,10 +1281,15 @@ pub(super) fn drawing_favorites_toolbar_layer(
     let grab = terminal.clone();
     Some(
         floating_toolbar_panel("drawing_favorites_toolbar", origin, panel_size, theme)
-            .on_drag_move::<DrawingFavoritesMoveDrag>(move |event, window, cx| {
-                let viewport = window.viewport_size();
+            .debug_selector(|| "drawing_favorites_toolbar".into())
+            .on_drag_move::<DrawingFavoritesMoveDrag>(move |event, _, cx| {
                 move_terminal.update(cx, |terminal, terminal_cx| {
-                    terminal.move_drawing_favorites(event.event.position, viewport, terminal_cx);
+                    terminal.move_drawing_favorites(
+                        event.event.position,
+                        title_height,
+                        viewport,
+                        terminal_cx,
+                    );
                 });
             })
             .child(floating_toolbar_grip(
@@ -1688,6 +1698,17 @@ mod tests {
                 DrawingToolChoice::Stamp(ChartDrawingStamp::Star),
             ]
         );
+    }
+
+    #[test]
+    fn favorites_stop_at_the_visible_tab_row_and_window_edge() {
+        let viewport = size(px(640.0), px(480.0));
+        let toolbar = size(px(140.0), px(40.0));
+        for height in [0.0, 21.0, 42.0] {
+            let origin =
+                favorites_origin(point(px(900.0), px(-10.0)), px(height), viewport, toolbar);
+            assert_eq!(origin, point(px(500.0), px(height)));
+        }
     }
 
     #[test]

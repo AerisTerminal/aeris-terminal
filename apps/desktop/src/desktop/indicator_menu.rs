@@ -293,38 +293,19 @@ fn sidebar_nav_item(
     let click_app = app.clone();
     let active = item.active;
     let section = item.section;
-    div()
-        .id(item.id)
+    Tab::new(item.id, theme)
+        .sidebar()
+        .selected(active)
+        .aria_label(item.label)
         .h(px(34.0))
         .px_2p5()
-        .rounded(px(f32::from(
-            aeris_design_system::RadiusToken::Df.logical_pixels(),
-        )))
-        .flex()
-        .items_center()
         .justify_between()
         .gap_2()
-        .bg(if active {
-            gpui_color(colors.active_bg)
-        } else {
-            gpui::transparent_black()
-        })
-        .when(!active, |el| {
-            el.hover(move |el| {
-                el.bg(gpui_color(colors.hover_bg))
-                    .text_color(gpui_color(colors.text_default))
-            })
-        })
         .text_size(px(13.0))
         .font_weight(if active {
             gpui::FontWeight::SEMIBOLD
         } else {
             gpui::FontWeight::MEDIUM
-        })
-        .text_color(if active {
-            gpui_color(colors.text_default)
-        } else {
-            gpui_color(colors.text_secondary)
         })
         .child(
             div()

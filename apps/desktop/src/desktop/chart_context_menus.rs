@@ -149,20 +149,9 @@ fn chart_menu_scrim(
     close: fn(&mut TerminalApp, &mut Context<TerminalApp>),
 ) -> Stateful<Div> {
     let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
-    div()
-        .id(id)
-        .absolute()
-        .inset_0()
-        .occlude()
-        .on_click(move |_, _, cx| {
-            dismiss.update(cx, close);
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            dismiss_right.update(cx, close);
-            cx.stop_propagation();
-        })
+    menu_scrim(id, move |_, cx| {
+        dismiss.update(cx, close);
+    })
 }
 
 pub(super) fn chart_context_menu_layer(

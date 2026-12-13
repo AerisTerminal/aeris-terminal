@@ -41,6 +41,7 @@ macro_rules! icon_set {
 icon_set! {
     UiIcon, ui_asset, "ui", UI_ASSET_PREFIX;
     Add => "add.svg",
+    AlarmClock => "alarm-clock.svg",
     ArrowLeft => "arrow-left.svg",
     ArrowRightDouble => "arrow-right-double.svg",
     ArrowRight => "arrow-right.svg",

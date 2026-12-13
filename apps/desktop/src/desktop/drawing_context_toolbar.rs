@@ -12,9 +12,8 @@ use aeris_chart_integration::{
 use chart_context_menus::{chart_css_color, color_swatch_dot};
 use drawing_settings_dialog::humanize;
 use drawing_toolbar::{
-    FLOATING_TOOLBAR_BUTTON_SIZE, FLOATING_TOOLBAR_DEFAULT_INSET, FLOATING_TOOLBAR_GAP,
-    clamp_floating_toolbar_origin, floating_toolbar_grip, floating_toolbar_panel,
-    floating_toolbar_size,
+    FLOATING_TOOLBAR_BUTTON_SIZE, FLOATING_TOOLBAR_DEFAULT_INSET, clamp_floating_toolbar_origin,
+    floating_toolbar_grip, floating_toolbar_panel, floating_toolbar_size,
 };
 use local_state::{MAXIMUM_DRAWING_TEMPLATE_NAME_BYTES, MAXIMUM_DRAWING_TEMPLATES};
 use serde_json::Value;
@@ -23,7 +22,7 @@ use aeris_localization::{panels, shell, tr};
 
 /// The widths a toolbar width menu offers, within the property's own bounds.
 const LINE_WIDTHS: [f64; 4] = [1.0, 2.0, 3.0, 4.0];
-const ORDER_BUTTON_WIDTH: f32 = 128.0;
+
 const TOOLBAR_MENU_WIDTH: f32 = 200.0;
 const TEMPLATE_MENU_WIDTH: f32 = 240.0;
 /// The Text tool glyph above its color bar, sized so both fit one toolbar button.
@@ -111,12 +110,8 @@ const fn is_position(kind: ChartDrawingKind) -> bool {
 
 /// Template, the quick controls, then settings, lock, delete and more.
 fn toolbar_size(settings: &ChartDrawingSettings, border_width: f32) -> gpui::Size<Pixels> {
-    let buttons = toolbar_controls(settings).len() + 5;
-    let mut size = floating_toolbar_size(buttons, border_width);
-    if is_position(settings.kind()) {
-        size.width += px(FLOATING_TOOLBAR_GAP + ORDER_BUTTON_WIDTH);
-    }
-    size
+    let buttons = toolbar_controls(settings).len() + 5 + usize::from(is_position(settings.kind()));
+    floating_toolbar_size(buttons, border_width)
 }
 
 /// Where the toolbar opens until it is first dragged: centered just below the chart header.
@@ -575,13 +570,12 @@ impl TerminalApp {
         &self,
         terminal: &Entity<Self>,
         chart_top: f32,
-        window: &Window,
+        viewport: gpui::Size<Pixels>,
         cx: &App,
     ) -> Option<AnyElement> {
         let selected = self.toolbar_drawing(cx)?;
         let theme = &self.theme;
         let settings = &selected.settings;
-        let viewport = window.viewport_size();
         let panel_size = toolbar_size(settings, theme.dimensions.border_width);
         let stored = self
             .chrome
@@ -1097,26 +1091,14 @@ fn more_control(ui: ToolbarUi<'_>) -> AnyElement {
 }
 
 /// Places the bracket the position drawing describes, after the trading confirmation.
-fn order_button(ui: ToolbarUi<'_>) -> AnyElement {
-    let terminal = ui.terminal.clone();
-    div()
-        .flex_none()
-        .w(px(ORDER_BUTTON_WIDTH))
-        .flex()
-        .child(
-            Button::new("drawing_context_order", ui.theme)
-                .on_popover_surface()
-                .variant(ButtonVariant::Ghost)
-                .button_size(ButtonSize::Default)
-                .full_width()
-                .label(tr!(panels::DRAWING_CREATE_ORDER))
-                .on_press(move |_, window, cx| {
-                    terminal.update(cx, |terminal, terminal_cx| {
-                        terminal.request_selected_drawing_order(window, terminal_cx);
-                    });
-                }),
-        )
-        .into_any_element()
+fn order_button(ui: ToolbarUi<'_>) -> Button {
+    action_button(
+        ui,
+        "drawing_context_order",
+        HugeIcon::OrderEntry,
+        tr!(panels::DRAWING_CREATE_ORDER),
+        TerminalApp::request_selected_drawing_order,
+    )
 }
 
 #[cfg(test)]

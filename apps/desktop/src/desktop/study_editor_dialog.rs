@@ -33,8 +33,20 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum StudyEditorDock {
     #[default]
+    Floating,
     Right,
     Bottom,
+}
+
+impl StudyEditorDock {
+    pub(super) fn panel_width(self, requested: f32, available: f32) -> f32 {
+        let limit = match self {
+            Self::Floating => available,
+            Self::Right => (available - 320.0 - PANEL_GAP).max(380.0).min(available),
+            Self::Bottom => return available,
+        };
+        requested.max(380.0).min(limit)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -126,6 +138,7 @@ impl EditorViewFlags {
     const WORD_WRAP: u8 = 1 << 2;
     const FIND: u8 = 1 << 3;
     const SNIPPETS: u8 = 1 << 4;
+    const HIDDEN: u8 = 1 << 5;
 
     const fn default_enabled() -> Self {
         Self(Self::MINIMAP | Self::LINE_NUMBERS)
@@ -488,8 +501,8 @@ impl StudyEditorDialogState {
             status_message: Some("Loading scripts...".to_string()),
             busy_label: None,
             dev_pack_status: None,
-            dock: StudyEditorDock::Right,
-            width: 560.0,
+            dock: StudyEditorDock::Floating,
+            width: 720.0,
             height: 340.0,
             maximized: false,
             view_flags: EditorViewFlags::default_enabled(),
@@ -1573,8 +1586,6 @@ impl StudyEditorDialogState {
     }
 }
 
-const STUDY_EDITOR_RESIZE_HANDLE_SIZE: f32 = 6.0;
-
 fn menu_section_heading(title: &'static str, theme: &AerisTheme) -> AnyElement {
     div()
         .px_2()
@@ -1598,11 +1609,10 @@ fn editor_action_bar(
     app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
     theme: &AerisTheme,
+    width: f32,
     cx: &App,
 ) -> AnyElement {
     let colors = theme.colors;
-    let has_selection = editor.selected_id.is_some();
-    let is_busy = editor.busy_label.is_some();
     let selected_project = editor
         .selected_id
         .as_deref()
@@ -1623,49 +1633,70 @@ fn editor_action_bar(
             || "Publish".to_string(),
             |cloud| format!("Publish v{}", cloud.installed_version.saturating_add(1)),
         );
-    let add_chart = app.clone();
-    let save = app.clone();
-    let bar = div()
-        .h(px(44.0))
+    let compact = width < 660.0;
+    let title_width = (width - if compact { 216.0 } else { 448.0 }).clamp(64.0, 260.0);
+    div()
+        .h(px(48.0))
         .px_3()
         .flex_none()
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1()
         .bg(gpui_color(colors.surface_primary))
-        .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_primary))
-        .child(ui.dev_status())
-        .child(ui.scripts_anchor(script_title))
-        .child(
-            Button::new("study_editor_add_chart", theme)
-                .variant(ButtonVariant::Secondary)
-                .button_size(ButtonSize::Default)
-                .icon(header_icon(HugeIcon::Play))
-                .label("Add to chart")
-                .disabled(!has_selection || is_busy)
-                .on_click(move |_, _, cx| {
-                    add_chart.update(cx, TerminalApp::add_study_editor_project_to_chart);
-                }),
-        )
-        .child(ui.publish_button(publish_label))
-        .child(div().flex_1())
-        .child(
-            Button::new("study_editor_save", theme)
-                .variant(ButtonVariant::Accent)
-                .button_size(ButtonSize::Default)
-                .icon(header_icon(HugeIcon::CheckIcon))
-                .label(if is_dirty { "Save*" } else { "Save" })
-                .disabled(!has_selection || is_busy)
-                .on_click(move |_, _, cx| {
-                    save.update(cx, TerminalApp::validate_and_save_study_editor_project);
-                }),
-        )
-        .child(ui.more_anchor());
-    ui.with_window_controls(bar).into_any_element()
+        .child(ui.scripts_anchor(script_title, title_width))
+        .child(ui.add_to_chart_button(compact))
+        .child(ui.save_button(compact, is_dirty))
+        .child(div().flex_1().min_w_0())
+        .child(ui.publish_button(publish_label, compact))
+        .child(ui.more_anchor())
+        .into_any_element()
 }
 
 impl EditorUi<'_> {
+    fn project_actions_disabled(self) -> bool {
+        self.editor.selected_id.is_none() || self.editor.busy_label.is_some()
+    }
+
+    fn add_to_chart_button(self, compact: bool) -> Button {
+        let theme = self.theme;
+        let add_chart = self.app.clone();
+        Button::new("study_editor_add_chart", theme)
+            .variant(ButtonVariant::Ghost)
+            .button_size(ButtonSize::Default)
+            .icon(header_icon(HugeIcon::Play))
+            .aria_label("Add to chart")
+            .when(!compact, |button| button.label("Add to chart"))
+            .when(compact, |button| {
+                button.tooltip(TooltipSpec::new("Add to chart", theme))
+            })
+            .disabled(self.project_actions_disabled())
+            .on_click(move |_, _, cx| {
+                add_chart.update(cx, TerminalApp::add_study_editor_project_to_chart);
+            })
+    }
+
+    fn save_button(self, compact: bool, is_dirty: bool) -> Button {
+        let theme = self.theme;
+        let save = self.app.clone();
+        Button::new("study_editor_save", theme)
+            .variant(ButtonVariant::Ghost)
+            .button_size(ButtonSize::Default)
+            .icon(header_icon(HugeIcon::CheckIcon))
+            .aria_label("Save")
+            .when(!compact, |button| {
+                button.label(if is_dirty { "Save*" } else { "Save" })
+            })
+            .when(compact, |button| {
+                button
+                    .tooltip(TooltipSpec::new("Save", theme))
+                    .selected(is_dirty)
+            })
+            .disabled(self.project_actions_disabled())
+            .on_click(move |_, _, cx| {
+                save.update(cx, TerminalApp::validate_and_save_study_editor_project);
+            })
+    }
+
     fn dev_status(self) -> Button {
         let Self { app, editor, theme } = self;
         let colors = theme.colors;
@@ -1705,7 +1736,7 @@ impl EditorUi<'_> {
             .leading(div().size(px(7.0)).rounded_full().bg(dot_color))
     }
 
-    fn scripts_anchor(self, script_title: String) -> MenuAnchor {
+    fn scripts_anchor(self, script_title: String, title_width: f32) -> MenuAnchor {
         let Self { app, editor, theme } = self;
         let colors = theme.colors;
         let scripts_open = editor.popover == StudyEditorPopover::Scripts;
@@ -1715,7 +1746,7 @@ impl EditorUi<'_> {
             .id("study_editor_script_menu_btn")
             .h(px(32.0))
             .px_2p5()
-            .max_w(px(260.0))
+            .max_w(px(title_width))
             .rounded(px(f32::from(
                 aeris_design_system::RadiusToken::Df.logical_pixels(),
             )))
@@ -1762,7 +1793,7 @@ impl EditorUi<'_> {
         let toggle_more = app.clone();
         let dismiss_more = app.clone();
         let more_trigger = Button::new("study_editor_more_btn", theme)
-            .variant(ButtonVariant::Secondary)
+            .variant(ButtonVariant::Ghost)
             .button_size(ButtonSize::Default)
             .icon(header_icon(HugeIcon::More))
             .aria_label("Editor options")
@@ -1784,21 +1815,22 @@ impl EditorUi<'_> {
             })
     }
 
-    fn publish_button(self, publish_label: String) -> Button {
+    fn publish_button(self, publish_label: String, compact: bool) -> Button {
         let Self { app, editor, theme } = self;
         let has_selection = editor.selected_id.is_some();
         let is_busy = editor.busy_label.is_some();
         let publish_open = editor.publish_dialog.is_some();
         let publish = app.clone();
         Button::new("study_editor_publish", theme)
-            .variant(if publish_open {
-                ButtonVariant::Accent
-            } else {
-                ButtonVariant::Secondary
-            })
+            .variant(ButtonVariant::AccentHollow)
+            .open(publish_open)
             .button_size(ButtonSize::Default)
             .icon(header_icon(HugeIcon::ArrowUp))
-            .label(publish_label)
+            .aria_label(publish_label.clone())
+            .when(compact, |button| {
+                button.tooltip(TooltipSpec::new(publish_label.clone(), theme))
+            })
+            .when(!compact, |button| button.label(publish_label))
             .disabled(!has_selection || is_busy)
             .on_click(move |_, window, cx| {
                 publish.update(cx, |surface, surface_cx| {
@@ -1807,60 +1839,116 @@ impl EditorUi<'_> {
             })
     }
 
-    fn with_window_controls(self, bar: Div) -> Div {
-        let Self { app, editor, theme } = self;
-        let dock_icon = match editor.dock {
-            StudyEditorDock::Right => HugeIcon::SplitStacked,
-            StudyEditorDock::Bottom => HugeIcon::SplitSideBySide,
+    fn title_bar(self) -> Div {
+        let Self { editor, theme, .. } = self;
+        let (icon, tip) = match editor.dock {
+            StudyEditorDock::Floating => {
+                (HugeIcon::SplitSideBySide, tr!(panels::STUDY_EDITOR_DOCK))
+            }
+            StudyEditorDock::Right | StudyEditorDock::Bottom => {
+                (HugeIcon::WindowRestore, tr!(panels::STUDY_EDITOR_FLOAT))
+            }
         };
-        let dock_tip = match editor.dock {
-            StudyEditorDock::Right => "Dock editor to bottom",
-            StudyEditorDock::Bottom => "Dock editor to right",
-        };
-        let expanded = match editor.dock {
-            StudyEditorDock::Right => editor.maximized,
-            StudyEditorDock::Bottom => editor.height >= 480.0,
-        };
-        let expand_icon = if expanded {
-            HugeIcon::WindowRestore
+        div()
+            .h(px(40.0))
+            .pt_1()
+            .px_3()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.window_button(
+                "study_editor_dock_toggle",
+                icon,
+                tip,
+                TerminalApp::toggle_study_editor_dock,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(gpui_color(theme.colors.text_default))
+                    .child(tr!(panels::STUDY_EDITOR)),
+            )
+            .child(self.window_controls())
+    }
+
+    fn window_controls(self) -> Div {
+        let Self { app, editor, .. } = self;
+        let (size_icon, size_tip) = if editor.maximized {
+            (HugeIcon::WindowRestore, tr!(panels::STUDY_EDITOR_RESTORE))
         } else {
-            HugeIcon::WindowMaximize
+            (HugeIcon::WindowMaximize, tr!(panels::STUDY_EDITOR_EXPAND))
         };
-        let dock_app = app.clone();
-        let expand_app = app.clone();
-        let close_app = app.clone();
-        bar.child(
-            Button::new("study_editor_dock_toggle", theme)
-                .variant(ButtonVariant::Ghost)
-                .button_size(ButtonSize::Sm)
-                .icon(header_icon(dock_icon))
-                .aria_label(dock_tip)
-                .tooltip(TooltipSpec::new(dock_tip, theme).show_delay(TOOLTIP_OPEN_DELAY))
-                .on_click(move |_, _, cx| {
-                    dock_app.update(cx, TerminalApp::toggle_study_editor_dock);
-                }),
-        )
-        .child(
-            Button::new("study_editor_expand_toggle", theme)
-                .variant(ButtonVariant::Ghost)
-                .button_size(ButtonSize::Sm)
-                .icon(header_icon(expand_icon))
-                .aria_label("Toggle editor size")
-                .tooltip(
-                    TooltipSpec::new("Toggle editor size", theme).show_delay(TOOLTIP_OPEN_DELAY),
+        let hide = app.clone();
+        let close = app.clone();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(self.dev_status())
+            .child(
+                self.control(
+                    "study_editor_hide_btn",
+                    HugeIcon::WindowMinimize,
+                    tr!(panels::STUDY_EDITOR_HIDE),
                 )
-                .on_click(move |_, _, cx| {
-                    expand_app.update(cx, TerminalApp::toggle_study_editor_expanded);
+                .on_click(move |_, window, cx| {
+                    hide.update(cx, |app, cx| app.hide_study_editor(window, cx));
                 }),
-        )
-        .child(chrome_tooltip(
-            "study_editor_close_btn",
-            "Close",
-            close_button("study_editor_close_btn", theme, move |_, cx| {
-                close_app.update(cx, TerminalApp::close_study_editor_dialog);
-            }),
-            theme,
-        ))
+            )
+            .child(self.window_button(
+                "study_editor_expand_toggle",
+                size_icon,
+                size_tip,
+                TerminalApp::toggle_study_editor_expanded,
+            ))
+            .child(
+                self.control(
+                    "study_editor_close_btn",
+                    HugeIcon::WindowClose,
+                    tr!(panels::STUDY_EDITOR_CLOSE),
+                )
+                .on_click(move |_, window, cx| {
+                    close.update(cx, |app, cx| {
+                        app.close_study_editor_dialog(cx);
+                        app.window.chrome_focus().focus(window, cx);
+                    });
+                }),
+            )
+    }
+
+    fn control(
+        self,
+        id: &'static str,
+        icon: HugeIcon,
+        label: impl Into<gpui::SharedString>,
+    ) -> Button {
+        let label = label.into();
+        Button::new(id, self.theme)
+            .debug_selector(move || id.into())
+            .variant(ButtonVariant::Ghost)
+            .button_size(ButtonSize::Sm)
+            .icon(header_icon(icon))
+            .flex_none()
+            .aria_label(label.clone())
+            .tooltip(TooltipSpec::new(label, self.theme).show_delay(TOOLTIP_OPEN_DELAY))
+    }
+
+    fn window_button(
+        self,
+        id: &'static str,
+        icon: HugeIcon,
+        label: impl Into<gpui::SharedString>,
+        action: fn(&mut TerminalApp, &mut Context<TerminalApp>),
+    ) -> Button {
+        let app = self.app.clone();
+        self.control(id, icon, label)
+            .on_click(move |_, _, cx| app.update(cx, action))
     }
 
     fn scripts_menu(self) -> MenuPanel {
@@ -2094,6 +2182,7 @@ impl EditorUi<'_> {
         let is_busy = editor.busy_label.is_some();
         let preview_app = app.clone();
         let fmt_app = app.clone();
+        let dock_app = app.clone();
         let menu = MenuPanel::new(
             "study_editor_more_popover",
             MenuPlacement::Anchored {
@@ -2103,6 +2192,21 @@ impl EditorUi<'_> {
             theme,
         )
         .width(px(264.0))
+        .when(editor.dock != StudyEditorDock::Bottom, |menu| {
+            menu.child(
+                MenuRow::compact(
+                    "se_more_dock_bottom",
+                    tr!(panels::STUDY_EDITOR_BOTTOM),
+                    theme,
+                )
+                .leading_icon(header_icon(HugeIcon::SplitStacked))
+                .on_click(move |_, _, cx| {
+                    dock_app.update(cx, |app, cx| {
+                        app.place_study_editor(StudyEditorDock::Bottom, cx);
+                    });
+                }),
+            )
+        })
         .child(menu_section_heading("TOOLS", theme))
         .child(
             MenuRow::compact("se_more_preview", "Preview / Test script", theme)
@@ -2217,11 +2321,8 @@ impl EditorUi<'_> {
             let f_app = app.clone();
             font_sizes = font_sizes.child(
                 Button::new(("se_font_sz", px_label), theme)
-                    .variant(if active {
-                        ButtonVariant::Accent
-                    } else {
-                        ButtonVariant::Secondary
-                    })
+                    .variant(ButtonVariant::Ghost)
+                    .selected(active)
                     .button_size(ButtonSize::Sm)
                     .label(format!("{px_label}px"))
                     .on_click(move |_, _, cx| {
@@ -2373,7 +2474,7 @@ fn dev_pack_setup_banner(
             )
             .child(
                 Button::new("study_editor_setup_dev_pack_btn", theme)
-                    .variant(ButtonVariant::Accent)
+                    .variant(ButtonVariant::Ghost)
                     .button_size(ButtonSize::Sm)
                     .icon(header_icon(HugeIcon::Download))
                     .label(action_label)
@@ -2463,11 +2564,8 @@ fn publish_visibility(
         )
         .child(
             Button::new("study_publish_vis_public", theme)
-                .variant(if is_public {
-                    ButtonVariant::Accent
-                } else {
-                    ButtonVariant::Secondary
-                })
+                .variant(ButtonVariant::Ghost)
+                .selected(is_public)
                 .button_size(ButtonSize::Sm)
                 .label("Public (Community)")
                 .disabled(is_publishing)
@@ -2482,11 +2580,8 @@ fn publish_visibility(
         )
         .child(
             Button::new("study_publish_vis_private", theme)
-                .variant(if is_public {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Accent
-                })
+                .variant(ButtonVariant::Ghost)
+                .selected(!is_public)
                 .button_size(ButtonSize::Sm)
                 .label("Private (My Account)")
                 .disabled(is_publishing)
@@ -2617,7 +2712,7 @@ fn publish_dialog_strip(
         .child(
             div().flex().items_center().justify_end().gap_2().child(
                 Button::new("study_publish_submit", theme)
-                    .variant(ButtonVariant::Accent)
+                    .variant(ButtonVariant::AccentHollow)
                     .button_size(ButtonSize::Default)
                     .icon(header_icon(HugeIcon::ArrowUp))
                     .label(submit_label)
@@ -2656,7 +2751,7 @@ fn find_strip(
         )
         .child(
             Button::new("study_editor_find_next", theme)
-                .variant(ButtonVariant::Secondary)
+                .variant(ButtonVariant::Ghost)
                 .button_size(ButtonSize::Sm)
                 .label("Next")
                 .on_click(move |_, window, cx| {
@@ -2683,7 +2778,7 @@ fn snippet_buttons(app: &Entity<TerminalApp>, theme: &AerisTheme) -> gpui::Div {
         let doc = snippet.doc;
         row = row.child(
             Button::new(("study_editor_snip", idx), theme)
-                .variant(ButtonVariant::Secondary)
+                .variant(ButtonVariant::Ghost)
                 .button_size(ButtonSize::Sm)
                 .label(snippet.label)
                 .on_click(move |_, window, cx| {
@@ -3103,6 +3198,7 @@ fn editor_status_tabs(
 fn editor_status_bar(
     app: &Entity<TerminalApp>,
     editor: &StudyEditorDialogState,
+    width: f32,
     theme: &AerisTheme,
     cx: &App,
 ) -> AnyElement {
@@ -3121,8 +3217,6 @@ fn editor_status_bar(
         .justify_between()
         .gap_3()
         .bg(gpui_color(colors.surface_primary))
-        .border_t(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_primary))
         .child(editor_status_tabs(app, editor, theme, is_strategy_script))
         .child(
             div()
@@ -3133,7 +3227,9 @@ fn editor_status_bar(
                 .text_xs()
                 .text_color(gpui_color(colors.text_tertiary))
                 .child(numeric_text(div()).child(format!("Line {line}, Col {col}")))
-                .child(format!("Aeris Script v{script_version}")),
+                .when(width >= 540.0, |row| {
+                    row.child(format!("Aeris Script v{script_version}"))
+                }),
         )
         .into_any_element()
 }
@@ -3141,23 +3237,29 @@ fn editor_status_bar(
 fn editor_resize_handle(dock: StudyEditorDock, theme: &AerisTheme) -> AnyElement {
     let accent = gpui_color(theme.colors.accent);
     match dock {
-        StudyEditorDock::Right => div()
+        StudyEditorDock::Floating | StudyEditorDock::Right => div()
             .id("study_editor_width_handle")
+            .debug_selector(|| "study_editor_width_handle".into())
             .group("study_editor_resize_x")
             .absolute()
             .occlude()
             .top_0()
             .bottom_0()
             .left_0()
-            .w(px(STUDY_EDITOR_RESIZE_HANDLE_SIZE))
+            .w(px(16.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_col_resize()
             .on_drag(StudyEditorWidthDrag, |drag, _, _, cx| {
                 cx.new(|_| drag.clone())
             })
             .child(
                 div()
-                    .w(px(2.0))
-                    .h_full()
+                    .w(px(3.0))
+                    .h(px(64.0))
+                    .rounded_full()
+                    .bg(gpui_color(theme.colors.text_tertiary).opacity(0.55))
                     .group_hover("study_editor_resize_x", move |style| style.bg(accent)),
             )
             .into_any_element(),
@@ -3169,15 +3271,20 @@ fn editor_resize_handle(dock: StudyEditorDock, theme: &AerisTheme) -> AnyElement
             .top_0()
             .left_0()
             .right_0()
-            .h(px(STUDY_EDITOR_RESIZE_HANDLE_SIZE))
+            .h(px(10.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .cursor_row_resize()
             .on_drag(StudyEditorHeightDrag, |drag, _, _, cx| {
                 cx.new(|_| drag.clone())
             })
             .child(
                 div()
-                    .h(px(2.0))
-                    .w_full()
+                    .h(px(3.0))
+                    .w(px(64.0))
+                    .rounded_full()
+                    .bg(gpui_color(theme.colors.text_tertiary).opacity(0.55))
                     .group_hover("study_editor_resize_y", move |style| style.bg(accent)),
             )
             .into_any_element(),
@@ -3200,9 +3307,7 @@ fn code_minimap(source: &str, theme: &AerisTheme) -> AnyElement {
         .flex_col()
         .gap(px(1.0))
         .overflow_hidden()
-        .bg(gpui_color(colors.surface_primary))
-        .border_l(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary));
+        .bg(gpui_color(colors.surface_primary));
 
     for chunk in lines.chunks(step).take(max_bars) {
         let sample = chunk.first().copied().unwrap_or("");
@@ -3505,7 +3610,7 @@ fn empty_editor(app: &Entity<TerminalApp>, theme: &AerisTheme) -> AnyElement {
         .child(tr!(panels::STUDY_EDITOR_NO_PROJECTS))
         .child(
             Button::new("study_editor_empty_create", theme)
-                .variant(ButtonVariant::Accent)
+                .variant(ButtonVariant::Ghost)
                 .button_size(ButtonSize::Sm)
                 .icon(header_icon(HugeIcon::Add))
                 .label("New study")
@@ -3557,41 +3662,70 @@ fn editor_workspace(
             row.child(code_minimap(&src, theme))
         })
 }
-pub(super) fn study_editor_docked_panel(
-    app: &Entity<TerminalApp>,
+fn editor_panel_frame(
     editor: &StudyEditorDialogState,
-    symbol_timeframe: &str,
+    width: f32,
     theme: &AerisTheme,
-    cx: &App,
-) -> AnyElement {
+) -> gpui::Stateful<Div> {
     let colors = theme.colors;
-    let drawer = editor.drawer;
-    let mut panel = div()
-        .id("study_editor_docked_panel")
+    let panel = div()
+        .id("study_editor_panel")
+        .debug_selector(|| "study_editor_panel".into())
         .relative()
+        .flex_none()
         .flex()
         .flex_col()
         .overflow_hidden()
+        .occlude()
         .bg(gpui_color(colors.surface_primary));
-
-    panel = match editor.dock {
-        StudyEditorDock::Right => {
-            if editor.maximized {
-                panel.w_full().h_full()
-            } else {
-                panel.w(px(editor.width)).h_full()
-            }
+    if editor.maximized {
+        panel.size_full()
+    } else {
+        match editor.dock {
+            StudyEditorDock::Floating => panel
+                .absolute()
+                .top_0()
+                .right_0()
+                .h_full()
+                .w(px(width))
+                .pl(px(16.0))
+                .shadow(vec![
+                    gpui::BoxShadow::new(
+                        px(-2.0),
+                        px(0.0),
+                        gpui_color(colors.border_primary).opacity(0.55),
+                    )
+                    .blur_radius(px(14.0)),
+                ]),
+            StudyEditorDock::Right => panel.w(px(width)).h_full().pl(px(16.0)),
+            StudyEditorDock::Bottom => panel.w_full().h(px(editor.height)).max_h_full().pt(px(6.0)),
         }
-        StudyEditorDock::Bottom => panel.w_full().h(px(editor.height)),
-    };
+    }
+}
 
+pub(super) fn study_editor_panel(
+    app: &Entity<TerminalApp>,
+    editor: &StudyEditorDialogState,
+    symbol_timeframe: &str,
+    available: f32,
+    theme: &AerisTheme,
+    cx: &App,
+) -> AnyElement {
+    let drawer = editor.drawer;
+    let width = if editor.maximized {
+        available
+    } else {
+        editor.dock.panel_width(editor.width, available)
+    };
+    let panel = editor_panel_frame(editor, width, theme);
     let setup_banner = dev_pack_setup_banner(app, editor, theme);
     let publish_strip = editor
         .publish_dialog
         .as_ref()
         .map(|publish| publish_dialog_strip(app, publish, theme));
     panel
-        .child(editor_action_bar(app, editor, theme, cx))
+        .child(EditorUi { app, editor, theme }.title_bar())
+        .child(editor_action_bar(app, editor, theme, width, cx))
         .children(setup_banner)
         .children(publish_strip)
         .when(editor.view_flags.has(EditorViewFlags::FIND), |el| {
@@ -3615,8 +3749,10 @@ pub(super) fn study_editor_docked_panel(
                 el.child(diagnostics_drawer(app, editor, theme))
             }
         })
-        .child(editor_status_bar(app, editor, theme, cx))
-        .child(editor_resize_handle(editor.dock, theme))
+        .child(editor_status_bar(app, editor, width, theme, cx))
+        .when(!editor.maximized, |panel| {
+            panel.child(editor_resize_handle(editor.dock, theme))
+        })
         .into_any_element()
 }
 
@@ -3647,7 +3783,9 @@ impl TerminalApp {
     }
 
     pub(super) fn open_study_editor_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.study_editor.is_none() {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.view_flags.set(EditorViewFlags::HIDDEN, false);
+        } else {
             let data_root = self.study_editor_data_root();
             let theme = self.theme;
             self.study_editor = Some(StudyEditorDialogState::open(&data_root, &theme, window, cx));
@@ -3667,6 +3805,7 @@ impl TerminalApp {
         }
         let theme = self.theme;
         if let Some(dialog) = self.study_editor.as_mut() {
+            dialog.view_flags.set(EditorViewFlags::HIDDEN, false);
             dialog.select_project(identifier.to_string(), window, cx);
         } else {
             self.study_editor = Some(StudyEditorDialogState::open_for_project(
@@ -3685,14 +3824,27 @@ impl TerminalApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.study_editor.is_some() {
-            self.study_editor = None;
+        if self.visible_study_editor().is_some() {
+            self.hide_study_editor(window, cx);
         } else {
-            let data_root = self.study_editor_data_root();
-            let theme = self.theme;
-            self.study_editor = Some(StudyEditorDialogState::open(&data_root, &theme, window, cx));
+            self.open_study_editor_dialog(window, cx);
         }
-        cx.notify();
+    }
+
+    pub(super) fn visible_study_editor(&self) -> Option<&StudyEditorDialogState> {
+        self.study_editor
+            .as_ref()
+            .filter(|editor| !editor.view_flags.has(EditorViewFlags::HIDDEN))
+    }
+
+    fn hide_study_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(editor) = self.study_editor.as_mut() {
+            editor.view_flags.set(EditorViewFlags::HIDDEN, true);
+            editor.popover = StudyEditorPopover::None;
+            editor.hover_info = None;
+            self.window.chrome_focus().focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn publication_notes_input(
@@ -4069,27 +4221,29 @@ Ok(published)=>surface.published_study(published,surface_cx),
         }
     }
 
-    pub(super) fn toggle_study_editor_dock(&mut self, cx: &mut Context<Self>) {
+    fn place_study_editor(&mut self, dock: StudyEditorDock, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.dock = match editor.dock {
-                StudyEditorDock::Right => StudyEditorDock::Bottom,
-                StudyEditorDock::Bottom => StudyEditorDock::Right,
-            };
+            editor.dock = dock;
+            editor.maximized = false;
             editor.popover = StudyEditorPopover::None;
             cx.notify();
         }
     }
 
-    pub(super) fn toggle_study_editor_expanded(&mut self, cx: &mut Context<Self>) {
+    fn toggle_study_editor_dock(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.visible_study_editor() {
+            let target = match editor.dock {
+                StudyEditorDock::Floating => StudyEditorDock::Right,
+                StudyEditorDock::Right | StudyEditorDock::Bottom => StudyEditorDock::Floating,
+            };
+            self.place_study_editor(target, cx);
+        }
+    }
+
+    fn toggle_study_editor_expanded(&mut self, cx: &mut Context<Self>) {
         if let Some(editor) = self.study_editor.as_mut() {
-            match editor.dock {
-                StudyEditorDock::Right => {
-                    editor.maximized = !editor.maximized;
-                }
-                StudyEditorDock::Bottom => {
-                    editor.height = if editor.height >= 480.0 { 340.0 } else { 540.0 };
-                }
-            }
+            editor.maximized = !editor.maximized;
+            editor.popover = StudyEditorPopover::None;
             cx.notify();
         }
     }
@@ -4101,10 +4255,14 @@ Ok(published)=>surface.published_study(published,surface_cx),
         }
     }
 
-    pub(super) fn set_study_editor_width(&mut self, width: f32, cx: &mut Context<Self>) {
+    pub(super) fn set_study_editor_width(
+        &mut self,
+        width: f32,
+        available: f32,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(editor) = self.study_editor.as_mut() {
-            editor.maximized = false;
-            let clamped = width.clamp(380.0, 1400.0);
+            let clamped = editor.dock.panel_width(width, available);
             if (editor.width - clamped).abs() >= 1.0 {
                 editor.width = clamped;
                 cx.notify();

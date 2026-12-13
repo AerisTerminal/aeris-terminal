@@ -446,6 +446,13 @@ study_inputs = इनपुट
 study_style = स्टाइल
 study_settings = स्टडी सेटिंग्स
 study_editor = स्टडी एडिटर
+study_editor_dock = एडिटर दाईं ओर डॉक करें
+study_editor_float = एडिटर चार्ट के ऊपर दिखाएँ
+study_editor_bottom = एडिटर नीचे डॉक करें
+study_editor_expand = एडिटर बड़ा करें
+study_editor_restore = एडिटर का आकार बहाल करें
+study_editor_hide = एडिटर छिपाएँ
+study_editor_close = एडिटर बंद करें
 study_editor_revert = अंतिम सही संस्करण पर लौटें
 study_editor_no_projects = अभी कोई कस्टम स्टडी प्रोजेक्ट नहीं है। बनाने के लिए एक टेम्पलेट चुनें।
 
