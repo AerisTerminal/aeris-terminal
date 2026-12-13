@@ -57,10 +57,22 @@ use aeris_market_data::{ChartInterval, MarketBar};
 use aeris_observability::FeedConnectionState;
 use gpui::{Bounds, point, px, size};
 
+// The GPUI test macro calls App::quit, which is a no-op on the test platform.
+// TestAppContext::quit releases visual contexts and shuts down the windows
+// holding each fixture's market and trading services.
+pub(super) struct WindowCleanup(pub(super) gpui::TestAppContext);
+
+impl Drop for WindowCleanup {
+    fn drop(&mut self) {
+        self.0.quit();
+    }
+}
+
 #[gpui::test]
 fn every_desktop_window_opens_maximized_and_restores_to_its_default_size(
     cx: &mut gpui::TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     cx.update(|cx| {
         for window_index in [0, 1] {
             let options = super::desktop_window_options(window_index, cx);
@@ -545,6 +557,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn ticket_field_accepts_order_quantities_past_a_thousand(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         let ticket = cx.read(|cx| surface.read(cx).order_quantity.ticket_input().clone());
         let quantity = |text| aeris_desktop::trading::OrderQuantity::parse(text).expect("quantity");
@@ -565,6 +578,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn ticket_field_and_chart_menu_edit_one_order_quantity(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         let ticket = cx.read(|cx| surface.read(cx).order_quantity.ticket_input().clone());
         let quantity = |text| aeris_desktop::trading::OrderQuantity::parse(text).expect("quantity");
@@ -683,6 +697,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn unregistered_provider_shows_unsupported_state(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let product = InstallProviderInstrument {
             provider: "retired".to_string(),
             session_generation: 1,
@@ -713,6 +728,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn quick_daily_enter_submits_exactly_one_selection(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, requests, _publications, cx) = harness(cx);
         cx.simulate_keystrokes("1 shift-d");
         cx.read(|cx| assert_eq!(surface.read(cx).timeframe_input.read(cx).value(), "1D"));
@@ -735,6 +751,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn repeated_quick_switches_keep_the_entered_units(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, requests, publications, cx) = harness(cx);
         for (keys, interval) in [
             ("1 d", ChartInterval::Day1),
@@ -842,6 +859,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn interval_switch_keeps_order_flow_off_the_superseded_chart(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let product = InstallProviderInstrument {
             price_increment: Some(1),
             ..local_state::fixture_workspace().watchlist_entries[0]
@@ -924,6 +942,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn invalid_quick_timeframe_stays_open_with_error_until_edited(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, requests, _publications, cx) = harness(cx);
         cx.simulate_keystrokes("9 x");
         cx.simulate_keystrokes("enter");
@@ -964,6 +983,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn clicking_the_same_chrome_menu_trigger_twice_closes_it(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         cx.update(|window, cx| {
             surface.update(cx, |surface, surface_cx| {
@@ -977,6 +997,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn symbol_search_replaces_selected_text_and_reopens_empty(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         cx.update(|window, cx| {
             surface.update(cx, |surface, cx| {
@@ -1021,6 +1042,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn closing_quick_menu_ignores_delayed_submit_and_change(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, requests, _publications, cx) = harness(cx);
         cx.simulate_keystrokes("1 d escape");
         cx.update(|_, cx| {
@@ -1042,6 +1064,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn accounts_panel_opens_on_a_tab_and_drops_forms_when_leaving_it(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         cx.update(|window, cx| {
             surface.update(cx, |surface, surface_cx| {
@@ -1094,6 +1117,7 @@ mod timeframe_input {
     fn accounts_panel_opens_centered_follows_a_drag_and_recenters_on_reopen(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         let viewport = size(px(1600.0), px(1000.0));
         let open = |cx: &mut VisualTestContext| {
@@ -1109,8 +1133,10 @@ mod timeframe_input {
             cx.run_until_parked();
         };
         open(cx);
-        let centered =
-            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
+        let bounds = |cx: &VisualTestContext| {
+            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport))
+        };
+        let centered = bounds(cx);
         assert_eq!(
             centered.origin,
             point(
@@ -1119,16 +1145,14 @@ mod timeframe_input {
             ),
             "a fresh panel opens centered in the window"
         );
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, surface_cx| {
-                surface
-                    .chrome
-                    .accounts_placement_mut()
-                    .grab(point(px(40.0), px(10.0)));
-                surface.move_accounts_panel(point(px(240.0), px(110.0)), surface_cx);
-            });
+        surface.update(cx, |surface, surface_cx| {
+            surface
+                .chrome
+                .accounts_placement_mut()
+                .grab(point(px(40.0), px(10.0)));
+            surface.move_accounts_panel(point(px(240.0), px(110.0)), surface_cx);
         });
-        let moved = cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
+        let moved = bounds(cx);
         assert_eq!(
             moved.origin,
             point(px(200.0), px(100.0)),
@@ -1139,8 +1163,7 @@ mod timeframe_input {
                 surface.move_accounts_panel(point(px(-900.0), px(-900.0)), surface_cx);
             });
         });
-        let clamped =
-            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
+        let clamped = bounds(cx);
         assert_eq!(
             clamped.origin,
             point(px(OVERLAY_EDGE_MARGIN), px(OVERLAY_EDGE_MARGIN)),
@@ -1153,8 +1176,7 @@ mod timeframe_input {
         });
         cx.run_until_parked();
         open(cx);
-        let reopened =
-            cx.read(|cx| accounts_panel::accounts_panel_bounds(surface.read(cx), viewport));
+        let reopened = bounds(cx);
         assert_eq!(
             reopened.origin, centered.origin,
             "every fresh open starts centered"
@@ -1183,6 +1205,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn digits_typed_in_the_order_quantity_field_stay_in_the_field(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         let ticket = cx.read(|cx| surface.read(cx).order_quantity.ticket_input().clone());
         cx.update(|window, cx| {
@@ -1203,6 +1226,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn practice_account_name_input_does_not_open_symbol_typeahead(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         cx.update(|window, cx| {
             let name = cx.new(|input_cx| InputState::new(window, input_cx));
@@ -1232,6 +1256,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn normal_timeframe_menu_keeps_keyboard_submission(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, requests, _publications, cx) = harness(cx);
         cx.update(|window, cx| {
             surface.update(cx, |surface, cx| {
@@ -1421,6 +1446,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn an_idle_terminal_requests_no_frame_after_setup(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         run_requested_frames(&terminal, cx);
         cx.update(|window, cx| {
@@ -1438,6 +1464,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn an_over_budget_pane_drains_on_the_next_frame(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let product = local_state::fixture_workspace().watchlist_entries[0]
             .instrument
             .clone()
@@ -1570,6 +1597,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn watchlist_up_and_down_step_the_chart_through_the_shown_rows(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let flag = "#F23645";
         let (terminal, requests, cx) = watchlist_terminal(cx, |product| {
             vec![
@@ -1637,6 +1665,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn watchlist_arrows_belong_to_the_list_only_while_it_holds_focus(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, requests, cx) = watchlist_terminal(cx, |product| {
             vec![
                 watchlist_entry(product.clone(), ""),
@@ -1708,6 +1737,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn a_watchlist_step_scrolls_its_row_into_view(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, requests, cx) = watchlist_terminal(cx, |product| {
             (0..local_state::MAXIMUM_WATCHLIST_ENTRIES)
                 .map(|row| watchlist_entry(watchlist_copy(product, &format!("ROW{row}")), ""))
@@ -1765,6 +1795,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn watchlist_flags_set_recolor_filter_and_clear(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let first = install_flag_rows(&terminal, cx);
         let (provider, id) = (first.provider.clone(), first.instrument_id.clone());
@@ -1849,6 +1880,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn no_default_instrument_shows_choose_prompt(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness_with_product(
             cx,
             DesktopLifecycle::new_for_test(),
@@ -1889,6 +1921,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn the_price_alert_dialog_opens_over_a_fullscreen_chart(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -1961,6 +1994,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn cursor_buy_limit_quantity_selects_the_clicked_price(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         open_buy_limit_menu(&surface, cx);
@@ -2025,6 +2059,7 @@ mod timeframe_input {
     fn keyboard_focus_returns_to_the_workspace_when_its_target_leaves_the_screen(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -2098,6 +2133,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn keyboard_shortcuts_dialog_blocks_trading_keys_and_closes_on_escape(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -2180,6 +2216,7 @@ mod timeframe_input {
         use aeris_desktop::command_registry::{
             CommandId, ShortcutChord, ShortcutOverride, ShortcutOwner, ShortcutRefusal,
         };
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -2277,6 +2314,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn the_bell_marks_unread_news_until_the_popover_shows_it(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -2327,6 +2365,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn hovering_and_starring_a_timeframe_keeps_the_flyout_open(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -2375,6 +2414,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn chart_limit_confirmation_stages_once_and_exit_drag_waits_for_enter(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (owner, root, account, _, instrument, _, _clock) =
             trading_store::real_owner_fill_fixture_for_with_clock("hyperliquid");
         let subscription = owner.subscribe().expect("subscribe to trading owner");
@@ -2495,6 +2535,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn trading_shortcuts_ask_first_and_send_once_per_press(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -2557,6 +2598,7 @@ mod timeframe_input {
     fn queue_column_holds_order_levels_only_while_the_docked_book_shows_it(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, requests, _publications, cx) = harness_with(
             cx,
             aeris_desktop::test_support::fixture_futures_contract("MNQ"),
@@ -2603,6 +2645,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn queue_column_is_not_offered_by_a_price_level_provider(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, requests, _publications, cx) = harness(cx);
         order_book_demands(&requests);
         cx.update(|_, cx| {
@@ -2687,6 +2730,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn an_indicator_template_replaces_every_indicator_as_one_undo_step(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         let template = cx.update(|_, cx| {
             surface.update(cx, |surface, cx| {
@@ -2785,6 +2829,7 @@ mod timeframe_input {
     fn volume_dialog_keeps_the_last_valid_preview_while_a_length_is_invalid(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         cx.update(|window, cx| {
             surface.update(cx, |surface, cx| {
@@ -2845,6 +2890,7 @@ mod timeframe_input {
     fn volume_dialog_previews_edits_and_cancel_restores_the_opened_settings(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, _publications, cx) = harness(cx);
         open_volume_dialog_on_a_volume_chart(&surface, cx);
         let input = volume_length_input(&surface, cx);
@@ -2974,6 +3020,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn the_start_page_is_one_transient_tab_that_a_new_layout_replaces(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let page = |cx: &mut VisualTestContext| {
             cx.read(|cx| {
@@ -3042,6 +3089,7 @@ mod timeframe_input {
     #[gpui::test]
     fn each_workspace_tab_returns_to_the_page_it_was_left_on(cx: &mut TestAppContext) {
         use super::super::market_screener::AppView;
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         update_terminal(&terminal, cx, TerminalApp::open_start_page);
         update_terminal(&terminal, cx, TerminalApp::create_layout_from_start_page);
@@ -3088,6 +3136,7 @@ mod timeframe_input {
     fn hiding_drawings_reaches_every_pane_of_every_tab_and_arming_a_tool_shows_them(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let first = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&first, cx);
@@ -3207,6 +3256,7 @@ mod timeframe_input {
     fn the_layout_menu_syncs_each_change_between_the_tabs_charts_on_its_own(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (fixture, cx) = split_chart_fixture(cx);
         let SplitChartFixture {
             terminal,
@@ -3267,6 +3317,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn time_sync_relays_a_change_from_every_pane_of_the_tab(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (fixture, cx) = split_chart_fixture(cx);
         let SplitChartFixture {
             terminal,
@@ -3288,8 +3339,8 @@ mod timeframe_input {
             terminal.toggle_active_chart_sync(chart_sync::ChartSyncKind::Time, cx);
             terminal.synchronize_linked_charts(cx);
         });
-        let range = chart_range;
-        let first_bar = range(&first, cx).expect("the chart shows a range").0 / 1_000_000_000;
+
+        let first_bar = chart_range(&first, cx).expect("the chart shows a range").0 / 1_000_000_000;
         let minute = |bar: i64| first_bar + bar * 60;
         let seconds = |at: i64| f64::from(u32::try_from(at).expect("a 2025 time fits"));
         // Every chart engine names itself "local" and counts its own revisions, as a pane's
@@ -3324,14 +3375,14 @@ mod timeframe_input {
         let from_first = (minute(10), minute(30));
         publish(&first, 5, from_first, cx);
         assert_eq!(
-            range(&second, cx),
+            chart_range(&second, cx),
             nanos(from_first),
             "the second chart follows the first"
         );
         let from_second = (minute(4), minute(20));
         publish(&second, 1, from_second, cx);
         assert_eq!(
-            range(&first, cx),
+            chart_range(&first, cx),
             nanos(from_second),
             "the first chart follows the second although its revision is lower"
         );
@@ -3341,6 +3392,7 @@ mod timeframe_input {
     fn time_sync_aligns_the_panes_with_the_active_window_when_bars_load_or_sync_turns_on(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (fixture, cx) = split_chart_fixture(cx);
         let SplitChartFixture {
             terminal,
@@ -3432,6 +3484,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn starring_a_timeframe_in_one_pane_reaches_every_tab_and_is_saved(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let first = cx.read(|cx| terminal.read(cx).active_surface());
         let star = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
@@ -3480,13 +3533,12 @@ mod timeframe_input {
     fn an_indicator_template_saved_from_the_header_is_starred_applied_and_deleted(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
-        cx.update(|_, cx| {
-            surface.update(cx, |surface, cx| {
-                assert!(surface.add_indicator(ChartIndicator::Volume, cx));
-            });
+        surface.update(cx, |surface, cx| {
+            assert!(surface.add_indicator(ChartIndicator::Volume, cx));
         });
         let save = |name: &str, cx: &mut VisualTestContext| {
             update_terminal(&terminal, cx, |terminal, window, cx| {
@@ -3553,6 +3605,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn starring_an_indicator_in_one_pane_reaches_every_tab_and_is_saved(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let first = cx.read(|cx| terminal.read(cx).active_surface());
         let star = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
@@ -3626,6 +3679,7 @@ mod timeframe_input {
         cx: &mut TestAppContext,
     ) {
         const ONE_HIDDEN: &str = r#"{"schema":"aeris_charts-drawings","schema_version":1,"drawings":[{"id":1,"kind":"horizontal_line","pane_index":0,"points":[{"logical":2.0,"price":100.0}]},{"id":2,"kind":"horizontal_line","pane_index":0,"points":[{"logical":4.0,"price":110.0}],"visible":false}]}"#;
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -3692,6 +3746,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn apply_to_all_charts_carries_the_footprint_settings_to_every_pane(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (fixture, cx) = split_chart_fixture(cx);
         let SplitChartFixture {
             terminal,
@@ -3830,6 +3885,7 @@ mod timeframe_input {
         cx: &mut TestAppContext,
     ) {
         use aeris_trading_runtime::{TradeCopierConfig, TradeCopierTarget};
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (owner, root, account, target, _, _) =
             trading_store::real_owner_fill_fixture_for("hyperliquid");
         let subscription = owner.subscribe().expect("owner subscription");
@@ -3998,6 +4054,7 @@ mod timeframe_input {
     fn the_risk_rules_tab_saves_prop_firm_rules_through_the_owner_and_drops_its_draft_when_left(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (owner, root, account, _, _, _) =
             trading_store::real_owner_fill_fixture_for("hyperliquid");
         let subscription = owner.subscribe().expect("owner subscription");
@@ -4144,6 +4201,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn saved_layouts_open_from_the_start_page_even_when_a_tab_shows_them(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let (first_layout, first_name) = tab_layouts(&terminal, cx)[0].clone();
         let copy = update_terminal(&terminal, cx, |terminal, _, cx| {
@@ -4187,6 +4245,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn renaming_a_layout_is_validated_and_relabels_every_tab_showing_it(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let first_layout = open_duplicate_layout(&terminal, cx);
         let rename = |name: &str, cx: &mut VisualTestContext| {
@@ -4253,6 +4312,7 @@ mod timeframe_input {
     fn the_layout_name_dialog_checks_names_while_typing_and_answers_enter_and_escape(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let (layout_id, name) = tab_layouts(&terminal, cx)[0].clone();
         update_terminal(&terminal, cx, |terminal, _, cx| {
@@ -4307,6 +4367,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn an_open_layout_cannot_be_deleted_and_a_closed_one_asks_first(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let open = tab_layouts(&terminal, cx)[0].0;
         let copy = update_terminal(&terminal, cx, |terminal, _, cx| {
@@ -4362,6 +4423,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn a_full_library_refuses_new_layouts_without_evicting_any(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let open = tab_layouts(&terminal, cx)[0].0;
         update_terminal(&terminal, cx, |terminal, _, cx| {
@@ -4409,6 +4471,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn ctrl_s_saves_a_layout_with_unsaved_changes(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
@@ -4457,8 +4520,24 @@ mod timeframe_input {
         );
     }
 
+    fn saved_tab(
+        terminal: &Entity<TerminalApp>,
+        layout_id: u64,
+        cx: &VisualTestContext,
+    ) -> Option<WorkspaceTabState> {
+        cx.read(|cx| {
+            terminal
+                .read(cx)
+                .saved
+                .layouts()
+                .get(layout_id)
+                .and_then(|layout| layout.tab.clone())
+        })
+    }
+
     #[gpui::test]
     fn closing_a_tab_with_unsaved_changes_asks_to_save_or_discard(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
         let prompt = |cx: &mut VisualTestContext| {
             cx.read(|cx| terminal.read(cx).pages.layouts.close_prompt())
@@ -4474,16 +4553,6 @@ mod timeframe_input {
             update_terminal(&terminal, cx, |terminal, window, cx| {
                 terminal.close_workspace(tab_id, window, cx);
             });
-        };
-        let saved = |layout_id: u64, cx: &mut VisualTestContext| {
-            cx.read(|cx| {
-                terminal
-                    .read(cx)
-                    .saved
-                    .layouts()
-                    .get(layout_id)
-                    .and_then(|layout| layout.tab.clone())
-            })
         };
 
         let (clean, _) = open_tab("Clean", cx);
@@ -4502,13 +4571,16 @@ mod timeframe_input {
         update_terminal(&terminal, cx, TerminalApp::cancel_layout_modal);
         assert_eq!(prompt(cx), None);
         assert_eq!(tab_layouts(&terminal, cx).len(), 2, "cancel keeps the tab");
+        let finish = |save, cx: &mut VisualTestContext| {
+            update_terminal(&terminal, cx, |terminal, window, cx| {
+                terminal.finish_layout_close(save, window, cx);
+            });
+        };
         close(kept, cx);
-        update_terminal(&terminal, cx, |terminal, window, cx| {
-            terminal.finish_layout_close(true, window, cx);
-        });
+        finish(true, cx);
         assert_eq!(tab_layouts(&terminal, cx).len(), 1);
         assert_ne!(
-            saved(kept_layout, cx),
+            saved_tab(&terminal, kept_layout, cx),
             Some(edited),
             "save and close saves the tab"
         );
@@ -4517,13 +4589,11 @@ mod timeframe_input {
         let edited = make_layout_unsaved(&terminal, 1, cx);
         close(discarded, cx);
         assert_eq!(prompt(cx), Some(ClosePrompt::Tab(discarded)));
-        update_terminal(&terminal, cx, |terminal, window, cx| {
-            terminal.finish_layout_close(false, window, cx);
-        });
+        finish(false, cx);
         assert_eq!(prompt(cx), None);
         assert_eq!(tab_layouts(&terminal, cx).len(), 1);
         assert_eq!(
-            saved(discarded_layout, cx),
+            saved_tab(&terminal, discarded_layout, cx),
             Some(edited),
             "discard and close keeps the saved version"
         );
@@ -4531,6 +4601,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn closing_the_window_asks_once_about_unsaved_layouts(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let layout_id = tab_layouts(&terminal, cx)[0].0;
         let edited = make_layout_unsaved(&terminal, 0, cx);
@@ -4580,6 +4651,7 @@ mod timeframe_input {
 
     #[gpui::test]
     fn a_window_without_unsaved_layouts_closes_at_once(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         assert!(update_terminal(
             &terminal,
@@ -4640,6 +4712,7 @@ mod timeframe_input {
     fn an_update_restart_commits_after_durability_then_closes_before_quitting(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         update_terminal(&terminal, cx, |terminal, window, cx| {
             begin_update_restart(terminal, true, window, cx);
@@ -4683,6 +4756,7 @@ mod timeframe_input {
     fn a_ready_update_is_announced_marked_on_the_avatar_and_offered_in_the_menu(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         let (updater, _requests) = DesktopUpdater::with_ready_update_for_test();
         update_terminal(&terminal, cx, |terminal, window, cx| {
@@ -4724,6 +4798,7 @@ mod timeframe_input {
     fn a_restart_whose_helper_stopped_is_cancelled_without_closing_or_quitting(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, cx) = terminal_harness(cx);
         update_terminal(&terminal, cx, |terminal, window, cx| {
             begin_update_restart(terminal, false, window, cx);
@@ -4864,6 +4939,7 @@ fn escape_exits_fullscreen_without_stealing_regular_escape() {
 
 #[gpui::test]
 fn ctrl_s_saves_the_layout_and_ctrl_shift_s_sells_at_market(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let bindings = cx
         .update(|cx| desktop_key_bindings(&ShortcutOverrides::default(), cx))
         .expect("the registry shortcuts bind");
@@ -4887,6 +4963,7 @@ fn ctrl_s_saves_the_layout_and_ctrl_shift_s_sells_at_market(cx: &mut gpui::TestA
 
 #[gpui::test]
 fn every_registry_shortcut_binds_and_stays_off_the_chart_keys(cx: &mut gpui::TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let bindings = cx
         .update(|cx| desktop_key_bindings(&ShortcutOverrides::default(), cx))
         .expect("the registry shortcuts bind");
@@ -4915,6 +4992,7 @@ fn exactly_the_commands_with_a_key_action_accept_a_shortcut() {
 #[gpui::test]
 fn rebinding_replaces_only_the_desktop_command_bindings(cx: &mut gpui::TestAppContext) {
     use aeris_desktop::command_registry::{CommandId, ShortcutChord};
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let flatten = ShortcutChord::named("f8");
     cx.update(|cx| {
         gpui_base::init(cx);

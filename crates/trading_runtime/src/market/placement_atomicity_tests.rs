@@ -2,10 +2,9 @@ use super::*;
 use crate::tests::{TestDirectory, config, instrument, market_order, start_service_with_config};
 use crate::{OrderSide, OrderStatus, TradingServiceConfig, clock::ManualClock};
 use aeris_trading::market::{FeedState, MarketFeedEvent};
-use std::sync::{Arc, atomic::AtomicBool, mpsc};
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub(super) fn open_core(configuration: &TradingServiceConfig) -> TradingCore {
-    let (sender, _receiver) = mpsc::sync_channel(1);
     TradingCore::open(
         &configuration.database_path,
         configuration.retention,
@@ -13,7 +12,7 @@ pub(super) fn open_core(configuration: &TradingServiceConfig) -> TradingCore {
         configuration.execution,
         std::sync::Weak::new(),
         Arc::new(feed::MarketFeedInbox::new(
-            sender,
+            std::sync::Weak::new(),
             Arc::new(AtomicBool::new(false)),
         )),
     )

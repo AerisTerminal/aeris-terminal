@@ -22,7 +22,7 @@ use aeris_trading::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// At most this many subscriptions are open at once; a further `subscribe()` is refused.
@@ -224,7 +224,7 @@ impl SubscriberSlot {
 pub struct TradingSubscription {
     pub(crate) id: u64,
     pub(crate) slot: Arc<SubscriberSlot>,
-    pub(crate) commands: SyncSender<Command>,
+    pub(crate) commands: Weak<SyncSender<Command>>,
     pub(crate) stopping: Arc<AtomicBool>,
 }
 
@@ -281,9 +281,11 @@ impl TradingSubscription {
     /// Fetches a fresh working set from the owner after the queue overflowed. When the owner
     /// is gone, the newest queued event stands in so the subscriber still converges.
     fn resync(&self) -> Option<SubscriptionUpdate> {
-        if !self.stopping.load(Ordering::Acquire) {
+        if !self.stopping.load(Ordering::Acquire)
+            && let Some(commands) = self.commands.upgrade()
+        {
             let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
-            match self.commands.try_send(Command::WorkingSet(reply_tx)) {
+            match commands.try_send(Command::WorkingSet(reply_tx)) {
                 Ok(()) => {
                     if let Ok(Ok(working_set)) = reply_rx.recv_timeout(Duration::from_secs(5)) {
                         let revision = working_set.revision;
@@ -326,7 +328,9 @@ impl Drop for TradingSubscription {
         }
         // Best effort: when the bounded command queue is full the owner prunes this slot as
         // orphaned on its next publication instead.
-        let _ = self.commands.try_send(Command::Unsubscribe(self.id));
+        if let Some(commands) = self.commands.upgrade() {
+            let _ = commands.try_send(Command::Unsubscribe(self.id));
+        }
     }
 }
 

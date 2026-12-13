@@ -7,7 +7,7 @@ use super::*;
 use crate::clock::ManualClock;
 use crate::store::TradingStore;
 use rusqlite::Connection;
-use std::sync::{Arc, Weak, atomic::AtomicBool, mpsc};
+use std::sync::{Arc, Weak, atomic::AtomicBool};
 
 fn contract_json(tick: &serde_json::Value, grid: &serde_json::Value) -> String {
     serde_json::json!({
@@ -466,7 +466,6 @@ fn failed_awaiting_conversion_rolls_back_and_retries_on_next_start() {
     let mut store = TradingStore::open(&configuration.database_path, configuration.retention)
         .expect("store opens");
     store.crash_during_commit(1);
-    let (sender, _receiver) = mpsc::sync_channel(1);
     let opened = TradingCore::open_with_store(
         store,
         configuration.retention,
@@ -474,7 +473,7 @@ fn failed_awaiting_conversion_rolls_back_and_retries_on_next_start() {
         configuration.execution,
         Weak::new(),
         Arc::new(MarketFeedInbox::new(
-            sender,
+            Weak::new(),
             Arc::new(AtomicBool::new(false)),
         )),
     );

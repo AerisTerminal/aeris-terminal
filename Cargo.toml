@@ -107,6 +107,10 @@ aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git
 aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0", features = ["gpui-backend"] }
 aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
 
+# Exercise the full sandbox fuel budget without interpreting each instruction in debug mode.
+[profile.test.package.wasmi]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

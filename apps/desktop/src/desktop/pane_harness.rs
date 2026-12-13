@@ -580,6 +580,7 @@ fn assert_owner_rejects_unpriced_modify(
 fn pane_harness_chart_buy_intent_fills_through_owner_and_projects_position(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (owner, root, account, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
@@ -676,6 +677,7 @@ fn verify_chart_buy_controls(
 #[gpui::test]
 fn pane_harness_bar_replay_trims_on_click_and_trades_the_replay_session(cx: &mut TestAppContext) {
     use aeris_chart_integration::ChartReplayPhase;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (owner, root, account, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
@@ -827,6 +829,7 @@ fn assert_replay_buy_trades_the_session_until_exit(
 /// with no account order.
 #[gpui::test]
 fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (owner, root, _, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
@@ -1123,6 +1126,7 @@ fn start_bar_replay_after(harness: &PaneHarness, bars: usize, cx: &mut VisualTes
 /// showing all data again.
 #[gpui::test]
 fn pane_harness_bar_replay_survives_an_interval_switch(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(120, cx);
     let clock = start_bar_replay_after(&harness, 20, cx);
@@ -1154,6 +1158,7 @@ fn pane_harness_bar_replay_survives_an_interval_switch(cx: &mut TestAppContext) 
 fn pane_harness_bar_replay_before_the_new_history_moves_to_its_first_bar(cx: &mut TestAppContext) {
     use aeris_localization::{panels, tr};
     use aeris_market_runtime::MarketDemandErrorScope;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(120, cx);
@@ -1239,6 +1244,7 @@ fn click_debug_selector(cx: &mut VisualTestContext, selector: &'static str) {
 /// fixed-point quantity at the instrument's scale and fills.
 #[gpui::test]
 fn pane_harness_fractional_ticket_quantity_fills_exactly_through_owner(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let lot = trading_store::FixtureLot {
         quantity_scale: 8,
         increment_units: 1_000,
@@ -1444,6 +1450,7 @@ fn assert_stale_protection_notice(harness: &PaneHarness, cx: &VisualTestContext)
 #[gpui::test]
 fn pane_harness_working_limit_accepts_both_exit_drags_before_fill(cx: &mut TestAppContext) {
     use aeris_trading::{FixedPoint, OrderSide, OrderType, TimeInForce};
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (owner, root, account, _, instrument, _, _clock) =
         trading_store::real_owner_fill_fixture_for_with_clock("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
@@ -1553,6 +1560,7 @@ fn drag_both_exits(
 fn pane_harness_protective_drag_owner_stale_revision_posts_one_notice_and_restores_line(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (owner, root, account, _, instrument, _, clock) =
         trading_store::real_owner_fill_fixture_for_with_clock("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
@@ -1642,6 +1650,7 @@ fn pane_harness_open_session_owner_cancels_resting_orders_and_rejects_missing_qu
     cx: &mut TestAppContext,
 ) {
     use aeris_trading::market::{FeedReason, FeedState, MarketFeedEvent};
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (owner, root, account, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
@@ -1785,6 +1794,7 @@ fn open_provisional_default(
 fn fresh_default_partial_terms_cover_chart_and_stay_ready_through_live_updates(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, product, cx) = open_provisional_default(cx);
 
     let series = engine_market_worker::series_key(&product, ChartInterval::Minute1)
@@ -1872,6 +1882,7 @@ fn default_live_tail_event(
 
 #[gpui::test]
 fn pane_harness_four_restored_panes_apply_one_initial_reply_each(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let saved_instrument = local_state::fixture_workspace().watchlist_entries[0]
         .instrument
         .clone()
@@ -1983,6 +1994,7 @@ fn check_restored_reply(
 
 #[gpui::test]
 fn pane_harness_one_user_selection_command_and_one_applied_reply(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let requests = harness.commands.as_ref().expect("command receiver");
@@ -2049,6 +2061,7 @@ fn market_session_status(
 #[gpui::test]
 fn pane_harness_session_status_rejects_retired_selection_after_marker(cx: &mut TestAppContext) {
     use aeris_market_runtime::{MarketSessionPhase, MarketSessionStatus};
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
@@ -2146,6 +2159,7 @@ fn order_book_frame(
 fn pane_harness_order_book_rejects_retired_selection_even_with_higher_revision(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let product = cx.read(|cx| {
@@ -2211,6 +2225,7 @@ fn pane_harness_order_book_rejects_retired_selection_even_with_higher_revision(
 fn pane_harness_failed_pending_interval_restores_chart_and_deduplicates_notice(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let (old_chart, old_product) = harness.original_chart(cx);
@@ -2275,6 +2290,7 @@ fn pane_harness_failed_pending_interval_restores_chart_and_deduplicates_notice(
 
 #[gpui::test]
 fn pane_harness_retired_recovery_cannot_fail_the_replacement_chart(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     harness
@@ -2334,6 +2350,7 @@ fn pane_harness_retired_recovery_cannot_fail_the_replacement_chart(cx: &mut Test
 fn pane_harness_recovery_keeps_fenced_snapshot_until_exact_request_projection(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     harness
@@ -2401,6 +2418,7 @@ fn pane_harness_recovery_keeps_fenced_snapshot_until_exact_request_projection(
 fn pane_harness_failed_committed_interval_restores_previous_chart_with_one_notice(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let prior_descriptor = harness.pane.update(cx, |pane, _| {
@@ -2463,6 +2481,7 @@ fn pane_harness_failed_committed_interval_restores_previous_chart_with_one_notic
 fn pane_harness_failed_committed_instrument_keeps_original_chart_and_deduplicates_notice(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let (old_chart, old_product) = cx.read(|cx| {
@@ -2489,15 +2508,7 @@ fn pane_harness_failed_committed_instrument_keeps_original_chart_and_deduplicate
             })
             .last()
             .expect("selection request");
-        harness
-            .publications
-            .send(PaneProjectionEvent::LocalCommandOutcome(
-                LocalCommandOutcome::EngineSelection {
-                    sequence,
-                    succeeded: true,
-                },
-            ))
-            .expect("marker enters mailbox");
+        harness.commit_selection(sequence);
         harness.pane.update(cx, |pane, cx| {
             assert_eq!(pane.poll_market_worker(cx), 1);
         });
@@ -2532,6 +2543,7 @@ fn pane_harness_failed_committed_instrument_keeps_original_chart_and_deduplicate
 
 #[gpui::test]
 fn pane_harness_interval_switch_covers_chart_until_replacement(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let original = cx.read(|cx| {
@@ -2595,6 +2607,7 @@ fn verify_initial_loading_cover(harness: &PaneHarness, cx: &mut VisualTestContex
 
 #[gpui::test]
 fn pane_harness_initial_snapshot_stays_covered_with_loading_until_live(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     let snapshot = harness.fixture_snapshot(&product, ChartInterval::Minute1, 1, 12);
@@ -2659,6 +2672,7 @@ fn pane_harness_initial_snapshot_stays_covered_with_loading_until_live(cx: &mut 
 
 #[gpui::test]
 fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let original = cx
@@ -2822,31 +2836,37 @@ fn check_snapshot_switch_order(order: [u8; 3], cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn pane_harness_snapshot_order_commit_old_new(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_snapshot_switch_order([0, 1, 2], cx);
 }
 
 #[gpui::test]
 fn pane_harness_snapshot_order_commit_new_old(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_snapshot_switch_order([0, 2, 1], cx);
 }
 
 #[gpui::test]
 fn pane_harness_snapshot_order_old_commit_new(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_snapshot_switch_order([1, 0, 2], cx);
 }
 
 #[gpui::test]
 fn pane_harness_snapshot_order_old_new_commit(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_snapshot_switch_order([1, 2, 0], cx);
 }
 
 #[gpui::test]
 fn pane_harness_snapshot_order_new_commit_old(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_snapshot_switch_order([2, 0, 1], cx);
 }
 
 #[gpui::test]
 fn pane_harness_snapshot_order_new_old_commit(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_snapshot_switch_order([2, 1, 0], cx);
 }
 
@@ -2859,6 +2879,7 @@ fn pane_harness_snapshot_order_new_old_commit(cx: &mut TestAppContext) {
 fn pane_harness_seeded_switch_interleavings_project_only_the_committed_generation(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     // Deterministic xorshift64; no new dependency.
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
@@ -3155,6 +3176,7 @@ fn issue_interval_storm(harness: &PaneHarness, cx: &mut VisualTestContext) -> Ve
 
 #[gpui::test]
 fn pane_harness_rapid_interval_storm_keeps_final_day3_binding(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let sequences = issue_interval_storm(&harness, cx);
@@ -3312,6 +3334,7 @@ fn publish_runtime_bar_tail(
 fn pane_harness_fenced_runtime_bars_project_only_after_selection_commit(cx: &mut TestAppContext) {
     use aeris_market_runtime::MarketProviderGeneration;
     use std::num::NonZeroU64;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
@@ -3381,6 +3404,7 @@ fn pane_harness_fenced_runtime_readiness_projects_only_committed_selection(
     cx: &mut TestAppContext,
 ) {
     use aeris_market_runtime::SeriesLoadState;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let sequence = harness
@@ -3445,6 +3469,7 @@ fn pane_harness_fenced_runtime_readiness_projects_only_committed_selection(
 #[gpui::test]
 fn pane_harness_fenced_runtime_failure_restores_previous_binding(cx: &mut TestAppContext) {
     use aeris_market_runtime::SeriesLoadState;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let events = FixtureMarketEvents::default();
@@ -3500,6 +3525,7 @@ fn pane_harness_fenced_runtime_failure_restores_previous_binding(cx: &mut TestAp
 #[gpui::test]
 fn pane_harness_runtime_demand_error_projects_only_current_series(cx: &mut TestAppContext) {
     use aeris_market_runtime::MarketDemandErrorScope;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
@@ -3538,6 +3564,7 @@ fn pane_harness_runtime_demand_error_projects_only_current_series(cx: &mut TestA
 
 #[gpui::test]
 fn pane_harness_series_state_rejects_early_and_retired_selection(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let sequence = harness
@@ -3589,6 +3616,7 @@ fn pane_harness_series_state_rejects_early_and_retired_selection(cx: &mut TestAp
 
 #[gpui::test]
 fn pane_harness_history_unavailable_holds_until_the_runtime_clears_it(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     harness.pane.update(cx, |pane, _| {
@@ -3641,6 +3669,7 @@ fn pane_harness_history_unavailable_holds_until_the_runtime_clears_it(cx: &mut T
 
 #[gpui::test]
 fn pane_harness_old_recovery_failure_during_pending_switch_keeps_request(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     harness
@@ -3704,6 +3733,7 @@ fn pane_harness_old_recovery_failure_during_pending_switch_keeps_request(cx: &mu
 fn pane_harness_old_series_error_during_pending_switch_does_not_cancel_selection(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let sequence = harness
@@ -3760,6 +3790,7 @@ fn pane_harness_old_series_error_during_pending_switch_does_not_cancel_selection
 
 #[gpui::test]
 fn pane_harness_catalog_request_fences_old_series_before_catalog_reply(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     select_catalog_eth(&harness, cx);
@@ -3857,6 +3888,7 @@ fn activate_sma(
 fn pane_harness_study_reinitialization_outcome_preserves_failure_and_success(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let study_id = StudyInstanceId::try_from_u64(3).expect("study identity");
@@ -3991,6 +4023,7 @@ fn open_sma_fixture(
 fn pane_harness_study_dialog_previews_edits_one_request_at_a_time_and_cancel_restores(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let (study_id, original) = open_sma_fixture(&harness, cx);
@@ -4094,6 +4127,7 @@ fn verify_study_cancel(
 
 #[gpui::test]
 fn pane_harness_local_study_removal_failure_renders_one_notice(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     let study_id = StudyInstanceId::try_from_u64(3).expect("study identity");
     for _ in 0..2 {
@@ -4119,21 +4153,14 @@ fn pane_harness_local_study_removal_failure_renders_one_notice(cx: &mut TestAppC
 fn pane_harness_retired_study_removal_cannot_delete_current_study(cx: &mut TestAppContext) {
     use aeris_market_runtime::{MarketConsumerId, MarketGenerationId, MarketStudyRemoved};
     use std::num::NonZeroU64;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let sequence = harness
         .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
-    harness
-        .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::EngineSelection {
-                sequence,
-                succeeded: true,
-            },
-        ))
-        .expect("marker");
+    harness.commit_selection(sequence);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
@@ -4187,6 +4214,7 @@ fn pane_harness_retired_study_removal_cannot_delete_current_study(cx: &mut TestA
 
 #[gpui::test]
 fn pane_harness_instrument_switch_covers_original_through_marker(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let (original, mut replacement) = cx.read(|cx| {
@@ -4236,6 +4264,7 @@ fn pane_harness_instrument_switch_covers_original_through_marker(cx: &mut TestAp
 
 #[gpui::test]
 fn pane_harness_opens_the_shown_instrument_on_a_requested_timeframe(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let (shown, starting) = cx.read(|cx| {
@@ -4268,6 +4297,7 @@ fn pane_harness_opens_the_shown_instrument_on_a_requested_timeframe(cx: &mut Tes
 
 #[gpui::test]
 fn pane_harness_opens_another_instrument_on_a_requested_timeframe(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let mut replacement = cx.read(|cx| {
@@ -4403,21 +4433,25 @@ fn check_switch_cover_through_ready(
 
 #[gpui::test]
 fn pane_harness_instrument_cover_waits_for_snapshot_after_ready(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_switch_cover_through_ready(false, false, cx);
 }
 
 #[gpui::test]
 fn pane_harness_instrument_cover_waits_for_ready_after_snapshot(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_switch_cover_through_ready(false, true, cx);
 }
 
 #[gpui::test]
 fn pane_harness_interval_cover_waits_for_snapshot_after_ready(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_switch_cover_through_ready(true, false, cx);
 }
 
 #[gpui::test]
 fn pane_harness_interval_cover_waits_for_ready_after_snapshot(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     check_switch_cover_through_ready(true, true, cx);
 }
 
@@ -4426,6 +4460,7 @@ fn pane_harness_interval_cover_waits_for_ready_after_snapshot(cx: &mut TestAppCo
 /// the footprint is keyed by the increment the market trades at now.
 #[gpui::test]
 fn pane_harness_watchlist_switch_adopts_the_runtime_bound_price_increment(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx, _original, _) = open_with_seeded_tape(cx);
     let mut saved = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     saved.instrument_id = "hyperliquid:perp:ETH".into();
@@ -4537,6 +4572,7 @@ fn assert_chart_presentation(
 #[gpui::test]
 fn pane_harness_interval_switch_keeps_the_chosen_separate_pane_height(cx: &mut TestAppContext) {
     use aeris_chart_integration::{ChartPaneContent, ChartPaneHeight};
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
@@ -4596,6 +4632,7 @@ fn pane_harness_interval_switch_keeps_the_chosen_separate_pane_height(cx: &mut T
 #[gpui::test]
 fn pane_harness_symbol_switch_retains_style_colors_and_scale_mode(cx: &mut TestAppContext) {
     use prost::Message as _;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
@@ -4658,6 +4695,7 @@ fn pane_harness_symbol_switch_retains_style_colors_and_scale_mode(cx: &mut TestA
 fn pane_harness_retired_initial_descriptor_does_not_rewrite_selected_terms(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let mut stale = cx.read(|cx| {
@@ -4708,6 +4746,7 @@ fn pane_harness_retired_initial_descriptor_does_not_rewrite_selected_terms(
 
 #[gpui::test]
 fn pane_harness_retired_selection_failure_cannot_cancel_new_request(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let requests = harness.commands.as_ref().expect("command receiver");
@@ -4761,6 +4800,7 @@ fn pane_harness_retired_selection_failure_cannot_cancel_new_request(cx: &mut Tes
 fn pane_harness_selection_outcome_uses_exact_pending_controller_generation(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let requests = harness.commands.as_ref().expect("command receiver");
@@ -4795,6 +4835,7 @@ fn pane_harness_selection_outcome_uses_exact_pending_controller_generation(
 
 #[gpui::test]
 fn pane_harness_failed_pending_instrument_keeps_previous_identity(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let (old_chart, product) = cx.read(|cx| {
@@ -4841,6 +4882,7 @@ fn pane_harness_failed_pending_instrument_keeps_previous_identity(cx: &mut TestA
 
 #[gpui::test]
 fn pane_harness_invalid_restored_chart_zone_renders_one_notice_on_repeat(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let restore = WorkspaceSurfaceRestore {
         chart: Some(WorkspaceChartState {
             time_zone: "Invalid/Restored_Zone".into(),
@@ -4936,12 +4978,8 @@ fn verify_saved_setting_failure(
     });
 }
 
-#[gpui::test]
-fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_fields(
-    cx: &mut TestAppContext,
-) {
-    let private_zone = "private-credential-sentinel/Zone";
-    let restore = WorkspaceSurfaceRestore {
+fn invalid_presentation(private_zone: &str) -> WorkspaceSurfaceRestore {
+    WorkspaceSurfaceRestore {
         chart: Some(WorkspaceChartState {
             time_zone: private_zone.into(),
             extend_order_lines_left: Some(false),
@@ -4956,7 +4994,15 @@ fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_field
             ..WorkspaceChartState::default()
         }),
         ..WorkspaceSurfaceRestore::default()
-    };
+    }
+}
+#[gpui::test]
+fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_fields(
+    cx: &mut TestAppContext,
+) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+    let private_zone = "private-credential-sentinel/Zone";
+    let restore = invalid_presentation(private_zone);
     let (mut harness, cx) = PaneHarness::open_with_restore(restore, cx);
     harness.publish_snapshot(12, cx);
     harness.reinstall_snapshot(12, cx);
@@ -5011,6 +5057,7 @@ fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_field
 fn pane_harness_startup_chart_setter_failure_dedupes_and_snapshot_recovery_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let private_zone = "private-credential-sentinel/Zone";
     let restore = WorkspaceSurfaceRestore {
         chart: Some(WorkspaceChartState {
@@ -5077,6 +5124,7 @@ fn pane_harness_secret_bearing_restore_failure_redacts_notice_and_diagnostic(
     cx: &mut TestAppContext,
 ) {
     const CHILD_FLAG: &str = "AERIS_NOTICE_DIAGNOSTIC_CHILD";
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     if std::env::var_os(CHILD_FLAG).is_none() {
         // The production sink is process-wide. Isolate this one GPUI test so
         // concurrent notice tests cannot contribute an identical title line.
@@ -5192,6 +5240,7 @@ fn reject_search_on_full_queue(harness: &PaneHarness, cx: &mut VisualTestContext
 
 #[gpui::test]
 fn pane_harness_full_symbol_search_queue_reports_once_and_a_retry_clears(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     let commands = harness.commands.as_ref().expect("command receiver");
     while commands.try_recv().is_ok() {}
@@ -5251,6 +5300,7 @@ fn pane_harness_full_symbol_search_queue_reports_once_and_a_retry_clears(cx: &mu
 /// does not own reconnects or re-listing.
 #[gpui::test]
 fn pane_harness_catalog_ready_starts_one_first_listing_and_stops(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     let commands = harness.commands.as_ref().expect("command receiver");
     while commands.try_recv().is_ok() {}
@@ -5378,6 +5428,7 @@ fn symbol_query(harness: &PaneHarness, cx: &mut VisualTestContext) -> Option<Str
 fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listing(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     let commands = harness.commands.as_ref().expect("command receiver");
     let searches = || {
@@ -5465,6 +5516,7 @@ fn chart_provider_search(pane: &mut WorkspaceSurface, query: &str) -> SymbolSear
 
 #[gpui::test]
 fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     let commands = harness.commands.as_ref().expect("command receiver");
     while commands.try_recv().is_ok() {}
@@ -5596,6 +5648,7 @@ fn complete_fixture_search_with(
 
 #[gpui::test]
 fn pane_harness_verified_terms_replace_the_provisional_chart_descriptor(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let charted = cx.read(|cx| {
@@ -5652,6 +5705,7 @@ fn pane_harness_verified_terms_replace_the_provisional_chart_descriptor(cx: &mut
 fn pane_harness_verified_terms_draw_the_tape_the_provisional_descriptor_could_not(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let provisional = cx.read(|cx| {
@@ -5706,6 +5760,7 @@ fn pane_harness_verified_terms_draw_the_tape_the_provisional_descriptor_could_no
 fn pane_harness_a_candle_chart_without_a_price_increment_posts_no_order_flow_notice(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let provisional = cx.read(|cx| {
@@ -5814,6 +5869,7 @@ fn verify_redacted_failure(harness: &PaneHarness, title: &str, cx: &mut VisualTe
 fn pane_harness_rejected_symbol_selection_redacts_detail_and_commit_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     let commands = harness.commands.as_ref().expect("command receiver");
     while commands.try_recv().is_ok() {}
@@ -5854,6 +5910,7 @@ fn pane_harness_rejected_symbol_selection_redacts_detail_and_commit_clears(
 
 #[gpui::test]
 fn pane_harness_disconnected_order_book_request_renders_one_notice(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     drop(harness.commands.take());
@@ -5885,6 +5942,7 @@ fn pane_harness_disconnected_order_book_request_renders_one_notice(cx: &mut Test
 
 #[gpui::test]
 fn pane_harness_resource_class_failure_deduplicates_and_retry_clears(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) =
         PaneHarness::open_with_restore_and_full_queue(WorkspaceSurfaceRestore::default(), true, cx);
     for _ in 0..2 {
@@ -5934,6 +5992,7 @@ fn pane_harness_resource_class_failure_deduplicates_and_retry_clears(cx: &mut Te
 fn pane_harness_price_alert_processing_failure_renders_once_and_success_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     for _ in 0..2 {
@@ -6004,6 +6063,7 @@ fn pane_harness_price_alert_processing_failure_renders_once_and_success_clears(
 fn pane_harness_alert_restore_failure_renders_and_processing_success_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let restore = WorkspaceSurfaceRestore {
         chart: Some(WorkspaceChartState {
             price_alerts: vec![WorkspacePriceAlertState {
@@ -6049,6 +6109,7 @@ fn pane_harness_alert_restore_failure_renders_and_processing_success_clears(
 fn pane_harness_alert_delete_queue_failure_renders_once_then_success_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let restore = WorkspaceSurfaceRestore {
         chart: Some(WorkspaceChartState {
             price_alerts: vec![WorkspacePriceAlertState {
@@ -6102,6 +6163,7 @@ fn pane_harness_alert_delete_queue_failure_renders_once_then_success_clears(
 
 #[gpui::test]
 fn pane_harness_price_alert_sync_ignores_retired_command_outcomes(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     harness.pane.update(cx, |pane, _| {
         pane.market_worker
@@ -6167,6 +6229,7 @@ fn pane_harness_price_alert_sync_ignores_retired_command_outcomes(cx: &mut TestA
 fn pane_harness_unsupported_zone_renders_one_sanitized_notice_and_valid_zone_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     let private_zone = "private-credential-sentinel/Zone";
     for _ in 0..2 {
@@ -6207,6 +6270,7 @@ fn queue_fixture_sma(harness: &PaneHarness, sequence: u64, cx: &mut VisualTestCo
 
 #[gpui::test]
 fn pane_harness_study_registration_failures_redact_and_success_clears(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     for sequence in 1..=2 {
         queue_fixture_sma(&harness, sequence, cx);
@@ -6269,6 +6333,7 @@ fn deferred_sma_study() -> PendingRuntimeStudyState {
 
 #[gpui::test]
 fn pane_harness_deferred_study_registers_on_a_selected_rithmic_market(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let entitlement = aeris_market_providers::built_in_provider_presentations()
         .iter()
         .find(|descriptor| descriptor.id == "rithmic")
@@ -6314,6 +6379,7 @@ fn pane_harness_deferred_study_registers_on_a_selected_rithmic_market(cx: &mut T
 fn pane_harness_unqueueable_deferred_study_reports_once_instead_of_every_poll(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let requests = harness.commands.take().expect("command receiver");
@@ -6354,6 +6420,7 @@ fn pane_harness_unqueueable_deferred_study_reports_once_instead_of_every_poll(
 
 #[gpui::test]
 fn pane_harness_removed_volume_settings_renders_once_and_readd_clears(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     for _ in 0..2 {
@@ -6424,6 +6491,7 @@ fn pane_harness_fenced_provider_state_rejects_wrong_provider_and_retired_selecti
     cx: &mut TestAppContext,
 ) {
     use aeris_market_runtime::fence::{ConsumerTag, EpochSequence};
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let provider = cx.read(|cx| {
@@ -6488,6 +6556,7 @@ fn pane_harness_fenced_provider_state_rejects_wrong_provider_and_retired_selecti
 
 #[gpui::test]
 fn pane_harness_connection_rejects_pending_and_retired_selection(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let sequence = harness
@@ -6555,6 +6624,7 @@ fn pane_harness_connection_rejects_pending_and_retired_selection(cx: &mut TestAp
 fn pane_harness_repeated_connection_stop_has_one_redacted_notice_and_streaming_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     for _ in 0..2 {
         harness
@@ -6611,6 +6681,7 @@ fn pane_harness_repeated_connection_stop_has_one_redacted_notice_and_streaming_c
 fn pane_harness_repeated_series_dispatch_failure_has_one_notice_and_retry_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);
     harness.pane.update(cx, |pane, _| {
         pane.product
@@ -6660,6 +6731,7 @@ fn pane_harness_repeated_series_dispatch_failure_has_one_notice_and_retry_clears
 
 #[gpui::test]
 fn pane_harness_trading_projection_failure_is_keyed_and_recovery_clears(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     for _ in 0..2 {
@@ -6705,6 +6777,7 @@ fn pane_harness_trading_projection_failure_is_keyed_and_recovery_clears(cx: &mut
 
 #[gpui::test]
 fn pane_harness_catalog_failure_before_selection_does_not_fail_chart(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) =
         PaneHarness::open_with_startup(WorkspaceSurfaceRestore::default(), false, true, cx);
     let initial_state = cx.read(|cx| harness.pane.read(cx).chart_state);
@@ -6734,6 +6807,7 @@ fn pane_harness_catalog_failure_before_selection_does_not_fail_chart(cx: &mut Te
 
 #[gpui::test]
 fn pane_harness_fixture_futures_startup_waits_for_runtime_snapshot(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) =
         PaneHarness::open_with_startup(WorkspaceSurfaceRestore::default(), false, true, cx);
     cx.read(|cx| {
@@ -6754,6 +6828,7 @@ fn pane_harness_fixture_futures_startup_waits_for_runtime_snapshot(cx: &mut Test
 
 #[gpui::test]
 fn pane_harness_late_catalog_failure_cannot_fail_selected_chart(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let chart = cx.read(|cx| harness.pane.read(cx).chart.clone().expect("ready chart"));
@@ -6782,6 +6857,7 @@ fn pane_harness_late_catalog_failure_cannot_fail_selected_chart(cx: &mut TestApp
 
 #[gpui::test]
 fn pane_harness_endpoint_failure_is_selection_fenced(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     harness
@@ -6814,6 +6890,7 @@ fn pane_harness_endpoint_failure_is_selection_fenced(cx: &mut TestAppContext) {
 fn pane_harness_chart_failure_renders_one_redacted_notice_then_snapshot_clears(
     cx: &mut TestAppContext,
 ) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     for _ in 0..2 {
         harness
@@ -6861,6 +6938,7 @@ fn pane_harness_chart_failure_renders_one_redacted_notice_then_snapshot_clears(
 
 #[gpui::test]
 fn pane_harness_smoke_disconnected_fixture_renders_pane(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     cx.read(|cx| assert!(harness.pane.read(cx).chart.is_none()));
     harness.publish_snapshot(12, cx);
@@ -6885,6 +6963,7 @@ fn pane_harness_smoke_disconnected_fixture_renders_pane(cx: &mut TestAppContext)
 
 #[gpui::test]
 fn pane_harness_off_viewport_working_order_line_paints_without_overflow(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     cx.run_until_parked();
@@ -6939,6 +7018,7 @@ fn pane_harness_off_viewport_working_order_line_paints_without_overflow(cx: &mut
 
 #[gpui::test]
 fn replacement_chart_requests_the_current_trading_projection(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let previous = harness.pane.update(cx, |pane, _| {
@@ -6993,6 +7073,7 @@ fn bind_opaque_product(
 
 #[gpui::test]
 fn descriptor_labels_render_without_desktop_mapping(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (mut harness, cx) = PaneHarness::open(cx);
     let descriptor = opaque_descriptor(&harness, cx);
     let product = descriptor.instrument.clone();
@@ -7068,6 +7149,7 @@ fn pane_harness_order_book_columns_and_highlights_survive_save_and_restore(
     cx: &mut TestAppContext,
 ) {
     use prost::Message as _;
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
     let (harness, cx) = PaneHarness::open(cx);
     cx.read(|cx| {
@@ -7126,6 +7208,7 @@ fn pane_harness_order_book_columns_and_highlights_survive_save_and_restore(
 /// and the workspace saves the instrument it showed before the replay, never the replay.
 #[gpui::test]
 fn pane_harness_recording_replay_refuses_orders_and_is_never_saved(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (owner, root, _, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");

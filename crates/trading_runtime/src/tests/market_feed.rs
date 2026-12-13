@@ -355,7 +355,6 @@ fn overdue_day_order_is_expired_before_first_command_after_restart() {
     clock.set_wall_unix_nanos(2_000_001_000_000);
     let mut configuration = config(&directory);
     configuration.clock = clock;
-    let (commands, _receiver) = std::sync::mpsc::sync_channel(1);
     let recovered_core = TradingCore::open(
         &configuration.database_path,
         configuration.retention,
@@ -363,7 +362,7 @@ fn overdue_day_order_is_expired_before_first_command_after_restart() {
         configuration.execution,
         std::sync::Weak::new(),
         Arc::new(crate::core::market::feed::MarketFeedInbox::new(
-            commands,
+            std::sync::Weak::new(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         )),
     )
@@ -2190,8 +2189,9 @@ fn interest_revision_survives_owner_restart() {
     let configuration = config(&directory);
     let open = || {
         let (commands, _receiver) = mpsc::sync_channel(1);
+        let commands = Arc::new(commands);
         let feed = Arc::new(crate::core::market::feed::MarketFeedInbox::new(
-            commands,
+            Arc::downgrade(&commands),
             Arc::new(AtomicBool::new(false)),
         ));
         crate::TradingCore::open(
@@ -2432,8 +2432,11 @@ fn fill_control_queue(inbox: &crate::MarketFeedInbox) {
 #[test]
 fn mixed_control_overflow_drops_oldest_terms_and_keeps_latest_quote() {
     let (commands, receiver) = mpsc::sync_channel(1);
-    let inbox =
-        crate::core::market::feed::MarketFeedInbox::new(commands, Arc::new(AtomicBool::new(false)));
+    let commands = Arc::new(commands);
+    let inbox = crate::core::market::feed::MarketFeedInbox::new(
+        Arc::downgrade(&commands),
+        Arc::new(AtomicBool::new(false)),
+    );
     fill_control_queue(&inbox);
     assert!(matches!(receiver.try_recv(), Ok(Command::DrainMarketFeed)));
     assert!(
@@ -2474,8 +2477,9 @@ fn control_overflow_requests_full_interest_refresh() {
     let directory = TestDirectory::new("mixed-overflow-refresh");
     let configuration = config(&directory);
     let (commands, _receiver) = mpsc::sync_channel(1);
+    let commands = Arc::new(commands);
     let feed = Arc::new(crate::core::market::feed::MarketFeedInbox::new(
-        commands,
+        Arc::downgrade(&commands),
         Arc::new(AtomicBool::new(false)),
     ));
     let mut owner = crate::TradingCore::open(
@@ -2527,13 +2531,53 @@ fn control_overflow_requests_full_interest_refresh() {
 }
 
 #[test]
+fn last_service_drop_releases_owner_even_with_external_listeners() {
+    struct OwnerProbe {
+        _lifetime: mpsc::SyncSender<()>,
+    }
+    impl QuoteInterestSink for OwnerProbe {
+        fn set_interest(&self, _: QuoteInterest) -> Result<(), MarketFeedError> {
+            Ok(())
+        }
+    }
+
+    let directory = TestDirectory::new("owner-drop");
+    let service = start_service(&directory);
+    let remaining = service.clone();
+    let (lifetime, released) = mpsc::sync_channel(1);
+    let feed = service
+        .attach_market_feed(Arc::new(OwnerProbe {
+            _lifetime: lifetime,
+        }))
+        .expect("attach probe");
+    let subscription = service.subscribe().expect("subscribe");
+    let venue = Arc::clone(&service.runtime.venue_inbox);
+    drop(service);
+    feed.push(MarketFeedEvent::Terms(terms()))
+        .expect("remaining service owns feed");
+    remaining.status().expect("remaining service still works");
+    drop(remaining);
+    // The owner is the sole holder of the sink. Its drop disconnects the probe.
+    assert_eq!(
+        released.recv_timeout(Duration::from_secs(5)),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(
+        feed.push(MarketFeedEvent::Terms(terms())),
+        Err(MarketFeedError::Unavailable)
+    );
+    drop((subscription, venue));
+}
+
+#[test]
 fn market_feed_push_does_not_wait_for_undrained_owner() {
     let (commands, receiver) = mpsc::sync_channel(1);
+    let commands = Arc::new(commands);
     commands
         .try_send(Command::DrainMarketFeed)
         .expect("try_send should succeed");
     let inbox = Arc::new(crate::core::market::feed::MarketFeedInbox::new(
-        commands,
+        Arc::downgrade(&commands),
         Arc::new(AtomicBool::new(false)),
     ));
     let (done, finished) = mpsc::sync_channel(1);
@@ -2598,8 +2642,11 @@ fn recovered_feed_needs_a_new_quote_before_execution() {
 #[test]
 fn feed_inbox_latest_wins_and_control_overflow_requests_resync() {
     let (commands, receiver) = mpsc::sync_channel(2);
-    let inbox =
-        crate::core::market::feed::MarketFeedInbox::new(commands, Arc::new(AtomicBool::new(false)));
+    let commands = Arc::new(commands);
+    let inbox = crate::core::market::feed::MarketFeedInbox::new(
+        Arc::downgrade(&commands),
+        Arc::new(AtomicBool::new(false)),
+    );
     inbox
         .push(MarketFeedEvent::Quote(quote(2, 3, 10_000, 10_025)))
         .expect("enqueue test update");

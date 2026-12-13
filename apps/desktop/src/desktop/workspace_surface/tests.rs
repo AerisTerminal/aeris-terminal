@@ -1512,11 +1512,14 @@ mod instrument_drawings {
         (surface, cx)
     }
 
+    fn replay_snapshot() -> aeris_chart_integration::feed::ReplaySnapshot {
+        EmbeddedReplaySource
+            .load_snapshot(LoadEmbeddedReplay { bar_count: 64 })
+            .expect("embedded replay validates")
+    }
     /// Installs the covering snapshot of `product`, as a completed symbol switch does.
     fn show(surface: &Entity<WorkspaceSurface>, product: &str, cx: &mut VisualTestContext) {
-        let snapshot = EmbeddedReplaySource
-            .load_snapshot(LoadEmbeddedReplay { bar_count: 64 })
-            .expect("embedded replay validates");
+        let snapshot = replay_snapshot();
         surface.update(cx, |surface, cx| {
             surface.product = Some(instrument(product));
             surface.install_snapshot_chart(&snapshot, cx);
@@ -1597,6 +1600,7 @@ mod instrument_drawings {
     fn a_fresh_pane_starts_without_execution_marks_or_extended_order_lines(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), None);
         show(&surface, "A", cx);
         let (visibility, extends_left) = cx.read(|cx| {
@@ -1624,6 +1628,7 @@ mod instrument_drawings {
     #[gpui::test]
     fn pane_settings_saved_during_chart_loading_match_the_loaded_chart(cx: &mut TestAppContext) {
         use prost::Message as _;
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let original = WorkspaceChartState {
             chart_type: "bars".into(),
             time_zone: "Etc/UTC".into(),
@@ -1686,6 +1691,7 @@ mod instrument_drawings {
     #[gpui::test]
     fn pane_presentation_round_trips_all_chart_preferences(cx: &mut TestAppContext) {
         use prost::Message as _;
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
 
         let (source, _requests, cx) = open_surface(cx, instrument("A"), None);
         show(&source, "A", cx);
@@ -1726,6 +1732,7 @@ mod instrument_drawings {
 
     #[gpui::test]
     fn a_restored_tpo_is_drawn_from_the_instruments_trading_calendar(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let settings = TpoSettings {
             cells: TpoCells::Blocks,
             period_minutes: 15,
@@ -1738,9 +1745,7 @@ mod instrument_drawings {
             ..WorkspaceChartState::default()
         };
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), Some(restored));
-        let snapshot = EmbeddedReplaySource
-            .load_snapshot(LoadEmbeddedReplay { bar_count: 64 })
-            .expect("embedded replay validates");
+        let snapshot = replay_snapshot();
         let profile = |surface: &Entity<WorkspaceSurface>, cx: &VisualTestContext| {
             cx.read(|cx| {
                 let chart = surface.read(cx).chart.as_ref().expect("chart").read(cx);
@@ -1804,6 +1809,7 @@ mod instrument_drawings {
 
     #[gpui::test]
     fn drawings_return_when_switching_back_and_after_a_restart(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let mut layout = LayoutDrawings::default();
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), None);
         let panes = [surface.clone()];
@@ -1879,6 +1885,7 @@ mod instrument_drawings {
 
     #[gpui::test]
     fn legacy_drawings_restore_onto_their_instrument_only(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let legacy = crate::desktop::chart_drawings::legacy_pane_drawings(
             LEGACY_LINE,
             &[1],
@@ -1946,6 +1953,7 @@ mod instrument_drawings {
 
     #[gpui::test]
     fn panes_showing_one_instrument_keep_independent_drawings(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let mut layout = LayoutDrawings::default();
         let (first, _first_requests, cx) = open_surface(cx, instrument("A"), None);
         let (second, _second_requests, cx) = open_surface(cx, instrument("A"), None);
@@ -2010,6 +2018,7 @@ mod instrument_drawings {
     /// never overwrites or removes the original pane's saved drawings.
     #[gpui::test]
     fn a_split_pane_switching_instrument_keeps_every_instruments_drawings(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let mut layout = LayoutDrawings::default();
         let (original, _original_requests, cx) = open_surface(cx, instrument("BTC"), None);
         show(&original, "BTC", cx);
@@ -2066,6 +2075,7 @@ mod instrument_drawings {
     fn a_deferred_study_registration_retries_without_another_market_message(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let restored = WorkspaceChartState {
             studies: vec![default_runtime_study(1, ChartIndicator::Sma, true).expect("SMA study")],
             ..WorkspaceChartState::default()
@@ -2119,6 +2129,7 @@ mod instrument_drawings {
     fn a_refused_automatic_study_removal_retries_without_another_market_message(
         cx: &mut TestAppContext,
     ) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let study_id = StudyInstanceId::try_from_u64(9).expect("study id");
         let (commands, requests) = mpsc::sync_channel(8);
         let filler = commands.clone();
@@ -2168,6 +2179,7 @@ mod instrument_drawings {
 
     #[gpui::test]
     fn a_pane_without_deferred_studies_arms_no_study_retry(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), None);
         show(&surface, "A", cx);
         assert!(!study_retry_armed(&surface, cx));
@@ -2175,6 +2187,7 @@ mod instrument_drawings {
 
     #[gpui::test]
     fn undo_and_redo_follow_a_removed_runtime_study(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let study_id = StudyInstanceId::try_from_u64(9).expect("study id");
         let original = default_runtime_study(9, ChartIndicator::Sma, true).expect("SMA study");
         let (surface, requests, cx) = open_surface(cx, instrument("A"), None);

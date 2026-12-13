@@ -120,6 +120,9 @@ violations and missing verification explicitly, and never describe them as satis
   unresolved legacy rows stay non-executable rather than receiving a guessed deadline.
 - The trading service has one named owner thread whose loop is in `service/owner.rs`; it waits for bounded commands
   or a due deadline and drives synchronous `TradingCore::handle`, `on_market`, and `on_timer`.
+  Only service handles retain the command sender. Feed and venue inboxes and subscriptions
+  use weak references so the last service drop disconnects the owner even if a listener survives.
+  Normal application shutdown still waits for the explicit checkpoint and join.
 - Desktop trading command handles come from the instance's `DesktopServices`, not a
   process-wide `TRADING_SERVICE` or `trading::handle()`/`trading::install()` lookup.
 - Desktop trading command feedback belongs to the instance's `DesktopServices`; command
@@ -1038,6 +1041,9 @@ CI runs the same gates on GitHub-hosted runners. `.github/workflows/ci.yml` trig
 `pull_request` to `main` and on `workflow_dispatch`: `windows-latest` runs fmt, clippy, the workspace
 tests and `aeris_naming_check`, and `ubuntu-latest` runs fmt and naming_check.
 Windows workspace tests use the default parallel `cargo test --workspace --all-features --locked`.
+GPUI tests that open a desktop service fixture hold `WindowCleanup` for the test scope.
+The pinned test macro calls `App::quit`, which leaves test windows alive. The guard calls
+`TestAppContext::quit` to release the visual contexts and their service handles.
 Desktop bridge wake listeners must unregister their GPUI task waker when a notification
 completes or the listener is dropped, so a late publication cannot wake a retired test
 scheduler. GPUI interaction fixtures use an injected empty trading store, not a live

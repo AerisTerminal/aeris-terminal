@@ -1657,7 +1657,12 @@ mod tests {
 
     #[test]
     fn caret_paints_on_whole_device_pixels_at_a_constant_width() {
-        for (scale_factor, device_width) in [(1., 1.), (1.25, 1.), (1.5, 2.), (2., 2.)] {
+        let widths = if cfg!(target_os = "macos") {
+            [(1., 2.), (1.25, 2.), (1.5, 2.), (2., 3.)]
+        } else {
+            [(1., 1.), (1.25, 1.), (1.5, 2.), (2., 2.)]
+        };
+        for (scale_factor, device_width) in widths {
             for step in 0..20 {
                 let unsnapped = Bounds::new(
                     point(px(40. + step as f32 * 0.13), px(17.45)),

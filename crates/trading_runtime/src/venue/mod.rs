@@ -11,7 +11,7 @@ pub use registry::{
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
@@ -33,13 +33,13 @@ struct PendingEvents {
 pub struct VenueInbox {
     pending: Mutex<PendingEvents>,
     space: Condvar,
-    commands: SyncSender<Command>,
+    commands: Weak<SyncSender<Command>>,
     stopping: Arc<AtomicBool>,
     blocked_limit: Duration,
 }
 
 impl VenueInbox {
-    pub(crate) fn new(commands: SyncSender<Command>, stopping: Arc<AtomicBool>) -> Arc<Self> {
+    pub(crate) fn new(commands: Weak<SyncSender<Command>>, stopping: Arc<AtomicBool>) -> Arc<Self> {
         Arc::new(Self {
             pending: Mutex::new(PendingEvents::default()),
             space: Condvar::new(),
@@ -51,7 +51,7 @@ impl VenueInbox {
 
     #[cfg(test)]
     fn with_blocked_limit(
-        commands: SyncSender<Command>,
+        commands: Weak<SyncSender<Command>>,
         stopping: Arc<AtomicBool>,
         blocked_limit: Duration,
     ) -> Arc<Self> {
@@ -90,7 +90,10 @@ impl VenueInbox {
         }
         pending.queue.push_back(event);
         while !pending.drain_queued {
-            match self.commands.try_send(Command::DrainVenueEvents) {
+            let Some(commands) = self.commands.upgrade() else {
+                return Err("trading owner is unavailable".into());
+            };
+            match commands.try_send(Command::DrainVenueEvents) {
                 Ok(()) => pending.drain_queued = true,
                 Err(TrySendError::Disconnected(_)) => {
                     return Err("trading owner is unavailable".into());

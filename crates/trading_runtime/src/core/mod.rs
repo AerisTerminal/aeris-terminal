@@ -711,7 +711,9 @@ pub struct TradingServiceStatus {
 /// Cloneable command handle for the one in-process trading owner.
 #[derive(Clone)]
 pub struct TradingService {
-    pub(crate) commands: SyncSender<Command>,
+    // Only service handles own the channel. The core holds its own feed inbox,
+    // so a strong sender there would keep the owner waiting after the last drop.
+    pub(crate) commands: Arc<SyncSender<Command>>,
     pub(crate) runtime: Arc<TradingRuntime>,
 }
 
@@ -823,17 +825,18 @@ impl TradingService {
             .validate()
             .map_err(|error| StoreError::Other(error.to_string()))?;
         let (commands, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
+        let commands = Arc::new(commands);
         let (started_tx, started_rx) = mpsc::sync_channel(REPLY_CAPACITY);
         let database_path = config.database_path;
         let history_path = crate::history::history_database_path(&database_path);
         let clock = config.clock;
         let stopping = Arc::new(AtomicBool::new(false));
         let market_feed = Arc::new(MarketFeedInbox::new(
-            commands.clone(),
+            Arc::downgrade(&commands),
             Arc::clone(&stopping),
         ));
         let coordinator_market_feed = Arc::clone(&market_feed);
-        let venue_inbox = VenueInbox::new(commands.clone(), Arc::clone(&stopping));
+        let venue_inbox = VenueInbox::new(Arc::downgrade(&commands), Arc::clone(&stopping));
         let coordinator_venue_inbox = Arc::downgrade(&venue_inbox);
         let worker = thread::Builder::new()
             .name(service::owner::OWNER_THREAD_NAME.to_string())
@@ -893,7 +896,7 @@ impl TradingService {
         Ok(TradingSubscription {
             id,
             slot,
-            commands: self.commands.clone(),
+            commands: Arc::downgrade(&self.commands),
             stopping: Arc::clone(&self.runtime.stopping),
         })
     }

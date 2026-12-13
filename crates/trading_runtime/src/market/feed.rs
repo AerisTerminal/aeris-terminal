@@ -9,7 +9,7 @@ use aeris_trading::market::{
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
-        Mutex,
+        Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
@@ -308,12 +308,15 @@ pub(crate) struct MarketFeedBatch {
 /// One wake for all pending facts; the market callback never waits on the owner.
 pub struct MarketFeedInbox {
     pending: Mutex<Pending>,
-    commands: SyncSender<Command>,
+    commands: Weak<SyncSender<Command>>,
     stopping: std::sync::Arc<AtomicBool>,
 }
 
 impl MarketFeedInbox {
-    pub(crate) fn new(commands: SyncSender<Command>, stopping: std::sync::Arc<AtomicBool>) -> Self {
+    pub(crate) fn new(
+        commands: Weak<SyncSender<Command>>,
+        stopping: std::sync::Arc<AtomicBool>,
+    ) -> Self {
         Self {
             pending: Mutex::new(Pending::default()),
             commands,
@@ -374,7 +377,11 @@ impl MarketFeedInbox {
             }
         }
         if !pending.drain_queued {
-            match self.commands.try_send(Command::DrainMarketFeed) {
+            let commands = self
+                .commands
+                .upgrade()
+                .ok_or(MarketFeedError::Unavailable)?;
+            match commands.try_send(Command::DrainMarketFeed) {
                 Ok(()) => pending.drain_queued = true,
                 Err(TrySendError::Disconnected(_)) => return Err(MarketFeedError::Unavailable),
                 Err(TrySendError::Full(_)) => {} // The owner retries after its next command.
@@ -403,7 +410,8 @@ impl MarketFeedInbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !pending.drain_queued
             && (!pending.quotes.is_empty() || !pending.controls.is_empty() || pending.resync)
-            && self.commands.try_send(Command::DrainMarketFeed).is_ok()
+            && let Some(commands) = self.commands.upgrade()
+            && commands.try_send(Command::DrainMarketFeed).is_ok()
         {
             pending.drain_queued = true;
         }

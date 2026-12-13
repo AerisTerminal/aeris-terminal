@@ -558,7 +558,7 @@ mod tests {
         assert!(report.contains(
             "thread=diagnostic_output::tests::panic_child_writes_durable_bounded_report"
         ));
-        assert!(report.contains("location=crates\\observability\\src\\diagnostic_output.rs:"));
+        assert!(report.contains(concat!("location=", file!(), ":")));
         let backtrace = report.split_once("backtrace=").expect("backtrace field").1;
         assert_ne!(backtrace.trim(), "");
         fs::remove_dir_all(root).expect("cleanup");

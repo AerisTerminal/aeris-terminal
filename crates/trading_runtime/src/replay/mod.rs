@@ -74,7 +74,7 @@ impl ReplayHarness {
             configuration.execution,
             Weak::new(),
             Arc::new(crate::core::market::feed::MarketFeedInbox::new(
-                mpsc::sync_channel(1).0,
+                Weak::new(),
                 Arc::new(AtomicBool::new(false)),
             )),
         )?;

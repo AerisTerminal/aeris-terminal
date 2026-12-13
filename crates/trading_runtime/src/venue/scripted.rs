@@ -685,9 +685,13 @@ fn request_broker_amendment(
 #[test]
 fn stalled_inbox_abandons_generation_and_stop_wakes_blocked_reader() {
     let (commands, _receiver) = mpsc::sync_channel(2);
+    let commands = Arc::new(commands);
     let stopping = Arc::new(AtomicBool::new(false));
-    let inbox =
-        VenueInbox::with_blocked_limit(commands, Arc::clone(&stopping), Duration::from_millis(60));
+    let inbox = VenueInbox::with_blocked_limit(
+        Arc::downgrade(&commands),
+        Arc::clone(&stopping),
+        Duration::from_millis(60),
+    );
     let make_event = || {
         venue(
             1,
