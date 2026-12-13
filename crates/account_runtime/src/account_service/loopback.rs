@@ -562,6 +562,15 @@ mod tests {
         let page_rules = response.replace(browser_platform_styles(), "");
         assert!(!page_rules.contains("var(--positive)"));
         assert!(!response.contains("#090b0f"));
+        assert_embedded_fonts(&response);
+        assert!(response.contains("classList.toggle('dark',d)"));
+        assert!(response.contains("class=\"brand-mark\"><svg"));
+        assert!(response.contains("Content-Type: text/html; charset=utf-8"));
+        assert!(response.contains("script-src 'unsafe-inline'"));
+        assert!(response.contains("font-src data:"));
+    }
+
+    fn assert_embedded_fonts(response: &str) {
         assert!(response.contains("font-family:\"Inter\""));
         for weight in ["400", "500", "700", "800"] {
             assert!(response.contains(&format!("font-weight:{weight};font-display:swap")));
@@ -571,11 +580,6 @@ mod tests {
         assert!(response.contains("font-weight:400;font-display:swap"));
         assert!(response.contains("font-family:\"Faculty Glyphic\""));
         assert!(response.contains("data:font/ttf;base64,"));
-        assert!(response.contains("classList.toggle('dark',d)"));
-        assert!(response.contains("class=\"brand-mark\"><svg"));
-        assert!(response.contains("Content-Type: text/html; charset=utf-8"));
-        assert!(response.contains("script-src 'unsafe-inline'"));
-        assert!(response.contains("font-src data:"));
     }
 
     #[test]

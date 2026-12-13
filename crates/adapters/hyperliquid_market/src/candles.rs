@@ -25,12 +25,11 @@ pub struct HyperliquidCandlePage {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(non_snake_case)]
 struct WireCandle {
     #[serde(default)]
     t: i64,
-    #[serde(default)]
-    T: i64,
+    #[serde(default, rename = "T")]
+    close_millis: i64,
     #[serde(default)]
     o: Option<RawDecimal>,
     #[serde(default)]
@@ -100,6 +99,44 @@ pub fn period_for_hyperliquid_interval(interval: &str) -> Result<BarPeriod, Stri
     }
 }
 
+fn parse_candles(payload: &serde_json::value::RawValue) -> Result<Vec<WireCandle>, &'static str> {
+    let rows: Vec<WireCandle> = serde_json::from_str(payload.get())
+        .or_else(|_| serde_json::from_str::<WireCandle>(payload.get()).map(|row| vec![row]))
+        .map_err(|_| "hyperliquid candles are malformed")?;
+    if rows.len() > MAXIMUM_HYPERLIQUID_CANDLES {
+        return Err("hyperliquid candle page exceeds the provider limit");
+    }
+    Ok(rows)
+}
+
+fn normalize_candles(rows: Vec<WireCandle>) -> Result<Vec<WireCandle>, &'static str> {
+    // Provider snapshots can contain an adjacent corrected row for the same
+    // candle key. The later row is authoritative, matching the replacement
+    // semantics of the live candle channel. Only an exact open+close key may
+    // replace; backward time or a duplicate open with a different close still
+    // fails closed.
+    let mut normalized: Vec<WireCandle> = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.t < 0 || row.close_millis <= row.t {
+            return Err("hyperliquid candle timestamp is invalid");
+        }
+        if let Some(previous) = normalized.last_mut() {
+            if row.t < previous.t {
+                return Err("hyperliquid candles are not in open-time order");
+            }
+            if row.t == previous.t {
+                if row.close_millis != previous.close_millis {
+                    return Err("hyperliquid duplicate candle interval is inconsistent");
+                }
+                *previous = row;
+                continue;
+            }
+        }
+        normalized.push(row);
+    }
+    Ok(normalized)
+}
+
 /// Decodes one `candleSnapshot` array into closed bars plus the open period.
 ///
 /// The payload arrives as raw JSON text so fractional numbers never pass
@@ -118,7 +155,6 @@ pub fn period_for_hyperliquid_interval(interval: &str) -> Result<BarPeriod, Stri
 ///
 /// Returns an error for malformed rows, out-of-order or invalid timestamps,
 /// missing fields, invalid OHLCV, over-long pages, or sequence overflow.
-#[allow(clippy::too_many_lines)]
 pub fn decode_candle_page(
     payload: &serde_json::value::RawValue,
     period: BarPeriod,
@@ -126,49 +162,18 @@ pub fn decode_candle_page(
     quantity_scale: u32,
     now_millis: i64,
 ) -> Result<HyperliquidCandlePage, String> {
-    let rows: Vec<WireCandle> = serde_json::from_str(payload.get())
-        .or_else(|_| serde_json::from_str::<WireCandle>(payload.get()).map(|row| vec![row]))
-        .map_err(|_| "hyperliquid candles are malformed".to_string())?;
-    if rows.len() > MAXIMUM_HYPERLIQUID_CANDLES {
-        return Err("hyperliquid candle page exceeds the provider limit".to_string());
-    }
+    let rows = parse_candles(payload)?;
     period.validate().map_err(|error| error.to_string())?;
-    // Provider snapshots can contain an adjacent corrected row for the same
-    // candle key. The later row is authoritative, matching the replacement
-    // semantics of the live candle channel. Only an exact open+close key may
-    // replace; backward time or a duplicate open with a different close still
-    // fails closed.
-    let mut normalized: Vec<WireCandle> = Vec::with_capacity(rows.len());
-    for row in rows {
-        if row.t < 0 || row.T <= row.t {
-            return Err("hyperliquid candle timestamp is invalid".to_string());
-        }
-        if let Some(previous) = normalized.last() {
-            if row.t < previous.t {
-                return Err("hyperliquid candles are not in open-time order".to_string());
-            }
-            if row.t == previous.t {
-                if row.T != previous.T {
-                    return Err("hyperliquid duplicate candle interval is inconsistent".to_string());
-                }
-                if let Some(tail) = normalized.last_mut() {
-                    *tail = row;
-                } else {
-                    return Err("hyperliquid candle normalization lost its tail".to_string());
-                }
-                continue;
-            }
-        }
-        normalized.push(row);
-    }
-    let mut bars = Vec::with_capacity(normalized.len());
+    let normalized = normalize_candles(rows)?;
+    let duration_ms = period
+        .duration_nanos()
+        .and_then(|duration| duration.checked_div(1_000_000));
+    let mut closed = Vec::with_capacity(normalized.len());
+    let mut forming = None;
     let mut previous_open: Option<i64> = None;
-    for (index, row) in normalized.iter().enumerate() {
+    for row in &normalized {
         if let Some(previous) = previous_open
-            && period
-                .duration_nanos()
-                .and_then(|duration| duration.checked_div(1_000_000))
-                .is_some_and(|duration| row.t - previous != duration)
+            && duration_ms.is_some_and(|duration| row.t - previous != duration)
         {
             return Err("hyperliquid candle history has a time gap".to_string());
         }
@@ -194,8 +199,7 @@ pub fn decode_candle_page(
             .checked_mul(1_000_000)
             .ok_or_else(|| "hyperliquid candle timestamp overflowed".to_string())?;
         let bar = MarketBar {
-            source_sequence: u64::try_from(index + 1)
-                .map_err(|_| "hyperliquid candle sequence overflowed".to_string())?,
+            source_sequence: next_sequence(closed.len())?,
             exchange_timestamp_seconds: open_nanos.div_euclid(1_000_000_000),
             exchange_timestamp_unix_nanos: open_nanos,
             open,
@@ -205,14 +209,7 @@ pub fn decode_candle_page(
             volume,
         };
         bar.validate().map_err(|error| error.to_string())?;
-        bars.push((row.T, bar));
-    }
-    let handoff_close_millis = normalized.last().map(|row| row.T);
-    // Split closed history from the still-open period by close time.
-    let mut closed = Vec::new();
-    let mut forming = None;
-    for (close_millis, bar) in bars {
-        if close_millis > now_millis {
+        if row.close_millis > now_millis {
             if forming.is_some() {
                 return Err("hyperliquid candle page has two open periods".to_string());
             }
@@ -221,23 +218,19 @@ pub fn decode_candle_page(
             closed.push(bar);
         }
     }
-    // Resequence: closed history keeps 1..N, forming (when present) is N+1.
-    let mut sequenced = Vec::with_capacity(closed.len());
-    for (index, mut bar) in closed.into_iter().enumerate() {
-        bar.source_sequence = u64::try_from(index + 1)
-            .map_err(|_| "hyperliquid candle sequence overflowed".to_string())?;
-        sequenced.push(bar);
-    }
-    if let Some(mut open) = forming {
-        open.source_sequence = u64::try_from(sequenced.len() + 1)
-            .map_err(|_| "hyperliquid candle sequence overflowed".to_string())?;
-        forming = Some(open);
+    let handoff_close_millis = normalized.last().map(|row| row.close_millis);
+    if let Some(open) = forming.as_mut() {
+        open.source_sequence = next_sequence(closed.len())?;
     }
     Ok(HyperliquidCandlePage {
-        bars: sequenced,
+        bars: closed,
         forming,
         handoff_close_millis,
     })
+}
+
+fn next_sequence(closed: usize) -> Result<u64, &'static str> {
+    u64::try_from(closed + 1).map_err(|_| "hyperliquid candle sequence overflowed")
 }
 
 /// One live candle update without canonical sequencing.
@@ -274,7 +267,7 @@ pub fn decode_live_candle(
 ) -> Result<HyperliquidLiveCandle, String> {
     let row: WireCandle = serde_json::from_str(payload.get())
         .map_err(|_| "hyperliquid live candle is malformed".to_string())?;
-    if row.t < 0 || row.T <= row.t {
+    if row.t < 0 || row.close_millis <= row.t {
         return Err("hyperliquid live candle timestamp is invalid".to_string());
     }
     let (Some(open), Some(high), Some(low), Some(close), Some(volume)) =
@@ -330,7 +323,7 @@ mod tests {
         // Now is inside the second candle: first is closed, second is open.
         let decoded = decode_candle_page(
             &raw(&page(150_000)),
-            BarPeriod::time(60).unwrap(),
+            BarPeriod::time(60).expect("valid bar period"),
             6,
             6,
             150_000,
@@ -339,11 +332,17 @@ mod tests {
         assert_eq!(decoded.bars.len(), 1);
         assert!(decoded.forming.is_some());
         assert_eq!(decoded.bars[0].source_sequence, 1);
-        assert_eq!(decoded.forming.unwrap().source_sequence, 2);
+        assert_eq!(
+            decoded
+                .forming
+                .expect("decoded.forming should be present")
+                .source_sequence,
+            2
+        );
         // Now past both closes: everything is closed history.
         let closed = decode_candle_page(
             &raw(&page(200_000)),
-            BarPeriod::time(60).unwrap(),
+            BarPeriod::time(60).expect("valid bar period"),
             6,
             6,
             200_000,
@@ -415,8 +414,14 @@ mod tests {
              "l": "9.0", "c": "10.5", "v": "1.0", "n": 1},
         ]);
         assert!(
-            decode_candle_page(&raw(&bad_ohlc), BarPeriod::time(60).unwrap(), 6, 6, 200_000)
-                .is_err()
+            decode_candle_page(
+                &raw(&bad_ohlc),
+                BarPeriod::time(60).expect("valid bar period"),
+                6,
+                6,
+                200_000
+            )
+            .is_err()
         );
         let unordered = json!([
             {"t": 120_000, "T": 180_000, "o": "10.0", "h": "11.0",
@@ -427,7 +432,7 @@ mod tests {
         assert!(
             decode_candle_page(
                 &raw(&unordered),
-                BarPeriod::time(60).unwrap(),
+                BarPeriod::time(60).expect("valid bar period"),
                 6,
                 6,
                 200_000
@@ -440,7 +445,14 @@ mod tests {
             MAXIMUM_HYPERLIQUID_CANDLES + 1
         ]);
         assert!(
-            decode_candle_page(&raw(&over_limit), BarPeriod::time(60).unwrap(), 6, 6, 0).is_err()
+            decode_candle_page(
+                &raw(&over_limit),
+                BarPeriod::time(60).expect("valid bar period"),
+                6,
+                6,
+                0
+            )
+            .is_err()
         );
     }
 
@@ -452,9 +464,14 @@ mod tests {
              "o": 29295.0, "h": 29309.0, "l": 29250.0, "c": 29258.0,
              "v": 0.98639, "n": 189},
         ]);
-        let decoded =
-            decode_candle_page(&raw(&numeric), BarPeriod::time(60).unwrap(), 8, 8, 200_000)
-                .expect("numeric page");
+        let decoded = decode_candle_page(
+            &raw(&numeric),
+            BarPeriod::time(60).expect("valid bar period"),
+            8,
+            8,
+            200_000,
+        )
+        .expect("numeric page");
         assert_eq!(decoded.bars.len(), 1);
         assert_eq!(decoded.bars[0].open, 2_929_500_000_000);
         assert_eq!(decoded.bars[0].volume, 98_639_000);
@@ -467,15 +484,30 @@ mod tests {
             r#"{"t":60000,"T":120000,"s":"BTC","i":"1m","o":"10.0","h":"11.0","l":"9.0","c":10.5,"v":"7.0","n":3}"#.to_string(),
         )
         .expect("wire encodes");
-        let decoded = decode_candle_page(&wire, BarPeriod::time(60).unwrap(), 6, 6, 150_000)
-            .expect("single object decodes");
+        let decoded = decode_candle_page(
+            &wire,
+            BarPeriod::time(60).expect("valid bar period"),
+            6,
+            6,
+            150_000,
+        )
+        .expect("single object decodes");
         assert_eq!(
             decoded.bars.len() + usize::from(decoded.forming.is_some()),
             1
         );
         // Non-object, non-array payloads still fail closed.
         let bad = serde_json::value::RawValue::from_string("42".to_string()).expect("wire encodes");
-        assert!(decode_candle_page(&bad, BarPeriod::time(60).unwrap(), 6, 6, 150_000).is_err());
+        assert!(
+            decode_candle_page(
+                &bad,
+                BarPeriod::time(60).expect("valid bar period"),
+                6,
+                6,
+                150_000
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -501,31 +533,44 @@ mod tests {
         )
         .expect("wire encodes");
         let live = decode_live_candle(&wire, 8, 8).expect("aggregate volume decodes");
-        let history = decode_candle_page(&wire, BarPeriod::time(60).unwrap(), 8, 8, 90_000)
-            .expect("same candle decodes as history");
+        let history = decode_candle_page(
+            &wire,
+            BarPeriod::time(60).expect("valid bar period"),
+            8,
+            8,
+            90_000,
+        )
+        .expect("same candle decodes as history");
         assert_eq!(live.volume, 93_921_728_936_000);
         assert_eq!(history.forming.expect("forming candle").volume, live.volume);
     }
 
     #[test]
     fn unsupported_intervals_fail_with_an_explicit_boundary() {
-        assert!(hyperliquid_interval_for_period(BarPeriod::tick(100).unwrap()).is_err());
+        assert!(
+            hyperliquid_interval_for_period(
+                BarPeriod::tick(100).expect("BarPeriod::tick should succeed")
+            )
+            .is_err()
+        );
         assert!(hyperliquid_interval_for_period(BarPeriod::Time { seconds: 30 }).is_err());
         assert_eq!(
-            hyperliquid_interval_for_period(BarPeriod::time(60).unwrap()),
+            hyperliquid_interval_for_period(BarPeriod::time(60).expect("valid bar period")),
             Ok("1m")
         );
         assert_eq!(
-            period_for_hyperliquid_interval("1h").unwrap(),
-            BarPeriod::time(3_600).unwrap()
+            period_for_hyperliquid_interval("1h")
+                .expect("period_for_hyperliquid_interval should succeed"),
+            BarPeriod::time(3_600).expect("valid bar period")
         );
         assert_eq!(
-            hyperliquid_interval_for_period(BarPeriod::time(259_200).unwrap()),
+            hyperliquid_interval_for_period(BarPeriod::time(259_200).expect("valid bar period")),
             Ok("3d")
         );
         assert_eq!(
-            period_for_hyperliquid_interval("3d").unwrap(),
-            BarPeriod::time(259_200).unwrap()
+            period_for_hyperliquid_interval("3d")
+                .expect("period_for_hyperliquid_interval should succeed"),
+            BarPeriod::time(259_200).expect("valid bar period")
         );
     }
 }

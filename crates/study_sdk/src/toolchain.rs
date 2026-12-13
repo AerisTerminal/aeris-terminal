@@ -178,30 +178,7 @@ impl StudyPreviewFixture {
             let ts = base_ts
                 .saturating_add(i.saturating_mul(step_ns))
                 .saturating_add(gap_offset);
-            let delta = match preset {
-                PreviewFixturePreset::Uptrend => 15 + ((i % 5) - 2) * 5,
-                PreviewFixturePreset::RangeBound => {
-                    if (i / 6) % 2 == 0 {
-                        20
-                    } else {
-                        -20
-                    }
-                }
-                PreviewFixturePreset::VolatilitySpike => {
-                    if idx >= (count * 2) / 3 && idx < (count * 2) / 3 + 5 {
-                        120
-                    } else {
-                        ((i % 3) - 1) * 5
-                    }
-                }
-                PreviewFixturePreset::GapRecovery => {
-                    if idx == count / 2 {
-                        180
-                    } else {
-                        10
-                    }
-                }
-            };
+            let delta = preset.price_delta(idx, count);
             let bar_open = prev_close;
             let bar_close = (bar_open + delta).max(100);
             let bar_high = bar_open.max(bar_close) + 12;
@@ -215,28 +192,9 @@ impl StudyPreviewFixture {
             close.push(bar_close);
             volume.push(bar_vol);
 
-            trades.push(StudyTradeSample {
-                observed_unix_nanos: ts.saturating_add(step_ns / 4),
-                exchange_timestamp_unix_nanos: ts.saturating_add(step_ns / 4),
-                price: bar_open,
-                quantity: bar_vol / 2,
-                aggressor: if delta >= 0 {
-                    AggressorSide::Buy
-                } else {
-                    AggressorSide::Sell
-                },
-            });
-            trades.push(StudyTradeSample {
-                observed_unix_nanos: ts.saturating_add((step_ns * 3) / 4),
-                exchange_timestamp_unix_nanos: ts.saturating_add((step_ns * 3) / 4),
-                price: bar_close,
-                quantity: bar_vol - (bar_vol / 2),
-                aggressor: if delta >= 0 {
-                    AggressorSide::Buy
-                } else {
-                    AggressorSide::Sell
-                },
-            });
+            trades.extend(preview_trades(
+                ts, step_ns, bar_open, bar_close, bar_vol, delta,
+            ));
             prev_close = bar_close;
         }
 
@@ -257,15 +215,90 @@ impl StudyPreviewFixture {
     }
 }
 
+fn preview_trades(
+    ts: i64,
+    step_ns: i64,
+    bar_open: i64,
+    bar_close: i64,
+    bar_vol: i64,
+    delta: i64,
+) -> [StudyTradeSample; 2] {
+    let aggressor = if delta >= 0 {
+        AggressorSide::Buy
+    } else {
+        AggressorSide::Sell
+    };
+    let quarter = step_ns / 4;
+    [
+        (quarter, bar_open, bar_vol / 2),
+        (
+            quarter * 3 + (step_ns % 4) * 3 / 4,
+            bar_close,
+            bar_vol - bar_vol / 2,
+        ),
+    ]
+    .map(|(offset, price, quantity)| {
+        let timestamp = ts.saturating_add(offset);
+        StudyTradeSample {
+            observed_unix_nanos: timestamp,
+            exchange_timestamp_unix_nanos: timestamp,
+            price,
+            quantity,
+            aggressor,
+        }
+    })
+}
+
+impl PreviewFixturePreset {
+    fn price_delta(self, idx: usize, count: usize) -> i64 {
+        let i = i64::try_from(idx).unwrap_or(i64::MAX);
+        match self {
+            PreviewFixturePreset::Uptrend => 15 + ((i % 5) - 2) * 5,
+            PreviewFixturePreset::RangeBound => {
+                if (i / 6) % 2 == 0 {
+                    20
+                } else {
+                    -20
+                }
+            }
+            PreviewFixturePreset::VolatilitySpike => {
+                if idx >= (count * 2) / 3 && idx < (count * 2) / 3 + 5 {
+                    120
+                } else {
+                    ((i % 3) - 1) * 5
+                }
+            }
+            PreviewFixturePreset::GapRecovery => {
+                if idx == count / 2 {
+                    180
+                } else {
+                    10
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn preview_trade_offsets_handle_saturated_intervals() {
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 2, i64::MAX);
+        let base = i128::from(fixture.bars.timestamps_unix_nanos[0]);
+        assert_eq!(
+            i128::from(fixture.trades[1].exchange_timestamp_unix_nanos),
+            base + i128::from(i64::MAX) * 3 / 4
+        );
+        assert_eq!(fixture.trades[3].observed_unix_nanos, i64::MAX);
+    }
+
+    #[test]
     fn cache_key_invalidates_on_epoch_abi_or_toolchain_upgrade() {
         let src = "a".repeat(64);
         let lock = "b".repeat(64);
-        let key = StudyArtifactCacheKey::for_host("rustc 1.99.0", src.clone(), lock.clone());
+        let key = StudyArtifactCacheKey::for_host("rustc 1.99.0", src, lock);
         assert!(key.is_compatible_with_host("rustc 1.99.0"));
         assert!(!key.is_compatible_with_host("rustc 1.100.0"));
         assert!(key.cache_slug().starts_with("p1_sdk1_abi1_"));

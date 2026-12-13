@@ -224,7 +224,7 @@ mod tests {
             trading(),
             AccountService::new(aeris_account_runtime::AccountServiceConfig::production()),
             DesktopPersistence::new(std::env::temp_dir().join("aeris-clock-first")),
-            first_clock.clone(),
+            Arc::<ManualClock>::clone(&first_clock),
         );
         let second = DesktopServices::new(
             aeris_market_providers::start_market_service().expect("second market"),

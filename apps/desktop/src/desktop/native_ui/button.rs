@@ -154,6 +154,37 @@ struct ButtonAppearance {
     disabled_foreground: ThemeColor,
 }
 
+fn surface_button(theme: &AerisTheme, secondary: bool) -> ButtonAppearance {
+    let colors = theme.colors;
+    let (fill, border, hover_border, hover) = if secondary {
+        (
+            colors.surface_secondary,
+            colors.border_secondary,
+            colors.border_secondary_hover,
+            colors.hover_bg_secondary_subtle,
+        )
+    } else {
+        (
+            colors.surface_primary,
+            colors.border_primary,
+            colors.border_primary_hover,
+            colors.hover_bg_subtle,
+        )
+    };
+    ButtonAppearance {
+        border: Some(border),
+        hover_border: Some(hover_border),
+        ..ramp(
+            fill,
+            colors.text_primary,
+            hover,
+            hover,
+            colors.disabled_bg,
+            colors.text_tertiary,
+        )
+    }
+}
+
 fn button_appearance(
     theme: &AerisTheme,
     variant: ButtonVariant,
@@ -161,34 +192,8 @@ fn button_appearance(
 ) -> ButtonAppearance {
     let colors = theme.colors;
     let mut appearance = match variant {
-        // `.button-default`: surface fill and primary border; hover, press and open take the
-        // hover border and the subtle hover fill.
-        ButtonVariant::Default => ButtonAppearance {
-            border: Some(colors.border_primary),
-            hover_border: Some(colors.border_primary_hover),
-            ..ramp(
-                colors.surface_primary,
-                colors.text_primary,
-                colors.hover_bg_subtle,
-                colors.hover_bg_subtle,
-                colors.disabled_bg,
-                colors.text_tertiary,
-            )
-        },
-        // `.button-secondary`: secondary surface and border; hover, press and open take the
-        // hover border and the subtle secondary hover fill.
-        ButtonVariant::Secondary => ButtonAppearance {
-            border: Some(colors.border_secondary),
-            hover_border: Some(colors.border_secondary_hover),
-            ..ramp(
-                colors.surface_secondary,
-                colors.text_primary,
-                colors.hover_bg_secondary_subtle,
-                colors.hover_bg_secondary_subtle,
-                colors.disabled_bg,
-                colors.text_tertiary,
-            )
-        },
+        ButtonVariant::Default => surface_button(theme, false),
+        ButtonVariant::Secondary => surface_button(theme, true),
         // `.button-inverse`: the inverse fill; hover and press empty it and draw the text
         // color as its outline.
         ButtonVariant::Inverse => ButtonAppearance {
@@ -383,16 +388,9 @@ impl ResolvedStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ButtonPolicy {
-    disabled: bool,
-    loading: bool,
-    has_activation: bool,
-}
-
-impl ButtonPolicy {
-    const fn accepts_input(self) -> bool {
-        !self.disabled && !self.loading && self.has_activation
+impl ButtonFlags {
+    const fn accepts_input(self, has_activation: bool) -> bool {
+        has_activation && !self.has(Self::DISABLED | Self::LOADING)
     }
 }
 
@@ -609,14 +607,6 @@ impl Button {
         self
     }
 
-    fn policy(&self) -> ButtonPolicy {
-        ButtonPolicy {
-            disabled: self.flags.has(ButtonFlags::DISABLED),
-            loading: self.flags.has(ButtonFlags::LOADING),
-            has_activation: self.activation.is_some(),
-        }
-    }
-
     fn appearance(&self) -> ButtonAppearance {
         let mut appearance = button_appearance(
             &self.theme,
@@ -783,11 +773,12 @@ fn paint_states(
     button: BaseButton,
     appearance: ButtonAppearance,
     resolved: ResolvedStyle,
-    border_width: Pixels,
-    focus_ring: ThemeColor,
+    theme: &AerisTheme,
     accepts_input: bool,
     text_toggle: bool,
 ) -> BaseButton {
+    let border_width = platform_border_width(theme);
+    let focus_ring = theme.colors.ring_primary;
     let hover_border = appearance.hover_border;
     // A press keeps the hover outline and takes the variant's press fill (`accent-active` for
     // accent, `active-bg` for ghost; the other variants press with their hover fill). Engaged
@@ -851,7 +842,7 @@ fn attach_activation(button: BaseButton, activation: Option<Activation>) -> Base
             cx.stop_propagation();
         }),
         Some(Activation::Press(handler)) => {
-            let keyboard = handler.clone();
+            let keyboard = Rc::clone(&handler);
             button
                 .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                     handler(event.position, window, cx);
@@ -872,13 +863,12 @@ fn attach_activation(button: BaseButton, activation: Option<Activation>) -> Base
 
 impl RenderOnce for Button {
     fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let policy = self.policy();
+        let accepts_input = self.flags.accepts_input(self.activation.is_some());
         let appearance = self.appearance();
         let resolved = ResolvedStyle::new(&appearance, self.flags);
         let flags = self.flags;
         let square = self.is_square();
         let radius = self.radius();
-        let border_width = platform_border_width(&self.theme);
         let icon_size = self.size.icon();
         let caret_size = (icon_size * 0.75).max(px(10.0));
         let content = ButtonContent {
@@ -905,12 +895,11 @@ impl RenderOnce for Button {
             button,
             appearance,
             resolved,
-            border_width,
-            self.theme.colors.ring_primary,
-            policy.accepts_input(),
+            &self.theme,
+            accepts_input,
             flags.has(ButtonFlags::TEXT_TOGGLE),
         );
-        let button = attach_activation(button, self.activation.filter(|_| policy.accepts_input()));
+        let button = attach_activation(button, self.activation.filter(|_| accepts_input));
         let mut button = content.attach(button, flags.has(ButtonFlags::TRIGGER));
         if let Some(hover) = self.hover {
             let hover_id = ElementId::NamedChild(Arc::new(self.id.clone()), "hover".into());
@@ -957,7 +946,7 @@ mod tests {
     use aeris_design_system::RadiusToken;
 
     use super::{
-        ButtonFlags, ButtonPolicy, ButtonSize, ButtonVariant, ResolvedStyle, button_appearance,
+        ButtonFlags, ButtonSize, ButtonVariant, ResolvedStyle, button_appearance,
         text_toggle_appearance,
     };
 
@@ -1081,27 +1070,15 @@ mod tests {
 
     #[test]
     fn activation_requires_one_enabled_handler() {
-        let enabled = ButtonPolicy {
-            disabled: false,
-            loading: false,
-            has_activation: true,
-        };
-        assert!(enabled.accepts_input());
-        for policy in [
-            ButtonPolicy {
-                disabled: true,
-                ..enabled
-            },
-            ButtonPolicy {
-                loading: true,
-                ..enabled
-            },
-            ButtonPolicy {
-                has_activation: false,
-                ..enabled
-            },
+        let enabled = ButtonFlags::default();
+        assert!(enabled.accepts_input(true));
+        assert!(!enabled.accepts_input(false));
+        for flag in [
+            ButtonFlags::DISABLED,
+            ButtonFlags::LOADING,
+            ButtonFlags::DISABLED | ButtonFlags::LOADING,
         ] {
-            assert!(!policy.accepts_input());
+            assert!(!ButtonFlags(flag).accepts_input(true));
         }
     }
 

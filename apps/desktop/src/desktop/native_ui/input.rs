@@ -235,28 +235,34 @@ impl TextArea {
     }
 }
 
-impl RenderOnce for TextArea {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl TextArea {
+    fn editor_style(&self) -> InputEditorStyle {
         let colors = self.theme.colors;
-        let appearance = input_appearance(&self.theme);
-        let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
         let color = gpui_color(colors.text_default);
         let selection = selection_color(&self.theme);
+        InputEditorStyle {
+            foreground: color,
+            muted_foreground: gpui_color(colors.text_tertiary),
+            selection,
+            caret: if self.code_editor {
+                gpui_color(colors.accent)
+            } else {
+                color
+            },
+            gutter_background: gpui_color(colors.surface_primary),
+            gutter_border: gpui_color(colors.surface_primary),
+            gutter_foreground: gpui_color(colors.text_secondary),
+            active_line_background: gpui_color(colors.button_fill_subtle),
+        }
+    }
+}
+
+impl RenderOnce for TextArea {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let style = self.editor_style();
+        let color = style.foreground;
         self.state.update(cx, |state, _| {
-            state.set_editor_style(InputEditorStyle {
-                foreground: color,
-                muted_foreground: gpui_color(colors.text_tertiary),
-                selection,
-                caret: if self.code_editor {
-                    gpui_color(colors.accent)
-                } else {
-                    color
-                },
-                gutter_background: gpui_color(colors.surface_primary),
-                gutter_border: gpui_color(colors.surface_primary),
-                gutter_foreground: gpui_color(colors.text_secondary),
-                active_line_background: gpui_color(colors.button_fill_subtle),
-            });
+            state.set_editor_style(style);
             state.set_syntax_highlighter(self.syntax_highlighter);
             state.set_line_numbers(self.line_numbers);
             state.set_code_editor(self.code_editor);
@@ -283,6 +289,8 @@ impl RenderOnce for TextArea {
                 .child(BaseTextarea::new(&self.state));
         }
 
+        let appearance = input_appearance(&self.theme);
+        let focused = self.state.read(cx).focus_handle(cx).is_focused(window);
         let border = gpui_color(if focused {
             appearance.focus_ring
         } else {
@@ -333,7 +341,7 @@ mod tests {
     impl Render for Field {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let state = self.state.clone();
-            let painted_tops = self.painted_tops.clone();
+            let painted_tops = Rc::clone(&self.painted_tops);
             div()
                 .size_full()
                 .p_4()
@@ -358,7 +366,7 @@ mod tests {
     #[gpui::test]
     fn clicking_a_field_never_paints_its_text_off_its_line(cx: &mut TestAppContext) {
         let painted_tops: Rc<RefCell<Vec<Pixels>>> = Rc::default();
-        let field_tops = painted_tops.clone();
+        let field_tops = Rc::clone(&painted_tops);
         let (view, cx) = cx.add_window_view(move |window, cx| {
             gpui_base::init(cx);
             let state = cx.new(|cx| InputState::new(window, cx));

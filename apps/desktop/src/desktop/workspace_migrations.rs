@@ -531,6 +531,33 @@ fn materialize_legacy_indicators(chart: &mut WorkspaceChartState) {
     chart.indicators = retained;
 }
 
+fn legacy_minimum_volume(bits: u64) -> Option<aeris_contracts::WorkspaceStudySettingState> {
+    let minimum_volume = f64::from_bits(bits);
+    // A volume the mantissa cannot hold keeps the study's default minimum.
+    if !minimum_volume.is_finite() || minimum_volume <= 0.0 {
+        return None;
+    }
+    let mantissa =
+        aeris_market_data::parse_decimal_to_fixed(&format!("{minimum_volume:.4}"), 4).ok()?;
+    Some(aeris_contracts::WorkspaceStudySettingState {
+        identifier: aeris_study_sdk::large_trades::LARGE_TRADES_MIN_VOLUME_SETTING.to_string(),
+        value: Some(
+            aeris_contracts::workspace_study_setting_state::Value::Decimal(
+                aeris_contracts::WorkspaceStudyDecimalState { mantissa, scale: 4 },
+            ),
+        ),
+    })
+}
+
+fn legacy_trade_choice(id: &str, value: &str) -> aeris_contracts::WorkspaceStudySettingState {
+    aeris_contracts::WorkspaceStudySettingState {
+        identifier: id.to_string(),
+        value: Some(
+            aeris_contracts::workspace_study_setting_state::Value::Choice(value.to_string()),
+        ),
+    }
+}
+
 /// Migrates any legacy `order_flow.big_trades` state into a `builtin.large_trades` study
 /// if no `builtin.large_trades` study already exists on the chart.
 fn materialize_legacy_big_trades(chart: &mut WorkspaceChartState) {
@@ -559,52 +586,31 @@ fn materialize_legacy_big_trades(chart: &mut WorkspaceChartState) {
     };
     let mut study =
         super::workspace_surface::default_large_trades_runtime_study(local_id, !big_trades.hidden);
-    let choice = |id: &str, value: &str| aeris_contracts::WorkspaceStudySettingState {
-        identifier: id.to_string(),
-        value: Some(
-            aeris_contracts::workspace_study_setting_state::Value::Choice(value.to_string()),
-        ),
-    };
     let (filter_mode, intensity) = match big_trades.filter {
         0 => ("adaptive", "conservative"),
         2 => ("adaptive", "aggressive"),
         3 => ("fixed", "normal"),
         _ => ("adaptive", "normal"),
     };
-    study.settings.push(choice(
+    study.settings.push(legacy_trade_choice(
         aeris_study_sdk::large_trades::LARGE_TRADES_FILTER_MODE_SETTING,
         filter_mode,
     ));
-    study.settings.push(choice(
+    study.settings.push(legacy_trade_choice(
         aeris_study_sdk::large_trades::LARGE_TRADES_INTENSITY_SETTING,
         intensity,
     ));
-    let minimum_volume = f64::from_bits(big_trades.minimum_volume_bits);
-    // A volume the mantissa cannot hold keeps the study's default minimum.
-    if filter_mode == "fixed"
-        && minimum_volume.is_finite()
-        && minimum_volume > 0.0
-        && let Ok(mantissa) =
-            aeris_market_data::parse_decimal_to_fixed(&format!("{minimum_volume:.4}"), 4)
-    {
+    if filter_mode == "fixed" {
         study
             .settings
-            .push(aeris_contracts::WorkspaceStudySettingState {
-                identifier: aeris_study_sdk::large_trades::LARGE_TRADES_MIN_VOLUME_SETTING
-                    .to_string(),
-                value: Some(
-                    aeris_contracts::workspace_study_setting_state::Value::Decimal(
-                        aeris_contracts::WorkspaceStudyDecimalState { mantissa, scale: 4 },
-                    ),
-                ),
-            });
+            .extend(legacy_minimum_volume(big_trades.minimum_volume_bits));
     }
     let size_scale = match big_trades.size {
         0 => "small",
         2 => "large",
         _ => "medium",
     };
-    study.settings.push(choice(
+    study.settings.push(legacy_trade_choice(
         aeris_study_sdk::large_trades::LARGE_TRADES_SIZE_SCALE_SETTING,
         size_scale,
     ));
@@ -894,6 +900,10 @@ mod tests {
             "the average defaults to a line color"
         );
         let order_flow = chart.order_flow.expect("order flow");
+        assert_order_flow_palette(order_flow);
+    }
+
+    fn assert_order_flow_palette(order_flow: aeris_contracts::WorkspaceOrderFlowSettingsState) {
         let delta = order_flow.cumulative_delta.expect("CVD settings");
         assert_eq!(delta.up_color, "");
         assert_eq!(delta.down_color, "#123456");
@@ -1028,6 +1038,27 @@ mod tests {
         }
     }
 
+    fn assert_migrated_tpo(
+        chart: &WorkspaceChartState,
+        chart_type: &str,
+        expected_type: &str,
+        expected_period: Option<u32>,
+    ) {
+        assert_eq!(chart.chart_type, expected_type, "{chart_type}");
+        assert_eq!(
+            chart.tpo.as_ref().map(|tpo| tpo.tpo_period_minutes),
+            expected_period,
+            "{chart_type}"
+        );
+        assert!(
+            chart
+                .indicators
+                .iter()
+                .all(|item| item.kind != LEGACY_TPO_INDICATOR),
+            "{chart_type}"
+        );
+    }
+
     #[test]
     fn schema_7_tpo_indicators_become_the_tpo_chart_type_with_their_settings() {
         let charts = [
@@ -1071,28 +1102,16 @@ mod tests {
             let saved_chart = migrated.saved_layouts[0]
                 .tab
                 .as_ref()
-                .and_then(|tab| tab.panes[0].chart.clone())
+                .and_then(|tab| tab.panes[0].chart.as_ref())
                 .expect("saved layout chart");
             for chart in [
                 migrated.workspace_tabs[0].panes[0]
                     .chart
-                    .clone()
+                    .as_ref()
                     .expect("migrated chart"),
                 saved_chart,
             ] {
-                assert_eq!(chart.chart_type, expected_type, "{chart_type}");
-                assert_eq!(
-                    chart.tpo.as_ref().map(|tpo| tpo.tpo_period_minutes),
-                    expected_period,
-                    "{chart_type}"
-                );
-                assert!(
-                    chart
-                        .indicators
-                        .iter()
-                        .all(|item| item.kind != LEGACY_TPO_INDICATOR),
-                    "{chart_type}"
-                );
+                assert_migrated_tpo(chart, chart_type, expected_type, expected_period);
             }
             assert_eq!(
                 migrated.indicator_templates[0]

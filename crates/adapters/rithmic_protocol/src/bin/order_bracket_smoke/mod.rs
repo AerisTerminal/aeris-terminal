@@ -435,6 +435,11 @@ fn place_bracket(
         _ => Ok(None),
     })?;
     println!("rithmic_bracket_submit=passed");
+    wait_for_bracket_fill(orders, &entry)?;
+    Ok(entry)
+}
+
+fn wait_for_bracket_fill(orders: &mut RithmicOrderConnection, entry: &str) -> Result<(), String> {
     let mut filled = false;
     let mut exits = BTreeMap::new();
     read_orders_until(orders, "bracket_fill", |message| {
@@ -464,7 +469,7 @@ fn place_bracket(
             }
             DecodedOrderMessage::OrderNotification(update)
                 if update.order.basket_id != entry
-                    && update.order.original_basket_id.as_deref() == Some(entry.as_str()) =>
+                    && update.order.original_basket_id.as_deref() == Some(entry) =>
             {
                 exits.insert(update.order.basket_id, update.notify_type);
             }
@@ -482,7 +487,7 @@ fn place_bracket(
         Ok((filled && resting == 2).then_some(()))
     })?;
     println!("rithmic_bracket_fill=passed exits_resting=2");
-    Ok(entry)
+    Ok(())
 }
 
 /// Starts the fresh session's order stream and, when an entry was placed,
@@ -688,10 +693,12 @@ fn open_contracts(
     }
 }
 
+type NetPositions = BTreeMap<(String, String), Option<i32>>;
+
 fn read_positions(
     pnl: &mut RithmicPnlConnection,
     account: &RithmicAccount,
-) -> Result<BTreeMap<(String, String), Option<i32>>, String> {
+) -> Result<NetPositions, String> {
     pnl.start_pnl_stream(account.key(), Instant::now() + STEP_TIMEOUT)
         .map_err(|error| format!("pnl_stream_start_failed={error}"))?;
     let deadline = Instant::now() + STEP_TIMEOUT;
@@ -711,7 +718,7 @@ fn read_positions(
                 if positions.len() >= MAXIMUM_SNAPSHOT_ROWS && !positions.contains_key(&key) {
                     return Err("pnl_snapshot_exceeds_bound".to_string());
                 }
-                positions.insert(key, row.quantities.net_quantity);
+                positions.insert(key, row.quantities.net);
             }
             DecodedPnlMessage::RequestComplete {
                 request: RithmicRequestKind::PnlSnapshot,

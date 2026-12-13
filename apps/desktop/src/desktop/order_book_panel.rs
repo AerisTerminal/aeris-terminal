@@ -117,13 +117,7 @@ pub(super) fn order_book_side_panel(state: &OrderBookPanelState<'_>) -> Div {
         }))
 }
 
-fn order_book_column_menu_layer(
-    app: Entity<WorkspaceSurface>,
-    columns: OrderBookColumnVisibility,
-    highlights: OrderBookHighlights,
-    refresh_cadence: OrderBookRefreshCadence,
-    theme: &AerisTheme,
-) -> impl IntoElement + use<> {
+fn highlight_labels(highlights: OrderBookHighlights) -> (String, String) {
     let off = || tr!(panels::ORDER_BOOK_HIGHLIGHT_OFF).to_string();
     let imbalance = highlights.imbalance_ratio().map_or_else(off, |ratio| {
         tr!(panels::ORDER_BOOK_IMBALANCE_RATIO, ratio = ratio)
@@ -131,6 +125,16 @@ fn order_book_column_menu_layer(
     let large_lots = highlights.large_lot_quantity().map_or_else(off, |size| {
         tr!(panels::ORDER_BOOK_LARGE_LOT_MINIMUM, size = size)
     });
+    (imbalance, large_lots)
+}
+fn order_book_column_menu_layer(
+    app: Entity<WorkspaceSurface>,
+    columns: OrderBookColumnVisibility,
+    highlights: OrderBookHighlights,
+    refresh_cadence: OrderBookRefreshCadence,
+    theme: &AerisTheme,
+) -> impl IntoElement + use<> {
+    let (imbalance, large_lots) = highlight_labels(highlights);
     let reset_app = app.clone();
     let panel = MenuPanel::new("order_book_column_menu", MenuPlacement::InFlow, theme)
         .width(px(212.0))

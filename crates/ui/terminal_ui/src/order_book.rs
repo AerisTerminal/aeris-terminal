@@ -17,6 +17,23 @@ pub struct OrderBookSelection {
     pub price_increment: Option<i64>,
 }
 
+fn maximum_display_quantity(publication: &OrderBookPublication) -> i64 {
+    publication
+        .bids
+        .iter()
+        .chain(&publication.asks)
+        .map(|level| level.quantity)
+        .chain(
+            publication
+                .best_bid
+                .iter()
+                .chain(publication.best_ask.iter())
+                .filter_map(|level| level.quantity),
+        )
+        .max()
+        .unwrap_or(0)
+}
+
 /// Projects the one authoritative runtime-owned order book into display rows.
 ///
 /// This function is intentionally stateless. Sequence handling, snapshot/delta
@@ -35,40 +52,16 @@ pub fn project_order_book(
     {
         return None;
     }
-    let maximum_quantity = publication
-        .bids
-        .iter()
-        .chain(&publication.asks)
-        .map(|level| level.quantity)
-        .chain(
-            publication
-                .best_bid
-                .iter()
-                .chain(publication.best_ask.iter())
-                .filter_map(|level| level.quantity),
-        )
-        .max()
-        .unwrap_or(0);
+    let maximum_quantity = maximum_display_quantity(publication);
+    let price_scale = selection.precision.price_scale();
+    let quantity_scale = selection.precision.quantity_scale();
+    let project = |level| project_level(level, price_scale, quantity_scale, maximum_quantity);
     let row_count = publication.bids.len().max(publication.asks.len());
     let mut rows = Vec::with_capacity(row_count);
     for index in 0..row_count {
         rows.push(OrderBookRow {
-            bid: publication.bids.get(index).map(|level| {
-                project_level(
-                    *level,
-                    selection.precision.price_scale(),
-                    selection.precision.quantity_scale(),
-                    maximum_quantity,
-                )
-            }),
-            ask: publication.asks.get(index).map(|level| {
-                project_level(
-                    *level,
-                    selection.precision.price_scale(),
-                    selection.precision.quantity_scale(),
-                    maximum_quantity,
-                )
-            }),
+            bid: publication.bids.get(index).copied().map(project),
+            ask: publication.asks.get(index).copied().map(project),
         });
     }
     Some(OrderBookFrame {
@@ -82,25 +75,15 @@ pub fn project_order_book(
         bbo_source_watermark: publication.bbo_source_watermark,
         top_of_book_only: publication.top_of_book_only,
         state: publication.state,
-        price_scale: selection.precision.price_scale(),
-        quantity_scale: selection.precision.quantity_scale(),
+        price_scale,
+        quantity_scale,
         price_increment: selection.price_increment.filter(|increment| *increment > 0),
-        best_bid: publication.best_bid.map(|level| {
-            project_level(
-                level,
-                selection.precision.price_scale(),
-                selection.precision.quantity_scale(),
-                maximum_quantity,
-            )
-        }),
-        best_ask: publication.best_ask.map(|level| {
-            project_level(
-                level,
-                selection.precision.price_scale(),
-                selection.precision.quantity_scale(),
-                maximum_quantity,
-            )
-        }),
+        best_bid: publication
+            .best_bid
+            .map(|level| project_level(level, price_scale, quantity_scale, maximum_quantity)),
+        best_ask: publication
+            .best_ask
+            .map(|level| project_level(level, price_scale, quantity_scale, maximum_quantity)),
         traded_volumes: publication.traded_volumes.clone(),
         trade_source_watermark: publication.trade_source_watermark,
         rows,
@@ -187,9 +170,12 @@ pub(crate) fn compact_quantity_text(value: i64, scale: u8) -> String {
 /// Compact DOM cell quantity formatter: preserves exact values below 1,000 (critical for
 /// futures contract sizes) and abbreviates large crypto quantities (`1.2K`, `4.8M`) so fixed-
 /// width ladder columns never truncate or jitter.
+#[cfg(feature = "gpui")]
 pub(crate) fn compact_dom_quantity_text(value: i64, scale: u8) -> String {
+    use num_traits::ToPrimitive as _;
+
     let divisor = 10_f64.powi(i32::from(scale));
-    let raw = (value as f64) / divisor;
+    let raw = value.to_f64().expect("every i64 fits the f64 range") / divisor;
     let abs = raw.abs();
     if abs >= 1_000_000_000.0 {
         return format_abbreviated(raw / 1_000_000_000.0, 'B');
@@ -203,21 +189,22 @@ pub(crate) fn compact_dom_quantity_text(value: i64, scale: u8) -> String {
     compact_quantity_text(value, scale)
 }
 
+#[cfg(feature = "gpui")]
 fn format_abbreviated(scaled: f64, suffix: char) -> String {
-    let formatted = if scaled.abs() >= 100.0 {
-        format!("{scaled:.0}")
-    } else {
-        let one_decimal = format!("{scaled:.1}");
-        one_decimal
-            .strip_suffix(".0")
-            .unwrap_or(&one_decimal)
-            .to_string()
-    };
-    format!("{formatted}{suffix}")
+    if scaled.abs() >= 100.0 {
+        return format!("{scaled:.0}{suffix}");
+    }
+    let mut formatted = format!("{scaled:.1}");
+    if formatted.ends_with(".0") {
+        formatted.truncate(formatted.len() - 2);
+    }
+    formatted.push(suffix);
+    formatted
 }
 
 /// Consistent decimal precision derived from `(scale, tick)` so every row in a static price
 /// spine carries the exact same decimal places (`7,300.00`, `7,300.25`, `7,300.50`, ...).
+#[cfg(feature = "gpui")]
 pub(crate) fn tick_display_scale(scale: u8, tick: i64) -> u8 {
     if scale == 0 || tick <= 0 {
         return scale;
@@ -231,6 +218,7 @@ pub(crate) fn tick_display_scale(scale: u8, tick: i64) -> u8 {
     significant_places
 }
 
+#[cfg(feature = "gpui")]
 pub(crate) fn fixed_tick_price_text(value: i64, scale: u8, tick: i64) -> String {
     let display_scale = tick_display_scale(scale, tick);
     let removable_places = scale.saturating_sub(display_scale);
@@ -474,6 +462,10 @@ mod tests {
         assert_eq!(grouped_fixed_point_text(-123_456, 3), "-123.456");
         assert_eq!(grouped_fixed_point_text(7_978_500_000_000, 8), "79,785.00");
         assert_eq!(grouped_fixed_point_text(12_345, 8), "0.00012345");
+    }
+
+    #[test]
+    fn compact_formatting_rounds_small_quantities_and_marks_subprecision_values() {
         assert_eq!(compact_fixed_point_text(125_000_000, 8), "1.25");
         assert_eq!(compact_fixed_point_text(10_000, 8), "0.0001");
         assert_eq!(compact_fixed_point_text(0, 8), "0");

@@ -190,23 +190,17 @@ pub(super) fn process_command(
     record: &mut EndpointRecord,
     command: MarketWorkerCommand,
 ) -> Result<(), String> {
-    if let MarketWorkerCommand::SelectCatalog(request) = &command {
-        return process_catalog_select(market, client_id, record, request);
-    }
-    if let MarketWorkerCommand::EngineSelect(request) = &command {
-        return process_engine_select(market, client_id, record, request);
-    }
-    if let MarketWorkerCommand::SelectDefault { sequence, interval } = command {
-        return process_default_select(market, client_id, record, sequence, interval);
-    }
-    let EndpointRecord {
-        product,
-        interval,
-        endpoint,
-        selection,
-        ..
-    } = record;
+    let endpoint = &mut record.endpoint;
     match command {
+        MarketWorkerCommand::SelectCatalog(request) => {
+            process_catalog_select(market, client_id, record, &request)
+        }
+        MarketWorkerCommand::EngineSelect(request) => {
+            process_engine_select(market, client_id, record, &request)
+        }
+        MarketWorkerCommand::SelectDefault { sequence, interval } => {
+            process_default_select(market, client_id, record, sequence, interval)
+        }
         MarketWorkerCommand::ProviderSearch(mut request) => {
             request.consumer_id = endpoint.consumer_id;
             market.search_provider_instruments(client_id, request)
@@ -223,50 +217,19 @@ pub(super) fn process_command(
             request.consumer_id = endpoint.consumer_id;
             market.scan_provider_markets(client_id, request)
         }
-        MarketWorkerCommand::EngineSelect(_)
-        | MarketWorkerCommand::SelectCatalog(_)
-        | MarketWorkerCommand::SelectDefault { .. } => {
-            unreachable!("handled before other commands")
-        }
         MarketWorkerCommand::Recovery {
             selection_generation,
             command,
-        } => {
-            let Some(command) = fence_recovery_command(endpoint, selection_generation, command)?
-            else {
-                return Ok(());
-            };
-            send_recovery(market, client_id, product, *interval, endpoint, command)
-        }
+        } => send_recovery(market, client_id, record, selection_generation, command),
         MarketWorkerCommand::ChartViewport(viewport) => {
-            if viewport.selection_generation > 0 {
-                market.set_viewport(
-                    client_id,
-                    endpoint.consumer_id,
-                    viewport.selection_generation,
-                    viewport.start_unix_nanos,
-                    viewport.end_unix_nanos,
-                )?;
-                drop(market.set_study_chart_context(
-                    client_id,
-                    endpoint.consumer_id,
-                    aeris_market_runtime::study::StudyChartContext {
-                        visible_start_unix_nanos: Some(viewport.start_unix_nanos),
-                        visible_end_unix_nanos: Some(viewport.end_unix_nanos),
-                        visible_bar_count: None,
-                        viewport: viewport.viewport,
-                        theme: viewport.theme,
-                    },
-                ));
-            }
-            Ok(())
+            update_viewport(market, client_id, endpoint.consumer_id, viewport)
         }
         MarketWorkerCommand::OrderBook(detail) => set_order_book_detail(
             market,
             client_id,
             endpoint,
-            &product.provider,
-            endpoint.active_generation == 0 || selection.is_initial_pending(),
+            &record.product.provider,
+            endpoint.active_generation == 0 || record.selection.is_initial_pending(),
             detail,
         ),
         MarketWorkerCommand::ResourceClass(resource_class) => {
@@ -275,15 +238,31 @@ pub(super) fn process_command(
         MarketWorkerCommand::ReplacePriceAlerts { sequence, alerts } => {
             replace_price_alerts(market, client_id, endpoint, sequence, &alerts)
         }
-        command @ (MarketWorkerCommand::RegisterStudy(_)
-        | MarketWorkerCommand::ReinitializeStudy(_)
-        | MarketWorkerCommand::RemoveStudy(_)) => {
-            process_study_command(market, client_id, endpoint, command)
+        MarketWorkerCommand::RegisterStudy(request) => {
+            register_study(market, client_id, endpoint, *request)
+        }
+        MarketWorkerCommand::ReinitializeStudy(request) => {
+            reinitialize_study(market, client_id, endpoint, *request)
+        }
+        MarketWorkerCommand::RemoveStudy(study_id) => {
+            remove_study(market, client_id, endpoint, study_id)
         }
         MarketWorkerCommand::Shutdown => {
             retire_endpoint(market, client_id, endpoint);
             Ok(())
         }
+    }
+}
+
+fn viewport_study_context(
+    viewport: aeris_desktop::market_worker::ChartViewportUpdate,
+) -> aeris_market_runtime::study::StudyChartContext {
+    aeris_market_runtime::study::StudyChartContext {
+        visible_start_unix_nanos: Some(viewport.start_unix_nanos),
+        visible_end_unix_nanos: Some(viewport.end_unix_nanos),
+        visible_bar_count: None,
+        viewport: viewport.viewport,
+        theme: viewport.theme,
     }
 }
 
@@ -420,24 +399,27 @@ fn process_default_select(
     Ok(())
 }
 
-fn process_study_command(
+fn update_viewport(
     market: &MarketService,
     client_id: u64,
-    endpoint: &WorkerEndpoint,
-    command: MarketWorkerCommand,
+    consumer_id: u64,
+    viewport: aeris_desktop::market_worker::ChartViewportUpdate,
 ) -> Result<(), String> {
-    match command {
-        MarketWorkerCommand::RegisterStudy(request) => {
-            register_study(market, client_id, endpoint, *request)
-        }
-        MarketWorkerCommand::ReinitializeStudy(request) => {
-            reinitialize_study(market, client_id, endpoint, *request)
-        }
-        MarketWorkerCommand::RemoveStudy(study_id) => {
-            remove_study(market, client_id, endpoint, study_id)
-        }
-        _ => unreachable!("only study commands reach study dispatch"),
+    if viewport.selection_generation > 0 {
+        market.set_viewport(
+            client_id,
+            consumer_id,
+            viewport.selection_generation,
+            viewport.start_unix_nanos,
+            viewport.end_unix_nanos,
+        )?;
+        drop(market.set_study_chart_context(
+            client_id,
+            consumer_id,
+            viewport_study_context(viewport),
+        ));
     }
+    Ok(())
 }
 
 fn reinitialize_study(

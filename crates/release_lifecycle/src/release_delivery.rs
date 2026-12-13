@@ -7,7 +7,6 @@
 //! bounded byte ranges from the target artifact.
 
 use std::{
-    collections::BTreeSet,
     error::Error,
     fmt,
     path::{Component, Path},
@@ -254,7 +253,7 @@ fn validate_plan_shape(plan: &BlockPlan) -> Result<(), ReleaseDeliveryError> {
         return Err(ReleaseDeliveryError::InvalidPlan);
     }
 
-    let mut paths = BTreeSet::new();
+    // Strict ordering also rejects duplicate paths, without a second path index.
     let mut previous_path = None;
     let mut block_count = 0_usize;
     let mut download_count = 0_usize;
@@ -265,7 +264,6 @@ fn validate_plan_shape(plan: &BlockPlan) -> Result<(), ReleaseDeliveryError> {
             || !valid_digest(&file.source_sha256)
             || !valid_digest(&file.target_sha256)
             || file.blocks.is_empty()
-            || !paths.insert(file.path.as_str())
             || previous_path.is_some_and(|path| path >= file.path.as_str())
         {
             return Err(ReleaseDeliveryError::InvalidPlan);
@@ -278,45 +276,53 @@ fn validate_plan_shape(plan: &BlockPlan) -> Result<(), ReleaseDeliveryError> {
             return Err(ReleaseDeliveryError::InvalidPlan);
         }
 
-        let mut target_offset = 0_u64;
-        let mut has_source_block = false;
-        for block in &file.blocks {
-            let remaining = file
-                .target_size
-                .checked_sub(target_offset)
-                .ok_or(ReleaseDeliveryError::InvalidPlan)?;
-            let expected_length = remaining.min(BLOCK_PLAN_BLOCK_BYTES);
-            if expected_length == 0
-                || u64::from(block.length) != expected_length
-                || !valid_digest(&block.sha256)
-            {
-                return Err(ReleaseDeliveryError::InvalidPlan);
-            }
-            if let Some(source_offset) = block.source_offset {
-                has_source_block = true;
-                let source_end = source_offset
-                    .checked_add(u64::from(block.length))
-                    .ok_or(ReleaseDeliveryError::InvalidPlan)?;
-                if source_offset % BLOCK_PLAN_BLOCK_BYTES != 0 || source_end > file.source_size {
-                    return Err(ReleaseDeliveryError::InvalidPlan);
-                }
-            } else {
-                download_count = download_count
-                    .checked_add(1)
-                    .ok_or(ReleaseDeliveryError::InvalidPlan)?;
-                if download_count > MAXIMUM_BLOCK_PLAN_DOWNLOAD_BLOCKS {
-                    return Err(ReleaseDeliveryError::InvalidPlan);
-                }
-            }
-            target_offset = target_offset
-                .checked_add(u64::from(block.length))
-                .ok_or(ReleaseDeliveryError::InvalidPlan)?;
-        }
-        if target_offset != file.target_size || !has_source_block {
-            return Err(ReleaseDeliveryError::InvalidPlan);
-        }
+        validate_file_blocks(file, &mut download_count)?;
     }
     block_plan_signing_message(plan).map(|_| ())
+}
+
+fn validate_file_blocks(
+    file: &BlockFilePlan,
+    download_count: &mut usize,
+) -> Result<(), ReleaseDeliveryError> {
+    let mut target_offset = 0_u64;
+    let mut has_source_block = false;
+    for block in &file.blocks {
+        let remaining = file
+            .target_size
+            .checked_sub(target_offset)
+            .ok_or(ReleaseDeliveryError::InvalidPlan)?;
+        let expected_length = remaining.min(BLOCK_PLAN_BLOCK_BYTES);
+        if expected_length == 0
+            || u64::from(block.length) != expected_length
+            || !valid_digest(&block.sha256)
+        {
+            return Err(ReleaseDeliveryError::InvalidPlan);
+        }
+        if let Some(source_offset) = block.source_offset {
+            has_source_block = true;
+            let source_end = source_offset
+                .checked_add(u64::from(block.length))
+                .ok_or(ReleaseDeliveryError::InvalidPlan)?;
+            if source_offset % BLOCK_PLAN_BLOCK_BYTES != 0 || source_end > file.source_size {
+                return Err(ReleaseDeliveryError::InvalidPlan);
+            }
+        } else {
+            *download_count = download_count
+                .checked_add(1)
+                .ok_or(ReleaseDeliveryError::InvalidPlan)?;
+            if *download_count > MAXIMUM_BLOCK_PLAN_DOWNLOAD_BLOCKS {
+                return Err(ReleaseDeliveryError::InvalidPlan);
+            }
+        }
+        target_offset = target_offset
+            .checked_add(u64::from(block.length))
+            .ok_or(ReleaseDeliveryError::InvalidPlan)?;
+    }
+    if target_offset != file.target_size || !has_source_block {
+        return Err(ReleaseDeliveryError::InvalidPlan);
+    }
+    Ok(())
 }
 
 fn validate_manifest_binding(
@@ -492,12 +498,31 @@ mod tests {
 
         let signed = sign_block_plan(plan(&source, &target), &source, &target, &key)
             .expect("valid plan signs");
-        let mut different_target = target.clone();
+        let mut different_target = target;
         different_target.files[0].sha256 = digest(77);
         assert_eq!(
             verify_block_plan(&signed, &source, &different_target, &key.verifying_key()),
             Err(ReleaseDeliveryError::BindingMismatch)
         );
+    }
+
+    #[test]
+    fn block_plan_requires_strictly_increasing_paths() {
+        let size = BLOCK_PLAN_BLOCK_BYTES + 3;
+        let source = manifest("source-release", 7, size, 1);
+        let target = manifest("target-release", 8, size, 2);
+        let mut candidate = plan(&source, &target);
+        candidate.files[0].path = "b".to_string();
+        candidate.files.push(candidate.files[0].clone());
+        for path in ["b", "a"] {
+            candidate.files[1].path = path.to_string();
+            assert_eq!(
+                validate_plan_shape(&candidate),
+                Err(ReleaseDeliveryError::InvalidPlan)
+            );
+        }
+        candidate.files[1].path = "c".to_string();
+        validate_plan_shape(&candidate).expect("strictly ordered paths");
     }
 
     #[test]
@@ -608,7 +633,7 @@ mod tests {
         let mut expected = BLOCK_PLAN_SIGNING_DOMAIN.to_vec();
         expected.extend_from_slice(&Sha256::digest(&plan_json));
         assert_eq!(unsigned.signing_message(), expected.as_slice());
-        let signed = sign_block_plan(plan.clone(), &source, &target, &key).expect("plan signs");
+        let signed = sign_block_plan(plan, &source, &target, &key).expect("plan signs");
         let plain_json_signature = key.sign(&plan_json);
         assert_ne!(
             URL_SAFE_NO_PAD.encode(plain_json_signature.to_bytes()),

@@ -4,6 +4,12 @@ use super::{
 };
 use aeris_observability::diagnostic;
 
+pub(super) struct PendingTradingRoute {
+    command_generation: u64,
+    provider_generation: Option<u64>,
+    selection_sent: bool,
+}
+
 impl Coordinator<'_> {
     pub(super) fn acquire_quote(
         &mut self,
@@ -117,7 +123,7 @@ impl Coordinator<'_> {
             if self
                 .pending_trading_routes
                 .get(&key)
-                .is_some_and(|(_, generation, _)| current.is_none() || *generation == current)
+                .is_some_and(|route| current.is_none() || route.provider_generation == current)
             {
                 continue;
             }
@@ -148,8 +154,14 @@ impl Coordinator<'_> {
                 continue;
             }
             self.next_trading_route_command = generation;
-            self.pending_trading_routes
-                .insert(key, (generation, current, false));
+            self.pending_trading_routes.insert(
+                key,
+                PendingTradingRoute {
+                    command_generation: generation,
+                    provider_generation: current,
+                    selection_sent: false,
+                },
+            );
         }
     }
 
@@ -166,10 +178,11 @@ impl Coordinator<'_> {
                         route.provider_id.clone(),
                         route.instrument_id.as_str().to_string(),
                     ))
-                    .is_some_and(|(generation, expected, sent)| {
-                        *generation == result.search_generation
-                            && !sent
-                            && expected
+                    .is_some_and(|pending| {
+                        pending.command_generation == result.search_generation
+                            && !pending.selection_sent
+                            && pending
+                                .provider_generation
                                 .is_none_or(|generation| generation == result.provider_generation)
                     })
         });
@@ -202,8 +215,8 @@ impl Coordinator<'_> {
                     .pending_trading_routes
                     .get_mut(&(route.provider_id, route.instrument_id.as_str().to_string()))
                 {
-                    pending.1 = Some(result.provider_generation);
-                    pending.2 = true;
+                    pending.provider_generation = Some(result.provider_generation);
+                    pending.selection_sent = true;
                 }
             }
             Err(error) => {
@@ -226,9 +239,7 @@ impl Coordinator<'_> {
         let Some(route) = self.trading_routes.get(&key) else {
             return;
         };
-        let Some(&(pending, expected_generation, selection_sent)) =
-            self.pending_trading_routes.get(&key)
-        else {
+        let Some(pending) = self.pending_trading_routes.get(&key) else {
             return;
         };
         let current_generation = self
@@ -236,9 +247,9 @@ impl Coordinator<'_> {
             .provider_status(&route.provider_id)
             .and_then(|status| status.generation)
             .map(|generation| generation.0.get());
-        if !selection_sent
-            || pending != command_generation
-            || expected_generation != Some(instrument.session_generation)
+        if !pending.selection_sent
+            || pending.command_generation != command_generation
+            || pending.provider_generation != Some(instrument.session_generation)
             || current_generation
                 .is_some_and(|generation| generation != instrument.session_generation)
             || route.provider_symbol != instrument.provider_symbol
@@ -262,7 +273,7 @@ impl Coordinator<'_> {
         generation: u64,
     ) {
         self.pending_trading_routes
-            .retain(|key, (pending, _, _)| key.0 != provider || *pending != generation);
+            .retain(|key, pending| key.0 != provider || pending.command_generation != generation);
     }
 
     pub(in super::super) fn publish_trading_session(
@@ -375,7 +386,7 @@ impl Coordinator<'_> {
             if key.provider == provider {
                 self.trading_feed
                     .publish(aeris_trading::market::MarketFeedEvent::Feed {
-                        instrument_id: key.instrument.clone(),
+                        instrument_id: key.instrument,
                         state,
                         provider_generation: generation,
                     });

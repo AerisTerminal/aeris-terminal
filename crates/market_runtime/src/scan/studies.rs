@@ -553,7 +553,8 @@ mod tests {
             close = open * (1.0 + (next() - 0.5) * 0.04);
             let high = open.max(close) * (1.0 + next() * 0.01);
             let low = open.min(close) * (1.0 - next() * 0.01);
-            bars.times.push(i64::try_from(day).unwrap() * 86_400);
+            bars.times
+                .push(i64::try_from(day).expect("fixture fits i64") * 86_400);
             bars.open.push(open);
             bars.high.push(high);
             bars.low.push(low);
@@ -611,24 +612,28 @@ mod tests {
                 ScanStudy::from_identifier(descriptor.identifier),
                 Some(descriptor.study)
             );
-            assert!(descriptor.parameters.len() <= MAXIMUM_SCAN_STUDY_PARAMETERS);
-            assert_ne!(descriptor.outputs.len(), 0);
-            for parameter in descriptor.parameters {
-                assert!(parameter.admits(parameter.default));
-                assert!(parameter.admits(parameter.minimum));
-                assert!(parameter.admits(parameter.maximum));
-            }
-            for output in 0..descriptor.outputs.len() {
-                let operand = ScanStudyOperand {
-                    output,
-                    ..ScanStudyOperand::new(descriptor.study)
-                };
-                assert_eq!(operand.validate(), Ok(()), "{}", descriptor.identifier);
-            }
+            verify_study_operands(descriptor);
         }
         assert_eq!(ScanStudy::from_identifier("rsi"), None);
         for family in ScanStudyFamily::ALL {
             assert!(scan_studies().iter().any(|study| study.family == family));
+        }
+    }
+
+    fn verify_study_operands(descriptor: &super::ScanStudyDescriptor) {
+        assert!(descriptor.parameters.len() <= MAXIMUM_SCAN_STUDY_PARAMETERS);
+        assert_ne!(descriptor.outputs.len(), 0);
+        for parameter in descriptor.parameters {
+            assert!(parameter.admits(parameter.default));
+            assert!(parameter.admits(parameter.minimum));
+            assert!(parameter.admits(parameter.maximum));
+        }
+        for output in 0..descriptor.outputs.len() {
+            let operand = ScanStudyOperand {
+                output,
+                ..ScanStudyOperand::new(descriptor.study)
+            };
+            assert_eq!(operand.validate(), Ok(()), "{}", descriptor.identifier);
         }
     }
 

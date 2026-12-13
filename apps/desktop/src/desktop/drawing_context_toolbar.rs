@@ -607,31 +607,8 @@ impl TerminalApp {
                 ToolbarControl::Width(property) => width_control(ui, property),
                 ToolbarControl::Choice(property) => choice_control(ui, property),
             });
-        let move_terminal = terminal.clone();
-        let grab = terminal.clone();
         Some(
-            floating_toolbar_panel("drawing_context_toolbar", origin, panel_size, theme)
-                .on_drag_move::<DrawingContextMoveDrag>(move |event, window, cx| {
-                    let viewport = window.viewport_size();
-                    move_terminal.update(cx, |terminal, terminal_cx| {
-                        terminal.move_drawing_context_toolbar(
-                            event.event.position,
-                            viewport,
-                            terminal_cx,
-                        );
-                    });
-                })
-                .child(floating_toolbar_grip(
-                    "drawing_context_grip",
-                    tr!(panels::DRAWING_TOOLBAR_MOVE),
-                    DrawingContextMoveDrag,
-                    theme,
-                    move |pointer, cx| {
-                        grab.update(cx, |terminal, _| {
-                            terminal.begin_drawing_context_toolbar_move(pointer, origin);
-                        });
-                    },
-                ))
+            movable_toolbar(ui, origin, panel_size)
                 .child(templates_control(ui))
                 .children(controls)
                 .child(action_button(
@@ -657,6 +634,35 @@ impl TerminalApp {
                 .into_any_element(),
         )
     }
+}
+
+fn movable_toolbar(
+    ui: ToolbarUi<'_>,
+    origin: gpui::Point<Pixels>,
+    panel_size: gpui::Size<Pixels>,
+) -> gpui::Stateful<Div> {
+    let terminal = ui.terminal;
+    let theme = ui.theme;
+    let move_terminal = terminal.clone();
+    let grab = terminal.clone();
+    floating_toolbar_panel("drawing_context_toolbar", origin, panel_size, theme)
+        .on_drag_move::<DrawingContextMoveDrag>(move |event, window, cx| {
+            let viewport = window.viewport_size();
+            move_terminal.update(cx, |terminal, terminal_cx| {
+                terminal.move_drawing_context_toolbar(event.event.position, viewport, terminal_cx);
+            });
+        })
+        .child(floating_toolbar_grip(
+            "drawing_context_grip",
+            tr!(panels::DRAWING_TOOLBAR_MOVE),
+            DrawingContextMoveDrag,
+            theme,
+            move |pointer, cx| {
+                grab.update(cx, |terminal, _| {
+                    terminal.begin_drawing_context_toolbar_move(pointer, origin);
+                });
+            },
+        ))
 }
 
 /// What every toolbar control reads.
@@ -954,9 +960,8 @@ fn templates_control(ui: ToolbarUi<'_>) -> AnyElement {
 }
 
 /// Save-as on top, then this kind's saved templates: a click applies one, its trash removes it.
-fn templates_menu(ui: ToolbarUi<'_>) -> MenuPanel {
+fn template_save_controls(ui: ToolbarUi<'_>) -> MenuPanel {
     let theme = ui.theme;
-    let kind = ui.settings.kind().name();
     let mut panel = menu_panel("drawing_context_templates_menu", TEMPLATE_MENU_WIDTH, theme);
     if let Some(field) = &ui.toolbar.template_name {
         let save = ui.terminal.clone();
@@ -1007,17 +1012,23 @@ fn templates_menu(ui: ToolbarUi<'_>) -> MenuPanel {
                 .child(error.clone()),
         );
     }
-    let saved: Vec<_> = ui
+    panel
+}
+
+fn templates_menu(ui: ToolbarUi<'_>) -> MenuPanel {
+    let theme = ui.theme;
+    let kind = ui.settings.kind().name();
+    let panel = template_save_controls(ui);
+    let mut saved = ui
         .templates
         .iter()
         .enumerate()
         .filter(|(_, template)| template.kind == kind)
-        .collect();
-    if saved.is_empty() {
+        .peekable();
+    if saved.peek().is_none() {
         return panel;
     }
-    panel = panel.separator();
-    panel.children(saved.into_iter().map(|(index, template)| {
+    panel.separator().children(saved.map(|(index, template)| {
         let apply = ui.terminal.clone();
         let remove = ui.terminal.clone();
         MenuRow::compact(

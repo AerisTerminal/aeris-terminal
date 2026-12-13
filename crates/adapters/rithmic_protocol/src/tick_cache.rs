@@ -10,11 +10,13 @@ use aeris_observability::diagnostic;
 use std::{
     collections::BTreeMap,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
-const CACHE_MAGIC: &[u8; 8] = b"AXRTK002";
+// Version 2 could mark cancelled or truncated downloads as complete. Re-fetch
+// those disposable records instead of reusing their unverified coverage.
+const CACHE_MAGIC: &[u8; 8] = b"AXRTK003";
 const RECORD_BYTES: usize = 8 + 8 + 8 + 1;
 const HEADER_BYTES: usize = 8 + 8 + 8 + 4;
 /// Maximum ticks retained per `(exchange, symbol)` to stay within
@@ -46,7 +48,8 @@ pub struct SymbolTickCache {
 impl SymbolTickCache {
     #[must_use]
     pub fn covers(&self, start_seconds: i64, end_seconds: i64) -> bool {
-        self.covered_start_seconds > 0
+        start_seconds <= end_seconds
+            && self.covered_start_seconds > 0
             && self.covered_end_seconds >= self.covered_start_seconds
             && self.covered_start_seconds <= start_seconds
             && self.covered_end_seconds >= end_seconds
@@ -114,11 +117,11 @@ impl SymbolTickCache {
         combined.sort_unstable_by_key(|tick| (tick.exchange_unix_nanos, tick.price, tick.quantity));
         if combined.len() > MAXIMUM_CACHED_TICKS_PER_SYMBOL {
             let excess = combined.len() - MAXIMUM_CACHED_TICKS_PER_SYMBOL;
+            let last_removed = combined[excess - 1]
+                .exchange_unix_nanos
+                .div_euclid(1_000_000_000);
             combined.drain(..excess);
-            if let Some(first) = combined.first() {
-                let earliest_sec = first.exchange_unix_nanos.div_euclid(1_000_000_000);
-                self.covered_start_seconds = self.covered_start_seconds.max(earliest_sec);
-            }
+            self.covered_start_seconds = self.covered_start_seconds.max(last_removed + 1);
         }
         self.ticks = combined;
     }
@@ -203,25 +206,21 @@ impl RithmicTickCache {
         }
     }
 
+    fn load_entry(&mut self, exchange: &str, symbol: &str) -> &mut SymbolTickCache {
+        let key = (exchange.to_string(), symbol.to_string());
+        if self.entries.len() >= MAXIMUM_MEMORY_SYMBOLS && !self.entries.contains_key(&key) {
+            self.entries.pop_first();
+        }
+        let root = self.root.as_deref();
+        self.entries.entry(key).or_insert_with(|| {
+            root.and_then(|dir| read_cache(&file_path(dir, exchange, symbol)))
+                .unwrap_or_default()
+        })
+    }
+
     /// Loads or returns the cached tick table for `(exchange, symbol)`.
     pub fn get_or_load(&mut self, exchange: &str, symbol: &str) -> &SymbolTickCache {
-        let key = (exchange.to_string(), symbol.to_string());
-        if !self.entries.contains_key(&key) {
-            if self.entries.len() >= MAXIMUM_MEMORY_SYMBOLS
-                && let Some(oldest_key) = self.entries.keys().next().cloned()
-            {
-                self.entries.remove(&oldest_key);
-            }
-            let loaded = self
-                .file_path(exchange, symbol)
-                .and_then(|path| fs::read(path).ok())
-                .and_then(|bytes| SymbolTickCache::decode(&bytes))
-                .unwrap_or_default();
-            self.entries.insert(key.clone(), loaded);
-        }
-        self.entries
-            .get(&key)
-            .expect("entry inserted immediately above")
+        self.load_entry(exchange, symbol)
     }
 
     /// Merges newly downloaded ticks for `(exchange, symbol)` and persists to disk.
@@ -233,28 +232,34 @@ impl RithmicTickCache {
         range_end_seconds: i64,
         incoming: Vec<CachedTick>,
     ) -> &SymbolTickCache {
-        let key = (exchange.to_string(), symbol.to_string());
-        self.get_or_load(exchange, symbol);
-        let entry = self
-            .entries
-            .get_mut(&key)
-            .expect("entry loaded immediately above");
+        let root = self.root.clone();
+        let entry = self.load_entry(exchange, symbol);
         entry.merge(range_start_seconds, range_end_seconds, incoming);
-        let encoded = entry.encode();
-        if let Some(path) = self.file_path(exchange, symbol) {
-            persist_atomic(&path, &encoded);
-            if let Some(root) = &self.root {
-                prune_disk_cache(root);
-            }
+        if let Some(root) = root {
+            persist_atomic(&file_path(&root, exchange, symbol), &entry.encode());
+            prune_disk_cache(&root);
         }
-        self.entries.get(&key).expect("entry present")
+        entry
     }
+}
 
-    fn file_path(&self, exchange: &str, symbol: &str) -> Option<PathBuf> {
-        let root = self.root.as_ref()?;
-        let file_name = format!("{}_{}.bin", sanitize_name(exchange), sanitize_name(symbol));
-        Some(root.join(file_name))
-    }
+fn file_path(root: &Path, exchange: &str, symbol: &str) -> PathBuf {
+    root.join(format!(
+        "{}_{}.bin",
+        sanitize_name(exchange),
+        sanitize_name(symbol)
+    ))
+}
+
+fn read_cache(path: &Path) -> Option<SymbolTickCache> {
+    const MAX_BYTES: usize = HEADER_BYTES + MAXIMUM_CACHED_TICKS_PER_SYMBOL * RECORD_BYTES;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take((MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    SymbolTickCache::decode(&bytes)
 }
 
 const fn aggressor_to_byte(aggressor: AggressorSide) -> u8 {
@@ -411,6 +416,29 @@ mod tests {
         // Preserves both same-microsecond fills in the second window alongside the first two.
         assert_eq!(merged.ticks.len(), 4);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_tick_cache_cannot_claim_verified_coverage() {
+        let mut bytes = SymbolTickCache::default().encode();
+        bytes[..8].copy_from_slice(b"AXRTK002");
+        assert!(SymbolTickCache::decode(&bytes).is_none());
+    }
+
+    #[test]
+    fn evicting_a_partial_second_preserves_only_complete_coverage() {
+        let tick = CachedTick {
+            exchange_unix_nanos: 1_000_000_000,
+            price: 123,
+            quantity: 1,
+            aggressor: AggressorSide::Buy,
+        };
+        let mut cache = SymbolTickCache::default();
+        cache.merge(1, 2, vec![tick; MAXIMUM_CACHED_TICKS_PER_SYMBOL + 1]);
+        assert_eq!(cache.ticks.len(), MAXIMUM_CACHED_TICKS_PER_SYMBOL);
+        assert!(!cache.covers(1, 2));
+        assert!(cache.covers(2, 2));
+        assert!(!cache.covers(2, 1));
     }
 
     #[test]

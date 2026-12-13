@@ -498,6 +498,29 @@ mod tests {
         }
     }
 
+    fn sample_search_results() -> Vec<CachedSymbol> {
+        vec![
+            CachedSymbol {
+                is_front_month_alias: true,
+                symbol: "NQ".to_string(),
+                exchange: "CME".to_string(),
+                name: Some("Front Month".to_string()),
+                product_code: Some("NQ".to_string()),
+                instrument_type: Some("Future".to_string()),
+                expiration_date: None,
+            },
+            CachedSymbol {
+                is_front_month_alias: false,
+                symbol: "NQZ6".to_string(),
+                exchange: "CME".to_string(),
+                name: Some("E-mini NASDAQ-100 Dec 2026".to_string()),
+                product_code: Some("NQ".to_string()),
+                instrument_type: Some("Future".to_string()),
+                expiration_date: Some("20261218".to_string()),
+            },
+        ]
+    }
+
     #[test]
     fn catalog_cache_roundtrips_products_searches_and_instruments_with_ttl() {
         let dir = std::env::temp_dir().join(format!(
@@ -520,31 +543,7 @@ mod tests {
             }],
             now,
         );
-        cache.store_search(
-            "nqz6",
-            None,
-            vec![
-                CachedSymbol {
-                    is_front_month_alias: true,
-                    symbol: "NQ".to_string(),
-                    exchange: "CME".to_string(),
-                    name: Some("Front Month".to_string()),
-                    product_code: Some("NQ".to_string()),
-                    instrument_type: Some("Future".to_string()),
-                    expiration_date: None,
-                },
-                CachedSymbol {
-                    is_front_month_alias: false,
-                    symbol: "NQZ6".to_string(),
-                    exchange: "CME".to_string(),
-                    name: Some("E-mini NASDAQ-100 Dec 2026".to_string()),
-                    product_code: Some("NQ".to_string()),
-                    instrument_type: Some("Future".to_string()),
-                    expiration_date: Some("20261218".to_string()),
-                },
-            ],
-            now,
-        );
+        cache.store_search("nqz6", None, sample_search_results(), now);
         // Before resolved metadata is stored, search is NOT served as selectable.
         assert!(cache.fresh_selectable_search("NQZ6", None, now).is_none());
 
@@ -599,15 +598,17 @@ mod tests {
         assert_eq!(gold[1].product_code, "MGC");
 
         // Exact product codes must not be intercepted by description search.
-        assert!(
+        assert_eq!(
             cache
                 .search_products_by_description("MNQ", None, 10, now)
-                .is_empty()
+                .len(),
+            0
         );
-        assert!(
+        assert_eq!(
             cache
                 .search_products_by_description("MGC", None, 10, now)
-                .is_empty()
+                .len(),
+            0
         );
     }
 

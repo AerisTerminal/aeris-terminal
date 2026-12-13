@@ -125,23 +125,11 @@ fn note(content: impl IntoElement, theme: &AerisTheme) -> AnyElement {
         .into_any_element()
 }
 
-fn library(ui: Ui<'_>) -> Div {
+fn saved_scan_list(ui: Ui<'_>) -> AnyElement {
     let theme = ui.theme;
     let colors = theme.colors;
     let scans = ui.scans;
-    let new_terminal = ui.terminal.clone();
-    let new = Button::new("scan_new", theme)
-        .variant(ButtonVariant::Ghost)
-        .button_size(ButtonSize::Sm)
-        .icon(header_icon(HugeIcon::Add))
-        .aria_label(tr!(panels::SCAN_NEW))
-        .tooltip(TooltipSpec::new(tr!(panels::SCAN_NEW), theme).show_delay(TOOLTIP_OPEN_DELAY))
-        .on_click(move |_, window, cx| {
-            new_terminal.update(cx, |terminal, terminal_cx| {
-                terminal.new_market_scan(window, terminal_cx);
-            });
-        });
-    let list = if scans.saved().is_empty() {
+    if scans.saved().is_empty() {
         div()
             .px_3()
             .text_xs()
@@ -173,7 +161,25 @@ fn library(ui: Ui<'_>) -> Div {
         TabList::sidebar("saved_scans", tr!(panels::SCAN_LIBRARY_TITLE))
             .children(entries)
             .into_any_element()
-    };
+    }
+}
+fn library(ui: Ui<'_>) -> Div {
+    let theme = ui.theme;
+    let colors = theme.colors;
+    let scans = ui.scans;
+    let new_terminal = ui.terminal.clone();
+    let new = Button::new("scan_new", theme)
+        .variant(ButtonVariant::Ghost)
+        .button_size(ButtonSize::Sm)
+        .icon(header_icon(HugeIcon::Add))
+        .aria_label(tr!(panels::SCAN_NEW))
+        .tooltip(TooltipSpec::new(tr!(panels::SCAN_NEW), theme).show_delay(TOOLTIP_OPEN_DELAY))
+        .on_click(move |_, window, cx| {
+            new_terminal.update(cx, |terminal, terminal_cx| {
+                terminal.new_market_scan(window, terminal_cx);
+            });
+        });
+    let list = saved_scan_list(ui);
     let count = div()
         .text_xs()
         .text_color(gpui_color(colors.text_tertiary))
@@ -364,10 +370,9 @@ fn builder(ui: Ui<'_>) -> Div {
 }
 
 /// The name, the scan settings and the run, save and library actions.
-fn builder_header(ui: Ui<'_>) -> Div {
-    let theme = ui.theme;
+fn timeframe_menu(ui: Ui<'_>) -> MenuAnchor {
     let draft = ui.scans.draft();
-    let timeframe = choice_menu(
+    choice_menu(
         ui,
         ("scan_timeframe", ScanMenu::Timeframe),
         (
@@ -383,7 +388,12 @@ fn builder_header(ui: Ui<'_>) -> Div {
             draft.timeframe = timeframe;
             true
         },
-    );
+    )
+}
+fn builder_header(ui: Ui<'_>) -> Div {
+    let theme = ui.theme;
+    let draft = ui.scans.draft();
+    let timeframe = timeframe_menu(ui);
     let match_mode = choice_menu(
         ui,
         ("scan_match_mode", ScanMenu::MatchMode),
@@ -565,6 +575,45 @@ const fn side_index(side: ScanSide) -> usize {
 
 /// The menu choosing what one side of a condition reads, then the study line it reads and
 /// that kind's inputs.
+fn operand_part(
+    ui: Ui<'_>,
+    condition: usize,
+    side: ScanSide,
+    operand: &OperandDraft,
+    part: OperandPart,
+) -> Div {
+    let colors = ui.theme.colors;
+    let parameters = match operand.kind {
+        OperandKind::Study(study) => study.descriptor().parameters,
+        _ => &[],
+    };
+    let label = |text: &'static str| {
+        div()
+            .text_xs()
+            .text_color(gpui_color(colors.text_tertiary))
+            .child(text)
+    };
+    let field = ScanField::Operand {
+        condition,
+        side,
+        part,
+    };
+    let (name, width) = match part {
+        OperandPart::Value => (None, NUMBER_WIDTH),
+        OperandPart::Parameter(index) => (
+            parameters
+                .get(index)
+                .map(|parameter| parameter_label(parameter.name)),
+            PART_WIDTH,
+        ),
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(name.map(label))
+        .children(field_input(ui, field, width))
+}
 fn operand_controls(ui: Ui<'_>, condition: usize, side: ScanSide, operand: &OperandDraft) -> Div {
     let colors = ui.theme.colors;
     let id = format!("scan_operand_{condition}_{}", side_index(side));
@@ -578,28 +627,11 @@ fn operand_controls(ui: Ui<'_>, condition: usize, side: ScanSide, operand: &Oper
             .text_color(gpui_color(colors.text_tertiary))
             .child(text)
     };
-    let parts = operand.kind.parts().into_iter().map(|part| {
-        let field = ScanField::Operand {
-            condition,
-            side,
-            part,
-        };
-        let (name, width) = match part {
-            OperandPart::Value => (None, NUMBER_WIDTH),
-            OperandPart::Parameter(index) => (
-                parameters
-                    .get(index)
-                    .map(|parameter| parameter_label(parameter.name)),
-                PART_WIDTH,
-            ),
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .children(name.map(label))
-            .children(field_input(ui, field, width))
-    });
+    let parts = operand
+        .kind
+        .parts()
+        .into_iter()
+        .map(|part| operand_part(ui, condition, side, operand, part));
     let switches = parameters
         .iter()
         .enumerate()

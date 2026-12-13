@@ -123,7 +123,7 @@ impl TpoSettings {
 
     /// Whether every bounded value is inside its accepted range.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub fn is_valid(self) -> bool {
         Self::PERIOD_MINUTES.contains(&self.period_minutes)
             && Self::VALUE_AREA_PERCENTS.contains(&self.value_area_percent)
             && Self::INITIAL_BALANCE_PERIODS.contains(&self.initial_balance_periods)
@@ -163,7 +163,7 @@ impl SessionVolumeProfileSettings {
 
     /// Whether every bounded value is inside its accepted range.
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub fn is_valid(self) -> bool {
         Self::SESSIONS_PER_PROFILE.contains(&self.sessions_per_profile)
             && Self::ROW_COUNTS.contains(&self.row_count)
             && Self::VALUE_AREA_PERCENTS.contains(&self.value_area_percent)
@@ -209,14 +209,14 @@ impl SessionProfileSettings {
     }
 
     #[must_use]
-    pub const fn kind(&self) -> SessionProfileKind {
+    pub const fn kind(self) -> SessionProfileKind {
         match self {
             Self::Volume(_) => SessionProfileKind::Volume,
         }
     }
 
     #[must_use]
-    pub fn is_valid(&self) -> bool {
+    pub fn is_valid(self) -> bool {
         match self {
             Self::Volume(settings) => settings.is_valid(),
         }

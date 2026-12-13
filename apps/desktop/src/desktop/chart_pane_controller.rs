@@ -458,70 +458,97 @@ mod tests {
     fn fixed_switch_publication_permutations_obey_the_selection_fence() {
         // A replacement commit, old/new data and old/new lifecycle can arrive
         // in any order after dispatch. Only committed data can install a chart.
-        for commit_at in 0..5 {
-            for old_data_at in 0..5 {
-                for new_data_at in 0..5 {
-                    if commit_at == old_data_at
-                        || commit_at == new_data_at
-                        || old_data_at == new_data_at
-                    {
-                        continue;
-                    }
-                    for old_state_at in 0..5 {
-                        if [commit_at, old_data_at, new_data_at].contains(&old_state_at) {
-                            continue;
-                        }
-                        let new_state_at = (0..5)
-                            .find(|at| {
-                                ![commit_at, old_data_at, new_data_at, old_state_at].contains(at)
-                            })
-                            .expect("fifth event");
-                        let order = [
-                            commit_at,
-                            old_data_at,
-                            new_data_at,
-                            old_state_at,
-                            new_state_at,
-                        ];
-                        let mut pane = ChartPaneController::default();
-                        pane.chart_installed();
-                        pane.request(2);
-                        let mut replacement_installed = false;
-                        for step in 0..5 {
-                            if step == commit_at {
-                                assert!(pane.accept(2), "order {order:?}");
-                            } else if step == old_data_at {
-                                assert_eq!(
-                                    pane.accept_publication(1),
-                                    step < commit_at,
-                                    "order {order:?}"
-                                );
-                            } else if step == new_data_at {
-                                if pane.accept_publication(2) {
-                                    pane.chart_installed();
-                                    replacement_installed = true;
-                                }
-                            } else if step == old_state_at {
-                                assert!(!pane.accept_series_state(1), "order {order:?}");
-                            } else {
-                                assert_eq!(
-                                    pane.accept_series_state(2),
-                                    step > commit_at,
-                                    "order {order:?}"
-                                );
-                            }
-                            assert_eq!(
-                                pane.chart_needs_replacement(),
-                                step >= commit_at && !replacement_installed,
-                                "order {order:?}, step {step}"
-                            );
-                        }
-                        assert!(!pane.accept_publication(1), "order {order:?}");
-                        assert!(pane.accept_publication(2), "order {order:?}");
-                    }
-                }
-            }
+        let mut count = 0;
+        visit_event_orders(&mut [0, 1, 2, 3, 4], 0, &mut |order| {
+            check_event_order(order);
+            count += 1;
+        });
+        assert_eq!(count, 120);
+    }
+
+    fn visit_event_orders(
+        order: &mut [usize; 5],
+        start: usize,
+        visit: &mut impl FnMut([usize; 5]),
+    ) {
+        if start == order.len() {
+            visit(*order);
+            return;
         }
+        for index in start..order.len() {
+            order.swap(start, index);
+            visit_event_orders(order, start + 1, visit);
+            order.swap(start, index);
+        }
+    }
+
+    fn check_event_order(order: [usize; 5]) {
+        let [commit_at, old_data_at, new_data_at, old_state_at, _] = order;
+        let mut pane = ChartPaneController::default();
+        pane.chart_installed();
+        pane.request(2);
+        let mut replacement_installed = false;
+        for step in 0..5 {
+            if step == commit_at {
+                assert!(pane.accept(2), "order {order:?}");
+            } else if step == old_data_at {
+                assert_eq!(
+                    pane.accept_publication(1),
+                    step < commit_at,
+                    "order {order:?}"
+                );
+            } else if step == new_data_at {
+                if pane.accept_publication(2) {
+                    pane.chart_installed();
+                    replacement_installed = true;
+                }
+            } else if step == old_state_at {
+                assert!(!pane.accept_series_state(1), "order {order:?}");
+            } else {
+                assert_eq!(
+                    pane.accept_series_state(2),
+                    step > commit_at,
+                    "order {order:?}"
+                );
+            }
+            assert_eq!(
+                pane.chart_needs_replacement(),
+                step >= commit_at && !replacement_installed,
+                "order {order:?}, step {step}"
+            );
+        }
+        assert!(!pane.accept_publication(1), "order {order:?}");
+        assert!(pane.accept_publication(2), "order {order:?}");
+    }
+
+    fn resolve_request(
+        pane: &mut ChartPaneController,
+        pending: &mut Option<u64>,
+        next: u64,
+        random: u64,
+        seed: u64,
+        step: usize,
+    ) -> Option<u64> {
+        let generation = if random & 8 == 0 {
+            pending.unwrap_or(next)
+        } else {
+            next
+        };
+        let commit = random % 8 == 1;
+        let accepted = if commit {
+            pane.accept(generation)
+        } else {
+            pane.reject(generation)
+        };
+        assert_eq!(
+            accepted,
+            *pending == Some(generation),
+            "seed {seed}, step {step}"
+        );
+        if accepted {
+            *pending = None;
+        }
+        (accepted && commit).then_some(generation)
     }
 
     #[test]
@@ -541,35 +568,11 @@ mod tests {
                         pending = Some(next);
                         next += 1;
                     }
-                    1 => {
-                        let generation = if random & 8 == 0 {
-                            pending.unwrap_or(next)
-                        } else {
-                            next
-                        };
-                        assert_eq!(
-                            pane.accept(generation),
-                            pending == Some(generation),
-                            "seed {seed}, step {step}"
-                        );
-                        if pending == Some(generation) {
+                    1 | 2 => {
+                        if let Some(generation) =
+                            resolve_request(&mut pane, &mut pending, next, random, seed, step)
+                        {
                             committed = generation;
-                            pending = None;
-                        }
-                    }
-                    2 => {
-                        let generation = if random & 8 == 0 {
-                            pending.unwrap_or(next)
-                        } else {
-                            next
-                        };
-                        assert_eq!(
-                            pane.reject(generation),
-                            pending == Some(generation),
-                            "seed {seed}, step {step}"
-                        );
-                        if pending == Some(generation) {
-                            pending = None;
                         }
                     }
                     3..=5 => {
@@ -607,13 +610,8 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    pane.pending_selection(),
-                    pending,
-                    "seed {seed}, step {step}"
-                );
-                assert_eq!(
-                    pane.chart_needs_replacement(),
-                    displayed != committed,
+                    (pane.pending_selection(), pane.chart_needs_replacement()),
+                    (pending, displayed != committed),
                     "seed {seed}, step {step}"
                 );
             }

@@ -113,7 +113,7 @@ impl TradingCore {
 
     /// Bracket phases: a pending bracket holds an open entry and inactive legs; an active
     /// bracket follows a filled entry with working legs until one of them fills.
-    fn classify_recovered_bracket(&self, group: &OrderGroup) -> Result<(), GroupViolation> {
+    fn recovered_entry(&self, group: &OrderGroup) -> Result<&Order, GroupViolation> {
         let entry_id = group
             .entry
             .as_ref()
@@ -128,6 +128,10 @@ impl TradingCore {
             .ok_or_else(|| {
                 GroupViolation::Broken("the bracket entry order is missing".to_string())
             })?;
+        Ok(entry)
+    }
+    fn classify_recovered_bracket(&self, group: &OrderGroup) -> Result<(), GroupViolation> {
+        let entry = self.recovered_entry(group)?;
         let mut legs = Vec::with_capacity(group.legs.len());
         for leg in &group.legs {
             legs.push(self.recovered_member(group, leg, "leg")?);

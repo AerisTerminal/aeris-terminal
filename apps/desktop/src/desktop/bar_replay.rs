@@ -482,13 +482,20 @@ fn replay_menu(
     menu: BarReplayMenu,
     open: Option<BarReplayMenu>,
     label: String,
-    tooltip: &'static str,
     panel: impl FnOnce() -> MenuPanel,
     theme: &AerisTheme,
 ) -> MenuAnchor {
-    let (anchor_id, trigger_id) = match menu {
-        BarReplayMenu::Speed => ("bar_replay_speed_anchor", "bar_replay_speed"),
-        BarReplayMenu::Step => ("bar_replay_step_anchor", "bar_replay_step"),
+    let (anchor_id, trigger_id, tooltip) = match menu {
+        BarReplayMenu::Speed => (
+            "bar_replay_speed_anchor",
+            "bar_replay_speed",
+            tr!(panels::REPLAY_SPEED),
+        ),
+        BarReplayMenu::Step => (
+            "bar_replay_step_anchor",
+            "bar_replay_step",
+            tr!(panels::REPLAY_STEP),
+        ),
     };
     let is_open = open == Some(menu);
     let toggle = surface.clone();
@@ -584,7 +591,6 @@ fn speed_menu(
         BarReplayMenu::Speed,
         open,
         speed_label(speed),
-        tr!(panels::REPLAY_SPEED),
         move || {
             replay_menu_panel("bar_replay_speed_menu", theme).children(
                 REPLAY_SPEEDS
@@ -618,7 +624,6 @@ fn step_menu(
         BarReplayMenu::Step,
         open,
         step_label(step),
-        tr!(panels::REPLAY_STEP),
         move || {
             let choices = std::iter::once(ChartReplayStep::Bar).chain(
                 REPLAY_INTERVALS

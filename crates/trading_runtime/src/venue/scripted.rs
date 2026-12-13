@@ -93,9 +93,7 @@ fn simulated_and_broker_acceptance_have_durable_initial_lifecycle_fields() {
         assert!(order.accepted_unix_nanos > order.submitted_unix_nanos);
         assert_eq!(order.updated_unix_nanos, order.accepted_unix_nanos);
     }
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = TradingService::start(config(&directory)).expect("restart");
     let orders = restarted.snapshot().expect("restored orders").orders;
     for expected in [simulated, broker] {
@@ -104,9 +102,7 @@ fn simulated_and_broker_acceptance_have_durable_initial_lifecycle_fields() {
             Some(&expected)
         );
     }
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 fn request(id: &str) -> PlaceOrder {
@@ -193,14 +189,10 @@ fn assert_broker_lifecycle(
 
 fn assert_broker_orders_survive_restart(directory: &TestDirectory, service: &TradingService) {
     let before = service.snapshot().expect("before restart").orders;
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = TradingService::start(config(directory)).expect("restart");
     assert_eq!(restarted.snapshot().expect("restored").orders, before);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 /// A buy deal at 90.00; the fixture contract is worth 50.00 per point.
@@ -267,9 +259,7 @@ fn full_outbound_queue_rejects_synchronously_without_pending_order() {
         service.snapshot().expect("snapshot").orders.len(),
         OUTBOUND_CAPACITY
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let database = rusqlite::Connection::open(&config(&directory).database_path).expect("database");
     let count: i64 = database
         .query_row(
@@ -360,9 +350,7 @@ fn pending_broker_modify_preserves_revision_and_time_after_restart() {
         .expect("modify request");
     assert_eq!(pending.status, OrderStatus::PendingModify);
     assert!(pending.revision > placed.revision);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = TradingService::start(config(&directory)).expect("restart");
     assert!(
         restarted
@@ -371,14 +359,12 @@ fn pending_broker_modify_preserves_revision_and_time_after_restart() {
             .orders
             .contains(&pending)
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
 fn stale_broker_commands_do_not_reserve_venue_requests_or_mutate_facts() {
-    use crate::{OrderCommandError, RevisionedCancelOrder, RevisionedModifyOrder};
+    use crate::{OrderCommandError, RevisionedCancelOrder};
     let (directory, service, receiver) = setup("broker-stale");
     let placed = service
         .place_order_caller_priced(limit_request("broker-stale", 9_000))
@@ -401,6 +387,44 @@ fn stale_broker_commands_do_not_reserve_venue_requests_or_mutate_facts() {
         .into_iter()
         .find(|order| order.id == placed.id)
         .expect("current");
+    assert_stale_commands(&service, &placed, &current);
+    assert!(receiver.try_recv().is_err(), "no stale venue request");
+    let pending = service
+        .cancel_order_checked(RevisionedCancelOrder {
+            client_order_id: placed.client_order_id.clone(),
+            expected_revision: Some(current.revision),
+        })
+        .expect("matching revision");
+    assert_eq!(pending.revision, current.revision + 1);
+    assert!(matches!(
+        receiver.recv().expect("cancel"),
+        VenueRequest::Cancel { .. }
+    ));
+    service.shutdown_for_test("shutdown");
+    let restarted = TradingService::start(config(&directory)).expect("restart");
+    assert!(
+        restarted
+            .snapshot()
+            .expect("restored")
+            .orders
+            .contains(&pending)
+    );
+    assert_eq!(
+        restarted
+            .cancel_order_checked(RevisionedCancelOrder {
+                client_order_id: placed.client_order_id.clone(),
+                expected_revision: Some(placed.revision),
+            })
+            .expect_err("stale after restart"),
+        OrderCommandError::StaleRevision {
+            current: Box::new(pending)
+        }
+    );
+    restarted.shutdown_for_test("shutdown");
+}
+
+fn assert_stale_commands(service: &TradingService, placed: &Order, current: &Order) {
+    use crate::{OrderCommandError, RevisionedCancelOrder, RevisionedModifyOrder};
     let before = service.snapshot().expect("before");
     assert_eq!(
         service
@@ -432,43 +456,6 @@ fn stale_broker_commands_do_not_reserve_venue_requests_or_mutate_facts() {
         }
     );
     assert_eq!(service.snapshot().expect("unchanged"), before);
-    assert!(receiver.try_recv().is_err(), "no stale venue request");
-    let pending = service
-        .cancel_order_checked(RevisionedCancelOrder {
-            client_order_id: placed.client_order_id.clone(),
-            expected_revision: Some(current.revision),
-        })
-        .expect("matching revision");
-    assert_eq!(pending.revision, current.revision + 1);
-    assert!(matches!(
-        receiver.recv().expect("cancel"),
-        VenueRequest::Cancel { .. }
-    ));
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
-    let restarted = TradingService::start(config(&directory)).expect("restart");
-    assert!(
-        restarted
-            .snapshot()
-            .expect("restored")
-            .orders
-            .contains(&pending)
-    );
-    assert_eq!(
-        restarted
-            .cancel_order_checked(RevisionedCancelOrder {
-                client_order_id: placed.client_order_id.clone(),
-                expected_revision: Some(placed.revision),
-            })
-            .expect_err("stale after restart"),
-        OrderCommandError::StaleRevision {
-            current: Box::new(pending)
-        }
-    );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
 }
 
 #[test]
@@ -524,9 +511,7 @@ fn retired_generations_are_fenced_and_the_generation_survives_a_restart() {
         order_status(&service, &order.client_order_id),
         OrderStatus::Working
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 
     let restarted = start_service(&directory);
     let (generation, receiver) = restarted
@@ -543,9 +528,7 @@ fn retired_generations_are_fenced_and_the_generation_survives_a_restart() {
     restarted
         .cancel_order(order.client_order_id.clone())
         .expect("cancel after restart");
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -624,22 +607,7 @@ fn pending_requests_survive_acceptance_and_replacements_apply_the_brokers_prices
     assert_eq!(order_status(&service, &id), OrderStatus::Working);
     assert_broker_lifecycle(&service, &pending, 2, false);
 
-    let change = ModifyOrder {
-        client_order_id: id.clone(),
-        time_in_force: TimeInForce::GoodTillCancelled,
-        limit_price: Some(point(9_025, 2)),
-        stop_price: None,
-        modified_unix_nanos: 3_000,
-        provenance: crate::tests::provenance(99, 3_000),
-    };
-    let pending_modify = service.modify_order_caller_priced(change).expect("modify");
-    assert_eq!(pending_modify.status, OrderStatus::PendingModify);
-    assert_eq!(pending_modify.revision, 3);
-    assert!(pending_modify.updated_unix_nanos >= pending.accepted_unix_nanos);
-    let VenueRequest::Amend(amendment) = receiver.recv().expect("modify") else {
-        panic!("an amend request");
-    };
-    assert_eq!(amendment.broker_order_id, "501");
+    let pending_modify = request_broker_amendment(&service, &receiver, &pending);
     // A repeated acceptance does not hide the unanswered modify.
     push(report(&pending, "501", 0), BrokerOrderState::Accepted);
     assert_eq!(order_status(&service, &id), OrderStatus::PendingModify);
@@ -657,14 +625,7 @@ fn pending_requests_survive_acceptance_and_replacements_apply_the_brokers_prices
     assert_eq!(order.limit_price, Some(point(9_025, 2)));
     assert_broker_lifecycle(&service, &pending, 4, false);
 
-    let pending_cancel = service.cancel_order(id.clone()).expect("cancel");
-    assert_eq!(pending_cancel.status, OrderStatus::PendingCancel);
-    assert!(pending_cancel.revision > order.revision);
-    assert!(pending_cancel.updated_unix_nanos >= pending_modify.updated_unix_nanos);
-    assert!(matches!(
-        receiver.recv().expect("cancel"),
-        VenueRequest::Cancel { .. }
-    ));
+    assert_pending_cancel(&service, &receiver, &order, &pending_modify);
     push(report(&order, "501", 0), BrokerOrderState::CancelRejected);
     assert_eq!(order_status(&service, &id), OrderStatus::Working);
     assert_broker_lifecycle(&service, &pending, 6, false);
@@ -680,6 +641,47 @@ fn pending_requests_survive_acceptance_and_replacements_apply_the_brokers_prices
     );
 }
 
+fn assert_pending_cancel(
+    service: &TradingService,
+    receiver: &aeris_trading::venue_outbox::VenueRequestReceiver,
+    order: &Order,
+    pending_modify: &Order,
+) {
+    let pending_cancel = service
+        .cancel_order(order.client_order_id.clone())
+        .expect("cancel");
+    assert_eq!(pending_cancel.status, OrderStatus::PendingCancel);
+    assert!(pending_cancel.revision > order.revision);
+    assert!(pending_cancel.updated_unix_nanos >= pending_modify.updated_unix_nanos);
+    assert!(matches!(
+        receiver.recv().expect("cancel"),
+        VenueRequest::Cancel { .. }
+    ));
+}
+
+fn request_broker_amendment(
+    service: &TradingService,
+    receiver: &aeris_trading::venue_outbox::VenueRequestReceiver,
+    pending: &Order,
+) -> Order {
+    let change = ModifyOrder {
+        client_order_id: pending.client_order_id.clone(),
+        time_in_force: TimeInForce::GoodTillCancelled,
+        limit_price: Some(point(9_025, 2)),
+        stop_price: None,
+        modified_unix_nanos: 3_000,
+        provenance: crate::tests::provenance(99, 3_000),
+    };
+    let pending_modify = service.modify_order_caller_priced(change).expect("modify");
+    assert_eq!(pending_modify.status, OrderStatus::PendingModify);
+    assert_eq!(pending_modify.revision, 3);
+    assert!(pending_modify.updated_unix_nanos >= pending.accepted_unix_nanos);
+    let VenueRequest::Amend(amendment) = receiver.recv().expect("modify") else {
+        panic!("an amend request");
+    };
+    assert_eq!(amendment.broker_order_id, "501");
+    pending_modify
+}
 #[test]
 fn stalled_inbox_abandons_generation_and_stop_wakes_blocked_reader() {
     let (commands, _receiver) = mpsc::sync_channel(2);
@@ -812,21 +814,7 @@ fn a_broker_cancel_keeps_its_reason_and_a_requested_cancel_is_marked() {
             },
         ))
         .expect("cancelled");
-    let snapshot = service.snapshot().expect("snapshot");
-    let event = snapshot
-        .order_events
-        .iter()
-        .find(|event| event.order_id == ended.id)
-        .expect("newest event");
-    assert_eq!(event.kind, aeris_trading::OrderEventKind::Cancelled);
-    assert_eq!(event.reason, None, "the broker decided this cancel");
-    let detail = event.detail.as_deref().expect("detail");
-    assert!(detail.starts_with("cancelled by the risk system"));
-    assert!(
-        detail.len() <= aeris_trading::MAXIMUM_TRADING_FIELD_BYTES
-            && explanation.starts_with(detail),
-        "an over-long explanation is cut on a character boundary"
-    );
+    assert_broker_cancel_detail(&service, &ended, &explanation);
 
     let asked = service
         .place_order_caller_priced(limit_request("user-ended", 9_000))
@@ -863,6 +851,24 @@ fn a_broker_cancel_keeps_its_reason_and_a_requested_cancel_is_marked() {
     assert_eq!(
         order_status(&service, &asked.client_order_id),
         OrderStatus::Cancelled
+    );
+}
+
+fn assert_broker_cancel_detail(service: &TradingService, ended: &Order, explanation: &str) {
+    let snapshot = service.snapshot().expect("snapshot");
+    let event = snapshot
+        .order_events
+        .iter()
+        .find(|event| event.order_id == ended.id)
+        .expect("newest event");
+    assert_eq!(event.kind, aeris_trading::OrderEventKind::Cancelled);
+    assert_eq!(event.reason, None, "the broker decided this cancel");
+    let detail = event.detail.as_deref().expect("detail");
+    assert!(detail.starts_with("cancelled by the risk system"));
+    assert!(
+        detail.len() <= aeris_trading::MAXIMUM_TRADING_FIELD_BYTES
+            && explanation.starts_with(detail),
+        "an over-long explanation is cut on a character boundary"
     );
 }
 
@@ -944,16 +950,14 @@ fn each_broker_closing_deal_is_one_round_trip_as_it_fills_and_survives_a_restart
             .push(venue(1, VenueUpdate::Fill(fill(deal, "801", quantity))))
             .expect("entry");
     }
-    let closing_deal = |deal, quantity, price, executed_unix_nanos| BrokerFill {
-        executed_unix_nanos,
-        ..sell(deal, "802", quantity, price)
+    let close = |deal, quantity, price, executed_unix_nanos| {
+        let fill = BrokerFill {
+            executed_unix_nanos,
+            ..sell(deal, "802", quantity, price)
+        };
+        inbox.push(venue(1, VenueUpdate::Fill(fill)))
     };
-    inbox
-        .push(venue(
-            1,
-            VenueUpdate::Fill(closing_deal("d3", 1, 9_500, 3_000)),
-        ))
-        .expect("partial closing deal");
+    close("d3", 1, 9_500, 3_000).expect("partial closing deal");
     let row = |trip: &crate::TradeRoundTrip| {
         assert!(trip.closed);
         assert_eq!(trip.side, OrderSide::Buy);
@@ -980,12 +984,7 @@ fn each_broker_closing_deal_is_one_round_trip_as_it_fills_and_survives_a_restart
     );
     assert_eq!(trips.iter().filter(|trip| !trip.closed).count(), 1);
 
-    inbox
-        .push(venue(
-            1,
-            VenueUpdate::Fill(closing_deal("d4", 2, 9_600, 4_000)),
-        ))
-        .expect("final closing deal");
+    close("d4", 2, 9_600, 4_000).expect("final closing deal");
     let expected = |trips: &[crate::TradeRoundTrip]| {
         assert_eq!(
             trips.iter().map(row).collect::<Vec<_>>(),
@@ -1001,6 +1000,14 @@ fn each_broker_closing_deal_is_one_round_trip_as_it_fills_and_survives_a_restart
     };
     let snapshot = service.snapshot().expect("snapshot");
     expected(&snapshot.round_trips);
+    assert_realized_broker_profit(&snapshot);
+
+    drop(service);
+    let restarted = start_service(&directory);
+    expected(&restarted.snapshot().expect("snapshot").round_trips);
+}
+
+fn assert_realized_broker_profit(snapshot: &crate::TradingSnapshot) {
     assert_eq!(
         snapshot
             .account_pnl
@@ -1010,10 +1017,6 @@ fn each_broker_closing_deal_is_one_round_trip_as_it_fills_and_survives_a_restart
         Some(point(85_000, 2)),
         "every recorded closing deal counts toward the realized P&L"
     );
-
-    drop(service);
-    let restarted = start_service(&directory);
-    expected(&restarted.snapshot().expect("snapshot").round_trips);
 }
 
 #[test]
@@ -1026,35 +1029,7 @@ fn reconcile_settles_every_open_order_and_rebases_positions_the_venue_disagrees_
         .expect("position");
     assert_eq!(broker_position(&service), None);
 
-    let lost = service
-        .place_order_caller_priced(request("never-received"))
-        .expect("lost");
-    let gone = service
-        .place_order_caller_priced(limit_request("filled-offline", 9_000))
-        .expect("gone");
-    let kept = service
-        .place_order_caller_priced(limit_request("still-open", 8_900))
-        .expect("kept");
-    for order in [&gone, &kept] {
-        let broker_id = if order.id == gone.id { "901" } else { "902" };
-        inbox
-            .push(venue(
-                1,
-                order_update(report(order, broker_id, 0), BrokerOrderState::Accepted),
-            ))
-            .expect("accepted");
-    }
-    let change = ModifyOrder {
-        client_order_id: kept.client_order_id.clone(),
-        time_in_force: TimeInForce::GoodTillCancelled,
-        limit_price: Some(point(8_950, 2)),
-        stop_price: None,
-        modified_unix_nanos: 3_000,
-        provenance: crate::tests::provenance(9, 3_000),
-    };
-    service
-        .modify_order_caller_priced(change)
-        .expect("modify sent");
+    let (lost, gone, kept) = prepare_reconcile_orders(&service);
     while receiver.try_recv().is_ok() {}
 
     // After a reconnect the broker holds only the kept order, at the price it accepted,
@@ -1112,9 +1087,41 @@ fn reconcile_settles_every_open_order_and_rebases_positions_the_venue_disagrees_
     assert_broker_orders_survive_restart(&directory, &service);
     let restarted = start_service(&directory);
     assert_eq!(restarted.snapshot().expect("restored").positions, positions);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
+}
+
+fn prepare_reconcile_orders(service: &TradingService) -> (Order, Order, Order) {
+    let inbox = service.broker_venue_inbox();
+    let lost = service
+        .place_order_caller_priced(request("never-received"))
+        .expect("lost");
+    let gone = service
+        .place_order_caller_priced(limit_request("filled-offline", 9_000))
+        .expect("gone");
+    let kept = service
+        .place_order_caller_priced(limit_request("still-open", 8_900))
+        .expect("kept");
+    for order in [&gone, &kept] {
+        let broker_id = if order.id == gone.id { "901" } else { "902" };
+        inbox
+            .push(venue(
+                1,
+                order_update(report(order, broker_id, 0), BrokerOrderState::Accepted),
+            ))
+            .expect("accepted");
+    }
+    let change = ModifyOrder {
+        client_order_id: kept.client_order_id.clone(),
+        time_in_force: TimeInForce::GoodTillCancelled,
+        limit_price: Some(point(8_950, 2)),
+        stop_price: None,
+        modified_unix_nanos: 3_000,
+        provenance: crate::tests::provenance(9, 3_000),
+    };
+    service
+        .modify_order_caller_priced(change)
+        .expect("modify sent");
+    (lost, gone, kept)
 }
 
 #[test]
@@ -1141,6 +1148,35 @@ fn a_broker_flatten_exits_every_ledger_position_and_waits_for_the_fills() {
             }),
         ))
         .expect("short position");
+    assert_flatten_requests(&service, &receiver, &second_instrument.instrument_id);
+
+    // The venue's exit fills flatten the ledger.
+    inbox
+        .push(venue(1, VenueUpdate::Fill(sell("d3", "803", 2, 9_000))))
+        .expect("long exit");
+    inbox
+        .push(venue(
+            1,
+            VenueUpdate::Fill(BrokerFill {
+                instrument_id: second_instrument.instrument_id,
+                ..fill("d4", "804", 1)
+            }),
+        ))
+        .expect("short exit");
+    let positions = service.snapshot().expect("snapshot").positions;
+    assert!(
+        positions
+            .iter()
+            .filter(|position| position.account_id == broker().id)
+            .all(|position| position.net_quantity.units() == 0)
+    );
+}
+
+fn assert_flatten_requests(
+    service: &TradingService,
+    receiver: &aeris_trading::venue_outbox::VenueRequestReceiver,
+    second: &crate::InstrumentId,
+) {
     let exit = |instrument_id: &crate::InstrumentId, net| PendingExit {
         account_id: broker().id,
         instrument_id: instrument_id.clone(),
@@ -1160,7 +1196,7 @@ fn a_broker_flatten_exits_every_ledger_position_and_waits_for_the_fills() {
         VenueRequest::ExitPosition { instrument_id, .. } if instrument_id == instrument().instrument_id
     ));
     assert_eq!(
-        broker_position(&service).map(|position| position.net_quantity),
+        broker_position(service).map(|position| position.net_quantity),
         Some(point(2, 0)),
         "the position stays until the venue reports the exit's fills"
     );
@@ -1173,10 +1209,7 @@ fn a_broker_flatten_exits_every_ledger_position_and_waits_for_the_fills() {
         .expect("account-wide broker flatten");
     assert_eq!(
         all.pending_exits,
-        [
-            exit(&second_instrument.instrument_id, -1),
-            exit(&instrument().instrument_id, 2)
-        ]
+        [exit(second, -1), exit(&instrument().instrument_id, 2)]
     );
     assert_eq!(all.incomplete, None);
     // A whole-account flatten first cancels every order the venue holds, bracket exits
@@ -1189,34 +1222,7 @@ fn a_broker_flatten_exits_every_ledger_position_and_waits_for_the_fills() {
     while let Ok(VenueRequest::ExitPosition { instrument_id, .. }) = receiver.try_recv() {
         exited.push(instrument_id);
     }
-    assert_eq!(
-        exited,
-        [
-            second_instrument.instrument_id.clone(),
-            instrument().instrument_id
-        ]
-    );
-
-    // The venue's exit fills flatten the ledger.
-    inbox
-        .push(venue(1, VenueUpdate::Fill(sell("d3", "803", 2, 9_000))))
-        .expect("long exit");
-    inbox
-        .push(venue(
-            1,
-            VenueUpdate::Fill(BrokerFill {
-                instrument_id: second_instrument.instrument_id.clone(),
-                ..fill("d4", "804", 1)
-            }),
-        ))
-        .expect("short exit");
-    let positions = service.snapshot().expect("snapshot").positions;
-    assert!(
-        positions
-            .iter()
-            .filter(|position| position.account_id == broker().id)
-            .all(|position| position.net_quantity.units() == 0)
-    );
+    assert_eq!(exited, [second.clone(), instrument().instrument_id]);
 }
 
 fn place_bracket(service: &TradingService, id: &str) -> Order {
@@ -1299,12 +1305,14 @@ fn bracket_levels_move_when_the_venue_confirms_and_end_with_the_position() {
         ))
         .expect("moved");
     assert!(service.move_bracket_level(stop(8, 7)).is_err());
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 
+    assert_restored_bracket(&directory, stop);
+}
+
+fn assert_restored_bracket(directory: &TestDirectory, stop: impl Fn(i32, i32) -> MoveBracketLevel) {
     // The moved level survives a restart.
-    let restarted = start_service(&directory);
+    let restarted = start_service(directory);
     let (generation, receiver) = restarted
         .attach_broker_venue(crate::tests::VENUE_CAPABILITIES)
         .expect("reattach");
@@ -1333,10 +1341,8 @@ fn bracket_levels_move_when_the_venue_confirms_and_end_with_the_position() {
             .expect_err("released")
             .contains("no server-side bracket")
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
-    let database = rusqlite::Connection::open(&config(&directory).database_path).expect("database");
+    restarted.shutdown_for_test("shutdown");
+    let database = rusqlite::Connection::open(&config(directory).database_path).expect("database");
     let levels: i64 = database
         .query_row("SELECT count(*) FROM broker_bracket_levels", [], |row| {
             row.get(0)
@@ -1545,7 +1551,7 @@ fn an_off_grid_broker_amendment_is_rejected_before_it_is_recorded_or_routed() {
     // 90.13 is not a multiple of the fixture's 0.25 tick.
     let error = service
         .modify_order_caller_priced(ModifyOrder {
-            client_order_id: placed.client_order_id.clone(),
+            client_order_id: placed.client_order_id,
             time_in_force: TimeInForce::GoodTillCancelled,
             limit_price: Some(point(9_013, 2)),
             stop_price: None,
@@ -1778,6 +1784,10 @@ fn connected_broker_positions_carry_the_venue_open_pnl() {
         "balance plus the open P&L"
     );
 
+    assert_unconfirmed_account_pnl(&service);
+}
+
+fn assert_unconfirmed_account_pnl(service: &TradingService) {
     // A new generation reaches no account yet: no open P&L, balance or equity is claimed.
     let (_generation, next) = service
         .attach_broker_venue(crate::tests::VENUE_CAPABILITIES)
@@ -1853,6 +1863,10 @@ fn observed_accounts_register_once_and_new_demo_accounts_reconcile_at_once() {
         "a known account is not reconciled again"
     );
 
+    assert_account_reachability(&service);
+}
+
+fn assert_account_reachability(service: &TradingService) {
     // Only announced accounts are reachable, and a new generation starts with none.
     let connected = service
         .snapshot()
@@ -1915,7 +1929,7 @@ fn an_observed_live_account_reconciles_and_trades_through_the_broker_venue() {
         })
         .expect("reconcile snapshot");
     let mut request = limit_request("live-entry", 9_000);
-    request.account_id = live.id.clone();
+    request.account_id = live.id;
     let order = service
         .place_order_caller_priced(request)
         .expect("live order");
@@ -1924,9 +1938,7 @@ fn an_observed_live_account_reconciles_and_trades_through_the_broker_venue() {
         panic!("a place request");
     };
     assert_eq!(sent.broker_account, "3003");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -2081,9 +2093,7 @@ fn a_deal_before_the_acknowledgement_fills_the_placed_order_instead_of_a_mirror(
         point(1, 0)
     );
     // The binding is durable: a replay of the deal after a restart changes nothing.
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = start_service(&directory);
     let (generation, _receiver) = restarted
         .attach_broker_venue(crate::tests::VENUE_CAPABILITIES)
@@ -2098,9 +2108,7 @@ fn a_deal_before_the_acknowledgement_fills_the_placed_order_instead_of_a_mirror(
     let restored = restarted.snapshot().expect("restored");
     assert_eq!(restored.orders.len(), 1);
     assert_eq!(restored.fills.len(), 1);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -2210,9 +2218,7 @@ fn an_unregistered_contract_blocks_new_orders_until_a_reconcile_accounts_it() {
         .expect("flatten while blocked");
 
     // The unaccounted deal survives a restart and floors the next replay.
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = start_service(&directory);
     let (generation, receiver) = restarted
         .attach_broker_venue(crate::tests::VENUE_CAPABILITIES)
@@ -2232,13 +2238,24 @@ fn an_unregistered_contract_blocks_new_orders_until_a_reconcile_accounts_it() {
             .contains("blocked")
     );
 
+    assert_contract_recovery(&restarted, &receiver, generation, &other, unaccounted);
+    restarted.shutdown_for_test("shutdown");
+}
+
+fn assert_contract_recovery(
+    restarted: &TradingService,
+    receiver: &aeris_trading::venue_outbox::VenueRequestReceiver,
+    generation: u64,
+    other: &crate::TradingInstrument,
+    unaccounted: BrokerFill,
+) {
     // Registering the contract reconciles the account; the replayed deal and the snapshot
     // account it, and new orders are available again.
     restarted
         .register_instrument(other.clone())
         .expect("register the contract");
     assert!(matches!(
-        sent(&receiver).as_slice(),
+        sent(receiver).as_slice(),
         [VenueRequest::Reconcile {
             deals_since_unix_nanos: Some(2_000),
             ..
@@ -2260,7 +2277,7 @@ fn an_unregistered_contract_blocks_new_orders_until_a_reconcile_accounts_it() {
             }),
         ))
         .expect("reconcile snapshot");
-    assert!(latest_notice(&restarted).contains("new orders are available again"));
+    assert!(latest_notice(restarted).contains("new orders are available again"));
     let accounted = restarted
         .snapshot()
         .expect("snapshot")
@@ -2279,9 +2296,6 @@ fn an_unregistered_contract_blocks_new_orders_until_a_reconcile_accounts_it() {
     restarted
         .place_order_caller_priced(limit_request("accounted", 9_000))
         .expect("new orders resume");
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
 }
 
 #[test]
@@ -2373,9 +2387,7 @@ fn a_reverse_waiting_at_shutdown_is_reported_at_the_next_start_and_never_complet
     service
         .reverse_position_at(broker().id, instrument().instrument_id)
         .expect("reverse requested");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = start_service(&directory);
     let notices = restarted.snapshot().expect("restored").recovery_notices;
     assert_eq!(notices.len(), 1);
@@ -2383,82 +2395,73 @@ fn a_reverse_waiting_at_shutdown_is_reported_at_the_next_start_and_never_complet
         notices[0].kind,
         crate::RecoveryNoticeKind::InterruptedReverse
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
     let again = start_service(&directory);
     assert_eq!(
         again.snapshot().expect("reported once").recovery_notices,
         []
     );
-    again
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    again.shutdown_for_test("shutdown");
 }
 
 #[test]
 fn session_status_publishes_immediately_without_durable_write() {
     let (_directory, service, _receiver) = setup("session-status-publish");
     let subscription = service.subscribe().expect("subscribe");
-    let initial = subscription
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("initial snapshot");
+    let receive = |context: &str| {
+        subscription
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect(context)
+    };
+    let initial = receive("initial snapshot");
     assert_eq!(
         initial.event.working_set.broker_venue_status,
         aeris_trading::venue::BrokerVenueStatus::Idle
     );
 
-    let inbox = service.broker_venue_inbox();
-    inbox
-        .push(VenueEvent {
+    let push = |update, observed_unix_nanos| {
+        service.broker_venue_inbox().push(VenueEvent {
             session_generation: 0,
             broker_account: String::new(),
-            update: VenueUpdate::SessionStatus(aeris_trading::venue::BrokerVenueStatus::Connecting),
-            observed_unix_nanos: 2_000_000,
+            update,
+            observed_unix_nanos,
         })
-        .expect("push connecting");
-    let connecting = subscription
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("connecting publication");
+    };
+    push(
+        VenueUpdate::SessionStatus(aeris_trading::venue::BrokerVenueStatus::Connecting),
+        2_000_000,
+    )
+    .expect("push connecting");
+    let connecting = receive("connecting publication");
     assert_eq!(
         connecting.event.working_set.broker_venue_status,
         aeris_trading::venue::BrokerVenueStatus::Connecting
     );
 
     let offline_reason = "order plant permission denied".to_string();
-    inbox
-        .push(VenueEvent {
-            session_generation: 0,
-            broker_account: String::new(),
-            update: VenueUpdate::SessionStatus(aeris_trading::venue::BrokerVenueStatus::Offline {
-                reason: offline_reason.clone(),
-            }),
-            observed_unix_nanos: 3_000_000,
-        })
-        .expect("push offline");
-    let offline = subscription
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("offline publication");
+    push(
+        VenueUpdate::SessionStatus(aeris_trading::venue::BrokerVenueStatus::Offline {
+            reason: offline_reason.clone(),
+        }),
+        3_000_000,
+    )
+    .expect("push offline");
+    let offline = receive("offline publication");
     assert_eq!(
         offline.event.working_set.broker_venue_status,
         aeris_trading::venue::BrokerVenueStatus::Offline {
             reason: offline_reason,
         }
     );
-    assert!(offline.event.working_set.venue_notices.is_empty());
-    inbox
-        .push(VenueEvent {
-            session_generation: 0,
-            broker_account: String::new(),
-            update: VenueUpdate::OrderEntryLoginFailed {
-                reason: "order plant permission denied".to_string(),
-            },
-            observed_unix_nanos: 4_000_000,
-        })
-        .expect("report an actual order-entry login failure");
-    let failed = subscription
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("login failure publication");
+    assert_eq!(offline.event.working_set.venue_notices.len(), 0);
+    push(
+        VenueUpdate::OrderEntryLoginFailed {
+            reason: "order plant permission denied".to_string(),
+        },
+        4_000_000,
+    )
+    .expect("report an actual order-entry login failure");
+    let failed = receive("login failure publication");
     let [notice] = failed.event.working_set.venue_notices.as_slice() else {
         panic!("expected one order-entry notice");
     };
@@ -2467,7 +2470,5 @@ fn session_status_publishes_immediately_without_durable_write() {
         notice.kind,
         crate::VenueNoticeKind::OrderEntryLoginFailed { .. }
     ));
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }

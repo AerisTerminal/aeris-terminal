@@ -5,7 +5,9 @@ use aeris_desktop::market_worker::{
     LocalCommandOutcome, LocalSessionStatus, MarketProjectionSender, MarketWorkerCommand,
     market_projection_channel,
 };
-use aeris_desktop::test_support::{FixtureMarketEvents, FixtureMarketWorker, FixtureSeries};
+use aeris_desktop::test_support::{
+    FixtureBar, FixtureMarketEvents, FixtureMarketWorker, FixtureSeries,
+};
 use aeris_market_runtime::{ProviderInstrumentKind, ProviderInstrumentSummary};
 use gpui::{TestAppContext, VisualTestContext};
 use std::num::NonZeroUsize;
@@ -78,6 +80,30 @@ impl Render for PaneWindow {
 }
 
 impl PaneHarness {
+    #[track_caller]
+    fn next_selection_sequence(&self) -> Option<u64> {
+        self.commands
+            .as_ref()
+            .expect("command receiver")
+            .try_iter()
+            .find_map(|command| match command {
+                MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
+                _ => None,
+            })
+    }
+
+    #[track_caller]
+    fn begin_interval_switch(
+        &self,
+        interval: ChartInterval,
+        cx: &mut VisualTestContext,
+    ) -> Option<u64> {
+        self.pane.update(cx, |pane, cx| {
+            assert!(pane.select_interval(interval, cx));
+        });
+        self.next_selection_sequence()
+    }
+
     fn adopt_owner_publication(
         &self,
         subscription: &aeris_trading_runtime::TradingSubscription,
@@ -173,18 +199,8 @@ impl PaneHarness {
         interval: ChartInterval,
         cx: &mut VisualTestContext,
     ) -> u64 {
-        self.pane.update(cx, |pane, cx| {
-            assert!(pane.select_interval(interval, cx));
-        });
         let sequence = self
-            .commands
-            .as_ref()
-            .expect("commands")
-            .try_iter()
-            .find_map(|command| match command {
-                MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-                _ => None,
-            })
+            .begin_interval_switch(interval, cx)
             .expect("interval selection");
         self.publications
             .send(PaneProjectionEvent::LocalCommandOutcome(
@@ -287,17 +303,38 @@ impl PaneHarness {
         Self::open_with_product_and_owner(restore, fill_command_queue, product, interval, None, cx)
     }
 
-    fn open_with_product_and_owner(
-        restore: WorkspaceSurfaceRestore,
-        fill_command_queue: bool,
+    fn open_trading<'a>(
+        owner: &aeris_trading_runtime::TradingService,
+        subscription: &aeris_trading_runtime::TradingSubscription,
         product: InstallProviderInstrument,
-        interval: ChartInterval,
-        owner: Option<aeris_trading_runtime::TradingService>,
-        cx: &mut TestAppContext,
-    ) -> (Self, &mut VisualTestContext) {
+        bars: usize,
+        cx: &'a mut TestAppContext,
+    ) -> (Self, &'a mut VisualTestContext) {
+        let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
+            WorkspaceSurfaceRestore::default(),
+            false,
+            product,
+            ChartInterval::Minute1,
+            Some(owner.clone()),
+            cx,
+        );
+        harness.publish_snapshot(bars, cx);
+        harness.adopt_owner_publication(subscription, cx);
+        (harness, cx)
+    }
+
+    fn worker_channels(
+        fill_command_queue: bool,
+    ) -> (
+        MarketDataWorker,
+        MarketProjectionSender,
+        mpsc::Receiver<MarketWorkerCommand>,
+        mpsc::SyncSender<()>,
+    ) {
         let (commands, requests) = mpsc::sync_channel(8);
-        let (publications, messages) = market_projection_channel(NonZeroUsize::new(8).unwrap());
-        let (_shutdown_sender, shutdown) = mpsc::sync_channel(1);
+        let (publications, messages) =
+            market_projection_channel(NonZeroUsize::new(8).expect("nonzero fixture value"));
+        let (shutdown_sender, shutdown) = mpsc::sync_channel(1);
         let worker = MarketDataWorker::from_channels(
             commands,
             messages,
@@ -312,6 +349,19 @@ impl PaneHarness {
                     .expect("fill bounded command queue before restore");
             }
         }
+        (worker, publications, requests, shutdown_sender)
+    }
+
+    fn open_with_product_and_owner(
+        restore: WorkspaceSurfaceRestore,
+        fill_command_queue: bool,
+        product: InstallProviderInstrument,
+        interval: ChartInterval,
+        owner: Option<aeris_trading_runtime::TradingService>,
+        cx: &mut TestAppContext,
+    ) -> (Self, &mut VisualTestContext) {
+        let (worker, publications, requests, _shutdown_sender) =
+            Self::worker_channels(fill_command_queue);
         let (view, cx) = cx.add_window_view(move |window, cx| {
             gpui_base::init(cx);
             let lifecycle = owner.map_or_else(DesktopLifecycle::new_for_test, |owner| {
@@ -327,8 +377,7 @@ impl PaneHarness {
                 worker_label: "disconnected fixture".into(),
             };
             let pane = workspace_surface_entity(
-                startup,
-                worker,
+                (startup, worker),
                 &lifecycle,
                 chart_chrome::ChartChromePreferences::default(),
                 restore,
@@ -340,21 +389,9 @@ impl PaneHarness {
                 pane.chart_chrome.trading_shortcuts = chart_chrome::TradingShortcutMode::OneClick;
             });
             cx.observe(&pane, |_, _, cx| cx.notify()).detach();
-            cx.subscribe(
-                &pane,
-                |window: &mut PaneWindow, pane, event: &PaneNoticeEvent, cx| {
-                    let now = Instant::now();
-                    match event {
-                        PaneNoticeEvent::Post(notice) => window.toaster.post_notice(
-                            toaster::ToastStack::of(&pane),
-                            notice.clone(),
-                            now,
-                        ),
-                        PaneNoticeEvent::Clear(key) => window.toaster.clear_notice(key, now),
-                    }
-                    cx.notify();
-                },
-            )
+            cx.subscribe(&pane, |host: &mut PaneWindow, pane, event, cx| {
+                host.notice(&pane, event, cx);
+            })
             .detach();
             pane.update(cx, |pane, cx| {
                 if let Some(descriptor) = pane.descriptor.as_mut()
@@ -378,13 +415,49 @@ impl PaneHarness {
             Self {
                 pane,
                 window: view,
-                market: FixtureMarketWorker::try_new().expect("fixture market"),
+                market: FixtureMarketWorker::default(),
                 market_events: FixtureMarketEvents::default(),
                 publications,
                 commands: Some(requests),
             },
             cx,
         )
+    }
+
+    fn commit_selection(&self, sequence: u64) {
+        self.publications
+            .send(PaneProjectionEvent::LocalCommandOutcome(
+                LocalCommandOutcome::EngineSelection {
+                    sequence,
+                    succeeded: true,
+                },
+            ))
+            .expect("commit");
+    }
+
+    fn recovery_request_id(&self) -> u64 {
+        self.commands
+            .as_ref()
+            .expect("commands")
+            .try_iter()
+            .find_map(|command| match command {
+                MarketWorkerCommand::Recovery { command, .. } => Some(command.request_id),
+                _ => None,
+            })
+            .expect("recovery request")
+    }
+
+    fn original_chart(
+        &self,
+        cx: &mut VisualTestContext,
+    ) -> (Entity<AerisChartView>, Option<InstallProviderInstrument>) {
+        cx.read(|cx| {
+            let pane = self.pane.read(cx);
+            (
+                pane.chart.clone().expect("original chart"),
+                pane.product.clone(),
+            )
+        })
     }
 
     fn publish_snapshot(&mut self, bar_count: usize, cx: &mut VisualTestContext) {
@@ -423,6 +496,38 @@ impl PaneHarness {
     }
 }
 
+impl PaneWindow {
+    fn notice(
+        &mut self,
+        pane: &Entity<WorkspaceSurface>,
+        event: &PaneNoticeEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        match event {
+            PaneNoticeEvent::Post(notice) => {
+                self.toaster
+                    .post_notice(toaster::ToastStack::of(pane), notice.clone(), now);
+            }
+            PaneNoticeEvent::Clear(key) => self.toaster.clear_notice(key, now),
+        }
+        cx.notify();
+    }
+}
+
+fn owner_product(
+    instrument: &aeris_instruments::InstrumentId,
+    price_scale: u32,
+    quantity_scale: u32,
+) -> InstallProviderInstrument {
+    let mut product = aeris_desktop::test_support::fixture_public_crypto();
+    product.instrument_id = instrument.as_str().into();
+    product.price_scale = price_scale;
+    product.quantity_scale = quantity_scale;
+    product.price_increment = Some(1);
+    product
+}
+
 fn place_scope_resting_order(
     owner: &aeris_trading_runtime::TradingService,
     product: &InstallProviderInstrument,
@@ -432,11 +537,13 @@ fn place_scope_resting_order(
     let mut command = aeris_desktop::trading::prepare_product_order(
         1_000_000_000_000,
         product,
-        aeris_trading::OrderSide::Buy,
-        Some(account.as_str().into()),
-        aeris_desktop::trading::OrderQuantity::ONE,
-        aeris_trading::OrderType::Limit,
-        aeris_trading::TimeInForce::Day,
+        aeris_desktop::trading::OrderEntry {
+            side: aeris_trading::OrderSide::Buy,
+            account_key: Some(account.as_str().into()),
+            quantity: aeris_desktop::trading::OrderQuantity::ONE,
+            order_type: aeris_trading::OrderType::Limit,
+            time_in_force: aeris_trading::TimeInForce::Day,
+        },
     )
     .expect("valid product-scoped instruction");
     command.client_order_id = aeris_trading::ClientOrderId::try_new(id).expect("client id");
@@ -476,47 +583,13 @@ fn pane_harness_chart_buy_intent_fills_through_owner_and_projects_position(
     let (owner, root, account, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
-    let mut product = aeris_desktop::test_support::fixture_public_crypto();
-    product.instrument_id = instrument.as_str().into();
-    product.price_scale = 2;
-    product.quantity_scale = 0;
-    product.price_increment = Some(1);
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product,
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(120, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let product = owner_product(&instrument, 2, 0);
+    let (harness, cx) = PaneHarness::open_trading(&owner, &subscription, product, 120, cx);
     cx.run_until_parked();
-    cx.read(|cx| {
-        let pane = harness.pane.read(cx);
-        assert_eq!(
-            pane.trading_pnl.order_entry.selected_account_id.as_ref(),
-            Some(&account),
-            "the pane selects the scripted practice account"
-        );
-        let chart = pane.chart.as_ref().expect("chart").read(cx);
-        let (width, height) = chart.rendered_viewport_size();
-        assert!(
-            width >= 500.0 && height >= 350.0,
-            "chart needs a realistic viewport: {width}x{height}"
-        );
-        assert!(pane.chart_chrome.chart_trade_buttons.shown());
-        assert!(chart.legend_options().symbol, "symbol legend enabled");
-        assert!(!chart.legend_title().is_empty(), "symbol legend has title");
-    });
+    verify_chart_buy_controls(&harness, &account, cx);
     // The chart prepaint first computes the pane geometry used by the next
     // legend layout, then the host Buy control can receive a real GPUI click.
-    cx.update(|window, _| window.refresh());
-    let buy = cx
-        .debug_bounds("chart_trade_buy")
-        .expect("host Buy control is painted");
-    cx.simulate_click(buy.center(), gpui::Modifiers::none());
-    cx.run_until_parked();
+    click_debug_selector(cx, "chart_trade_buy");
     let update = subscription
         .recv_timeout(Duration::from_secs(2))
         .expect("owner fill publication after chart Buy click");
@@ -572,6 +645,30 @@ fn pane_harness_chart_buy_intent_fills_through_owner_and_projects_position(
     std::fs::remove_dir_all(root).expect("remove test root");
 }
 
+fn verify_chart_buy_controls(
+    harness: &PaneHarness,
+    account: &aeris_trading::TradingAccountId,
+    cx: &mut VisualTestContext,
+) {
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(
+            pane.trading_pnl.order_entry.selected_account_id.as_ref(),
+            Some(account),
+            "the pane selects the scripted practice account"
+        );
+        let chart = pane.chart.as_ref().expect("chart").read(cx);
+        let (width, height) = chart.rendered_viewport_size();
+        assert!(
+            width >= 500.0 && height >= 350.0,
+            "chart needs a realistic viewport: {width}x{height}"
+        );
+        assert!(pane.chart_chrome.chart_trade_buttons.shown());
+        assert!(chart.legend_options().symbol, "symbol legend enabled");
+        assert!(!chart.legend_title().is_empty(), "symbol legend has title");
+    });
+}
+
 /// Bar replay through the real pane: the header Replay button arms the trim cursor and the
 /// docked panel cancels it, a GPUI click on the chart chooses the start bar, the panel drives a
 /// step, and the chart's Buy trades the replay's own session, never the account, until replay
@@ -583,21 +680,8 @@ fn pane_harness_bar_replay_trims_on_click_and_trades_the_replay_session(cx: &mut
     let (owner, root, account, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
-    let mut product = aeris_desktop::test_support::fixture_public_crypto();
-    product.instrument_id = instrument.as_str().into();
-    product.price_scale = 2;
-    product.quantity_scale = 0;
-    product.price_increment = Some(1);
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product,
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(120, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let product = owner_product(&instrument, 2, 0);
+    let (harness, cx) = PaneHarness::open_trading(&owner, &subscription, product, 120, cx);
     cx.run_until_parked();
     cx.read(|cx| {
         let pane = harness.pane.read(cx);
@@ -608,22 +692,7 @@ fn pane_harness_bar_replay_trims_on_click_and_trades_the_replay_session(cx: &mut
         assert!(!pane.bar_replay_on(cx));
     });
 
-    click_debug_selector(cx, "bar_replay_toggle");
-    let (state, _) = bar_replay_chart_state(&harness.pane, cx);
-    assert_eq!(
-        state.phase,
-        ChartReplayPhase::Selecting,
-        "the Replay button arms the trim cursor"
-    );
-    click_debug_selector(cx, "bar_replay_cancel");
-    let (state, _) = bar_replay_chart_state(&harness.pane, cx);
-    assert_eq!(
-        state.phase,
-        ChartReplayPhase::Off,
-        "the panel cancels an armed trim cursor"
-    );
-    cx.update(|window, _| window.refresh());
-    assert!(cx.debug_bounds("bar_replay_panel").is_none());
+    verify_replay_cursor_cancel(&harness, cx);
     click_debug_selector(cx, "bar_replay_toggle");
     let (width, height) = cx.read(|cx| {
         let pane = harness.pane.read(cx);
@@ -673,6 +742,26 @@ fn pane_harness_bar_replay_trims_on_click_and_trades_the_replay_session(cx: &mut
         .shutdown(aeris_desktop::test_support::TRADING_OWNER_TEST_SHUTDOWN)
         .expect("owner stopped");
     std::fs::remove_dir_all(root).expect("remove test root");
+}
+
+fn verify_replay_cursor_cancel(harness: &PaneHarness, cx: &mut VisualTestContext) {
+    use aeris_chart_integration::ChartReplayPhase;
+    click_debug_selector(cx, "bar_replay_toggle");
+    let (state, _) = bar_replay_chart_state(&harness.pane, cx);
+    assert_eq!(
+        state.phase,
+        ChartReplayPhase::Selecting,
+        "the Replay button arms the trim cursor"
+    );
+    click_debug_selector(cx, "bar_replay_cancel");
+    let (state, _) = bar_replay_chart_state(&harness.pane, cx);
+    assert_eq!(
+        state.phase,
+        ChartReplayPhase::Off,
+        "the panel cancels an armed trim cursor"
+    );
+    cx.update(|window, _| window.refresh());
+    assert!(cx.debug_bounds("bar_replay_panel").is_none());
 }
 
 /// The chart's Buy on a replaying chart fills in the replay session, not the account, and the
@@ -741,25 +830,29 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
     let (owner, root, _, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
-    let mut product = aeris_desktop::test_support::fixture_public_crypto();
-    product.instrument_id = instrument.as_str().into();
-    product.price_scale = 2;
-    product.quantity_scale = 0;
-    product.price_increment = Some(1);
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product,
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(120, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let product = owner_product(&instrument, 2, 0);
+    let (harness, cx) = PaneHarness::open_trading(&owner, &subscription, product, 120, cx);
     cx.run_until_parked();
     start_bar_replay_after(&harness, 20, cx);
 
-    let close = place_replay_ticket_bracket(&harness, cx);
+    verify_replay_market_entry(&harness, cx);
+    let draft_price = drag_replay_limit(&harness, cx);
+    drag_replay_protections(&harness, draft_price, cx);
+    verify_staged_replay_limit(&harness, cx);
+    assert!(
+        subscription
+            .recv_timeout(Duration::from_millis(300))
+            .is_none(),
+        "no replay action reaches the account"
+    );
+    owner
+        .shutdown(aeris_desktop::test_support::TRADING_OWNER_TEST_SHUTDOWN)
+        .expect("owner stopped");
+    std::fs::remove_dir_all(root).expect("remove test root");
+}
+
+fn verify_replay_market_entry(harness: &PaneHarness, cx: &mut VisualTestContext) {
+    let close = place_replay_ticket_bracket(harness, cx);
     harness.pane.update(cx, |pane, cx| {
         let price = chart_decimal(close, 2).expect("replay close") * 0.999;
         pane.prepare_cursor_limit(aeris_trading::OrderSide::Buy, price, cx)
@@ -796,6 +889,9 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
         assert_eq!(session.fills().count(), 2);
     });
     cx.run_until_parked();
+}
+
+fn drag_replay_limit(harness: &PaneHarness, cx: &mut VisualTestContext) -> f64 {
     let (hit, draft_price) = cx.read(|cx| {
         let pane = harness.pane.read(cx);
         let draft = pane.ticket_limit_draft_order().expect("Limit draft");
@@ -855,6 +951,12 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
         assert_eq!(order.id, working_id);
         assert!(order.price.units() < working_price.units());
     });
+    draft_price
+}
+
+fn drag_replay_protections(harness: &PaneHarness, draft_price: f64, cx: &mut VisualTestContext) {
+    let button = gpui::MouseButton::Left;
+    let modifiers = gpui::Modifiers::none();
     cx.update(|_, cx| {
         harness.pane.update(cx, |pane, cx| {
             pane.cancel_bar_replay_orders(cx);
@@ -909,6 +1011,9 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
             .expect("draft bracket");
         assert!(stop.price < initial_stop, "drag moved the draft stop");
     });
+}
+
+fn verify_staged_replay_limit(harness: &PaneHarness, cx: &mut VisualTestContext) {
     cx.update(|_, cx| {
         harness.pane.update(cx, |pane, cx| {
             let touch = pane
@@ -940,16 +1045,6 @@ fn pane_harness_bar_replay_ticket_orders_trade_the_replay_session(cx: &mut TestA
             assert_eq!(session.fills().count(), 2);
         });
     });
-    assert!(
-        subscription
-            .recv_timeout(Duration::from_millis(300))
-            .is_none(),
-        "no replay action reaches the account"
-    );
-    owner
-        .shutdown(aeris_desktop::test_support::TRADING_OWNER_TEST_SHUTDOWN)
-        .expect("owner stopped");
-    std::fs::remove_dir_all(root).expect("remove test root");
 }
 
 /// Sends the ticket's two-tick buy limit with a four-tick stop and eight-tick target to the
@@ -1151,21 +1246,8 @@ fn pane_harness_fractional_ticket_quantity_fills_exactly_through_owner(cx: &mut 
     let (owner, root, account, _, instrument, _, _) =
         trading_store::real_owner_fill_fixture_with_lot("hyperliquid", lot);
     let subscription = owner.subscribe().expect("owner subscription");
-    let mut product = aeris_desktop::test_support::fixture_public_crypto();
-    product.instrument_id = instrument.as_str().into();
-    product.price_scale = 2;
-    product.quantity_scale = 8;
-    product.price_increment = Some(1);
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product,
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(120, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let product = owner_product(&instrument, 2, 8);
+    let (harness, cx) = PaneHarness::open_trading(&owner, &subscription, product, 120, cx);
     cx.run_until_parked();
     cx.update(|window, cx| {
         harness.pane.update(cx, |pane, cx| {
@@ -1211,11 +1293,13 @@ fn place_owner_protective_target(
     let mut entry = aeris_desktop::trading::prepare_product_order(
         1_000_000_000_000,
         product,
-        OrderSide::Buy,
-        Some(account.as_str().into()),
-        aeris_desktop::trading::OrderQuantity::ONE,
-        OrderType::Market,
-        TimeInForce::Day,
+        aeris_desktop::trading::OrderEntry {
+            side: OrderSide::Buy,
+            account_key: Some(account.as_str().into()),
+            quantity: aeris_desktop::trading::OrderQuantity::ONE,
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Day,
+        },
     )
     .expect("entry");
     entry.client_order_id = ClientOrderId::try_new("pane-protected-entry").expect("id");
@@ -1224,11 +1308,13 @@ fn place_owner_protective_target(
     let mut target = aeris_desktop::trading::prepare_product_order(
         1_000_000_000_000,
         product,
-        OrderSide::Sell,
-        Some(account.as_str().into()),
-        aeris_desktop::trading::OrderQuantity::ONE,
-        OrderType::Limit,
-        TimeInForce::Day,
+        aeris_desktop::trading::OrderEntry {
+            side: OrderSide::Sell,
+            account_key: Some(account.as_str().into()),
+            quantity: aeris_desktop::trading::OrderQuantity::ONE,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Day,
+        },
     )
     .expect("protection");
     target.client_order_id = ClientOrderId::try_new("pane-protective-target").expect("id");
@@ -1244,6 +1330,17 @@ fn place_owner_protective_target(
     protected
 }
 
+struct ScriptedInterest;
+
+impl aeris_trading::market::QuoteInterestSink for ScriptedInterest {
+    fn set_interest(
+        &self,
+        _: aeris_trading::market::QuoteInterest,
+    ) -> Result<(), aeris_trading::market::MarketFeedError> {
+        Ok(())
+    }
+}
+
 fn fill_owner_protective_target(
     owner: &aeris_trading_runtime::TradingService,
     subscription: &aeris_trading_runtime::TradingSubscription,
@@ -1251,20 +1348,12 @@ fn fill_owner_protective_target(
     instrument: &aeris_instruments::InstrumentId,
     protected: &aeris_trading::Order,
 ) -> aeris_trading_runtime::SubscriptionUpdate {
-    use aeris_trading::market::{
-        MarketFeedError, MarketFeedEvent, QuoteInterest, QuoteInterestSink, TradingQuote,
-    };
+    use aeris_trading::market::{MarketFeedEvent, TradingQuote};
     use aeris_trading::{FixedPoint, OrderStatus};
     use aeris_trading_runtime::{ModifyOrder, OrderCommandError, RevisionedModifyOrder};
-    struct Interest;
-    impl QuoteInterestSink for Interest {
-        fn set_interest(&self, _: QuoteInterest) -> Result<(), MarketFeedError> {
-            Ok(())
-        }
-    }
     let price = |units| FixedPoint::try_new(units, 2).expect("price");
     let feed = owner
-        .attach_market_feed(Arc::new(Interest))
+        .attach_market_feed(Arc::new(ScriptedInterest))
         .expect("scripted feed");
     clock.advance(Duration::from_millis(1));
     feed.push(MarketFeedEvent::Quote(TradingQuote {
@@ -1358,29 +1447,19 @@ fn pane_harness_working_limit_accepts_both_exit_drags_before_fill(cx: &mut TestA
     let (owner, root, account, _, instrument, _, _clock) =
         trading_store::real_owner_fill_fixture_for_with_clock("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
-    let mut product = aeris_desktop::test_support::fixture_public_crypto();
-    product.instrument_id = instrument.as_str().into();
-    product.price_scale = 2;
-    product.quantity_scale = 0;
-    product.price_increment = Some(1);
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product.clone(),
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(120, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let product = owner_product(&instrument, 2, 0);
+    let (mut harness, cx) =
+        PaneHarness::open_trading(&owner, &subscription, product.clone(), 120, cx);
     let mut entry = aeris_desktop::trading::prepare_product_order(
         1_000_000_000_000,
         &product,
-        OrderSide::Buy,
-        Some(account.as_str().into()),
-        aeris_desktop::trading::OrderQuantity::ONE,
-        OrderType::Limit,
-        TimeInForce::Day,
+        aeris_desktop::trading::OrderEntry {
+            side: OrderSide::Buy,
+            account_key: Some(account.as_str().into()),
+            quantity: aeris_desktop::trading::OrderQuantity::ONE,
+            order_type: OrderType::Limit,
+            time_in_force: TimeInForce::Day,
+        },
     )
     .expect("entry");
     entry.order_type = OrderType::RestingAt;
@@ -1477,45 +1556,13 @@ fn pane_harness_protective_drag_owner_stale_revision_posts_one_notice_and_restor
     let (owner, root, account, _, instrument, _, clock) =
         trading_store::real_owner_fill_fixture_for_with_clock("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
-    let mut product = aeris_desktop::test_support::fixture_public_crypto();
-    product.instrument_id = instrument.as_str().into();
-    product.price_scale = 2;
-    product.quantity_scale = 0;
-    product.price_increment = Some(1);
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product.clone(),
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(120, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let product = owner_product(&instrument, 2, 0);
+    let (harness, cx) = PaneHarness::open_trading(&owner, &subscription, product.clone(), 120, cx);
     let protected = place_owner_protective_target(&owner, &product, &account);
     harness.adopt_owner_publication(&subscription, cx);
     harness.adopt_owner_publication(&subscription, cx);
     cx.run_until_parked();
-    cx.read(|cx| {
-        let pane = harness.pane.read(cx);
-        let line = &pane
-            .chart
-            .as_ref()
-            .expect("chart")
-            .read(cx)
-            .trading_snapshot()
-            .orders[0];
-        assert_eq!(line.role, ChartOrderRole::TakeProfit);
-        assert_eq!(line.id.as_str(), protected.client_order_id.as_str());
-        assert_eq!(line.price, 177.0);
-    });
-    let chart = cx.read(|cx| harness.pane.read(cx).chart.clone().expect("chart"));
-    let hit = cx.read(|cx| {
-        chart
-            .read(cx)
-            .diagnostic_trading_order_hit_point(protected.client_order_id.as_str(), 177.0)
-            .expect("painted protective line has an engine drag hit")
-    });
+    let (chart, hit) = protective_target_hit(&harness, &protected, cx);
     // The owner fills the target, but the pane still holds its earlier working publication.
     let filled =
         fill_owner_protective_target(&owner, &subscription, &clock, &instrument, &protected);
@@ -1562,39 +1609,44 @@ fn pane_harness_protective_drag_owner_stale_revision_posts_one_notice_and_restor
     std::fs::remove_dir_all(root).expect("remove test root");
 }
 
+fn protective_target_hit(
+    harness: &PaneHarness,
+    protected: &aeris_trading::Order,
+    cx: &mut VisualTestContext,
+) -> (Entity<AerisChartView>, gpui::Point<gpui::Pixels>) {
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let line = &pane
+            .chart
+            .as_ref()
+            .expect("chart")
+            .read(cx)
+            .trading_snapshot()
+            .orders[0];
+        assert_eq!(line.role, ChartOrderRole::TakeProfit);
+        assert_eq!(line.id.as_str(), protected.client_order_id.as_str());
+        assert_eq!(line.price, 177.0);
+    });
+    let chart = cx.read(|cx| harness.pane.read(cx).chart.clone().expect("chart"));
+    let hit = cx.read(|cx| {
+        chart
+            .read(cx)
+            .diagnostic_trading_order_hit_point(protected.client_order_id.as_str(), 177.0)
+            .expect("painted protective line has an engine drag hit")
+    });
+    (chart, hit)
+}
+
 #[gpui::test]
 fn pane_harness_open_session_owner_cancels_resting_orders_and_rejects_missing_quote(
     cx: &mut TestAppContext,
 ) {
-    use aeris_trading::OrderStatus;
-    use aeris_trading::market::{
-        FeedReason, FeedState, MarketFeedError, MarketFeedEvent, QuoteInterest, QuoteInterestSink,
-    };
-    use aeris_trading_runtime::OrderCommandError;
-    struct Interest;
-    impl QuoteInterestSink for Interest {
-        fn set_interest(&self, _: QuoteInterest) -> Result<(), MarketFeedError> {
-            Ok(())
-        }
-    }
+    use aeris_trading::market::{FeedReason, FeedState, MarketFeedEvent};
     let (owner, root, account, _, instrument, _) =
         trading_store::real_owner_fill_fixture_for("hyperliquid");
     let subscription = owner.subscribe().expect("owner subscription");
-    let mut product = aeris_desktop::test_support::fixture_public_crypto();
-    product.instrument_id = instrument.as_str().into();
-    product.price_scale = 0;
-    product.quantity_scale = 0;
-    product.price_increment = Some(1);
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product.clone(),
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(12, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let product = owner_product(&instrument, 0, 0);
+    let (harness, cx) = PaneHarness::open_trading(&owner, &subscription, product.clone(), 12, cx);
     let first = place_scope_resting_order(&owner, &product, &account, "pane-scope-cancel");
     harness.adopt_owner_publication(&subscription, cx);
     cx.run_until_parked();
@@ -1613,15 +1665,15 @@ fn pane_harness_open_session_owner_cancels_resting_orders_and_rejects_missing_qu
         .expect("scoped cancel");
     assert_eq!(cancelled.len(), 1);
     assert_eq!(cancelled[0].id, first.id);
-    assert_eq!(cancelled[0].status, OrderStatus::Cancelled);
+    assert_eq!(cancelled[0].status, aeris_trading::OrderStatus::Cancelled);
     harness.adopt_owner_publication(&subscription, cx);
     let second = place_scope_resting_order(&owner, &product, &account, "pane-scope-kill");
     harness.adopt_owner_publication(&subscription, cx);
     let feed = owner
-        .attach_market_feed(Arc::new(Interest))
+        .attach_market_feed(Arc::new(ScriptedInterest))
         .expect("scripted feed");
     feed.push(MarketFeedEvent::Feed {
-        instrument_id: instrument.clone(),
+        instrument_id: instrument,
         provider_generation: 1,
         state: FeedState::Unavailable {
             reason: FeedReason::QuoteMissing,
@@ -1630,19 +1682,7 @@ fn pane_harness_open_session_owner_cancels_resting_orders_and_rejects_missing_qu
     .expect("remove owner quote");
     owner.status().expect("quote removal adopted");
     assert_owner_rejects_unpriced_modify(&owner, &second);
-    let killed = owner
-        .kill_switch(Some(account), "scope fixture".into(), 1_000_000_000_000)
-        .expect("kill cancels resting order without quote");
-    assert_eq!(killed.cancelled.len(), 1);
-    assert_eq!(killed.cancelled[0].id, second.id);
-    let stale = owner
-        .cancel_order_checked(aeris_trading_runtime::RevisionedCancelOrder {
-            client_order_id: second.client_order_id,
-            expected_revision: Some(second.revision),
-        })
-        .expect_err("the owner rejects the retired revision");
-    assert!(matches!(stale, OrderCommandError::StaleRevision { current }
-        if current.id == second.id && current.status == OrderStatus::Cancelled));
+    verify_unpriced_kill(&owner, account, second);
     harness.adopt_owner_publication(&subscription, cx);
     cx.read(|cx| {
         let pane = harness.pane.read(cx);
@@ -1662,9 +1702,34 @@ fn pane_harness_open_session_owner_cancels_resting_orders_and_rejects_missing_qu
     std::fs::remove_dir_all(root).expect("remove test root");
 }
 
-#[gpui::test]
-fn fresh_default_partial_terms_cover_chart_and_stay_ready_through_live_updates(
+fn verify_unpriced_kill(
+    owner: &aeris_trading_runtime::TradingService,
+    account: aeris_trading::TradingAccountId,
+    second: aeris_trading::Order,
+) {
+    use aeris_trading::OrderStatus;
+    use aeris_trading_runtime::OrderCommandError;
+    let killed = owner
+        .kill_switch(Some(account), "scope fixture".into(), 1_000_000_000_000)
+        .expect("kill cancels resting order without quote");
+    assert_eq!(killed.cancelled.len(), 1);
+    assert_eq!(killed.cancelled[0].id, second.id);
+    let stale = owner
+        .cancel_order_checked(aeris_trading_runtime::RevisionedCancelOrder {
+            client_order_id: second.client_order_id,
+            expected_revision: Some(second.revision),
+        })
+        .expect_err("the owner rejects the retired revision");
+    assert!(matches!(stale, OrderCommandError::StaleRevision { current }
+        if current.id == second.id && current.status == OrderStatus::Cancelled));
+}
+
+fn open_provisional_default(
     cx: &mut TestAppContext,
+) -> (
+    PaneHarness,
+    InstallProviderInstrument,
+    &mut VisualTestContext,
 ) {
     use aeris_contracts::{ProviderContractMetadata, ProviderInstrumentClass};
     let mut product = aeris_desktop::test_support::fixture_public_crypto();
@@ -1713,6 +1778,14 @@ fn fresh_default_partial_terms_cover_chart_and_stay_ready_through_live_updates(
     harness
         .pane
         .update(cx, |pane, cx| assert_eq!(pane.poll_market_worker(cx), 2));
+    (harness, product, cx)
+}
+
+#[gpui::test]
+fn fresh_default_partial_terms_cover_chart_and_stay_ready_through_live_updates(
+    cx: &mut TestAppContext,
+) {
+    let (harness, product, cx) = open_provisional_default(cx);
 
     let series = engine_market_worker::series_key(&product, ChartInterval::Minute1)
         .expect("default minute series");
@@ -1783,13 +1856,12 @@ fn default_live_tail_event(
         1,
         revision,
         aeris_market_runtime::SeriesTailOperation::Append,
-        aeris_market_data::MarketBar {
+        FixtureBar::Closed(aeris_market_data::MarketBar {
             source_sequence: revision,
             exchange_timestamp_seconds: timestamp,
             exchange_timestamp_unix_nanos: timestamp * 1_000_000_000,
             ..bar
-        },
-        false,
+        }),
     );
     PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection::series(
         tail,
@@ -1856,48 +1928,57 @@ fn pane_harness_four_restored_panes_apply_one_initial_reply_each(cx: &mut TestAp
     );
     assert_eq!(panes.len(), 4);
     for (harness, product, interval) in &mut panes {
-        harness
-            .publications
-            .send(PaneProjectionEvent::LocalCommandOutcome(
-                aeris_desktop::market_worker::LocalCommandOutcome::SelectedInstrument {
-                    generation: 1,
-                    instrument: product.clone(),
-                },
-            ))
-            .expect("restored selection reply enters mailbox");
-        harness.pane.update(cx, |pane, cx| {
-            assert_eq!(pane.poll_market_worker(cx), 1);
-        });
-        let mut duplicate = product.clone();
-        duplicate.price_increment = Some(999);
-        harness
-            .publications
-            .send(PaneProjectionEvent::LocalCommandOutcome(
-                aeris_desktop::market_worker::LocalCommandOutcome::SelectedInstrument {
-                    generation: 1,
-                    instrument: duplicate,
-                },
-            ))
-            .expect("duplicate reply enters mailbox");
-        harness.pane.update(cx, |pane, cx| {
-            assert_eq!(pane.poll_market_worker(cx), 1);
-        });
-        cx.read(|cx| {
-            let pane = harness.pane.read(cx);
-            assert_eq!(pane.product.as_ref(), Some(&*product));
-            assert_eq!(pane.interval, *interval);
-            assert!(pane.chart_pane_controller.accept_publication(1));
-        });
-        assert!(
-            harness
-                .commands
-                .as_ref()
-                .expect("command receiver")
-                .try_iter()
-                .all(|command| !matches!(command, MarketWorkerCommand::EngineSelect(_))),
-            "a restored Selected reply cannot dispatch a follow-up selection"
-        );
+        check_restored_reply(harness, product, *interval, cx);
     }
+}
+
+fn check_restored_reply(
+    harness: &PaneHarness,
+    product: &InstallProviderInstrument,
+    interval: ChartInterval,
+    cx: &mut TestAppContext,
+) {
+    harness
+        .publications
+        .send(PaneProjectionEvent::LocalCommandOutcome(
+            aeris_desktop::market_worker::LocalCommandOutcome::SelectedInstrument {
+                generation: 1,
+                instrument: product.clone(),
+            },
+        ))
+        .expect("restored selection reply enters mailbox");
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+    });
+    let mut duplicate = product.clone();
+    duplicate.price_increment = Some(999);
+    harness
+        .publications
+        .send(PaneProjectionEvent::LocalCommandOutcome(
+            aeris_desktop::market_worker::LocalCommandOutcome::SelectedInstrument {
+                generation: 1,
+                instrument: duplicate,
+            },
+        ))
+        .expect("duplicate reply enters mailbox");
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+    });
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(pane.product.as_ref(), Some(product));
+        assert_eq!(pane.interval, interval);
+        assert!(pane.chart_pane_controller.accept_publication(1));
+    });
+    assert!(
+        harness
+            .commands
+            .as_ref()
+            .expect("command receiver")
+            .try_iter()
+            .all(|command| !matches!(command, MarketWorkerCommand::EngineSelect(_))),
+        "a restored Selected reply cannot dispatch a follow-up selection"
+    );
 }
 
 #[gpui::test]
@@ -1951,41 +2032,34 @@ fn pane_harness_one_user_selection_command_and_one_applied_reply(cx: &mut TestAp
     );
 }
 
-#[gpui::test]
-fn pane_harness_session_status_rejects_retired_selection_after_marker(cx: &mut TestAppContext) {
-    use aeris_market_runtime::{MarketSessionPhase, MarketSessionSource, MarketSessionStatus};
-
-    let (mut harness, cx) = PaneHarness::open(cx);
-    harness.publish_snapshot(12, cx);
-    let old_status = MarketSessionStatus {
-        instrument_id: cx.read(|cx| {
-            harness
-                .pane
-                .read(cx)
-                .product
-                .as_ref()
-                .expect("product")
-                .instrument_id
-                .clone()
-        }),
-        phase: MarketSessionPhase::Closed,
-        source: MarketSessionSource::ProviderCalendar,
+fn market_session_status(
+    product: &InstallProviderInstrument,
+    phase: aeris_market_runtime::MarketSessionPhase,
+) -> aeris_market_runtime::MarketSessionStatus {
+    aeris_market_runtime::MarketSessionStatus {
+        instrument_id: product.instrument_id.clone(),
+        phase,
+        source: aeris_market_runtime::MarketSessionSource::ProviderCalendar,
         session_start_unix_nanos: None,
         session_end_unix_nanos: None,
         next_open_unix_nanos: None,
-    };
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
+    }
+}
+
+#[gpui::test]
+fn pane_harness_session_status_rejects_retired_selection_after_marker(cx: &mut TestAppContext) {
+    use aeris_market_runtime::{MarketSessionPhase, MarketSessionStatus};
+
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let old_status = cx.read(|cx| {
+        market_session_status(
+            harness.pane.read(cx).product.as_ref().expect("product"),
+            MarketSessionPhase::Closed,
+        )
     });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection request");
     harness
         .publications
@@ -2012,15 +2086,7 @@ fn pane_harness_session_status_rejects_retired_selection_after_marker(cx: &mut T
         assert_eq!(pane.poll_market_worker(cx), 1);
         assert_eq!(pane.market_session_status.as_ref(), Some(&old_status));
     });
-    harness
-        .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::EngineSelection {
-                sequence,
-                succeeded: true,
-            },
-        ))
-        .expect("marker");
+    harness.commit_selection(sequence);
     harness
         .publications
         .send(PaneProjectionEvent::SessionStatus {
@@ -2045,12 +2111,41 @@ fn pane_harness_session_status_rejects_retired_selection_after_marker(cx: &mut T
     });
 }
 
+fn order_book_frame(
+    product: &InstallProviderInstrument,
+    events: &FixtureMarketEvents,
+    generation: u64,
+    revision: u64,
+) -> PaneProjectionEvent {
+    use aeris_market_data::{OrderBookPublication, OrderBookState};
+    PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection::event(
+        events.order_book(
+            generation,
+            OrderBookPublication {
+                provider_id: product.provider.clone(),
+                instrument_id: product.instrument_id.clone(),
+                entitlement_id: product.entitlement_id.clone(),
+                session_generation: product.session_generation,
+                revision,
+                source_watermark: revision,
+                bbo_source_watermark: revision,
+                state: OrderBookState::Ready,
+                bids: vec![],
+                asks: vec![],
+                best_bid: None,
+                best_ask: None,
+                traded_volumes: std::collections::BTreeMap::default(),
+                trade_source_watermark: revision,
+                top_of_book_only: false,
+            },
+        ),
+    ))
+}
+
 #[gpui::test]
 fn pane_harness_order_book_rejects_retired_selection_even_with_higher_revision(
     cx: &mut TestAppContext,
 ) {
-    use aeris_market_data::{OrderBookPublication, OrderBookState};
-
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let product = cx.read(|cx| {
@@ -2062,30 +2157,7 @@ fn pane_harness_order_book_rejects_retired_selection_even_with_higher_revision(
             .expect("fixture product")
     });
     let events = FixtureMarketEvents::default();
-    let frame = |generation, revision| {
-        PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(events.order_book(
-                generation,
-                OrderBookPublication {
-                    provider_id: product.provider.clone(),
-                    instrument_id: product.instrument_id.clone(),
-                    entitlement_id: product.entitlement_id.clone(),
-                    session_generation: product.session_generation,
-                    revision,
-                    source_watermark: revision,
-                    bbo_source_watermark: revision,
-                    state: OrderBookState::Ready,
-                    bids: vec![],
-                    asks: vec![],
-                    best_bid: None,
-                    best_ask: None,
-                    traded_volumes: std::collections::BTreeMap::default(),
-                    trade_source_watermark: revision,
-                    top_of_book_only: false,
-                },
-            )),
-        )
-    };
+    let frame = |generation, revision| order_book_frame(&product, &events, generation, revision);
     harness
         .publications
         .send(frame(1, 1))
@@ -2098,16 +2170,7 @@ fn pane_harness_order_book_rejects_retired_selection_even_with_higher_revision(
         );
         assert!(pane.select_interval(ChartInterval::Minute5, cx));
     });
-    let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
-        .expect("selection");
+    let sequence = harness.next_selection_sequence().expect("selection");
     harness
         .publications
         .send(frame(sequence, 90))
@@ -2148,29 +2211,13 @@ fn pane_harness_order_book_rejects_retired_selection_even_with_higher_revision(
 fn pane_harness_failed_pending_interval_restores_chart_and_deduplicates_notice(
     cx: &mut TestAppContext,
 ) {
-    use aeris_market_runtime::{MarketSessionPhase, MarketSessionSource, MarketSessionStatus};
-
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    let (old_chart, old_product) = cx.read(|cx| {
-        let pane = harness.pane.read(cx);
-        (
-            pane.chart.clone().expect("original chart"),
-            pane.product.clone(),
-        )
-    });
-    let old_status = MarketSessionStatus {
-        instrument_id: old_product
-            .as_ref()
-            .expect("initial instrument")
-            .instrument_id
-            .clone(),
-        phase: MarketSessionPhase::Regular,
-        source: MarketSessionSource::ProviderCalendar,
-        session_start_unix_nanos: None,
-        session_end_unix_nanos: None,
-        next_open_unix_nanos: None,
-    };
+    let (old_chart, old_product) = harness.original_chart(cx);
+    let old_status = market_session_status(
+        old_product.as_ref().expect("initial instrument"),
+        aeris_market_runtime::MarketSessionPhase::Regular,
+    );
     for _ in 0..2 {
         harness.pane.update(cx, |pane, cx| {
             assert!(pane.select_interval(ChartInterval::Minute5, cx));
@@ -2247,18 +2294,8 @@ fn pane_harness_retired_recovery_cannot_fail_the_replacement_chart(cx: &mut Test
             _ => None,
         })
         .expect("recovery request");
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("command receiver")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("replacement selection");
     harness
         .publications
@@ -2306,16 +2343,7 @@ fn pane_harness_recovery_keeps_fenced_snapshot_until_exact_request_projection(
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
-    let request_id = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::Recovery { command, .. } => Some(command.request_id),
-            _ => None,
-        })
-        .expect("recovery request");
+    let request_id = harness.recovery_request_id();
     let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     let PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection {
         event,
@@ -2380,35 +2408,11 @@ fn pane_harness_failed_committed_interval_restores_previous_chart_with_one_notic
         descriptor.venue = "Fixture Venue".into();
         descriptor.clone()
     });
-    let (old_chart, old_product) = cx.read(|cx| {
-        let pane = harness.pane.read(cx);
-        (
-            pane.chart.clone().expect("original chart"),
-            pane.product.clone(),
-        )
-    });
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
+    let (old_chart, old_product) = harness.original_chart(cx);
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("command receiver")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection request");
-    harness
-        .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::EngineSelection {
-                sequence,
-                succeeded: true,
-            },
-        ))
-        .expect("marker enters mailbox");
+    harness.commit_selection(sequence);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
@@ -2539,18 +2543,8 @@ fn pane_harness_interval_switch_covers_chart_until_replacement(cx: &mut TestAppC
             .expect("original chart")
             .entity_id()
     });
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("command receiver")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("interval selection");
     cx.read(|cx| {
         let pane = harness.pane.read(cx);
@@ -2583,6 +2577,22 @@ fn pane_harness_interval_switch_covers_chart_until_replacement(cx: &mut TestAppC
     });
 }
 
+fn verify_initial_loading_cover(harness: &PaneHarness, cx: &mut VisualTestContext) {
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert!(pane.chart.is_some());
+        assert_eq!(pane.chart_state, ChartState::Loading);
+        assert!(
+            pane.showing_superseded_series(),
+            "initial history snapshot must stay covered until live handoff completes"
+        );
+        let notice = workspace_layout::pane_chart_notice(pane, cx)
+            .expect("loading overlay must remain visible while connecting live edge");
+        assert_eq!(notice.label, ChartState::Loading.label());
+        assert_eq!(notice.placement, ChartNoticePlacement::Center);
+    });
+}
+
 #[gpui::test]
 fn pane_harness_initial_snapshot_stays_covered_with_loading_until_live(cx: &mut TestAppContext) {
     let (mut harness, cx) = PaneHarness::open(cx);
@@ -2603,19 +2613,7 @@ fn pane_harness_initial_snapshot_stays_covered_with_loading_until_live(cx: &mut 
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 2);
     });
-    cx.read(|cx| {
-        let pane = harness.pane.read(cx);
-        assert!(pane.chart.is_some());
-        assert_eq!(pane.chart_state, ChartState::Loading);
-        assert!(
-            pane.showing_superseded_series(),
-            "initial history snapshot must stay covered until live handoff completes"
-        );
-        let notice = workspace_layout::pane_chart_notice(pane, cx)
-            .expect("loading overlay must remain visible while connecting live edge");
-        assert_eq!(notice.label, ChartState::Loading.label());
-        assert_eq!(notice.placement, ChartNoticePlacement::Center);
-    });
+    verify_initial_loading_cover(&harness, cx);
 
     harness
         .publications
@@ -2666,18 +2664,8 @@ fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContex
     let original = cx
         .read(|cx| harness.pane.read(cx).chart.as_ref().map(Entity::entity_id))
         .expect("original chart");
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     let early = harness.fixture_snapshot(&product, ChartInterval::Minute5, sequence, 13);
@@ -2723,9 +2711,17 @@ fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContex
         assert_ne!(pane.chart.as_ref().map(Entity::entity_id), Some(original));
     });
     let current_label = cx.read(|cx| harness.pane.read(cx).replay_label.clone());
+    publish_retired_bar(&harness, &product);
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+        assert_eq!(pane.replay_label, current_label);
+    });
+}
+
+fn publish_retired_bar(harness: &PaneHarness, product: &InstallProviderInstrument) {
     let stale_delta = harness.market_events.update(
         &FixtureSeries {
-            series: engine_market_worker::series_key(&product, ChartInterval::Minute1)
+            series: engine_market_worker::series_key(product, ChartInterval::Minute1)
                 .expect("retired series"),
             provider_generation: product.session_generation,
             price_scale: u8::try_from(product.price_scale).expect("price scale"),
@@ -2734,7 +2730,7 @@ fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContex
         1,
         100,
         aeris_market_runtime::SeriesTailOperation::Append,
-        aeris_market_data::MarketBar {
+        FixtureBar::Forming(aeris_market_data::MarketBar {
             source_sequence: 14,
             exchange_timestamp_seconds: 840,
             exchange_timestamp_unix_nanos: 840_000_000_000,
@@ -2743,8 +2739,7 @@ fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContex
             low: 90,
             close: 105,
             volume: 7,
-        },
-        true,
+        }),
     );
     harness
         .publications
@@ -2757,10 +2752,6 @@ fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContex
             },
         ))
         .expect("retired update");
-    harness.pane.update(cx, |pane, cx| {
-        assert_eq!(pane.poll_market_worker(cx), 1);
-        assert_eq!(pane.replay_label, current_label);
-    });
 }
 
 fn check_snapshot_switch_order(order: [u8; 3], cx: &mut TestAppContext) {
@@ -2775,18 +2766,8 @@ fn check_snapshot_switch_order(order: [u8; 3], cx: &mut TestAppContext) {
             .expect("original chart")
             .entity_id()
     });
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("interval selection");
     let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     let events = FixtureMarketEvents::default();
@@ -2911,6 +2892,26 @@ struct SeededSwitchFixture {
 }
 
 impl SeededSwitchFixture {
+    fn tail_update(&self, generation: u64) -> PaneProjectionEvent {
+        PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection {
+            event: self.events.update(
+                &self.route,
+                generation,
+                2,
+                aeris_market_runtime::SeriesTailOperation::Append,
+                FixtureBar::Forming(aeris_market_data::MarketBar {
+                    source_sequence: 2,
+                    exchange_timestamp_seconds: 600,
+                    exchange_timestamp_unix_nanos: 600_000_000_000,
+                    ..fixture_bar()
+                }),
+            ),
+            received_unix_nanos: Some(601_000_000_000),
+            recovery_request_id: None,
+            selection_generation: None,
+        })
+    }
+
     fn message(&self, event: u8, harness: &PaneHarness) -> PaneProjectionEvent {
         match event {
             0 => PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::EngineSelection {
@@ -2940,29 +2941,7 @@ impl SeededSwitchFixture {
                     detail,
                 )
             }
-            5 | 6 => {
-                let generation = if event == 5 { 1 } else { self.sequence };
-                PaneProjectionEvent::RuntimeProjection(
-                    aeris_desktop::market_worker::RuntimeProjection {
-                        event: self.events.update(
-                            &self.route,
-                            generation,
-                            2,
-                            aeris_market_runtime::SeriesTailOperation::Append,
-                            aeris_market_data::MarketBar {
-                                source_sequence: 2,
-                                exchange_timestamp_seconds: 600,
-                                exchange_timestamp_unix_nanos: 600_000_000_000,
-                                ..fixture_bar()
-                            },
-                            true,
-                        ),
-                        received_unix_nanos: Some(601_000_000_000),
-                        recovery_request_id: None,
-                        selection_generation: None,
-                    },
-                )
-            }
+            5 | 6 => self.tail_update(if event == 5 { 1 } else { self.sequence }),
             7 | 8 => {
                 let update = if event == 7 {
                     // A higher revision and ordinal from the retired selection.
@@ -3043,7 +3022,7 @@ fn open_with_seeded_tape(
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
     let original = cx.read(|cx| harness.pane.read(cx).chart.clone().expect("original chart"));
-    let instrument_id = seed_product.instrument_id.clone();
+    let instrument_id = seed_product.instrument_id;
     assert_eq!(
         applied_tape_ordinal(&original, &instrument_id, 1, cx),
         Some(3),
@@ -3054,18 +3033,8 @@ fn open_with_seeded_tape(
 
 fn check_seeded_switch_order(run: u64, order: &[u8], cx: &mut TestAppContext) {
     let (harness, cx, original, instrument_id) = open_with_seeded_tape(cx);
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("interval selection");
     let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     let series = engine_market_worker::series_key(&product, ChartInterval::Minute5)
@@ -3127,18 +3096,8 @@ fn check_seeded_switch_order(run: u64, order: &[u8], cx: &mut TestAppContext) {
     }
 }
 
-#[gpui::test]
-fn pane_harness_rapid_interval_storm_keeps_final_day3_binding(cx: &mut TestAppContext) {
-    let (mut harness, cx) = PaneHarness::open(cx);
-    harness.publish_snapshot(12, cx);
+fn issue_interval_storm(harness: &PaneHarness, cx: &mut VisualTestContext) -> Vec<u64> {
     let requests = harness.commands.as_ref().expect("command receiver");
-    let reply = |sequence| {
-        PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::EngineSelection {
-            sequence,
-            succeeded: true,
-        })
-    };
-
     // Start on a different interval so the first 1m action is a real request.
     harness.pane.update(cx, |pane, cx| {
         assert!(pane.select_interval(ChartInterval::Hour4, cx));
@@ -3150,10 +3109,7 @@ fn pane_harness_rapid_interval_storm_keeps_final_day3_binding(cx: &mut TestAppCo
             _ => None,
         })
         .expect("initial interval request");
-    harness
-        .publications
-        .send(reply(initial))
-        .expect("initial selection");
+    harness.commit_selection(initial);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
@@ -3194,7 +3150,14 @@ fn pane_harness_rapid_interval_storm_keeps_final_day3_binding(cx: &mut TestAppCo
             assert_eq!(pane.interval, ChartInterval::Hour4);
         });
     }
+    sequences
+}
 
+#[gpui::test]
+fn pane_harness_rapid_interval_storm_keeps_final_day3_binding(cx: &mut TestAppContext) {
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let sequences = issue_interval_storm(&harness, cx);
     let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     let events = FixtureMarketEvents::default();
     let publication = |generation| {
@@ -3216,10 +3179,7 @@ fn pane_harness_rapid_interval_storm_keeps_final_day3_binding(cx: &mut TestAppCo
         assert_eq!(pane.poll_market_worker(cx), 1);
         assert_eq!(pane.interval, ChartInterval::Hour4);
     });
-    harness
-        .publications
-        .send(reply(final_generation))
-        .expect("final reply");
+    harness.commit_selection(final_generation);
     harness
         .publications
         .send(publication(final_generation))
@@ -3308,7 +3268,6 @@ fn publish_runtime_bar_tail(
     harness: &mut PaneHarness,
     cx: &mut VisualTestContext,
     series: aeris_market_data::BarSeriesKey,
-    bar: aeris_market_data::MarketBar,
     provider_generation: aeris_market_runtime::MarketProviderGeneration,
     events: &FixtureMarketEvents,
     sequence: u64,
@@ -3329,13 +3288,12 @@ fn publish_runtime_bar_tail(
                     sequence,
                     2,
                     aeris_market_runtime::SeriesTailOperation::Append,
-                    aeris_market_data::MarketBar {
+                    FixtureBar::Forming(aeris_market_data::MarketBar {
                         source_sequence: 2,
                         exchange_timestamp_seconds: 600,
                         exchange_timestamp_unix_nanos: 600_000_000_000,
-                        ..bar
-                    },
-                    true,
+                        ..fixture_bar()
+                    }),
                 ),
                 received_unix_nanos: Some(601_000_000_000),
                 recovery_request_id: None,
@@ -3352,7 +3310,6 @@ fn publish_runtime_bar_tail(
 
 #[gpui::test]
 fn pane_harness_fenced_runtime_bars_project_only_after_selection_commit(cx: &mut TestAppContext) {
-    use aeris_market_data::MarketBar;
     use aeris_market_runtime::MarketProviderGeneration;
     use std::num::NonZeroU64;
 
@@ -3361,16 +3318,7 @@ fn pane_harness_fenced_runtime_bars_project_only_after_selection_commit(cx: &mut
     let product = cx.read(|cx| harness.pane.read(cx).product.clone().expect("product"));
     let series = engine_market_worker::series_key(&product, ChartInterval::Minute5)
         .expect("replacement series");
-    let bar = MarketBar {
-        source_sequence: 1,
-        exchange_timestamp_seconds: 300,
-        exchange_timestamp_unix_nanos: 300_000_000_000,
-        open: 100,
-        high: 110,
-        low: 90,
-        close: 105,
-        volume: 7,
-    };
+    let bar = fixture_bar();
     let provider_generation =
         MarketProviderGeneration(NonZeroU64::new(product.session_generation).expect("provider"));
     let events = FixtureMarketEvents::default();
@@ -3384,18 +3332,8 @@ fn pane_harness_fenced_runtime_bars_project_only_after_selection_commit(cx: &mut
             publication_generation,
         )
     };
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     harness
         .publications
@@ -3406,15 +3344,7 @@ fn pane_harness_fenced_runtime_bars_project_only_after_selection_commit(cx: &mut
         assert_eq!(pane.interval, ChartInterval::Minute1);
         assert!(!pane.chart_pane_controller.chart_needs_replacement());
     });
-    harness
-        .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::EngineSelection {
-                sequence,
-                succeeded: true,
-            },
-        ))
-        .expect("commit");
+    harness.commit_selection(sequence);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
         assert!(pane.chart_pane_controller.chart_needs_replacement());
@@ -3440,7 +3370,6 @@ fn pane_harness_fenced_runtime_bars_project_only_after_selection_commit(cx: &mut
         &mut harness,
         cx,
         series,
-        bar,
         provider_generation,
         &events,
         sequence,
@@ -3454,51 +3383,25 @@ fn pane_harness_fenced_runtime_readiness_projects_only_committed_selection(
     use aeris_market_runtime::SeriesLoadState;
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    let events = FixtureMarketEvents::default();
-    let readiness = |generation, state, detail: &str| {
-        PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(
-                events.readiness(generation, state, detail),
-            ),
-        )
-    };
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     harness
         .publications
-        .send(readiness(sequence, SeriesLoadState::Live, "early live"))
+        .send(harness.fixture_readiness(sequence, SeriesLoadState::Live, "early live"))
         .expect("early runtime state");
     let before = cx.read(|cx| harness.pane.read(cx).chart_state);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
         assert_eq!(pane.chart_state, before);
     });
-    harness
-        .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::EngineSelection {
-                sequence,
-                succeeded: true,
-            },
-        ))
-        .expect("commit");
+    harness.commit_selection(sequence);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
     harness
         .publications
-        .send(readiness(1, SeriesLoadState::Live, "retired live"))
+        .send(harness.fixture_readiness(1, SeriesLoadState::Live, "retired live"))
         .expect("retired runtime state");
     harness.pane.update(cx, |pane, cx| {
         let before = pane.chart_state;
@@ -3507,11 +3410,7 @@ fn pane_harness_fenced_runtime_readiness_projects_only_committed_selection(
     });
     harness
         .publications
-        .send(readiness(
-            sequence,
-            SeriesLoadState::Empty,
-            "waiting for trades",
-        ))
+        .send(harness.fixture_readiness(sequence, SeriesLoadState::Empty, "waiting for trades"))
         .expect("current runtime state");
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
@@ -3519,7 +3418,7 @@ fn pane_harness_fenced_runtime_readiness_projects_only_committed_selection(
     });
     harness
         .publications
-        .send(readiness(sequence, SeriesLoadState::Live, "live handoff"))
+        .send(harness.fixture_readiness(sequence, SeriesLoadState::Live, "live handoff"))
         .expect("live runtime state");
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
@@ -3527,7 +3426,7 @@ fn pane_harness_fenced_runtime_readiness_projects_only_committed_selection(
     });
     harness
         .publications
-        .send(readiness(
+        .send(harness.fixture_readiness(
             sequence,
             SeriesLoadState::Partial,
             "background history repair",
@@ -3558,18 +3457,8 @@ fn pane_harness_fenced_runtime_failure_restores_previous_binding(cx: &mut TestAp
             )),
         )
     };
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     harness.publications.send(failed(sequence)).expect("early");
     harness.pane.update(cx, |pane, cx| {
@@ -3651,18 +3540,8 @@ fn pane_harness_runtime_demand_error_projects_only_current_series(cx: &mut TestA
 fn pane_harness_series_state_rejects_early_and_retired_selection(cx: &mut TestAppContext) {
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     let state = |generation, load_state| {
         harness.fixture_readiness(generation, load_state, "fixture series state")
@@ -3781,18 +3660,8 @@ fn pane_harness_old_recovery_failure_during_pending_switch_keeps_request(cx: &mu
             _ => None,
         })
         .expect("recovery request");
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("replacement selection");
     harness
         .publications
@@ -3837,18 +3706,8 @@ fn pane_harness_old_series_error_during_pending_switch_does_not_cancel_selection
 ) {
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     harness
         .publications
@@ -3903,27 +3762,7 @@ fn pane_harness_old_series_error_during_pending_switch_does_not_cancel_selection
 fn pane_harness_catalog_request_fences_old_series_before_catalog_reply(cx: &mut TestAppContext) {
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    let provider = harness.pane.update(cx, |pane, _| {
-        let search = chart_provider_search(pane, "ETH");
-        assert!(pane.symbol_entry.browser_mut().apply_results(
-            search.provider,
-            search.request_id,
-            vec![ProviderInstrumentSummary {
-                symbol: "ETH".into(),
-                display_symbol: "ETH".into(),
-                exchange: "TEST".into(),
-                ..ProviderInstrumentSummary::default()
-            }]
-        ));
-        search.provider
-    });
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_instrument(
-            InstrumentMenuSelection::SearchResult { provider, index: 0 },
-            SymbolSelectionTarget::Chart,
-            cx,
-        ));
-    });
+    select_catalog_eth(&harness, cx);
     let request = harness
         .commands
         .as_ref()
@@ -3974,6 +3813,46 @@ fn pane_harness_catalog_request_fences_old_series_before_catalog_reply(cx: &mut 
     });
 }
 
+fn select_catalog_eth(harness: &PaneHarness, cx: &mut VisualTestContext) {
+    let provider = harness.pane.update(cx, |pane, _| {
+        let search = chart_provider_search(pane, "ETH");
+        assert!(pane.symbol_entry.browser_mut().apply_results(
+            search.provider,
+            search.request_id,
+            vec![ProviderInstrumentSummary {
+                symbol: "ETH".into(),
+                display_symbol: "ETH".into(),
+                exchange: "TEST".into(),
+                ..ProviderInstrumentSummary::default()
+            }]
+        ));
+        search.provider
+    });
+    harness.pane.update(cx, |pane, cx| {
+        assert!(pane.select_instrument(
+            InstrumentMenuSelection::SearchResult { provider, index: 0 },
+            SymbolSelectionTarget::Chart,
+            cx,
+        ));
+    });
+}
+
+fn activate_sma(
+    pane: &mut WorkspaceSurface,
+    study_id: StudyInstanceId,
+    original: &WorkspaceChartStudyState,
+) -> aeris_market_data::BarSeriesKey {
+    let product = pane.product.as_ref().expect("selected instrument");
+    let series =
+        engine_market_worker::series_key(product, ChartInterval::Minute1).expect("selected series");
+    pane.studies.activate(RuntimeStudyState {
+        study_id,
+        persisted: original.clone(),
+        resolved_chart_series: Some(series.clone()),
+    });
+    series
+}
+
 #[gpui::test]
 fn pane_harness_study_reinitialization_outcome_preserves_failure_and_success(
     cx: &mut TestAppContext,
@@ -3989,14 +3868,7 @@ fn pane_harness_study_reinitialization_outcome_preserves_failure_and_success(
         value: Some(workspace_study_setting_state::Value::Integer(42)),
     }];
     harness.pane.update(cx, |pane, _| {
-        let product = pane.product.as_ref().expect("selected instrument");
-        let series = engine_market_worker::series_key(product, ChartInterval::Minute1)
-            .expect("selected series");
-        pane.studies.activate(RuntimeStudyState {
-            study_id,
-            persisted: original.clone(),
-            resolved_chart_series: Some(series.clone()),
-        });
+        let series = activate_sma(pane, study_id, &original);
         pane.studies.begin_reinitialization(
             study_id,
             PendingStudyReinitialization {
@@ -4101,27 +3973,27 @@ fn complete_study_reinitialization(
     });
 }
 
+fn open_sma_fixture(
+    harness: &PaneHarness,
+    cx: &mut VisualTestContext,
+) -> (StudyInstanceId, WorkspaceChartStudyState) {
+    let study_id = StudyInstanceId::try_from_u64(3).expect("study identity");
+    let original = workspace_surface::default_runtime_study(3, ChartIndicator::Sma, true)
+        .expect("study fixture");
+    harness.pane.update(cx, |pane, _| {
+        activate_sma(pane, study_id, &original);
+    });
+    reinitialized_sma_periods(harness);
+    (study_id, original)
+}
+
 #[gpui::test]
 fn pane_harness_study_dialog_previews_edits_one_request_at_a_time_and_cancel_restores(
     cx: &mut TestAppContext,
 ) {
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    let study_id = StudyInstanceId::try_from_u64(3).expect("study identity");
-    let original = workspace_surface::default_runtime_study(3, ChartIndicator::Sma, true)
-        .expect("study fixture");
-    harness.pane.update(cx, |pane, _| {
-        let product = pane.product.as_ref().expect("selected instrument");
-        let series = engine_market_worker::series_key(product, ChartInterval::Minute1)
-            .expect("selected series");
-        pane.studies.activate(RuntimeStudyState {
-            study_id,
-            persisted: original.clone(),
-            resolved_chart_series: Some(series),
-        });
-    });
-    reinitialized_sma_periods(&harness);
-    let original_width = original.line_width;
+    let (study_id, original) = open_sma_fixture(&harness, cx);
 
     let period = cx.update(|window, cx| {
         harness.pane.update(cx, |pane, cx| {
@@ -4183,6 +4055,16 @@ fn pane_harness_study_dialog_previews_edits_one_request_at_a_time_and_cancel_res
         );
     });
 
+    verify_study_cancel(&harness, study_id, &original, original_period, cx);
+}
+
+fn verify_study_cancel(
+    harness: &PaneHarness,
+    study_id: StudyInstanceId,
+    original: &WorkspaceChartStudyState,
+    original_period: i64,
+    cx: &mut VisualTestContext,
+) {
     cx.update(|_, cx| {
         harness
             .pane
@@ -4193,19 +4075,19 @@ fn pane_harness_study_dialog_previews_edits_one_request_at_a_time_and_cancel_res
         assert!(pane.study_settings_dialog().is_none());
         assert_eq!(
             pane.studies.active()[0].persisted.line_width,
-            original_width
+            original.line_width
         );
     });
-    complete_study_reinitialization(&harness, study_id, cx);
+    complete_study_reinitialization(harness, study_id, cx);
     assert_eq!(
-        reinitialized_sma_periods(&harness),
+        reinitialized_sma_periods(harness),
         vec![original_period],
         "Cancel restores the settings the dialog opened with"
     );
-    complete_study_reinitialization(&harness, study_id, cx);
+    complete_study_reinitialization(harness, study_id, cx);
     cx.read(|cx| {
         let pane = harness.pane.read(cx);
-        assert_eq!(pane.studies.active()[0].persisted, original);
+        assert_eq!(pane.studies.active()[0].persisted, *original);
         assert!(!pane.studies.has_reinitializations());
     });
 }
@@ -4240,18 +4122,8 @@ fn pane_harness_retired_study_removal_cannot_delete_current_study(cx: &mut TestA
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     harness
         .publications
@@ -4329,14 +4201,7 @@ fn pane_harness_instrument_switch_covers_original_through_marker(cx: &mut TestAp
         assert!(pane.select_installed_instrument(&replacement, cx));
     });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("command receiver")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .next_selection_sequence()
         .expect("instrument selection");
     cx.read(|cx| {
         let pane = harness.pane.read(cx);
@@ -4429,46 +4294,12 @@ fn pane_harness_opens_another_instrument_on_a_requested_timeframe(cx: &mut TestA
     });
 }
 
-fn check_switch_cover_through_ready(
-    interval_only: bool,
-    snapshot_first: bool,
-    cx: &mut TestAppContext,
-) {
-    let (mut harness, cx) = PaneHarness::open(cx);
-    harness.publish_snapshot(12, cx);
-    let mut replacement = cx.read(|cx| {
-        harness
-            .pane
-            .read(cx)
-            .product
-            .clone()
-            .expect("original instrument")
-    });
-    let replacement_interval = if interval_only {
-        ChartInterval::Minute5
-    } else {
-        replacement.instrument_id = "hyperliquid:perp:ETH".into();
-        replacement.provider_symbol = "ETH".into();
-        replacement.display_symbol = "ETH-USDC".into();
-        ChartInterval::Minute1
-    };
-    harness.pane.update(cx, |pane, cx| {
-        if interval_only {
-            assert!(pane.select_interval(replacement_interval, cx));
-        } else {
-            assert!(pane.select_installed_instrument(&replacement, cx));
-        }
-    });
-    let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
-        .expect("replacement selection");
+fn replacement_descriptor(
+    harness: &PaneHarness,
+    replacement: &InstallProviderInstrument,
+    sequence: u64,
+    cx: &mut VisualTestContext,
+) -> PaneProjectionEvent {
     let mut descriptor = cx.read(|cx| {
         harness
             .pane
@@ -4479,25 +4310,65 @@ fn check_switch_cover_through_ready(
     });
     descriptor.instrument = replacement.clone();
     descriptor.display_symbol = replacement.display_symbol.clone();
+    PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::BoundDescriptor {
+        generation: sequence,
+        descriptor: Box::new(descriptor),
+        provider_display_name: "Hyperliquid".into(),
+    })
+}
+
+fn eth_replacement(harness: &PaneHarness, cx: &mut VisualTestContext) -> InstallProviderInstrument {
+    let mut replacement = cx.read(|cx| {
+        harness
+            .pane
+            .read(cx)
+            .product
+            .clone()
+            .expect("original instrument")
+    });
+    replacement.instrument_id = "hyperliquid:perp:ETH".into();
+    replacement.provider_symbol = "ETH".into();
+    replacement.display_symbol = "ETH-USDC".into();
+    replacement
+}
+
+fn check_switch_cover_through_ready(
+    interval_only: bool,
+    snapshot_first: bool,
+    cx: &mut TestAppContext,
+) {
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let (replacement, replacement_interval) = if interval_only {
+        (
+            cx.read(|cx| {
+                harness
+                    .pane
+                    .read(cx)
+                    .product
+                    .clone()
+                    .expect("original instrument")
+            }),
+            ChartInterval::Minute5,
+        )
+    } else {
+        (eth_replacement(&harness, cx), ChartInterval::Minute1)
+    };
+    harness.pane.update(cx, |pane, cx| {
+        if interval_only {
+            assert!(pane.select_interval(replacement_interval, cx));
+        } else {
+            assert!(pane.select_installed_instrument(&replacement, cx));
+        }
+    });
+    let sequence = harness
+        .next_selection_sequence()
+        .expect("replacement selection");
     harness
         .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::BoundDescriptor {
-                generation: sequence,
-                descriptor: Box::new(descriptor),
-                provider_display_name: "Hyperliquid".into(),
-            },
-        ))
+        .send(replacement_descriptor(&harness, &replacement, sequence, cx))
         .expect("replacement descriptor");
-    harness
-        .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::EngineSelection {
-                sequence,
-                succeeded: true,
-            },
-        ))
-        .expect("selection commit");
+    harness.commit_selection(sequence);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 2);
         assert!(pane.showing_superseded_series());
@@ -4568,25 +4439,9 @@ fn pane_harness_watchlist_switch_adopts_the_runtime_bound_price_increment(cx: &m
         assert!(pane.select_installed_instrument(&saved, cx));
     });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .next_selection_sequence()
         .expect("watchlist selection");
-    let mut descriptor = cx.read(|cx| {
-        harness
-            .pane
-            .read(cx)
-            .descriptor
-            .clone()
-            .expect("fixture descriptor")
-    });
-    descriptor.instrument = current.clone();
-    descriptor.display_symbol = current.display_symbol.clone();
+    let descriptor = replacement_descriptor(&harness, &current, sequence, cx);
     let covering = harness.fixture_snapshot(&current, ChartInterval::Minute1, sequence, 13);
     let ready = harness.fixture_readiness(
         sequence,
@@ -4594,11 +4449,7 @@ fn pane_harness_watchlist_switch_adopts_the_runtime_bound_price_increment(cx: &m
         "watchlist series ready",
     );
     for event in [
-        PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::BoundDescriptor {
-            generation: sequence,
-            descriptor: Box::new(descriptor),
-            provider_display_name: "Hyperliquid".into(),
-        }),
+        descriptor,
         PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::EngineSelection {
             sequence,
             succeeded: true,
@@ -4629,7 +4480,11 @@ fn pane_harness_watchlist_switch_adopts_the_runtime_bound_price_increment(cx: &m
         Some(3),
         "the tape is drawn under the bound increment"
     );
-    let order_flow_notices = cx.read(|cx| {
+    assert_eq!(order_flow_notices(&harness, cx), 0);
+}
+
+fn order_flow_notices(harness: &PaneHarness, cx: &VisualTestContext) -> usize {
+    cx.read(|cx| {
         harness
             .window
             .read(cx)
@@ -4638,8 +4493,28 @@ fn pane_harness_watchlist_switch_adopts_the_runtime_bound_price_increment(cx: &m
             .iter()
             .filter(|notice| notice.key.kind == "order_flow")
             .count()
+    })
+}
+
+fn publish_provisional_tape(
+    harness: &PaneHarness,
+    provisional: &InstallProviderInstrument,
+    cx: &mut VisualTestContext,
+) {
+    harness
+        .publications
+        .send(PaneProjectionEvent::RuntimeProjection(
+            aeris_desktop::market_worker::RuntimeProjection::event(
+                FixtureMarketEvents::default().trade_tape(
+                    aeris_desktop::test_support::fixture_trade_tape(provisional, 1, 1, 3),
+                ),
+            ),
+        ))
+        .expect("provisional tape");
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
     });
-    assert_eq!(order_flow_notices, 0);
+    cx.run_until_parked();
 }
 
 fn assert_chart_presentation(
@@ -4679,14 +4554,7 @@ fn pane_harness_interval_switch_keeps_the_chosen_separate_pane_height(cx: &mut T
         chart.entity_id()
     });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .next_selection_sequence()
         .expect("interval selection");
     harness
         .publications
@@ -4731,17 +4599,7 @@ fn pane_harness_symbol_switch_retains_style_colors_and_scale_mode(cx: &mut TestA
 
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    let mut replacement = cx.read(|cx| {
-        harness
-            .pane
-            .read(cx)
-            .product
-            .clone()
-            .expect("original instrument")
-    });
-    replacement.instrument_id = "hyperliquid:perp:ETH".into();
-    replacement.provider_symbol = "ETH".into();
-    replacement.display_symbol = "ETH-USDC".into();
+    let replacement = eth_replacement(&harness, cx);
     let appearance = harness.pane.update(cx, |pane, cx| {
         pane.set_chart_type(ChartType::HollowCandles, cx);
         let chart = pane.chart.as_ref().expect("original chart").clone();
@@ -4756,24 +4614,9 @@ fn pane_harness_symbol_switch_retains_style_colors_and_scale_mode(cx: &mut TestA
         appearance
     });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .next_selection_sequence()
         .expect("instrument selection");
-    harness
-        .publications
-        .send(PaneProjectionEvent::LocalCommandOutcome(
-            LocalCommandOutcome::EngineSelection {
-                sequence,
-                succeeded: true,
-            },
-        ))
-        .expect("selection commit");
+    harness.commit_selection(sequence);
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
@@ -4825,18 +4668,8 @@ fn pane_harness_retired_initial_descriptor_does_not_rewrite_selected_terms(
             .clone()
             .expect("initial instrument")
     });
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("command receiver")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("interval selection");
     stale.price_increment = Some(999);
     for marker_first in [false, true] {
@@ -4977,14 +4810,7 @@ fn pane_harness_failed_pending_instrument_keeps_previous_identity(cx: &mut TestA
         assert!(pane.select_installed_instrument(&replacement, cx));
     });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("command receiver")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .next_selection_sequence()
         .expect("instrument selection");
     harness
         .publications
@@ -5062,31 +4888,27 @@ fn pane_harness_invalid_restored_chart_zone_renders_one_notice_on_repeat(cx: &mu
     );
 }
 
-#[gpui::test]
-fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_fields(
-    cx: &mut TestAppContext,
+fn verify_order_lines_disabled(harness: &PaneHarness, cx: &mut VisualTestContext) {
+    cx.read(|cx| {
+        assert!(
+            !harness
+                .pane
+                .read(cx)
+                .chart
+                .as_ref()
+                .expect("startup chart")
+                .read(cx)
+                .order_lines_extend_left(),
+            "a failed time zone must not skip the order-line setting"
+        );
+    });
+}
+
+fn verify_saved_setting_failure(
+    harness: &PaneHarness,
+    private_zone: &str,
+    cx: &mut VisualTestContext,
 ) {
-    let private_zone = "private-credential-sentinel/Zone";
-    let restore = WorkspaceSurfaceRestore {
-        chart: Some(WorkspaceChartState {
-            time_zone: private_zone.into(),
-            extend_order_lines_left: Some(false),
-            appearance: Some(WorkspaceChartAppearanceState {
-                grid_style: u32::MAX,
-                ..WorkspaceChartAppearanceState::default()
-            }),
-            order_flow: Some(WorkspaceOrderFlowSettingsState {
-                display_mode: u32::MAX,
-                ..WorkspaceOrderFlowSettingsState::default()
-            }),
-            ..WorkspaceChartState::default()
-        }),
-        ..WorkspaceSurfaceRestore::default()
-    };
-    let (mut harness, cx) = PaneHarness::open_with_restore(restore, cx);
-    harness.publish_snapshot(12, cx);
-    harness.reinstall_snapshot(12, cx);
-    cx.run_until_parked();
     cx.read(|cx| {
         assert!(
             !harness
@@ -5112,6 +4934,34 @@ fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_field
             notification_center::NoticeSource::Pane(harness.pane.entity_id().as_u64())
         );
     });
+}
+
+#[gpui::test]
+fn pane_harness_invalid_saved_presentation_reports_one_notice_for_multiple_fields(
+    cx: &mut TestAppContext,
+) {
+    let private_zone = "private-credential-sentinel/Zone";
+    let restore = WorkspaceSurfaceRestore {
+        chart: Some(WorkspaceChartState {
+            time_zone: private_zone.into(),
+            extend_order_lines_left: Some(false),
+            appearance: Some(WorkspaceChartAppearanceState {
+                grid_style: u32::MAX,
+                ..WorkspaceChartAppearanceState::default()
+            }),
+            order_flow: Some(WorkspaceOrderFlowSettingsState {
+                display_mode: u32::MAX,
+                ..WorkspaceOrderFlowSettingsState::default()
+            }),
+            ..WorkspaceChartState::default()
+        }),
+        ..WorkspaceSurfaceRestore::default()
+    };
+    let (mut harness, cx) = PaneHarness::open_with_restore(restore, cx);
+    harness.publish_snapshot(12, cx);
+    harness.reinstall_snapshot(12, cx);
+    cx.run_until_parked();
+    verify_saved_setting_failure(&harness, private_zone, cx);
     harness.pane.update(cx, |pane, cx| {
         let mut appearance = pane
             .chart
@@ -5176,19 +5026,7 @@ fn pane_harness_startup_chart_setter_failure_dedupes_and_snapshot_recovery_clear
         assert!(harness.pane.read(cx).chart.is_none());
     });
     harness.publish_snapshot(12, cx);
-    cx.read(|cx| {
-        assert!(
-            !harness
-                .pane
-                .read(cx)
-                .chart
-                .as_ref()
-                .expect("startup chart")
-                .read(cx)
-                .order_lines_extend_left(),
-            "a failed time zone must not skip the order-line setting"
-        );
-    });
+    verify_order_lines_disabled(&harness, cx);
     cx.run_until_parked();
     cx.read(|cx| {
         assert_eq!(harness.window.read(cx).toaster.notices().len(), 1);
@@ -5299,11 +5137,7 @@ fn pane_harness_secret_bearing_restore_failure_redacts_notice_and_diagnostic(
     std::fs::remove_dir_all(root).expect("test log cleanup");
 }
 
-#[gpui::test]
-fn pane_harness_full_symbol_search_queue_reports_once_and_a_retry_clears(cx: &mut TestAppContext) {
-    let (harness, cx) = PaneHarness::open(cx);
-    let commands = harness.commands.as_ref().expect("command receiver");
-    while commands.try_recv().is_ok() {}
+fn reject_search_on_full_queue(harness: &PaneHarness, cx: &mut VisualTestContext) {
     harness.pane.update(cx, |pane, _| {
         for _ in 0..8 {
             pane.market_worker
@@ -5354,6 +5188,14 @@ fn pane_harness_full_symbol_search_queue_reports_once_and_a_retry_clears(cx: &mu
         cx.debug_bounds("toast").is_some(),
         "search failure rendered a card"
     );
+}
+
+#[gpui::test]
+fn pane_harness_full_symbol_search_queue_reports_once_and_a_retry_clears(cx: &mut TestAppContext) {
+    let (harness, cx) = PaneHarness::open(cx);
+    let commands = harness.commands.as_ref().expect("command receiver");
+    while commands.try_recv().is_ok() {}
+    reject_search_on_full_queue(&harness, cx);
 
     while commands.try_recv().is_ok() {}
     harness.pane.update(cx, |pane, cx| {
@@ -5433,12 +5275,7 @@ fn pane_harness_catalog_ready_starts_one_first_listing_and_stops(cx: &mut TestAp
     harness.pane.update(cx, |pane, cx| {
         assert_eq!(pane.poll_market_worker(cx), 1);
     });
-    let first: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
-        .filter_map(|command| match command {
-            MarketWorkerCommand::ProviderSearch(request) => Some(request),
-            _ => None,
-        })
-        .collect();
+    let first = provider_searches(commands);
     assert_eq!(
         first.len(),
         1,
@@ -5479,44 +5316,24 @@ fn pane_harness_catalog_ready_starts_one_first_listing_and_stops(cx: &mut TestAp
         "an answered listing is not repeated"
     );
 }
-#[gpui::test]
-fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listing(
-    cx: &mut TestAppContext,
-) {
-    let (harness, cx) = PaneHarness::open(cx);
-    let commands = harness.commands.as_ref().expect("command receiver");
-    let searches = || {
-        std::iter::from_fn(|| commands.try_recv().ok())
-            .filter_map(|command| match command {
-                MarketWorkerCommand::ProviderSearch(request) => Some(Ok(request)),
-                MarketWorkerCommand::SelectCatalog(request) => Some(Err(request)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let query = |cx: &mut VisualTestContext| {
-        cx.read(|cx| {
-            harness
-                .pane
-                .read(cx)
-                .symbol_entry
-                .input()
-                .map(|input| input.read(cx).value().to_string())
+fn provider_searches(
+    commands: &mpsc::Receiver<MarketWorkerCommand>,
+) -> Vec<SearchProviderInstruments> {
+    std::iter::from_fn(|| commands.try_recv().ok())
+        .filter_map(|command| match command {
+            MarketWorkerCommand::ProviderSearch(request) => Some(request),
+            _ => None,
         })
-    };
-    cx.update(|window, cx| {
-        harness.pane.update(cx, |pane, cx| {
-            pane.choose_symbol_scope(SymbolSearchScope::Provider("rithmic"), window, cx);
-        });
-    });
-    let listing = searches();
-    assert_eq!(listing.len(), 1, "provider switch sends one listing search");
-    let listing = listing[0].as_ref().expect("a listing search");
-    assert_eq!(listing.provider, "rithmic");
-    assert_eq!(listing.query, "", "an empty query lists products");
-    assert_eq!(query(cx).as_deref(), Some(""));
+        .collect::<Vec<_>>()
+}
+
+fn choose_front_month(
+    harness: &PaneHarness,
+    listing: &SearchProviderInstruments,
+    cx: &mut VisualTestContext,
+) {
     complete_fixture_search(
-        &harness,
+        harness,
         listing,
         ProviderInstrumentSummary {
             kind: ProviderInstrumentKind::Product,
@@ -5544,6 +5361,47 @@ fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listi
             "Enter on a product opens its front month"
         );
     });
+}
+
+fn symbol_query(harness: &PaneHarness, cx: &mut VisualTestContext) -> Option<String> {
+    cx.read(|cx| {
+        harness
+            .pane
+            .read(cx)
+            .symbol_entry
+            .input()
+            .map(|input| input.read(cx).value().to_string())
+    })
+}
+
+#[gpui::test]
+fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listing(
+    cx: &mut TestAppContext,
+) {
+    let (harness, cx) = PaneHarness::open(cx);
+    let commands = harness.commands.as_ref().expect("command receiver");
+    let searches = || {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MarketWorkerCommand::ProviderSearch(request) => Some(Ok(request)),
+                MarketWorkerCommand::SelectCatalog(request) => Some(Err(request)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let query = |cx: &mut VisualTestContext| symbol_query(&harness, cx);
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.choose_symbol_scope(SymbolSearchScope::Provider("rithmic"), window, cx);
+        });
+    });
+    let listing = searches();
+    assert_eq!(listing.len(), 1, "provider switch sends one listing search");
+    let listing = listing[0].as_ref().expect("a listing search");
+    assert_eq!(listing.provider, "rithmic");
+    assert_eq!(listing.query, "", "an empty query lists products");
+    assert_eq!(query(cx).as_deref(), Some(""));
+    choose_front_month(&harness, listing, cx);
     let contracts = searches();
     assert_eq!(
         contracts.len(),
@@ -5610,14 +5468,7 @@ fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut Te
     let (harness, cx) = PaneHarness::open(cx);
     let commands = harness.commands.as_ref().expect("command receiver");
     while commands.try_recv().is_ok() {}
-    let searches = || {
-        std::iter::from_fn(|| commands.try_recv().ok())
-            .filter_map(|command| match command {
-                MarketWorkerCommand::ProviderSearch(request) => Some(request),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
+    let searches = || provider_searches(commands);
     cx.update(|window, cx| {
         harness.pane.update(cx, |pane, cx| {
             pane.choose_symbol_scope(SymbolSearchScope::All, window, cx);
@@ -5671,6 +5522,14 @@ fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut Te
         assert_eq!(pane.symbol_selector_status(), "Searching provider markets");
     });
 
+    verify_exchange_scope(&harness, commands, cx);
+}
+
+fn verify_exchange_scope(
+    harness: &PaneHarness,
+    commands: &mpsc::Receiver<MarketWorkerCommand>,
+    cx: &mut VisualTestContext,
+) {
     let exchange = ExchangeCode::new("Hyperliquid").expect("exchange code");
     cx.update(|window, cx| {
         harness.pane.update(cx, |pane, cx| {
@@ -5695,7 +5554,7 @@ fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut Te
             );
         });
     });
-    let scoped = searches();
+    let scoped = provider_searches(commands);
     assert_eq!(
         scoped.len(),
         1,
@@ -5808,35 +5667,10 @@ fn pane_harness_verified_terms_draw_the_tape_the_provisional_descriptor_could_no
     harness.pane.update(cx, |pane, cx| {
         pane.set_chart_type(ChartType::Footprint, cx);
     });
-    harness
-        .publications
-        .send(PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(
-                FixtureMarketEvents::default().trade_tape(
-                    aeris_desktop::test_support::fixture_trade_tape(&provisional, 1, 1, 3),
-                ),
-            ),
-        ))
-        .expect("provisional tape");
-    harness.pane.update(cx, |pane, cx| {
-        assert_eq!(pane.poll_market_worker(cx), 1);
-    });
-    cx.run_until_parked();
+    publish_provisional_tape(&harness, &provisional, cx);
     let chart = cx.read(|cx| harness.pane.read(cx).chart.clone().expect("chart"));
     assert_eq!(applied_tape_ordinal(&chart, &instrument_id, 1, cx), None);
-    let order_flow_notices = |cx: &VisualTestContext| {
-        cx.read(|cx| {
-            harness
-                .window
-                .read(cx)
-                .toaster
-                .notices()
-                .iter()
-                .filter(|notice| notice.key.kind == "order_flow")
-                .count()
-        })
-    };
-    assert_eq!(order_flow_notices(cx), 1);
+    assert_eq!(order_flow_notices(&harness, cx), 1);
 
     let mut verified = provisional;
     verified.price_increment = Some(1);
@@ -5865,7 +5699,7 @@ fn pane_harness_verified_terms_draw_the_tape_the_provisional_descriptor_could_no
         Some(3),
         "the retained tape is drawn under the verified increment without a new reset"
     );
-    assert_eq!(order_flow_notices(cx), 0);
+    assert_eq!(order_flow_notices(&harness, cx), 0);
 }
 
 #[gpui::test]
@@ -5883,34 +5717,9 @@ fn pane_harness_a_candle_chart_without_a_price_increment_posts_no_order_flow_not
             .expect("initial instrument")
     });
     assert_eq!(provisional.price_increment, None);
-    harness
-        .publications
-        .send(PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(
-                FixtureMarketEvents::default().trade_tape(
-                    aeris_desktop::test_support::fixture_trade_tape(&provisional, 1, 1, 3),
-                ),
-            ),
-        ))
-        .expect("provisional tape");
-    harness.pane.update(cx, |pane, cx| {
-        assert_eq!(pane.poll_market_worker(cx), 1);
-    });
-    cx.run_until_parked();
-    let order_flow_notices = |cx: &VisualTestContext| {
-        cx.read(|cx| {
-            harness
-                .window
-                .read(cx)
-                .toaster
-                .notices()
-                .iter()
-                .filter(|notice| notice.key.kind == "order_flow")
-                .count()
-        })
-    };
+    publish_provisional_tape(&harness, &provisional, cx);
     assert_eq!(
-        order_flow_notices(cx),
+        order_flow_notices(&harness, cx),
         0,
         "a chart drawing nothing from the tape has nothing to warn about"
     );
@@ -5920,23 +5729,17 @@ fn pane_harness_a_candle_chart_without_a_price_increment_posts_no_order_flow_not
     });
     cx.run_until_parked();
     assert_eq!(
-        order_flow_notices(cx),
+        order_flow_notices(&harness, cx),
         1,
         "turning on a tape study without an increment explains why it stays empty"
     );
 }
 
-#[gpui::test]
-fn pane_harness_rejected_symbol_selection_redacts_detail_and_commit_clears(
-    cx: &mut TestAppContext,
-) {
-    let (harness, cx) = PaneHarness::open(cx);
-    let commands = harness.commands.as_ref().expect("command receiver");
-    while commands.try_recv().is_ok() {}
-    let instrument = local_state::fixture_workspace().watchlist_entries[0]
-        .instrument
-        .clone()
-        .expect("fixture product");
+fn rejected_catalog_requests(
+    harness: &PaneHarness,
+    commands: &mpsc::Receiver<MarketWorkerCommand>,
+    cx: &mut VisualTestContext,
+) -> ProviderId {
     let provider = harness.pane.update(cx, |pane, _| {
         let request = chart_provider_search(pane, "BTC");
         assert!(pane.symbol_entry.browser_mut().apply_results(
@@ -5982,11 +5785,15 @@ fn pane_harness_rejected_symbol_selection_redacts_detail_and_commit_clears(
             assert_eq!(pane.poll_market_worker(cx), 1);
         });
     }
+    provider
+}
+
+fn verify_redacted_failure(harness: &PaneHarness, title: &str, cx: &mut VisualTestContext) {
     cx.run_until_parked();
     cx.read(|cx| {
         let toaster = &harness.window.read(cx).toaster;
         assert_eq!(toaster.notices().len(), 1);
-        assert_eq!(toaster.notices()[0].title, "Market selection unavailable");
+        assert_eq!(toaster.notices()[0].title, title);
         assert!(
             !toaster.notices()[0]
                 .detail
@@ -6001,6 +5808,21 @@ fn pane_harness_rejected_symbol_selection_redacts_detail_and_commit_clears(
         cx.debug_bounds("toast").is_some(),
         "selection failure rendered"
     );
+}
+
+#[gpui::test]
+fn pane_harness_rejected_symbol_selection_redacts_detail_and_commit_clears(
+    cx: &mut TestAppContext,
+) {
+    let (harness, cx) = PaneHarness::open(cx);
+    let commands = harness.commands.as_ref().expect("command receiver");
+    while commands.try_recv().is_ok() {}
+    let instrument = local_state::fixture_workspace().watchlist_entries[0]
+        .instrument
+        .clone()
+        .expect("fixture product");
+    let provider = rejected_catalog_requests(&harness, commands, cx);
+    verify_redacted_failure(&harness, "Market selection unavailable", cx);
     harness.pane.update(cx, |pane, cx| {
         assert!(pane.select_instrument(
             InstrumentMenuSelection::SearchResult { provider, index: 0 },
@@ -6088,7 +5910,13 @@ fn pane_harness_resource_class_failure_deduplicates_and_retry_clears(cx: &mut Te
             1
         );
     });
-    while harness.commands.as_ref().unwrap().try_recv().is_ok() {}
+    while harness
+        .commands
+        .as_ref()
+        .expect("as_ref should be present")
+        .try_recv()
+        .is_ok()
+    {}
     harness.pane.update(cx, |pane, cx| {
         pane.set_market_resource_class(ConsumerResourceClass::Foreground, cx);
     });
@@ -6365,27 +6193,23 @@ fn pane_harness_unsupported_zone_renders_one_sanitized_notice_and_valid_zone_cle
     cx.read(|cx| assert_eq!(harness.window.read(cx).toaster.notices(), []));
 }
 
+fn queue_fixture_sma(harness: &PaneHarness, sequence: u64, cx: &mut VisualTestContext) {
+    harness.pane.update(cx, |pane, _| {
+        pane.studies.insert_pending(
+            sequence,
+            PendingRuntimeStudyState::edited(
+                workspace_surface::default_runtime_study(sequence, ChartIndicator::Sma, true)
+                    .expect("fixture study"),
+            ),
+        );
+    });
+}
+
 #[gpui::test]
 fn pane_harness_study_registration_failures_redact_and_success_clears(cx: &mut TestAppContext) {
     let (harness, cx) = PaneHarness::open(cx);
     for sequence in 1..=2 {
-        harness.pane.update(cx, |pane, _| {
-            pane.studies.insert_pending(
-                sequence,
-                PendingRuntimeStudyState {
-                    persisted: workspace_surface::default_runtime_study(
-                        sequence,
-                        ChartIndicator::Sma,
-                        true,
-                    )
-                    .expect("fixture study"),
-                    resolved_chart_series: None,
-                    remove_on_registration: false,
-                    persist_on_registration: true,
-                    blocked: false,
-                },
-            );
-        });
+        queue_fixture_sma(&harness, sequence, cx);
         harness
             .publications
             .send(PaneProjectionEvent::LocalCommandOutcome(
@@ -6399,35 +6223,8 @@ fn pane_harness_study_registration_failures_redact_and_success_clears(cx: &mut T
             assert_eq!(pane.poll_market_worker(cx), 1);
         });
     }
-    cx.run_until_parked();
-    cx.read(|cx| {
-        let toaster = &harness.window.read(cx).toaster;
-        assert_eq!(toaster.notices().len(), 1);
-        assert_eq!(toaster.notices()[0].title, "Study unavailable");
-        assert!(
-            !toaster.notices()[0]
-                .detail
-                .contains("private-credential-sentinel")
-        );
-        assert_eq!(
-            toaster.live_notice_cards(toaster::ToastStack::of(&harness.pane)),
-            1
-        );
-    });
-    assert!(cx.debug_bounds("toast").is_some(), "study failure rendered");
-    harness.pane.update(cx, |pane, _| {
-        pane.studies.insert_pending(
-            3,
-            PendingRuntimeStudyState {
-                persisted: workspace_surface::default_runtime_study(3, ChartIndicator::Sma, true)
-                    .expect("fixture study"),
-                resolved_chart_series: None,
-                remove_on_registration: false,
-                persist_on_registration: true,
-                blocked: false,
-            },
-        );
-    });
+    verify_redacted_failure(&harness, "Study unavailable", cx);
+    queue_fixture_sma(&harness, 3, cx);
     for result in [
         Ok(StudyInstanceId::try_from_u64(1).expect("fixture identity")),
         Err("retired-registration-error".to_string()),
@@ -6464,14 +6261,10 @@ fn pane_harness_study_registration_failures_redact_and_success_clears(cx: &mut T
 }
 
 fn deferred_sma_study() -> PendingRuntimeStudyState {
-    PendingRuntimeStudyState {
-        persisted: workspace_surface::default_runtime_study(1, ChartIndicator::Sma, true)
+    PendingRuntimeStudyState::restored(
+        workspace_surface::default_runtime_study(1, ChartIndicator::Sma, true)
             .expect("fixture study"),
-        resolved_chart_series: None,
-        remove_on_registration: false,
-        persist_on_registration: false,
-        blocked: false,
-    }
+    )
 }
 
 #[gpui::test]
@@ -6527,7 +6320,7 @@ fn pane_harness_unqueueable_deferred_study_reports_once_instead_of_every_poll(
     requests.try_iter().for_each(drop);
     let study_posts = std::rc::Rc::new(std::cell::Cell::new(0_usize));
     cx.update(|_, cx| {
-        let study_posts = study_posts.clone();
+        let study_posts = Rc::clone(&study_posts);
         cx.subscribe(&harness.pane, move |_, event: &PaneNoticeEvent, _| {
             if let PaneNoticeEvent::Post(notice) = event
                 && notice.key.kind == "study"
@@ -6598,50 +6391,53 @@ fn pane_harness_removed_volume_settings_renders_once_and_readd_clears(cx: &mut T
     cx.read(|cx| assert_eq!(harness.window.read(cx).toaster.notices(), []));
 }
 
+fn connection_event(
+    provider: String,
+    generation: Option<u64>,
+    state: aeris_market_runtime::ProviderConnectionState,
+    epochs: &mut aeris_market_runtime::fence::EpochSequence<
+        aeris_market_runtime::fence::ConsumerTag,
+    >,
+) -> PaneProjectionEvent {
+    use aeris_market_runtime::fence::Fenced;
+    PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection {
+        event: Fenced {
+            epoch: epochs.next(),
+            value: aeris_market_runtime::MarketRuntimeEvent::ProviderState(
+                aeris_market_runtime::ProviderState {
+                    provider,
+                    state,
+                    generation: 1,
+                    detail: Some("private-credential-sentinel".into()),
+                    transport_rtt_nanos: generation.map(|_| 12_500_000),
+                },
+            ),
+        },
+        selection_generation: generation,
+        received_unix_nanos: None,
+        recovery_request_id: None,
+    })
+}
+
 #[gpui::test]
 fn pane_harness_fenced_provider_state_rejects_wrong_provider_and_retired_selection(
     cx: &mut TestAppContext,
 ) {
-    use aeris_market_runtime::fence::{ConsumerTag, EpochSequence, Fenced};
+    use aeris_market_runtime::fence::{ConsumerTag, EpochSequence};
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
     let provider = cx.read(|cx| {
-        harness
-            .pane
-            .read(cx)
-            .product
-            .as_ref()
-            .expect("product")
-            .provider
-            .clone()
+        let pane = harness.pane.read(cx);
+        pane.product.as_ref().expect("product").provider.clone()
     });
     let mut epochs = EpochSequence::<ConsumerTag>::default();
-    let connection = |provider: String, generation, state, epoch| {
-        PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection {
-            event: Fenced {
-                epoch,
-                value: aeris_market_runtime::MarketRuntimeEvent::ProviderState(
-                    aeris_market_runtime::ProviderState {
-                        provider,
-                        state,
-                        generation: 1,
-                        detail: Some("private-credential-sentinel".into()),
-                        transport_rtt_nanos: Some(12_500_000),
-                    },
-                ),
-            },
-            selection_generation: Some(generation),
-            received_unix_nanos: None,
-            recovery_request_id: None,
-        })
-    };
     harness
         .publications
-        .send(connection(
+        .send(connection_event(
             "wrong-provider".into(),
-            1,
+            Some(1),
             aeris_market_runtime::ProviderConnectionState::Failed,
-            epochs.next(),
+            &mut epochs,
         ))
         .expect("wrong provider");
     harness.pane.update(cx, |pane, cx| {
@@ -6650,19 +6446,11 @@ fn pane_harness_fenced_provider_state_rejects_wrong_provider_and_retired_selecti
     });
     harness
         .publications
-        .send(PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(Fenced {
-                epoch: epochs.next(),
-                value: aeris_market_runtime::MarketRuntimeEvent::ProviderState(
-                    aeris_market_runtime::ProviderState {
-                        provider: provider.clone(),
-                        state: aeris_market_runtime::ProviderConnectionState::Failed,
-                        generation: 1,
-                        detail: None,
-                        transport_rtt_nanos: None,
-                    },
-                ),
-            }),
+        .send(connection_event(
+            provider.clone(),
+            None,
+            aeris_market_runtime::ProviderConnectionState::Failed,
+            &mut epochs,
         ))
         .expect("missing selection metadata");
     harness.pane.update(cx, |pane, cx| {
@@ -6671,11 +6459,11 @@ fn pane_harness_fenced_provider_state_rejects_wrong_provider_and_retired_selecti
     });
     harness
         .publications
-        .send(connection(
+        .send(connection_event(
             provider.clone(),
-            0,
+            Some(0),
             aeris_market_runtime::ProviderConnectionState::Failed,
-            epochs.next(),
+            &mut epochs,
         ))
         .expect("retired provider state");
     harness.pane.update(cx, |pane, cx| {
@@ -6684,11 +6472,11 @@ fn pane_harness_fenced_provider_state_rejects_wrong_provider_and_retired_selecti
     });
     harness
         .publications
-        .send(connection(
+        .send(connection_event(
             provider,
-            1,
+            Some(1),
             aeris_market_runtime::ProviderConnectionState::Online,
-            epochs.next(),
+            &mut epochs,
         ))
         .expect("current provider state");
     harness.pane.update(cx, |pane, cx| {
@@ -6702,18 +6490,8 @@ fn pane_harness_fenced_provider_state_rejects_wrong_provider_and_retired_selecti
 fn pane_harness_connection_rejects_pending_and_retired_selection(cx: &mut TestAppContext) {
     let (mut harness, cx) = PaneHarness::open(cx);
     harness.publish_snapshot(12, cx);
-    harness.pane.update(cx, |pane, cx| {
-        assert!(pane.select_interval(ChartInterval::Minute5, cx));
-    });
     let sequence = harness
-        .commands
-        .as_ref()
-        .expect("commands")
-        .try_iter()
-        .find_map(|command| match command {
-            MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
-            _ => None,
-        })
+        .begin_interval_switch(ChartInterval::Minute5, cx)
         .expect("selection");
     let connection = |generation, state, rtt| PaneProjectionEvent::SessionStatus {
         generation,
@@ -6866,7 +6644,13 @@ fn pane_harness_repeated_series_dispatch_failure_has_one_notice_and_retry_clears
             1
         );
     });
-    while harness.commands.as_ref().unwrap().try_recv().is_ok() {}
+    while harness
+        .commands
+        .as_ref()
+        .expect("as_ref should be present")
+        .try_recv()
+        .is_ok()
+    {}
     harness.pane.update(cx, |pane, cx| {
         assert!(pane.select_interval(ChartInterval::Minute5, cx));
     });
@@ -7174,27 +6958,12 @@ fn replacement_chart_requests_the_current_trading_projection(cx: &mut TestAppCon
     });
 }
 
-#[gpui::test]
-fn descriptor_labels_render_without_desktop_mapping(cx: &mut TestAppContext) {
-    let (mut harness, cx) = PaneHarness::open(cx);
-    let mut descriptor = cx.read(|cx| {
-        harness
-            .pane
-            .read(cx)
-            .descriptor
-            .clone()
-            .expect("fixture descriptor")
-    });
-    descriptor.instrument.provider = "fixture-provider".into();
-    descriptor.instrument.instrument_id = "opaque-7a1f".into();
-    descriptor.instrument.entitlement_id = "fixture-access".into();
-    descriptor.entitlement_id = "fixture-access".into();
-    descriptor.instrument.display_symbol = "outdated installed symbol".into();
-    descriptor.display_symbol = "Fixture Symbol".into();
-    descriptor.venue = "Fixture Exchange".into();
-    descriptor.asset_class = aeris_instruments::InstrumentClass::Equity;
-    descriptor.currency = Some("EUR".into());
-    let product = descriptor.instrument.clone();
+fn bind_opaque_product(
+    harness: &PaneHarness,
+    descriptor: &aeris_market_runtime::InstrumentDescriptor,
+    product: &InstallProviderInstrument,
+    cx: &mut VisualTestContext,
+) {
     harness
         .pane
         .update(cx, |pane, _| pane.product = Some(product.clone()));
@@ -7220,6 +6989,14 @@ fn descriptor_labels_render_without_desktop_mapping(cx: &mut TestAppContext) {
     harness
         .pane
         .update(cx, |pane, cx| assert_eq!(pane.poll_market_worker(cx), 2));
+}
+
+#[gpui::test]
+fn descriptor_labels_render_without_desktop_mapping(cx: &mut TestAppContext) {
+    let (mut harness, cx) = PaneHarness::open(cx);
+    let descriptor = opaque_descriptor(&harness, cx);
+    let product = descriptor.instrument.clone();
+    bind_opaque_product(&harness, &descriptor, &product, cx);
     let route = FixtureSeries {
         series: aeris_market_data::BarSeriesKey {
             provider_id: product.provider.clone(),
@@ -7260,6 +7037,30 @@ fn descriptor_labels_render_without_desktop_mapping(cx: &mut TestAppContext) {
             "Fixture Symbol · 1m · Fixture Venue"
         );
     });
+}
+
+fn opaque_descriptor(
+    harness: &PaneHarness,
+    cx: &mut VisualTestContext,
+) -> aeris_market_runtime::InstrumentDescriptor {
+    let mut descriptor = cx.read(|cx| {
+        harness
+            .pane
+            .read(cx)
+            .descriptor
+            .clone()
+            .expect("fixture descriptor")
+    });
+    descriptor.instrument.provider = "fixture-provider".into();
+    descriptor.instrument.instrument_id = "opaque-7a1f".into();
+    descriptor.instrument.entitlement_id = "fixture-access".into();
+    descriptor.entitlement_id = "fixture-access".into();
+    descriptor.instrument.display_symbol = "outdated installed symbol".into();
+    descriptor.display_symbol = "Fixture Symbol".into();
+    descriptor.venue = "Fixture Exchange".into();
+    descriptor.asset_class = aeris_instruments::InstrumentClass::Equity;
+    descriptor.currency = Some("EUR".into());
+    descriptor
 }
 
 #[gpui::test]
@@ -7330,36 +7131,10 @@ fn pane_harness_recording_replay_refuses_orders_and_is_never_saved(cx: &mut Test
     let subscription = owner.subscribe().expect("owner subscription");
     let mut product = aeris_desktop::test_support::fixture_public_crypto();
     product.instrument_id = instrument.as_str().into();
-    let (mut harness, cx) = PaneHarness::open_with_product_and_owner(
-        WorkspaceSurfaceRestore::default(),
-        false,
-        product,
-        ChartInterval::Minute1,
-        Some(owner.clone()),
-        cx,
-    );
-    harness.publish_snapshot(120, cx);
-    harness.adopt_owner_publication(&subscription, cx);
+    let (harness, cx) = PaneHarness::open_trading(&owner, &subscription, product, 120, cx);
     cx.run_until_parked();
-    let replay_provider = aeris_market_providers::published_provider_descriptors()
-        .iter()
-        .map(|descriptor| descriptor.id)
-        .find(|id| aeris_market_runtime::is_recording_replay_provider(id))
-        .expect("the replay source is registered");
-
     harness.pane.update(cx, |pane, cx| {
-        assert!(!pane.recording_replay_on());
-        assert_eq!(pane.persisted_product().as_ref(), pane.product.as_ref());
-        let mut replay = pane.product.clone().expect("live instrument");
-        replay.provider = replay_provider.into();
-        replay.instrument_id = "replay-fixture".into();
-        pane.product = Some(replay);
-        assert!(pane.recording_replay_on());
-        assert_eq!(
-            pane.persisted_product(),
-            None,
-            "a replay opened without an earlier instrument saves no instrument"
-        );
+        install_recording_without_prior_instrument(pane);
 
         let chart = pane.chart.clone().expect("chart");
         let intent = ChartTradingIntent {
@@ -7413,4 +7188,24 @@ fn pane_harness_recording_replay_refuses_orders_and_is_never_saved(cx: &mut Test
         .shutdown(aeris_desktop::test_support::TRADING_OWNER_TEST_SHUTDOWN)
         .expect("owner stopped");
     std::fs::remove_dir_all(root).expect("remove test root");
+}
+
+fn install_recording_without_prior_instrument(pane: &mut WorkspaceSurface) {
+    let replay_provider = aeris_market_providers::published_provider_descriptors()
+        .iter()
+        .map(|descriptor| descriptor.id)
+        .find(|id| aeris_market_runtime::is_recording_replay_provider(id))
+        .expect("the replay source is registered");
+    assert!(!pane.recording_replay_on());
+    assert_eq!(pane.persisted_product().as_ref(), pane.product.as_ref());
+    let mut replay = pane.product.clone().expect("live instrument");
+    replay.provider = replay_provider.into();
+    replay.instrument_id = "replay-fixture".into();
+    pane.product = Some(replay);
+    assert!(pane.recording_replay_on());
+    assert_eq!(
+        pane.persisted_product(),
+        None,
+        "a replay opened without an earlier instrument saves no instrument"
+    );
 }

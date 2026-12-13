@@ -217,7 +217,6 @@ impl DesktopLifecycle {
         }))
     }
 
-    #[cfg(test)]
     pub(super) fn shutdown_started(&self) -> bool {
         self.shutdown_started.get()
     }

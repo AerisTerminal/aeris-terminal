@@ -29,6 +29,13 @@ const TRADE_BAR_BUTTON_WIDTH: f32 = 56.0;
 /// Keeps the quantity menu clear of the window edges when it has to slide inside.
 const QUANTITY_MENU_WINDOW_MARGIN: f32 = 8.0;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum QuantityMenu {
+    Closed,
+    Editing,
+    Invalid,
+}
+
 /// The editing state of the surface's quantity controls.
 pub(super) struct OrderQuantityControls {
     ticket_input: Entity<InputState>,
@@ -36,8 +43,7 @@ pub(super) struct OrderQuantityControls {
     /// last valid one until the field is corrected or left.
     ticket_invalid: bool,
     menu_input: Entity<InputState>,
-    menu_invalid: bool,
-    menu_open: bool,
+    menu: QuantityMenu,
     /// Window bounds of the chart bar's quantity trigger from the latest prepaint.
     menu_trigger: Option<Bounds<Pixels>>,
 }
@@ -56,8 +62,7 @@ impl OrderQuantityControls {
             ticket_input,
             ticket_invalid: false,
             menu_input,
-            menu_invalid: false,
-            menu_open: false,
+            menu: QuantityMenu::Closed,
             menu_trigger: None,
         }
     }
@@ -65,6 +70,13 @@ impl OrderQuantityControls {
     /// The ticket field holds text that is not a valid quantity.
     pub(super) const fn ticket_invalid(&self) -> bool {
         self.ticket_invalid
+    }
+    pub(super) const fn menu_invalid(&self) -> bool {
+        matches!(self.menu, QuantityMenu::Invalid)
+    }
+
+    pub(super) const fn menu_open(&self) -> bool {
+        !matches!(self.menu, QuantityMenu::Closed)
     }
 }
 
@@ -76,14 +88,6 @@ impl OrderQuantityControls {
 
     pub(super) const fn menu_input(&self) -> &Entity<InputState> {
         &self.menu_input
-    }
-
-    pub(super) const fn menu_invalid(&self) -> bool {
-        self.menu_invalid
-    }
-
-    pub(super) const fn menu_open(&self) -> bool {
-        self.menu_open
     }
 }
 
@@ -125,8 +129,8 @@ pub(super) fn subscribe_order_quantity_inputs(
             };
             menu_surface.update(cx, |surface, surface_cx| match event {
                 InputEvent::Change => {
-                    if surface.order_quantity.menu_invalid {
-                        surface.order_quantity.menu_invalid = false;
+                    if surface.order_quantity.menu_invalid() {
+                        surface.order_quantity.menu = QuantityMenu::Editing;
                         surface_cx.notify();
                     }
                 }
@@ -183,12 +187,11 @@ impl WorkspaceSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.order_quantity.menu_open {
+        if self.order_quantity.menu_open() {
             self.close_order_quantity_menu(window, cx);
             return;
         }
-        self.order_quantity.menu_open = true;
-        self.order_quantity.menu_invalid = false;
+        self.order_quantity.menu = QuantityMenu::Editing;
         self.order_quantity
             .menu_input
             .update(cx, |input, input_cx| {
@@ -203,11 +206,10 @@ impl WorkspaceSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.order_quantity.menu_open {
+        if !self.order_quantity.menu_open() {
             return;
         }
-        self.order_quantity.menu_open = false;
-        self.order_quantity.menu_invalid = false;
+        self.order_quantity.menu = QuantityMenu::Closed;
         self.focus_keyboard(window, cx);
         cx.notify();
     }
@@ -227,11 +229,14 @@ impl WorkspaceSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.order_quantity.menu_open() {
+            return;
+        }
         let text = self.order_quantity.menu_input.read(cx).value();
         if let Some(quantity) = OrderQuantity::parse(text.as_ref()) {
             self.choose_order_quantity(quantity, window, cx);
         } else {
-            self.order_quantity.menu_invalid = true;
+            self.order_quantity.menu = QuantityMenu::Invalid;
             cx.notify();
         }
     }
@@ -242,7 +247,7 @@ impl WorkspaceSurface {
             return;
         }
         self.order_quantity.menu_trigger = Some(bounds);
-        if self.order_quantity.menu_open {
+        if self.order_quantity.menu_open() {
             cx.notify();
         }
     }
@@ -360,7 +365,7 @@ impl Render for ChartTradeBar {
             .child(quantity_trigger(
                 surface.clone(),
                 order.quantity,
-                state.order_quantity.menu_open,
+                state.order_quantity.menu_open(),
                 &theme,
             ))
             .child(trade_bar_order_button(
@@ -427,12 +432,14 @@ fn trade_bar_order_button(
                         &service,
                         &feedback,
                         product,
-                        side,
                         aeris_desktop::trading::SimulatedOrderSelection {
-                            account_key: account.clone(),
-                            quantity,
-                            order_type: aeris_trading::OrderType::Market,
-                            time_in_force: aeris_trading::TimeInForce::Day,
+                            entry: aeris_desktop::trading::OrderEntry {
+                                side,
+                                account_key: account.clone(),
+                                quantity,
+                                order_type: aeris_trading::OrderType::Market,
+                                time_in_force: aeris_trading::TimeInForce::Day,
+                            },
                             template_id,
                         },
                         &pane,
@@ -491,20 +498,11 @@ fn quantity_invalid_message() -> String {
     )
 }
 
-/// The open quantity menu of a pane's chart bar: a custom field above the preset quantities.
-/// It renders beside the chart rather than inside it, so typing in its field never reaches
-/// chart keyboard input.
-pub(super) fn order_quantity_menu_layer(
+fn quantity_menu_header(
     surface_entity: &Entity<WorkspaceSurface>,
-    surface: &WorkspaceSurface,
+    controls: &OrderQuantityControls,
     theme: &AerisTheme,
-) -> Option<AnyElement> {
-    let controls = &surface.order_quantity;
-    if !controls.menu_open {
-        return None;
-    }
-    let trigger = controls.menu_trigger?;
-    let quantity = surface.trading_pnl.order_entry.quantity;
+) -> Div {
     let submit = surface_entity.clone();
     let mut header = div().flex().flex_col().gap_1().p_1().child(
         div()
@@ -515,7 +513,7 @@ pub(super) fn order_quantity_menu_layer(
                 div().flex_1().h(px(QUANTITY_FIELD_HEIGHT)).flex().child(
                     Input::new(&controls.menu_input)
                         .platform(theme)
-                        .invalid(controls.menu_invalid)
+                        .invalid(controls.menu_invalid())
                         .flex_1(),
                 ),
             )
@@ -530,7 +528,7 @@ pub(super) fn order_quantity_menu_layer(
                     }),
             ),
     );
-    if controls.menu_invalid {
+    if controls.menu_invalid() {
         header = header.child(
             div()
                 .px_1()
@@ -539,6 +537,24 @@ pub(super) fn order_quantity_menu_layer(
                 .child(quantity_invalid_message()),
         );
     }
+    header
+}
+
+/// The open quantity menu of a pane's chart bar: a custom field above the preset quantities.
+/// It renders beside the chart rather than inside it, so typing in its field never reaches
+/// chart keyboard input.
+pub(super) fn order_quantity_menu_layer(
+    surface_entity: &Entity<WorkspaceSurface>,
+    surface: &WorkspaceSurface,
+    theme: &AerisTheme,
+) -> Option<AnyElement> {
+    let controls = &surface.order_quantity;
+    if !controls.menu_open() {
+        return None;
+    }
+    let trigger = controls.menu_trigger?;
+    let quantity = surface.trading_pnl.order_entry.quantity;
+    let header = quantity_menu_header(surface_entity, controls, theme);
     let panel = MenuPanel::new("chart_trade_quantity_menu", MenuPlacement::InFlow, theme)
         .width(px(QUANTITY_MENU_WIDTH))
         .animate_from(PopupAnimationOrigin::TOP_LEFT)

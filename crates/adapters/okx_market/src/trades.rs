@@ -23,21 +23,31 @@ struct WireTradeItem<'a> {
     ts: BorrowedDecimal<'a>,
 }
 
+/// The contract multiplier belongs to the selected instrument.
+#[derive(Clone, Copy)]
+pub struct TradeInstrument<'a> {
+    pub instrument_id: &'a str,
+    pub entitlement_id: &'a str,
+    pub ct_val_fixed: i64,
+}
+
 /// Decodes an OKX `trades` `data` array into `(trade_id, MarketTrade)` pairs,
 /// scaling SWAP contract counts by `ct_val_fixed` to base-asset units.
 ///
 /// # Errors
 /// Returns an error if the JSON or any trade field is invalid.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_trades(
     data: &serde_json::value::RawValue,
-    instrument_id: &str,
-    entitlement_id: &str,
-    ct_val_fixed: i64,
+    instrument: TradeInstrument<'_>,
     session_generation: u64,
     next_sequence: &mut u64,
     received_unix_nanos: i64,
 ) -> CryptoResult<Vec<(String, MarketTrade)>> {
+    let TradeInstrument {
+        instrument_id,
+        entitlement_id,
+        ct_val_fixed,
+    } = instrument;
     let items: Vec<WireTradeItem> = serde_json::from_str(data.get()).map_err(|_| {
         CryptoError::MalformedPayload("okx trades payload is malformed".to_string())
     })?;

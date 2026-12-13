@@ -577,7 +577,7 @@ fn query_exchange_permissions(
                 "Aeris broker venue RequestListExchangePermissions rejected: code={code} reason={reason:?}"
             );
         }
-        _ => {
+        crate::RithmicRequestOutcome::Accepted | crate::RithmicRequestOutcome::NoData => {
             let mut any_l1 = false;
             let mut any_l2 = false;
             for permission in &permissions {

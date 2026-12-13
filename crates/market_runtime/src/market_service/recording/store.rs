@@ -133,6 +133,56 @@ fn read_instrument_index(path: &Path) -> Option<StoredInstrument> {
 }
 
 impl RecordingStore {
+    fn scan_sessions(
+        &mut self,
+        path: &Path,
+        key: &str,
+        visit: &mut impl FnMut() -> Result<(), MarketRecordingFailure>,
+    ) -> Result<(), MarketRecordingFailure> {
+        let Ok(sessions) = std::fs::read_dir(path) else {
+            return Ok(());
+        };
+        for session in sessions {
+            visit()?;
+            let Ok(session) = session else { continue };
+            let Some(session_millis) = session
+                .file_name()
+                .to_str()
+                .and_then(|name| parse_number::<u64>(name, SESSION_PREFIX, ""))
+            else {
+                continue;
+            };
+            let Ok(segments) = std::fs::read_dir(session.path()) else {
+                continue;
+            };
+            for segment in segments {
+                visit()?;
+                let Ok(segment) = segment else { continue };
+                let Some(number) = segment
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| parse_number::<u32>(name, SEGMENT_PREFIX, SEGMENT_EXTENSION))
+                else {
+                    continue;
+                };
+                let Ok(metadata) = segment.metadata() else {
+                    continue;
+                };
+                if metadata.is_file() {
+                    self.insert(
+                        SegmentOrder {
+                            session_millis,
+                            segment: number,
+                            instrument_key: key.to_owned(),
+                        },
+                        metadata.len(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Indexes the existing recordings without creating anything.
     pub(super) fn open(directory: PathBuf) -> Result<Self, MarketRecordingFailure> {
         let mut store = Self {
@@ -172,45 +222,7 @@ impl RecordingStore {
                 continue;
             }
             store.instruments.insert(key.clone(), instrument);
-            let Ok(sessions) = std::fs::read_dir(&path) else {
-                continue;
-            };
-            for session in sessions {
-                visit()?;
-                let Ok(session) = session else { continue };
-                let Some(session_millis) = session
-                    .file_name()
-                    .to_str()
-                    .and_then(|name| parse_number::<u64>(name, SESSION_PREFIX, ""))
-                else {
-                    continue;
-                };
-                let Ok(segments) = std::fs::read_dir(session.path()) else {
-                    continue;
-                };
-                for segment in segments {
-                    visit()?;
-                    let Ok(segment) = segment else { continue };
-                    let Some(number) = segment.file_name().to_str().and_then(|name| {
-                        parse_number::<u32>(name, SEGMENT_PREFIX, SEGMENT_EXTENSION)
-                    }) else {
-                        continue;
-                    };
-                    let Ok(metadata) = segment.metadata() else {
-                        continue;
-                    };
-                    if metadata.is_file() {
-                        store.insert(
-                            SegmentOrder {
-                                session_millis,
-                                segment: number,
-                                instrument_key: key.clone(),
-                            },
-                            metadata.len(),
-                        );
-                    }
-                }
-            }
+            store.scan_sessions(&path, &key, &mut visit)?;
         }
         Ok(store)
     }

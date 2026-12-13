@@ -108,6 +108,39 @@ fn write_content(out: &mut String, document: &ReportDocument<'_>) -> fmt::Result
         zone: document.zone,
         with_offset: offsets.len() > 1,
     };
+    write_masthead(out, document, &offsets)?;
+    if document.truncated {
+        out.push_str("<p class=\"note\">");
+        out.push_str(tr!(panels::REPORT_TRUNCATED));
+        out.push_str("</p>\n");
+    }
+    let unknown = summary
+        .groups
+        .iter()
+        .map(|group| group.summary.unknown_pnl)
+        .sum::<usize>();
+    if unknown > 0 {
+        writeln!(
+            out,
+            "<p class=\"note\">{}</p>",
+            tr_count!(panels::REPORT_UNKNOWN_PNL, unknown),
+        )?;
+    }
+    write_accounts(out, &summary.accounts)?;
+    for source in [ReportSource::Simulated, ReportSource::Broker] {
+        let in_scope = summary
+            .accounts
+            .iter()
+            .any(|line| source_of(line.environment) == source);
+        if in_scope {
+            write_source(out, source, document, times)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_masthead(out: &mut String, document: &ReportDocument<'_>, offsets: &[i64]) -> fmt::Result {
+    let summary = document.summary;
     write!(
         out,
         "\n<header class=\"masthead\">\n<p class=\"brand\"><img src=\"{}\" width=\"32\" height=\"32\" alt=\"\"> <span class=\"wordmark\">Aeris Terminal</span></p>\n<h1>{}</h1>\n<dl class=\"facts\">\n{}{}{}{}</dl>\n<p class=\"stamp\">{}</p>\n</header>\n",
@@ -146,35 +179,7 @@ fn write_content(out: &mut String, document: &ReportDocument<'_>) -> fmt::Result
             zone = escape(document.zone.id()),
             offset = offset_text(document.zone.offset_at(document.generated_unix_nanos))
         ),
-    )?;
-    if document.truncated {
-        out.push_str("<p class=\"note\">");
-        out.push_str(tr!(panels::REPORT_TRUNCATED));
-        out.push_str("</p>\n");
-    }
-    let unknown = summary
-        .groups
-        .iter()
-        .map(|group| group.summary.unknown_pnl)
-        .sum::<usize>();
-    if unknown > 0 {
-        writeln!(
-            out,
-            "<p class=\"note\">{}</p>",
-            tr_count!(panels::REPORT_UNKNOWN_PNL, unknown),
-        )?;
-    }
-    write_accounts(out, &summary.accounts)?;
-    for source in [ReportSource::Simulated, ReportSource::Broker] {
-        let in_scope = summary
-            .accounts
-            .iter()
-            .any(|line| source_of(line.environment) == source);
-        if in_scope {
-            write_source(out, source, document, times)?;
-        }
-    }
-    Ok(())
+    )
 }
 
 const fn source_of(environment: AccountEnvironment) -> ReportSource {
@@ -287,7 +292,27 @@ fn write_summary(out: &mut String, summary: &Summary, scale: u8, currency: &str)
     let money = |value: Option<i128>| {
         value.map_or_else(|| "—".to_string(), |value| pnl_span(value, scale, currency))
     };
-    let headline = [
+    let headline = headline_cards(summary, money);
+    out.push_str("<div class=\"headline\">\n");
+    for (label, value) in headline {
+        writeln!(
+            out,
+            "<div class=\"card\"><p class=\"label\">{label}</p><p class=\"value\">{value}</p></div>"
+        )?;
+    }
+    out.push_str("</div>\n<dl class=\"stats\">\n");
+    for (label, value) in summary_details(summary, money) {
+        writeln!(out, "<div><dt>{label}</dt><dd>{value}</dd></div>")?;
+    }
+    out.push_str("</dl>\n");
+    Ok(())
+}
+
+fn headline_cards(
+    summary: &Summary,
+    money: impl Fn(Option<i128>) -> String,
+) -> [(&'static str, String); 4] {
+    [
         (tr!(panels::REPORT_NET_PNL), money(Some(summary.net))),
         (tr!(panels::REPORT_WIN_RATE), percent(summary.win_rate())),
         (
@@ -300,7 +325,13 @@ fn write_summary(out: &mut String, summary: &Summary, scale: u8, currency: &str)
             tr!(panels::REPORT_MAX_DRAWDOWN),
             money(Some(-summary.max_drawdown)),
         ),
-    ];
+    ]
+}
+
+fn summary_details(
+    summary: &Summary,
+    money: impl Fn(Option<i128>) -> String,
+) -> [(&'static str, String); 10] {
     let trades = if summary.unknown_pnl == 0 {
         count(summary.trades)
     } else {
@@ -310,7 +341,7 @@ fn write_summary(out: &mut String, summary: &Summary, scale: u8, currency: &str)
             tr!(panels::REPORT_WITH_PNL, known = count(summary.known()))
         )
     };
-    let details = [
+    [
         (tr!(panels::REPORT_TRADES), trades),
         (
             tr!(panels::REPORT_WINS_LOSSES),
@@ -349,20 +380,7 @@ fn write_summary(out: &mut String, summary: &Summary, scale: u8, currency: &str)
                 lost = count(summary.longest_loss_streak)
             ),
         ),
-    ];
-    out.push_str("<div class=\"headline\">\n");
-    for (label, value) in headline {
-        writeln!(
-            out,
-            "<div class=\"card\"><p class=\"label\">{label}</p><p class=\"value\">{value}</p></div>"
-        )?;
-    }
-    out.push_str("</div>\n<dl class=\"stats\">\n");
-    for (label, value) in details {
-        writeln!(out, "<div><dt>{label}</dt><dd>{value}</dd></div>")?;
-    }
-    out.push_str("</dl>\n");
-    Ok(())
+    ]
 }
 
 /// The cumulative P&L across the full width, then drawdown and the per-period columns.
@@ -681,7 +699,7 @@ fn font_faces() -> Result<String, fmt::Error> {
     Ok(faces)
 }
 
-/// The report's styles, every color, radius and border width taken from the light theme tokens.
+/// The offline stylesheet uses the selected theme and embeds its fonts.
 fn stylesheet(theme: &AerisTheme) -> Result<String, fmt::Error> {
     let colors = theme.colors;
     let border = format!(
@@ -695,70 +713,12 @@ fn stylesheet(theme: &AerisTheme) -> Result<String, fmt::Error> {
         colors.border_divider.css_hex()
     );
     let radius = RadiusToken::Xl.logical_pixels();
-    let small_radius = RadiusToken::Xl.logical_pixels();
-    let faces = font_faces()?;
     Ok(format!(
-        "{faces}:root {{ color-scheme: {scheme}; print-color-adjust: exact; -webkit-print-color-adjust: exact; }}
-body {{ margin: 0 auto; padding: 32px; max-width: 1160px; background: {surface}; color: {text}; font-family: {font}; font-size: 14px; line-height: 1.45; }}
-h1 {{ margin: 4px 0 16px; font-size: 28px; }}
-h2 {{ margin: 0 0 4px; font-size: 20px; }}
-h3 {{ margin: 24px 0 12px; font-size: 16px; }}
-h4 {{ margin: 0 0 8px; font-size: 14px; }}
-section {{ margin: 0 0 32px; }}
-.masthead {{ margin-bottom: 24px; padding-bottom: 16px; border-bottom: {border}; }}
-.brand {{ display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }}
-.brand .wordmark {{ font-family: \"{brand}\"; font-size: 22px; color: {text}; }}
-.facts {{ display: flex; flex-wrap: wrap; gap: 12px 48px; margin: 0 0 12px; }}
-.facts dt {{ color: {secondary}; font-size: 12px; }}
-.facts dd {{ margin: 0; font-weight: 700; white-space: nowrap; }}
-.stamp, .lead, .provenance {{ color: {secondary}; }}
-.note {{ padding: 8px 12px; border-radius: {small_radius}px; background: {warning_fill}; color: {warning_text}; }}
-.empty {{ color: {muted}; }}
-.headline {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }}
-.card {{ padding: 12px 16px; border: {border}; border-radius: {radius}px; background: {surface_secondary}; white-space: nowrap; overflow: hidden; }}
-.card p {{ margin: 0; }}
-.card .label {{ color: {secondary}; font-size: 12px; }}
-.card .value {{ margin-top: 2px; font-size: 20px; font-weight: 700; }}
-.stats {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; margin: 12px 0 0; }}
-.stats div {{ display: flex; justify-content: space-between; gap: 16px; padding: 7px 0; border-bottom: {subtle}; white-space: nowrap; }}
-.stats dt {{ color: {secondary}; }}
-.stats dd {{ margin: 0; font-weight: 500; }}
-.charts {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 20px 0; }}
-.charts .wide {{ grid-column: 1 / -1; }}
-figure {{ margin: 0; padding: 16px; border: {border}; border-radius: {radius}px; }}
-figcaption {{ display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-bottom: 12px; white-space: nowrap; }}
-figcaption span {{ color: {secondary}; font-size: 13px; }}
-.chart {{ display: block; width: 100%; height: auto; overflow: visible; }}
-.chart text {{ fill: {secondary}; font-size: 12px; }}
-.chart .values text {{ text-anchor: end; dominant-baseline: middle; }}
-.chart .labels text {{ text-anchor: middle; }}
-.chart .grid line {{ stroke: {border_subtle}; stroke-width: {border_width}; }}
-.chart .grid .zero {{ stroke: {border_color}; }}
-.chart .line {{ fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }}
-.chart.primary .line {{ stroke: {primary}; }}
-.chart.primary .area {{ fill: {primary_subtle}; }}
-.chart.negative .line {{ stroke: {negative}; }}
-.chart.negative .area {{ fill: {negative_subtle}; }}
-.chart .bars .gain {{ fill: {positive}; }}
-.chart .bars .loss {{ fill: {negative}; }}
-.chart .bars .flat {{ fill: {border_color}; }}
-.breakdowns {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; align-items: start; margin: 20px 0; }}
-.breakdowns .column {{ display: flex; flex-direction: column; gap: 24px; }}
-table {{ width: 100%; border-collapse: collapse; }}
-th {{ text-align: left; color: {secondary}; font-weight: 700; font-size: 12px; border-bottom: {border}; padding: 6px 8px; white-space: nowrap; }}
-td {{ padding: 6px 8px; border-bottom: {subtle}; white-space: nowrap; }}
-.number {{ text-align: right; }}
-.gain {{ color: {gain}; }}
-.loss {{ color: {loss}; }}
-.flat, .muted {{ color: {secondary}; }}
-details.trades {{ margin-top: 20px; }}
-details.trades summary {{ cursor: pointer; font-weight: 700; margin-bottom: 8px; }}
-.trades table {{ font-size: 12px; }}
-.provenance {{ margin-top: 32px; padding-top: 16px; border-top: {border}; font-size: 12px; }}
-.provenance code {{ color: {text}; word-break: break-all; }}
-@media (max-width: 860px) {{ .headline {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }} .stats, .charts, .breakdowns {{ grid-template-columns: minmax(0, 1fr); }} }}
-@media print {{ body {{ padding: 0; }} figure, .card, .breakdown {{ break-inside: avoid; }} }}
-",
+        include_str!("report.css.in"),
+        faces = font_faces()?,
+        border = border,
+        subtle = subtle,
+        radius = radius,
         surface = colors.surface_primary.css_hex(),
         surface_secondary = colors.surface_secondary.css_hex(),
         text = colors.text_default.css_hex(),
@@ -836,13 +796,7 @@ mod tests {
         .expect("rendered")
     }
 
-    #[test]
-    fn the_report_is_offline_escaped_and_fingerprints_its_content() {
-        let html = document_html(&[
-            closed_trade("practice", 10, Some(12_345)),
-            closed_trade("practice", 20, Some(-2_345)),
-            closed_trade("demo", 30, None),
-        ]);
+    fn assert_embedded_assets(html: &str) {
         for forbidden in ["<script", "http://", "https://", "href=", "@import"] {
             assert!(!html.contains(forbidden), "{forbidden}");
         }
@@ -859,6 +813,16 @@ mod tests {
         );
         assert!(html.contains("<svg class=\"chart columns\""), "daily chart");
         assert!(html.contains("font/ttf"), "embedded font");
+    }
+
+    #[test]
+    fn the_report_is_offline_escaped_and_fingerprints_its_content() {
+        let html = document_html(&[
+            closed_trade("practice", 10, Some(12_345)),
+            closed_trade("practice", 20, Some(-2_345)),
+            closed_trade("demo", 30, None),
+        ]);
+        assert_embedded_assets(&html);
         assert!(html.contains("Practice &lt;one&gt;"));
         assert!(!html.contains("Practice <one>"));
         assert!(html.contains(

@@ -211,6 +211,8 @@ impl TradingPaneToken {
     }
 }
 
+type RequestResult = (RequestId, Option<Weak<()>>, TradingCommandFeedback);
+
 struct PendingRequest {
     origin: Weak<()>,
     result: Option<TradingCommandFeedback>,
@@ -257,11 +259,6 @@ impl TradingFeedback {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .wake = Some(wake);
-    }
-
-    #[must_use]
-    pub fn pane(&self) -> TradingPaneToken {
-        TradingPaneToken::default()
     }
 
     /// Reserve before calling the runtime. Overflow reports exactly one error and the
@@ -401,9 +398,7 @@ impl TradingFeedback {
     /// Completed results are consumed once by the UI; unfinished reservations retain
     /// their capacity. A dead pane's weak marker tells the caller to use the notice center.
     #[must_use]
-    pub fn take_request_results(
-        &self,
-    ) -> Vec<(RequestId, Option<Weak<()>>, TradingCommandFeedback)> {
+    pub fn take_request_results(&self) -> Vec<RequestResult> {
         let mut state = self
             .state
             .lock()
@@ -827,13 +822,6 @@ fn joined_risk_warnings(warnings: &[RiskWarning], separator: &str) -> String {
 /// the owner's error texts are shown as received.
 #[must_use]
 pub fn venue_notice_text(kind: &VenueNoticeKind) -> String {
-    let instrument_list = |instruments: &[InstrumentId]| {
-        instruments
-            .iter()
-            .map(InstrumentId::as_str)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     match kind {
         VenueNoticeKind::OrderEntryLoginFailed { reason } => reason.clone(),
         VenueNoticeKind::PositionUnaccounted {
@@ -854,18 +842,8 @@ pub fn venue_notice_text(kind: &VenueNoticeKind) -> String {
         }
         VenueNoticeKind::PositionsAccounted {
             instruments,
-            orders_available: true,
-        } => tr!(
-            trading::VENUE_POSITIONS_ACCOUNTED_ORDERS_AVAILABLE,
-            instruments = instrument_list(instruments)
-        ),
-        VenueNoticeKind::PositionsAccounted {
-            instruments,
-            orders_available: false,
-        } => tr!(
-            trading::VENUE_POSITIONS_ACCOUNTED,
-            instruments = instrument_list(instruments)
-        ),
+            orders_available,
+        } => positions_accounted_text(instruments, *orders_available),
         VenueNoticeKind::ReconcileNotSent {
             after_registration: true,
             error,
@@ -881,26 +859,7 @@ pub fn venue_notice_text(kind: &VenueNoticeKind) -> String {
             operation,
             failure,
             reason,
-        } => {
-            let subject = venue_operation_subject(operation);
-            match failure {
-                OperationFailure::Refused => {
-                    tr!(trading::VENUE_REFUSED, subject = subject, reason = reason)
-                }
-                OperationFailure::Unanswered if *operation == VenueOperation::Reconcile => tr!(
-                    trading::VENUE_UNANSWERED_RECONCILE,
-                    subject = subject,
-                    reason = reason
-                ),
-                OperationFailure::Unanswered => {
-                    tr!(
-                        trading::VENUE_UNANSWERED,
-                        subject = subject,
-                        reason = reason
-                    )
-                }
-            }
-        }
+        } => venue_failure_text(operation, *failure, reason),
         VenueNoticeKind::ReverseCancelled {
             instrument_id,
             cause: ReverseCancelCause::ExitIncomplete,
@@ -923,6 +882,50 @@ pub fn venue_notice_text(kind: &VenueNoticeKind) -> String {
             instrument = instrument_id.as_str(),
             error = error
         ),
+    }
+}
+
+fn positions_accounted_text(instruments: &[InstrumentId], orders_available: bool) -> String {
+    let instruments = instruments
+        .iter()
+        .map(InstrumentId::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if orders_available {
+        tr!(
+            trading::VENUE_POSITIONS_ACCOUNTED_ORDERS_AVAILABLE,
+            instruments = instruments
+        )
+    } else {
+        tr!(
+            trading::VENUE_POSITIONS_ACCOUNTED,
+            instruments = instruments
+        )
+    }
+}
+
+fn venue_failure_text(
+    operation: &VenueOperation,
+    failure: OperationFailure,
+    reason: &str,
+) -> String {
+    let subject = venue_operation_subject(operation);
+    match failure {
+        OperationFailure::Refused => {
+            tr!(trading::VENUE_REFUSED, subject = subject, reason = reason)
+        }
+        OperationFailure::Unanswered if *operation == VenueOperation::Reconcile => tr!(
+            trading::VENUE_UNANSWERED_RECONCILE,
+            subject = subject,
+            reason = reason
+        ),
+        OperationFailure::Unanswered => {
+            tr!(
+                trading::VENUE_UNANSWERED,
+                subject = subject,
+                reason = reason
+            )
+        }
     }
 }
 
@@ -960,12 +963,18 @@ fn venue_operation_subject(operation: &VenueOperation) -> String {
     }
 }
 
-/// User-selected order instruction with an optional order template.
-pub struct SimulatedOrderSelection {
+/// User-selected order terms before the owner supplies a verified quote.
+pub struct OrderEntry {
+    pub side: aeris_trading::OrderSide,
     pub account_key: Option<String>,
     pub quantity: OrderQuantity,
     pub order_type: aeris_trading::OrderType,
     pub time_in_force: aeris_trading::TimeInForce,
+}
+
+/// User-selected order instruction with an optional order template.
+pub struct SimulatedOrderSelection {
+    pub entry: OrderEntry,
     pub template_id: Option<String>,
 }
 
@@ -974,26 +983,17 @@ pub fn dispatch_simulated_selected_order(
     service: &TradingService,
     feedback: &TradingFeedback,
     product: &aeris_contracts::InstallProviderInstrument,
-    side: aeris_trading::OrderSide,
     selection: SimulatedOrderSelection,
     pane: &TradingPaneToken,
     cx: &mut gpui::App,
 ) {
-    if order_type_requires_price(selection.order_type) {
+    if order_type_requires_price(selection.entry.order_type) {
         feedback.record_for_pane(pane, Err(tr!(trading::STOP_PRICE_REQUIRED).to_string()));
         return;
     }
     let service = service.clone();
     let feedback = feedback.clone();
-    let entry = match prepare_product_order(
-        feedback.now(),
-        product,
-        side,
-        selection.account_key,
-        selection.quantity,
-        selection.order_type,
-        selection.time_in_force,
-    ) {
+    let entry = match prepare_product_order(feedback.now(), product, selection.entry) {
         Ok(entry) => entry,
         Err(refusal) => {
             feedback.record_for_pane(pane, Err(refusal.message()));
@@ -1148,11 +1148,13 @@ pub fn dispatch_simulated_order_at_price(
     let mut command = match prepare_simulated_order(
         feedback.now(),
         frame,
-        order.side,
-        order.account_key,
-        order.quantity,
-        order.order_type,
-        order.time_in_force,
+        OrderEntry {
+            side: order.side,
+            account_key: order.account_key,
+            quantity: order.quantity,
+            order_type: order.order_type,
+            time_in_force: order.time_in_force,
+        },
     ) {
         Ok(command) => command,
         Err(refusal) => {
@@ -1236,15 +1238,17 @@ pub fn dispatch_ticket_order(
     let entry = prepare_product_order(
         feedback.now(),
         product,
-        order.side,
-        order.account_key,
-        order.quantity,
-        if order.price_units.is_some() {
-            aeris_trading::OrderType::Limit
-        } else {
-            aeris_trading::OrderType::Market
+        OrderEntry {
+            side: order.side,
+            account_key: order.account_key,
+            quantity: order.quantity,
+            order_type: if order.price_units.is_some() {
+                aeris_trading::OrderType::Limit
+            } else {
+                aeris_trading::OrderType::Market
+            },
+            time_in_force: aeris_trading::TimeInForce::Day,
         },
-        aeris_trading::TimeInForce::Day,
     );
     let mut entry = match entry {
         Ok(entry) => entry,
@@ -1573,11 +1577,7 @@ pub fn register_trade_copier(
 pub fn prepare_simulated_order(
     submitted_unix_nanos: i64,
     frame: &aeris_market_data::OrderBookFrame,
-    side: aeris_trading::OrderSide,
-    selected_account_key: Option<String>,
-    quantity: OrderQuantity,
-    order_type: aeris_trading::OrderType,
-    time_in_force: aeris_trading::TimeInForce,
+    entry: OrderEntry,
 ) -> Result<PlaceOrder, OrderEntryRefusal> {
     if frame.state != aeris_market_data::OrderBookState::Ready {
         return Err(OrderEntryRefusal::Incomplete);
@@ -1590,11 +1590,7 @@ pub fn prepare_simulated_order(
             session_generation: frame.session_generation,
             quantity_scale: frame.quantity_scale,
         },
-        side,
-        selected_account_key,
-        quantity,
-        order_type,
-        time_in_force,
+        entry,
     )
 }
 
@@ -1606,11 +1602,7 @@ pub fn prepare_simulated_order(
 pub fn prepare_product_order(
     submitted_unix_nanos: i64,
     product: &aeris_contracts::InstallProviderInstrument,
-    side: aeris_trading::OrderSide,
-    selected_account_key: Option<String>,
-    quantity: OrderQuantity,
-    order_type: aeris_trading::OrderType,
-    time_in_force: aeris_trading::TimeInForce,
+    entry: OrderEntry,
 ) -> Result<PlaceOrder, OrderEntryRefusal> {
     prepare_order_identity(
         submitted_unix_nanos,
@@ -1621,11 +1613,7 @@ pub fn prepare_product_order(
             quantity_scale: u8::try_from(product.quantity_scale)
                 .map_err(|_| OrderEntryRefusal::Incomplete)?,
         },
-        side,
-        selected_account_key,
-        quantity,
-        order_type,
-        time_in_force,
+        entry,
     )
 }
 
@@ -1640,13 +1628,16 @@ struct OrderInstrumentTerms<'a> {
 fn prepare_order_identity(
     submitted_unix_nanos: i64,
     terms: OrderInstrumentTerms<'_>,
-    side: aeris_trading::OrderSide,
-    selected_account_key: Option<String>,
-    quantity: OrderQuantity,
-    order_type: aeris_trading::OrderType,
-    time_in_force: aeris_trading::TimeInForce,
+    entry: OrderEntry,
 ) -> Result<PlaceOrder, OrderEntryRefusal> {
-    let account_id = selected_account_key
+    let OrderEntry {
+        side,
+        account_key,
+        quantity,
+        order_type,
+        time_in_force,
+    } = entry;
+    let account_id = account_key
         .and_then(|value| aeris_trading::TradingAccountId::try_new(value).ok())
         .ok_or(OrderEntryRefusal::Incomplete)?;
     let instrument_id = InstrumentId::try_new(terms.instrument.to_string())
@@ -1795,7 +1786,7 @@ mod tests {
     #[test]
     fn pane_request_overflow_rejects_without_calling_the_owner() {
         let feedback = TradingFeedback::default();
-        let pane = feedback.pane();
+        let pane = super::TradingPaneToken::default();
         let mut owner_calls = 0;
         let mut pending = Vec::new();
         for _ in 0..MAXIMUM_IN_FLIGHT_TRADING_REQUESTS {
@@ -1825,8 +1816,8 @@ mod tests {
     #[test]
     fn pane_results_follow_the_origin_and_dead_panes_reach_the_center() {
         let feedback = TradingFeedback::default();
-        let first = feedback.pane();
-        let unrelated = feedback.pane();
+        let first = super::TradingPaneToken::default();
+        let unrelated = super::TradingPaneToken::default();
         let request = feedback.begin_request(&first).expect("reservation");
         feedback.finish_request(request, Err("rejected".into()));
         let results = feedback.take_request_results();
@@ -1835,7 +1826,7 @@ mod tests {
         assert!(!unrelated.owns(results[0].1.as_ref().expect("origin")));
         assert_eq!(results[0].2.message, "rejected");
         assert!(feedback.take_request_results().is_empty());
-        let retired = feedback.pane();
+        let retired = super::TradingPaneToken::default();
         let request = feedback.begin_request(&retired).expect("reservation");
         drop(retired);
         feedback.finish_request(request, Ok("completed".into()));
@@ -1941,6 +1932,32 @@ mod tests {
         );
     }
 
+    fn venue_operations(instrument: InstrumentId) -> [VenueOperation; 6] {
+        [
+            VenueOperation::OrderCommand {
+                client_order_id: aeris_trading::ClientOrderId::try_new("client-1")
+                    .expect("client order id"),
+            },
+            VenueOperation::CancelAll,
+            VenueOperation::ExitPosition {
+                instrument_id: instrument,
+            },
+            VenueOperation::MoveBracketLevel {
+                entry_broker_order_id: "broker-1".into(),
+                side: BracketSide::Target,
+                current_ticks: 8,
+                new_ticks: 12,
+            },
+            VenueOperation::MoveBracketLevel {
+                entry_broker_order_id: "broker-1".into(),
+                side: BracketSide::Stop,
+                current_ticks: 4,
+                new_ticks: 6,
+            },
+            VenueOperation::Reconcile,
+        ]
+    }
+
     #[test]
     fn english_venue_notices_match_the_owner_notice_text() {
         let instrument = InstrumentId::try_new("ESZ6").expect("instrument");
@@ -1983,30 +2000,7 @@ mod tests {
                 error: "venue unavailable".into(),
             },
         ];
-        let operations = [
-            VenueOperation::OrderCommand {
-                client_order_id: aeris_trading::ClientOrderId::try_new("client-1")
-                    .expect("client order id"),
-            },
-            VenueOperation::CancelAll,
-            VenueOperation::ExitPosition {
-                instrument_id: instrument,
-            },
-            VenueOperation::MoveBracketLevel {
-                entry_broker_order_id: "broker-1".into(),
-                side: BracketSide::Target,
-                current_ticks: 8,
-                new_ticks: 12,
-            },
-            VenueOperation::MoveBracketLevel {
-                entry_broker_order_id: "broker-1".into(),
-                side: BracketSide::Stop,
-                current_ticks: 4,
-                new_ticks: 6,
-            },
-            VenueOperation::Reconcile,
-        ];
-        for operation in operations {
+        for operation in venue_operations(instrument) {
             for failure in [OperationFailure::Refused, OperationFailure::Unanswered] {
                 kinds.push(VenueNoticeKind::OperationFailed {
                     operation: operation.clone(),
@@ -2017,6 +2011,30 @@ mod tests {
         }
         for kind in kinds {
             assert_eq!(venue_notice_text(&kind), kind.to_string());
+        }
+    }
+
+    fn event(
+        venue_id: &str,
+        detail: Option<&str>,
+        note: Option<OrderEventNote>,
+    ) -> aeris_trading::OrderEvent {
+        aeris_trading::OrderEvent {
+            id: aeris_trading::OrderEventId::try_new("event-1").expect("event id"),
+            order_id: aeris_trading::OrderId::try_new("order-1").expect("order id"),
+            sequence: 1,
+            kind: aeris_trading::OrderEventKind::Accepted,
+            reason: None,
+            event_unix_nanos: 1,
+            detail: detail.map(str::to_string),
+            note,
+            provenance: aeris_trading::TradingProvenance {
+                venue_id: venue_id.to_string(),
+                provider_id: venue_id.to_string(),
+                session_generation: 1,
+                source_sequence: 1,
+                observed_unix_nanos: 1,
+            },
         }
     }
 
@@ -2032,25 +2050,6 @@ mod tests {
             RiskWarning::FastStopReentry,
             RiskWarning::UnverifiedPriceGrid,
         ];
-        let event = |venue_id: &str, detail: Option<&str>, note: Option<OrderEventNote>| {
-            aeris_trading::OrderEvent {
-                id: aeris_trading::OrderEventId::try_new("event-1").expect("event id"),
-                order_id: aeris_trading::OrderId::try_new("order-1").expect("order id"),
-                sequence: 1,
-                kind: aeris_trading::OrderEventKind::Accepted,
-                reason: None,
-                event_unix_nanos: 1,
-                detail: detail.map(str::to_string),
-                note,
-                provenance: aeris_trading::TradingProvenance {
-                    venue_id: venue_id.to_string(),
-                    provider_id: venue_id.to_string(),
-                    session_generation: 1,
-                    source_sequence: 1,
-                    observed_unix_nanos: 1,
-                },
-            }
-        };
         let joined = |separator: &str| {
             warnings
                 .iter()
@@ -2128,26 +2127,33 @@ mod tests {
                 instrument: Some(instrument.clone()),
             },
             aeris_trading_runtime::FlattenScope {
-                account: Some(aeris_trading::TradingAccountId::try_new(account.clone()).unwrap()),
+                account: Some(
+                    aeris_trading::TradingAccountId::try_new(account.clone())
+                        .expect("valid trading account id")
+                ),
                 instrument: Some(
                     aeris_instruments::InstrumentId::try_new(product.instrument_id.clone())
-                        .unwrap()
+                        .expect("valid instrument id")
                 ),
             },
         );
         assert_eq!(
-            account_flatten_scope(Some(account)).unwrap().instrument,
+            account_flatten_scope(Some(account))
+                .expect("account_flatten_scope should be present")
+                .instrument,
             None,
             "flatten-all never selects a pane instrument"
         );
         let market = super::prepare_product_order(
             1_000_000_000,
             &product,
-            aeris_trading::OrderSide::Buy,
-            Some(selected.as_str().into()),
-            OrderQuantity::ONE,
-            aeris_trading::OrderType::Market,
-            aeris_trading::TimeInForce::Day,
+            super::OrderEntry {
+                side: aeris_trading::OrderSide::Buy,
+                account_key: Some(selected.as_str().into()),
+                quantity: OrderQuantity::ONE,
+                order_type: aeris_trading::OrderType::Market,
+                time_in_force: aeris_trading::TimeInForce::Day,
+            },
         )
         .expect("a market-priced ticket uses owner quotes without a pane frame");
         assert_eq!(market.instrument_id, instrument);
@@ -2197,11 +2203,13 @@ mod tests {
         let order = prepare_simulated_order(
             1_000_000_000,
             &order_book_frame(),
-            aeris_trading::OrderSide::Sell,
-            Some(account_id.as_str().to_string()),
-            OrderQuantity::whole(5).expect("quantity"),
-            aeris_trading::OrderType::StopLimit,
-            aeris_trading::TimeInForce::GoodTillCancelled,
+            super::OrderEntry {
+                side: aeris_trading::OrderSide::Sell,
+                account_key: Some(account_id.as_str().to_string()),
+                quantity: OrderQuantity::whole(5).expect("quantity"),
+                order_type: aeris_trading::OrderType::StopLimit,
+                time_in_force: aeris_trading::TimeInForce::GoodTillCancelled,
+            },
         )
         .expect("order command");
         assert_eq!(order.account_id, account_id);
@@ -2225,11 +2233,13 @@ mod tests {
             prepare_simulated_order(
                 1_000_000_000,
                 frame,
-                aeris_trading::OrderSide::Buy,
-                Some("aeris-practice-1".to_string()),
-                OrderQuantity::parse(quantity).expect("typed quantity"),
-                aeris_trading::OrderType::Market,
-                aeris_trading::TimeInForce::Day,
+                super::OrderEntry {
+                    side: aeris_trading::OrderSide::Buy,
+                    account_key: Some("aeris-practice-1".to_string()),
+                    quantity: OrderQuantity::parse(quantity).expect("typed quantity"),
+                    order_type: aeris_trading::OrderType::Market,
+                    time_in_force: aeris_trading::TimeInForce::Day,
+                },
             )
         };
         let whole = order(&frame, "5").expect("scaled order command");
@@ -2421,11 +2431,13 @@ mod tests {
             prepare_simulated_order(
                 1_000_000_000,
                 &frame,
-                aeris_trading::OrderSide::Buy,
-                Some("aeris-practice-1".into()),
-                OrderQuantity::ONE,
-                aeris_trading::OrderType::Market,
-                aeris_trading::TimeInForce::Day,
+                super::OrderEntry {
+                    side: aeris_trading::OrderSide::Buy,
+                    account_key: Some("aeris-practice-1".into()),
+                    quantity: OrderQuantity::ONE,
+                    order_type: aeris_trading::OrderType::Market,
+                    time_in_force: aeris_trading::TimeInForce::Day,
+                },
             )
             .map(|order| order.quantity),
             Err(OrderEntryRefusal::Incomplete)
@@ -2483,7 +2495,7 @@ mod tests {
             _ => panic!("stale revision must not become a displayed error or success"),
         }
         let feedback = TradingFeedback::default();
-        let pane = feedback.pane();
+        let pane = super::TradingPaneToken::default();
         let request = feedback.begin_request(&pane).expect("reservation");
         feedback.finish_stale_request(request, Box::new(current.clone()));
         let results = feedback.take_request_results();

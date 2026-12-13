@@ -74,16 +74,63 @@ struct TradingIndexes {
     events: BTreeMap<OrderId, Vec<usize>>,
 }
 
-fn account_rows_changed<T: PartialEq>(
-    previous: &[T],
-    next: &[T],
-    account: &TradingAccountId,
-    owner: impl Fn(&T) -> &TradingAccountId,
-) -> bool {
-    previous
-        .iter()
-        .filter(|row| owner(row) == account)
-        .ne(next.iter().filter(|row| owner(row) == account))
+#[derive(Default)]
+struct PaneChanges {
+    selections: BTreeSet<(TradingAccountId, InstrumentId)>,
+    accounts: BTreeSet<TradingAccountId>,
+    unselected: bool,
+    all: bool,
+}
+
+impl PaneChanges {
+    fn compare_rows<T: PartialEq>(
+        &mut self,
+        previous: &[T],
+        next: &[T],
+        owner: impl Fn(&T) -> &TradingAccountId,
+    ) {
+        if previous == next {
+            return;
+        }
+        // Keep per-account order and duplicates, ignoring interleaving between accounts.
+        let mut groups = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
+        for row in previous {
+            groups.entry(owner(row)).or_default().0.push(row);
+        }
+        for row in next {
+            groups.entry(owner(row)).or_default().1.push(row);
+        }
+        for (account, (before, after)) in groups {
+            if before != after {
+                self.accounts.insert(account.clone());
+            }
+        }
+    }
+
+    fn compare_accounts(&mut self, previous: &WorkingSet, next: &WorkingSet) {
+        self.accounts.extend(
+            previous
+                .connected_broker_accounts
+                .symmetric_difference(&next.connected_broker_accounts)
+                .cloned(),
+        );
+        self.compare_rows(&previous.accounts, &next.accounts, |row| &row.id);
+        self.compare_rows(&previous.account_pnl, &next.account_pnl, |row| {
+            &row.account_id
+        });
+        self.compare_rows(&previous.risk_profiles, &next.risk_profiles, |row| {
+            &row.account_id
+        });
+        self.compare_rows(&previous.risk_meters, &next.risk_meters, |row| {
+            &row.account_id
+        });
+        self.compare_rows(&previous.risk_locks, &next.risk_locks, |row| {
+            &row.account_id
+        });
+        self.compare_rows(&previous.session_plans, &next.session_plans, |row| {
+            &row.account_id
+        });
+    }
 }
 
 /// An ended order is no longer an open order in the view that ends it, so the
@@ -104,17 +151,6 @@ fn announced_order(
                 .cloned(),
         }))
     })
-}
-
-fn published_accounts(set: &WorkingSet) -> BTreeSet<TradingAccountId> {
-    let mut ids: BTreeSet<_> = set.accounts.iter().map(|row| row.id.clone()).collect();
-    ids.extend(set.account_pnl.iter().map(|row| row.account_id.clone()));
-    ids.extend(set.risk_profiles.iter().map(|row| row.account_id.clone()));
-    ids.extend(set.risk_meters.iter().map(|row| row.account_id.clone()));
-    ids.extend(set.risk_locks.iter().map(|row| row.account_id.clone()));
-    ids.extend(set.session_plans.iter().map(|row| row.account_id.clone()));
-    ids.extend(set.connected_broker_accounts.iter().cloned());
-    ids
 }
 
 fn published_selections(
@@ -318,10 +354,7 @@ impl Slot {
 pub(super) struct TradingStore {
     current: Option<WorkingSet>,
     indexes: TradingIndexes,
-    changed_selections: BTreeSet<(TradingAccountId, InstrumentId)>,
-    changed_accounts: BTreeSet<TradingAccountId>,
-    unselected_accounts_changed: bool,
-    all_panes_changed: bool,
+    changes: PaneChanges,
     resync_pending: bool,
     announcements: Vec<TradingAnnouncement>,
     announced_ids: BTreeSet<String>,
@@ -427,56 +460,25 @@ impl TradingStore {
         let next = *update.event.working_set;
         self.collect_announcements(&next);
         let next_indexes = TradingIndexes::build(&next);
-        self.changed_selections.clear();
-        self.changed_accounts.clear();
-        self.unselected_accounts_changed = self.current.as_ref().is_none_or(|previous| {
+        self.changes = PaneChanges::default();
+        self.changes.unselected = self.current.as_ref().is_none_or(|previous| {
             previous.accounts.first().map(|account| &account.id)
                 != next.accounts.first().map(|account| &account.id)
         });
-        self.all_panes_changed = self.current.as_ref().is_none_or(|previous| {
+        self.changes.all = self.current.as_ref().is_none_or(|previous| {
             previous.market_observation_error != next.market_observation_error
                 || previous.recovery_notices != next.recovery_notices
                 || previous.venue_notices != next.venue_notices
                 || previous.broker_venue_status != next.broker_venue_status
         });
-        if !self.all_panes_changed
+        if !self.changes.all
             && let Some(previous) = self.current.as_ref()
         {
             // Account-level displayed fields (balance, P&L and risk) affect every pane
             // selecting that account, including other instruments. Instrument-level
             // rows affect only the matching selection. Iterate published keys,
             // never the Cartesian product of every account and instrument.
-            let previous_accounts = published_accounts(previous);
-            let next_accounts = published_accounts(&next);
-            for id in previous_accounts.union(&next_accounts) {
-                if account_rows_changed(&previous.accounts, &next.accounts, id, |row| &row.id)
-                    || account_rows_changed(&previous.account_pnl, &next.account_pnl, id, |row| {
-                        &row.account_id
-                    })
-                    || previous.connected_broker_accounts.contains(id)
-                        != next.connected_broker_accounts.contains(id)
-                    || account_rows_changed(
-                        &previous.risk_profiles,
-                        &next.risk_profiles,
-                        id,
-                        |row| &row.account_id,
-                    )
-                    || account_rows_changed(&previous.risk_meters, &next.risk_meters, id, |row| {
-                        &row.account_id
-                    })
-                    || account_rows_changed(&previous.risk_locks, &next.risk_locks, id, |row| {
-                        &row.account_id
-                    })
-                    || account_rows_changed(
-                        &previous.session_plans,
-                        &next.session_plans,
-                        id,
-                        |row| &row.account_id,
-                    )
-                {
-                    self.changed_accounts.insert(id.clone());
-                }
-            }
+            self.changes.compare_accounts(previous, &next);
             let old_selections = published_selections(previous, &self.indexes);
             let next_selections = published_selections(&next, &next_indexes);
             for selection in old_selections.union(&next_selections) {
@@ -491,7 +493,7 @@ impl TradingStore {
                     selection: selection.clone(),
                 };
                 if new_view.changed_from(&old_view) {
-                    self.changed_selections.insert(selection.clone());
+                    self.changes.selections.insert(selection.clone());
                 }
             }
         }
@@ -605,18 +607,19 @@ impl TradingStore {
     ) -> bool {
         // D17: account-level fields appear on all instruments of a selected account;
         // instrument-level rows appear only on the matching account/instrument pane.
-        self.all_panes_changed
+        self.changes.all
             || match (account, instrument) {
                 (Some(account), Some(instrument)) => {
-                    let account_level_changed = self.changed_accounts.contains(account);
+                    let account_level_changed = self.changes.accounts.contains(account);
                     let instrument_level_changed = self
-                        .changed_selections
+                        .changes
+                        .selections
                         .contains(&(account.clone(), instrument.clone()));
                     account_level_changed || instrument_level_changed
                 }
-                (Some(account), None) => self.changed_accounts.contains(account),
+                (Some(account), None) => self.changes.accounts.contains(account),
                 // An unselected account or instrument has no order-scoped view.
-                (None, _) => self.unselected_accounts_changed,
+                (None, _) => self.changes.unselected,
             }
     }
 
@@ -653,6 +656,11 @@ mod tests {
     use aeris_trading_runtime::clock::ManualClock;
     use aeris_trading_runtime::{TradingEvent, TradingEventCause};
 
+    fn assert_only_initial_snapshot(counts: &TradingWorkCounts) {
+        assert_eq!(counts.received_sets.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.applied_sets.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.trading_wakes.load(Ordering::Relaxed), 1);
+    }
     #[test]
     fn idle_minute_produces_no_trading_work() {
         let root = std::env::temp_dir().join(format!(
@@ -666,14 +674,14 @@ mod tests {
             aeris_trading_runtime::TradingServiceConfig {
                 database_path: root.join("trading.sqlite3"),
                 retention: aeris_trading_runtime::TradingRetention::default(),
-                clock: clock.clone(),
+                clock: Arc::<ManualClock>::clone(&clock),
                 execution: aeris_trading_runtime::ExecutionPolicy::default(),
             },
         )
         .expect("trading owner");
         let counts = Arc::new(TradingWorkCounts::default());
         let mut store = TradingStore::default();
-        store.counts = Some(counts.clone());
+        store.counts = Some(Arc::clone(&counts));
         let (wake, woken) = std::sync::mpsc::channel();
         let (tick, timeout) = std::sync::mpsc::channel();
         store
@@ -690,9 +698,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("initial snapshot wake");
         assert!(store.drain().is_some(), "initial snapshot applied");
-        assert_eq!(counts.received_sets.load(Ordering::Relaxed), 1);
-        assert_eq!(counts.applied_sets.load(Ordering::Relaxed), 1);
-        assert_eq!(counts.trading_wakes.load(Ordering::Relaxed), 1);
+        assert_only_initial_snapshot(&counts);
         let initial = store.current().expect("initial working set").clone();
         assert_eq!(service.history_read_count(), 0);
         for _ in 0..60 {
@@ -701,9 +707,7 @@ mod tests {
                 .expect("one real bridge receive timed out");
             clock.advance(Duration::from_secs(1));
         }
-        assert_eq!(counts.received_sets.load(Ordering::Relaxed), 1);
-        assert_eq!(counts.applied_sets.load(Ordering::Relaxed), 1);
-        assert_eq!(counts.trading_wakes.load(Ordering::Relaxed), 1);
+        assert_only_initial_snapshot(&counts);
         assert_eq!(counts.pane_notifies.load(Ordering::Relaxed), 0);
         assert_eq!(service.history_read_count(), 0);
         assert!(!store.has_pending());
@@ -802,30 +806,17 @@ mod tests {
         assert!(!store.take_resync());
     }
 
-    fn indexed_fixture() -> (
-        SubscriptionUpdate,
-        aeris_trading::TradingAccountId,
-        aeris_trading::TradingAccountId,
-        aeris_instruments::InstrumentId,
-    ) {
+    fn fixture_order(
+        id: &str,
+        account_id: TradingAccountId,
+        instrument: &InstrumentId,
+        provenance: &aeris_trading::TradingProvenance,
+    ) -> Order {
         use aeris_trading::{
-            ClientOrderId, Fill, FillId, FixedPoint, Order, OrderEvent, OrderEventId,
-            OrderEventKind, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce,
-            TradingAccountId, TradingProvenance,
+            ClientOrderId, FixedPoint, OrderSide, OrderStatus, OrderType, TimeInForce,
         };
-        let account = TradingAccountId::try_new("sim-a").expect("account");
-        let other = TradingAccountId::try_new("sim-b").expect("account");
-        let instrument =
-            aeris_instruments::InstrumentId::try_new("instrument:fixture:A").expect("instrument");
         let point = |value| FixedPoint::try_new(value, 0).expect("point");
-        let provenance = TradingProvenance {
-            venue_id: "aeris-sim".into(),
-            provider_id: "fixture".into(),
-            session_generation: 1,
-            source_sequence: 1,
-            observed_unix_nanos: 1,
-        };
-        let make_order = |id: &str, account_id: TradingAccountId| Order {
+        Order {
             id: OrderId::try_new(id).expect("order"),
             client_order_id: ClientOrderId::try_new(id).expect("client"),
             account_id,
@@ -847,11 +838,31 @@ mod tests {
             expires_at_unix_nanos: None,
             terminal_unix_nanos: None,
             provenance: provenance.clone(),
+        }
+    }
+    fn indexed_fixture() -> (
+        SubscriptionUpdate,
+        aeris_trading::TradingAccountId,
+        aeris_trading::TradingAccountId,
+        aeris_instruments::InstrumentId,
+    ) {
+        use aeris_trading::{FillId, FixedPoint, OrderEventId, OrderSide, TradingProvenance};
+        let account = TradingAccountId::try_new("sim-a").expect("account");
+        let other = TradingAccountId::try_new("sim-b").expect("account");
+        let instrument =
+            aeris_instruments::InstrumentId::try_new("instrument:fixture:A").expect("instrument");
+        let point = |value| FixedPoint::try_new(value, 0).expect("point");
+        let provenance = TradingProvenance {
+            venue_id: "aeris-sim".into(),
+            provider_id: "fixture".into(),
+            session_generation: 1,
+            source_sequence: 1,
+            observed_unix_nanos: 1,
         };
         let mut publication = update(3, false);
         publication.event.working_set.orders = vec![
-            make_order("first", account.clone()),
-            make_order("elsewhere", other.clone()),
+            fixture_order("first", account.clone(), &instrument, &provenance),
+            fixture_order("elsewhere", other.clone(), &instrument, &provenance),
         ];
         publication.event.working_set.fills = ["first", "elsewhere"]
             .into_iter()
@@ -948,7 +959,7 @@ mod tests {
                 reason: "P&L offline".into(),
             };
         store.apply_test_publication(initial);
-        assert!(store.take_announcements().is_empty());
+        assert_eq!(store.take_announcements().len(), 0);
 
         let reason = "order plant permission denied".to_string();
         let mut failed = update(3, false);
@@ -971,7 +982,7 @@ mod tests {
         );
         failed.event.working_set.revision += 1;
         store.apply_test_publication(failed);
-        assert!(store.take_announcements().is_empty());
+        assert_eq!(store.take_announcements().len(), 0);
     }
 
     #[test]
@@ -1189,7 +1200,7 @@ mod tests {
         let service = TradingService::start(TradingServiceConfig {
             database_path: root.join("trading.sqlite3"),
             retention: TradingRetention::default(),
-            clock: clock.clone(),
+            clock: Arc::<ManualClock>::clone(&clock),
             execution: ExecutionPolicy::default(),
         })
         .expect("real trading owner");
@@ -1234,19 +1245,45 @@ mod tests {
         )
     }
 
+    fn fixture_terms(
+        route: aeris_trading::market::MarketRoute,
+        lot: FixtureLot,
+    ) -> aeris_trading::market::InstrumentTerms {
+        use aeris_instruments::{InstrumentClass, InstrumentDecimal, PriceGrid};
+        aeris_trading::market::InstrumentTerms {
+            route,
+            instrument_class: InstrumentClass::CryptoPerpetual,
+            price_grid: PriceGrid::Fixed(InstrumentDecimal::try_new(1, 2).expect("tick")),
+            point_value: Some(InstrumentDecimal::try_new(1, 0).expect("point")),
+            quantity_increment: Some(
+                InstrumentDecimal::try_new(lot.increment_units, lot.quantity_scale).expect("lot"),
+            ),
+            currency: "USD".into(),
+            expiry: None,
+            first_notice: None,
+            last_trade: None,
+            session_hours: (1..=7)
+                .map(|weekday| aeris_instruments::SessionHours {
+                    weekday,
+                    open_seconds: 0,
+                    close_seconds: if weekday == 4 { 80_000 } else { 86_400 },
+                    timezone: "Etc/UTC".into(),
+                })
+                .collect(),
+            session_generation: 1,
+        }
+    }
     fn script_owner_quote_for(
         service: &aeris_trading_runtime::TradingService,
         instrument: &InstrumentId,
         provider: &str,
         lot: FixtureLot,
     ) {
-        use aeris_instruments::{
-            CalendarSourceKind, InstrumentClass, InstrumentDecimal, PriceGrid, SessionPhase,
-        };
+        use aeris_instruments::{CalendarSourceKind, SessionPhase};
         use aeris_trading::FixedPoint;
         use aeris_trading::market::{
-            FeedState, InstrumentSession, InstrumentTerms, MarketFeedError, MarketFeedEvent,
-            MarketRoute, QuoteInterest, QuoteInterestSink, TradingQuote,
+            FeedState, InstrumentSession, MarketFeedError, MarketFeedEvent, MarketRoute,
+            QuoteInterest, QuoteInterestSink, TradingQuote,
         };
 
         struct ScriptedInterest;
@@ -1269,29 +1306,8 @@ mod tests {
             price_scale: 2,
             quantity_scale: lot.quantity_scale,
         };
-        feed.push(MarketFeedEvent::Terms(InstrumentTerms {
-            route: route.clone(),
-            instrument_class: InstrumentClass::CryptoPerpetual,
-            price_grid: PriceGrid::Fixed(InstrumentDecimal::try_new(1, 2).expect("tick")),
-            point_value: Some(InstrumentDecimal::try_new(1, 0).expect("point")),
-            quantity_increment: Some(
-                InstrumentDecimal::try_new(lot.increment_units, lot.quantity_scale).expect("lot"),
-            ),
-            currency: "USD".into(),
-            expiry: None,
-            first_notice: None,
-            last_trade: None,
-            session_hours: (1..=7)
-                .map(|weekday| aeris_instruments::SessionHours {
-                    weekday,
-                    open_seconds: 0,
-                    close_seconds: if weekday == 4 { 80_000 } else { 86_400 },
-                    timezone: "Etc/UTC".into(),
-                })
-                .collect(),
-            session_generation: 1,
-        }))
-        .expect("verified terms");
+        feed.push(MarketFeedEvent::Terms(fixture_terms(route.clone(), lot)))
+            .expect("verified terms");
         service
             .set_ticket_interest(vec![route])
             .expect("owner ticket interest");
@@ -1327,13 +1343,36 @@ mod tests {
         service.status().expect("quote adopted");
     }
 
-    #[test]
-    fn real_owner_fill_changes_one_store_once_and_notifies_only_affected_pane() {
+    fn scripted_market_order(
+        account: &TradingAccountId,
+        instrument: &InstrumentId,
+    ) -> aeris_trading_runtime::PlaceOrder {
         use aeris_trading::{
             ClientOrderId, FixedPoint, OrderSide, OrderType, TimeInForce, TradingProvenance,
         };
         use aeris_trading_runtime::PlaceOrder;
-
+        PlaceOrder {
+            client_order_id: ClientOrderId::try_new("real-fill-order").expect("client id"),
+            account_id: account.clone(),
+            instrument_id: instrument.clone(),
+            side: OrderSide::Buy,
+            order_type: OrderType::Market,
+            time_in_force: TimeInForce::Day,
+            quantity: FixedPoint::try_new(1, 0).expect("quantity"),
+            limit_price: None,
+            stop_price: None,
+            submitted_unix_nanos: 1_000_000_000_000,
+            provenance: TradingProvenance {
+                venue_id: "aeris-sim".into(),
+                provider_id: "fixture".into(),
+                session_generation: 1,
+                source_sequence: 1,
+                observed_unix_nanos: 1_000_000_000_000,
+            },
+        }
+    }
+    #[test]
+    fn real_owner_fill_changes_one_store_once_and_notifies_only_affected_pane() {
         let (service, root, account, other_account, instrument, other_instrument) =
             real_owner_fill_fixture();
         let subscription = service.subscribe().expect("owner subscription");
@@ -1345,28 +1384,7 @@ mod tests {
         store.drain().expect("initial store view");
         assert_eq!(store.take_announcements(), []);
         service
-            .place_order(
-                PlaceOrder {
-                    client_order_id: ClientOrderId::try_new("real-fill-order").expect("client id"),
-                    account_id: account.clone(),
-                    instrument_id: instrument.clone(),
-                    side: OrderSide::Buy,
-                    order_type: OrderType::Market,
-                    time_in_force: TimeInForce::Day,
-                    quantity: FixedPoint::try_new(1, 0).expect("quantity"),
-                    limit_price: None,
-                    stop_price: None,
-                    submitted_unix_nanos: 1_000_000_000_000,
-                    provenance: TradingProvenance {
-                        venue_id: "aeris-sim".into(),
-                        provider_id: "fixture".into(),
-                        session_generation: 1,
-                        source_sequence: 1,
-                        observed_unix_nanos: 1_000_000_000_000,
-                    },
-                },
-                false,
-            )
+            .place_order(scripted_market_order(&account, &instrument), false)
             .expect("owner filled against scripted quote");
         let publication = subscription
             .recv_timeout(Duration::from_secs(2))
@@ -1439,11 +1457,13 @@ mod tests {
         let command = aeris_desktop::trading::prepare_product_order(
             1_000_000_000_000,
             &product,
-            OrderSide::Buy,
-            Some(account.as_str().into()),
-            aeris_desktop::trading::OrderQuantity::ONE,
-            OrderType::Market,
-            TimeInForce::Day,
+            aeris_desktop::trading::OrderEntry {
+                side: OrderSide::Buy,
+                account_key: Some(account.as_str().into()),
+                quantity: aeris_desktop::trading::OrderQuantity::ONE,
+                order_type: OrderType::Market,
+                time_in_force: TimeInForce::Day,
+            },
         )
         .expect("Buy identity without a pane book");
         assert!(command.limit_price.is_none(), "the owner prices the Buy");
@@ -1474,6 +1494,32 @@ mod tests {
         std::fs::remove_dir_all(root).expect("remove test root");
     }
 
+    fn check_scoped_and_global_kill(
+        service: &aeris_trading_runtime::TradingService,
+        selected_account: TradingAccountId,
+        other_account: &TradingAccountId,
+    ) {
+        let locked = service
+            .kill_switch(
+                Some(selected_account),
+                "test scoped kill".into(),
+                1_000_000_000_000,
+            )
+            .expect("account kill scope");
+        assert_eq!(locked.accounts_locked, 1);
+        let global = service
+            .kill_switch(None, "test global kill".into(), 1_000_000_000_001)
+            .expect("global kill scope");
+        assert!(global.accounts_locked >= 1);
+        assert!(
+            service
+                .snapshot()
+                .expect("owner view")
+                .risk_locks
+                .iter()
+                .any(|lock| &lock.account_id == other_account)
+        );
+    }
     #[test]
     fn scoped_flatten_cancel_and_kill_reach_owner_without_a_pane_book() {
         use aeris_trading::{OrderSide, OrderType, TimeInForce};
@@ -1491,11 +1537,13 @@ mod tests {
             aeris_desktop::trading::prepare_product_order(
                 1_000_000_000_000,
                 &product,
-                side,
-                Some(account.as_str().into()),
-                aeris_desktop::trading::OrderQuantity::ONE,
-                OrderType::Market,
-                TimeInForce::Day,
+                aeris_desktop::trading::OrderEntry {
+                    side,
+                    account_key: Some(account.as_str().into()),
+                    quantity: aeris_desktop::trading::OrderQuantity::ONE,
+                    order_type: OrderType::Market,
+                    time_in_force: TimeInForce::Day,
+                },
             )
             .expect("instruction needs no pane frame")
         };
@@ -1534,34 +1582,19 @@ mod tests {
                 .len(),
             0
         );
-        let locked = service
-            .kill_switch(
-                Some(selected_account),
-                "test scoped kill".into(),
-                1_000_000_000_000,
-            )
-            .expect("account kill scope");
-        assert_eq!(locked.accounts_locked, 1);
-        let global = service
-            .kill_switch(None, "test global kill".into(), 1_000_000_000_001)
-            .expect("global kill scope");
-        assert!(global.accounts_locked >= 1);
-        assert!(
-            service
-                .snapshot()
-                .expect("owner view")
-                .risk_locks
-                .iter()
-                .any(|lock| lock.account_id == other_account)
-        );
+        check_scoped_and_global_kill(&service, selected_account, &other_account);
         service
             .shutdown(aeris_desktop::test_support::TRADING_OWNER_TEST_SHUTDOWN)
             .expect("owner shutdown");
         std::fs::remove_dir_all(root).expect("remove test root");
     }
 
-    #[test]
-    fn ticket_hotkey_and_quantity_read_selected_store_publication() {
+    fn locked_account_fixture() -> (
+        SubscriptionUpdate,
+        TradingAccountId,
+        TradingAccountId,
+        InstrumentId,
+    ) {
         let (mut publication, account, other, instrument) = indexed_fixture();
         publication
             .event
@@ -1589,6 +1622,11 @@ mod tests {
                 profile_id: None,
                 profile_version: None,
             });
+        (publication, account, other, instrument)
+    }
+    #[test]
+    fn ticket_hotkey_and_quantity_read_selected_store_publication() {
+        let (publication, account, other, instrument) = locked_account_fixture();
         let mut store = TradingStore::default();
         assert!(store.slot.lock().expect("slot").offer(publication));
         store.drain().expect("published");
@@ -1641,6 +1679,55 @@ mod tests {
         );
     }
 
+    fn publish_change(store: &mut TradingStore, set: WorkingSet) {
+        let revision = set.revision;
+        assert!(store.slot.lock().expect("slot").offer(SubscriptionUpdate {
+            lagged: false,
+            event: TradingEvent {
+                revision,
+                cause: TradingEventCause::Command,
+                working_set: Box::new(set),
+            },
+        }));
+        store.drain().expect("working set change");
+    }
+
+    #[test]
+    fn account_changes_track_row_order_duplicates_and_disconnects() {
+        let (publication, account, other, _) = indexed_fixture();
+        let mut before = *publication.event.working_set;
+        before.connected_broker_accounts.insert(other.clone());
+        let lock = |account_id, time| aeris_trading_runtime::RiskLock {
+            account_id,
+            kind: aeris_trading_runtime::RiskLockKind::Manual,
+            reason: "locked".into(),
+            locked_at_unix_nanos: time,
+            profile_id: None,
+            profile_version: None,
+        };
+        before.risk_locks = vec![
+            lock(account.clone(), 1),
+            lock(other.clone(), 2),
+            lock(account.clone(), 3),
+        ];
+        let changed = |next: &WorkingSet| {
+            let mut changes = PaneChanges::default();
+            changes.compare_accounts(&before, next);
+            changes.accounts
+        };
+        let mut next = before.clone();
+        next.risk_locks.swap(0, 1);
+        assert!(changed(&next).is_empty());
+        next.risk_locks.swap(1, 2);
+        assert_eq!(changed(&next), BTreeSet::from([account.clone()]));
+        next.risk_locks.swap(1, 2);
+        next.risk_locks.push(lock(account.clone(), 3));
+        assert_eq!(changed(&next), BTreeSet::from([account]));
+        next.risk_locks.pop();
+        next.connected_broker_accounts.remove(&other);
+        assert_eq!(changed(&next), BTreeSet::from([other]));
+    }
+
     #[test]
     fn account_position_and_risk_updates_notify_only_changed_pane() {
         let (first, account, other, instrument) = indexed_fixture();
@@ -1660,16 +1747,7 @@ mod tests {
             profile_id: None,
             profile_version: None,
         });
-        let revision = risk.revision;
-        assert!(store.slot.lock().expect("slot").offer(SubscriptionUpdate {
-            lagged: false,
-            event: TradingEvent {
-                revision,
-                cause: TradingEventCause::Command,
-                working_set: Box::new(risk),
-            },
-        }));
-        store.drain().expect("risk change");
+        publish_change(&mut store, risk);
         assert!(store.pane_changed(Some(&account), Some(&instrument)));
         assert!(!store.pane_changed(Some(&other), Some(&other_instrument)));
 
@@ -1693,16 +1771,7 @@ mod tests {
                 point_value: None,
                 currency_scale: 0,
             });
-        let revision = position.revision;
-        assert!(store.slot.lock().expect("slot").offer(SubscriptionUpdate {
-            lagged: false,
-            event: TradingEvent {
-                revision,
-                cause: TradingEventCause::Command,
-                working_set: Box::new(position),
-            },
-        }));
-        store.drain().expect("position change");
+        publish_change(&mut store, position);
         assert!(!store.pane_changed(Some(&account), Some(&instrument)));
         assert!(store.pane_changed(Some(&other), Some(&other_instrument)));
 
@@ -1717,17 +1786,9 @@ mod tests {
             equity: Some(point(102)),
             broker_day_pnl: None,
         });
-        let revision = balance.revision;
-        assert!(store.slot.lock().expect("slot").offer(SubscriptionUpdate {
-            lagged: false,
-            event: TradingEvent {
-                revision,
-                cause: TradingEventCause::Command,
-                working_set: Box::new(balance),
-            },
-        }));
-        store.drain().expect("account change");
+        publish_change(&mut store, balance);
         assert!(store.pane_changed(Some(&account), Some(&instrument)));
+        assert!(store.pane_changed(Some(&account), Some(&other_instrument)));
         assert!(!store.pane_changed(Some(&other), Some(&other_instrument)));
     }
 

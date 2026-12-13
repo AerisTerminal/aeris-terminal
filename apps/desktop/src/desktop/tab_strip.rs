@@ -428,26 +428,19 @@ mod tests {
         let second_center = first_center + widths[0] + WORKSPACE_TAB_GAP;
         let third_center = second_center + widths[1] + WORKSPACE_TAB_GAP;
 
-        assert_eq!(
-            workspace_drag_destination(first_center, strip_left, cursor_offset, &widths),
-            Some(0)
-        );
-        assert_eq!(
-            workspace_drag_destination(second_center, strip_left, cursor_offset, &widths),
-            Some(1)
-        );
-        assert_eq!(
-            workspace_drag_destination(third_center, strip_left, cursor_offset, &widths),
-            Some(2)
-        );
-        assert_eq!(
-            workspace_drag_destination(strip_left - 500.0, strip_left, cursor_offset, &widths),
-            Some(0)
-        );
-        assert_eq!(
-            workspace_drag_destination(third_center + 500.0, strip_left, cursor_offset, &widths),
-            Some(2)
-        );
+        for (pointer, expected) in [
+            (first_center, 0),
+            (second_center, 1),
+            (third_center, 2),
+            (strip_left - 500.0, 0),
+            (third_center + 500.0, 2),
+        ] {
+            assert_eq!(
+                workspace_drag_destination(pointer, strip_left, cursor_offset, &widths),
+                Some(expected),
+                "pointer {pointer}"
+            );
+        }
         assert_eq!(
             workspace_drag_destination(first_center, strip_left, cursor_offset, &[]),
             None
@@ -513,26 +506,27 @@ mod tests {
     #[gpui::test]
     fn reordering_keeps_the_selected_tab_selected(cx: &mut TestAppContext) {
         let mut tabs = strip(&[1, 2, 3], Some(2), cx);
-        assert!(tabs.reorder(1, 2));
-        assert_eq!(ids(&tabs), [2, 3, 1]);
-        assert_eq!(tabs.active().id, 2);
-        assert!(tabs.reorder(1, 0));
-        assert_eq!(ids(&tabs), [1, 2, 3]);
-        assert!(tabs.reorder(1, 1));
-        assert_eq!(ids(&tabs), [2, 1, 3]);
-        assert!(tabs.reorder(1, 0));
-        assert!(tabs.reorder(3, 0));
-        assert_eq!(ids(&tabs), [3, 1, 2]);
-        assert!(
-            tabs.reorder(3, 3),
-            "a slot past the end clamps to the last slot"
-        );
-        assert_eq!(ids(&tabs), [1, 2, 3]);
+        // A slot past the end clamps to the last slot.
+        for (id, slot, expected) in [
+            (1, 2, [2, 3, 1]),
+            (1, 0, [1, 2, 3]),
+            (1, 1, [2, 1, 3]),
+            (1, 0, [1, 2, 3]),
+            (3, 0, [3, 1, 2]),
+            (3, 3, [1, 2, 3]),
+        ] {
+            assert!(tabs.reorder(id, slot), "move {id} to slot {slot}");
+            assert_eq!(ids(&tabs), expected);
+            assert_eq!(tabs.active().id, 2);
+        }
         assert!(!tabs.reorder(3, 3));
         assert!(!tabs.reorder(2, 1));
         assert!(!tabs.reorder(99, 0));
         assert_eq!(tabs.active().id, 2);
 
+        check_active_movement(tabs);
+    }
+    fn check_active_movement(mut tabs: TabStrip) {
         assert!(tabs.move_active(1));
         assert_eq!(ids(&tabs), [1, 3, 2]);
         assert_eq!(tabs.active_index(), 2);
@@ -569,6 +563,9 @@ mod tests {
         assert_eq!(ids(&tabs), [1, 3]);
         assert_eq!(tabs.active().id, 3);
 
+        check_other_drag_survives_close(tabs);
+    }
+    fn check_other_drag_survives_close(mut tabs: TabStrip) {
         assert!(tabs.begin_drag(1, 10.0, 100.0));
         let removed = tabs.remove(3, 1).expect("tab 3 is open");
         assert!(removed.was_active);

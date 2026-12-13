@@ -1,4 +1,4 @@
-use super::{EngineError, ProviderGeneration, Viewport};
+use super::{EngineError, ProviderGeneration, SeriesScales, Viewport};
 use aeris_market_data::{BarPeriod, BarSeriesKey, MarketBar};
 use std::{collections::BTreeMap, mem::size_of, num::NonZeroUsize, sync::Arc};
 
@@ -287,8 +287,10 @@ impl SeriesStore {
         self.install_inner(
             series,
             provider_generation,
-            price_scale,
-            quantity_scale,
+            SeriesScales {
+                price: price_scale,
+                quantity: quantity_scale,
+            },
             bars,
             InstallMode::History,
         )
@@ -298,16 +300,14 @@ impl SeriesStore {
         &mut self,
         series: BarSeriesKey,
         provider_generation: ProviderGeneration,
-        price_scale: u8,
-        quantity_scale: u8,
+        scales: SeriesScales,
         bars: &[MarketBar],
         forming: bool,
     ) -> Result<Arc<SeriesSnapshot>, EngineError> {
         self.install_inner(
             series,
             provider_generation,
-            price_scale,
-            quantity_scale,
+            scales,
             bars,
             InstallMode::Realtime { forming },
         )
@@ -324,8 +324,10 @@ impl SeriesStore {
         self.install_inner(
             series.clone(),
             provider_generation,
-            price_scale,
-            quantity_scale,
+            SeriesScales {
+                price: price_scale,
+                quantity: quantity_scale,
+            },
             bars,
             InstallMode::Repair,
         )
@@ -342,8 +344,10 @@ impl SeriesStore {
         self.install_inner(
             series.clone(),
             provider_generation,
-            price_scale,
-            quantity_scale,
+            SeriesScales {
+                price: price_scale,
+                quantity: quantity_scale,
+            },
             bars,
             InstallMode::Window,
         )
@@ -353,8 +357,7 @@ impl SeriesStore {
         &mut self,
         series: BarSeriesKey,
         provider_generation: ProviderGeneration,
-        price_scale: u8,
-        quantity_scale: u8,
+        scales: SeriesScales,
         bars: &[MarketBar],
         mode: InstallMode,
     ) -> Result<Arc<SeriesSnapshot>, EngineError> {
@@ -362,13 +365,13 @@ impl SeriesStore {
             InstallMode::History | InstallMode::Repair | InstallMode::Window => (false, false),
             InstallMode::Realtime { forming } => (forming, true),
         };
-        validate_install_inputs(&series, price_scale, quantity_scale, bars)?;
+        validate_install_inputs(&series, scales.price, scales.quantity, bars)?;
         let current = self.series.get(&series);
         if let Some(snapshot) = Self::validate_current_install(
             current,
             provider_generation,
-            price_scale,
-            quantity_scale,
+            scales.price,
+            scales.quantity,
             bars,
             mode,
         )? {
@@ -383,8 +386,8 @@ impl SeriesStore {
             current,
             mode,
             provider_generation,
-            price_scale,
-            quantity_scale,
+            scales.price,
+            scales.quantity,
             bars,
         );
         let projected = self.projected_replacement_bars(
@@ -415,21 +418,13 @@ impl SeriesStore {
             series: series.clone(),
             provider_generation,
             publication_generation,
-            price_scale,
-            quantity_scale,
+            price_scale: scales.price,
+            quantity_scale: scales.quantity,
             forming,
             bars: covering_bars.to_vec().into(),
         });
+        let stored = replacement_series(covering, retained_tail, realtime)?;
         self.total_bars = projected;
-        let stored = replacement_series(
-            covering,
-            retained_tail,
-            provider_generation,
-            publication_generation,
-            price_scale,
-            quantity_scale,
-            realtime,
-        )?;
         let snapshot = stored.snapshot();
         self.series.insert(series, stored);
         Ok(snapshot)
@@ -504,41 +499,21 @@ impl SeriesStore {
         &mut self,
         series: &BarSeriesKey,
         provider_generation: ProviderGeneration,
-        price_scale: u8,
-        quantity_scale: u8,
+        scales: SeriesScales,
         bar: MarketBar,
         forming: bool,
     ) -> Result<SeriesTail, EngineError> {
         bar.validate()?;
+        let SeriesScales {
+            price: price_scale,
+            quantity: quantity_scale,
+        } = scales;
         let current = self
             .series
             .get_mut(series)
             .ok_or(EngineError::EmptySeries)?;
-        if provider_generation != current.covering.provider_generation {
-            return Err(EngineError::StaleSeriesGeneration {
-                current: current.covering.provider_generation,
-                received: provider_generation,
-            });
-        }
-        if current.covering.price_scale != price_scale
-            || current.covering.quantity_scale != quantity_scale
-        {
-            return Err(EngineError::ConflictingSeriesGeneration(
-                provider_generation,
-            ));
-        }
-
-        let previous = current.tail.map_or_else(
-            || {
-                current
-                    .completed_tail
-                    .last()
-                    .copied()
-                    .or_else(|| current.covering.bars.last().copied())
-            },
-            |tail| Some(tail.bar),
-        );
-        let previous = previous.ok_or(EngineError::EmptySeries)?;
+        current.verify_generation_and_scales(provider_generation, scales)?;
+        let previous = current.latest_bar().ok_or(EngineError::EmptySeries)?;
         let previous_publication_generation = current.latest_publication_generation();
         let operation = if bar.source_sequence == previous.source_sequence {
             if current.tail.is_none()
@@ -606,19 +581,13 @@ impl SeriesStore {
             .series
             .get_mut(series)
             .ok_or(EngineError::EmptySeries)?;
-        if provider_generation != current.covering.provider_generation {
-            return Err(EngineError::StaleSeriesGeneration {
-                current: current.covering.provider_generation,
-                received: provider_generation,
-            });
-        }
-        if current.covering.price_scale != price_scale
-            || current.covering.quantity_scale != quantity_scale
-        {
-            return Err(EngineError::ConflictingSeriesGeneration(
-                provider_generation,
-            ));
-        }
+        current.verify_generation_and_scales(
+            provider_generation,
+            SeriesScales {
+                price: price_scale,
+                quantity: quantity_scale,
+            },
+        )?;
         if current.tail.is_some_and(|tail| {
             tail.bar.source_sequence == bar.source_sequence
                 || tail.bar.exchange_timestamp_unix_nanos == bar.exchange_timestamp_unix_nanos
@@ -835,6 +804,34 @@ impl SeriesStore {
 }
 
 impl StoredSeries {
+    fn verify_generation_and_scales(
+        &self,
+        provider_generation: ProviderGeneration,
+        scales: SeriesScales,
+    ) -> Result<(), EngineError> {
+        if provider_generation != self.covering.provider_generation {
+            return Err(EngineError::StaleSeriesGeneration {
+                current: self.covering.provider_generation,
+                received: provider_generation,
+            });
+        }
+        if self.covering.price_scale != scales.price
+            || self.covering.quantity_scale != scales.quantity
+        {
+            return Err(EngineError::ConflictingSeriesGeneration(
+                provider_generation,
+            ));
+        }
+        Ok(())
+    }
+
+    fn latest_bar(&self) -> Option<MarketBar> {
+        self.tail
+            .map(|tail| tail.bar)
+            .or_else(|| self.completed_tail.last().copied())
+            .or_else(|| self.covering.bars.last().copied())
+    }
+
     fn latest_publication_generation(&self) -> u64 {
         self.tail
             .map_or(self.covering.publication_generation, |tail| {
@@ -937,25 +934,21 @@ fn next_publication_generation(current: Option<&StoredSeries>) -> Result<u64, En
 fn replacement_series(
     covering: Arc<SeriesSnapshot>,
     retained_tail: Option<SeriesTail>,
-    provider_generation: ProviderGeneration,
-    publication_generation: u64,
-    price_scale: u8,
-    quantity_scale: u8,
     realtime: bool,
 ) -> Result<StoredSeries, EngineError> {
     if let Some(tail) = retained_tail {
         return Ok(StoredSeries {
-            covering,
             completed_tail: CompletedTail::default(),
             tail: Some(SeriesTail {
-                provider_generation,
-                publication_generation,
-                price_scale,
-                quantity_scale,
+                provider_generation: covering.provider_generation,
+                publication_generation: covering.publication_generation,
+                price_scale: covering.price_scale,
+                quantity_scale: covering.quantity_scale,
                 forming: tail.forming,
                 operation: SeriesTailOperation::Revise,
                 bar: tail.bar,
             }),
+            covering,
         });
     }
     stored_series(&covering, realtime)

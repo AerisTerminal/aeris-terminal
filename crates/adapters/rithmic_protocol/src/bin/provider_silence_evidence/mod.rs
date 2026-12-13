@@ -25,6 +25,29 @@ impl ExpectedSilence {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum ShutdownOutcome {
+    Unconfirmed,
+    Confirmed,
+}
+
+impl From<bool> for ShutdownOutcome {
+    fn from(confirmed: bool) -> Self {
+        if confirmed {
+            Self::Confirmed
+        } else {
+            Self::Unconfirmed
+        }
+    }
+}
+
+impl From<ShutdownOutcome> for bool {
+    fn from(value: ShutdownOutcome) -> Self {
+        value == ShutdownOutcome::Confirmed
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderSilenceEvidence {
@@ -47,7 +70,7 @@ pub struct ProviderSilenceEvidence {
     pub recovery_generation: u64,
     pub observation: SessionEvidence,
     pub recovery: SessionEvidence,
-    pub clean_protocol_close: bool,
+    pub clean_protocol_close: ShutdownOutcome,
     pub observation_limit_ms: u64,
     pub observation_elapsed_ms: u64,
     pub provider_causation_claimed: bool,
@@ -88,14 +111,14 @@ impl EvidenceProvenance {
         source_revision: &str,
         executable_sha256: &str,
         cargo_lock_sha256: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, &'static str> {
         let provenance = Self {
             source_revision: source_revision.to_ascii_lowercase(),
             executable_sha256: executable_sha256.to_ascii_lowercase(),
             cargo_lock_sha256: cargo_lock_sha256.to_ascii_lowercase(),
         };
         if !provenance.valid() {
-            return Err("provider_silence_provenance_invalid".to_string());
+            return Err("provider_silence_provenance_invalid");
         }
         Ok(provenance)
     }
@@ -103,7 +126,7 @@ impl EvidenceProvenance {
     pub fn for_current_executable(
         source_revision: &str,
         cargo_lock_sha256: &str,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, &'static str> {
         Self::try_new(
             source_revision,
             &current_executable_sha256()?,
@@ -111,9 +134,9 @@ impl EvidenceProvenance {
         )
     }
 
-    pub fn verify_current_executable(&self) -> Result<(), String> {
+    pub fn verify_current_executable(&self) -> Result<(), &'static str> {
         if current_executable_sha256()? != self.executable_sha256 {
-            return Err("provider_silence_executable_hash_mismatch".to_string());
+            return Err("provider_silence_executable_hash_mismatch");
         }
         Ok(())
     }
@@ -144,7 +167,7 @@ pub struct LocalInterference {
 pub struct SessionEvidence {
     pub authenticated: bool,
     pub instruments_discovered: bool,
-    pub stopped: bool,
+    pub stopped: ShutdownOutcome,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -264,14 +287,14 @@ impl ProviderSilenceEvidence {
             observation: SessionEvidence {
                 authenticated: false,
                 instruments_discovered: false,
-                stopped: false,
+                stopped: ShutdownOutcome::Unconfirmed,
             },
             recovery: SessionEvidence {
                 authenticated: false,
                 instruments_discovered: false,
-                stopped: false,
+                stopped: ShutdownOutcome::Unconfirmed,
             },
-            clean_protocol_close: false,
+            clean_protocol_close: ShutdownOutcome::Unconfirmed,
             observation_limit_ms,
             observation_elapsed_ms: 0,
             provider_causation_claimed: false,
@@ -338,11 +361,11 @@ impl ProviderSilenceEvidence {
             && self.recovery_generation == 2
             && self.observation.authenticated
             && self.observation.instruments_discovered
-            && self.observation.stopped
+            && self.observation.stopped == ShutdownOutcome::Confirmed
             && self.recovery.authenticated
             && self.recovery.instruments_discovered
-            && self.recovery.stopped
-            && self.clean_protocol_close
+            && self.recovery.stopped == ShutdownOutcome::Confirmed
+            && self.clean_protocol_close == ShutdownOutcome::Confirmed
             && self.observation_limit_ms > 0
             && self.observation_elapsed_ms <= self.observation_limit_ms
             && !self.provider_causation_claimed
@@ -350,33 +373,35 @@ impl ProviderSilenceEvidence {
     }
 }
 
-pub fn write_new_atomically(path: &Path, evidence: &ProviderSilenceEvidence) -> Result<(), String> {
+pub fn write_new_atomically(
+    path: &Path,
+    evidence: &ProviderSilenceEvidence,
+) -> Result<(), &'static str> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     if path.exists() || path.file_name().is_none() || !parent.is_dir() {
-        return Err("provider_silence_evidence_path_invalid".to_string());
+        return Err("provider_silence_evidence_path_invalid");
     }
     let encoded = serde_json::to_vec_pretty(evidence)
-        .map_err(|_| "provider_silence_evidence_encode_failed".to_string())?;
+        .map_err(|_| "provider_silence_evidence_encode_failed")?;
     if encoded.len() > MAXIMUM_EVIDENCE_BYTES {
-        return Err("provider_silence_evidence_too_large".to_string());
+        return Err("provider_silence_evidence_too_large");
     }
     let mut temporary = temporary_path(path)?;
     let mut file = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&temporary)
-        .map_err(|_| "provider_silence_evidence_create_failed".to_string())?;
+        .map_err(|_| "provider_silence_evidence_create_failed")?;
     let result = (|| {
         file.write_all(&encoded)
-            .map_err(|_| "provider_silence_evidence_write_failed".to_string())?;
+            .map_err(|_| "provider_silence_evidence_write_failed")?;
         file.sync_all()
-            .map_err(|_| "provider_silence_evidence_sync_failed".to_string())?;
+            .map_err(|_| "provider_silence_evidence_sync_failed")?;
         drop(file);
-        fs::hard_link(&temporary, path)
-            .map_err(|_| "provider_silence_evidence_publish_failed".to_string())?;
+        fs::hard_link(&temporary, path).map_err(|_| "provider_silence_evidence_publish_failed")?;
         let _ = fs::remove_file(&temporary);
         Ok(())
     })();
@@ -391,45 +416,44 @@ pub fn write_new_atomically(path: &Path, evidence: &ProviderSilenceEvidence) -> 
 pub fn verify(
     path: &Path,
     expected_provenance: &EvidenceProvenance,
-) -> Result<ProviderSilenceEvidence, String> {
-    let metadata =
-        fs::symlink_metadata(path).map_err(|_| "provider_silence_evidence_missing".to_string())?;
+) -> Result<ProviderSilenceEvidence, &'static str> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| "provider_silence_evidence_missing")?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
         || metadata.len() > MAXIMUM_EVIDENCE_BYTES as u64
     {
-        return Err("provider_silence_evidence_size_invalid".to_string());
+        return Err("provider_silence_evidence_size_invalid");
     }
-    let bytes = fs::read(path).map_err(|_| "provider_silence_evidence_read_failed".to_string())?;
-    let mut evidence: ProviderSilenceEvidence = serde_json::from_slice(&bytes)
-        .map_err(|_| "provider_silence_evidence_schema_invalid".to_string())?;
+    let bytes = fs::read(path).map_err(|_| "provider_silence_evidence_read_failed")?;
+    let mut evidence: ProviderSilenceEvidence =
+        serde_json::from_slice(&bytes).map_err(|_| "provider_silence_evidence_schema_invalid")?;
     expected_provenance.verify_current_executable()?;
     if evidence.provenance != *expected_provenance {
-        return Err("provider_silence_evidence_provenance_mismatch".to_string());
+        return Err("provider_silence_evidence_provenance_mismatch");
     }
     let claimed = evidence.qualified;
     evidence.qualify();
     if !claimed || !evidence.qualified {
-        return Err("provider_silence_evidence_not_qualified".to_string());
+        return Err("provider_silence_evidence_not_qualified");
     }
     Ok(evidence)
 }
 
-fn current_executable_sha256() -> Result<String, String> {
-    let path = std::env::current_exe()
-        .map_err(|_| "provider_silence_current_executable_unavailable".to_string())?;
+fn current_executable_sha256() -> Result<String, &'static str> {
+    let path =
+        std::env::current_exe().map_err(|_| "provider_silence_current_executable_unavailable")?;
     hash_file_sha256(&path)
 }
 
-fn hash_file_sha256(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path)
-        .map_err(|_| "provider_silence_provenance_file_unavailable".to_string())?;
+fn hash_file_sha256(path: &Path) -> Result<String, &'static str> {
+    let mut file =
+        fs::File::open(path).map_err(|_| "provider_silence_provenance_file_unavailable")?;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 8 * 1024];
     loop {
         let read = file
             .read(&mut buffer)
-            .map_err(|_| "provider_silence_provenance_hash_failed".to_string())?;
+            .map_err(|_| "provider_silence_provenance_hash_failed")?;
         if read == 0 {
             break;
         }
@@ -456,11 +480,11 @@ fn valid_lower_hex(value: &str, length: usize) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-fn temporary_path(path: &Path) -> Result<PathBuf, String> {
+fn temporary_path(path: &Path) -> Result<PathBuf, &'static str> {
     let name = path
         .file_name()
         .and_then(|value| value.to_str())
-        .ok_or_else(|| "provider_silence_evidence_path_invalid".to_string())?;
+        .ok_or("provider_silence_evidence_path_invalid")?;
     Ok(path.with_file_name(format!(".{name}.{}.tmp", std::process::id())))
 }
 
@@ -482,11 +506,11 @@ mod tests {
         evidence.observation_method.provider_path_observed = true;
         evidence.observation.authenticated = true;
         evidence.observation.instruments_discovered = true;
-        evidence.observation.stopped = true;
+        evidence.observation.stopped = ShutdownOutcome::Confirmed;
         evidence.recovery.authenticated = true;
         evidence.recovery.instruments_discovered = true;
-        evidence.recovery.stopped = true;
-        evidence.clean_protocol_close = true;
+        evidence.recovery.stopped = ShutdownOutcome::Confirmed;
+        evidence.clean_protocol_close = ShutdownOutcome::Confirmed;
         evidence.observation_elapsed_ms = 30_000;
         evidence.failure = None;
         evidence.observe_timing(timing(10_000_000_000));

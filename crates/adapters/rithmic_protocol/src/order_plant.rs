@@ -283,8 +283,8 @@ impl RithmicAccount {
     #[must_use]
     pub fn key(&self) -> RithmicAccountKey<'_> {
         RithmicAccountKey {
-            fcm_id: &self.fcm_id,
-            ib_id: &self.ib_id,
+            fcm: &self.fcm_id,
+            ib: &self.ib_id,
             account_id: self.account_id.as_str(),
         }
     }
@@ -675,8 +675,8 @@ mod kit {
             Ok(rti::$message {
                 template_id: $template,
                 user_msg: Vec::new(),
-                fcm_id: Some(account.fcm_id.to_string()),
-                ib_id: Some(account.ib_id.to_string()),
+                fcm_id: Some(account.fcm.to_string()),
+                ib_id: Some(account.ib.to_string()),
                 account_id: Some(account.account_id.to_string()),
             }
             .encode_to_vec())
@@ -919,8 +919,8 @@ mod kit {
         Ok(rti::RequestNewOrder {
             template_id: NEW_ORDER_REQUEST,
             user_tag: Some(request.user_tag.to_string()),
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             symbol: Some(request.symbol.to_string()),
             exchange: Some(request.exchange.to_string()),
@@ -966,8 +966,8 @@ mod kit {
         Ok(rti::RequestBracketOrder {
             template_id: BRACKET_ORDER_REQUEST,
             user_tag: Some(entry.user_tag.to_string()),
-            fcm_id: Some(entry.account.fcm_id.to_string()),
-            ib_id: Some(entry.account.ib_id.to_string()),
+            fcm_id: Some(entry.account.fcm.to_string()),
+            ib_id: Some(entry.account.ib.to_string()),
             account_id: Some(entry.account.account_id.to_string()),
             symbol: Some(entry.symbol.to_string()),
             exchange: Some(entry.exchange.to_string()),
@@ -1034,8 +1034,8 @@ mod kit {
         Ok(rti::RequestUpdateTargetBracketLevel {
             template_id: UPDATE_TARGET_LEVEL_REQUEST,
             user_msg: Vec::new(),
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             basket_id: Some(request.basket_id.to_string()),
             level: Some(request.current_ticks),
@@ -1050,8 +1050,8 @@ mod kit {
         Ok(rti::RequestUpdateStopBracketLevel {
             template_id: UPDATE_STOP_LEVEL_REQUEST,
             user_msg: Vec::new(),
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             basket_id: Some(request.basket_id.to_string()),
             level: Some(request.current_ticks),
@@ -1072,8 +1072,8 @@ mod kit {
             template_id: EXIT_POSITION_REQUEST,
             user_msg: Vec::new(),
             window_name: None,
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             symbol: Some(request.symbol.to_string()),
             exchange: Some(request.exchange.to_string()),
@@ -1102,8 +1102,8 @@ mod kit {
         };
         Ok(rti::RequestModifyOrder {
             template_id: MODIFY_ORDER_REQUEST,
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             basket_id: Some(request.basket_id.to_string()),
             symbol: Some(request.symbol.to_string()),
@@ -1129,8 +1129,8 @@ mod kit {
             template_id: CANCEL_ORDER_REQUEST,
             user_msg: Vec::new(),
             window_name: None,
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             basket_id: Some(request.basket_id.to_string()),
             manual_or_auto: Some(placement.into()),
@@ -1157,8 +1157,8 @@ mod kit {
         Ok(rti::RequestCancelAllOrders {
             template_id: CANCEL_ALL_ORDERS_REQUEST,
             user_msg: Vec::new(),
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             user_type: Some(user_type.into()),
             manual_or_auto: Some(placement.into()),
@@ -1184,8 +1184,8 @@ mod kit {
         Ok(rti::RequestReplayExecutions {
             template_id: REPLAY_EXECUTIONS_REQUEST,
             user_msg: Vec::new(),
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             start_index: Some(request.start_seconds),
             finish_index: Some(request.finish_seconds),
@@ -1212,8 +1212,8 @@ mod kit {
         Ok(rti::RequestShowFillHistory {
             template_id: SHOW_FILL_HISTORY_REQUEST,
             user_msg: Vec::new(),
-            fcm_id: Some(request.account.fcm_id.to_string()),
-            ib_id: Some(request.account.ib_id.to_string()),
+            fcm_id: Some(request.account.fcm.to_string()),
+            ib_id: Some(request.account.ib.to_string()),
             account_id: Some(request.account.account_id.to_string()),
             index_format: Some(FILL_HISTORY_INDEX_FORMAT.to_string()),
             start_index: Some(request.start_seconds),
@@ -1241,17 +1241,7 @@ mod kit {
                 },
             ),
             TRADE_ROUTES_RESPONSE => decode_trade_routes(frame),
-            TRADE_ROUTE_UPDATE => {
-                let message = rti::TradeRoute::decode(frame).map_err(|_| ProtocolError::Decode)?;
-                Ok(Some(DecodedOrderMessage::TradeRouteUpdate(trade_route(
-                    message.fcm_id,
-                    message.ib_id,
-                    message.exchange,
-                    message.trade_route,
-                    message.status,
-                    message.is_default,
-                )?)))
-            }
+            TRADE_ROUTE_UPDATE => decode_trade_route_update(frame).map(Some),
             NEW_ORDER_RESPONSE => decode_new_order_reply(frame),
             BRACKET_ORDER_RESPONSE => decode_bracket_order_reply(frame),
             MODIFY_ORDER_RESPONSE => decode_modify_order_reply(frame),
@@ -1261,29 +1251,11 @@ mod kit {
                 RithmicRequestKind::ShowOrders,
                 |message: &rti::ResponseShowOrders| (&message.user_msg, &message.rp_code),
             ),
-            UPDATE_TARGET_LEVEL_RESPONSE => terminal_reply(
-                frame,
-                RithmicRequestKind::UpdateTargetLevel,
-                |message: &rti::ResponseUpdateTargetBracketLevel| {
-                    (&message.user_msg, &message.rp_code)
-                },
-            ),
-            UPDATE_STOP_LEVEL_RESPONSE => terminal_reply(
-                frame,
-                RithmicRequestKind::UpdateStopLevel,
-                |message: &rti::ResponseUpdateStopBracketLevel| {
-                    (&message.user_msg, &message.rp_code)
-                },
-            ),
-            BRACKET_UPDATES_RESPONSE => terminal_reply(
-                frame,
-                RithmicRequestKind::BracketUpdates,
-                |message: &rti::ResponseSubscribeToBracketUpdates| {
-                    (&message.user_msg, &message.rp_code)
-                },
-            ),
-            SHOW_BRACKETS_RESPONSE => decode_show_brackets(frame),
-            SHOW_BRACKET_STOPS_RESPONSE => decode_show_bracket_stops(frame),
+            UPDATE_TARGET_LEVEL_RESPONSE
+            | UPDATE_STOP_LEVEL_RESPONSE
+            | BRACKET_UPDATES_RESPONSE
+            | SHOW_BRACKETS_RESPONSE
+            | SHOW_BRACKET_STOPS_RESPONSE => decode_bracket_response(template, frame),
             CANCEL_ALL_ORDERS_RESPONSE => terminal_reply(
                 frame,
                 RithmicRequestKind::CancelAllOrders,
@@ -1307,6 +1279,50 @@ mod kit {
             | USER_INFO_UPDATE
             | ACCOUNT_RMS_UPDATE => Ok(None),
             template => Err(ProtocolError::UnsupportedTemplate(template)),
+        }
+    }
+
+    fn decode_trade_route_update(frame: &[u8]) -> Result<DecodedOrderMessage, ProtocolError> {
+        let message = rti::TradeRoute::decode(frame).map_err(|_| ProtocolError::Decode)?;
+        Ok(DecodedOrderMessage::TradeRouteUpdate(trade_route(
+            message.fcm_id,
+            message.ib_id,
+            message.exchange,
+            message.trade_route,
+            message.status,
+            message.is_default,
+        )?))
+    }
+
+    fn decode_bracket_response(
+        template: i32,
+        frame: &[u8],
+    ) -> Result<Option<DecodedOrderMessage>, ProtocolError> {
+        match template {
+            UPDATE_TARGET_LEVEL_RESPONSE => terminal_reply(
+                frame,
+                RithmicRequestKind::UpdateTargetLevel,
+                |message: &rti::ResponseUpdateTargetBracketLevel| {
+                    (&message.user_msg, &message.rp_code)
+                },
+            ),
+            UPDATE_STOP_LEVEL_RESPONSE => terminal_reply(
+                frame,
+                RithmicRequestKind::UpdateStopLevel,
+                |message: &rti::ResponseUpdateStopBracketLevel| {
+                    (&message.user_msg, &message.rp_code)
+                },
+            ),
+            BRACKET_UPDATES_RESPONSE => terminal_reply(
+                frame,
+                RithmicRequestKind::BracketUpdates,
+                |message: &rti::ResponseSubscribeToBracketUpdates| {
+                    (&message.user_msg, &message.rp_code)
+                },
+            ),
+            SHOW_BRACKETS_RESPONSE => decode_show_brackets(frame),
+            SHOW_BRACKET_STOPS_RESPONSE => decode_show_bracket_stops(frame),
+            _ => Err(ProtocolError::UnsupportedTemplate(template)),
         }
     }
 
@@ -1830,52 +1846,46 @@ mod kit {
         reported_enums!(exchange_order_notification, "exchange_order_notification");
     }
 
+    fn rithmic_notify_type(raw: Option<i32>) -> Result<RithmicOrderNotifyType, ProtocolError> {
+        use rti::rithmic_order_notification::NotifyType;
+        const FIELD: &str = "rithmic_order_notification.notify_type";
+        let value = NotifyType::try_from(raw.ok_or(ProtocolError::MissingField(FIELD))?)
+            .map_err(|_| ProtocolError::UnknownEnum(FIELD))?;
+        Ok(match value {
+            NotifyType::OrderRcvdFromClnt => RithmicOrderNotifyType::OrderReceivedFromClient,
+            NotifyType::ModifyRcvdFromClnt => RithmicOrderNotifyType::ModifyReceivedFromClient,
+            NotifyType::CancelRcvdFromClnt => RithmicOrderNotifyType::CancelReceivedFromClient,
+            NotifyType::OpenPending => RithmicOrderNotifyType::OpenPending,
+            NotifyType::ModifyPending => RithmicOrderNotifyType::ModifyPending,
+            NotifyType::CancelPending => RithmicOrderNotifyType::CancelPending,
+            NotifyType::OrderRcvdByExchGtwy => {
+                RithmicOrderNotifyType::OrderReceivedByExchangeGateway
+            }
+            NotifyType::ModifyRcvdByExchGtwy => {
+                RithmicOrderNotifyType::ModifyReceivedByExchangeGateway
+            }
+            NotifyType::CancelRcvdByExchGtwy => {
+                RithmicOrderNotifyType::CancelReceivedByExchangeGateway
+            }
+            NotifyType::OrderSentToExch => RithmicOrderNotifyType::OrderSentToExchange,
+            NotifyType::ModifySentToExch => RithmicOrderNotifyType::ModifySentToExchange,
+            NotifyType::CancelSentToExch => RithmicOrderNotifyType::CancelSentToExchange,
+            NotifyType::Open => RithmicOrderNotifyType::Open,
+            NotifyType::Modified => RithmicOrderNotifyType::Modified,
+            NotifyType::Complete => RithmicOrderNotifyType::Complete,
+            NotifyType::ModificationFailed => RithmicOrderNotifyType::ModificationFailed,
+            NotifyType::CancellationFailed => RithmicOrderNotifyType::CancellationFailed,
+            NotifyType::TriggerPending => RithmicOrderNotifyType::TriggerPending,
+            NotifyType::Generic => RithmicOrderNotifyType::Generic,
+            NotifyType::LinkOrdersFailed => RithmicOrderNotifyType::LinkOrdersFailed,
+        })
+    }
+
     fn decode_rithmic_order(frame: &[u8]) -> Result<DecodedOrderMessage, ProtocolError> {
         use rithmic_order_enums::{bracket_type, duration, placement, price_type, side};
-        use rti::rithmic_order_notification::NotifyType;
-
         let message =
             rti::RithmicOrderNotification::decode(frame).map_err(|_| ProtocolError::Decode)?;
-        let notify_type = match message.notify_type.map(NotifyType::try_from) {
-            None => {
-                return Err(ProtocolError::MissingField(
-                    "rithmic_order_notification.notify_type",
-                ));
-            }
-            Some(Err(_)) => {
-                return Err(ProtocolError::UnknownEnum(
-                    "rithmic_order_notification.notify_type",
-                ));
-            }
-            Some(Ok(value)) => match value {
-                NotifyType::OrderRcvdFromClnt => RithmicOrderNotifyType::OrderReceivedFromClient,
-                NotifyType::ModifyRcvdFromClnt => RithmicOrderNotifyType::ModifyReceivedFromClient,
-                NotifyType::CancelRcvdFromClnt => RithmicOrderNotifyType::CancelReceivedFromClient,
-                NotifyType::OpenPending => RithmicOrderNotifyType::OpenPending,
-                NotifyType::ModifyPending => RithmicOrderNotifyType::ModifyPending,
-                NotifyType::CancelPending => RithmicOrderNotifyType::CancelPending,
-                NotifyType::OrderRcvdByExchGtwy => {
-                    RithmicOrderNotifyType::OrderReceivedByExchangeGateway
-                }
-                NotifyType::ModifyRcvdByExchGtwy => {
-                    RithmicOrderNotifyType::ModifyReceivedByExchangeGateway
-                }
-                NotifyType::CancelRcvdByExchGtwy => {
-                    RithmicOrderNotifyType::CancelReceivedByExchangeGateway
-                }
-                NotifyType::OrderSentToExch => RithmicOrderNotifyType::OrderSentToExchange,
-                NotifyType::ModifySentToExch => RithmicOrderNotifyType::ModifySentToExchange,
-                NotifyType::CancelSentToExch => RithmicOrderNotifyType::CancelSentToExchange,
-                NotifyType::Open => RithmicOrderNotifyType::Open,
-                NotifyType::Modified => RithmicOrderNotifyType::Modified,
-                NotifyType::Complete => RithmicOrderNotifyType::Complete,
-                NotifyType::ModificationFailed => RithmicOrderNotifyType::ModificationFailed,
-                NotifyType::CancellationFailed => RithmicOrderNotifyType::CancellationFailed,
-                NotifyType::TriggerPending => RithmicOrderNotifyType::TriggerPending,
-                NotifyType::Generic => RithmicOrderNotifyType::Generic,
-                NotifyType::LinkOrdersFailed => RithmicOrderNotifyType::LinkOrdersFailed,
-            },
-        };
+        let notify_type = rithmic_notify_type(message.notify_type)?;
         let completion_reason = optional_string(
             "rithmic_order_notification.completion_reason",
             message.completion_reason,
@@ -1916,60 +1926,60 @@ mod kit {
         ))
     }
 
-    fn decode_exchange_order(frame: &[u8]) -> Result<DecodedOrderMessage, ProtocolError> {
-        use exchange_order_enums::{bracket_type, duration, placement, price_type, side};
+    fn exchange_notify_type(raw: Option<i32>) -> Result<RithmicExchangeNotifyType, ProtocolError> {
         use rti::exchange_order_notification::NotifyType;
+        const FIELD: &str = "exchange_order_notification.notify_type";
+        let value = NotifyType::try_from(raw.ok_or(ProtocolError::MissingField(FIELD))?)
+            .map_err(|_| ProtocolError::UnknownEnum(FIELD))?;
+        Ok(match value {
+            NotifyType::Status => RithmicExchangeNotifyType::Status,
+            NotifyType::Modify => RithmicExchangeNotifyType::Modify,
+            NotifyType::Cancel => RithmicExchangeNotifyType::Cancel,
+            NotifyType::Trigger => RithmicExchangeNotifyType::Trigger,
+            NotifyType::Fill => RithmicExchangeNotifyType::Fill,
+            NotifyType::Reject => RithmicExchangeNotifyType::Reject,
+            NotifyType::NotModified => RithmicExchangeNotifyType::NotModified,
+            NotifyType::NotCancelled => RithmicExchangeNotifyType::NotCancelled,
+            NotifyType::Generic => RithmicExchangeNotifyType::Generic,
+        })
+    }
 
-        let message =
-            rti::ExchangeOrderNotification::decode(frame).map_err(|_| ProtocolError::Decode)?;
-        let notify_type = match message.notify_type.map(NotifyType::try_from) {
-            None => {
-                return Err(ProtocolError::MissingField(
-                    "exchange_order_notification.notify_type",
-                ));
-            }
-            Some(Err(_)) => {
-                return Err(ProtocolError::UnknownEnum(
-                    "exchange_order_notification.notify_type",
-                ));
-            }
-            Some(Ok(value)) => match value {
-                NotifyType::Status => RithmicExchangeNotifyType::Status,
-                NotifyType::Modify => RithmicExchangeNotifyType::Modify,
-                NotifyType::Cancel => RithmicExchangeNotifyType::Cancel,
-                NotifyType::Trigger => RithmicExchangeNotifyType::Trigger,
-                NotifyType::Fill => RithmicExchangeNotifyType::Fill,
-                NotifyType::Reject => RithmicExchangeNotifyType::Reject,
-                NotifyType::NotModified => RithmicExchangeNotifyType::NotModified,
-                NotifyType::NotCancelled => RithmicExchangeNotifyType::NotCancelled,
-                NotifyType::Generic => RithmicExchangeNotifyType::Generic,
-            },
-        };
-        let fill = if notify_type == RithmicExchangeNotifyType::Fill {
-            let size = optional_count("exchange_order_notification.fill_size", message.fill_size)?
-                .filter(|size| *size > 0)
-                .ok_or(ProtocolError::MissingField(
-                    "exchange_order_notification.fill_size",
-                ))?;
-            Some(RithmicFill {
-                fill_id: required_string("exchange_order_notification.fill_id", message.fill_id)?,
-                price: optional_price(
-                    "exchange_order_notification.fill_price",
-                    message.fill_price,
-                )?
+    fn exchange_fill(
+        message: &mut rti::ExchangeOrderNotification,
+    ) -> Result<RithmicFill, ProtocolError> {
+        let size = optional_count("exchange_order_notification.fill_size", message.fill_size)?
+            .filter(|size| *size > 0)
+            .ok_or(ProtocolError::MissingField(
+                "exchange_order_notification.fill_size",
+            ))?;
+        Ok(RithmicFill {
+            fill_id: required_string(
+                "exchange_order_notification.fill_id",
+                message.fill_id.take(),
+            )?,
+            price: optional_price("exchange_order_notification.fill_price", message.fill_price)?
                 .ok_or(ProtocolError::MissingField(
                     "exchange_order_notification.fill_price",
                 ))?,
-                size,
-                fill_date: optional_string(
-                    "exchange_order_notification.fill_date",
-                    message.fill_date,
-                )?,
-                fill_time: optional_string(
-                    "exchange_order_notification.fill_time",
-                    message.fill_time,
-                )?,
-            })
+            size,
+            fill_date: optional_string(
+                "exchange_order_notification.fill_date",
+                message.fill_date.take(),
+            )?,
+            fill_time: optional_string(
+                "exchange_order_notification.fill_time",
+                message.fill_time.take(),
+            )?,
+        })
+    }
+
+    fn decode_exchange_order(frame: &[u8]) -> Result<DecodedOrderMessage, ProtocolError> {
+        use exchange_order_enums::{bracket_type, duration, placement, price_type, side};
+        let mut message =
+            rti::ExchangeOrderNotification::decode(frame).map_err(|_| ProtocolError::Decode)?;
+        let notify_type = exchange_notify_type(message.notify_type)?;
+        let fill = if notify_type == RithmicExchangeNotifyType::Fill {
+            Some(exchange_fill(&mut message)?)
         } else {
             None
         };
@@ -2217,8 +2227,8 @@ mod tests {
     use prost::Message as _;
 
     const ACCOUNT: RithmicAccountKey<'static> = RithmicAccountKey {
-        fcm_id: "fixture-fcm",
-        ib_id: "fixture-ib",
+        fcm: "fixture-fcm",
+        ib: "fixture-ib",
         account_id: "fixture-account",
     };
 
@@ -2615,10 +2625,9 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn bracket_terminal_replies_complete_their_requests() {
+    fn accepted_bracket_replies() -> [(Vec<u8>, RithmicRequestKind); 6] {
         let accepted = || vec!["0".to_string()];
-        for (frame, request) in [
+        [
             (
                 rti::ResponseShowBrackets {
                     template_id: 339,
@@ -2673,7 +2682,12 @@ mod tests {
                 .encode_to_vec(),
                 RithmicRequestKind::ExitPosition,
             ),
-        ] {
+        ]
+    }
+
+    #[test]
+    fn bracket_terminal_replies_complete_their_requests() {
+        for (frame, request) in accepted_bracket_replies() {
             assert!(
                 matches!(
                     decode(&frame),

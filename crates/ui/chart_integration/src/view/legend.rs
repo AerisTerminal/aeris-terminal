@@ -67,9 +67,10 @@ pub(super) enum IndicatorLegendToggle {
     Collapsed,
 }
 
-/// Host views the legend positions; the host owns their state and behavior.
+/// Host-provided symbol status and views displayed in the legend.
 #[derive(Clone, Copy, Default)]
 pub(super) struct LegendHostContent<'a> {
+    pub(super) loading: bool,
     /// Under the symbol row of the price pane.
     pub(super) accessory: Option<&'a AnyView>,
     /// Ahead of the symbol row's title.
@@ -179,7 +180,6 @@ pub(super) fn chart_legend_layers(
     panes: &[LegendPaneLayout],
     active_item: Option<LegendItem>,
     theme: &AerisTheme,
-    loading: bool,
     host: LegendHostContent<'_>,
 ) -> Vec<AnyElement> {
     let palette = legend_palette(theme);
@@ -226,8 +226,7 @@ pub(super) fn chart_legend_layers(
                     row,
                     active_item == Some(row.item),
                     palette,
-                    loading,
-                    host.symbol_mark,
+                    host,
                     asset_layout,
                 ));
                 if row.item == LegendItem::Asset
@@ -469,30 +468,7 @@ fn legend_row_container(
         })
 }
 
-fn chart_legend_row(
-    chart: &Entity<AerisChartView>,
-    row: &LegendRow,
-    active: bool,
-    palette: LegendPalette,
-    loading: bool,
-    symbol_mark: Option<&AnyView>,
-    asset_layout: AssetLegendLayout,
-) -> AnyElement {
-    let values = legend_value_elements(row, palette);
-    let group: SharedString = format!("chart-legend-row-{}", row.item.key()).into();
-    let controls = legend_row_controls(chart, row, active, palette, &group);
-    let loading_glyph =
-        (loading && row.item == LegendItem::Asset).then(|| legend_loading_glyph(palette));
-    let mark = symbol_mark
-        .filter(|_| row.item == LegendItem::Asset)
-        .map(|mark| {
-            div()
-                .flex_none()
-                .h(px(LEGEND_ROW_HEIGHT))
-                .flex()
-                .items_center()
-                .child(mark.clone())
-        });
+fn legend_title(row: &LegendRow, asset_layout: AssetLegendLayout) -> (gpui::Div, Option<String>) {
     let stack_values = asset_layout != AssetLegendLayout::Inline;
     let (primary_title, secondary_meta) = if asset_layout == AssetLegendLayout::StackedMetaAndOhlc {
         let (head, tail) = split_asset_legend_title(&row.title);
@@ -516,6 +492,50 @@ fn chart_legend_row(
         // type scale, at the surface's regular weight like every other legend row.
         .when(row.item == LegendItem::Asset, gpui::Styled::text_sm)
         .child(primary_title);
+    (title, secondary_meta)
+}
+
+fn legend_metadata(meta: String, palette: LegendPalette) -> gpui::Div {
+    div()
+        .max_w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
+        .h(px(18.0))
+        .flex()
+        .items_center()
+        .text_xs()
+        .text_color(palette.muted)
+        .child(meta)
+}
+
+fn chart_legend_row(
+    chart: &Entity<AerisChartView>,
+    row: &LegendRow,
+    active: bool,
+    palette: LegendPalette,
+    host: LegendHostContent<'_>,
+    asset_layout: AssetLegendLayout,
+) -> AnyElement {
+    let values = legend_value_elements(row, palette);
+    let group: SharedString = format!("chart-legend-row-{}", row.item.key()).into();
+    let controls = legend_row_controls(chart, row, active, palette, &group);
+    let loading_glyph =
+        (host.loading && row.item == LegendItem::Asset).then(|| legend_loading_glyph(palette));
+    let mark = host
+        .symbol_mark
+        .filter(|_| row.item == LegendItem::Asset)
+        .map(|mark| {
+            div()
+                .flex_none()
+                .h(px(LEGEND_ROW_HEIGHT))
+                .flex()
+                .items_center()
+                .child(mark.clone())
+        });
+    let stack_values = asset_layout != AssetLegendLayout::Inline;
+    let (title, secondary_meta) = legend_title(row, asset_layout);
     let base = legend_row_container(chart, row, active, palette, group);
     if stack_values {
         base.flex()
@@ -536,20 +556,7 @@ fn chart_legend_row(
                     .child(controls),
             )
             .when_some(secondary_meta, |el, meta| {
-                el.child(
-                    div()
-                        .max_w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .h(px(18.0))
-                        .flex()
-                        .items_center()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(meta),
-                )
+                el.child(legend_metadata(meta, palette))
             })
             .when(!values.is_empty(), |el| {
                 el.child(
@@ -680,6 +687,24 @@ pub(super) enum LegendControl {
     Update,
 }
 
+fn legend_update_icon(item: LegendItem, palette: LegendPalette, updating: bool) -> AnyElement {
+    let icon = svg()
+        .path(LEGEND_UPDATE_ICON)
+        .size(px(12.0))
+        .flex_none()
+        .text_color(palette.bullish);
+    if updating {
+        icon.with_animation(
+            ("chart_legend_updating", item.key()),
+            Animation::new(LEGEND_LOADING_PERIOD).repeat(),
+            |glyph, delta| glyph.with_transformation(Transformation::rotate(percentage(delta))),
+        )
+        .into_any_element()
+    } else {
+        icon.into_any_element()
+    }
+}
+
 fn legend_update_control(
     chart: &Entity<AerisChartView>,
     item: LegendItem,
@@ -696,21 +721,7 @@ fn legend_update_control(
             badge.latest_version, badge.publisher_name
         )
     };
-    let icon = svg()
-        .path(LEGEND_UPDATE_ICON)
-        .size(px(12.0))
-        .flex_none()
-        .text_color(palette.bullish);
-    let glyph: AnyElement = if updating {
-        icon.with_animation(
-            ("chart_legend_updating", item.key()),
-            Animation::new(LEGEND_LOADING_PERIOD).repeat(),
-            |glyph, delta| glyph.with_transformation(Transformation::rotate(percentage(delta))),
-        )
-        .into_any_element()
-    } else {
-        icon.into_any_element()
-    };
+    let glyph = legend_update_icon(item, palette, updating);
     let version_tag = if updating {
         format!("v{}…", badge.latest_version)
     } else {
@@ -760,15 +771,11 @@ fn legend_update_control(
         .child(version_tag)
 }
 
-fn legend_control(
-    chart: &Entity<AerisChartView>,
-    item: LegendItem,
+fn legend_control_style(
     control: LegendControl,
     palette: LegendPalette,
-) -> gpui::Stateful<gpui::Div> {
-    let action_chart = chart.clone();
-    let remove = matches!(control, LegendControl::Remove);
-    let (label, path, color) = match control {
+) -> (&'static str, &'static str, Rgba) {
+    match control {
         LegendControl::Visibility(true) => {
             (tr!(chart_ui::LEGEND_HIDE), LEGEND_VIEW_ICON, palette.text)
         }
@@ -788,7 +795,18 @@ fn legend_control(
             palette.danger,
         ),
         LegendControl::Update => ("Update indicator", LEGEND_UPDATE_ICON, palette.bullish),
-    };
+    }
+}
+
+fn legend_control(
+    chart: &Entity<AerisChartView>,
+    item: LegendItem,
+    control: LegendControl,
+    palette: LegendPalette,
+) -> gpui::Stateful<gpui::Div> {
+    let action_chart = chart.clone();
+    let remove = matches!(control, LegendControl::Remove);
+    let (label, path, color) = legend_control_style(control, palette);
     div()
         .id(legend_control_element_id(item, control))
         .size(px(20.0))
@@ -922,58 +940,57 @@ mod tests {
         assert_eq!(visible[0].0, "1.5K");
     }
 
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct VolumeLegendProbe {
+        chart: Entity<AerisChartView>,
+        row: LegendRow,
+        row_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    }
+
+    impl gpui::Render for VolumeLegendProbe {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            _cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let theme = AerisTheme::dark();
+            let palette = legend_palette(&theme);
+            let bounds_ref = Rc::clone(&self.row_bounds);
+            div()
+                .w(px(640.0))
+                .h(px(200.0))
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(
+                    div()
+                        .relative()
+                        .child(chart_legend_row(
+                            &self.chart,
+                            &self.row,
+                            true,
+                            palette,
+                            LegendHostContent::default(),
+                            AssetLegendLayout::Inline,
+                        ))
+                        .child(
+                            gpui::canvas(
+                                move |bounds, _, _| {
+                                    *bounds_ref.borrow_mut() = Some(bounds);
+                                },
+                                |_, (), _, _| {},
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+        }
+    }
+
     #[gpui::test]
     fn volume_legend_row_keeps_title_and_value_compact(cx: &mut gpui::TestAppContext) {
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        struct Probe {
-            chart: Entity<AerisChartView>,
-            row: LegendRow,
-            row_bounds: Rc<RefCell<Option<gpui::Bounds<gpui::Pixels>>>>,
-        }
-
-        impl gpui::Render for Probe {
-            fn render(
-                &mut self,
-                _window: &mut gpui::Window,
-                _cx: &mut gpui::Context<Self>,
-            ) -> impl IntoElement {
-                let theme = AerisTheme::dark();
-                let palette = legend_palette(&theme);
-                let bounds_ref = Rc::clone(&self.row_bounds);
-                div()
-                    .w(px(640.0))
-                    .h(px(200.0))
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .child(
-                        div()
-                            .relative()
-                            .child(chart_legend_row(
-                                &self.chart,
-                                &self.row,
-                                true,
-                                palette,
-                                false,
-                                None,
-                                AssetLegendLayout::Inline,
-                            ))
-                            .child(
-                                gpui::canvas(
-                                    move |bounds, _, _| {
-                                        *bounds_ref.borrow_mut() = Some(bounds);
-                                    },
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            ),
-                    )
-            }
-        }
-
         let chart = cx.new(|_| AerisChartView::default());
         let row_bounds = Rc::new(RefCell::new(None));
         let row_bounds_check = Rc::clone(&row_bounds);
@@ -995,7 +1012,7 @@ mod tests {
             settings_available: true,
             update_badge: None,
         };
-        let window = cx.add_window(|_, _| Probe {
+        let window = cx.add_window(|_, _| VolumeLegendProbe {
             chart,
             row,
             row_bounds,
@@ -1004,7 +1021,7 @@ mod tests {
             window.refresh();
             let _ = cx;
         })
-        .unwrap();
+        .expect("update window");
         let bounds = row_bounds_check
             .borrow()
             .expect("legend row bounds measured");

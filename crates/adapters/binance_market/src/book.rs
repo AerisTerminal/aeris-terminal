@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use aeris_crypto_common::{
     BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
-    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, book::BookEvent,
 };
 use aeris_market_data::{
     DepthSnapshot, EventMetadata, QualifiedTimestamp, QuoteLevel, TopOfBookQuote,
@@ -253,30 +253,15 @@ impl BinanceOrderBookSync {
     /// Returns an error if validation fails.
     pub fn to_depth_snapshot(
         &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
+        event: BookEvent<'_>,
         exchange_time_ms: i64,
-        received_unix_nanos: i64,
     ) -> CryptoResult<DepthSnapshot> {
         let exchange_nanos = exchange_time_ms
             .checked_mul(NANOS_PER_MILLI)
             .ok_or_else(|| {
                 CryptoError::OrderBook("binance book timestamp overflowed".to_string())
             })?;
-        let metadata = EventMetadata {
-            provider_id: "binance".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("binance", exchange_nanos);
         self.book
             .to_depth_snapshot(metadata, MAXIMUM_BINANCE_BOOK_LEVELS)
     }
@@ -285,26 +270,11 @@ impl BinanceOrderBookSync {
     #[must_use]
     pub fn to_top_of_book(
         &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
+        event: BookEvent<'_>,
         exchange_time_ms: i64,
-        received_unix_nanos: i64,
     ) -> Option<TopOfBookQuote> {
         let exchange_nanos = exchange_time_ms.checked_mul(NANOS_PER_MILLI)?;
-        let metadata = EventMetadata {
-            provider_id: "binance".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("binance", exchange_nanos);
         self.book.to_top_of_book(metadata)
     }
 }
@@ -543,7 +513,8 @@ mod tests {
                 order_count: None,
             }],
         };
-        sync.apply_rest_snapshot(&snap).unwrap();
+        sync.apply_rest_snapshot(&snap)
+            .expect("apply_rest_snapshot should succeed");
         assert!(sync.is_synced());
         assert_eq!(
             sync.local_book().best_bid(),
@@ -562,6 +533,22 @@ mod tests {
         };
         assert_eq!(sync.on_ws_delta(gap), BookSyncOutcome::NeedsResync);
         assert!(!sync.is_synced());
+    }
+
+    fn leading_snapshot() -> BinanceDepthSnapshot {
+        BinanceDepthSnapshot {
+            last_update_id: 125,
+            bids: vec![BookLevelUpdate {
+                price: 5_000_000_000_000,
+                quantity: 100_000_000,
+                order_count: None,
+            }],
+            asks: vec![BookLevelUpdate {
+                price: 5_001_000_000_000,
+                quantity: 100_000_000,
+                order_count: None,
+            }],
+        }
     }
 
     #[test]
@@ -583,20 +570,8 @@ mod tests {
         );
 
         // REST snapshot returns a newer lastUpdateId (125) that falls inside the next WS batch.
-        let snap = BinanceDepthSnapshot {
-            last_update_id: 125,
-            bids: vec![BookLevelUpdate {
-                price: 5_000_000_000_000,
-                quantity: 100_000_000,
-                order_count: None,
-            }],
-            asks: vec![BookLevelUpdate {
-                price: 5_001_000_000_000,
-                quantity: 100_000_000,
-                order_count: None,
-            }],
-        };
-        sync.apply_rest_snapshot(&snap).unwrap();
+        sync.apply_rest_snapshot(&leading_snapshot())
+            .expect("apply_rest_snapshot should succeed");
         assert!(sync.is_synced());
 
         // Still-older in-flight WS frame (u=120 < 125) is dropped cleanly.

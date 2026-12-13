@@ -182,8 +182,7 @@ pub(crate) fn run_catalog(
                 if handle_catalog_control(
                     control,
                     &mut catalog,
-                    events,
-                    scan_jobs,
+                    CatalogOutputs { events, scan_jobs },
                     ws_generation,
                     stop,
                     http_config,
@@ -251,28 +250,38 @@ impl CatalogState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CatalogOutputs<'a> {
+    events: &'a CatalogPublisher<HyperliquidCatalogEvent>,
+    scan_jobs: &'a SyncSender<HyperliquidScanJob>,
+}
 /// Handles one catalog control. Returns true when the worker must exit.
 fn handle_catalog_control(
     control: HyperliquidCatalogControl,
     catalog: &mut CatalogState,
-    events: &CatalogPublisher<HyperliquidCatalogEvent>,
-    scan_jobs: &SyncSender<HyperliquidScanJob>,
+    outputs: CatalogOutputs<'_>,
     ws_generation: &Arc<AtomicU64>,
     stop: &Arc<AtomicBool>,
     http_config: HyperliquidHttpConfig,
 ) -> bool {
+    let events = outputs.events;
     match control {
         HyperliquidCatalogControl::Search(search) => {
             handle_catalog_search(search, catalog, events, ws_generation, stop, http_config)
         }
-        HyperliquidCatalogControl::Select(selection) => {
-            handle_catalog_select(selection, catalog, events, ws_generation, stop, http_config)
-        }
+        HyperliquidCatalogControl::Select(selection) => handle_catalog_select(
+            &selection,
+            catalog,
+            events,
+            ws_generation,
+            stop,
+            http_config,
+        ),
         HyperliquidCatalogControl::Screen(screen) => {
             handle_catalog_screen(&screen, catalog, events, stop, http_config)
         }
         HyperliquidCatalogControl::Scan { scan, period } => {
-            handle_catalog_scan(scan, period, catalog, events, scan_jobs, stop, http_config)
+            handle_catalog_scan(scan, period, catalog, outputs, stop, http_config)
         }
     }
 }
@@ -283,11 +292,11 @@ fn handle_catalog_scan(
     scan: ScanProviderMarkets,
     period: BarPeriod,
     catalog: &mut CatalogState,
-    events: &CatalogPublisher<HyperliquidCatalogEvent>,
-    scan_jobs: &SyncSender<HyperliquidScanJob>,
+    outputs: CatalogOutputs<'_>,
     stop: &Arc<AtomicBool>,
     http_config: HyperliquidHttpConfig,
 ) -> bool {
+    let CatalogOutputs { events, scan_jobs } = outputs;
     let refreshed = if ensure_catalog(catalog, http_config) {
         catalog.statistics.refresh(http_config, Instant::now())
     } else {
@@ -474,8 +483,28 @@ fn handle_catalog_search(
     false
 }
 
+fn resolve_selection(
+    catalog: &CatalogState,
+    selection: &SelectProviderInstrument,
+) -> Option<(
+    aeris_hyperliquid_market_adapter::HyperliquidInstrument,
+    Option<i64>,
+)> {
+    catalog.present().and_then(|current| {
+        let instrument = current.instruments.values().find(|instrument| {
+            instrument.wire_coin == selection.symbol
+                && instrument.venue == selection.exchange
+                && instrument_matches_entitlement(instrument, &selection.entitlement_id)
+        })?;
+        Some((
+            instrument.clone(),
+            current.price_increment(&instrument.instrument_id),
+        ))
+    })
+}
+
 fn handle_catalog_select(
-    selection: SelectProviderInstrument,
+    selection: &SelectProviderInstrument,
     catalog: &mut CatalogState,
     events: &CatalogPublisher<HyperliquidCatalogEvent>,
     ws_generation: &Arc<AtomicU64>,
@@ -485,17 +514,7 @@ fn handle_catalog_select(
     let command_generation = selection.selection_generation;
     // Resolve-on-demand when the catalog is missing entirely so a cold
     // start without a background refresh still answers.
-    if catalog.present().is_none() {
-        if ensure_catalog(catalog, http_config) {
-            return handle_catalog_select(
-                selection,
-                catalog,
-                events,
-                ws_generation,
-                stop,
-                http_config,
-            );
-        }
+    if !ensure_catalog(catalog, http_config) {
         if stop.load(Ordering::Acquire) {
             return true;
         }
@@ -509,23 +528,7 @@ fn handle_catalog_select(
         );
         return false;
     }
-    let resolved = catalog.present().and_then(|current| {
-        current
-            .instruments
-            .values()
-            .find(|instrument| {
-                instrument.wire_coin == selection.symbol
-                    && instrument.venue == selection.exchange
-                    && instrument_matches_entitlement(instrument, &selection.entitlement_id)
-            })
-            .map(|instrument| {
-                (
-                    instrument.clone(),
-                    current.price_increment(&instrument.instrument_id),
-                )
-            })
-    });
-    let Some((resolved, price_increment)) = resolved else {
+    let Some((resolved, price_increment)) = resolve_selection(catalog, selection) else {
         let _ = publish_catalog(
             events,
             HyperliquidCatalogEvent::Rejected {
@@ -624,35 +627,16 @@ pub(crate) fn run(
     let mut pending_epoch = None;
     #[cfg(feature = "probe")]
     let mut forced_failures = 0;
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        if pending_epoch.is_none() {
-            match controls.recv_timeout(CATALOG_POLL_INTERVAL) {
-                Ok(HyperliquidRealtimeControl::Connect(sink)) => pending_epoch = Some(sink),
-                Ok(HyperliquidRealtimeControl::Subscribe(next)) => demand = next,
-                Ok(HyperliquidRealtimeControl::Stop)
-                | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                #[cfg(feature = "probe")]
-                Ok(HyperliquidRealtimeControl::FailWebSocket { .. }) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-            continue;
-        }
-        drain_controls(controls, &mut demand, &mut pending_epoch);
-        let Some(sink) = pending_epoch.take() else {
-            continue;
-        };
+    while let Some(sink) = wait_for_session(controls, stop, &mut demand, &mut pending_epoch) {
         let generation = sink.epoch.get().get();
         ws_generation.store(generation, Ordering::Release);
-        if emit_lifecycle(
-            events,
-            HyperliquidRealtimeEvent::Connecting(generation),
+        let output = RealtimeEventSink {
+            events: RealtimeEventChannel::Bound { events, sink },
             stop,
             wake,
-            sink,
-        ) {
+        };
+        let lifecycle = |event| emit_lifecycle(events, event, stop, wake, sink);
+        if lifecycle(HyperliquidRealtimeEvent::Connecting(generation)) {
             return;
         }
         let connection = connect_market_socket(
@@ -663,15 +647,7 @@ pub(crate) fn run(
         match connection {
             Ok((mut socket, _shutdown)) => {
                 diagnostic!("Aeris Hyperliquid market session opened epoch={generation}");
-                match run_session(
-                    &mut socket,
-                    generation,
-                    &mut demand,
-                    controls,
-                    (events, sink),
-                    stop,
-                    wake,
-                ) {
+                match run_session(&mut socket, generation, &mut demand, controls, &output) {
                     SessionExit::Closed if !wake.overflowed("hyperliquid", generation) => return,
                     SessionExit::Closed => {}
                     SessionExit::Parked => {
@@ -708,16 +684,37 @@ pub(crate) fn run(
                 }
             }
         }
-        if emit_lifecycle(
-            events,
-            HyperliquidRealtimeEvent::Disconnected(generation),
-            stop,
-            wake,
-            sink,
-        ) {
+        if lifecycle(HyperliquidRealtimeEvent::Disconnected(generation)) {
             return;
         }
     }
+}
+
+fn wait_for_session(
+    controls: &Receiver<HyperliquidRealtimeControl>,
+    stop: &AtomicBool,
+    demand: &mut HyperliquidDemand,
+    pending_epoch: &mut Option<ProviderEventSink>,
+) -> Option<ProviderEventSink> {
+    while !stop.load(Ordering::Acquire) {
+        if pending_epoch.is_none() {
+            match controls.recv_timeout(CATALOG_POLL_INTERVAL) {
+                Ok(HyperliquidRealtimeControl::Connect(sink)) => *pending_epoch = Some(sink),
+                Ok(HyperliquidRealtimeControl::Subscribe(next)) => *demand = next,
+                Ok(HyperliquidRealtimeControl::Stop)
+                | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                #[cfg(feature = "probe")]
+                Ok(HyperliquidRealtimeControl::FailWebSocket { .. }) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+            continue;
+        }
+        drain_controls(controls, demand, pending_epoch);
+        if let Some(sink) = pending_epoch.take() {
+            return Some(sink);
+        }
+    }
+    None
 }
 
 fn connect_market_socket(
@@ -970,21 +967,9 @@ fn run_session(
     generation: u64,
     demand: &mut HyperliquidDemand,
     controls: &Receiver<HyperliquidRealtimeControl>,
-    bound_events: (
-        &SyncSender<Fenced<ProviderTag, HyperliquidRealtimeEvent>>,
-        ProviderEventSink,
-    ),
-    stop: &Arc<AtomicBool>,
-    wake: &ProviderCoordinatorWake,
+    sink: &RealtimeEventSink<'_>,
 ) -> SessionExit {
-    let sink = RealtimeEventSink {
-        events: RealtimeEventChannel::Bound {
-            events: bound_events.0,
-            sink: bound_events.1,
-        },
-        stop,
-        wake,
-    };
+    let stop = sink.stop;
     let mut state = SessionState::new(Instant::now());
     if reconcile_subscriptions(socket, demand, &mut state).is_err() {
         return SessionExit::Reconnect("subscription write failed".to_string());
@@ -994,30 +979,8 @@ fn run_session(
             socket.close();
             return SessionExit::Closed;
         }
-        // Newest demand wins; Stop parks the socket until demand returns.
-        #[cfg(feature = "probe")]
-        let mut probe_failure = None;
-        let (changed, parked, replaced) = drain_session_controls(
-            controls,
-            demand,
-            #[cfg(feature = "probe")]
-            &mut probe_failure,
-        );
-        #[cfg(feature = "probe")]
-        if let Some(count) = probe_failure {
-            socket.close();
-            return SessionExit::ProbeFailure(count);
-        }
-        if let Some(next_sink) = replaced {
-            socket.close();
-            return SessionExit::Replaced(next_sink);
-        }
-        if parked {
-            socket.close();
-            return SessionExit::Parked;
-        }
-        if changed && reconcile_subscriptions(socket, demand, &mut state).is_err() {
-            return SessionExit::Reconnect("subscription update write failed".to_string());
+        if let Some(exit) = apply_session_controls(socket, demand, controls, &mut state) {
+            return exit;
         }
         let now = Instant::now();
         if let Some(reason) = heartbeat(socket, &mut state, now) {
@@ -1025,39 +988,8 @@ fn run_session(
         }
         match socket.read_event(now + READ_TIMEOUT) {
             Ok(MarketSocketEvent::Text(text)) => {
-                let received_at = Instant::now();
-                state.last_inbound = received_at;
-                match handle_frame(&text, generation, &mut state.feed, &sink) {
-                    Ok(progress) => {
-                        if let FrameProgress::Subscribed(key) = &progress {
-                            state.pending_subscriptions.remove(key);
-                            if !state.connected && state.pending_subscriptions.is_empty() {
-                                if sink.send(HyperliquidRealtimeEvent::Connected(generation)) {
-                                    return SessionExit::Closed;
-                                }
-                                state.connected = true;
-                            }
-                        }
-                        if matches!(progress, FrameProgress::Pong) && {
-                            let rtt = application_ping_rtt_nanos(&mut state, received_at);
-                            state.connected
-                                && sink.send(HyperliquidRealtimeEvent::Heartbeat(generation, rtt))
-                        } {
-                            return SessionExit::Closed;
-                        }
-                    }
-                    Err(FrameOutcome::Closed) => {
-                        return if wake.overflowed("hyperliquid", generation) {
-                            SessionExit::Reconnect("local event queue overflow".into())
-                        } else {
-                            SessionExit::Closed
-                        };
-                    }
-                    Err(FrameOutcome::Reconnect) => {
-                        return SessionExit::Reconnect(
-                            "frame validation or sequence failed".to_string(),
-                        );
-                    }
+                if let Some(exit) = process_text(&text, generation, &mut state, sink) {
+                    return exit;
                 }
             }
             Ok(MarketSocketEvent::Pong) => {
@@ -1072,6 +1004,81 @@ fn run_session(
             Err(error) => return SessionExit::Reconnect(error.to_string()),
         }
     }
+}
+
+fn apply_session_controls(
+    socket: &mut MarketSocket,
+    demand: &mut HyperliquidDemand,
+    controls: &Receiver<HyperliquidRealtimeControl>,
+    state: &mut SessionState,
+) -> Option<SessionExit> {
+    // Newest demand wins; Stop parks the socket until demand returns.
+    #[cfg(feature = "probe")]
+    let mut probe_failure = None;
+    let (changed, parked, replaced) = drain_session_controls(
+        controls,
+        demand,
+        #[cfg(feature = "probe")]
+        &mut probe_failure,
+    );
+    #[cfg(feature = "probe")]
+    if let Some(count) = probe_failure {
+        socket.close();
+        return Some(SessionExit::ProbeFailure(count));
+    }
+    if let Some(next_sink) = replaced {
+        socket.close();
+        return Some(SessionExit::Replaced(next_sink));
+    }
+    if parked {
+        socket.close();
+        return Some(SessionExit::Parked);
+    }
+    if changed && reconcile_subscriptions(socket, demand, state).is_err() {
+        return Some(SessionExit::Reconnect(
+            "subscription update write failed".to_string(),
+        ));
+    }
+    None
+}
+
+fn process_text(
+    text: &str,
+    generation: u64,
+    state: &mut SessionState,
+    sink: &RealtimeEventSink<'_>,
+) -> Option<SessionExit> {
+    let received_at = Instant::now();
+    state.last_inbound = received_at;
+    match handle_frame(text, generation, &mut state.feed, sink) {
+        Ok(progress) => {
+            if let FrameProgress::Subscribed(key) = &progress {
+                state.pending_subscriptions.remove(key);
+                if !state.connected && state.pending_subscriptions.is_empty() {
+                    if sink.send(HyperliquidRealtimeEvent::Connected(generation)) {
+                        return Some(SessionExit::Closed);
+                    }
+                    state.connected = true;
+                }
+            }
+            if matches!(progress, FrameProgress::Pong) && {
+                let rtt = application_ping_rtt_nanos(state, received_at);
+                state.connected && sink.send(HyperliquidRealtimeEvent::Heartbeat(generation, rtt))
+            } {
+                return Some(SessionExit::Closed);
+            }
+        }
+        Err(FrameOutcome::Closed) if sink.wake.overflowed("hyperliquid", generation) => {
+            return Some(SessionExit::Reconnect("local event queue overflow".into()));
+        }
+        Err(FrameOutcome::Closed) => return Some(SessionExit::Closed),
+        Err(FrameOutcome::Reconnect) => {
+            return Some(SessionExit::Reconnect(
+                "frame validation or sequence failed".to_string(),
+            ));
+        }
+    }
+    None
 }
 
 fn drain_session_controls(
@@ -1189,27 +1196,7 @@ fn reconcile_subscriptions(
 ) -> Result<(), String> {
     let mut desired = BTreeMap::new();
     let mut instruments = BTreeMap::new();
-    for candle in demand
-        .candles
-        .iter()
-        .take(MAXIMUM_SUBSCRIPTION_FRAMES_PER_DEMAND)
-    {
-        insert_subscription(
-            &mut desired,
-            SubscriptionKey::Candle {
-                coin: candle.instrument.wire_coin.clone(),
-                interval: candle.interval.clone(),
-            },
-            aeris_hyperliquid_market_adapter::build_candle_subscription(
-                &candle.instrument.wire_coin,
-                &candle.interval,
-            ),
-        );
-        instruments.insert(
-            candle.instrument.wire_coin.clone(),
-            candle.instrument.clone(),
-        );
-    }
+    add_candles(demand, &mut desired, &mut instruments);
     for trade in demand
         .trades
         .iter()
@@ -1266,6 +1253,34 @@ fn reconcile_subscriptions(
     }
     state.feed.replace_instruments(instruments);
     Ok(())
+}
+
+fn add_candles(
+    demand: &HyperliquidDemand,
+    desired: &mut BTreeMap<SubscriptionKey, String>,
+    instruments: &mut BTreeMap<String, HyperliquidInstrumentDemand>,
+) {
+    for candle in demand
+        .candles
+        .iter()
+        .take(MAXIMUM_SUBSCRIPTION_FRAMES_PER_DEMAND)
+    {
+        insert_subscription(
+            desired,
+            SubscriptionKey::Candle {
+                coin: candle.instrument.wire_coin.clone(),
+                interval: candle.interval.clone(),
+            },
+            aeris_hyperliquid_market_adapter::build_candle_subscription(
+                &candle.instrument.wire_coin,
+                &candle.interval,
+            ),
+        );
+        instruments.insert(
+            candle.instrument.wire_coin.clone(),
+            candle.instrument.clone(),
+        );
+    }
 }
 
 fn retain_book_sequences(
@@ -1479,8 +1494,10 @@ impl FrameDecoder<'_> {
         let quote = aeris_hyperliquid_market_adapter::decode_bbo_quote(
             bbo,
             coin,
-            &mapping.instrument_id,
-            &mapping.entitlement_id,
+            aeris_hyperliquid_market_adapter::MarketIdentity {
+                instrument_id: &mapping.instrument_id,
+                entitlement_id: &mapping.entitlement_id,
+            },
             self.generation,
             sequence,
             unix_nanos_now(),
@@ -1541,8 +1558,10 @@ impl FrameDecoder<'_> {
         let mut batch = decode_trades_batch(
             trades,
             coin,
-            &mapping.instrument_id,
-            &mapping.entitlement_id,
+            aeris_hyperliquid_market_adapter::MarketIdentity {
+                instrument_id: &mapping.instrument_id,
+                entitlement_id: &mapping.entitlement_id,
+            },
             self.generation,
             unix_nanos_now(),
             first,
@@ -1585,8 +1604,10 @@ impl FrameDecoder<'_> {
         let decoded = decode_book_snapshot(
             book,
             coin,
-            &mapping.instrument_id,
-            &mapping.entitlement_id,
+            aeris_hyperliquid_market_adapter::MarketIdentity {
+                instrument_id: &mapping.instrument_id,
+                entitlement_id: &mapping.entitlement_id,
+            },
             self.generation,
             sequence,
             unix_nanos_now(),
@@ -1872,7 +1893,9 @@ mod tests {
     #[test]
     fn full_live_queue_reports_local_overflow_without_waiting() {
         let (events, _received) = std::sync::mpsc::sync_channel(1);
-        events.send(HyperliquidRealtimeEvent::Connected(1)).unwrap();
+        events
+            .send(HyperliquidRealtimeEvent::Connected(1))
+            .expect("send test message");
         let stop = AtomicBool::new(false);
         let wake = ProviderCoordinatorWake::for_tests();
         let sink = RealtimeEventSink {
@@ -1913,7 +1936,10 @@ mod tests {
             feed: FeedState::new(),
             last_inbound: now,
             last_ping: now,
-            pending_ping: Some(now.checked_sub(PING_INTERVAL).unwrap()),
+            pending_ping: Some(
+                now.checked_sub(PING_INTERVAL)
+                    .expect("checked_sub should be present"),
+            ),
         };
         assert_eq!(
             session_deadline(&state, now),
@@ -1922,7 +1948,8 @@ mod tests {
         state.pending_ping = None;
         state.pending_subscriptions.insert(
             SubscriptionKey::Trades { coin: "BTC".into() },
-            now.checked_sub(CONNECT_TIMEOUT).unwrap(),
+            now.checked_sub(CONNECT_TIMEOUT)
+                .expect("checked_sub should be present"),
         );
         assert_eq!(
             session_deadline(&state, now),
@@ -2359,7 +2386,7 @@ mod tests {
         assert_eq!((changed, parked, replaced.is_some()), (false, false, false));
         sender
             .send(HyperliquidRealtimeControl::Subscribe(demand.clone()))
-            .unwrap();
+            .expect("send test message");
         let (changed, parked, replaced) = drain_session_controls(
             &receiver,
             &mut demand,
@@ -2371,10 +2398,12 @@ mod tests {
             books: vec![HyperliquidInstrumentDemand::default()],
             ..Default::default()
         };
-        sender.send(HyperliquidRealtimeControl::Stop).unwrap();
+        sender
+            .send(HyperliquidRealtimeControl::Stop)
+            .expect("send test message");
         sender
             .send(HyperliquidRealtimeControl::Subscribe(next.clone()))
-            .unwrap();
+            .expect("send test message");
         let (changed, parked, replaced) = drain_session_controls(
             &receiver,
             &mut demand,
@@ -2383,7 +2412,9 @@ mod tests {
         );
         assert_eq!((changed, parked, replaced.is_some()), (true, false, false));
         assert_eq!(demand, next);
-        sender.send(HyperliquidRealtimeControl::Stop).unwrap();
+        sender
+            .send(HyperliquidRealtimeControl::Stop)
+            .expect("send test message");
         let (changed, parked, replaced) = drain_session_controls(
             &receiver,
             &mut demand,
@@ -2449,28 +2480,7 @@ mod tests {
                 &wake,
             );
         });
-        let instrument = HyperliquidInstrumentDemand {
-            wire_coin: "BTC".to_string(),
-            instrument_id: "hyperliquid:perp:BTC".to_string(),
-            entitlement_id: HYPERLIQUID_PUBLIC_ENTITLEMENT_ID.to_string(),
-            price_scale: 8,
-            quantity_scale: 8,
-        };
-        controls
-            .send(HyperliquidRealtimeControl::Subscribe(HyperliquidDemand {
-                candles: vec![HyperliquidCandleDemand {
-                    instrument,
-                    interval: "1m".to_string(),
-                }],
-                ..Default::default()
-            }))
-            .expect("demand");
-        controls
-            .send(HyperliquidRealtimeControl::Connect(ProviderEventSink {
-                epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default()
-                    .next(),
-            }))
-            .expect("connect");
+        subscribe_btc(&controls);
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut connected = false;
         let mut candle = false;
@@ -2503,6 +2513,31 @@ mod tests {
                 "connected, published a live candle, and cancelled promptly",
             )
             .expect("live gate evidence completes");
+    }
+
+    fn subscribe_btc(controls: &SyncSender<HyperliquidRealtimeControl>) {
+        let instrument = HyperliquidInstrumentDemand {
+            wire_coin: "BTC".to_string(),
+            instrument_id: "hyperliquid:perp:BTC".to_string(),
+            entitlement_id: HYPERLIQUID_PUBLIC_ENTITLEMENT_ID.to_string(),
+            price_scale: 8,
+            quantity_scale: 8,
+        };
+        controls
+            .send(HyperliquidRealtimeControl::Subscribe(HyperliquidDemand {
+                candles: vec![HyperliquidCandleDemand {
+                    instrument,
+                    interval: "1m".to_string(),
+                }],
+                ..Default::default()
+            }))
+            .expect("demand");
+        controls
+            .send(HyperliquidRealtimeControl::Connect(ProviderEventSink {
+                epoch: aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default()
+                    .next(),
+            }))
+            .expect("connect");
     }
 
     #[test]

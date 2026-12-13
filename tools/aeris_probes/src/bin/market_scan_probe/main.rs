@@ -99,6 +99,18 @@ struct Chart {
 }
 
 impl Chart {
+    fn load_latency(&self, opened: Instant) -> ProbeResult<Option<Duration>> {
+        if self.ready() {
+            return Ok(Some(opened.elapsed()));
+        }
+        if opened.elapsed() > CHART_DEADLINE {
+            return Err(ProbeError::Invariant(
+                "chart history did not load during the scan".to_string(),
+            ));
+        }
+        Ok(None)
+    }
+
     fn ready(&self) -> bool {
         self.selected && self.live && self.bars.len() > 10
     }
@@ -276,11 +288,9 @@ impl Probe {
         }
     }
 
-    /// Runs one pass to completion; `chart_symbol` opens a chart partway through it and
-    /// returns how long its history took.
-    fn run_pass(&mut self, chart_symbol: Option<&str>) -> ProbeResult<(Pass, Option<Duration>)> {
+    fn start_scan(&mut self) -> ProbeResult<Instant> {
         let mut attempts = 0;
-        let started = loop {
+        loop {
             attempts += 1;
             self.send_scan()?;
             let started = Instant::now();
@@ -291,7 +301,7 @@ impl Probe {
                 self.pump()?;
             }
             if !self.scan_rejected {
-                break started;
+                return Ok(started);
             }
             if attempts == SCAN_ATTEMPTS {
                 return Err(ProbeError::Invariant(
@@ -299,30 +309,31 @@ impl Probe {
                 ));
             }
             std::thread::sleep(SCAN_RETRY_DELAY);
-        };
+        }
+    }
+
+    /// Runs one pass to completion; `chart_symbol` opens a chart partway through it and
+    /// returns how long its history took.
+    fn run_pass(&mut self, chart_symbol: Option<&str>) -> ProbeResult<(Pass, Option<Duration>)> {
+        let started = self.start_scan()?;
         let mut progress = Vec::new();
         let mut seen = None;
         let mut chart_started = None;
         let mut chart_latency = None;
         loop {
-            if let Some(scan) = &self.scan
-                && seen
-                    != Some((
-                        scan.progress.evaluated,
-                        scan.progress.unavailable,
-                        scan.complete,
-                    ))
-            {
-                seen = Some((
+            if let Some(scan) = &self.scan {
+                let state = (
                     scan.progress.evaluated,
                     scan.progress.unavailable,
                     scan.complete,
-                ));
-                progress.push((
-                    started.elapsed().as_millis(),
-                    scan.progress.evaluated,
-                    scan.progress.unavailable,
-                ));
+                );
+                if seen.replace(state) != Some(state) {
+                    progress.push((
+                        started.elapsed().as_millis(),
+                        scan.progress.evaluated,
+                        scan.progress.unavailable,
+                    ));
+                }
                 if scan.complete {
                     break;
                 }
@@ -346,17 +357,8 @@ impl Probe {
             }
             if let Some(opened) = chart_started
                 && chart_latency.is_none()
-                && self.chart.ready()
             {
-                chart_latency = Some(opened.elapsed());
-            }
-            if let Some(opened) = chart_started
-                && chart_latency.is_none()
-                && opened.elapsed() > CHART_DEADLINE
-            {
-                return Err(ProbeError::Invariant(
-                    "chart history did not load during the scan".to_string(),
-                ));
+                chart_latency = self.chart.load_latency(opened)?;
             }
             self.pump()?;
         }
@@ -434,7 +436,10 @@ fn definition(interval: ChartInterval) -> ScanDefinition {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "The reference studies use floating-point inputs and compare scaled results with explicit tolerances."
+)]
 fn scaled(units: i64, scale: u8) -> f64 {
     units as f64 / 10_f64.powi(i32::from(scale))
 }
@@ -593,6 +598,47 @@ impl Agreement {
     }
 }
 
+fn reference_agreements(columns: &Columns, row: &ProviderMarketScanMatch) -> [Agreement; 5] {
+    let reference_ema = ema(&columns.close, SPOT_PERIOD);
+    let left = |condition: usize| row.values.get(condition).and_then(|values| values.left);
+    // Closed bars and the forming close agree exactly, so close-only studies match to
+    // rounding. The forming bar's high and low can still widen between the two reads, which
+    // moves range-based studies slightly; the EMA keeps a trace of where its
+    // history started.
+    [
+        Agreement::price(
+            "highest_high_20",
+            left(1),
+            prior_highest(columns, SPOT_PERIOD),
+            1e-12,
+        ),
+        Agreement::price(
+            "sma_20",
+            left(2),
+            mean(trailing(&columns.close, SPOT_PERIOD)),
+            1e-9,
+        ),
+        Agreement {
+            name: "ema_20",
+            scan: left(3),
+            reference: reference_ema,
+            tolerance: reference_ema.map_or(0.0, |value| value.abs() * 1e-3),
+        },
+        Agreement::price(
+            "relative_volume_20",
+            left(4),
+            relative_volume(columns, SPOT_PERIOD),
+            1e-9,
+        ),
+        Agreement::price(
+            "lowest_low_20",
+            left(5),
+            prior_lowest(columns, SPOT_PERIOD),
+            1e-12,
+        ),
+    ]
+}
+
 fn spot_check(
     probe: &Probe,
     scan: &ProviderMarketScan,
@@ -619,43 +665,7 @@ fn spot_check(
     let columns = Columns::new(&probe.chart, row);
     let current = bars[bars.len() - 1];
     let same_bar = current.exchange_timestamp_unix_nanos / 1_000_000 == row.bar_open_unix_millis;
-    let left = |condition: usize| row.values.get(condition).and_then(|values| values.left);
-    // Closed bars and the forming close agree exactly, so close-only studies match to
-    // rounding. The forming bar's high and low can still widen between the two reads, which
-    // moves range-based studies slightly; the EMA keeps a trace of where its
-    // history started.
-    let agreements = [
-        Agreement::price(
-            "highest_high_20",
-            left(1),
-            prior_highest(&columns, SPOT_PERIOD),
-            1e-12,
-        ),
-        Agreement::price(
-            "sma_20",
-            left(2),
-            mean(trailing(&columns.close, SPOT_PERIOD)),
-            1e-9,
-        ),
-        Agreement {
-            name: "ema_20",
-            scan: left(3),
-            reference: ema(&columns.close, SPOT_PERIOD),
-            tolerance: ema(&columns.close, SPOT_PERIOD).map_or(0.0, |value| value.abs() * 1e-3),
-        },
-        Agreement::price(
-            "relative_volume_20",
-            left(4),
-            relative_volume(&columns, SPOT_PERIOD),
-            1e-9,
-        ),
-        Agreement::price(
-            "lowest_low_20",
-            left(5),
-            prior_lowest(&columns, SPOT_PERIOD),
-            1e-12,
-        ),
-    ];
+    let agreements = reference_agreements(&columns, row);
     let mut values = serde_json::Map::new();
     for agreement in &agreements {
         values.insert(agreement.name.to_string(), agreement.evidence());

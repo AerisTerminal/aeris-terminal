@@ -266,7 +266,8 @@ mod tests {
             handoff_boundary_unix_nanos: None,
             backwards_exhausted: false,
         };
-        let out = resample_snapshot(BarPeriod::time(600).unwrap(), base).expect("resamples 10m");
+        let out = resample_snapshot(BarPeriod::time(600).expect("valid bar period"), base)
+            .expect("resamples 10m");
         assert_eq!(out.bars.len(), 2);
         assert_eq!(out.bars[0].exchange_timestamp_unix_nanos, 0);
         assert_eq!(out.bars[0].open, 100);
@@ -293,20 +294,23 @@ mod tests {
     fn selects_coarsest_dividing_base_period() {
         let native = [60, 300, 900, 1_800, 3_600, 7_200, 21_600, 86_400];
         assert_eq!(
-            select_base_period(BarPeriod::time(600).unwrap(), &native),
-            Some((BarPeriod::time(300).unwrap(), 2))
+            select_base_period(BarPeriod::time(600).expect("valid bar period"), &native),
+            Some((BarPeriod::time(300).expect("valid bar period"), 2))
         );
         assert_eq!(
-            select_base_period(BarPeriod::time(2_700).unwrap(), &native),
-            Some((BarPeriod::time(900).unwrap(), 3))
+            select_base_period(BarPeriod::time(2_700).expect("valid bar period"), &native),
+            Some((BarPeriod::time(900).expect("valid bar period"), 3))
         );
         assert_eq!(
-            select_base_period(BarPeriod::time(10_800).unwrap(), &native),
-            Some((BarPeriod::time(3_600).unwrap(), 3))
+            select_base_period(BarPeriod::time(10_800).expect("valid bar period"), &native),
+            Some((BarPeriod::time(3_600).expect("valid bar period"), 3))
         );
         assert_eq!(
-            select_base_period(BarPeriod::month(3).unwrap(), &native),
-            Some((BarPeriod::time(86_400).unwrap(), 93))
+            select_base_period(
+                BarPeriod::month(3).expect("BarPeriod::month should succeed"),
+                &native
+            ),
+            Some((BarPeriod::time(86_400).expect("valid bar period"), 93))
         );
     }
 }

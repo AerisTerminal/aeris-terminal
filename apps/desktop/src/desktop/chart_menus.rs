@@ -640,11 +640,14 @@ mod tests {
             let panel = menus.settings().expect("open panel");
             (panel.open_select(), panel.template_overlay())
         };
-        assert!(menus.toggle_settings_select("line_style"));
-        assert_eq!(
-            panel(&menus),
-            (Some("line_style"), ChartSettingsTemplateOverlay::Closed)
-        );
+        let select = |menus: &mut ChartMenus, name| {
+            assert!(menus.toggle_settings_select(name));
+            assert_eq!(
+                panel(menus),
+                (Some(name), ChartSettingsTemplateOverlay::Closed)
+            );
+        };
+        select(&mut menus, "line_style");
         assert!(menus.toggle_template_menu());
         assert_eq!(panel(&menus), (None, ChartSettingsTemplateOverlay::Menu));
         assert!(menus.show_templates_flyout(true));
@@ -653,11 +656,7 @@ mod tests {
             panel(&menus),
             (None, ChartSettingsTemplateOverlay::TemplatesFlyout)
         );
-        assert!(menus.toggle_settings_select("time_zone"));
-        assert_eq!(
-            panel(&menus),
-            (Some("time_zone"), ChartSettingsTemplateOverlay::Closed)
-        );
+        select(&mut menus, "time_zone");
         assert!(menus.toggle_settings_select("time_zone"));
         assert_eq!(panel(&menus), (None, ChartSettingsTemplateOverlay::Closed));
         assert!(

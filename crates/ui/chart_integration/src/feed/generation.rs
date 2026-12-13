@@ -86,6 +86,28 @@ impl<T> MarketGeneration<T> {
     }
 }
 
+impl MarketGeneration<ProvenancedMarketBar> {
+    fn with_tail(
+        &self,
+        prefix: &[ProvenancedMarketBar],
+        item: &ProvenancedMarketBar,
+        publication: u64,
+        maximum: std::num::NonZeroUsize,
+    ) -> Result<Self, ReplayValidationError> {
+        let retained = &prefix[prefix.len().saturating_sub(maximum.get() - 1)..];
+        let mut items = Vec::with_capacity(retained.len() + 1);
+        items.extend_from_slice(retained);
+        items.push(item.clone());
+        Ok(Self::try_new(
+            self.session_generation(),
+            publication,
+            retained.first().unwrap_or(item).value().source_sequence,
+            item.value().source_sequence,
+            items,
+        )?)
+    }
+}
+
 /// Result of applying one validated market-bar update to the client model.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MarketBarModelOutcome {
@@ -214,6 +236,11 @@ impl MarketBarClientModel {
         Ok(MarketBarModelOutcome::Published(generation))
     }
 
+    fn block_updates(&mut self, reason: ResnapshotReason) -> MarketBarModelOutcome {
+        self.require_resnapshot(reason);
+        MarketBarModelOutcome::ResnapshotRequired(reason)
+    }
+
     fn apply_delta(
         &mut self,
         delta: &StreamDelta<ProvenancedMarketBar>,
@@ -226,11 +253,7 @@ impl MarketBarClientModel {
         };
         let provenance = delta.item().provenance();
         if provenance.session_generation != current.session_generation() {
-            self.session = None;
-            self.pending_resnapshot = Some(ResnapshotReason::SessionChanged);
-            return Ok(MarketBarModelOutcome::ResnapshotRequired(
-                ResnapshotReason::SessionChanged,
-            ));
+            return Ok(self.block_updates(ResnapshotReason::SessionChanged));
         }
         let current_schema_version = current
             .items()
@@ -239,11 +262,7 @@ impl MarketBarClientModel {
             .provenance()
             .schema_version;
         if provenance.schema_version != current_schema_version {
-            self.session = None;
-            self.pending_resnapshot = Some(ResnapshotReason::SchemaChanged);
-            return Ok(MarketBarModelOutcome::ResnapshotRequired(
-                ResnapshotReason::SchemaChanged,
-            ));
+            return Ok(self.block_updates(ResnapshotReason::SchemaChanged));
         }
         let Some(mut candidate_session) = self.session else {
             return Ok(MarketBarModelOutcome::ResnapshotRequired(
@@ -266,26 +285,11 @@ impl MarketBarClientModel {
                     .publication_generation()
                     .checked_add(1)
                     .ok_or(StreamProtocolError::SequenceOverflow)?;
-                let mut items = current.items().to_vec();
-                items.push(delta.item().clone());
-                let evicted = items.len().saturating_sub(self.maximum_items.get());
-                items.drain(..evicted);
-                let first_sequence = items
-                    .first()
-                    .ok_or(StreamProtocolError::EmptySnapshot)?
-                    .value()
-                    .source_sequence;
-                let last_sequence = items
-                    .last()
-                    .ok_or(StreamProtocolError::EmptySnapshot)?
-                    .value()
-                    .source_sequence;
-                let generation = MarketGeneration::try_new(
-                    current.session_generation(),
+                let generation = current.with_tail(
+                    current.items(),
+                    delta.item(),
                     next_generation,
-                    first_sequence,
-                    last_sequence,
-                    items,
+                    self.maximum_items,
                 )?;
                 self.session = Some(candidate_session);
                 self.current = Some(generation.clone());
@@ -306,11 +310,7 @@ impl MarketBarClientModel {
             ));
         };
         if update.item().provenance().session_generation != current.session_generation() {
-            self.session = None;
-            self.pending_resnapshot = Some(ResnapshotReason::SessionChanged);
-            return Ok(MarketBarModelOutcome::ResnapshotRequired(
-                ResnapshotReason::SessionChanged,
-            ));
+            return Ok(self.block_updates(ResnapshotReason::SessionChanged));
         }
         let current_schema_version = current
             .items()
@@ -319,11 +319,7 @@ impl MarketBarClientModel {
             .provenance()
             .schema_version;
         if update.item().provenance().schema_version != current_schema_version {
-            self.session = None;
-            self.pending_resnapshot = Some(ResnapshotReason::SchemaChanged);
-            return Ok(MarketBarModelOutcome::ResnapshotRequired(
-                ResnapshotReason::SchemaChanged,
-            ));
+            return Ok(self.block_updates(ResnapshotReason::SchemaChanged));
         }
         if update.publication_generation() <= current.publication_generation() {
             return Ok(MarketBarModelOutcome::Duplicate);
@@ -345,33 +341,21 @@ impl MarketBarClientModel {
                 ))
             }
             SequenceDecision::Accepted => {
-                let mut items = current.items().to_vec();
-                let sequence = update.item().value().source_sequence;
-                if current.sequence_range().1 == sequence {
-                    if let Some(last) = items.last_mut() {
-                        *last = update.item().clone();
-                    }
+                let prefix = if current.sequence_range().1 == update.item().value().source_sequence
+                {
+                    current
+                        .items()
+                        .split_last()
+                        .ok_or(StreamProtocolError::EmptySnapshot)?
+                        .1
                 } else {
-                    items.push(update.item().clone());
-                }
-                let evicted = items.len().saturating_sub(self.maximum_items.get());
-                items.drain(..evicted);
-                let first_sequence = items
-                    .first()
-                    .ok_or(StreamProtocolError::EmptySnapshot)?
-                    .value()
-                    .source_sequence;
-                let last_sequence = items
-                    .last()
-                    .ok_or(StreamProtocolError::EmptySnapshot)?
-                    .value()
-                    .source_sequence;
-                let generation = MarketGeneration::try_new(
-                    current.session_generation(),
+                    current.items()
+                };
+                let generation = current.with_tail(
+                    prefix,
+                    update.item(),
                     update.publication_generation(),
-                    first_sequence,
-                    last_sequence,
-                    items,
+                    self.maximum_items,
                 )?;
                 self.session = Some(candidate_session);
                 self.current = Some(generation.clone());

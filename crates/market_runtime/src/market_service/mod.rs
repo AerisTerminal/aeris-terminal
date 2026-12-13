@@ -126,7 +126,7 @@ const MAXIMUM_STUDY_TOTAL_STATE_BYTES: usize = 512 * 1024 * 1024;
 /// (five periods of a 200-bar average), so studies are converged at the visible left edge
 /// instead of filling in after a second viewport-driven fetch.
 const INITIAL_HISTORY_BARS: usize = 1_600;
-/// Initial history page for TradeBuilt (e.g. Rithmic) series, served in one warm
+/// Initial history page for `TradeBuilt` (e.g. Rithmic) series, served in one warm
 /// `HISTORY_PLANT` replay so the chart opens with deep multi-week history immediately
 /// (~3 weeks on 5m, ~3 days on 1m, ~8 months on 1h) and caches the full window on disk.
 const TRADE_BUILT_INITIAL_HISTORY_BARS: usize = 4_000;
@@ -732,7 +732,7 @@ impl ProviderDemand {
 
     fn has_dirty_stream_demand(
         &self,
-        candle_wire_interval: Option<fn(BarPeriod) -> Result<String, String>>,
+        candle_wire_interval: Option<CandleWireInterval>,
         allow_trade_fallback: bool,
     ) -> bool {
         let has_candle_series = self
@@ -916,8 +916,9 @@ pub trait HistorySource: Send + 'static {
         on_chunk: &mut dyn FnMut(Vec<MarketTrade>) -> bool,
     ) {
         let trades = self.fetch_historical_trades(series, provider_generation, instrument, stop);
-        if !trades.is_empty() && !on_chunk(trades) {
-            return;
+        if !trades.is_empty() {
+            // There is no following chunk to cancel in the single-batch fallback.
+            on_chunk(trades);
         }
     }
 
@@ -945,6 +946,7 @@ pub struct ProviderDescriptor {
 
 /// User-facing metadata; never used to decide market-session behavior.
 type ProviderPresentation = &'static ProviderPresentationDescriptor;
+type CandleWireInterval = fn(BarPeriod) -> Result<String, String>;
 
 /// Provider-owned market behavior consumed by the generic coordinator.
 #[derive(Clone, Copy)]
@@ -964,9 +966,9 @@ pub struct ProviderCapabilities {
     /// which trade-built bars must reproduce to stay one bar per period.
     pub calendar_bar_stamp: calendar::CalendarBarStamp,
     pub overflow_recovery_detail: &'static str,
-    pub candle_requires_connected: bool,
+    pub candle_admission: CandleAdmission,
     pub candle_correction_detail: &'static str,
-    pub candle_wire_interval: Option<fn(BarPeriod) -> Result<String, String>>,
+    pub candle_wire_interval: Option<CandleWireInterval>,
     pub candle_demand_policy: CandleDemandPolicy,
     pub trade_demand_policy: TradeDemandPolicy,
     pub instrument_missing_detail: &'static str,
@@ -1088,6 +1090,13 @@ pub enum AlertDemandUpdate {
     MarkDirty,
 }
 
+/// When a current-generation candle may enter the live series.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandleAdmission {
+    CurrentGeneration,
+    Connected,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CandleDemandPolicy {
     SessionManaged,
@@ -1158,7 +1167,7 @@ const RECORDING_REPLAY_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         live_model: LiveModel::TradeBuilt,
         calendar_bar_stamp: calendar::CalendarBarStamp::TradingDateMidnightUtc,
         overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-        candle_requires_connected: false,
+        candle_admission: CandleAdmission::CurrentGeneration,
         candle_correction_detail: "Recording replay serves no provider candles",
         candle_wire_interval: None,
         candle_demand_policy: CandleDemandPolicy::SessionManaged,
@@ -1260,7 +1269,7 @@ pub(super) const TEST_CANDLE_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor
         live_model: LiveModel::ProviderCandles,
         calendar_bar_stamp: calendar::CalendarBarStamp::TradingDateMidnightUtc,
         overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-        candle_requires_connected: true,
+        candle_admission: CandleAdmission::Connected,
         candle_correction_detail: "Provider candle correction requires covering history",
         candle_wire_interval: Some(test_candle_wire_interval),
         candle_demand_policy: CandleDemandPolicy::ReconcileAfterSelection,
@@ -1378,7 +1387,7 @@ pub(super) const TEST_TRADE_BUILT_DESCRIPTOR: ProviderDescriptor = ProviderDescr
         live_model: LiveModel::TradeBuilt,
         calendar_bar_stamp: calendar::CalendarBarStamp::SessionOpen,
         overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-        candle_requires_connected: false,
+        candle_admission: CandleAdmission::CurrentGeneration,
         candle_correction_detail: "Provider candle correction requires covering history",
         candle_wire_interval: None,
         candle_demand_policy: CandleDemandPolicy::SessionManaged,
@@ -1673,19 +1682,17 @@ pub trait ProviderCatalogChannel: Send {
     fn send(&self, provider_id: &str, command: ProviderCatalogCommand) -> Result<(), String>;
 }
 
+type CatalogDispatch<C> = fn(&SyncSender<C>, &str, ProviderCatalogCommand) -> Result<(), String>;
+
 pub struct ProviderCatalogChannelImpl<C, E> {
     controls: SyncSender<C>,
     events: Receiver<E>,
-    dispatch: fn(&SyncSender<C>, &str, ProviderCatalogCommand) -> Result<(), String>,
+    dispatch: CatalogDispatch<C>,
 }
 
 impl<C, E> ProviderCatalogChannelImpl<C, E> {
     #[must_use]
-    pub fn new(
-        controls: SyncSender<C>,
-        events: Receiver<E>,
-        dispatch: fn(&SyncSender<C>, &str, ProviderCatalogCommand) -> Result<(), String>,
-    ) -> Self {
+    pub fn new(controls: SyncSender<C>, events: Receiver<E>, dispatch: CatalogDispatch<C>) -> Self {
         Self {
             controls,
             events,
@@ -1971,11 +1978,11 @@ fn configured_engine_from_descriptors(
 ) -> Result<MarketEngine, String> {
     let mut engine = MarketEngine::with_lease_capacity(
         MarketEngineConfig {
-            maximum_consumers: NonZeroUsize::new(MAXIMUM_CONSUMERS).unwrap_or(NonZeroUsize::MIN),
-            maximum_series: NonZeroUsize::new(MAXIMUM_SERIES).unwrap_or(NonZeroUsize::MIN),
+            consumers: NonZeroUsize::new(MAXIMUM_CONSUMERS).unwrap_or(NonZeroUsize::MIN),
+            series: NonZeroUsize::new(MAXIMUM_SERIES).unwrap_or(NonZeroUsize::MIN),
             // SeriesStore performs no eager allocation for this logical capacity;
             // runtime compaction keeps each series at/below its high watermark.
-            maximum_bars: NonZeroUsize::new(MAXIMUM_STORED_BARS).unwrap_or(NonZeroUsize::MIN),
+            bars: NonZeroUsize::new(MAXIMUM_STORED_BARS).unwrap_or(NonZeroUsize::MIN),
         },
         NonZeroUsize::new(MAXIMUM_DATA_LEASES).unwrap_or(NonZeroUsize::MIN),
     );

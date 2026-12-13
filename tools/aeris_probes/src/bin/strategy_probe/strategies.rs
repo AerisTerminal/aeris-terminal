@@ -6,7 +6,10 @@ use aeris_study_sdk::strategy::{
 };
 
 mod ta {
-    #[allow(clippy::cast_precision_loss)] // period is a small window length, exact in f64.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "period is a small window length, exact in f64."
+    )]
     pub(super) fn sma(src: &[f64], period: usize) -> Vec<f64> {
         let n = src.len();
         let mut out = vec![f64::NAN; n];
@@ -26,7 +29,10 @@ mod ta {
         out
     }
 
-    #[allow(clippy::cast_precision_loss)] // period is a small window length, exact in f64.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "period is a small window length, exact in f64."
+    )]
     pub(super) fn ema(src: &[f64], period: usize) -> Vec<f64> {
         let n = src.len();
         let mut out = vec![f64::NAN; n];
@@ -75,7 +81,34 @@ pub(super) struct BarSlices {
     pub volume: Vec<f64>,
 }
 
-#[allow(clippy::cast_precision_loss)] // bar prices/volumes are small enough to stay exact in f64.
+fn supertrend_sweep(
+    s: &BarSlices,
+    capital: f64,
+    run_one: impl Fn(&str, Vec<StrategyCommand>) -> StrategyRun,
+) -> Vec<StrategyRun> {
+    let mut runs = Vec::new();
+    for &factor in &[2.0, 2.5, 3.0] {
+        for &adx_min in &[16.0, 18.0, 20.0, 22.0] {
+            for &rr in &[2.0, 2.2, 2.5] {
+                for &floor in &[0.003, 0.004, 0.005] {
+                    runs.push(run_one(
+                        &format!(
+                            "ST_f{factor:.1}_adx{adx_min:.0}_rr{rr:.1}_fl{:.1}",
+                            floor * 100.0
+                        ),
+                        eval_supertrend_pb(s, factor, adx_min, rr, floor, capital),
+                    ));
+                }
+            }
+        }
+    }
+    runs
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "bar prices/volumes are small enough to stay exact in f64."
+)]
 pub(super) fn columnar_to_f64(bars: &StudySandboxColumnarBars) -> BarSlices {
     let p_div = 10_f64.powi(i32::from(bars.price_scale));
     let q_div = 10_f64.powi(i32::from(bars.quantity_scale));
@@ -146,7 +179,10 @@ fn dmi(
     (adx, pdi, mdi)
 }
 
-#[allow(clippy::cast_precision_loss)] // period is a small window length, exact in f64.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "period is a small window length, exact in f64."
+)]
 fn rma(src: &[f64], period: usize) -> Vec<f64> {
     let n = src.len();
     let mut out = vec![f64::NAN; n];
@@ -227,7 +263,10 @@ fn push_close(cmds: &mut Vec<StrategyCommand>, bar_index: usize, id: &str) {
     });
 }
 
-#[allow(clippy::too_many_lines)] // one dispatch arm per named strategy/sweep mode; splitting would scatter the mode list.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one dispatch arm per named strategy/sweep mode; splitting would scatter the mode list."
+)]
 pub(super) fn run_named_strategies(
     mode: &str,
     columnar: &StudySandboxColumnarBars,
@@ -246,15 +285,15 @@ pub(super) fn run_named_strategies(
         "ema10_20_65" => {
             runs.push(run_one(
                 "EMA_10_20_65_RR1.8_FL0.60%",
-                eval_ema_stack(s, 10, 20, 65, 1.8, 0.006, 2, config.initial_capital),
+                eval_ema_stack(s, [10, 20, 65], 1.8, 0.006, 2, config.initial_capital),
             ));
             runs.push(run_one(
                 "EMA_10_20_65_RR2.0_FL0.40%",
-                eval_ema_stack(s, 10, 20, 65, 2.0, 0.004, 2, config.initial_capital),
+                eval_ema_stack(s, [10, 20, 65], 2.0, 0.004, 2, config.initial_capital),
             ));
             runs.push(run_one(
                 "EMA_10_20_65_RR2.5_FL0.40%",
-                eval_ema_stack(s, 10, 20, 65, 2.5, 0.004, 2, config.initial_capital),
+                eval_ema_stack(s, [10, 20, 65], 2.5, 0.004, 2, config.initial_capital),
             ));
             runs.push(run_one(
                 "Raschke_ADX24_RR2.5",
@@ -288,38 +327,14 @@ pub(super) fn run_named_strategies(
         "final" => {
             runs.push(run_one(
                 "ST_f2.5_adx22_rr2.0_fl0.5",
-                eval_supertrend_pb(s, 2.5, 10, 22.0, 2.0, 0.005, config.initial_capital),
+                eval_supertrend_pb(s, 2.5, 22.0, 2.0, 0.005, config.initial_capital),
             ));
             runs.push(run_one(
                 "ST_f2.5_adx18_rr2.2_fl0.4",
-                eval_supertrend_pb(s, 2.5, 10, 18.0, 2.2, 0.004, config.initial_capital),
+                eval_supertrend_pb(s, 2.5, 18.0, 2.2, 0.004, config.initial_capital),
             ));
         }
-        "supertrend_sweep" => {
-            for &factor in &[2.0, 2.5, 3.0] {
-                for &adx_min in &[16.0, 18.0, 20.0, 22.0] {
-                    for &rr in &[2.0, 2.2, 2.5] {
-                        for &floor in &[0.003, 0.004, 0.005] {
-                            runs.push(run_one(
-                                &format!(
-                                    "ST_f{factor:.1}_adx{adx_min:.0}_rr{rr:.1}_fl{:.1}",
-                                    floor * 100.0
-                                ),
-                                eval_supertrend_pb(
-                                    s,
-                                    factor,
-                                    10,
-                                    adx_min,
-                                    rr,
-                                    floor,
-                                    config.initial_capital,
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
+        "supertrend_sweep" => return supertrend_sweep(s, config.initial_capital, run_one),
         "invent" => {
             // Model A: EMA 10/20/65 + ADX Gate + Ribbon Spread
             for &adx_min in &[18.0, 22.0, 25.0] {
@@ -341,7 +356,7 @@ pub(super) fn run_named_strategies(
             for &adx_min in &[18.0, 22.0] {
                 runs.push(run_one(
                     &format!("Supertrend_ADX{adx_min:.0}_rr2.2"),
-                    eval_supertrend_pb(s, 2.5, 10, adx_min, 2.2, 0.004, config.initial_capital),
+                    eval_supertrend_pb(s, 2.5, adx_min, 2.2, 0.004, config.initial_capital),
                 ));
             }
             // Model D: Connors-style RSI(3) Pullback in Macro Trend (SMA100)
@@ -362,7 +377,7 @@ pub(super) fn run_named_strategies(
                 for &floor in &[0.0025, 0.004, 0.006] {
                     runs.push(run_one(
                         &format!("EMA_10_20_65_rr{rr:.1}_fl{:.2}%", floor * 100.0),
-                        eval_ema_stack(s, 10, 20, 65, rr, floor, 2, config.initial_capital),
+                        eval_ema_stack(s, [10, 20, 65], rr, floor, 2, config.initial_capital),
                     ));
                 }
             }
@@ -389,11 +404,11 @@ pub(super) fn run_named_strategies(
             // "all": compare each distinct family cleanly
             runs.push(run_one(
                 "EMA_10_20_65_RR2.0",
-                eval_ema_stack(s, 10, 20, 65, 2.0, 0.004, 2, config.initial_capital),
+                eval_ema_stack(s, [10, 20, 65], 2.0, 0.004, 2, config.initial_capital),
             ));
             runs.push(run_one(
                 "EMA_10_20_65_RR2.5",
-                eval_ema_stack(s, 10, 20, 65, 2.5, 0.004, 2, config.initial_capital),
+                eval_ema_stack(s, [10, 20, 65], 2.5, 0.004, 2, config.initial_capital),
             ));
             runs.push(run_one(
                 "Raschke_HolyGrail_RR2.2",
@@ -416,13 +431,58 @@ pub(super) fn run_named_strategies(
     runs
 }
 
-#[allow(clippy::too_many_arguments)] // each parameter is a distinct, independently swept strategy input.
-#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
+#[derive(Clone, Copy)]
+enum ProbeBracket {
+    Flat,
+    Long { stop: f64, target: f64 },
+    Short { stop: f64, target: f64 },
+}
+
+impl ProbeBracket {
+    fn long(close: f64, distance: f64, reward_ratio: f64) -> Self {
+        Self::Long {
+            stop: close - distance,
+            target: close + distance * reward_ratio,
+        }
+    }
+
+    fn short(close: f64, distance: f64, reward_ratio: f64) -> Self {
+        Self::Short {
+            stop: close + distance,
+            target: close - distance * reward_ratio,
+        }
+    }
+
+    fn is_open(self) -> bool {
+        !matches!(self, Self::Flat)
+    }
+
+    fn can_enter(&mut self, low: f64, high: f64) -> bool {
+        let touched = match *self {
+            Self::Flat => return true,
+            Self::Long { stop, target } => low <= stop || high >= target,
+            Self::Short { stop, target } => high >= stop || low <= target,
+        };
+        if touched {
+            *self = Self::Flat;
+        }
+        touched
+    }
+
+    fn submit(self, cmds: &mut Vec<StrategyCommand>, i: usize, qty: f64) {
+        let (id, long, stop, target) = match self {
+            Self::Flat => return,
+            Self::Long { stop, target } => ("Long", true, stop, target),
+            Self::Short { stop, target } => ("Short", false, stop, target),
+        };
+        push_entry(cmds, i, id, long, qty);
+        push_exit(cmds, i, id, Some(target), Some(stop));
+    }
+}
+
 fn eval_ema_stack(
     s: &BarSlices,
-    fast: usize,
-    mid: usize,
-    slow: usize,
+    [fast, mid, slow]: [usize; 3],
     rr: f64,
     min_stop_pct: f64,
     cooldown: usize,
@@ -439,71 +499,66 @@ fn eval_ema_stack(
     let atr = ta::atr(&s.high, &s.low, &s.close, 14);
     let risk_usd = capital * 0.01;
 
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
     let mut last_exit = 0usize;
 
     for i in (slow + 5)..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
         let ef = e_fast[i];
         let em = e_mid[i];
         let es = e_slow[i];
-        let a = atr[i];
-        if !c.is_finite()
+        let atr_value = atr[i];
+        if !close.is_finite()
             || !ef.is_finite()
             || !em.is_finite()
             || !es.is_finite()
-            || !a.is_finite()
-            || a <= 0.0
+            || !atr_value.is_finite()
+            || atr_value <= 0.0
         {
             continue;
         }
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-                last_exit = i;
-            } else {
+        if bracket.is_open() {
+            if !bracket.can_enter(low, high) {
                 continue;
             }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-                last_exit = i;
-            } else {
-                continue;
-            }
+            last_exit = i;
         }
         if i < last_exit + cooldown {
             continue;
         }
-        let stop_dist = (2.0_f64 * a).max(c * min_stop_pct);
-        let tp_dist = stop_dist * rr;
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
+        let stop_dist = (2.0_f64 * atr_value).max(close * min_stop_pct);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
 
-        if ef > em && em > es && es > e_slow[i - 3] && l <= em + 0.35 * a && c > o && c > ef {
-            sl_px = c - stop_dist;
-            tp_px = c + tp_dist;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if ef < em && em < es && es < e_slow[i - 3] && h >= em - 0.35 * a && c < o && c < ef
+        if ef > em
+            && em > es
+            && es > e_slow[i - 3]
+            && low <= em + 0.35 * atr_value
+            && close > open
+            && close > ef
         {
-            sl_px = c + stop_dist;
-            tp_px = c - tp_dist;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
+        } else if ef < em
+            && em < es
+            && es < e_slow[i - 3]
+            && high >= em - 0.35 * atr_value
+            && close < open
+            && close < ef
+        {
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
 }
 
-#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
-#[allow(clippy::similar_names)] // em20/em50 are the per-bar values of e20/e50, named to mirror their source series.
+#[allow(
+    clippy::similar_names,
+    reason = "em20/em50 are the per-bar values of e20/e50, named to mirror their source series."
+)]
 fn eval_raschke_holy_grail(
     s: &BarSlices,
     adx_min: f64,
@@ -522,76 +577,66 @@ fn eval_raschke_holy_grail(
     let (adx, pdi, mdi) = dmi(&s.high, &s.low, &s.close, 14, 14);
     let risk_usd = capital * 0.01;
 
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
 
     for i in 52..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
         let em20 = e20[i];
         let em50 = e50[i];
-        let a = atr[i];
+        let atr_value = atr[i];
         let adx_v = adx[i];
         let p_v = pdi[i];
         let m_v = mdi[i];
-        if !c.is_finite()
+        if !close.is_finite()
             || !em20.is_finite()
             || !em50.is_finite()
-            || !a.is_finite()
-            || a <= 0.0
+            || !atr_value.is_finite()
+            || atr_value <= 0.0
             || !adx_v.is_finite()
             || !p_v.is_finite()
             || !m_v.is_finite()
         {
             continue;
         }
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
+        if !bracket.can_enter(low, high) {
+            continue;
         }
         if adx_v < adx_min {
             continue;
         }
-        let bull_pb = l <= em20 + 0.15 * a || s.low[i - 1] <= e20[i - 1] + 0.15 * a;
-        let bull_trig = p_v > m_v && em20 > em50 && c > o && c > em20 && c > s.high[i - 1];
-        let bear_pb = h >= em20 - 0.15 * a || s.high[i - 1] >= e20[i - 1] - 0.15 * a;
-        let bear_trig = m_v > p_v && em20 < em50 && c < o && c < em20 && c < s.low[i - 1];
+        let bull_pb =
+            low <= em20 + 0.15 * atr_value || s.low[i - 1] <= e20[i - 1] + 0.15 * atr_value;
+        let bull_trig =
+            p_v > m_v && em20 > em50 && close > open && close > em20 && close > s.high[i - 1];
+        let bear_pb =
+            high >= em20 - 0.15 * atr_value || s.high[i - 1] >= e20[i - 1] - 0.15 * atr_value;
+        let bear_trig =
+            m_v > p_v && em20 < em50 && close < open && close < em20 && close < s.low[i - 1];
 
         if bull_pb && bull_trig {
-            let stop_dist = (c - l.min(s.low[i - 1]) + 0.4 * a).max(c * min_stop_pct);
-            let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
-            sl_px = c - stop_dist;
-            tp_px = c + stop_dist * rr;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
+            let stop_dist =
+                (close - low.min(s.low[i - 1]) + 0.4 * atr_value).max(close * min_stop_pct);
+            let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         } else if bear_pb && bear_trig {
-            let stop_dist = (h.max(s.high[i - 1]) - c + 0.4 * a).max(c * min_stop_pct);
-            let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
-            sl_px = c + stop_dist;
-            tp_px = c - stop_dist * rr;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+            let stop_dist =
+                (high.max(s.high[i - 1]) - close + 0.4 * atr_value).max(close * min_stop_pct);
+            let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
 }
 
-#[allow(clippy::too_many_lines)] // the long/short position management and entry logic mirror each other and don't factor cleanly.
-#[allow(clippy::many_single_char_names)] // c/o/h/l are the conventional OHLC bar fields used throughout this module.
+#[allow(
+    clippy::too_many_lines,
+    reason = "the long/short position management and entry logic mirror each other and don't factor cleanly."
+)]
 fn eval_qullamaggie(
     s: &BarSlices,
     coil_ratio: f64,
@@ -618,11 +663,11 @@ fn eval_qullamaggie(
     let mut be_locked = false;
 
     for i in 55..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
-        if !c.is_finite()
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
+        if !close.is_finite()
             || !s10[i].is_finite()
             || !s20[i].is_finite()
             || !s50[i].is_finite()
@@ -633,61 +678,59 @@ fn eval_qullamaggie(
         {
             continue;
         }
+        if (pos == 1 && low <= sl_px) || (pos == -1 && high >= sl_px) {
+            pos = 0;
+            continue;
+        }
         if pos == 1 {
-            if l <= sl_px {
-                pos = 0;
-                continue;
-            }
-            if !be_locked && h >= entry_px + 2.0 * risk_dist {
+            if !be_locked && high >= entry_px + 2.0 * risk_dist {
                 sl_px = entry_px + entry_px * 0.0012;
                 be_locked = true;
                 push_exit(&mut cmds, i, "Long", None, Some(sl_px));
             }
-            if c < s10[i] && c > entry_px {
+            if close < s10[i] && close > entry_px {
                 push_close(&mut cmds, i, "Long");
                 pos = 0;
             }
             continue;
         } else if pos == -1 {
-            if h >= sl_px {
-                pos = 0;
-                continue;
-            }
-            if !be_locked && l <= entry_px - 2.0 * risk_dist {
+            if !be_locked && low <= entry_px - 2.0 * risk_dist {
                 sl_px = entry_px - entry_px * 0.0012;
                 be_locked = true;
                 push_exit(&mut cmds, i, "Short", None, Some(sl_px));
             }
-            if c > s10[i] && c < entry_px {
+            if close > s10[i] && close < entry_px {
                 push_close(&mut cmds, i, "Short");
                 pos = 0;
             }
             continue;
         }
 
-        let mut box_h = f64::NEG_INFINITY;
-        let mut box_l = f64::INFINITY;
-        for k in (i - 8)..i {
-            box_h = box_h.max(s.high[k]);
-            box_l = box_l.min(s.low[k]);
-        }
+        let box_h = s.high[i - 8..i]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let box_l = s.low[i - 8..i]
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min);
         let tight = atr_f[i] <= atr_s[i] * coil_ratio;
         let vol_ok = s.volume[i] > vol_ma[i] * vol_mult;
 
         if s10[i] > s20[i]
             && s20[i] > s50[i]
             && s20[i] > s20[i - 3]
-            && c > o
-            && c > box_h
+            && close > open
+            && close > box_h
             && tight
             && vol_ok
         {
-            let stop_dist = (c - l).max(c * 0.0025);
+            let stop_dist = (close - low).max(close * 0.0025);
             if stop_dist <= 1.2 * atr_s[i] {
-                let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
-                entry_px = c;
+                let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
+                entry_px = close;
                 risk_dist = stop_dist;
-                sl_px = c - stop_dist;
+                sl_px = close - stop_dist;
                 be_locked = false;
                 pos = 1;
                 push_entry(&mut cmds, i, "Long", true, qty);
@@ -696,17 +739,17 @@ fn eval_qullamaggie(
         } else if s10[i] < s20[i]
             && s20[i] < s50[i]
             && s20[i] < s20[i - 3]
-            && c < o
-            && c < box_l
+            && close < open
+            && close < box_l
             && tight
             && vol_ok
         {
-            let stop_dist = (h - c).max(c * 0.0025);
+            let stop_dist = (high - close).max(close * 0.0025);
             if stop_dist <= 1.2 * atr_s[i] {
-                let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
-                entry_px = c;
+                let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
+                entry_px = close;
                 risk_dist = stop_dist;
-                sl_px = c + stop_dist;
+                sl_px = close + stop_dist;
                 be_locked = false;
                 pos = -1;
                 push_entry(&mut cmds, i, "Short", false, qty);
@@ -717,7 +760,6 @@ fn eval_qullamaggie(
     cmds
 }
 
-#[allow(clippy::many_single_char_names)] // c/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_turtle_donchian(
     s: &BarSlices,
     entry_len: usize,
@@ -737,11 +779,11 @@ fn eval_turtle_donchian(
     let mut sl_px = 0.0;
 
     for i in (entry_len + 2)..n {
-        let c = s.close[i];
-        let h = s.high[i];
-        let l = s.low[i];
-        let a = atr[i];
-        if !c.is_finite() || !a.is_finite() || a <= 0.0 {
+        let close = s.close[i];
+        let high = s.high[i];
+        let low = s.low[i];
+        let atr_value = atr[i];
+        if !close.is_finite() || !atr_value.is_finite() || atr_value <= 0.0 {
             continue;
         }
         let mut exit_low = f64::INFINITY;
@@ -751,17 +793,17 @@ fn eval_turtle_donchian(
             exit_high = exit_high.max(s.high[k]);
         }
         if pos == 1 {
-            if l <= sl_px {
+            if low <= sl_px {
                 pos = 0;
-            } else if c < exit_low {
+            } else if close < exit_low {
                 push_close(&mut cmds, i, "Long");
                 pos = 0;
             }
             continue;
         } else if pos == -1 {
-            if h >= sl_px {
+            if high >= sl_px {
                 pos = 0;
-            } else if c > exit_high {
+            } else if close > exit_high {
                 push_close(&mut cmds, i, "Short");
                 pos = 0;
             }
@@ -774,16 +816,16 @@ fn eval_turtle_donchian(
             ch_high = ch_high.max(s.high[k]);
             ch_low = ch_low.min(s.low[k]);
         }
-        let stop_dist = (atr_stop_mult * a).max(c * 0.003);
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
+        let stop_dist = (atr_stop_mult * atr_value).max(close * 0.003);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
 
-        if c > ch_high {
-            sl_px = c - stop_dist;
+        if close > ch_high {
+            sl_px = close - stop_dist;
             pos = 1;
             push_entry(&mut cmds, i, "Long", true, qty);
             push_exit(&mut cmds, i, "Long", None, Some(sl_px));
-        } else if c < ch_low {
-            sl_px = c + stop_dist;
+        } else if close < ch_low {
+            sl_px = close + stop_dist;
             pos = -1;
             push_entry(&mut cmds, i, "Short", false, qty);
             push_exit(&mut cmds, i, "Short", None, Some(sl_px));
@@ -792,9 +834,14 @@ fn eval_turtle_donchian(
     cmds
 }
 
-#[allow(clippy::many_single_char_names)] // c/o/h/l are the conventional OHLC bar fields used throughout this module.
-#[allow(clippy::similar_names)] // ema_pv/ema_v are the volume-weighted price*volume and volume EMAs, named to pair visibly.
-#[allow(clippy::cast_precision_loss)] // win is a small fixed window length, exact in f64.
+#[allow(
+    clippy::similar_names,
+    reason = "ema_pv/ema_v are the volume-weighted price*volume and volume EMAs, named to pair visibly."
+)]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "win is a small fixed window length, exact in f64."
+)]
 fn eval_quant_ou(s: &BarSlices, rr: f64, min_stop_pct: f64, capital: f64) -> Vec<StrategyCommand> {
     let mut cmds = Vec::new();
     let n = s.close.len();
@@ -823,15 +870,13 @@ fn eval_quant_ou(s: &BarSlices, rr: f64, min_stop_pct: f64, capital: f64) -> Vec
         };
     }
 
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
 
     for i in 18..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
         let mu = vw_mu[i];
         let mean_r = ret[(i - win + 1)..=i].iter().sum::<f64>() / win as f64;
         let var_r = ret[(i - win + 1)..=i]
@@ -842,45 +887,30 @@ fn eval_quant_ou(s: &BarSlices, rr: f64, min_stop_pct: f64, capital: f64) -> Vec
             })
             .sum::<f64>()
             / (win - 1) as f64;
-        let px_sigma = (var_r.sqrt().max(1e-6) * c).max(c * 0.0005);
+        let px_sigma = (var_r.sqrt().max(1e-6) * close).max(close * 0.0005);
 
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
+        if !bracket.can_enter(low, high) {
+            continue;
         }
 
-        let z = (c - mu) / px_sigma;
+        let z = (close - mu) / px_sigma;
         let vel = vw_mu[i] - vw_mu[i - 1];
-        let stop_dist = (1.6 * px_sigma).max(c * min_stop_pct);
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
+        let stop_dist = (1.6 * px_sigma).max(close * min_stop_pct);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
 
-        if (vel > 0.0 && c > o && (0.4..=2.0).contains(&z)) || (z <= -1.25 && c > o) {
-            sl_px = c - stop_dist;
-            tp_px = c + stop_dist * rr;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if (vel < 0.0 && c < o && (-2.0..=-0.4).contains(&z)) || (z >= 1.25 && c < o) {
-            sl_px = c + stop_dist;
-            tp_px = c - stop_dist * rr;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+        if (vel > 0.0 && close > open && (0.4..=2.0).contains(&z)) || (z <= -1.25 && close > open) {
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
+        } else if (vel < 0.0 && close < open && (-2.0..=-0.4).contains(&z))
+            || (z >= 1.25 && close < open)
+        {
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
 }
 
-#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_ema_adx_spread(
     s: &BarSlices,
     adx_min: f64,
@@ -901,82 +931,64 @@ fn eval_ema_adx_spread(
     let (adx, pdi, mdi) = dmi(&s.high, &s.low, &s.close, 14, 14);
     let risk_usd = capital * 0.01;
 
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
     let mut last_exit = 0usize;
 
     for i in 70..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
-        let a = atr[i];
-        if !c.is_finite()
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
+        let atr_value = atr[i];
+        if !close.is_finite()
             || !e10[i].is_finite()
             || !e20[i].is_finite()
             || !e65[i].is_finite()
-            || !a.is_finite()
-            || a <= 0.0
+            || !atr_value.is_finite()
+            || atr_value <= 0.0
             || !adx[i].is_finite()
         {
             continue;
         }
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-                last_exit = i;
-            } else {
+        if bracket.is_open() {
+            if !bracket.can_enter(low, high) {
                 continue;
             }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-                last_exit = i;
-            } else {
-                continue;
-            }
+            last_exit = i;
         }
         if i < last_exit + 2 || adx[i] < adx_min {
             continue;
         }
         let spread = (e10[i] - e65[i]).abs();
-        if spread < spread_atr * a {
+        if spread < spread_atr * atr_value {
             continue;
         }
-        let stop_dist = (2.0_f64 * a).max(c * min_stop_pct);
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
+        let stop_dist = (2.0_f64 * atr_value).max(close * min_stop_pct);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
 
         if e10[i] > e20[i]
             && e20[i] > e65[i]
             && pdi[i] > mdi[i]
-            && l <= e20[i] + 0.35 * a
-            && c > o
-            && c > e10[i]
+            && low <= e20[i] + 0.35 * atr_value
+            && close > open
+            && close > e10[i]
         {
-            sl_px = c - stop_dist;
-            tp_px = c + stop_dist * rr;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         } else if e10[i] < e20[i]
             && e20[i] < e65[i]
             && mdi[i] > pdi[i]
-            && h >= e20[i] - 0.35 * a
-            && c < o
-            && c < e10[i]
+            && high >= e20[i] - 0.35 * atr_value
+            && close < open
+            && close < e10[i]
         {
-            sl_px = c + stop_dist;
-            tp_px = c - stop_dist * rr;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
 }
 
-#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_htf_pullback(
     s: &BarSlices,
     adx_min: f64,
@@ -997,104 +1009,69 @@ fn eval_htf_pullback(
     let (adx, pdi, mdi) = dmi(&s.high, &s.low, &s.close, 14, 14);
     let risk_usd = capital * 0.01;
 
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
 
     for i in 205..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
-        let a = atr[i];
-        if !c.is_finite()
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
+        let atr_value = atr[i];
+        if !close.is_finite()
             || !e10[i].is_finite()
             || !e20[i].is_finite()
             || !e50[i].is_finite()
             || !e200[i].is_finite()
-            || !a.is_finite()
-            || a <= 0.0
+            || !atr_value.is_finite()
+            || atr_value <= 0.0
             || !adx[i].is_finite()
         {
             continue;
         }
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
+        if !bracket.can_enter(low, high) {
+            continue;
         }
         if adx[i] < adx_min {
             continue;
         }
-        let stop_dist = (2.0_f64 * a).max(c * min_stop_pct);
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
+        let stop_dist = (2.0_f64 * atr_value).max(close * min_stop_pct);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
 
         if e50[i] > e200[i]
             && e10[i] > e20[i]
             && pdi[i] > mdi[i]
-            && l <= e20[i] + 0.3 * a
-            && c > o
-            && c > e10[i]
+            && low <= e20[i] + 0.3 * atr_value
+            && close > open
+            && close > e10[i]
         {
-            sl_px = c - stop_dist;
-            tp_px = c + stop_dist * rr;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         } else if e50[i] < e200[i]
             && e10[i] < e20[i]
             && mdi[i] > pdi[i]
-            && h >= e20[i] - 0.3 * a
-            && c < o
-            && c < e10[i]
+            && high >= e20[i] - 0.3 * atr_value
+            && close < open
+            && close < e10[i]
         {
-            sl_px = c + stop_dist;
-            tp_px = c - stop_dist * rr;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
 }
 
-#[allow(clippy::too_many_arguments)] // each parameter is a distinct, independently swept strategy input.
-#[allow(clippy::many_single_char_names)] // c/o/h/l are the conventional OHLC bar fields used throughout this module.
-fn eval_supertrend_pb(
-    s: &BarSlices,
-    factor: f64,
-    atr_period: usize,
-    adx_min: f64,
-    rr: f64,
-    min_stop_pct: f64,
-    capital: f64,
-) -> Vec<StrategyCommand> {
-    let mut cmds = Vec::new();
+fn supertrend_directions(s: &BarSlices, atr_value: &[f64], factor: f64) -> Vec<f64> {
     let n = s.close.len();
-    if n < 40 {
-        return cmds;
-    }
-    let a = ta::atr(&s.high, &s.low, &s.close, atr_period);
-    let e14 = ta::ema(&s.close, 14);
-    let (adx, _, _) = dmi(&s.high, &s.low, &s.close, 14, 14);
     let mut dir = vec![1.0_f64; n];
     let mut upper = f64::NAN;
     let mut lower = f64::NAN;
     for i in 0..n {
-        if !a[i].is_finite() {
+        if !atr_value[i].is_finite() {
             continue;
         }
         let hl2 = f64::midpoint(s.high[i], s.low[i]);
-        let bu = hl2 + factor * a[i];
-        let bl = hl2 - factor * a[i];
+        let bu = hl2 + factor * atr_value[i];
+        let bl = hl2 - factor * atr_value[i];
         if !upper.is_finite() {
             upper = bu;
             lower = bl;
@@ -1119,62 +1096,67 @@ fn eval_supertrend_pb(
             -1.0
         };
     }
+    dir
+}
+
+fn eval_supertrend_pb(
+    s: &BarSlices,
+    factor: f64,
+    adx_min: f64,
+    rr: f64,
+    min_stop_pct: f64,
+    capital: f64,
+) -> Vec<StrategyCommand> {
+    let mut cmds = Vec::new();
+    let n = s.close.len();
+    if n < 40 {
+        return cmds;
+    }
+    let atr_value = ta::atr(&s.high, &s.low, &s.close, 10);
+    let e14 = ta::ema(&s.close, 14);
+    let (adx, _, _) = dmi(&s.high, &s.low, &s.close, 14, 14);
+    let dir = supertrend_directions(s, &atr_value, factor);
 
     let risk_usd = capital * 0.01;
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
 
     for i in 30..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
-        if !c.is_finite()
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
+        if !close.is_finite()
             || !e14[i].is_finite()
-            || !a[i].is_finite()
-            || a[i] <= 0.0
+            || !atr_value[i].is_finite()
+            || atr_value[i] <= 0.0
             || !adx[i].is_finite()
         {
             continue;
         }
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
+        if !bracket.can_enter(low, high) {
+            continue;
         }
         if adx[i] < adx_min {
             continue;
         }
-        let stop_dist = (2.0_f64 * a[i]).max(c * min_stop_pct);
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
+        let stop_dist = (2.0_f64 * atr_value[i]).max(close * min_stop_pct);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
 
-        if dir[i] > 0.0 && l <= e14[i] + 0.25 * a[i] && c > o && c > e14[i] {
-            sl_px = c - stop_dist;
-            tp_px = c + stop_dist * rr;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if dir[i] < 0.0 && h >= e14[i] - 0.25 * a[i] && c < o && c < e14[i] {
-            sl_px = c + stop_dist;
-            tp_px = c - stop_dist * rr;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+        if dir[i] > 0.0 && low <= e14[i] + 0.25 * atr_value[i] && close > open && close > e14[i] {
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
+        } else if dir[i] < 0.0
+            && high >= e14[i] - 0.25 * atr_value[i]
+            && close < open
+            && close < e14[i]
+        {
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
 }
 
-#[allow(clippy::many_single_char_names)] // c/o/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
 fn eval_rsi3_trend(
     s: &BarSlices,
     sma_len: usize,
@@ -1205,20 +1187,18 @@ fn eval_rsi3_trend(
     let avg_l = rma(&losses, 3);
     let risk_usd = capital * 0.01;
 
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
 
     for i in (sma_len + 5)..n {
-        let c = s.close[i];
-        let o = s.open[i];
-        let h = s.high[i];
-        let l = s.low[i];
-        let a = atr[i];
-        if !c.is_finite()
+        let close = s.close[i];
+        let open = s.open[i];
+        let high = s.high[i];
+        let low = s.low[i];
+        let atr_value = atr[i];
+        if !close.is_finite()
             || !sma_m[i].is_finite()
-            || !a.is_finite()
-            || a <= 0.0
+            || !atr_value.is_finite()
+            || atr_value <= 0.0
             || !avg_g[i].is_finite()
             || !avg_l[i].is_finite()
         {
@@ -1229,41 +1209,27 @@ fn eval_rsi3_trend(
         } else {
             100.0 - (100.0 / (1.0 + avg_g[i] / avg_l[i]))
         };
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
+        if !bracket.can_enter(low, high) {
+            continue;
         }
-        let stop_dist = (2.0_f64 * a).max(c * min_stop_pct);
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
+        let stop_dist = (2.0_f64 * atr_value).max(close * min_stop_pct);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
 
-        if c > sma_m[i] && rsi3 <= rsi_thresh && c > o {
-            sl_px = c - stop_dist;
-            tp_px = c + stop_dist * rr;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if c < sma_m[i] && rsi3 >= (100.0 - rsi_thresh) && c < o {
-            sl_px = c + stop_dist;
-            tp_px = c - stop_dist * rr;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+        if close > sma_m[i] && rsi3 <= rsi_thresh && close > open {
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
+        } else if close < sma_m[i] && rsi3 >= (100.0 - rsi_thresh) && close < open {
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
 }
 
-#[allow(clippy::many_single_char_names)] // c/h/l/a are the conventional OHLC+ATR bar fields used throughout this module.
-#[allow(clippy::cast_precision_loss)] // len is a small window length, exact in f64.
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "len is a small window length, exact in f64."
+)]
 fn eval_bb_squeeze(
     s: &BarSlices,
     len: usize,
@@ -1280,16 +1246,14 @@ fn eval_bb_squeeze(
     let mid = ta::sma(&s.close, len);
     let atr = ta::atr(&s.high, &s.low, &s.close, len);
     let risk_usd = capital * 0.01;
-    let mut pos: i8 = 0;
-    let mut sl_px = 0.0;
-    let mut tp_px = 0.0;
+    let mut bracket = ProbeBracket::Flat;
 
     for i in (len + 5)..n {
-        let c = s.close[i];
-        let h = s.high[i];
-        let l = s.low[i];
-        let a = atr[i];
-        if !c.is_finite() || !mid[i].is_finite() || !a.is_finite() || a <= 0.0 {
+        let close = s.close[i];
+        let high = s.high[i];
+        let low = s.low[i];
+        let atr_value = atr[i];
+        if !close.is_finite() || !mid[i].is_finite() || !atr_value.is_finite() || atr_value <= 0.0 {
             continue;
         }
         let var: f64 = s.close[(i - len + 1)..=i]
@@ -1303,41 +1267,66 @@ fn eval_bb_squeeze(
         let sd = var.sqrt();
         let bb_up = mid[i] + mult * sd;
         let bb_dn = mid[i] - mult * sd;
-        let kc_up = mid[i] + 1.5 * a;
-        let kc_dn = mid[i] - 1.5 * a;
+        let kc_up = mid[i] + 1.5 * atr_value;
+        let kc_dn = mid[i] - 1.5 * atr_value;
 
-        if pos == 1 {
-            if l <= sl_px || h >= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
-        } else if pos == -1 {
-            if h >= sl_px || l <= tp_px {
-                pos = 0;
-            } else {
-                continue;
-            }
+        if !bracket.can_enter(low, high) {
+            continue;
         }
         let was_squeezed = bb_up < kc_up && bb_dn > kc_dn;
         if was_squeezed {
             continue;
         }
-        let stop_dist = (2.0_f64 * a).max(c * min_stop_pct);
-        let qty = (risk_usd / stop_dist).min(capital / c).max(0.0001);
-        if c > bb_up && s.close[i - 1] <= bb_up {
-            sl_px = c - stop_dist;
-            tp_px = c + stop_dist * rr;
-            pos = 1;
-            push_entry(&mut cmds, i, "Long", true, qty);
-            push_exit(&mut cmds, i, "Long", Some(tp_px), Some(sl_px));
-        } else if c < bb_dn && s.close[i - 1] >= bb_dn {
-            sl_px = c + stop_dist;
-            tp_px = c - stop_dist * rr;
-            pos = -1;
-            push_entry(&mut cmds, i, "Short", false, qty);
-            push_exit(&mut cmds, i, "Short", Some(tp_px), Some(sl_px));
+        let stop_dist = (2.0_f64 * atr_value).max(close * min_stop_pct);
+        let qty = (risk_usd / stop_dist).min(capital / close).max(0.0001);
+        if close > bb_up && s.close[i - 1] <= bb_up {
+            bracket = ProbeBracket::long(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
+        } else if close < bb_dn && s.close[i - 1] >= bb_dn {
+            bracket = ProbeBracket::short(close, stop_dist, rr);
+            bracket.submit(&mut cmds, i, qty);
         }
     }
     cmds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProbeBracket, StrategyCommand, StrategyDirection};
+
+    #[test]
+    fn bracket_boundaries_are_inclusive_and_directional() {
+        let mut flat = ProbeBracket::Flat;
+        assert!(!flat.is_open());
+        assert!(flat.can_enter(89.0, 111.0));
+        assert!(!flat.is_open());
+        for (bracket, direction, stop, target) in [
+            (
+                ProbeBracket::long(100.0, 10.0, 1.0),
+                StrategyDirection::Long,
+                90.0,
+                110.0,
+            ),
+            (
+                ProbeBracket::short(100.0, 10.0, 1.0),
+                StrategyDirection::Short,
+                110.0,
+                90.0,
+            ),
+        ] {
+            let mut cmds = Vec::new();
+            bracket.submit(&mut cmds, 3, 2.5);
+            assert!(matches!(cmds.as_slice(), [
+                StrategyCommand::Entry {bar_index:3, direction:side, qty:2.5, id, ..},
+                StrategyCommand::Exit {bar_index:3, from_entry, profit_price:Some(tp), loss_price:Some(sl), ..},
+            ] if *side == direction && id == from_entry && (*tp, *sl) == (target, stop)));
+            for (low, high) in [(90.0, 105.0), (95.0, 110.0)] {
+                let mut active = bracket;
+                assert!(!active.can_enter(91.0, 109.0));
+                assert!(active.is_open());
+                assert!(active.can_enter(low, high));
+                assert!(!active.is_open());
+            }
+        }
+    }
 }

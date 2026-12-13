@@ -3882,6 +3882,38 @@ mod tests {
         let violations = ratchet_violations(&ratchets, &observed);
         assert!(violations.is_empty(), "{}", violations.join("\n"));
     }
+    #[test]
+    fn standalone_gpui_has_one_locked_source() {
+        let root = manifest("Cargo.toml");
+        let gpui = root
+            .lines()
+            .find(|line| line.starts_with("gpui = "))
+            .expect("workspace GPUI");
+        let revision = gpui
+            .split_once("rev = \"")
+            .and_then(|(_, tail)| tail.split('"').next())
+            .expect("exact GPUI revision");
+        assert_eq!(revision.len(), 40);
+        assert!(revision.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(gpui.contains("\"windows-manifest\""));
+        let lock = manifest("Cargo.lock");
+        let source = format!(
+            "source = \"git+https://github.com/zed-industries/gpui?rev={revision}#{revision}\""
+        );
+        for name in ["gpui", "gpui_platform", "gpui-macros", "gpui_sum_tree"] {
+            let key = format!("name = \"{name}\"");
+            let mut packages = lock
+                .split("[[package]]")
+                .filter(|entry| entry.lines().any(|line| line == key));
+            let package = packages.next().unwrap_or_else(|| panic!("missing {name}"));
+            assert!(
+                package.lines().any(|line| line == source),
+                "unexpected source for {name}"
+            );
+            assert!(packages.next().is_none(), "multiple copies of {name}");
+        }
+    }
+
     /// With default features disabled, `gpui_platform` only enables the macOS text system through
     /// `font-kit`; without it GPUI installs a no-op text system and macOS renders no text at all.
     #[test]
@@ -4853,6 +4885,11 @@ mod tests {
             "provider-neutral realtime session boundary for pluggable provider runtimes",
         ),
         (
+            "crates/market_providers/src/crypto_runtime.rs",
+            1,
+            "direct exchange socket implementations share one session lifecycle and reconnect fence",
+        ),
+        (
             "crates/market_providers/src/rithmic_realtime.rs",
             1,
             "catalog session seam so search queueing and caching are tested without a session",
@@ -4911,6 +4948,14 @@ mod tests {
 
     #[test]
     fn production_traits_remain_justified_boundaries() {
+        let crypto = manifest("crates/market_providers/src/crypto_runtime.rs");
+        assert_eq!(
+            production_prefix(&crypto)
+                .lines()
+                .filter_map(declared_trait_name)
+                .collect::<Vec<_>>(),
+            ["DirectSockets"]
+        );
         let mut observed = std::collections::BTreeMap::new();
         for path in production_rust_sources() {
             let contents = fs::read_to_string(&path)

@@ -324,76 +324,64 @@ impl AerisChartView {
         self.engine.remove_native_primitive(id)
     }
     pub(super) fn set_legend_item_visible(&mut self, item: LegendItem, visible: bool) -> bool {
-        if let LegendItem::Study { study_id, .. } = item {
-            return self.set_study_visible(study_id, visible);
-        }
-        if let LegendItem::SessionProfile(kind) = item {
-            return self.set_session_profile_visible(kind, visible);
-        }
-        let ids: Vec<u32> = match item {
-            // The footprint presents the same product price series, so they toggle together.
-            LegendItem::Asset => std::iter::once(0)
-                .chain(self.footprint_series_id())
-                .collect(),
-            LegendItem::Volume => {
-                let changed = self.volume.is_some() && self.volume_visible() != visible;
-                if changed {
-                    self.apply_volume_style(visible);
-                    self.invalidate_series_layout();
-                    self.mark_user_state_changed();
-                }
-                return changed;
+        let changed = match item {
+            LegendItem::Study { study_id, .. } => return self.set_study_visible(study_id, visible),
+            LegendItem::SessionProfile(kind) => {
+                return self.set_session_profile_visible(kind, visible);
             }
-            LegendItem::VolumeProfile => {
-                let Some(id) = self.volume_profile else {
-                    return false;
-                };
-                let Some(mut options) = self.engine.volume_profile_indicator_options(id).cloned()
-                else {
-                    return false;
-                };
-                if options.visible == visible {
-                    return false;
-                }
-                options.visible = visible;
-                let changed = self
-                    .engine
-                    .set_volume_profile_indicator_options(id, options);
-                if changed {
-                    self.invalidate_series_frame();
-                    self.mark_user_state_changed();
-                }
-                return changed;
-            }
+            LegendItem::VolumeProfile => return self.set_volume_profile_visible(visible),
             LegendItem::Indicator(binding) => {
-                let changed = self.engine.set_indicator_binding_visible(binding, visible);
-                if changed {
-                    self.invalidate_series_layout();
-                    self.mark_user_state_changed();
-                }
-                return changed;
+                self.engine.set_indicator_binding_visible(binding, visible)
             }
-            LegendItem::Study { .. } | LegendItem::SessionProfile(_) => {
-                unreachable!("study and session profile visibility handled above")
+            LegendItem::Volume => {
+                if self.volume.is_none() || self.volume_visible() == visible {
+                    return false;
+                }
+                self.apply_volume_style(visible);
+                true
+            }
+            // The footprint presents the same product price series, so they toggle together.
+            LegendItem::Asset => {
+                let ids = std::iter::once(0).chain(self.footprint_series_id());
+                let changed = ids.clone().any(|id| {
+                    self.engine
+                        .series_visible(id)
+                        .is_some_and(|value| value != visible)
+                });
+                for id in ids {
+                    self.engine.set_series_visible(id, visible);
+                }
+                changed
             }
         };
-        if ids.is_empty() {
-            return false;
-        }
-        let changed = ids.iter().any(|&id| {
-            self.engine
-                .series_visible(id)
-                .is_some_and(|value| value != visible)
-        });
-        for id in ids {
-            self.engine.set_series_visible(id, visible);
-        }
         if changed {
             self.invalidate_series_layout();
             self.mark_user_state_changed();
         }
         changed
     }
+
+    fn set_volume_profile_visible(&mut self, visible: bool) -> bool {
+        let Some(id) = self.volume_profile else {
+            return false;
+        };
+        let Some(mut options) = self.engine.volume_profile_indicator_options(id).cloned() else {
+            return false;
+        };
+        if options.visible == visible {
+            return false;
+        }
+        options.visible = visible;
+        let changed = self
+            .engine
+            .set_volume_profile_indicator_options(id, options);
+        if changed {
+            self.invalidate_series_frame();
+            self.mark_user_state_changed();
+        }
+        changed
+    }
+
     pub(super) fn remove_legend_indicator(&mut self, item: LegendItem) -> bool {
         let removed = match item {
             LegendItem::Volume => self.remove_volume(),
@@ -588,49 +576,29 @@ impl AerisChartView {
         self.engine.indicator_chrome_options().price_lines_visible
     }
     /// Applies indicator name, value, and price-line preferences to current and later indicators.
-    pub fn apply_indicator_chrome_preferences(
-        &mut self,
-        names: bool,
-        values: bool,
-        price_lines: bool,
-    ) {
-        let changed = self
-            .engine
-            .set_indicator_chrome_options(IndicatorChromeOptions {
-                name_labels_visible: names,
-                value_labels_visible: values,
-                price_lines_visible: price_lines,
-            });
+    pub fn apply_indicator_chrome_preferences(&mut self, chrome: IndicatorChromeOptions) {
+        let changed = self.engine.set_indicator_chrome_options(chrome);
         self.invalidate_series_layout();
         if changed {
             self.mark_user_state_changed();
         }
     }
     pub(super) fn toggle_indicator_name_labels(&mut self) -> bool {
-        let chrome = self.engine.indicator_chrome_options();
-        self.apply_indicator_chrome_preferences(
-            !chrome.name_labels_visible,
-            chrome.value_labels_visible,
-            chrome.price_lines_visible,
-        );
+        let mut chrome = self.engine.indicator_chrome_options();
+        chrome.name_labels_visible ^= true;
+        self.apply_indicator_chrome_preferences(chrome);
         true
     }
     pub(super) fn toggle_indicator_value_labels(&mut self) -> bool {
-        let chrome = self.engine.indicator_chrome_options();
-        self.apply_indicator_chrome_preferences(
-            chrome.name_labels_visible,
-            !chrome.value_labels_visible,
-            chrome.price_lines_visible,
-        );
+        let mut chrome = self.engine.indicator_chrome_options();
+        chrome.value_labels_visible ^= true;
+        self.apply_indicator_chrome_preferences(chrome);
         true
     }
     pub(super) fn toggle_indicator_price_lines(&mut self) -> bool {
-        let chrome = self.engine.indicator_chrome_options();
-        self.apply_indicator_chrome_preferences(
-            chrome.name_labels_visible,
-            chrome.value_labels_visible,
-            !chrome.price_lines_visible,
-        );
+        let mut chrome = self.engine.indicator_chrome_options();
+        chrome.price_lines_visible ^= true;
+        self.apply_indicator_chrome_preferences(chrome);
         true
     }
     pub(super) fn sync_legend_pane_layout(&mut self) -> bool {

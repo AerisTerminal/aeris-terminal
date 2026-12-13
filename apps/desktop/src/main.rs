@@ -13,53 +13,33 @@ static GLOBAL: MiMalloc = MiMalloc;
 
 mod desktop;
 
+fn startup_error(message: &str, code: i32) -> ! {
+    aeris_observability::diagnostic!("{message}");
+    if let Err(error) = aeris_platform_runtime::message_box("Aeris Terminal", message) {
+        aeris_observability::diagnostic!("Aeris startup dialog failed: {error}");
+    }
+    desktop::flush_diagnostics_before_exit();
+    std::process::exit(code);
+}
+
 fn main() {
-    let parsed =
-        match aeris_platform_runtime::parse_data_root_arguments(std::env::args_os().skip(1)) {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                let message = format!("Aeris startup arguments are invalid: {error}");
-                aeris_observability::diagnostic!("{message}");
-                if let Err(error) = aeris_platform_runtime::message_box("Aeris Terminal", &message)
-                {
-                    aeris_observability::diagnostic!("Aeris startup dialog failed: {error}");
-                }
-                desktop::flush_diagnostics_before_exit();
-                std::process::exit(2);
-            }
-        };
+    let parsed = aeris_platform_runtime::parse_data_root_arguments(std::env::args_os().skip(1))
+        .unwrap_or_else(|error| {
+            startup_error(&format!("Aeris startup arguments are invalid: {error}"), 2)
+        });
     let readiness = parsed
         .command_arguments
         .iter()
         .any(|argument| argument == "--desktop-readiness");
-    let data_root = match aeris_platform_runtime::initialize_data_root(parsed.mode) {
-        Ok(root) => root,
-        Err(error) => {
-            let message = format!("Aeris diagnostics path is unavailable: {error}");
-            aeris_observability::diagnostic!("{message}");
-            if let Err(error) = aeris_platform_runtime::message_box("Aeris Terminal", &message) {
-                aeris_observability::diagnostic!("Aeris startup dialog failed: {error}");
-            }
-            desktop::flush_diagnostics_before_exit();
-            std::process::exit(1);
-        }
-    };
-    let instance_lock = match aeris_platform_runtime::InstanceLock::acquire(data_root) {
-        Ok(lock) => lock,
-        Err(aeris_platform_runtime::DataRootError::AlreadyRunning) if !readiness => {
-            if let Err(error) = aeris_platform_runtime::message_box(
-                "Aeris Terminal",
-                "Aeris is already running for this data folder",
-            ) {
-                aeris_observability::diagnostic!("Aeris already-running dialog failed: {error}");
-            }
-            return;
-        }
-        Err(error) => {
-            aeris_observability::diagnostic!("Aeris instance lock failed: {error}");
-            desktop::flush_diagnostics_before_exit();
-            std::process::exit(1);
-        }
+    let data_root =
+        aeris_platform_runtime::initialize_data_root(parsed.mode).unwrap_or_else(|error| {
+            startup_error(
+                &format!("Aeris diagnostics path is unavailable: {error}"),
+                1,
+            )
+        });
+    let Some(instance_lock) = acquire_instance(data_root, readiness) else {
+        return;
     };
     let data_root = data_root.path().to_path_buf();
     let logs_directory = data_root.join("logs");
@@ -81,22 +61,11 @@ fn main() {
         }
     };
     let release = aeris_release_lifecycle::current_release_identity();
-    aeris_observability::diagnostic!(
-        "Aeris desktop {} started: release={} install_generation={} platform={}-{} pid={}",
-        env!("CARGO_PKG_VERSION"),
-        release.release_identity,
-        release.install_generation,
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        std::process::id()
-    );
-    if let Err(error) = aeris_observability::install_panic_hook(
+    report_startup(
         &logs_directory,
-        release.release_identity.clone(),
+        &release.release_identity,
         release.install_generation,
-    ) {
-        aeris_observability::diagnostic!("Aeris crash diagnostics could not start: {error}");
-    }
+    );
     let _diagnostics_uploader = aeris_platform_runtime::start_diagnostics_uploader(
         aeris_platform_runtime::DiagnosticsUploaderConfig::for_desktop(
             logs_directory,
@@ -109,4 +78,44 @@ fn main() {
     );
 
     desktop::run(parsed.command_arguments, instance_lock);
+}
+
+fn acquire_instance(
+    data_root: &aeris_platform_runtime::DataRoot,
+    readiness: bool,
+) -> Option<aeris_platform_runtime::InstanceLock> {
+    match aeris_platform_runtime::InstanceLock::acquire(data_root) {
+        Ok(lock) => Some(lock),
+        Err(aeris_platform_runtime::DataRootError::AlreadyRunning) if !readiness => {
+            if let Err(error) = aeris_platform_runtime::message_box(
+                "Aeris Terminal",
+                "Aeris is already running for this data folder",
+            ) {
+                aeris_observability::diagnostic!("Aeris already-running dialog failed: {error}");
+            }
+            None
+        }
+        Err(error) => {
+            aeris_observability::diagnostic!("Aeris instance lock failed: {error}");
+            desktop::flush_diagnostics_before_exit();
+            std::process::exit(1);
+        }
+    }
+}
+
+fn report_startup(logs_directory: &std::path::Path, identity: &str, generation: u64) {
+    aeris_observability::diagnostic!(
+        "Aeris desktop {} started: release={} install_generation={} platform={}-{} pid={}",
+        env!("CARGO_PKG_VERSION"),
+        identity,
+        generation,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        std::process::id()
+    );
+    if let Err(error) =
+        aeris_observability::install_panic_hook(logs_directory, identity.to_owned(), generation)
+    {
+        aeris_observability::diagnostic!("Aeris crash diagnostics could not start: {error}");
+    }
 }

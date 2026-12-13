@@ -939,7 +939,7 @@ mod tests {
         let mut saved = split_tab(0, 1, 2);
         saved.panes[0].size_basis_points = 7_000;
         let mut workspace = WorkspaceState {
-            workspace_tabs: vec![working.clone(), autosaved.clone()],
+            workspace_tabs: vec![working, autosaved.clone()],
             saved_layouts: vec![
                 WorkspaceSavedLayoutState {
                     layout_id: 1,

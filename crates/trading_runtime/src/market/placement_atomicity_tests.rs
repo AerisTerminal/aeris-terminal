@@ -9,7 +9,7 @@ pub(super) fn open_core(configuration: &TradingServiceConfig) -> TradingCore {
     TradingCore::open(
         &configuration.database_path,
         configuration.retention,
-        configuration.clock.clone(),
+        Arc::clone(&configuration.clock),
         configuration.execution,
         std::sync::Weak::new(),
         Arc::new(feed::MarketFeedInbox::new(
@@ -46,9 +46,7 @@ fn failed_placement_fill_commit_keeps_acceptance_fill_and_position_absent() {
     service
         .register_instrument(instrument())
         .expect("instrument");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let mut core = open_core(&configuration);
     install_live_quote(&mut core);
     let request = market_order(

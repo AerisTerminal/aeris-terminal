@@ -5,21 +5,112 @@ use crate::desktop::{
     Context, Duration, PaneNoticeEvent, StudyInstanceId, WorkspaceSurface, notification_center,
     study_editor_store,
 };
+use aeris_chart_integration::ChartStudyUpdateBadge;
 use aeris_observability::diagnostic;
+use aeris_study_sdk::toolchain::StudyDevPackStatus;
+
+struct BuiltScript {
+    manifest: aeris_study_sdk::project::StudyProjectManifest,
+    study: super::CachedUserWasmStudy,
+}
+
+enum ScriptBuildFailure {
+    Toolchain(StudyDevPackStatus),
+    Message(String),
+}
+
+enum ScriptNotice {
+    Installed(String),
+    Failed(String),
+}
+
+enum ScriptTarget {
+    Install(Box<aeris_account_runtime::CloudScriptSummary>),
+    Upgrade {
+        id: StudyInstanceId,
+        identifier: String,
+        installed: u32,
+    },
+}
+
+struct ScriptBuild {
+    script_id: String,
+    version: u32,
+    private: bool,
+    target: ScriptTarget,
+}
+
+impl ScriptBuild {
+    fn run(
+        &self,
+        client: &aeris_account_runtime::CommunityScriptsClient,
+        root: &std::path::Path,
+    ) -> Result<Box<BuiltScript>, ScriptBuildFailure> {
+        use ScriptBuildFailure::Message;
+        let status = study_editor_store::probe_study_dev_pack();
+        if !matches!(status, StudyDevPackStatus::Ready { .. }) {
+            return Err(ScriptBuildFailure::Toolchain(status));
+        }
+        let bundle = client
+            .fetch_version(&self.script_id, self.version, self.private)
+            .map_err(|error| Message(error.to_string()))?;
+        if bundle.sdk_compatibility_epoch > aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH {
+            return Err(Message(format!(
+                "`{}` v{} requires a newer Aeris Terminal release (SDK epoch {}).",
+                bundle.name, bundle.version, bundle.sdk_compatibility_epoch
+            )));
+        }
+        let store = study_editor_store::StudyProjectStore::new(root);
+        let artifact = study_editor_store::compile_study_source_to_wasm_with_store(
+            &bundle.source,
+            Some(&store),
+        )
+        .map_err(|diags| {
+            Message(match &self.target {
+                ScriptTarget::Upgrade { installed, .. } => format!(
+                    "Update v{} failed local compilation ({} diagnostic(s)); kept v{} running.",
+                    bundle.version,
+                    diags.len(),
+                    installed
+                ),
+                ScriptTarget::Install(_) => format!(
+                    "Local compilation failed for `{}` ({} diagnostic(s)).",
+                    bundle.name,
+                    diags.len()
+                ),
+            })
+        })?;
+        let target = match &self.target {
+            ScriptTarget::Upgrade { identifier, .. } => Some(identifier.as_str()),
+            ScriptTarget::Install(_) => None,
+        };
+        let project = store
+            .save_cloud_bundle(target, &bundle, Some(&artifact))
+            .map_err(Message)?;
+        Ok(Box::new(BuiltScript {
+            manifest: project.manifest,
+            study: super::CachedUserWasmStudy {
+                spec: study_editor_store::parse_study_source_spec(&bundle.source, &bundle.name),
+                compiled: artifact.compiled,
+                telemetry_sink: None,
+            },
+        }))
+    }
+}
 
 impl WorkspaceSurface {
     /// Fetches public community scripts off the GPUI thread, plus refreshes installed cloud
     /// script update badges. The user's own published scripts are listed by the Study Editor.
     pub(in crate::desktop) fn refresh_community_scripts(&mut self, cx: &mut Context<Self>) {
-        if self.community_scripts_loading {
+        if self.scripts.loading {
             return;
         }
         let client = self.lifecycle.community_scripts().clone();
         let data_root = aeris_platform_runtime::active_data_root()
             .ok()
             .map(|r| r.path().to_path_buf());
-        self.community_scripts_loading = true;
-        self.community_scripts_error = None;
+        self.scripts.loading = true;
+        self.scripts.error = None;
         cx.notify();
 
         cx.spawn(async move |surface, cx| {
@@ -50,17 +141,17 @@ impl WorkspaceSurface {
                 .await;
 
             drop(surface.update(cx, |app, app_cx| {
-                app.community_scripts_loading = false;
+                app.scripts.loading = false;
                 match outcome {
                     Ok(public) => {
-                        app.cached_community_scripts = public;
-                        app.community_scripts_error = None;
+                        app.scripts.community = public;
+                        app.scripts.error = None;
                     }
                     Err(error) => {
-                        app.community_scripts_error = Some(error.to_string());
+                        app.scripts.error = Some(error.to_string());
                     }
                 }
-                Self::refresh_user_scripts_cache(app_cx);
+                app.refresh_user_scripts_cache(app_cx);
                 app_cx.notify();
             }));
         })
@@ -72,48 +163,29 @@ impl WorkspaceSurface {
         let Some(chart) = self.chart.clone() else {
             return;
         };
-        let by_id: std::collections::HashMap<String, aeris_study_sdk::CloudStudyOrigin> = self
-            .cached_user_scripts
+        let by_id: std::collections::HashMap<_, _> = self
+            .scripts
+            .local
             .iter()
-            .filter_map(|manifest| {
-                manifest
-                    .cloud
-                    .clone()
-                    .map(|cloud| (manifest.identifier.clone(), cloud))
-            })
+            .filter_map(|manifest| Some((manifest.identifier.as_str(), manifest.cloud.as_ref()?)))
             .collect();
-        let active_studies: Vec<(StudyInstanceId, String)> = self
-            .studies
-            .active()
-            .iter()
-            .filter(|active| !active.persisted.identifier.starts_with("builtin."))
-            .map(|active| (active.study_id, active.persisted.identifier.clone()))
-            .collect();
-        if active_studies.is_empty() {
-            return;
-        }
-        let store = aeris_platform_runtime::active_data_root()
-            .ok()
-            .map(|r| study_editor_store::StudyProjectStore::new(r.path()));
         chart.update(cx, |chart, chart_cx| {
             let mut changed = false;
-            for (study_id, identifier) in active_studies {
-                let cloud = by_id.get(&identifier).cloned().or_else(|| {
-                    store
-                        .as_ref()
-                        .and_then(|s| s.load_project_manifest(&identifier))
-                        .and_then(|m| m.cloud)
-                });
-                let badge = cloud.and_then(|origin| {
+            for active in self.studies.active() {
+                let identifier = active.persisted.identifier.as_str();
+                if identifier.starts_with("builtin.") {
+                    continue;
+                }
+                let study_id = active.study_id;
+                let badge = by_id.get(identifier).and_then(|origin| {
                     let latest = origin.latest_known_version?;
                     if latest > origin.installed_version {
-                        let currently_updating = chart
-                            .study_update_badge(study_id.get())
-                            .is_some_and(|existing| existing.updating);
-                        Some(aeris_chart_integration::ChartStudyUpdateBadge {
+                        let currently_updating =
+                            self.scripts.installing.as_ref() == Some(&origin.cloud_id);
+                        Some(ChartStudyUpdateBadge {
                             installed_version: origin.installed_version,
                             latest_version: latest,
-                            publisher_name: origin.publisher_name,
+                            publisher_name: origin.publisher_name.clone(),
                             updating: currently_updating,
                         })
                     } else {
@@ -131,364 +203,249 @@ impl WorkspaceSurface {
     /// Downloads, verifies, compiles locally, and attaches a cloud/community script.
     /// If the local Rust/`wasm32-unknown-unknown` toolchain is missing, surfaces an actionable
     /// warning with a one-click installer instead of failing silently.
-    #[allow(clippy::too_many_lines)]
     pub(in crate::desktop) fn install_cloud_script(
         &mut self,
         summary: aeris_account_runtime::CloudScriptSummary,
         cx: &mut Context<Self>,
     ) {
-        if self.installing_cloud_script_id.is_some() {
-            return;
-        }
-        let Ok(root) = aeris_platform_runtime::active_data_root() else {
-            return;
+        let build = ScriptBuild {
+            script_id: summary.script_id.clone(),
+            version: summary.latest_version.max(1),
+            private: summary.visibility.eq_ignore_ascii_case("private"),
+            target: ScriptTarget::Install(Box::new(summary)),
         };
-        let root_path = root.path().to_path_buf();
-        let client = self.lifecycle.community_scripts().clone();
-        let script_id = summary.script_id.clone();
-        let script_name = summary.name.clone();
-        let version = summary.latest_version.max(1);
-        let is_private = summary.visibility.eq_ignore_ascii_case("private");
-        self.installing_cloud_script_id = Some(script_id.clone());
-        self.cloud_toolchain_prompt = None;
-        cx.notify();
-
-        cx.spawn(async move |surface, cx| {
-            let outcome = cx
-                .background_executor()
-                .spawn(async move {
-                    let toolchain = study_editor_store::probe_study_dev_pack();
-                    if !matches!(
-                        toolchain,
-                        aeris_study_sdk::toolchain::StudyDevPackStatus::Ready { .. }
-                    ) {
-                        return Ok::<_, String>(Err(toolchain));
-                    }
-                    let bundle = client
-                        .fetch_version(&script_id, version, is_private)
-                        .map_err(|error| error.to_string())?;
-                    if bundle.sdk_compatibility_epoch > aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH
-                    {
-                        return Err(format!(
-                            "`{}` v{} requires a newer Aeris Terminal release (SDK epoch {}).",
-                            bundle.name, bundle.version, bundle.sdk_compatibility_epoch
-                        ));
-                    }
-                    let store = study_editor_store::StudyProjectStore::new(&root_path);
-                    let artifact = study_editor_store::compile_study_source_to_wasm_with_store(
-                        &bundle.source,
-                        Some(&store),
-                    )
-                    .map_err(|diags| {
-                        format!(
-                            "Local compilation failed for `{}` ({} diagnostic(s)).",
-                            bundle.name,
-                            diags.len()
-                        )
-                    })?;
-                    let project = store.save_cloud_bundle(None, &bundle, Some(&artifact))?;
-                    let spec =
-                        study_editor_store::parse_study_source_spec(&bundle.source, &bundle.name);
-                    Ok(Ok((project, Box::new(spec), artifact.compiled)))
-                })
-                .await;
-
-            drop(surface.update(cx, |app, app_cx| {
-                app.installing_cloud_script_id = None;
-                match outcome {
-                    Ok(Err(toolchain_status)) => {
-                        app.cloud_toolchain_prompt = Some(CloudToolchainPrompt {
-                            script_name: script_name.clone(),
-                            status: toolchain_status,
-                            action: PendingCloudScriptAction::Install(Box::new(summary)),
-                            install_state: CloudToolchainInstallState::Ready,
-                        });
-                        Self::post_indicator_failure(
-                            "cloud_script_toolchain",
-                            "Rust toolchain required",
-                            "Install the local Rust toolchain to compile and run community scripts.",
-                            app_cx,
-                        );
-                    }
-                    Ok(Ok((project, spec, compiled))) => {
-                        Self::clear_indicator_failure("cloud_script_toolchain", app_cx);
-                        let identifier = project.manifest.identifier.clone();
-                        let revision = project.manifest.implementation_revision;
-                        let name = project.manifest.name.clone();
-                        let publisher = project
-                            .manifest
-                            .cloud
-                            .as_ref()
-                            .map_or("Community", |c| c.publisher_name.as_str())
-                            .to_string();
-                        let installed_ver = project
-                            .manifest
-                            .cloud
-                            .as_ref()
-                            .map_or(version, |c| c.installed_version);
-                        drop(app.attach_compiled_wasm_study_to_chart(
-                            &identifier,
-                            revision,
-                            &spec,
-                            compiled,
-                            None,
-                            app_cx,
-                        ));
-                        Self::refresh_user_scripts_cache(app_cx);
-                        app_cx.emit(PaneNoticeEvent::Post(notification_center::UserNotice {
-                            key: notification_center::NoticeKey {
-                                scope: app_cx.entity_id().as_u64(),
-                                kind: "cloud_script_install",
-                            },
-                            severity: notification_center::NoticeSeverity::Info,
-                            tone: notification_center::NoticeTone::Positive,
-                            source: notification_center::NoticeSource::Pane(
-                                app_cx.entity_id().as_u64(),
-                            ),
-                            title: "Community indicator added",
-                            detail: format!(
-                                "{name} v{installed_ver} (by {publisher}) compiled locally."
-                            ),
-                            action: None,
-                            lifetime: notification_center::NoticeLifetime::Timed(
-                                Duration::from_secs(4),
-                            ),
-                        }));
-                    }
-                    Err(err) => {
-                        app_cx.emit(PaneNoticeEvent::Post(notification_center::UserNotice {
-                            key: notification_center::NoticeKey {
-                                scope: app_cx.entity_id().as_u64(),
-                                kind: "cloud_script_install",
-                            },
-                            severity: notification_center::NoticeSeverity::Error,
-                            tone: notification_center::NoticeTone::Loss,
-                            source: notification_center::NoticeSource::Pane(
-                                app_cx.entity_id().as_u64(),
-                            ),
-                            title: "Community script failed",
-                            detail: err,
-                            action: None,
-                            lifetime: notification_center::NoticeLifetime::Timed(
-                                Duration::from_secs(6),
-                            ),
-                        }));
-                    }
-                }
-                app_cx.notify();
-            }));
-        })
-        .detach();
+        self.start_script_build(build, cx);
     }
 
     /// Safely upgrades an active cloud-backed study on this chart when the user clicks the green
     /// update button in the indicator legend. If download or compilation fails, the previous
     /// version stays running untouched on the chart.
-    #[allow(clippy::too_many_lines)]
     pub(in crate::desktop) fn upgrade_cloud_study(
         &mut self,
         study_id: StudyInstanceId,
         cx: &mut Context<Self>,
     ) {
-        let Some(active) = self.studies.active_study(study_id).cloned() else {
+        let Some(active) = self.studies.active_study(study_id) else {
             return;
         };
-        let identifier = active.persisted.identifier.clone();
-        let Ok(root) = aeris_platform_runtime::active_data_root() else {
-            return;
-        };
-        let root_path = root.path().to_path_buf();
-        let manifest = self
-            .cached_user_scripts
+        let identifier = &active.persisted.identifier;
+        let Some(cloud) = self
+            .scripts
+            .local
             .iter()
-            .find(|m| m.identifier == identifier)
-            .cloned()
-            .or_else(|| {
-                study_editor_store::StudyProjectStore::new(&root_path)
-                    .load_project_manifest(&identifier)
-            });
-        let Some(cloud) = manifest.as_ref().and_then(|m| m.cloud.clone()) else {
-            return;
-        };
-        let Some(target_version) = cloud
-            .latest_known_version
-            .filter(|&v| v > cloud.installed_version)
+            .find(|manifest| &manifest.identifier == identifier)
+            .and_then(|manifest| manifest.cloud.as_ref())
         else {
             return;
         };
-        let script_name = manifest
-            .as_ref()
-            .map_or_else(|| identifier.clone(), |m| m.name.clone());
-        let is_private = cloud.visibility == aeris_study_sdk::CloudStudyVisibility::Private;
-        let cloud_id = cloud.cloud_id.clone();
-        let publisher_name = cloud.publisher_name.clone();
-        let installed_version = cloud.installed_version;
+        let Some(version) = cloud
+            .latest_known_version
+            .filter(|version| *version > cloud.installed_version)
+        else {
+            return;
+        };
+        let build = ScriptBuild {
+            script_id: cloud.cloud_id.clone(),
+            version,
+            private: cloud.visibility == aeris_study_sdk::CloudStudyVisibility::Private,
+            target: ScriptTarget::Upgrade {
+                id: study_id,
+                identifier: identifier.clone(),
+                installed: cloud.installed_version,
+            },
+        };
+        self.start_script_build(build, cx);
+    }
 
-        if let Some(chart) = &self.chart {
-            chart.update(cx, |chart, chart_cx| {
-                chart.set_study_update_badge(
-                    study_id.get(),
-                    Some(aeris_chart_integration::ChartStudyUpdateBadge {
-                        installed_version,
-                        latest_version: target_version,
-                        publisher_name: publisher_name.clone(),
-                        updating: true,
-                    }),
+    fn start_script_build(&mut self, build: ScriptBuild, cx: &mut Context<Self>) {
+        if let Some(current) = &self.scripts.installing {
+            if *current != build.script_id {
+                Self::script_notice(
+                    matches!(build.target, ScriptTarget::Upgrade { .. }),
+                    ScriptNotice::Failed("Wait for the current script build to finish.".into()),
+                    cx,
                 );
-                chart_cx.notify();
-            });
+            }
+            return;
         }
-
+        let Ok(root) = aeris_platform_runtime::active_data_root() else {
+            return;
+        };
         let client = self.lifecycle.community_scripts().clone();
+        self.scripts.installing = Some(build.script_id.clone());
+        if matches!(build.target, ScriptTarget::Install(_)) {
+            self.scripts.toolchain_prompt = None;
+        }
+        self.sync_cloud_study_update_badges(cx);
+        cx.notify();
         cx.spawn(async move |surface, cx| {
-            let outcome = cx
+            let (build, result) = cx
                 .background_executor()
                 .spawn(async move {
-                    let toolchain = study_editor_store::probe_study_dev_pack();
-                    if !matches!(
-                        toolchain,
-                        aeris_study_sdk::toolchain::StudyDevPackStatus::Ready { .. }
-                    ) {
-                        return Ok::<_, String>(Err(toolchain));
-                    }
-                    let bundle = client
-                        .fetch_version(&cloud_id, target_version, is_private)
-                        .map_err(|error| error.to_string())?;
-                    if bundle.sdk_compatibility_epoch > aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH
-                    {
-                        return Err(format!(
-                            "`{}` v{} requires a newer Aeris Terminal release.",
-                            bundle.name, bundle.version
-                        ));
-                    }
-                    let store = study_editor_store::StudyProjectStore::new(&root_path);
-                    let artifact = study_editor_store::compile_study_source_to_wasm_with_store(
-                        &bundle.source,
-                        Some(&store),
-                    )
-                    .map_err(|diags| {
-                        format!(
-                            "Update v{} failed local compilation ({} diagnostic(s)); kept v{} running.",
-                            bundle.version,
-                            diags.len(),
-                            installed_version
-                        )
-                    })?;
-                    let project =
-                        store.save_cloud_bundle(Some(&identifier), &bundle, Some(&artifact))?;
-                    let spec =
-                        study_editor_store::parse_study_source_spec(&bundle.source, &bundle.name);
-                    Ok(Ok((project, Box::new(spec), artifact.compiled)))
+                    let result = build.run(&client, root.path());
+                    (build, result)
                 })
                 .await;
-
-            drop(surface.update(cx, |app, app_cx| {
-                match outcome {
-                    Ok(Err(toolchain_status)) => {
-                        if let Some(chart) = &app.chart {
-                            chart.update(app_cx, |chart, chart_cx| {
-                                chart.set_study_update_badge(
-                                    study_id.get(),
-                                    Some(aeris_chart_integration::ChartStudyUpdateBadge {
-                                        installed_version,
-                                        latest_version: target_version,
-                                        publisher_name: publisher_name.clone(),
-                                        updating: false,
-                                    }),
-                                );
-                                chart_cx.notify();
-                            });
-                        }
-                        app.cloud_toolchain_prompt = Some(CloudToolchainPrompt {
-                            script_name: script_name.clone(),
-                            status: toolchain_status,
-                            action: PendingCloudScriptAction::Upgrade(study_id),
-                            install_state: CloudToolchainInstallState::Ready,
-                        });
-                        Self::post_indicator_failure(
-                            "cloud_script_toolchain",
-                            "Rust toolchain required",
-                            "Install the local Rust toolchain to compile this script update.",
-                            app_cx,
-                        );
-                    }
-                    Ok(Ok((project, spec, compiled))) => {
-                        let id = project.manifest.identifier.clone();
-                        let rev = project.manifest.implementation_revision;
-                        let name = project.manifest.name.clone();
-                        drop(app.attach_compiled_wasm_study_to_chart(
-                            &id,
-                            rev,
-                            &spec,
-                            compiled,
-                            None,
-                            app_cx,
-                        ));
-                        if let Some(chart) = &app.chart {
-                            chart.update(app_cx, |chart, chart_cx| {
-                                chart.set_study_update_badge(study_id.get(), None);
-                                chart_cx.notify();
-                            });
-                        }
-                        Self::refresh_user_scripts_cache(app_cx);
-                        app_cx.emit(PaneNoticeEvent::Post(notification_center::UserNotice {
-                            key: notification_center::NoticeKey {
-                                scope: app_cx.entity_id().as_u64(),
-                                kind: "cloud_script_upgrade",
-                            },
-                            severity: notification_center::NoticeSeverity::Info,
-                            tone: notification_center::NoticeTone::Positive,
-                            source: notification_center::NoticeSource::Pane(
-                                app_cx.entity_id().as_u64(),
-                            ),
-                            title: "Indicator updated",
-                            detail: format!(
-                                "Updated {name} to v{target_version} (by {publisher_name})."
-                            ),
-                            action: None,
-                            lifetime: notification_center::NoticeLifetime::Timed(
-                                Duration::from_secs(4),
-                            ),
-                        }));
-                    }
-                    Err(err) => {
-                        if let Some(chart) = &app.chart {
-                            chart.update(app_cx, |chart, chart_cx| {
-                                chart.set_study_update_badge(
-                                    study_id.get(),
-                                    Some(aeris_chart_integration::ChartStudyUpdateBadge {
-                                        installed_version,
-                                        latest_version: target_version,
-                                        publisher_name,
-                                        updating: false,
-                                    }),
-                                );
-                                chart_cx.notify();
-                            });
-                        }
-                        app_cx.emit(PaneNoticeEvent::Post(notification_center::UserNotice {
-                            key: notification_center::NoticeKey {
-                                scope: app_cx.entity_id().as_u64(),
-                                kind: "cloud_script_upgrade",
-                            },
-                            severity: notification_center::NoticeSeverity::Error,
-                            tone: notification_center::NoticeTone::Loss,
-                            source: notification_center::NoticeSource::Pane(
-                                app_cx.entity_id().as_u64(),
-                            ),
-                            title: "Indicator update failed",
-                            detail: err,
-                            action: None,
-                            lifetime: notification_center::NoticeLifetime::Timed(
-                                Duration::from_secs(6),
-                            ),
-                        }));
-                    }
-                }
-                app_cx.notify();
+            drop(surface.update(cx, |app, cx| {
+                app.scripts.installing = None;
+                app.finish_script_build(build, result, cx);
+                cx.notify();
             }));
         })
         .detach();
+    }
+
+    fn finish_script_build(
+        &mut self,
+        build: ScriptBuild,
+        result: Result<Box<BuiltScript>, ScriptBuildFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(output) = &result
+            && let Some(existing) = self
+                .scripts
+                .local
+                .iter_mut()
+                .find(|m| m.identifier == output.manifest.identifier)
+        {
+            existing.clone_from(&output.manifest);
+        }
+        self.sync_cloud_study_update_badges(cx);
+        let upgrade = matches!(build.target, ScriptTarget::Upgrade { .. });
+        let (script_name, action) = match build.target {
+            ScriptTarget::Install(summary) => (
+                summary.name.clone(),
+                PendingCloudScriptAction::Install(summary),
+            ),
+            ScriptTarget::Upgrade { id, identifier, .. } => {
+                if self
+                    .studies
+                    .active_study(id)
+                    .is_none_or(|active| active.persisted.identifier != identifier)
+                {
+                    if result.is_ok() {
+                        self.refresh_user_scripts_cache(cx);
+                    }
+                    return;
+                }
+
+                let name = self
+                    .scripts
+                    .local
+                    .iter()
+                    .find(|m| m.identifier == identifier)
+                    .map_or(identifier, |m| m.name.clone());
+                (name, PendingCloudScriptAction::Upgrade(id))
+            }
+        };
+        match result {
+            Err(ScriptBuildFailure::Toolchain(status)) => {
+                self.scripts.toolchain_prompt = Some(CloudToolchainPrompt {
+                    script_name,
+                    status,
+                    action,
+                    install_state: CloudToolchainInstallState::Ready,
+                });
+                Self::post_indicator_failure(
+                    "cloud_script_toolchain",
+                    "Rust toolchain required",
+                    if upgrade {
+                        "Install the local Rust toolchain to compile this script update."
+                    } else {
+                        "Install the local Rust toolchain to compile and run community scripts."
+                    },
+                    cx,
+                );
+            }
+            Err(ScriptBuildFailure::Message(error)) => {
+                Self::script_notice(upgrade, ScriptNotice::Failed(error), cx);
+            }
+            Ok(output) => self.attach_cloud_script(*output, build.version, upgrade, cx),
+        }
+    }
+
+    fn attach_cloud_script(
+        &mut self,
+        built: BuiltScript,
+        version: u32,
+        upgrade: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let BuiltScript { manifest, study } = built;
+        Self::clear_indicator_failure("cloud_script_toolchain", cx);
+        let result = self.try_attach_compiled_wasm_study_to_chart(
+            &manifest.identifier,
+            manifest.implementation_revision,
+            study,
+            cx,
+        );
+        self.refresh_user_scripts_cache(cx);
+        Self::script_notice(
+            upgrade,
+            result.map_or_else(ScriptNotice::Failed, |_| {
+                let publisher = manifest
+                    .cloud
+                    .as_ref()
+                    .map_or("Community", |c| c.publisher_name.as_str());
+                let installed = manifest
+                    .cloud
+                    .as_ref()
+                    .map_or(version, |c| c.installed_version);
+                let name = manifest.name;
+                ScriptNotice::Installed(if upgrade {
+                    format!("Updated {name} to v{installed} (by {publisher}).")
+                } else {
+                    format!("{name} v{installed} (by {publisher}) compiled locally.")
+                })
+            }),
+            cx,
+        );
+    }
+
+    fn script_notice(upgrade: bool, result: ScriptNotice, cx: &mut Context<Self>) {
+        use notification_center::{NoticeSeverity, NoticeTone};
+        let (severity, tone, title, detail, seconds) = match result {
+            ScriptNotice::Installed(detail) => (
+                NoticeSeverity::Info,
+                NoticeTone::Positive,
+                if upgrade {
+                    "Indicator updated"
+                } else {
+                    "Community indicator added"
+                },
+                detail,
+                4,
+            ),
+            ScriptNotice::Failed(detail) => (
+                NoticeSeverity::Error,
+                NoticeTone::Loss,
+                if upgrade {
+                    "Indicator update failed"
+                } else {
+                    "Community script failed"
+                },
+                detail,
+                6,
+            ),
+        };
+        let scope = cx.entity_id().as_u64();
+        cx.emit(PaneNoticeEvent::Post(notification_center::UserNotice {
+            key: notification_center::NoticeKey {
+                scope,
+                kind: if upgrade {
+                    "cloud_script_upgrade"
+                } else {
+                    "cloud_script_install"
+                },
+            },
+            severity,
+            tone,
+            title,
+            detail,
+            source: notification_center::NoticeSource::Pane(scope),
+            action: None,
+            lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(seconds)),
+        }));
     }
 
     /// Runs the one-click minimal Rust / `wasm32-unknown-unknown` installer from the cloud script
@@ -497,7 +454,7 @@ impl WorkspaceSurface {
         &mut self,
         cx: &mut Context<Self>,
     ) {
-        let Some(prompt) = self.cloud_toolchain_prompt.as_mut() else {
+        let Some(prompt) = self.scripts.toolchain_prompt.as_mut() else {
             return;
         };
         if matches!(prompt.install_state, CloudToolchainInstallState::Installing) {
@@ -526,7 +483,7 @@ impl WorkspaceSurface {
             drop(surface.update(cx, |app, app_cx| {
                 match result {
                     Ok(aeris_study_sdk::toolchain::StudyDevPackStatus::Ready { .. }) => {
-                        app.cloud_toolchain_prompt = None;
+                        app.scripts.toolchain_prompt = None;
                         Self::clear_indicator_failure("cloud_script_toolchain", app_cx);
                         match action {
                             PendingCloudScriptAction::Install(summary) => {
@@ -538,7 +495,7 @@ impl WorkspaceSurface {
                         }
                     }
                     Ok(status) => {
-                        if let Some(prompt) = app.cloud_toolchain_prompt.as_mut() {
+                        if let Some(prompt) = app.scripts.toolchain_prompt.as_mut() {
                             prompt.status = status;
                             prompt.install_state = CloudToolchainInstallState::Failed(
                                 "Rust installed, but `wasm32-unknown-unknown` was not detected yet. Try again."
@@ -547,7 +504,7 @@ impl WorkspaceSurface {
                         }
                     }
                     Err(err) => {
-                        if let Some(prompt) = app.cloud_toolchain_prompt.as_mut() {
+                        if let Some(prompt) = app.scripts.toolchain_prompt.as_mut() {
                             prompt.install_state = CloudToolchainInstallState::Failed(err);
                         }
                     }
@@ -559,7 +516,7 @@ impl WorkspaceSurface {
     }
 
     pub(in crate::desktop) fn dismiss_cloud_toolchain_prompt(&mut self, cx: &mut Context<Self>) {
-        if self.cloud_toolchain_prompt.take().is_some() {
+        if self.scripts.toolchain_prompt.take().is_some() {
             cx.notify();
         }
     }

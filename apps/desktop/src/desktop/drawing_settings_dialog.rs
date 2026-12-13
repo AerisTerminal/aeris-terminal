@@ -202,6 +202,18 @@ enum Row<'a> {
     Property(&'a ChartDrawingProperty),
 }
 
+fn grouped_line<'a>(
+    name: &str,
+    find: impl Fn(&str) -> Option<&'a ChartDrawingProperty>,
+) -> Option<(&'a ChartDrawingProperty, Vec<&'a ChartDrawingProperty>)> {
+    let (flag, parts) = TOGGLED_LINES
+        .iter()
+        .find(|(flag, parts)| name == *flag || parts.contains(&name))?;
+    let flag = find(flag)?;
+    let parts: Vec<_> = parts.iter().filter_map(|part| find(part)).collect();
+    (!parts.is_empty()).then_some((flag, parts))
+}
+
 /// The rows of one tab: the tab's properties in schema order, with related ones merged.
 fn dialog_rows(properties: &[ChartDrawingProperty], tab: Group) -> Vec<Row<'_>> {
     let properties: Vec<&ChartDrawingProperty> = properties
@@ -232,16 +244,10 @@ fn dialog_rows(properties: &[ChartDrawingProperty], tab: Group) -> Vec<Row<'_>> 
             .iter()
             .find(|(flag, color)| name == *flag || name == *color)
             .and_then(|&(flag, color)| Some((find(flag)?, find(color)?)));
-        let toggled_line = TOGGLED_LINES
-            .iter()
-            .find(|(flag, parts)| name == *flag || parts.contains(&name))
-            .and_then(|(flag, parts)| {
-                let parts = members(parts);
-                (!parts.is_empty()).then_some((find(flag)?, parts))
-            });
+        let line = LINE_PARTS.contains(&name).then(|| members(&LINE_PARTS));
         let (row, taken): (Row<'_>, Vec<&str>) =
-            if LINE_PARTS.contains(&name) && members(&LINE_PARTS).len() > 1 {
-                (Row::Line(members(&LINE_PARTS)), LINE_PARTS.to_vec())
+            if let Some(parts) = line.filter(|parts| parts.len() > 1) {
+                (Row::Line(parts), LINE_PARTS.to_vec())
             } else if FONT_PARTS.contains(&name) {
                 (Row::Font(members(&FONT_PARTS)), FONT_PARTS.to_vec())
             } else if matches!(name, "extend_left" | "extend_right")
@@ -259,7 +265,7 @@ fn dialog_rows(properties: &[ChartDrawingProperty], tab: Group) -> Vec<Row<'_>> 
                     Row::ToggledColor(flag, color),
                     vec![flag.name.as_str(), color.name.as_str()],
                 )
-            } else if let Some((flag, parts)) = toggled_line {
+            } else if let Some((flag, parts)) = grouped_line(name, find) {
                 let taken = std::iter::once(flag.name.as_str())
                     .chain(parts.iter().map(|part| part.name.as_str()))
                     .collect();
@@ -421,6 +427,14 @@ fn end_drawing_settings_session(dialog: &DrawingSettingsDialogState, keep: bool,
     });
 }
 
+fn initial_tab(settings: &ChartDrawingSettings) -> Group {
+    DIALOG_GROUPS
+        .iter()
+        .map(|&(group, _)| group)
+        .find(|&group| group_has_content(settings, group))
+        .unwrap_or(Group::Visibility)
+}
+
 impl DrawingSettingsDialogState {
     fn new(
         chart: Entity<AerisChartView>,
@@ -473,11 +487,7 @@ impl DrawingSettingsDialogState {
         }
         let anchors = anchor_inputs(&chart, settings, &mut subscriptions, window, cx);
         let intervals = interval_inputs(settings, &mut subscriptions, window, cx);
-        let tab = DIALOG_GROUPS
-            .iter()
-            .map(|&(group, _)| group)
-            .find(|&group| group_has_content(settings, group))
-            .unwrap_or(Group::Visibility);
+        let tab = initial_tab(settings);
         Self {
             chart,
             drawing: settings.id,
@@ -669,7 +679,7 @@ impl WorkspaceSurface {
         {
             end_drawing_settings_session(&dialog, keep, cx);
             if keep {
-                self.pending_drawing_tool_default = dialog
+                self.requests.drawing_tool_default = dialog
                     .chart
                     .read(cx)
                     .drawing_style_options_json(dialog.drawing);
@@ -1294,13 +1304,21 @@ fn single_option(name: &str, value: Value) -> Value {
     Value::Object(patch)
 }
 
+struct SelectTrigger<'a> {
+    id: (&'static str, usize),
+    menu: &'a str,
+    width: f32,
+    label: &'a str,
+}
 /// A dropdown: an outline trigger showing the current choice and, while open, its menu.
 fn select_control(
     ui: DialogUi<'_>,
-    id: (&'static str, usize),
-    menu: &str,
-    width: f32,
-    label: &str,
+    SelectTrigger {
+        id,
+        menu,
+        width,
+        label,
+    }: SelectTrigger<'_>,
     shown: AnyElement,
     options: Vec<SelectOption>,
 ) -> Div {
@@ -1387,10 +1405,12 @@ fn enum_select(ui: DialogUi<'_>, property: &ChartDrawingProperty, width: f32) ->
         .collect();
     select_control(
         ui,
-        ("drawing_setting_enum", ui.slot(property)),
-        &property.name,
-        width,
-        &property.label,
+        SelectTrigger {
+            id: ("drawing_setting_enum", ui.slot(property)),
+            menu: &property.name,
+            width,
+            label: &property.label,
+        },
         shown,
         options,
     )
@@ -1436,10 +1456,12 @@ fn number_select(
     };
     select_control(
         ui,
-        ("drawing_setting_number", ui.slot(property)),
-        &property.name,
-        width,
-        &property.label,
+        SelectTrigger {
+            id: ("drawing_setting_number", ui.slot(property)),
+            menu: &property.name,
+            width,
+            label: &property.label,
+        },
         select_text(shown, theme),
         options,
     )
@@ -1576,10 +1598,12 @@ fn extend_select(ui: DialogUi<'_>) -> Div {
         .collect();
     select_control(
         ui,
-        ("drawing_setting_extend", 0),
-        EXTEND_MENU,
-        SELECT_WIDTH,
-        tr!(drawing::EXTEND),
+        SelectTrigger {
+            id: ("drawing_setting_extend", 0),
+            menu: EXTEND_MENU,
+            width: SELECT_WIDTH,
+            label: tr!(drawing::EXTEND),
+        },
         select_text(current, ui.theme),
         options,
     )
@@ -1689,68 +1713,78 @@ fn stroke_control(ui: DialogUi<'_>, part: &ChartDrawingProperty) -> AnyElement {
     }
 }
 
+fn level_cell(
+    ui: DialogUi<'_>,
+    name: &str,
+    slot: usize,
+    input: Option<&Entity<InputState>>,
+    index: usize,
+    level: &ChartDrawingLevel,
+) -> Div {
+    let theme = ui.theme;
+    let row_id = slot
+        .saturating_mul(MAX_DRAWING_LEVELS + 1)
+        .saturating_add(index);
+    let toggle = ui.surface.clone();
+    let remove = ui.surface.clone();
+    let toggle_name = name.to_owned();
+    let remove_name = name.to_owned();
+    div()
+        .w_1_2()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .py_0p5()
+        .child(
+            CheckboxRow::new(("drawing_level_visible", row_id), "", level.visible, theme)
+                .on_change(move |checked, _, _, cx| {
+                    toggle.update(cx, |surface, surface_cx| {
+                        surface.set_drawing_level_visible(&toggle_name, index, checked, surface_cx);
+                    });
+                }),
+        )
+        .children(input.map(|input| input_control(input, LEVEL_FIELD_WIDTH, theme)))
+        .child(color_control(
+            ui,
+            ("drawing_level_color", row_id),
+            tr!(drawing::LEVEL_COLOR, number = index + 1).into(),
+            DrawingColorTarget::Level {
+                property: name.to_owned(),
+                index,
+            },
+            aeris_chart_integration::drawing_color_hex(&level.color),
+        ))
+        .child(
+            Button::new(("drawing_level_remove", row_id), theme)
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
+                .icon(Icon::new(HugeIcon::Trash.path()))
+                .aria_label(tr!(drawing::REMOVE_LEVEL))
+                .danger_on_hover()
+                .on_press(move |_, window, cx| {
+                    remove.update(cx, |surface, surface_cx| {
+                        surface.remove_drawing_level(&remove_name, index, window, surface_cx);
+                    });
+                }),
+        )
+}
+
 /// Fib-style levels: a two-column grid of a checkbox, the value and the color per level.
 fn levels_editor(ui: DialogUi<'_>, property: &ChartDrawingProperty) -> AnyElement {
     let theme = ui.theme;
     let slot = ui.slot(property);
-    let name = property.name.clone();
-    let levels = ui.settings.levels(&name);
-    let inputs = ui.dialog.levels.get(&name);
+    let name = &property.name;
+    let levels = ui.settings.levels(name);
+    let inputs = ui.dialog.levels.get(name);
     let cells = levels.iter().enumerate().map(|(index, level)| {
-        let row_id = slot
-            .saturating_mul(MAX_DRAWING_LEVELS + 1)
-            .saturating_add(index);
-        let toggle = ui.surface.clone();
-        let remove = ui.surface.clone();
-        let toggle_name = name.clone();
-        let remove_name = name.clone();
-        div()
-            .w_1_2()
-            .flex()
-            .items_center()
-            .gap_1p5()
-            .py_0p5()
-            .child(
-                CheckboxRow::new(("drawing_level_visible", row_id), "", level.visible, theme)
-                    .on_change(move |checked, _, _, cx| {
-                        toggle.update(cx, |surface, surface_cx| {
-                            surface.set_drawing_level_visible(
-                                &toggle_name,
-                                index,
-                                checked,
-                                surface_cx,
-                            );
-                        });
-                    }),
-            )
-            .children(
-                inputs
-                    .and_then(|inputs| inputs.get(index))
-                    .map(|input| input_control(input, LEVEL_FIELD_WIDTH, theme)),
-            )
-            .child(color_control(
-                ui,
-                ("drawing_level_color", row_id),
-                tr!(drawing::LEVEL_COLOR, number = index + 1).into(),
-                DrawingColorTarget::Level {
-                    property: name.clone(),
-                    index,
-                },
-                aeris_chart_integration::drawing_color_hex(&level.color),
-            ))
-            .child(
-                Button::new(("drawing_level_remove", row_id), theme)
-                    .variant(ButtonVariant::Ghost)
-                    .button_size(ButtonSize::Sm)
-                    .icon(Icon::new(HugeIcon::Trash.path()))
-                    .aria_label(tr!(drawing::REMOVE_LEVEL))
-                    .danger_on_hover()
-                    .on_press(move |_, window, cx| {
-                        remove.update(cx, |surface, surface_cx| {
-                            surface.remove_drawing_level(&remove_name, index, window, surface_cx);
-                        });
-                    }),
-            )
+        level_cell(
+            ui,
+            name,
+            slot,
+            inputs.and_then(|rows| rows.get(index)),
+            index,
+            level,
+        )
     });
     let add = ui.surface.clone();
     let add_name = name.clone();
@@ -2103,9 +2137,8 @@ mod tests {
         assert_eq!(normalize_chart_drawing_text("plain"), "plain");
     }
 
-    #[test]
-    fn related_properties_share_one_row_in_schema_order() {
-        let properties = vec![
+    fn grouped_properties() -> Vec<ChartDrawingProperty> {
+        vec![
             named("color", Group::Style, Type::Color, None, None),
             named("width", Group::Style, Type::Number, Some(1.0), Some(4.0)),
             named("style", Group::Style, Type::Enum, None, None),
@@ -2147,7 +2180,12 @@ mod tests {
             named("text_v_align", Group::Text, Type::Enum, None, None),
             named("text_h_align", Group::Text, Type::Enum, None, None),
             named("name", Group::General, Type::String, None, None),
-        ];
+        ]
+    }
+
+    #[test]
+    fn related_properties_share_one_row_in_schema_order() {
+        let properties = grouped_properties();
         let names = |rows: Vec<Row<'_>>| -> Vec<String> {
             rows.iter()
                 .map(|row| match row {

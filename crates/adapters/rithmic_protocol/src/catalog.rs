@@ -317,7 +317,6 @@ mod tests {
 
     #[test]
     fn decodes_search_results_completion_and_reference_data() {
-        let codec = RithmicProtocolCodec;
         let result = rti::ResponseSearchSymbols {
             template_id: 110,
             user_msg: Vec::new(),
@@ -332,7 +331,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&result).expect("result decodes"),
+            RithmicProtocolCodec::decode_catalog(&result).expect("result decodes"),
             DecodedCatalogMessage::SearchResult(SymbolSearchResult { symbol, .. })
                 if symbol == "ESM7"
         ));
@@ -344,7 +343,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_catalog(&complete).expect("completion decodes"),
+            RithmicProtocolCodec::decode_catalog(&complete).expect("completion decodes"),
             DecodedCatalogMessage::SearchComplete { accepted: true }
         );
 
@@ -361,7 +360,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&reference).expect("reference decodes"),
+            RithmicProtocolCodec::decode_catalog(&reference).expect("reference decodes"),
             DecodedCatalogMessage::InstrumentReference(Some(InstrumentReference {
                 price_precision: Some(2),
                 ..
@@ -371,7 +370,6 @@ mod tests {
 
     #[test]
     fn empty_optional_catalog_fields_decode_as_absent() {
-        let codec = RithmicProtocolCodec;
         let result = rti::ResponseSearchSymbols {
             template_id: 110,
             rq_handler_rp_code: vec!["0".to_string()],
@@ -385,7 +383,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_catalog(&result).expect("result decodes"),
+            RithmicProtocolCodec::decode_catalog(&result).expect("result decodes"),
             DecodedCatalogMessage::SearchResult(SymbolSearchResult {
                 symbol: "MNQZ5".to_string(),
                 exchange: "CME".to_string(),
@@ -407,7 +405,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&reference).expect("reference decodes"),
+            RithmicProtocolCodec::decode_catalog(&reference).expect("reference decodes"),
             DecodedCatalogMessage::InstrumentReference(Some(InstrumentReference {
                 exchange_symbol: None,
                 currency: None,
@@ -424,14 +422,13 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&empty_symbol),
+            RithmicProtocolCodec::decode_catalog(&empty_symbol),
             Err(ProtocolError::EmptyField("search.symbol"))
         ));
     }
 
     #[test]
     fn decodes_product_codes_and_their_completion() {
-        let codec = RithmicProtocolCodec;
         let product = rti::ResponseProductCodes {
             template_id: 112,
             rq_handler_rp_code: vec!["0".to_string()],
@@ -445,7 +442,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_catalog(&product).expect("product decodes"),
+            RithmicProtocolCodec::decode_catalog(&product).expect("product decodes"),
             DecodedCatalogMessage::ProductCode(ProductCodeResult {
                 product_code: "NQ".to_string(),
                 exchange: "CME".to_string(),
@@ -463,9 +460,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec
-                .decode_catalog(&unnamed)
-                .expect("unnamed product decodes"),
+            RithmicProtocolCodec::decode_catalog(&unnamed).expect("unnamed product decodes"),
             DecodedCatalogMessage::ProductCode(ProductCodeResult { name: None, .. })
         ));
 
@@ -476,7 +471,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_catalog(&complete).expect("completion decodes"),
+            RithmicProtocolCodec::decode_catalog(&complete).expect("completion decodes"),
             DecodedCatalogMessage::ProductCodesComplete { accepted: true }
         );
 
@@ -487,14 +482,13 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_catalog(&rejected).expect("rejection decodes"),
+            RithmicProtocolCodec::decode_catalog(&rejected).expect("rejection decodes"),
             DecodedCatalogMessage::ProductCodesComplete { accepted: false }
         );
     }
 
     #[test]
     fn product_codes_require_code_exchange_and_one_response_code_lane() {
-        let codec = RithmicProtocolCodec;
         let missing_exchange = rti::ResponseProductCodes {
             template_id: 112,
             rq_handler_rp_code: vec!["0".to_string()],
@@ -503,7 +497,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&missing_exchange),
+            RithmicProtocolCodec::decode_catalog(&missing_exchange),
             Err(ProtocolError::MissingField("product.exchange"))
         ));
 
@@ -516,7 +510,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&empty_code),
+            RithmicProtocolCodec::decode_catalog(&empty_code),
             Err(ProtocolError::EmptyField("product.product_code"))
         ));
 
@@ -528,14 +522,13 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&mixed),
+            RithmicProtocolCodec::decode_catalog(&mixed),
             Err(ProtocolError::ResponseCodeShape)
         ));
     }
 
     #[test]
     fn mixed_search_codes_and_nonfinite_metadata_fail_closed() {
-        let codec = RithmicProtocolCodec;
         let mixed = rti::ResponseSearchSymbols {
             template_id: 110,
             rq_handler_rp_code: vec!["0".to_string()],
@@ -544,7 +537,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&mixed),
+            RithmicProtocolCodec::decode_catalog(&mixed),
             Err(ProtocolError::ResponseCodeShape)
         ));
 
@@ -555,7 +548,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&malformed_rejection),
+            RithmicProtocolCodec::decode_catalog(&malformed_rejection),
             Err(ProtocolError::ResponseCodeShape)
         ));
 
@@ -569,7 +562,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_catalog(&invalid),
+            RithmicProtocolCodec::decode_catalog(&invalid),
             Err(ProtocolError::InvalidNumber("reference.min_qprice_change"))
         ));
     }

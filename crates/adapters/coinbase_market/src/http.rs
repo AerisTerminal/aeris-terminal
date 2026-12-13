@@ -49,23 +49,45 @@ pub struct CoinbaseHttpClient {
     http: CancellableHttpClient,
 }
 
+/// Bounded time range and clock used to separate forming candles.
+pub(crate) struct CandleRequest {
+    pub period: BarPeriod,
+    pub start_secs: i64,
+    pub end_secs: i64,
+    pub limit: usize,
+    pub now_millis: i64,
+}
+
+/// One trade backfill bound to its subscription and sequence cursor.
+pub struct TradeBackfill<'a> {
+    pub product_id: &'a str,
+    pub instrument_id: &'a str,
+    pub entitlement_id: &'a str,
+    pub session_generation: u64,
+    pub next_sequence: &'a mut u64,
+    pub received_unix_nanos: i64,
+    pub limit: usize,
+}
+
 impl CoinbaseHttpClient {
     /// Fetches a bounded page of historical candles from `/market/products/{id}/candles`.
     ///
     /// # Errors
     /// Returns an error on cancellation, unsupported interval, transport failure, or malformed JSON.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fetch_candles(
+    pub(crate) fn fetch_candles(
         &mut self,
         product_id: &str,
-        period: BarPeriod,
-        start_secs: i64,
-        end_secs: i64,
-        limit: usize,
-        now_millis: i64,
+        request: &CandleRequest,
         config: CoinbaseHttpConfig,
         stop: &Arc<AtomicBool>,
     ) -> CryptoResult<CoinbaseCandlePage> {
+        let CandleRequest {
+            period,
+            start_secs,
+            end_secs,
+            limit,
+            now_millis,
+        } = *request;
         if stop.load(Ordering::Acquire) {
             return Err(CryptoError::History(
                 "coinbase history request was cancelled".to_string(),
@@ -85,19 +107,21 @@ impl CoinbaseHttpClient {
     ///
     /// # Errors
     /// Returns an error on cancellation, transport failure, or malformed JSON.
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch_recent_trades(
         &mut self,
-        product_id: &str,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        next_sequence: &mut u64,
-        received_unix_nanos: i64,
-        limit: usize,
+        request: TradeBackfill<'_>,
         config: CoinbaseHttpConfig,
         stop: &Arc<AtomicBool>,
     ) -> CryptoResult<Vec<(String, MarketTrade)>> {
+        let TradeBackfill {
+            product_id,
+            instrument_id,
+            entitlement_id,
+            session_generation,
+            next_sequence,
+            received_unix_nanos,
+            limit,
+        } = request;
         if stop.load(Ordering::Acquire) {
             return Err(CryptoError::History(
                 "coinbase trade backfill was cancelled".to_string(),
@@ -247,13 +271,15 @@ mod tests {
         let mut seq = 0;
         let trades = client
             .fetch_recent_trades(
-                &btc.product_id,
-                &series.instrument_id,
-                "coinbase-public",
-                1,
-                &mut seq,
-                snapshot.handoff_boundary_unix_nanos.unwrap_or(1),
-                20,
+                crate::http::TradeBackfill {
+                    product_id: &btc.product_id,
+                    instrument_id: &series.instrument_id,
+                    entitlement_id: "coinbase-public",
+                    session_generation: 1,
+                    next_sequence: &mut seq,
+                    received_unix_nanos: snapshot.handoff_boundary_unix_nanos.unwrap_or(1),
+                    limit: 20,
+                },
                 CoinbaseHttpConfig::default(),
                 &stop,
             )

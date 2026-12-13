@@ -80,7 +80,6 @@ pub struct ChartBridgeMetrics {
     pub queue_overflows: u64,
     pub resnapshot_requests: u64,
     pub snapshot_required: bool,
-    pub recovery_pending: bool,
     pub recovery_dispatched: bool,
     pub recovery_request_id: Option<u64>,
     pub completed_recoveries: u64,
@@ -92,15 +91,62 @@ pub struct ChartBridgeMetrics {
     pub last_recovery_duration_nanos: Option<u64>,
 }
 
+impl ChartBridgeMetrics {
+    /// Whether a correlated recovery request is still outstanding.
+    #[must_use]
+    pub const fn recovery_pending(&self) -> bool {
+        self.recovery_request_id.is_some()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReplayCursor {
+    session: Option<ReplaySession>,
+    series: ChartSeriesIdentity,
+    session_generation: u64,
+    publication_generation: u64,
+    last_sequence: u64,
+}
+
+impl ReplayCursor {
+    fn from_snapshot(snapshot: &ReplaySnapshot) -> Result<Self, ReplayValidationError> {
+        Ok(Self {
+            session: Some(ReplaySession::try_new(snapshot)?),
+            series: ChartSeriesIdentity::from_snapshot(snapshot),
+            session_generation: snapshot.evidence().session_generation,
+            publication_generation: snapshot.evidence().publication_generation,
+            last_sequence: snapshot.evidence().last_sequence,
+        })
+    }
+
+    fn accepts_tail(&self, update: &crate::feed::ReplayTailUpdate) -> bool {
+        let provenance = update.item().provenance();
+        provenance.session_generation == self.session_generation
+            && provenance.schema_version == self.series.schema_version
+            && update.publication_generation() > self.publication_generation
+    }
+
+    fn can_replace(
+        &self,
+        snapshot: &ReplaySnapshot,
+        transition_reason: Option<ResnapshotReason>,
+    ) -> bool {
+        snapshot_may_replace(
+            snapshot,
+            self.session_generation,
+            self.publication_generation,
+            self.last_sequence,
+            self.series.matches(snapshot),
+            transition_reason,
+        )
+    }
+}
+
 /// Bounded consumer bridge between replay producers and one chart frame.
 #[derive(Debug)]
 pub(crate) struct ChartDataBridge {
     queue: BoundedUiQueue<ReplayStreamUpdate>,
-    session: Option<ReplaySession>,
-    accepted_series: ChartSeriesIdentity,
-    accepted_session_generation: u64,
-    accepted_publication_generation: u64,
-    accepted_last_sequence: u64,
+    accepted: ReplayCursor,
     queue_overflows: u64,
     resnapshot_requests: u64,
     pending_resnapshot: Option<ReplayRecoveryCommand>,
@@ -128,11 +174,7 @@ impl ChartDataBridge {
     ) -> Result<Self, ReplayValidationError> {
         Ok(Self {
             queue: BoundedUiQueue::new(capacity),
-            session: Some(ReplaySession::try_new(snapshot)?),
-            accepted_series: ChartSeriesIdentity::from_snapshot(snapshot),
-            accepted_session_generation: snapshot.evidence().session_generation,
-            accepted_publication_generation: snapshot.evidence().publication_generation,
-            accepted_last_sequence: snapshot.evidence().last_sequence,
+            accepted: ReplayCursor::from_snapshot(snapshot)?,
             queue_overflows: 0,
             resnapshot_requests: 0,
             pending_resnapshot: None,
@@ -163,7 +205,7 @@ impl ChartDataBridge {
             Err(rejected) => {
                 self.queue_overflows = self.queue_overflows.saturating_add(1);
                 self.queue.drain().for_each(drop);
-                self.session = None;
+                self.accepted.session = None;
                 self.request_resnapshot(ResnapshotReason::QueueOverflow);
                 Err(Box::new(rejected))
             }
@@ -191,6 +233,19 @@ impl ChartDataBridge {
         Ok(())
     }
 
+    fn accept_queued_snapshot(&mut self, cursor: &ReplayCursor, snapshot: &ReplaySnapshot) -> bool {
+        if self.pending_resnapshot.is_some() {
+            self.rejected_uncorrelated_snapshots =
+                self.rejected_uncorrelated_snapshots.saturating_add(1);
+            return false;
+        }
+        if !cursor.can_replace(snapshot, None) {
+            self.rejected_stale_snapshots = self.rejected_stale_snapshots.saturating_add(1);
+            return false;
+        }
+        true
+    }
+
     /// Drains all currently queued commands into one ordered chart update.
     ///
     /// A later snapshot supersedes all earlier updates in the same drain.
@@ -208,11 +263,7 @@ impl ChartDataBridge {
         if updates.is_empty() {
             return Ok(None);
         }
-        let mut candidate_session = self.session;
-        let mut candidate_series = self.accepted_series.clone();
-        let mut candidate_session_generation = self.accepted_session_generation;
-        let mut candidate_publication_generation = self.accepted_publication_generation;
-        let mut candidate_last_sequence = self.accepted_last_sequence;
+        let mut candidate = self.accepted.clone();
         let mut merged = MergedChartData {
             snapshot: None,
             accepted_deltas: Vec::with_capacity(updates.len()),
@@ -220,28 +271,10 @@ impl ChartDataBridge {
         for update in updates {
             match update {
                 ReplayStreamUpdate::Snapshot(snapshot) => {
-                    if self.pending_resnapshot.is_some() {
-                        self.rejected_uncorrelated_snapshots =
-                            self.rejected_uncorrelated_snapshots.saturating_add(1);
+                    if !self.accept_queued_snapshot(&candidate, &snapshot) {
                         continue;
                     }
-                    if !snapshot_may_replace(
-                        &snapshot,
-                        candidate_session_generation,
-                        candidate_publication_generation,
-                        candidate_last_sequence,
-                        candidate_series.matches(&snapshot),
-                        None,
-                    ) {
-                        self.rejected_stale_snapshots =
-                            self.rejected_stale_snapshots.saturating_add(1);
-                        continue;
-                    }
-                    candidate_session = Some(ReplaySession::try_new(&snapshot)?);
-                    candidate_series = ChartSeriesIdentity::from_snapshot(&snapshot);
-                    candidate_session_generation = snapshot.evidence().session_generation;
-                    candidate_publication_generation = snapshot.evidence().publication_generation;
-                    candidate_last_sequence = snapshot.evidence().last_sequence;
+                    candidate = ReplayCursor::from_snapshot(&snapshot)?;
                     merged.snapshot = Some(snapshot);
                     merged.accepted_deltas.clear();
                 }
@@ -253,7 +286,7 @@ impl ChartDataBridge {
                     {
                         continue;
                     }
-                    let Some(session) = candidate_session.as_mut() else {
+                    let Some(session) = candidate.session.as_mut() else {
                         continue;
                     };
                     let decision = session.accept_delta(&delta)?;
@@ -261,19 +294,15 @@ impl ChartDataBridge {
                         self.request_resnapshot(ResnapshotReason::SequenceGap);
                     }
                     if decision == SequenceDecision::Accepted {
-                        candidate_last_sequence = delta.sequence();
+                        candidate.last_sequence = delta.sequence();
                         merged.accepted_deltas.push(delta.item().clone());
                     }
                 }
                 ReplayStreamUpdate::Tail(update) => {
-                    if update.item().provenance().session_generation != candidate_session_generation
-                        || update.item().provenance().schema_version
-                            != candidate_series.schema_version
-                        || update.publication_generation() <= candidate_publication_generation
-                    {
+                    if !candidate.accepts_tail(&update) {
                         continue;
                     }
-                    let Some(session) = candidate_session.as_mut() else {
+                    let Some(session) = candidate.session.as_mut() else {
                         continue;
                     };
                     let decision = session.accept_tail(&update)?;
@@ -281,19 +310,16 @@ impl ChartDataBridge {
                         self.request_resnapshot(ResnapshotReason::SequenceGap);
                     }
                     if decision == SequenceDecision::Accepted {
-                        candidate_publication_generation = update.publication_generation();
-                        candidate_last_sequence =
-                            candidate_last_sequence.max(update.item().value().source_sequence);
+                        candidate.publication_generation = update.publication_generation();
+                        candidate.last_sequence = candidate
+                            .last_sequence
+                            .max(update.item().value().source_sequence);
                         merged.accepted_deltas.push(update.item().clone());
                     }
                 }
             }
         }
-        self.session = candidate_session;
-        self.accepted_series = candidate_series;
-        self.accepted_session_generation = candidate_session_generation;
-        self.accepted_publication_generation = candidate_publication_generation;
-        self.accepted_last_sequence = candidate_last_sequence;
+        self.accepted = candidate;
         Ok(Some(merged))
     }
 
@@ -312,13 +338,17 @@ impl ChartDataBridge {
     /// Returns whether sequence state requires a replacement snapshot.
     #[must_use]
     pub(crate) fn requires_snapshot(&self) -> bool {
-        self.session.is_none_or(ReplaySession::requires_snapshot)
+        self.accepted
+            .session
+            .is_none_or(ReplaySession::requires_snapshot)
     }
 
     /// Returns the next expected sequence when a snapshot is installed.
     #[must_use]
     pub(crate) fn expected_sequence(&self) -> Option<u64> {
-        self.session.and_then(ReplaySession::expected_sequence)
+        self.accepted
+            .session
+            .and_then(ReplaySession::expected_sequence)
     }
 
     /// Peeks the retryable command without claiming that a worker queue accepted it.
@@ -368,7 +398,7 @@ impl ChartDataBridge {
                 self.rejected_uncorrelated_snapshots.saturating_add(1);
             return Ok(false);
         }
-        if !self.snapshot_may_replace_accepted(
+        if !self.accepted.can_replace(
             snapshot,
             self.pending_resnapshot.map(|command| command.reason),
         ) {
@@ -391,7 +421,7 @@ impl ChartDataBridge {
     /// Latches recovery with the transport-neutral reason reported by a runtime port.
     pub(crate) fn mark_stream_invalid_for(&mut self, reason: ResnapshotReason) {
         self.queue.drain().for_each(drop);
-        self.session = None;
+        self.accepted.session = None;
         if self.pending_resnapshot.map(|command| command.reason) != Some(reason) {
             self.pending_resnapshot = None;
             self.recovery_dispatched = false;
@@ -431,13 +461,9 @@ impl ChartDataBridge {
         &mut self,
         snapshot: &ReplaySnapshot,
     ) -> Result<(), ReplayValidationError> {
-        let session = ReplaySession::try_new(snapshot)?;
+        let accepted = ReplayCursor::from_snapshot(snapshot)?;
         self.queue.drain().for_each(drop);
-        self.session = Some(session);
-        self.accepted_series = ChartSeriesIdentity::from_snapshot(snapshot);
-        self.accepted_session_generation = snapshot.evidence().session_generation;
-        self.accepted_publication_generation = snapshot.evidence().publication_generation;
-        self.accepted_last_sequence = snapshot.evidence().last_sequence;
+        self.accepted = accepted;
         Ok(())
     }
 
@@ -445,13 +471,13 @@ impl ChartDataBridge {
         &mut self,
         snapshot: &ReplaySnapshot,
     ) -> Result<(), ReplayValidationError> {
-        if self.snapshot_may_replace_accepted(snapshot, None) {
+        if self.accepted.can_replace(snapshot, None) {
             return Ok(());
         }
         self.rejected_stale_snapshots = self.rejected_stale_snapshots.saturating_add(1);
         Err(ReplayValidationError::StaleSnapshot {
-            current_generation: self.accepted_publication_generation,
-            current_last_sequence: self.accepted_last_sequence,
+            current_generation: self.accepted.publication_generation,
+            current_last_sequence: self.accepted.last_sequence,
             actual_generation: snapshot.evidence().publication_generation,
             actual_last_sequence: snapshot.evidence().last_sequence,
         })
@@ -463,21 +489,6 @@ impl ChartDataBridge {
         self.recovery_dispatch_attempts = 0;
         self.recovery_started = None;
         self.canceled_recoveries = self.canceled_recoveries.saturating_add(1);
-    }
-
-    fn snapshot_may_replace_accepted(
-        &self,
-        snapshot: &ReplaySnapshot,
-        transition_reason: Option<ResnapshotReason>,
-    ) -> bool {
-        snapshot_may_replace(
-            snapshot,
-            self.accepted_session_generation,
-            self.accepted_publication_generation,
-            self.accepted_last_sequence,
-            self.accepted_series.matches(snapshot),
-            transition_reason,
-        )
     }
 
     fn complete_recovery(&mut self) {
@@ -499,7 +510,6 @@ impl ChartDataBridge {
             queue_overflows: self.queue_overflows,
             resnapshot_requests: self.resnapshot_requests,
             snapshot_required: self.requires_snapshot(),
-            recovery_pending: self.pending_resnapshot.is_some(),
             recovery_dispatched: self.recovery_dispatched,
             recovery_request_id: self.pending_resnapshot.map(|command| command.request_id),
             completed_recoveries: self.completed_recoveries,
@@ -623,7 +633,7 @@ mod tests {
                         .expect("recovery")
                 );
                 assert!(!bridge.requires_snapshot());
-                assert!(!bridge.metrics().recovery_pending);
+                assert!(!bridge.metrics().recovery_pending());
                 assert_eq!(bridge.metrics().completed_recoveries, 1);
             }
         }
@@ -653,11 +663,11 @@ mod tests {
             );
             assert!(!bridge.metrics().recovery_dispatched);
             assert_eq!(
-                bridge.metrics().recovery_pending,
+                bridge.metrics().recovery_pending(),
                 attempt < MAX_RECOVERY_DISPATCH_ATTEMPTS
             );
             assert_eq!(
-                bridge.accepted_publication_generation,
+                bridge.accepted.publication_generation,
                 current.evidence().publication_generation
             );
         }

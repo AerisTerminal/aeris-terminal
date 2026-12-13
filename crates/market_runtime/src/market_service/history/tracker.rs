@@ -23,6 +23,15 @@ pub(crate) enum LaneKind {
     Current,
     Backfill,
 }
+impl LaneKind {
+    pub(crate) fn for_range(range: Option<HistoryRange>) -> Self {
+        if range.is_some() {
+            Self::Backfill
+        } else {
+            Self::Current
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HistoryTicket {
@@ -164,6 +173,13 @@ pub(crate) struct HistoryTracker {
     entries: BTreeMap<(BarSeriesKey, Epoch<ProviderTag>), SeriesHistory>,
     demands: EpochSequence<DemandTag>,
 }
+
+type DueRetry = (
+    BarSeriesKey,
+    Epoch<ProviderTag>,
+    LaneKind,
+    Option<HistoryRange>,
+);
 
 impl HistoryTracker {
     #[cfg(test)]
@@ -379,15 +395,7 @@ impl HistoryTracker {
         }
     }
 
-    pub(crate) fn retry_due(
-        &self,
-        now: Instant,
-    ) -> Option<(
-        BarSeriesKey,
-        Epoch<ProviderTag>,
-        LaneKind,
-        Option<HistoryRange>,
-    )> {
+    pub(crate) fn retry_due(&self, now: Instant) -> Option<DueRetry> {
         [LaneKind::Current, LaneKind::Backfill]
             .into_iter()
             .find_map(|kind| {
@@ -436,11 +444,12 @@ impl HistoryTracker {
         &mut self,
         series: BarSeriesKey,
         provider: Epoch<ProviderTag>,
-        kind: LaneKind,
+
         range: Option<HistoryRange>,
         clock: &dyn Clock,
         capacity: bool,
     ) -> bool {
+        let kind = LaneKind::for_range(range);
         let entry = self.entries.entry((series, provider)).or_insert_with(|| {
             SeriesHistory::new(clock, provider.get().get(), self.demands.next())
         });

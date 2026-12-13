@@ -8,14 +8,10 @@ use std::{collections::BTreeSet, error::Error, fmt, num::NonZeroUsize};
 
 /// Explicit provider-to-canonical registry entry and data selection.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // Four independent provider stream subscriptions.
 pub struct RithmicProviderInstrument {
     pub descriptor: InstrumentDescriptor,
     pub entitlement_id: String,
-    pub trades: bool,
-    pub quotes: bool,
-    /// Aggregate price-level depth.
-    pub order_book: bool,
+    pub subscription: RithmicReadOnlySubscription,
     /// Every resting order (market by order), subscribed only on demand.
     pub order_levels: bool,
 }
@@ -25,11 +21,9 @@ pub struct RithmicProviderInstrument {
 pub struct RithmicSymbolSearch {
     pub(super) search_generation: NonZeroUsize,
     search_text: String,
-    exchange: Option<String>,
-    product_code: Option<String>,
+    collection: SymbolSearchCollectionRequest,
     instrument_type: Option<InstrumentType>,
     pattern: SearchPattern,
-    pub(super) maximum_results: NonZeroUsize,
 }
 
 impl fmt::Debug for RithmicSymbolSearch {
@@ -37,7 +31,7 @@ impl fmt::Debug for RithmicSymbolSearch {
         formatter
             .debug_struct("RithmicSymbolSearch")
             .field("search_generation", &self.search_generation)
-            .field("maximum_results", &self.maximum_results)
+            .field("maximum_results", &self.collection.maximum_results)
             .field("query", &"[REDACTED]")
             .finish_non_exhaustive()
     }
@@ -57,12 +51,12 @@ impl RithmicSymbolSearch {
 
     #[must_use]
     pub fn exchange(&self) -> Option<&str> {
-        self.exchange.as_deref()
+        self.collection.exchange.as_deref()
     }
 
     #[must_use]
     pub fn product_code(&self) -> Option<&str> {
-        self.product_code.as_deref()
+        self.collection.product_code.as_deref()
     }
 
     #[must_use]
@@ -77,7 +71,7 @@ impl RithmicSymbolSearch {
 
     #[must_use]
     pub const fn maximum_results(&self) -> NonZeroUsize {
-        self.maximum_results
+        self.collection.maximum_results
     }
 
     /// Creates one bounded search without retaining provider text in diagnostics.
@@ -89,20 +83,20 @@ impl RithmicSymbolSearch {
     pub fn try_new(
         search_generation: NonZeroUsize,
         search_text: impl Into<String>,
-        exchange: Option<String>,
-        product_code: Option<String>,
+        collection: SymbolSearchCollectionRequest,
         instrument_type: Option<InstrumentType>,
         pattern: SearchPattern,
-        maximum_results: NonZeroUsize,
     ) -> Result<Self, RithmicProviderCommandError> {
         let search_text = search_text.into();
-        if maximum_results.get() > MAXIMUM_INSTRUMENTS
+        if collection.maximum_results.get() > MAXIMUM_INSTRUMENTS
             || !valid_command_field(&search_text)
-            || exchange
-                .as_ref()
+            || collection
+                .exchange
+                .as_deref()
                 .is_some_and(|value| !valid_command_field(value))
-            || product_code
-                .as_ref()
+            || collection
+                .product_code
+                .as_deref()
                 .is_some_and(|value| !valid_command_field(value))
         {
             return Err(RithmicProviderCommandError::InvalidRequest);
@@ -110,30 +104,24 @@ impl RithmicSymbolSearch {
         Ok(Self {
             search_generation,
             search_text,
-            exchange,
-            product_code,
+            collection,
             instrument_type,
             pattern,
-            maximum_results,
         })
     }
 
     pub(super) fn protocol_request(&self) -> SymbolSearchRequest<'_> {
         SymbolSearchRequest {
             search_text: &self.search_text,
-            exchange: self.exchange.as_deref(),
-            product_code: self.product_code.as_deref(),
+            exchange: self.collection.exchange.as_deref(),
+            product_code: self.collection.product_code.as_deref(),
             instrument_type: self.instrument_type,
             pattern: self.pattern,
         }
     }
 
     pub(super) fn collection_request(&self) -> SymbolSearchCollectionRequest {
-        SymbolSearchCollectionRequest {
-            exchange: self.exchange.clone(),
-            product_code: self.product_code.clone(),
-            maximum_results: self.maximum_results,
-        }
+        self.collection.clone()
     }
 }
 
@@ -193,54 +181,7 @@ pub(super) enum RithmicSelectionMode {
     ReferenceOnly,
 }
 
-/// Read-only market-data families enabled for one selected instrument.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RithmicReadOnlySubscription {
-    pub(super) trades: bool,
-    pub(super) quotes: bool,
-    pub(super) order_book: bool,
-}
-
-impl RithmicReadOnlySubscription {
-    /// Creates a non-empty read-only market-data selection.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when every market-data family is disabled.
-    pub fn try_new(
-        trades: bool,
-        quotes: bool,
-        order_book: bool,
-    ) -> Result<Self, RithmicProviderCommandError> {
-        if !(trades || quotes || order_book) {
-            return Err(RithmicProviderCommandError::InvalidRequest);
-        }
-        Ok(Self {
-            trades,
-            quotes,
-            order_book,
-        })
-    }
-
-    const fn is_empty(self) -> bool {
-        !(self.trades || self.quotes || self.order_book)
-    }
-
-    #[must_use]
-    pub const fn trades(self) -> bool {
-        self.trades
-    }
-
-    #[must_use]
-    pub const fn quotes(self) -> bool {
-        self.quotes
-    }
-
-    #[must_use]
-    pub const fn order_book(self) -> bool {
-        self.order_book
-    }
-}
+use crate::RithmicReadOnlySubscription;
 
 impl fmt::Debug for RithmicInstrumentSelection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -298,51 +239,6 @@ impl RithmicInstrumentSelection {
         entitlement_id: impl Into<String>,
         subscription: RithmicReadOnlySubscription,
     ) -> Result<Self, RithmicProviderCommandError> {
-        Self::try_new_inner(
-            selection_generation,
-            search_generation,
-            symbol,
-            exchange,
-            entitlement_id,
-            subscription,
-            RithmicSelectionMode::Subscribe,
-        )
-    }
-
-    /// Creates one bounded catalog selection that resolves instrument metadata
-    /// without changing the active market-data subscription set.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid identities or an empty market-data intent.
-    pub fn try_new_reference_only(
-        selection_generation: NonZeroUsize,
-        search_generation: NonZeroUsize,
-        symbol: impl Into<String>,
-        exchange: impl Into<String>,
-        entitlement_id: impl Into<String>,
-        subscription: RithmicReadOnlySubscription,
-    ) -> Result<Self, RithmicProviderCommandError> {
-        Self::try_new_inner(
-            selection_generation,
-            search_generation,
-            symbol,
-            exchange,
-            entitlement_id,
-            subscription,
-            RithmicSelectionMode::ReferenceOnly,
-        )
-    }
-
-    fn try_new_inner(
-        selection_generation: NonZeroUsize,
-        search_generation: NonZeroUsize,
-        symbol: impl Into<String>,
-        exchange: impl Into<String>,
-        entitlement_id: impl Into<String>,
-        subscription: RithmicReadOnlySubscription,
-        mode: RithmicSelectionMode,
-    ) -> Result<Self, RithmicProviderCommandError> {
         let symbol = symbol.into();
         let exchange = exchange.into();
         let entitlement_id = entitlement_id.into();
@@ -360,8 +256,34 @@ impl RithmicInstrumentSelection {
             exchange,
             entitlement_id,
             subscription,
-            mode,
+            mode: RithmicSelectionMode::Subscribe,
         })
+    }
+
+    /// Creates one bounded catalog selection that resolves instrument metadata
+    /// without changing the active market-data subscription set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid identities or an empty market-data intent.
+    pub fn try_new_reference_only(
+        selection_generation: NonZeroUsize,
+        search_generation: NonZeroUsize,
+        symbol: impl Into<String>,
+        exchange: impl Into<String>,
+        entitlement_id: impl Into<String>,
+        subscription: RithmicReadOnlySubscription,
+    ) -> Result<Self, RithmicProviderCommandError> {
+        let mut selection = Self::try_new(
+            selection_generation,
+            search_generation,
+            symbol,
+            exchange,
+            entitlement_id,
+            subscription,
+        )?;
+        selection.mode = RithmicSelectionMode::ReferenceOnly;
+        Ok(selection)
     }
 }
 
@@ -480,28 +402,12 @@ impl RithmicCatalogEvent {
     ///
     /// # Errors
     /// Returns an error when the provider-neutral instrument descriptor is invalid.
-    #[allow(clippy::too_many_arguments)]
     pub fn selection_installed(
         session_generation: std::num::NonZeroU64,
         selection_generation: NonZeroUsize,
-        instrument_id: String,
-        provider_symbol: String,
-        display_symbol: String,
-        venue_id: String,
-        price_scale: u8,
-        quantity_scale: u8,
+        instrument: InstrumentDescriptor,
         entitlement_id: String,
     ) -> Result<Self, RithmicProviderCommandError> {
-        let instrument = InstrumentDescriptor {
-            instrument_id,
-            provider_symbol,
-            display_symbol,
-            venue_id,
-            price_scale,
-            quantity_scale,
-            price_increment: None,
-            contract: None,
-        };
         instrument
             .validate()
             .map_err(|_| RithmicProviderCommandError::InvalidRequest)?;
@@ -556,9 +462,7 @@ impl RithmicProviderInstrument {
             symbol: &self.descriptor.provider_symbol,
             exchange: &self.descriptor.venue_id,
             action: SubscriptionAction::Subscribe,
-            trades: self.trades,
-            quotes: self.quotes,
-            order_book: self.order_book,
+            subscription: self.subscription,
         }
     }
 
@@ -594,7 +498,7 @@ pub(super) fn validate_provider_instruments(
     for instrument in instruments {
         if instrument.descriptor.validate().is_err()
             || !valid_identity(&instrument.entitlement_id)
-            || !(instrument.trades || instrument.quotes || instrument.order_book)
+            || instrument.subscription.is_empty()
             || !provider_identities.insert((
                 instrument.descriptor.venue_id.as_str(),
                 instrument.descriptor.provider_symbol.as_str(),

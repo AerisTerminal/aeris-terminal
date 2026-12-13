@@ -27,7 +27,13 @@ pub(in super::super) fn performance_baseline() -> Result<serde_json::Value, Stri
             bar.close = 100 + i64::try_from(revision).map_err(|error| error.to_string())?;
             for update in coordinator
                 .engine
-                .install_realtime_tail(generation, key, 2, 0, bar, true)
+                .install_realtime_tail(
+                    generation,
+                    key,
+                    crate::engine::SeriesScales::new(2, 0),
+                    bar,
+                    true,
+                )
                 .map_err(|error| error.to_string())?
             {
                 let events = coordinator
@@ -130,8 +136,21 @@ pub(in super::super) fn bridge_wake_performance() -> Result<serde_json::Value, S
     }))
 }
 
+fn benchmark_provider() -> crate::engine::ProviderConfig {
+    use crate::engine::{ProviderCapabilities, ProviderConfig};
+    ProviderConfig {
+        account_id: "synthetic:public".into(),
+        capabilities: ProviderCapabilities {
+            historical_bars: true,
+            realtime_bars: true,
+            streams: StreamRequirements::BARS,
+        },
+        reconnect_delay: Duration::from_millis(250),
+    }
+}
+
 fn benchmark_coordinator() -> Result<(Coordinator<'static>, Vec<BarSeriesKey>), String> {
-    use crate::engine::{ProviderCapabilities, ProviderConfig, WorkspaceId};
+    use crate::engine::WorkspaceId;
     use aeris_market_data::BarPeriod;
     use std::num::NonZeroU64;
 
@@ -139,18 +158,7 @@ fn benchmark_coordinator() -> Result<(Coordinator<'static>, Vec<BarSeriesKey>), 
     let mut engine = super::super::configured_engine_from_descriptors(&[])?;
     let generation = ProviderGeneration(NonZeroU64::MIN);
     engine
-        .register_provider(
-            "synthetic".into(),
-            ProviderConfig {
-                account_id: "synthetic:public".into(),
-                capabilities: ProviderCapabilities {
-                    historical_bars: true,
-                    realtime_bars: true,
-                    streams: StreamRequirements::BARS,
-                },
-                reconnect_delay: Duration::from_millis(250),
-            },
-        )
+        .register_provider("synthetic".into(), benchmark_provider())
         .map_err(|error| error.to_string())?;
     engine
         .begin_provider_session("synthetic", generation)
@@ -179,7 +187,13 @@ fn benchmark_coordinator() -> Result<(Coordinator<'static>, Vec<BarSeriesKey>), 
             .set_series_demand(consumer, GenerationId(NonZeroU64::MIN), &key)
             .map_err(|error| error.to_string())?;
         engine
-            .install_realtime(generation, &key, 2, 0, vec![benchmark_bar(1)], true)
+            .install_realtime(
+                generation,
+                &key,
+                crate::engine::SeriesScales::new(2, 0),
+                vec![benchmark_bar(1)],
+                true,
+            )
             .map_err(|error| error.to_string())?;
         keys.push(key);
     }
@@ -212,7 +226,13 @@ fn benchmark_overflow(
         let bar = benchmark_bar(u64::try_from(revision).map_err(|error| error.to_string())? + 2);
         let update = coordinator
             .engine
-            .install_realtime_tail(generation, key, 2, 0, bar, true)
+            .install_realtime_tail(
+                generation,
+                key,
+                crate::engine::SeriesScales::new(2, 0),
+                bar,
+                true,
+            )
             .map_err(|error| error.to_string())?
             .into_iter()
             .find(|update| update.consumer_id == consumer)
@@ -266,7 +286,8 @@ mod performance_tests {
     fn scripted_idle_coordinator_has_no_publication_tick() {
         let (mut coordinator, _) = super::benchmark_coordinator().expect("fixture");
         let clock = std::sync::Arc::new(super::super::super::clock::ScriptedClock::new(0));
-        coordinator.clock = clock.clone();
+        coordinator.clock =
+            std::sync::Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock);
         coordinator.refresh_deadlines();
         assert_eq!(coordinator.next_wait(), None);
         clock.advance(std::time::Duration::from_secs(60));
@@ -292,7 +313,8 @@ mod performance_tests {
         use super::super::super::lifecycle::{SeriesLifecycle, SeriesState};
         let (mut coordinator, keys) = super::benchmark_coordinator().expect("fixture");
         let clock = std::sync::Arc::new(ScriptedClock::new(0));
-        coordinator.clock = clock.clone();
+        coordinator.clock =
+            std::sync::Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock);
         coordinator
             .engine
             .set_provider_health(
@@ -306,7 +328,7 @@ mod performance_tests {
             super::ProviderGeneration(std::num::NonZeroU64::MIN),
             "",
             "",
-            clock.clone(),
+            std::sync::Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock),
         );
         live.connected = true;
         live.state = SeriesState::Live {
@@ -344,7 +366,7 @@ mod performance_tests {
                 super::ProviderGeneration(std::num::NonZeroU64::MIN),
                 "",
                 "",
-                clock.clone(),
+                std::sync::Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock),
             );
             live.connected = true;
             live.price_scale = 2;

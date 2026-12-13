@@ -470,7 +470,7 @@ impl TradingCore {
         key: &(TradingAccountId, InstrumentId),
         observation: &SimulatedMarketObservation,
     ) -> Result<Option<Fill>, String> {
-        let Some(current) = self.state.positions.get(key).cloned() else {
+        let Some(current) = self.state.positions.get(key) else {
             return Ok(None);
         };
         if current.net_quantity.units() == 0 {
@@ -480,38 +480,18 @@ impl TradingCore {
             .state
             .instruments
             .get(&key.1)
-            .ok_or_else(|| "flatten instrument is not registered".to_string())?
-            .clone();
+            .ok_or_else(|| "flatten instrument is not registered".to_string())?;
         let account = self
             .state
             .accounts
             .get(&key.0)
-            .ok_or_else(|| "flatten account is not registered".to_string())?
-            .clone();
+            .ok_or_else(|| "flatten account is not registered".to_string())?;
         let sequence = self.state.next_sequence;
-        let side = if current.net_quantity.units() > 0 {
-            OrderSide::Sell
-        } else {
-            OrderSide::Buy
-        };
-        let quantity = FixedPoint::try_new(
-            i64::try_from(current.net_quantity.units().unsigned_abs())
-                .map_err(|_| "flatten quantity overflowed".to_string())?,
-            current.net_quantity.scale(),
-        )
-        .map_err(|error| error.to_string())?;
-        let price = if side == OrderSide::Sell {
-            observation.bid
-        } else {
-            observation.ask
-        };
-        let provenance = observation.provenance.clone();
         let order = flatten_order(
             &key.0,
             observation,
             sequence,
-            side,
-            quantity,
+            current.net_quantity,
             self.command_now,
         )?;
         let accepted = flatten_acceptance_event(&order, sequence)?;
@@ -524,21 +504,17 @@ impl TradingCore {
             order_id: order.id.clone(),
             account_id: key.0.clone(),
             instrument_id: key.1.clone(),
-            side,
-            price,
-            quantity,
-            execution_unix_nanos: provenance.observed_unix_nanos,
-            provenance: provenance.clone(),
+            side: order.side,
+            price: market_touch(order.side, observation),
+            quantity: order.quantity,
+            execution_unix_nanos: observation.provenance.observed_unix_nanos,
+            provenance: observation.provenance.clone(),
         };
         fill.validate().map_err(|error| error.to_string())?;
-        let event = flatten_fill_event(&order, &fill, sequence + 1, provenance)?;
-        let (position, cost_basis, policy_update) = self.apply_fill(
-            &fill,
-            Some(&current),
-            &account,
-            &instrument,
-            Liquidity::Taker,
-        )?;
+        let event =
+            flatten_fill_event(&order, &fill, sequence + 1, observation.provenance.clone())?;
+        let (position, cost_basis, policy_update) =
+            self.apply_fill(&fill, Some(current), account, instrument, Liquidity::Taker)?;
         let filled = crate::book::lifecycle::fill_simulated(order, self.command_now)
             .map_err(|error| error.to_string())?;
         self.apply_fill_to_memory(
@@ -565,12 +541,12 @@ impl TradingCore {
         observation: &SimulatedMarketObservation,
     ) -> Result<FlattenOutcome, String> {
         let key = (account_id.clone(), instrument_id.clone());
-        let position = self
+        let net_quantity = self
             .state
             .positions
             .get(&key)
             .filter(|position| position.net_quantity.units() != 0)
-            .cloned()
+            .map(|position| position.net_quantity)
             .ok_or_else(|| "reverse requires an open position".to_string())?;
         let mut fills = Vec::new();
         if let Some(fill) = self.stage_flatten_fill(&key, observation)? {
@@ -587,17 +563,8 @@ impl TradingCore {
         self.align_position_protection(&fills, observation)?;
         // The opening leg is admitted after the close, so the risk limits evaluate the
         // position the reverse would leave behind; a rejection abandons the whole step.
-        let side = if position.net_quantity.units() > 0 {
-            OrderSide::Sell
-        } else {
-            OrderSide::Buy
-        };
-        let quantity = FixedPoint::try_new(
-            i64::try_from(position.net_quantity.units().unsigned_abs())
-                .map_err(|_| "reverse quantity overflowed".to_string())?,
-            position.net_quantity.scale(),
-        )
-        .map_err(|error| error.to_string())?;
+        let (side, quantity) = closing_terms(net_quantity)
+            .map_err(|e| closing_error(e, "reverse quantity overflowed"))?;
         let command = PlaceOrder {
             client_order_id: ClientOrderId::try_new(format!(
                 "sim-reverse-{}",
@@ -618,17 +585,9 @@ impl TradingCore {
         let mut step = OrderStep::new(self.state.next_sequence);
         let order = self.stage_single_order(&mut step, command, true)?;
         self.commit_order_step(step, Vec::new())?;
-        let touch = if side == OrderSide::Sell {
-            observation.bid
-        } else {
-            observation.ask
-        };
-        let opening = self.execute_market_fills(
-            vec![(order.id.clone(), touch)],
-            observation,
-            &instrument,
-            true,
-        )?;
+        let touch = market_touch(side, observation);
+        let opening =
+            self.execute_market_fills(vec![(order.id, touch)], observation, &instrument, true)?;
         self.bump_revision()?;
         self.reconcile_order_groups(&opening, observation, &instrument)?;
         self.align_position_protection(&opening, observation)?;
@@ -643,7 +602,6 @@ impl TradingCore {
         &mut self,
         event: &EconomicEventRiskTrigger,
     ) -> Result<EconomicEventRiskOutcome, String> {
-        const EVENT_GRACE_NANOS: i64 = 15 * 60 * 1_000_000_000;
         event.validate()?;
         let profiles = self
             .state
@@ -669,18 +627,7 @@ impl TradingCore {
             if event.importance < rule.minimum_importance {
                 continue;
             }
-            let lead_nanos = i64::from(rule.lead_seconds)
-                .checked_mul(1_000_000_000)
-                .ok_or_else(|| "economic event lead time overflowed".to_string())?;
-            let window_start = event
-                .scheduled_unix_nanos
-                .checked_sub(lead_nanos)
-                .ok_or_else(|| "economic event lead window overflowed".to_string())?;
-            let window_end = event
-                .scheduled_unix_nanos
-                .checked_add(EVENT_GRACE_NANOS)
-                .ok_or_else(|| "economic event grace window overflowed".to_string())?;
-            if !(window_start..=window_end).contains(&event.observed_unix_nanos)
+            if !in_event_window(event, rule.lead_seconds)?
                 || self.store.economic_event_action_exists(
                     &profile.account_id,
                     &event.event_id,
@@ -721,6 +668,50 @@ impl TradingCore {
     }
 }
 
+fn in_event_window(
+    event: &EconomicEventRiskTrigger,
+    lead_seconds: u32,
+) -> Result<bool, &'static str> {
+    const EVENT_GRACE_NANOS: i64 = 15 * 60 * 1_000_000_000;
+    let lead_nanos = i64::from(lead_seconds)
+        .checked_mul(1_000_000_000)
+        .ok_or("economic event lead time overflowed")?;
+    let window_start = event
+        .scheduled_unix_nanos
+        .checked_sub(lead_nanos)
+        .ok_or("economic event lead window overflowed")?;
+    let window_end = event
+        .scheduled_unix_nanos
+        .checked_add(EVENT_GRACE_NANOS)
+        .ok_or("economic event grace window overflowed")?;
+    Ok((window_start..=window_end).contains(&event.observed_unix_nanos))
+}
+fn market_touch(side: OrderSide, observation: &SimulatedMarketObservation) -> FixedPoint {
+    match side {
+        OrderSide::Sell => observation.bid,
+        OrderSide::Buy => observation.ask,
+    }
+}
+fn closing_terms(
+    net: FixedPoint,
+) -> Result<(OrderSide, FixedPoint), aeris_trading::TradingValidationError> {
+    let side = if net.units() > 0 {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    let units = net
+        .units()
+        .checked_abs()
+        .ok_or(aeris_trading::TradingValidationError::ArithmeticOverflow)?;
+    Ok((side, FixedPoint::try_new(units, net.scale())?))
+}
+fn closing_error(error: aeris_trading::TradingValidationError, overflow: &str) -> String {
+    match error {
+        aeris_trading::TradingValidationError::ArithmeticOverflow => overflow.to_owned(),
+        other => other.to_string(),
+    }
+}
 /// The staged result of a simulated flatten: the non-protective orders cancelled with
 /// the caller's cause, the closing fills and the positions kept as unpriced.
 #[derive(Default)]
@@ -744,10 +735,11 @@ fn flatten_order(
     account_id: &TradingAccountId,
     observation: &SimulatedMarketObservation,
     sequence: u64,
-    side: OrderSide,
-    quantity: FixedPoint,
+    net_quantity: FixedPoint,
     command_now: i64,
 ) -> Result<Order, String> {
+    let (side, quantity) =
+        closing_terms(net_quantity).map_err(|e| closing_error(e, "flatten quantity overflowed"))?;
     let order = Order {
         id: OrderId::try_new(format!("sim-flatten-order-{sequence}"))
             .map_err(|error| error.to_string())?,

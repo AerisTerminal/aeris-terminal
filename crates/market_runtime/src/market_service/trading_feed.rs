@@ -49,36 +49,11 @@ pub fn instrument_terms_from_install(
     }
     let price_scale = checked_scale(instrument.price_scale)?;
     let quantity_scale = checked_scale(instrument.quantity_scale)?;
-    let price_grid = match (
-        metadata.price_significant_figures,
-        metadata.price_max_decimals,
-    ) {
-        (Some(figures), Some(max_decimals)) => PriceGrid::SignificantFigures {
-            figures: checked_scale(figures)?,
-            max_decimals: checked_scale(max_decimals)?,
-        },
-        (None, None) => instrument
-            .price_increment
-            .map(|units| InstrumentDecimal::try_new(units, price_scale))
-            .transpose()
-            .map_err(|error| error.to_string())?
-            .filter(|increment| increment.units() > 0)
-            .map_or(PriceGrid::Unknown, PriceGrid::Fixed),
-        _ => return Err(unavailable("price grid is incomplete")),
-    };
+    let price_grid = verified_price_grid(instrument, metadata, price_scale, &unavailable)?;
     let instrument_class = instrument_class_from_provider(metadata.instrument_class);
     let terms = InstrumentTerms {
-        route: MarketRoute {
-            provider_id: instrument.provider.clone(),
-            instrument_id: InstrumentId::try_new(instrument.instrument_id.clone())
-                .map_err(|error| error.to_string())?,
-            provider_symbol: instrument.provider_symbol.clone(),
-            display_symbol: instrument.display_symbol.clone(),
-            venue_id: instrument.venue_id.clone(),
-            entitlement_id: Some(instrument.entitlement_id.clone()),
-            price_scale,
-            quantity_scale,
-        },
+        route: market_route(instrument, price_scale, quantity_scale)
+            .map_err(|error| error.to_string())?,
         instrument_class,
         price_grid,
         point_value: metadata
@@ -115,6 +90,49 @@ pub fn instrument_terms_from_install(
     };
     terms.validate().map_err(|error| error.to_string())?;
     Ok(terms)
+}
+
+fn verified_price_grid(
+    instrument: &InstallProviderInstrument,
+    metadata: &aeris_contracts::ProviderContractMetadata,
+    price_scale: u8,
+    unavailable: &impl Fn(&str) -> String,
+) -> Result<PriceGrid, String> {
+    Ok(
+        match (
+            metadata.price_significant_figures,
+            metadata.price_max_decimals,
+        ) {
+            (Some(figures), Some(max_decimals)) => PriceGrid::SignificantFigures {
+                figures: checked_scale(figures)?,
+                max_decimals: checked_scale(max_decimals)?,
+            },
+            (None, None) => instrument
+                .price_increment
+                .map(|units| InstrumentDecimal::try_new(units, price_scale))
+                .transpose()
+                .map_err(|error| error.to_string())?
+                .filter(|increment| increment.units() > 0)
+                .map_or(PriceGrid::Unknown, PriceGrid::Fixed),
+            _ => return Err(unavailable("price grid is incomplete")),
+        },
+    )
+}
+fn market_route(
+    instrument: &InstallProviderInstrument,
+    price_scale: u8,
+    quantity_scale: u8,
+) -> Result<MarketRoute, aeris_instruments::InstrumentValidationError> {
+    Ok(MarketRoute {
+        provider_id: instrument.provider.clone(),
+        instrument_id: InstrumentId::try_new(instrument.instrument_id.clone())?,
+        provider_symbol: instrument.provider_symbol.clone(),
+        display_symbol: instrument.display_symbol.clone(),
+        venue_id: instrument.venue_id.clone(),
+        entitlement_id: Some(instrument.entitlement_id.clone()),
+        price_scale,
+        quantity_scale,
+    })
 }
 
 pub(super) fn instrument_class_from_provider(value: Option<i32>) -> InstrumentClass {
@@ -171,11 +189,10 @@ fn parse_contract_date(value: &str) -> Result<ContractDate, String> {
     Ok(date)
 }
 
-fn checked_scale(scale: u32) -> Result<u8, String> {
-    let scale =
-        u8::try_from(scale).map_err(|_| "provider instrument scale is invalid".to_string())?;
+fn checked_scale(scale: u32) -> Result<u8, &'static str> {
+    let scale = u8::try_from(scale).map_err(|_| "provider instrument scale is invalid")?;
     if scale > 18 {
-        return Err("provider instrument scale exceeds 18".into());
+        return Err("provider instrument scale exceeds 18");
     }
     Ok(scale)
 }
@@ -288,10 +305,8 @@ mod tests {
         FeedReason, FeedState, InstrumentSession, MarketRoute, TradingQuote,
     };
 
-    #[test]
-    fn cached_snapshot_survives_a_drain_between_each_event() {
-        let outbox = TradingFeedOutbox::default();
-        let id = InstrumentId::try_new("instrument:BTC").unwrap();
+    fn publish_cached_snapshot(outbox: &TradingFeedOutbox) -> TradingQuote {
+        let id = InstrumentId::try_new("instrument:BTC").expect("valid instrument id");
         let route = MarketRoute {
             provider_id: "fixture".into(),
             instrument_id: id.clone(),
@@ -307,7 +322,7 @@ mod tests {
             route,
             instrument_class: InstrumentClass::CryptoSpot,
             price_grid: PriceGrid::Unknown,
-            point_value: Some(InstrumentDecimal::try_new(1, 0).unwrap()),
+            point_value: Some(InstrumentDecimal::try_new(1, 0).expect("valid instrument decimal")),
             quantity_increment: None,
             currency: "USD".into(),
             expiry: None,
@@ -318,8 +333,8 @@ mod tests {
         }));
         let quote = TradingQuote {
             instrument_id: id.clone(),
-            bid: aeris_trading::FixedPoint::try_new(100, 2).unwrap(),
-            ask: aeris_trading::FixedPoint::try_new(101, 2).unwrap(),
+            bid: aeris_trading::FixedPoint::try_new(100, 2).expect("valid fixed point"),
+            ask: aeris_trading::FixedPoint::try_new(101, 2).expect("valid fixed point"),
             bid_size: None,
             ask_size: None,
             last: None,
@@ -343,6 +358,21 @@ mod tests {
             state: FeedState::Live,
             provider_generation: 2,
         });
+        quote
+    }
+
+    fn assert_snapshot_order(delivered: &[MarketFeedEvent]) {
+        assert_eq!(delivered.len(), 4, "each kind has one latest state");
+        assert!(matches!(delivered[0], MarketFeedEvent::Terms(_)));
+        assert!(matches!(delivered[1], MarketFeedEvent::Session(_)));
+        assert!(matches!(delivered[2], MarketFeedEvent::Feed { .. }));
+        assert!(matches!(delivered[3], MarketFeedEvent::Quote(_)));
+    }
+
+    #[test]
+    fn cached_snapshot_survives_a_drain_between_each_event() {
+        let outbox = TradingFeedOutbox::default();
+        let quote = publish_cached_snapshot(&outbox);
 
         // Each receive represents an individual trading-owner drain. An early
         // quote is lost without Terms, and the first Live feed clears it.
@@ -363,11 +393,7 @@ mod tests {
             }
             delivered.push(event);
         }
-        assert_eq!(delivered.len(), 4, "each kind has one latest state");
-        assert!(matches!(delivered[0], MarketFeedEvent::Terms(_)));
-        assert!(matches!(delivered[1], MarketFeedEvent::Session(_)));
-        assert!(matches!(delivered[2], MarketFeedEvent::Feed { .. }));
-        assert!(matches!(delivered[3], MarketFeedEvent::Quote(_)));
+        assert_snapshot_order(&delivered);
         assert!(session && live);
         assert_eq!(
             current_quote,
@@ -381,7 +407,8 @@ mod tests {
         let inbox = TradingFeedOutbox::default();
         for generation in 1..=20 {
             inbox.publish(MarketFeedEvent::Feed {
-                instrument_id: InstrumentId::try_new("instrument:BTC").unwrap(),
+                instrument_id: InstrumentId::try_new("instrument:BTC")
+                    .expect("valid instrument id"),
                 state: FeedState::Stale {
                     reason: FeedReason::Disconnected,
                 },
@@ -403,9 +430,10 @@ mod tests {
         let outbox = TradingFeedOutbox::default();
         for number in 0..MAXIMUM_PENDING_EVENTS {
             outbox.publish(MarketFeedEvent::Quote(TradingQuote {
-                instrument_id: InstrumentId::try_new(format!("instrument:{number}")).unwrap(),
-                bid: aeris_trading::FixedPoint::try_new(100, 2).unwrap(),
-                ask: aeris_trading::FixedPoint::try_new(101, 2).unwrap(),
+                instrument_id: InstrumentId::try_new(format!("instrument:{number}"))
+                    .expect("valid instrument id"),
+                bid: aeris_trading::FixedPoint::try_new(100, 2).expect("valid fixed point"),
+                ask: aeris_trading::FixedPoint::try_new(101, 2).expect("valid fixed point"),
                 bid_size: None,
                 ask_size: None,
                 last: None,
@@ -416,7 +444,7 @@ mod tests {
                 received_unix_nanos: 10,
             }));
         }
-        let id = InstrumentId::try_new("instrument:control").unwrap();
+        let id = InstrumentId::try_new("instrument:control").expect("valid instrument id");
         outbox.publish(MarketFeedEvent::Session(InstrumentSession {
             instrument_id: id.clone(),
             provider_generation: 1,
@@ -451,7 +479,8 @@ mod tests {
         let outbox = TradingFeedOutbox::default();
         for number in 0..MAXIMUM_PENDING_EVENTS {
             outbox.publish(MarketFeedEvent::Session(InstrumentSession {
-                instrument_id: InstrumentId::try_new(format!("instrument:{number}")).unwrap(),
+                instrument_id: InstrumentId::try_new(format!("instrument:{number}"))
+                    .expect("valid instrument id"),
                 provider_generation: 1,
                 phase: SessionPhase::AlwaysOpen,
                 source: CalendarSourceKind::AlwaysOpen,
@@ -460,9 +489,10 @@ mod tests {
             }));
         }
         outbox.publish(MarketFeedEvent::Quote(TradingQuote {
-            instrument_id: InstrumentId::try_new("instrument:overflow").unwrap(),
-            bid: aeris_trading::FixedPoint::try_new(100, 2).unwrap(),
-            ask: aeris_trading::FixedPoint::try_new(101, 2).unwrap(),
+            instrument_id: InstrumentId::try_new("instrument:overflow")
+                .expect("valid instrument id"),
+            bid: aeris_trading::FixedPoint::try_new(100, 2).expect("valid fixed point"),
+            ask: aeris_trading::FixedPoint::try_new(101, 2).expect("valid fixed point"),
             bid_size: None,
             ask_size: None,
             last: None,
@@ -505,7 +535,8 @@ mod tests {
             })),
             ..Default::default()
         };
-        let terms = instrument_terms_from_install(&instrument).unwrap();
+        let terms = instrument_terms_from_install(&instrument)
+            .expect("instrument_terms_from_install should succeed");
         assert_eq!(
             terms.price_grid,
             PriceGrid::SignificantFigures {
@@ -519,7 +550,7 @@ mod tests {
         incomplete
             .contract_metadata
             .as_mut()
-            .unwrap()
+            .expect("incomplete should be present")
             .price_max_decimals = None;
         assert!(instrument_terms_from_install(&incomplete).is_err());
     }
@@ -554,7 +585,8 @@ mod tests {
             })),
             ..Default::default()
         };
-        let terms = instrument_terms_from_install(&instrument).unwrap();
+        let terms = instrument_terms_from_install(&instrument)
+            .expect("instrument_terms_from_install should succeed");
         assert_eq!(terms.session_generation, 27);
         assert_eq!(
             terms.expiry,
@@ -564,13 +596,29 @@ mod tests {
                 day: 18
             })
         );
-        assert_eq!(terms.first_notice.unwrap().day, 1);
-        assert_eq!(terms.last_trade.unwrap().day, 17);
+        assert_eq!(
+            terms
+                .first_notice
+                .expect("terms.first_notice should be present")
+                .day,
+            1
+        );
+        assert_eq!(
+            terms
+                .last_trade
+                .expect("terms.last_trade should be present")
+                .day,
+            17
+        );
         assert_eq!(terms.session_hours.len(), 1);
         assert_eq!(terms.session_hours[0].timezone, "America/Chicago");
 
         let mut invalid = instrument;
-        invalid.contract_metadata.as_mut().unwrap().contract_expiry = Some("2026-02-30".into());
+        invalid
+            .contract_metadata
+            .as_mut()
+            .expect("as_mut should be present")
+            .contract_expiry = Some("2026-02-30".into());
         assert!(instrument_terms_from_install(&invalid).is_err());
     }
 }

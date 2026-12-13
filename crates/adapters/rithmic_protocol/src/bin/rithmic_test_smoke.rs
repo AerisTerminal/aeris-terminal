@@ -10,11 +10,12 @@ use aeris_rithmic_protocol_adapter::{
     ProviderInvalidationReason, ProviderSessionDriver, ProviderSessionEvent,
     RITHMIC_APPLICATION_NAME, RITHMIC_LOGIN_VAULT_KEY, RITHMIC_VAULT_SERVICE, RithmicApplication,
     RithmicAuthorizedSilenceEvidenceFault, RithmicCallbackLimits, RithmicCredentialBytes,
-    RithmicProviderConfig, RithmicProviderDriver, RithmicProviderEvents, RithmicSession,
-    RithmicSessionError, RithmicSessionLimits, RithmicSessionMessage, RithmicSessionTiming,
-    SearchPattern, SessionGeneration, SubscriptionAction, SymbolSearchCollectionRequest,
-    SymbolSearchCollector, SymbolSearchRequest, TickBarReplayRequest, TimeBarReplayRequest,
-    TimeBarType, collect_rithmic_covering_recovery_evidence,
+    RithmicProviderConfig, RithmicProviderDriver, RithmicProviderEvents,
+    RithmicReadOnlySubscription, RithmicSession, RithmicSessionError, RithmicSessionLimits,
+    RithmicSessionMessage, RithmicSessionTiming, SearchPattern, SessionGeneration,
+    SubscriptionAction, SymbolSearchCollectionRequest, SymbolSearchCollector, SymbolSearchRequest,
+    TickBarReplayRequest, TimeBarReplayRequest, TimeBarType,
+    collect_rithmic_covering_recovery_evidence,
 };
 use std::{
     io::{self, Write},
@@ -128,13 +129,24 @@ fn main() -> Result<(), String> {
         RunMode::Smoke => {}
         RunMode::VerifyProviderObservedSilence { .. } => unreachable!(),
     }
+    run_market_smoke(&credentials)?;
+    if let Some(recorder) = live_gate {
+        recorder.finish(
+            LiveMarketGateOutcome::Passed,
+            "live trades, quotes, depth, history, heartbeat, and reconnect passed",
+        )?;
+    }
+    Ok(())
+}
+
+fn run_market_smoke(credentials: &RithmicCredentialBytes) -> Result<(), String> {
     let application = application();
-    let (selected, subscription_rejected) = run_ticker(&credentials, application)?;
-    run_history(&credentials, application, &selected)?;
+    let (selected, subscription_rejected) = run_ticker(credentials, application)?;
+    run_history(credentials, application, &selected)?;
     if subscription_rejected {
         return Err("rithmic_test_smoke=failed live_stream=provider_rejected".to_string());
     }
-    let (reconnected, reconnect_rejected) = run_ticker(&credentials, application)?;
+    let (reconnected, reconnect_rejected) = run_ticker(credentials, application)?;
     if reconnect_rejected
         || reconnected.symbol != selected.symbol
         || reconnected.exchange != selected.exchange
@@ -146,12 +158,6 @@ fn main() -> Result<(), String> {
         "rithmic_test_smoke=passed symbol={} exchange={}",
         selected.symbol, selected.exchange
     );
-    if let Some(recorder) = live_gate {
-        recorder.finish(
-            LiveMarketGateOutcome::Passed,
-            "live trades, quotes, depth, history, heartbeat, and reconnect passed",
-        )?;
-    }
     Ok(())
 }
 
@@ -217,9 +223,7 @@ fn observe_price_levels(
         symbol: selected.symbol.as_str(),
         exchange: selected.exchange.as_str(),
         action,
-        trades: false,
-        quotes: true,
-        order_book: true,
+        subscription: RithmicReadOnlySubscription::QUOTES_AND_DEPTH,
     };
     ticker
         .update_market_data(subscription(SubscriptionAction::Subscribe))
@@ -467,11 +471,18 @@ fn search_and_reference(
             .unwrap_or(&selected.exchange)
             .to_string(),
     };
-    println!(
-        "rithmic_symbol_search=passed results={}",
-        results.results.len()
-    );
-    for result in results.results.iter().take(32) {
+    report_symbol_selection(&results.results, &selected);
+
+    verify_instrument_reference(ticker, &selected)?;
+    Ok(selected)
+}
+
+fn report_symbol_selection(
+    results: &[aeris_rithmic_protocol_adapter::SymbolSearchResult],
+    selected: &SelectedInstrument,
+) {
+    println!("rithmic_symbol_search=passed results={}", results.len());
+    for result in results.iter().take(32) {
         println!(
             "rithmic_search_result symbol={} exchange={} type={} expiration={}",
             result.symbol,
@@ -484,7 +495,12 @@ fn search_and_reference(
         "rithmic_symbol_selected symbol={} exchange={}",
         selected.symbol, selected.exchange
     );
+}
 
+fn verify_instrument_reference(
+    ticker: &mut aeris_rithmic_protocol_adapter::RithmicTickerConnection,
+    selected: &SelectedInstrument,
+) -> Result<(), String> {
     ticker
         .request_instrument_reference(InstrumentReferenceRequest {
             symbol: &selected.symbol,
@@ -507,7 +523,7 @@ fn search_and_reference(
         }
     }
     println!("rithmic_instrument_reference=passed");
-    Ok(selected)
+    Ok(())
 }
 
 fn test_subscription(
@@ -519,9 +535,7 @@ fn test_subscription(
             symbol: &selected.symbol,
             exchange: &selected.exchange,
             action: SubscriptionAction::Subscribe,
-            trades: true,
-            quotes: true,
-            order_book: true,
+            subscription: RithmicReadOnlySubscription::ALL,
         })
         .map_err(|error| format!("subscription_send_failed={error}"))?;
     let mut subscription_rejected = false;
@@ -629,9 +643,7 @@ const fn mbo_market_data(
         symbol: selected.symbol.as_str(),
         exchange: selected.exchange.as_str(),
         action,
-        trades: true,
-        quotes: true,
-        order_book: false,
+        subscription: RithmicReadOnlySubscription::LEVEL_ONE,
     }
 }
 
@@ -701,13 +713,13 @@ fn is_selected(identity: &MarketIdentity, selected: &SelectedInstrument) -> bool
 fn record_live_depth_by_order(
     stream: &mut MboStreamEvidence,
     update: &DepthByOrderUpdate,
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     if update
         .mutations
         .iter()
         .any(|mutation| mutation.exchange_order_id.is_empty())
     {
-        return Err("dbo_live_missing_exchange_order_id".to_string());
+        return Err("dbo_live_missing_exchange_order_id");
     }
     stream.record_depth(update);
     Ok(())
@@ -774,6 +786,43 @@ fn optional(value: Option<impl std::fmt::Display>) -> String {
 
 /// Collects one covering snapshot response. A provider refusal is evidence,
 /// not a probe failure: production falls back to a live-only book for it.
+fn record_snapshot_level(
+    evidence: &mut MboSnapshotEvidence,
+    level: &aeris_rithmic_protocol_adapter::DepthByOrderSnapshotLevel,
+) -> Result<(), &'static str> {
+    if let Some(sequence) = level.sequence_number {
+        if evidence
+            .sequence
+            .is_some_and(|previous| previous != sequence)
+        {
+            return Err("dbo_snapshot_sequence_changed");
+        }
+        evidence.sequence = Some(sequence);
+    } else {
+        evidence.unsequenced_levels = evidence.unsequenced_levels.saturating_add(1);
+    }
+    evidence.levels = evidence.levels.saturating_add(1);
+    if level
+        .orders
+        .iter()
+        .any(|order| order.exchange_order_id.is_empty())
+    {
+        return Err("dbo_snapshot_missing_exchange_order_id");
+    }
+    evidence.orders = evidence.orders.saturating_add(level.orders.len());
+    Ok(())
+}
+
+fn snapshot_timeout(evidence: &MboSnapshotEvidence, stream: &MboStreamEvidence) -> String {
+    format!(
+        "dbo_snapshot_timed_out levels={} orders={} refused_levels={} live_frames={}",
+        evidence.levels,
+        evidence.orders,
+        evidence.refused_levels,
+        stream.depth_frames()
+    )
+}
+
 fn collect_depth_by_order_snapshot(
     ticker: &mut aeris_rithmic_protocol_adapter::RithmicTickerConnection,
     selected: &SelectedInstrument,
@@ -791,26 +840,7 @@ fn collect_depth_by_order_snapshot(
             RithmicSessionMessage::Market(DecodedMarketMessage::DepthByOrderSnapshot(
                 DepthByOrderSnapshotMessage::Level(level),
             )) if is_selected(&level.identity, selected) => {
-                if let Some(sequence) = level.sequence_number {
-                    if evidence
-                        .sequence
-                        .is_some_and(|previous| previous != sequence)
-                    {
-                        return Err("dbo_snapshot_sequence_changed".to_string());
-                    }
-                    evidence.sequence = Some(sequence);
-                } else {
-                    evidence.unsequenced_levels = evidence.unsequenced_levels.saturating_add(1);
-                }
-                evidence.levels = evidence.levels.saturating_add(1);
-                if level
-                    .orders
-                    .iter()
-                    .any(|order| order.exchange_order_id.is_empty())
-                {
-                    return Err("dbo_snapshot_missing_exchange_order_id".to_string());
-                }
-                evidence.orders = evidence.orders.saturating_add(level.orders.len());
+                record_snapshot_level(&mut evidence, &level)?;
             }
             RithmicSessionMessage::Market(DecodedMarketMessage::DepthByOrderSnapshot(
                 DepthByOrderSnapshotMessage::LevelRejected {
@@ -856,13 +886,7 @@ fn collect_depth_by_order_snapshot(
             _ => {}
         }
         if Instant::now() >= deadline {
-            return Err(format!(
-                "dbo_snapshot_timed_out levels={} orders={} refused_levels={} live_frames={}",
-                evidence.levels,
-                evidence.orders,
-                evidence.refused_levels,
-                stream.depth_frames()
-            ));
+            return Err(snapshot_timeout(&evidence, stream));
         }
     }
 }
@@ -890,6 +914,20 @@ fn run_history(
     let start = finish
         .checked_sub(60 * HISTORY_LOOKBACK_MINUTES)
         .ok_or("time_underflow")?;
+    run_bar_history(&mut history, selected, start, finish)?;
+    run_tick_history(&mut history, selected, start, finish)?;
+    history
+        .close()
+        .map_err(|error| format!("history_close_failed={error}"))?;
+    Ok(())
+}
+
+fn run_bar_history(
+    history: &mut aeris_rithmic_protocol_adapter::RithmicHistoryConnection,
+    selected: &SelectedInstrument,
+    start: i32,
+    finish: i32,
+) -> Result<(), String> {
     history
         .replay_time_bars(TimeBarReplayRequest {
             correlation_id: None,
@@ -940,10 +978,6 @@ fn run_history(
         return Err("history_bar_bound_exceeded".to_string());
     }
     println!("rithmic_history=passed bars={bar_count}");
-    run_tick_history(&mut history, selected, start, finish)?;
-    history
-        .close()
-        .map_err(|error| format!("history_close_failed={error}"))?;
     Ok(())
 }
 
@@ -1039,6 +1073,34 @@ fn run_provider_observed_silence(
     Ok(())
 }
 
+fn silence_callback_limits() -> Result<RithmicCallbackLimits, &'static str> {
+    RithmicCallbackLimits::try_new(
+        NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN),
+        NonZeroUsize::new(1_048_576).unwrap_or(NonZeroUsize::MIN),
+        NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN),
+    )
+    .map_err(|_| "silence_evidence_callback_limits_invalid")
+}
+
+fn observation_driver() -> Option<(RithmicProviderDriver, RithmicProviderEvents)> {
+    let limits = RithmicSessionLimits {
+        response_timeout: PROVIDER_OBSERVED_RESPONSE_TIMEOUT,
+        ..RithmicSessionLimits::default()
+    };
+    let config = RithmicProviderConfig::try_new(
+        RITHMIC_APPLICATION_NAME,
+        env!("CARGO_PKG_VERSION"),
+        limits,
+        PROVIDER_OBSERVED_MESSAGE_SILENCE_TIMEOUT,
+        Vec::new(),
+    )
+    .ok()?;
+    Some(RithmicProviderDriver::new(
+        config,
+        silence_callback_limits().ok()?,
+    ))
+}
+
 fn collect_provider_observed_silence(
     credentials: &RithmicCredentialBytes,
     observation_limit: Duration,
@@ -1046,29 +1108,10 @@ fn collect_provider_observed_silence(
 ) {
     let generation =
         |value| SessionGeneration::new(NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN));
-    let limits = RithmicSessionLimits {
-        response_timeout: PROVIDER_OBSERVED_RESPONSE_TIMEOUT,
-        ..RithmicSessionLimits::default()
-    };
-    let Ok(config) = RithmicProviderConfig::try_new(
-        RITHMIC_APPLICATION_NAME,
-        env!("CARGO_PKG_VERSION"),
-        limits,
-        PROVIDER_OBSERVED_MESSAGE_SILENCE_TIMEOUT,
-        Vec::new(),
-    ) else {
+    let Some((mut driver, events)) = observation_driver() else {
         evidence.failure = Some(EvidenceFailure::ObservationStart);
         return;
     };
-    let Ok(callback_limits) = RithmicCallbackLimits::try_new(
-        NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN),
-        NonZeroUsize::new(1_048_576).unwrap_or(NonZeroUsize::MIN),
-        NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN),
-    ) else {
-        evidence.failure = Some(EvidenceFailure::ObservationStart);
-        return;
-    };
-    let (mut driver, events) = RithmicProviderDriver::new(config, callback_limits);
     let observation = generation(evidence.observation_generation);
     if driver
         .start_session(observation, credentials.as_bytes())
@@ -1087,8 +1130,8 @@ fn collect_provider_observed_silence(
     );
     evidence.observation_elapsed_ms =
         u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    evidence.observation.stopped = driver.stop_session(observation).is_ok();
-    if !evidence.observation.stopped {
+    evidence.observation.stopped = driver.stop_session(observation).is_ok().into();
+    if evidence.observation.stopped != provider_silence_evidence::ShutdownOutcome::Confirmed {
         evidence.failure = Some(EvidenceFailure::ObservationStop);
         return;
     }
@@ -1106,8 +1149,8 @@ fn collect_provider_observed_silence(
         return;
     }
     let recovery_result = wait_for_provider_recovery(&events, recovery, evidence);
-    evidence.recovery.stopped = driver.stop_session(recovery).is_ok();
-    if !evidence.recovery.stopped {
+    evidence.recovery.stopped = driver.stop_session(recovery).is_ok().into();
+    if evidence.recovery.stopped != provider_silence_evidence::ShutdownOutcome::Confirmed {
         evidence.failure = Some(EvidenceFailure::RecoveryStop);
         return;
     }
@@ -1115,8 +1158,8 @@ fn collect_provider_observed_silence(
         evidence.failure = Some(failure);
         return;
     }
-    evidence.clean_protocol_close = verify_authorized_clean_close(credentials).is_ok();
-    if !evidence.clean_protocol_close {
+    evidence.clean_protocol_close = verify_authorized_clean_close(credentials).is_ok().into();
+    if evidence.clean_protocol_close != provider_silence_evidence::ShutdownOutcome::Confirmed {
         evidence.failure = Some(EvidenceFailure::CleanClose);
         return;
     }
@@ -1285,9 +1328,8 @@ fn join_evidence_thread(handle: JoinHandle<()>) -> Result<(), &'static str> {
         .map_err(|_| "authorized_silence_recovery_thread_panicked")
 }
 
-fn run_authorized_silence_recovery_inner(
-    credentials: &RithmicCredentialBytes,
-) -> Result<(), &'static str> {
+fn fault_injection_driver() -> Result<(RithmicProviderDriver, RithmicProviderEvents), &'static str>
+{
     let generation =
         |value| SessionGeneration::new(NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN));
     let limits = RithmicSessionLimits {
@@ -1310,13 +1352,18 @@ fn run_authorized_silence_recovery_inner(
         generation(2),
         RithmicAuthorizedSilenceEvidenceFault::Heartbeat,
     );
-    let callback_limits = RithmicCallbackLimits::try_new(
-        NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN),
-        NonZeroUsize::new(1_048_576).unwrap_or(NonZeroUsize::MIN),
-        NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN),
-    )
-    .map_err(|_| "silence_evidence_callback_limits_invalid")?;
-    let (mut driver, events) = RithmicProviderDriver::new(config, callback_limits);
+    Ok(RithmicProviderDriver::new(
+        config,
+        silence_callback_limits()?,
+    ))
+}
+
+fn run_authorized_silence_recovery_inner(
+    credentials: &RithmicCredentialBytes,
+) -> Result<(), &'static str> {
+    let generation =
+        |value| SessionGeneration::new(NonZeroU64::new(value).unwrap_or(NonZeroU64::MIN));
+    let (mut driver, events) = fault_injection_driver()?;
 
     for (current, expected) in [
         (generation(1), ProviderInvalidationReason::MessageSilence),
@@ -1545,7 +1592,7 @@ mod tests {
                 "3600".to_string(),
                 "evidence.json".to_string(),
                 revision.clone(),
-                executable.clone(),
+                executable,
                 cargo_lock.clone(),
             ]),
             Ok(RunMode::ProviderObservedSilence {
@@ -1559,14 +1606,21 @@ mod tests {
             parse_run_mode(vec![
                 "--verify-provider-observed-silence-evidence".to_string(),
                 "evidence.json".to_string(),
-                revision.clone(),
-                cargo_lock.clone(),
+                revision,
+                cargo_lock,
             ]),
             Ok(RunMode::VerifyProviderObservedSilence {
                 input: PathBuf::from("evidence.json"),
                 provenance: verifier_provenance,
             })
         );
+    }
+
+    #[test]
+    fn invalid_run_mode_arguments_are_rejected() {
+        let revision = "a".repeat(40);
+        let executable = "b".repeat(64);
+        let cargo_lock = "c".repeat(64);
         for rejected in [
             vec!["--unknown".to_string()],
             vec!["--order-bracket-smoke".to_string()],

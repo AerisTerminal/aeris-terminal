@@ -8,6 +8,12 @@ use super::super::{
 };
 use std::{sync::Arc, time::Instant};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TradeHistoryMode {
+    Covering,
+    LiveOnly,
+}
+
 pub(in crate::market_service) struct TradeModel {
     pub(in crate::market_service) clock: Arc<dyn clock::Clock>,
     pub(in crate::market_service) calendar: calendar::MarketCalendarService,
@@ -38,7 +44,7 @@ pub(in crate::market_service) struct TradeModel {
     pub(in crate::market_service) quiet_stall_recoveries: u32,
     /// Covering history exhausted its retry budget, so the trade stream alone
     /// builds bars until a covering snapshot rejoins and clears this flag.
-    pub(in crate::market_service) live_only: bool,
+    history_mode: TradeHistoryMode,
 }
 
 enum TradeLiveCadence {
@@ -138,7 +144,7 @@ impl TradeModel {
             history_boundary_unix_nanos: i64::MIN,
             last_trade_at: None,
             quiet_stall_recoveries: 0,
-            live_only: false,
+            history_mode: TradeHistoryMode::Covering,
         })
     }
 
@@ -156,7 +162,7 @@ impl TradeModel {
         self.last_publication_at = self.clock.monotonic();
         self.last_trade_at = None;
         self.quiet_stall_recoveries = 0;
-        self.live_only = false;
+        self.mark_history_rejoined();
         if let TradeLiveCadence::Tick { trades, forming } = &mut self.cadence {
             *forming = *trades;
         }
@@ -205,7 +211,7 @@ impl TradeModel {
         self.last_trade_sequence = None;
         self.last_publication_at = self.clock.monotonic();
         self.last_trade_at = None;
-        self.live_only = true;
+        self.history_mode = TradeHistoryMode::LiveOnly;
         self.replay_buffered()
     }
 
@@ -349,6 +355,83 @@ impl TradeModel {
             .saturating_mul(1_000_000)
     }
 
+    pub(in crate::market_service) fn is_live_only(&self) -> bool {
+        self.history_mode == TradeHistoryMode::LiveOnly
+    }
+
+    pub(in crate::market_service) fn mark_history_rejoined(&mut self) {
+        self.history_mode = TradeHistoryMode::Covering;
+    }
+
+    fn fixed_trade_bar(
+        &self,
+        last: MarketBar,
+        trade: &MarketTrade,
+        exchange_nanos: i64,
+        seconds: i64,
+    ) -> Result<Option<MarketBar>, &'static str> {
+        let trade_seconds = exchange_nanos.div_euclid(1_000_000_000);
+        if trade_seconds < last.exchange_timestamp_seconds {
+            return Ok(None);
+        }
+        let elapsed = trade_seconds - last.exchange_timestamp_seconds;
+        if elapsed < seconds {
+            // A period the provider closed is never revised by a live
+            // trade; the period it caught open always is.
+            if self.last_trade_sequence.is_none()
+                && self.forming_tail_sequence != Some(last.source_sequence)
+            {
+                return Ok(None);
+            }
+            updated_trade_bar(last, trade).map(Some)
+        } else {
+            let intervals = elapsed.div_euclid(seconds);
+            let start_seconds = last
+                .exchange_timestamp_seconds
+                .checked_add(intervals.saturating_mul(seconds))
+                .ok_or("Trade-built live timestamp overflowed")?;
+            started_trade_bar(
+                last,
+                trade,
+                start_seconds
+                    .checked_mul(1_000_000_000)
+                    .ok_or("Trade-built live timestamp overflowed")?,
+            )
+            .map(Some)
+        }
+    }
+
+    fn calendar_trade_bar(
+        &self,
+        last: MarketBar,
+        trade: &MarketTrade,
+        exchange_nanos: i64,
+        period: calendar::CalendarBarPeriod,
+    ) -> Result<Option<MarketBar>, &'static str> {
+        let last_bucket = self.stamped_bar_bucket(last.exchange_timestamp_unix_nanos, period);
+        let trade_bucket = self.calendar.bar_bucket(
+            &self.series.instrument_id,
+            exchange_nanos.div_euclid(1_000_000),
+            period,
+        );
+        let Some(trade_bucket) = trade_bucket else {
+            return Ok(None);
+        };
+        if let Some(last_bucket) = last_bucket
+            && trade_bucket < last_bucket
+        {
+            return Ok(None);
+        }
+        if last_bucket == Some(trade_bucket) {
+            updated_trade_bar(last, trade).map(Some)
+        } else {
+            let next_open = self.calendar_bar_open(exchange_nanos, period);
+            if next_open <= last.exchange_timestamp_unix_nanos {
+                return Ok(None);
+            }
+            started_trade_bar(last, trade, next_open).map(Some)
+        }
+    }
     pub(in crate::market_service) fn apply_trade(
         &mut self,
         trade: &MarketTrade,
@@ -386,34 +469,10 @@ impl TradeModel {
         };
         let next = match self.cadence {
             TradeLiveCadence::Fixed { seconds } => {
-                let trade_seconds = exchange_nanos.div_euclid(1_000_000_000);
-                if trade_seconds < last.exchange_timestamp_seconds {
+                let Some(bar) = self.fixed_trade_bar(last, trade, exchange_nanos, seconds)? else {
                     return Ok(false);
-                }
-                let elapsed = trade_seconds - last.exchange_timestamp_seconds;
-                if elapsed < seconds {
-                    // A period the provider closed is never revised by a live
-                    // trade; the period it caught open always is.
-                    if self.last_trade_sequence.is_none()
-                        && self.forming_tail_sequence != Some(last.source_sequence)
-                    {
-                        return Ok(false);
-                    }
-                    updated_rithmic_bar(last, trade, last.exchange_timestamp_unix_nanos)?
-                } else {
-                    let intervals = elapsed.div_euclid(seconds);
-                    let start_seconds = last
-                        .exchange_timestamp_seconds
-                        .checked_add(intervals.saturating_mul(seconds))
-                        .ok_or_else(|| "Trade-built live timestamp overflowed".to_string())?;
-                    started_rithmic_bar(
-                        last,
-                        trade,
-                        start_seconds
-                            .checked_mul(1_000_000_000)
-                            .ok_or_else(|| "Trade-built live timestamp overflowed".to_string())?,
-                    )?
-                }
+                };
+                bar
             }
             TradeLiveCadence::Tick {
                 trades,
@@ -421,37 +480,18 @@ impl TradeModel {
             } => {
                 if *forming >= trades {
                     *forming = 1;
-                    started_rithmic_bar(last, trade, exchange_nanos)?
+                    started_trade_bar(last, trade, exchange_nanos)?
                 } else {
                     *forming = forming.saturating_add(1);
-                    updated_rithmic_bar(last, trade, exchange_nanos)?
+                    updated_trade_bar(last, trade)?
                 }
             }
             TradeLiveCadence::Calendar { period } => {
-                let last_bucket =
-                    self.stamped_bar_bucket(last.exchange_timestamp_unix_nanos, period);
-                let trade_bucket = self.calendar.bar_bucket(
-                    &self.series.instrument_id,
-                    exchange_nanos.div_euclid(1_000_000),
-                    period,
-                );
-                let Some(trade_bucket) = trade_bucket else {
+                let Some(bar) = self.calendar_trade_bar(last, trade, exchange_nanos, period)?
+                else {
                     return Ok(false);
                 };
-                if let Some(last_bucket) = last_bucket
-                    && trade_bucket < last_bucket
-                {
-                    return Ok(false);
-                }
-                if last_bucket == Some(trade_bucket) {
-                    updated_rithmic_bar(last, trade, last.exchange_timestamp_unix_nanos)?
-                } else {
-                    let next_open = self.calendar_bar_open(exchange_nanos, period);
-                    if next_open <= last.exchange_timestamp_unix_nanos {
-                        return Ok(false);
-                    }
-                    started_rithmic_bar(last, trade, next_open)?
-                }
+                bar
             }
         };
         self.commit_trade_bar(last, next, trade)?;
@@ -465,7 +505,7 @@ impl TradeModel {
         trade: &MarketTrade,
         exchange_nanos: i64,
     ) -> Result<bool, String> {
-        if !self.live_only {
+        if !self.is_live_only() {
             return Err("Trade-built live handoff has no history".to_string());
         }
         let open_nanos = match self.cadence {
@@ -552,31 +592,27 @@ impl TradeModel {
     }
 }
 
-pub(in crate::market_service) fn updated_rithmic_bar(
-    mut bar: MarketBar,
-    trade: &MarketTrade,
-    _exchange_timestamp_unix_nanos: i64,
-) -> Result<MarketBar, String> {
+fn updated_trade_bar(mut bar: MarketBar, trade: &MarketTrade) -> Result<MarketBar, &'static str> {
     bar.high = bar.high.max(trade.price);
     bar.low = bar.low.min(trade.price);
     bar.close = trade.price;
     bar.volume = bar
         .volume
         .checked_add(trade.quantity)
-        .ok_or_else(|| "Trade-built live volume overflowed".to_string())?;
+        .ok_or("Trade-built live volume overflowed")?;
     Ok(bar)
 }
 
-pub(in crate::market_service) fn started_rithmic_bar(
+fn started_trade_bar(
     completed: MarketBar,
     trade: &MarketTrade,
     exchange_timestamp_unix_nanos: i64,
-) -> Result<MarketBar, String> {
+) -> Result<MarketBar, &'static str> {
     Ok(MarketBar {
         source_sequence: completed
             .source_sequence
             .checked_add(1)
-            .ok_or_else(|| "Trade-built live sequence overflowed".to_string())?,
+            .ok_or("Trade-built live sequence overflowed")?,
         exchange_timestamp_seconds: exchange_timestamp_unix_nanos.div_euclid(1_000_000_000),
         exchange_timestamp_unix_nanos,
         open: trade.price,

@@ -2,9 +2,9 @@
 
 use aeris_crypto_common::{
     BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
-    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, book::BookEvent,
 };
-use aeris_market_data::{DepthSnapshot, EventMetadata, QualifiedTimestamp, TopOfBookQuote};
+use aeris_market_data::{DepthSnapshot, TopOfBookQuote};
 use serde::Deserialize;
 
 use crate::trades::parse_rfc3339_nanos;
@@ -99,25 +99,10 @@ impl CoinbaseBookState {
     /// Returns an error if domain validation fails.
     pub fn to_depth_snapshot(
         &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
+        event: BookEvent<'_>,
         exchange_nanos: i64,
-        received_unix_nanos: i64,
     ) -> CryptoResult<DepthSnapshot> {
-        let metadata = EventMetadata {
-            provider_id: "coinbase".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("coinbase", exchange_nanos);
         self.book
             .to_depth_snapshot(metadata, MAXIMUM_COINBASE_BOOK_LEVELS)
     }
@@ -126,25 +111,10 @@ impl CoinbaseBookState {
     #[must_use]
     pub fn to_top_of_book(
         &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
+        event: BookEvent<'_>,
         exchange_nanos: i64,
-        received_unix_nanos: i64,
     ) -> Option<TopOfBookQuote> {
-        let metadata = EventMetadata {
-            provider_id: "coinbase".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("coinbase", exchange_nanos);
         self.book.to_top_of_book(metadata)
     }
 }
@@ -231,7 +201,7 @@ mod tests {
             ]}]"#
                 .to_string(),
         )
-        .unwrap();
+        .expect("valid fixture JSON");
         let msgs = decode_l2_events(&snap_raw, 1_700_000_000_000_000_000).expect("decode snap");
         let mut state = CoinbaseBookState::new();
         assert_eq!(state.apply(&msgs[0]), CoinbaseBookApplyOutcome::Updated);
@@ -250,7 +220,7 @@ mod tests {
             ]}]"#
                 .to_string(),
         )
-        .unwrap();
+        .expect("valid fixture JSON");
         let upd = decode_l2_events(&upd_raw, 1_700_000_001_000_000_000).expect("decode upd");
         assert_eq!(state.apply(&upd[0]), CoinbaseBookApplyOutcome::Updated);
         assert_eq!(

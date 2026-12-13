@@ -201,6 +201,22 @@ struct TicketMarket {
     scale: u8,
     touch: TicketTouch,
 }
+enum ConfirmationError {
+    WaitingForPrice,
+    NoAccount,
+    Locked(String),
+    Protection(&'static str),
+}
+impl ConfirmationError {
+    fn message(self) -> String {
+        match self {
+            Self::WaitingForPrice => tr!(panels::TICKET_PRICE_WAITING).to_string(),
+            Self::NoAccount => tr!(aeris_localization::trading::CHOOSE_TRADING_ACCOUNT).to_string(),
+            Self::Locked(message) => message,
+            Self::Protection(reason) => reason.to_string(),
+        }
+    }
+}
 
 /// The ticket's select menus; at most one is open.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,6 +440,147 @@ impl WorkspaceSurface {
         }
     }
 
+    fn confirmation_account(
+        &self,
+        side: aeris_trading::OrderSide,
+        price_units: Option<i64>,
+        market: Option<&TicketMarket>,
+        cx: &App,
+    ) -> Result<String, ConfirmationError> {
+        let settings = self.trading_pnl.order_entry.ticket;
+        Ok(if self.bar_replay_on(cx) {
+            let replay = self
+                .bar_replay_ticket(cx)
+                .and_then(|replay| replay.touch)
+                .ok_or(ConfirmationError::WaitingForPrice)?;
+            self.order_template_choice(cx)
+                .replay_bracket(
+                    settings.bracket(),
+                    price_units.unwrap_or(replay.close_units),
+                    replay.tick_units,
+                )
+                .map_err(ConfirmationError::Protection)?;
+            tr!(panels::REPLAY_ACCOUNT).to_string()
+        } else {
+            let store = self.lifecycle.trading_store();
+            let set = store.as_ref().and_then(|store| store.read(cx).current());
+            let selected = self.trading_pnl.order_entry.selected_account_id.as_ref();
+            let account = selected
+                .and_then(|id| set.and_then(|set| set.accounts.iter().find(|a| &a.id == id)))
+                .ok_or(ConfirmationError::NoAccount)?;
+            if let Some(reason) = self.selected_account_lock_reason(cx) {
+                return Err(ConfirmationError::Locked(tr!(
+                    aeris_localization::trading::ACCOUNT_LOCKED_REASON,
+                    account = account.display_name,
+                    reason = reason
+                )));
+            }
+            let touch = market.map_or_default(|market| market.touch);
+            self.order_template_choice(cx)
+                .ticket_protection(
+                    settings.bracket(),
+                    touch.entry_reference(side, price_units),
+                    touch.tick,
+                )
+                .map_err(ConfirmationError::Protection)?;
+            account.display_name.clone()
+        })
+    }
+    fn describe_ticket_legs(
+        &self,
+        order_quantity: f64,
+        cx: &App,
+        mut append: impl FnMut(TicketNumber, u32, DistanceUnit, f64) -> Option<()>,
+    ) {
+        let settings = self.trading_pnl.order_entry.ticket;
+        match self.order_template_choice(cx) {
+            OrderTemplateChoice::Template(template) => {
+                append(
+                    TicketNumber::Stop,
+                    template.stop_offset,
+                    template.distance_unit,
+                    order_quantity,
+                );
+                for target in template.targets {
+                    append(
+                        TicketNumber::Target,
+                        target.offset,
+                        template.distance_unit,
+                        order_quantity * f64::from(target.quantity) / f64::from(template.quantity),
+                    );
+                }
+            }
+            OrderTemplateChoice::None if settings.bracket_enabled => {
+                append(
+                    TicketNumber::Stop,
+                    settings.stop,
+                    settings.distance_unit,
+                    order_quantity,
+                );
+                append(
+                    TicketNumber::Target,
+                    settings.target,
+                    settings.distance_unit,
+                    order_quantity,
+                );
+            }
+            _ => {}
+        }
+    }
+    fn append_ticket_prices(
+        &self,
+        message: &mut String,
+        limit: &ChartLimit,
+        side: aeris_trading::OrderSide,
+        tick: i64,
+        cx: &App,
+    ) -> Result<(), &'static str> {
+        let Some(product) = self.product.as_ref() else {
+            return Err(tr!(aeris_localization::trading::CHOOSE_SYMBOL_FIRST));
+        };
+        let quantity = self.trading_pnl.order_entry.quantity;
+        let metadata = self
+            .chart
+            .as_ref()
+            .map(|chart| chart.read(cx).trading_snapshot().instrument);
+        let long = side == aeris_trading::OrderSide::Buy;
+        let order_quantity = quantity
+            .chart_size()
+            .ok_or(tr!(aeris_localization::trading::ORDER_PRICE_INVALID))?;
+        self.describe_ticket_legs(
+            order_quantity,
+            cx,
+            |leg: TicketNumber, distance: u32, unit: DistanceUnit, size: f64| -> Option<()> {
+                let ticks = unit.ticks(distance, limit.units, tick)?;
+                let offset = i64::from(ticks)
+                    .checked_mul(tick)?
+                    .checked_mul(side.sign())?;
+                let (name, level) = match leg {
+                    TicketNumber::Stop => ("SL", limit.units.checked_sub(offset)?),
+                    TicketNumber::Target => ("TP", limit.units.checked_add(offset)?),
+                };
+                write!(
+                    message,
+                    "\n{name} {}",
+                    market_price_text(level, product.price_scale)
+                )
+                .ok()?;
+                if let Some(metadata) = &metadata
+                    && let Some(currency) = metadata.currency.as_deref()
+                    && let Some(pnl) = metadata.projected_pnl(
+                        chart_decimal(limit.units, limit.scale)?,
+                        chart_decimal(level, limit.scale)?,
+                        long,
+                        size,
+                    )
+                {
+                    write!(message, " · {pnl:+.2} {currency}").ok()?;
+                }
+                Some(())
+            },
+        );
+        Ok(())
+    }
     /// Validates the order ticket's current order for `side` and formats its confirmation message.
     pub(super) fn summarize_ticket_order(
         &mut self,
@@ -441,49 +598,12 @@ impl WorkspaceSurface {
             .product
             .as_ref()
             .ok_or_else(|| tr!(aeris_localization::trading::CHOOSE_SYMBOL_FIRST).to_string())?;
-        let settings = self.trading_pnl.order_entry.ticket;
         let quantity = self.trading_pnl.order_entry.quantity;
         let market = self.current_ticket_market(cx);
         let price_units = limit.map(|limit| limit.units);
-        let account_name = if self.bar_replay_on(cx) {
-            let replay = self
-                .bar_replay_ticket(cx)
-                .and_then(|replay| replay.touch)
-                .ok_or_else(|| tr!(panels::TICKET_PRICE_WAITING).to_string())?;
-            self.order_template_choice(cx)
-                .replay_bracket(
-                    settings.bracket(),
-                    price_units.unwrap_or(replay.close_units),
-                    replay.tick_units,
-                )
-                .map_err(str::to_string)?;
-            tr!(panels::REPLAY_ACCOUNT).to_string()
-        } else {
-            let store = self.lifecycle.trading_store();
-            let set = store.as_ref().and_then(|store| store.read(cx).current());
-            let selected = self.trading_pnl.order_entry.selected_account_id.as_ref();
-            let account = selected
-                .and_then(|id| set.and_then(|set| set.accounts.iter().find(|a| &a.id == id)))
-                .ok_or_else(|| {
-                    tr!(aeris_localization::trading::CHOOSE_TRADING_ACCOUNT).to_string()
-                })?;
-            if let Some(reason) = self.selected_account_lock_reason(cx) {
-                return Err(tr!(
-                    aeris_localization::trading::ACCOUNT_LOCKED_REASON,
-                    account = account.display_name,
-                    reason = reason
-                ));
-            }
-            let touch = market.as_ref().map_or_default(|market| market.touch);
-            self.order_template_choice(cx)
-                .ticket_protection(
-                    settings.bracket(),
-                    touch.entry_reference(side, price_units),
-                    touch.tick,
-                )
-                .map_err(str::to_string)?;
-            account.display_name.clone()
-        };
+        let account_name = self
+            .confirmation_account(side, price_units, market.as_ref(), cx)
+            .map_err(ConfirmationError::message)?;
         let side_label = match side {
             aeris_trading::OrderSide::Buy => tr!(aeris_localization::trading::BUY_ACTION),
             aeris_trading::OrderSide::Sell => tr!(aeris_localization::trading::SELL_ACTION),
@@ -504,77 +624,7 @@ impl WorkspaceSurface {
             && let Some(market) = market
             && let Some(tick) = market.touch.tick
         {
-            let metadata = self
-                .chart
-                .as_ref()
-                .map(|chart| chart.read(cx).trading_snapshot().instrument);
-            let long = side == aeris_trading::OrderSide::Buy;
-            let order_quantity = quantity
-                .chart_size()
-                .ok_or(tr!(aeris_localization::trading::ORDER_PRICE_INVALID))?;
-            let mut append =
-                |leg: TicketNumber, distance: u32, unit: DistanceUnit, size: f64| -> Option<()> {
-                    let ticks = unit.ticks(distance, limit.units, tick)?;
-                    let offset = i64::from(ticks)
-                        .checked_mul(tick)?
-                        .checked_mul(side.sign())?;
-                    let (name, level) = match leg {
-                        TicketNumber::Stop => ("SL", limit.units.checked_sub(offset)?),
-                        TicketNumber::Target => ("TP", limit.units.checked_add(offset)?),
-                    };
-                    write!(
-                        message,
-                        "\n{name} {}",
-                        market_price_text(level, product.price_scale)
-                    )
-                    .ok()?;
-                    if let Some(metadata) = &metadata
-                        && let Some(currency) = metadata.currency.as_deref()
-                        && let Some(pnl) = metadata.projected_pnl(
-                            chart_decimal(limit.units, limit.scale)?,
-                            chart_decimal(level, limit.scale)?,
-                            long,
-                            size,
-                        )
-                    {
-                        write!(message, " · {pnl:+.2} {currency}").ok()?;
-                    }
-                    Some(())
-                };
-            match self.order_template_choice(cx) {
-                OrderTemplateChoice::Template(template) => {
-                    append(
-                        TicketNumber::Stop,
-                        template.stop_offset,
-                        template.distance_unit,
-                        order_quantity,
-                    );
-                    for target in template.targets {
-                        append(
-                            TicketNumber::Target,
-                            target.offset,
-                            template.distance_unit,
-                            order_quantity * f64::from(target.quantity)
-                                / f64::from(template.quantity),
-                        );
-                    }
-                }
-                OrderTemplateChoice::None if settings.bracket_enabled => {
-                    append(
-                        TicketNumber::Stop,
-                        settings.stop,
-                        settings.distance_unit,
-                        order_quantity,
-                    );
-                    append(
-                        TicketNumber::Target,
-                        settings.target,
-                        settings.distance_unit,
-                        order_quantity,
-                    );
-                }
-                _ => {}
-            }
+            self.append_ticket_prices(&mut message, limit, side, tick, cx)?;
         }
         Ok(message)
     }
@@ -1683,14 +1733,13 @@ pub(super) fn snapped_chart_price_units(
     if !scaled.is_finite() {
         return None;
     }
-    let rounded = scaled.round().to_i64()?;
-    let snapped = match tick.filter(|tick| *tick > 0) {
-        Some(tick) => {
-            let steps = (scaled / (tick as f64)).round().to_i64()?;
-            steps.checked_mul(tick)?
-        }
-        None => rounded,
-    };
+    // Count complete half ticks before rounding up to a whole tick. Doubling
+    // preserves the fractional boundary without converting the tick to f64.
+    let tick = tick.filter(|tick| *tick > 0).unwrap_or(1);
+    let half_ticks = (scaled * 2.0).to_u64()? / u64::try_from(tick).ok()?;
+    let snapped = i64::try_from(half_ticks.div_ceil(2))
+        .ok()?
+        .checked_mul(tick)?;
     (snapped > 0).then_some(snapped)
 }
 
@@ -1878,6 +1927,56 @@ fn flat_button(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -> 
 
 /// The order template the ticket, the trading shortcuts and the chart trade bar place their
 /// brackets with; None keeps the ticket's own bracket.
+fn template_menu(
+    state: &TradingOrderControlsState<'_>,
+    saved: Option<&[OrderTemplate]>,
+    choice: &OrderTemplateChoice,
+) -> MenuPanel {
+    let theme = state.theme;
+    let terminal = state.terminal.clone();
+    let app = state.app.clone();
+    let none = MenuRow::compact(
+        "ticket_order_template_none",
+        tr!(order_templates::NONE),
+        theme,
+    )
+    .detail(tr!(order_templates::NONE_DETAIL))
+    .checked(*choice == OrderTemplateChoice::None)
+    .on_click(move |_, _, cx| {
+        terminal.update(cx, |terminal, terminal_cx| {
+            terminal.select_order_template(None, terminal_cx);
+        });
+        app.update(cx, WorkspaceSurface::close_ticket_menu);
+    });
+    let templates = saved
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .map(|(index, template)| {
+            let chosen = matches!(choice, OrderTemplateChoice::Template(chosen)
+                    if chosen.template_id == template.template_id);
+            order_template_row(state, index, template, chosen)
+        });
+    let terminal = state.terminal.clone();
+    let app = state.app.clone();
+    let new = MenuRow::compact(
+        "ticket_order_template_new",
+        tr!(order_templates::NEW_TEMPLATE),
+        theme,
+    )
+    .leading_icon(header_icon(HugeIcon::Add))
+    .on_click(move |_, window, cx| {
+        app.update(cx, WorkspaceSurface::close_ticket_menu);
+        terminal.update(cx, |terminal, terminal_cx| {
+            terminal.open_order_template_editor(OrderTemplateDraft::New, window, terminal_cx);
+        });
+    });
+    select_menu("ticket_order_template_menu", theme).children(
+        std::iter::once(none)
+            .chain(templates)
+            .chain(std::iter::once(new)),
+    )
+}
 fn order_template_field(state: &TradingOrderControlsState<'_>) -> Div {
     let theme = state.theme;
     let colors = theme.colors;
@@ -1887,51 +1986,7 @@ fn order_template_field(state: &TradingOrderControlsState<'_>) -> Div {
         .map(|set| set.order_templates.as_slice());
     let choice = OrderTemplateChoice::resolve(saved, state.order_template);
     let open = state.controls.open_menu == Some(TicketMenu::OrderTemplate);
-    let menu = open.then(|| {
-        let terminal = state.terminal.clone();
-        let app = state.app.clone();
-        let none = MenuRow::compact(
-            "ticket_order_template_none",
-            tr!(order_templates::NONE),
-            theme,
-        )
-        .detail(tr!(order_templates::NONE_DETAIL))
-        .checked(choice == OrderTemplateChoice::None)
-        .on_click(move |_, _, cx| {
-            terminal.update(cx, |terminal, terminal_cx| {
-                terminal.select_order_template(None, terminal_cx);
-            });
-            app.update(cx, WorkspaceSurface::close_ticket_menu);
-        });
-        let templates = saved
-            .unwrap_or_default()
-            .iter()
-            .enumerate()
-            .map(|(index, template)| {
-                let chosen = matches!(&choice, OrderTemplateChoice::Template(chosen)
-                    if chosen.template_id == template.template_id);
-                order_template_row(state, index, template, chosen)
-            });
-        let terminal = state.terminal.clone();
-        let app = state.app.clone();
-        let new = MenuRow::compact(
-            "ticket_order_template_new",
-            tr!(order_templates::NEW_TEMPLATE),
-            theme,
-        )
-        .leading_icon(header_icon(HugeIcon::Add))
-        .on_click(move |_, window, cx| {
-            app.update(cx, WorkspaceSurface::close_ticket_menu);
-            terminal.update(cx, |terminal, terminal_cx| {
-                terminal.open_order_template_editor(OrderTemplateDraft::New, window, terminal_cx);
-            });
-        });
-        select_menu("ticket_order_template_menu", theme).children(
-            std::iter::once(none)
-                .chain(templates)
-                .chain(std::iter::once(new)),
-        )
-    });
+    let menu = open.then(|| template_menu(state, saved, &choice));
     let value = match &choice {
         OrderTemplateChoice::None => tr!(order_templates::NONE).to_string(),
         OrderTemplateChoice::Template(template) => template.name.clone(),
@@ -1982,11 +2037,48 @@ fn order_template_row(
     chosen: bool,
 ) -> MenuRow {
     let theme = state.theme;
+    let actions = template_actions(state, index, template);
+    let terminal = state.terminal.clone();
+    let app = state.app.clone();
+    let key = order_template_key(&template.template_id);
+    let quantity = aeris_desktop::trading::OrderQuantity::whole(u64::from(template.quantity));
+    MenuRow::compact(
+        ("ticket_order_template_option", index),
+        template.name.clone(),
+        theme,
+    )
+    .detail(tr!(
+        order_templates::TEMPLATE_DETAIL,
+        quantity = template.quantity,
+        stop = match template.distance_unit {
+            DistanceUnit::Ticks => template.stop_offset.to_string(),
+            DistanceUnit::Percent => format!("{}%", percent_distance_text(template.stop_offset)),
+        }
+    ))
+    .checked(chosen)
+    .trailing(actions)
+    .on_click(move |_, window, cx| {
+        terminal.update(cx, |terminal, terminal_cx| {
+            terminal.select_order_template(key, terminal_cx);
+        });
+        app.update(cx, |surface, surface_cx| {
+            if let Some(quantity) = quantity {
+                surface.set_order_quantity(quantity, window, surface_cx);
+            }
+            surface.close_ticket_menu(surface_cx);
+        });
+    })
+}
+fn template_actions(
+    state: &TradingOrderControlsState<'_>,
+    index: usize,
+    template: &OrderTemplate,
+) -> Div {
     let name = template.name.as_str();
     let edit = template.clone();
     let duplicate = template.clone();
     let delete = template.clone();
-    let actions = div()
+    div()
         .flex()
         .items_center()
         .gap_1()
@@ -2027,37 +2119,7 @@ fn order_template_row(
                 },
             )
             .danger_on_hover(),
-        );
-    let terminal = state.terminal.clone();
-    let app = state.app.clone();
-    let key = order_template_key(&template.template_id);
-    let quantity = aeris_desktop::trading::OrderQuantity::whole(u64::from(template.quantity));
-    MenuRow::compact(
-        ("ticket_order_template_option", index),
-        template.name.clone(),
-        theme,
-    )
-    .detail(tr!(
-        order_templates::TEMPLATE_DETAIL,
-        quantity = template.quantity,
-        stop = match template.distance_unit {
-            DistanceUnit::Ticks => template.stop_offset.to_string(),
-            DistanceUnit::Percent => format!("{}%", percent_distance_text(template.stop_offset)),
-        }
-    ))
-    .checked(chosen)
-    .trailing(actions)
-    .on_click(move |_, window, cx| {
-        terminal.update(cx, |terminal, terminal_cx| {
-            terminal.select_order_template(key, terminal_cx);
-        });
-        app.update(cx, |surface, surface_cx| {
-            if let Some(quantity) = quantity {
-                surface.set_order_quantity(quantity, window, surface_cx);
-            }
-            surface.close_ticket_menu(surface_cx);
-        });
-    })
+        )
 }
 
 /// A template row's button; it closes the menu and does not choose the row.
@@ -2117,11 +2179,10 @@ const BRACKET_MODES: [(Text, bool); 3] = [
     (panels::TICKET_BRACKET_TP_ONLY, false),
 ];
 
-fn bracket_fields(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -> Div {
+fn bracket_mode(state: &TradingOrderControlsState<'_>, enabled: bool) -> AnyElement {
     let theme = state.theme;
     let colors = theme.colors;
-    let enabled = state.trading.order_entry.ticket.bracket_enabled;
-    let mode = if enabled {
+    if enabled {
         let open = state.controls.open_menu == Some(TicketMenu::BracketMode);
         let menu = open.then(|| {
             select_menu("ticket_bracket_mode_menu", theme).children(
@@ -2158,7 +2219,13 @@ fn bracket_fields(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
             .child(field_value(BRACKET_MODES[0].0.get()))
             .child(chevron(colors.text_tertiary))
             .into_any_element()
-    };
+    }
+}
+fn bracket_fields(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) -> Div {
+    let theme = state.theme;
+    let colors = theme.colors;
+    let enabled = state.trading.order_entry.ticket.bracket_enabled;
+    let mode = bracket_mode(state, enabled);
     let leg = |label: &'static str, number: TicketNumber| {
         let field = if enabled {
             field_frame(theme).when(state.controls.invalid(number), |field| {
@@ -2514,7 +2581,7 @@ mod tests {
         assert_eq!(buy_draft.status, ChartOrderStatus::Working);
         assert_eq!(buy_draft.price, 101.5);
         assert_eq!(buy_draft.quantity, 2.0);
-        assert!(buy_draft.annotations.is_empty());
+        assert_eq!(buy_draft.annotations.len(), 0);
 
         let sell_draft =
             build_ticket_limit_draft_order(9_850, 2, aeris_trading::OrderSide::Sell, 1.0)
@@ -2545,6 +2612,48 @@ mod tests {
             base_revision: 0,
         };
         assert!(is_ticket_limit_draft_intent(&intent));
+    }
+
+    #[test]
+    fn chart_drag_rounds_once_at_the_half_tick() {
+        for (price, expected) in [
+            (100.0, 10_000),
+            (100.125_f64.next_down(), 10_000),
+            (100.125, 10_025),
+            (100.125_f64.next_up(), 10_025),
+        ] {
+            assert_eq!(
+                snapped_chart_price_units(price, 2, Some(25)),
+                Some(expected)
+            );
+        }
+        assert_eq!(snapped_chart_price_units(14.99, 0, Some(10)), Some(10));
+        assert_eq!(snapped_chart_price_units(15.0, 0, Some(10)), Some(20));
+        assert_eq!(snapped_chart_price_units(4.99, 0, Some(10)), None);
+        for tick in [None, Some(0), Some(-1)] {
+            assert_eq!(snapped_chart_price_units(1.5, 0, tick), Some(2));
+        }
+    }
+
+    #[test]
+    fn chart_drag_keeps_large_ticks_exact_and_rejects_overflow() {
+        let tick = (1_i64 << 53) + 1;
+        assert_eq!(
+            snapped_chart_price_units(2_f64.powi(52), 0, Some(tick)),
+            None
+        );
+        assert_eq!(
+            snapped_chart_price_units(2_f64.powi(53), 0, Some(tick)),
+            Some(tick)
+        );
+        assert_eq!(
+            snapped_chart_price_units(9.0e18, 0, Some(5_000_000_000_000_000_000)),
+            None
+        );
+        for price in [-1.0, f64::INFINITY, f64::MAX, 2_f64.powi(63)] {
+            assert_eq!(snapped_chart_price_units(price, 0, Some(1)), None);
+        }
+        assert_eq!(snapped_chart_price_units(1.0, u32::MAX, None), None);
     }
 
     #[test]

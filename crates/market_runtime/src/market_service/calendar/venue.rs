@@ -65,53 +65,20 @@ impl ExchangeRule {
             session_end_unix_nanos: None,
             next_open_unix_nanos: None,
         };
-        let Ok(nanos) = u32::try_from(at_nanos.rem_euclid(1_000_000_000)) else {
-            return unknown();
-        };
-        let Some(at) = DateTime::<Utc>::from_timestamp(at_nanos.div_euclid(1_000_000_000), nanos)
-        else {
-            return unknown();
-        };
-        let (zone, open_hour, close_hour, open_minute, close_minute) = match self {
-            Self::CmeGlobex | Self::Cfe => (Chicago, 17, 16, 0, 0),
-            Self::UsEquity => (New_York, 4, 20, 0, 0),
+        let at = DateTime::<Utc>::from_timestamp_nanos(at_nanos);
+        let zone = match self {
+            Self::CmeGlobex | Self::Cfe => Chicago,
+            Self::UsEquity => New_York,
         };
         let local = at.with_timezone(&zone);
-        let mut sessions = Vec::with_capacity(12);
-        for offset in -2..=9 {
-            let Some(day) = local
-                .date_naive()
-                .checked_add_signed(Duration::days(offset))
-            else {
-                continue;
-            };
-            let weekday = day.weekday();
-            let (start, end) = match self {
-                Self::CmeGlobex | Self::Cfe if weekday == Weekday::Sun => (
-                    point(zone, day, open_hour, open_minute),
-                    point(zone, day + Duration::days(1), close_hour, close_minute),
-                ),
-                Self::CmeGlobex | Self::Cfe
-                    if matches!(
-                        weekday,
-                        Weekday::Mon | Weekday::Tue | Weekday::Wed | Weekday::Thu
-                    ) =>
-                {
-                    (
-                        point(zone, day, open_hour, open_minute),
-                        point(zone, day + Duration::days(1), close_hour, close_minute),
-                    )
-                }
-                Self::UsEquity if weekday != Weekday::Sat && weekday != Weekday::Sun => (
-                    point(zone, day, open_hour, open_minute),
-                    point(zone, day, close_hour, close_minute),
-                ),
-                _ => continue,
-            };
-            if let (Some(start), Some(end)) = (start, end) {
-                sessions.push((start, end));
-            }
-        }
+        let sessions: Vec<_> = (-2..=9)
+            .filter_map(|offset| {
+                local
+                    .date_naive()
+                    .checked_add_signed(Duration::days(offset))
+            })
+            .filter_map(|day| self.session_bounds(day))
+            .collect();
         let active = sessions
             .iter()
             .find(|(start, end)| *start <= at && at < *end);
@@ -143,6 +110,23 @@ impl ExchangeRule {
             session_start_unix_nanos: start.and_then(|time| time.timestamp_nanos_opt()),
             session_end_unix_nanos: end.and_then(|time| time.timestamp_nanos_opt()),
             next_open_unix_nanos: next.and_then(|(start, _)| start.timestamp_nanos_opt()),
+        }
+    }
+
+    fn session_bounds(self, day: NaiveDate) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        match self {
+            Self::CmeGlobex | Self::Cfe
+                if !matches!(day.weekday(), Weekday::Fri | Weekday::Sat) =>
+            {
+                Some((
+                    point(Chicago, day, 17, 0)?,
+                    point(Chicago, day.succ_opt()?, 16, 0)?,
+                ))
+            }
+            Self::UsEquity if !matches!(day.weekday(), Weekday::Sat | Weekday::Sun) => {
+                Some((point(New_York, day, 4, 0)?, point(New_York, day, 20, 0)?))
+            }
+            _ => None,
         }
     }
 }

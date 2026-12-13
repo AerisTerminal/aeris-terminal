@@ -188,9 +188,9 @@ impl RithmicBarCache {
         exchange: &str,
         symbol: &str,
         interval_seconds: u32,
-        price_scale: u8,
-        quantity_scale: u8,
+        scales: (u8, u8),
     ) -> Option<&SeriesBarCache> {
+        let (price_scale, quantity_scale) = scales;
         let key = (exchange.to_string(), symbol.to_string(), interval_seconds);
         if !self.entries.contains_key(&key) {
             let loaded = self
@@ -214,10 +214,10 @@ impl RithmicBarCache {
         exchange: &str,
         symbol: &str,
         interval_seconds: u32,
-        price_scale: u8,
-        quantity_scale: u8,
+        scales: (u8, u8),
         closed_bars: &[MarketBar],
     ) {
+        let (price_scale, quantity_scale) = scales;
         if closed_bars.is_empty() {
             return;
         }
@@ -373,26 +373,28 @@ mod tests {
             // Directory may not exist yet.
         }
         let mut cache = RithmicBarCache::with_directory(Some(dir.clone()));
-        let first = vec![sample_bar(600, 100_00), sample_bar(660, 101_00)];
-        cache.store_closed("CME", "NQZ6", 60, 2, 0, &first);
+        let first = vec![sample_bar(600, 10_000), sample_bar(660, 10_100)];
+        cache.store_closed("CME", "NQZ6", 60, (2, 0), &first);
 
         let mut reloaded = RithmicBarCache::with_directory(Some(dir.clone()));
         let hit = reloaded
-            .get("CME", "NQZ6", 60, 2, 0)
+            .get("CME", "NQZ6", 60, (2, 0))
             .expect("disk cache hit");
         assert_eq!(hit.bars.len(), 2);
         assert_eq!(hit.covered_start_seconds, 600);
         assert_eq!(hit.covered_end_seconds, 660);
 
-        let tail = vec![sample_bar(660, 101_50), sample_bar(720, 102_00)];
-        reloaded.store_closed("CME", "NQZ6", 60, 2, 0, &tail);
-        let updated = reloaded.get("CME", "NQZ6", 60, 2, 0).expect("updated hit");
+        let tail = vec![sample_bar(660, 10_150), sample_bar(720, 10_200)];
+        reloaded.store_closed("CME", "NQZ6", 60, (2, 0), &tail);
+        let updated = reloaded
+            .get("CME", "NQZ6", 60, (2, 0))
+            .expect("updated hit");
         assert_eq!(updated.bars.len(), 3);
-        assert_eq!(updated.bars[1].close, 101_50);
+        assert_eq!(updated.bars[1].close, 10_150);
         assert_eq!(updated.covered_end_seconds, 720);
 
         // Mismatched scales are rejected cleanly.
-        assert!(reloaded.get("CME", "NQZ6", 60, 4, 0).is_none());
+        assert!(reloaded.get("CME", "NQZ6", 60, (4, 0)).is_none());
 
         if fs::remove_dir_all(&dir).is_err() {
             // Best-effort cleanup.

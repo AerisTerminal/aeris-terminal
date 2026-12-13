@@ -811,112 +811,91 @@ fn push_line_comment_runs(
     push_run(runs, comment_slice.len(), palette.comment, base);
 }
 
-fn tokenize_rust_runs(text: &str, base: &TextRun, palette: RustPalette) -> Vec<TextRun> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut runs = Vec::with_capacity(32);
-    let mut i = 0;
-
-    while i < len {
-        // Line comment: // ... \n (highlighting Study SDK `@directive` tags)
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            push_line_comment_runs(&text[start..i], &mut runs, base, palette);
-            continue;
-        }
-        // Block comment: /* ... */
-        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(len);
-            push_run(&mut runs, i - start, palette.comment, base);
-            continue;
-        }
-        // Attribute: #[...]
-        if bytes[i] == b'#' && i + 1 < len && bytes[i + 1] == b'[' {
-            let start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i < len && depth > 0 {
-                if bytes[i] == b'[' {
-                    depth += 1;
-                } else if bytes[i] == b']' {
-                    depth -= 1;
+fn attribute_len(bytes: &[u8]) -> usize {
+    let mut depth = 1;
+    for (index, byte) in bytes.iter().enumerate().skip(2) {
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return index + 1;
                 }
-                i += 1;
             }
-            push_run(&mut runs, i - start, palette.sdk, base);
-            continue;
+            _ => {}
         }
-        // String literal: "..."
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            push_run(&mut runs, i - start, palette.string, base);
-            continue;
-        }
-        // Number literal
-        if bytes[i].is_ascii_digit() {
-            let start = i;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
-            {
-                i += 1;
-            }
-            push_run(&mut runs, i - start, palette.number, base);
-            continue;
-        }
-        // Identifier / keyword / SDK namespace / type / function / macro
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &text[start..i];
-            if i < len && bytes[i] == b'!' {
-                i += 1;
-                push_run(&mut runs, i - start, palette.function, base);
-                continue;
-            }
-            let is_call = bytes.get(i) == Some(&b'(');
-            let color = if is_rust_keyword(word) {
-                palette.keyword
-            } else if is_study_sdk_namespace(word) {
-                palette.sdk
-            } else if is_rust_type(word) {
-                palette.ty
-            } else if is_call {
-                palette.function
-            } else {
-                base.color
-            };
-            push_run(&mut runs, i - start, color, base);
-            continue;
-        }
-        // Any other UTF-8 character (punctuation, whitespace, non-ASCII).
-        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
-        push_run(&mut runs, ch_len, base.color, base);
-        i += ch_len;
     }
+    bytes.len()
+}
 
+fn string_len(bytes: &[u8]) -> usize {
+    let mut escaped = false;
+    for (index, byte) in bytes.iter().enumerate().skip(1) {
+        if escaped {
+            escaped = false;
+        } else if *byte == b'\\' {
+            escaped = true;
+        } else if *byte == b'"' {
+            return index + 1;
+        }
+    }
+    bytes.len()
+}
+
+fn identifier_run(text: &str, base: &TextRun, palette: RustPalette) -> (usize, Hsla) {
+    let len = text
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+        .count();
+    let word = &text[..len];
+    let next = text.as_bytes().get(len);
+    if next == Some(&b'!') {
+        return (len + 1, palette.function);
+    }
+    let is_call = next == Some(&b'(');
+    let color = if is_rust_keyword(word) {
+        palette.keyword
+    } else if is_study_sdk_namespace(word) {
+        palette.sdk
+    } else if is_rust_type(word) {
+        palette.ty
+    } else if is_call {
+        palette.function
+    } else {
+        base.color
+    };
+    (len, color)
+}
+
+fn tokenize_rust_runs(mut text: &str, base: &TextRun, palette: RustPalette) -> Vec<TextRun> {
+    let mut runs = Vec::with_capacity(32);
+    while let Some(&first) = text.as_bytes().first() {
+        if text.starts_with("//") {
+            let len = text.find('\n').unwrap_or(text.len());
+            push_line_comment_runs(&text[..len], &mut runs, base, palette);
+            text = &text[len..];
+            continue;
+        }
+        let (len, color) = match first {
+            b'/' if text.starts_with("/*") => (
+                text[2..].find("*/").map_or(text.len(), |end| end + 4),
+                palette.comment,
+            ),
+            b'#' if text.starts_with("#[") => (attribute_len(text.as_bytes()), palette.sdk),
+            b'"' => (string_len(text.as_bytes()), palette.string),
+            b'0'..=b'9' => {
+                let len = text
+                    .bytes()
+                    .take_while(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_'))
+                    .count();
+                (len, palette.number)
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => identifier_run(text, base, palette),
+            _ => (text.chars().next().map_or(1, char::len_utf8), base.color),
+        };
+        push_run(&mut runs, len, color, base);
+        text = &text[len..];
+    }
     runs
 }
 
@@ -969,6 +948,19 @@ mod tests {
             assert!(runs.iter().any(|r| r.color == palette.ty));
             assert!(runs.iter().any(|r| r.color == palette.string));
             assert!(runs.iter().any(|r| r.color == palette.number));
+            for (token, expected) in [
+                ("#[outer[inner]]", palette.sdk),
+                ("#[incomplete", palette.sdk),
+                (r#""escaped \" quote""#, palette.string),
+                ("\"unfinished 🦀\\", palette.string),
+                ("/* café */", palette.comment),
+                ("/* incomplete", palette.comment),
+            ] {
+                let runs = tokenize_rust_runs(token, &base, palette);
+                assert_eq!(runs.len(), 1, "{token}");
+                assert_eq!(runs[0].len, token.len(), "{token}");
+                assert_eq!(runs[0].color, expected, "{token}");
+            }
         }
     }
 
@@ -1005,7 +997,8 @@ mod tests {
             runs.iter().any(|r| r.underline.is_some_and(|u| u.wavy)),
             "expected wavy diagnostic underline"
         );
-        let (p_start, p_tok) = completion_prefix_at_cursor("let v = ta::em", 14).unwrap();
+        let (p_start, p_tok) = completion_prefix_at_cursor("let v = ta::em", 14)
+            .expect("completion_prefix_at_cursor should be present");
         assert_eq!(p_start, 8);
         assert_eq!(p_tok, "ta::em");
         let doc = doc_at_byte_offset(src, 20).expect("ta::ema doc");

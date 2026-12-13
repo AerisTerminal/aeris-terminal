@@ -9,7 +9,7 @@ pub struct RithmicKitUnavailable;
 /// Runtime-selected protocol backend.
 #[derive(Debug)]
 pub enum RithmicProtocolBackend {
-    Kit(RithmicProtocolCodec),
+    Kit,
     Unavailable(RithmicKitUnavailable),
 }
 
@@ -19,7 +19,7 @@ impl RithmicProtocolBackend {
     pub const fn detected() -> Self {
         #[cfg(rithmic_kit)]
         {
-            Self::Kit(RithmicProtocolCodec)
+            Self::Kit
         }
         #[cfg(not(rithmic_kit))]
         {
@@ -30,7 +30,7 @@ impl RithmicProtocolBackend {
     /// Reports whether the installed kit was available during this build.
     #[must_use]
     pub const fn is_available(&self) -> bool {
-        matches!(self, Self::Kit(_))
+        matches!(self, Self::Kit)
     }
 
     /// Encodes one allowlisted request when the kit is available.
@@ -40,7 +40,7 @@ impl RithmicProtocolBackend {
     /// Returns a bounded protocol error or [`ProtocolError::KitUnavailable`].
     pub fn encode(&self, request: OutboundRequest<'_>) -> Result<SensitiveFrame, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.encode(request),
+            Self::Kit => RithmicProtocolCodec::encode(request),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -52,7 +52,7 @@ impl RithmicProtocolBackend {
     /// Returns a bounded protocol error or [`ProtocolError::KitUnavailable`].
     pub fn decode_control(&self, frame: &[u8]) -> Result<DecodedControlMessage, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.decode_control(frame),
+            Self::Kit => RithmicProtocolCodec::decode_control(frame),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -69,7 +69,7 @@ impl RithmicProtocolBackend {
         frame: &[u8],
     ) -> Result<Option<crate::DecodedMarketMessage>, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.decode_market(frame),
+            Self::Kit => RithmicProtocolCodec::decode_market(frame),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -84,7 +84,7 @@ impl RithmicProtocolBackend {
         frame: &[u8],
     ) -> Result<crate::DecodedCatalogMessage, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.decode_catalog(frame),
+            Self::Kit => RithmicProtocolCodec::decode_catalog(frame),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -99,7 +99,7 @@ impl RithmicProtocolBackend {
         frame: &[u8],
     ) -> Result<crate::DecodedHistoryMessage, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.decode_history(frame),
+            Self::Kit => RithmicProtocolCodec::decode_history(frame),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -115,7 +115,7 @@ impl RithmicProtocolBackend {
         frame: &[u8],
     ) -> Result<Option<crate::DecodedOrderMessage>, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.decode_order(frame),
+            Self::Kit => RithmicProtocolCodec::decode_order(frame),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -127,7 +127,7 @@ impl RithmicProtocolBackend {
     /// Returns a bounded protocol error or [`ProtocolError::KitUnavailable`].
     pub fn decode_pnl(&self, frame: &[u8]) -> Result<crate::DecodedPnlMessage, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.decode_pnl(frame),
+            Self::Kit => RithmicProtocolCodec::decode_pnl(frame),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -142,7 +142,7 @@ impl RithmicProtocolBackend {
         frame: &[u8],
     ) -> Result<crate::DecodedRepositoryMessage, ProtocolError> {
         match self {
-            Self::Kit(codec) => codec.decode_repository(frame),
+            Self::Kit => RithmicProtocolCodec::decode_repository(frame),
             Self::Unavailable(_) => Err(ProtocolError::KitUnavailable),
         }
     }
@@ -197,15 +197,79 @@ impl RithmicPlant {
     }
 }
 
+/// Independent data families on the ticker plant's market-data subscription.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RithmicDataFamily {
+    Trades = 1,
+    Quotes = 2,
+    OrderBook = 4,
+}
+
+/// Read-only market-data families enabled for one selected instrument.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RithmicReadOnlySubscription(u8);
+
+impl RithmicReadOnlySubscription {
+    pub const ALL: Self = Self(Self::LEVEL_ONE.0 | RithmicDataFamily::OrderBook as u8);
+    pub const QUOTES_AND_DEPTH: Self =
+        Self(RithmicDataFamily::Quotes as u8 | RithmicDataFamily::OrderBook as u8);
+    pub const LEVEL_ONE: Self =
+        Self(RithmicDataFamily::Trades as u8 | RithmicDataFamily::Quotes as u8);
+
+    pub(crate) fn level_one_fallback(self) -> Option<Self> {
+        let level_one = Self(self.0 & Self::LEVEL_ONE.0);
+        (self.order_book() && !level_one.is_empty()).then_some(level_one)
+    }
+
+    #[cfg(test)]
+    pub(crate) const EMPTY: Self = Self(0);
+
+    /// Creates a non-empty read-only market-data selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when every market-data family is disabled.
+    pub fn try_new(
+        families: impl IntoIterator<Item = RithmicDataFamily>,
+    ) -> Result<Self, ProtocolError> {
+        let selection = Self(
+            families
+                .into_iter()
+                .fold(0, |mask, family| mask | family as u8),
+        );
+        if selection.is_empty() {
+            return Err(ProtocolError::EmptyMarketDataSelection);
+        }
+        Ok(selection)
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[must_use]
+    pub const fn trades(self) -> bool {
+        self.0 & RithmicDataFamily::Trades as u8 != 0
+    }
+
+    #[must_use]
+    pub const fn quotes(self) -> bool {
+        self.0 & RithmicDataFamily::Quotes as u8 != 0
+    }
+
+    #[must_use]
+    pub const fn order_book(self) -> bool {
+        self.0 & RithmicDataFamily::OrderBook as u8 != 0
+    }
+}
+
 /// Complete market-data subscription request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MarketDataSubscription<'a> {
     pub symbol: &'a str,
     pub exchange: &'a str,
     pub action: SubscriptionAction,
-    pub trades: bool,
-    pub quotes: bool,
-    pub order_book: bool,
+    pub subscription: RithmicReadOnlySubscription,
 }
 
 /// Read-only depth-by-order subscription request.
@@ -477,7 +541,7 @@ impl RithmicProtocolCodec {
     /// # Errors
     ///
     /// Returns a bounded validation, encoding, or kit-availability error.
-    pub fn encode(self, request: OutboundRequest<'_>) -> Result<SensitiveFrame, ProtocolError> {
+    pub fn encode(request: OutboundRequest<'_>) -> Result<SensitiveFrame, ProtocolError> {
         encode_request(request)
     }
 
@@ -486,7 +550,7 @@ impl RithmicProtocolCodec {
     /// # Errors
     ///
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
-    pub fn decode_control(self, frame: &[u8]) -> Result<DecodedControlMessage, ProtocolError> {
+    pub fn decode_control(frame: &[u8]) -> Result<DecodedControlMessage, ProtocolError> {
         decode_control(frame)
     }
 
@@ -498,7 +562,6 @@ impl RithmicProtocolCodec {
     ///
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
     pub fn decode_market(
-        self,
         frame: &[u8],
     ) -> Result<Option<crate::DecodedMarketMessage>, ProtocolError> {
         crate::market::decode(frame)
@@ -509,10 +572,7 @@ impl RithmicProtocolCodec {
     /// # Errors
     ///
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
-    pub fn decode_catalog(
-        self,
-        frame: &[u8],
-    ) -> Result<crate::DecodedCatalogMessage, ProtocolError> {
+    pub fn decode_catalog(frame: &[u8]) -> Result<crate::DecodedCatalogMessage, ProtocolError> {
         crate::catalog::decode(frame)
     }
 
@@ -521,10 +581,7 @@ impl RithmicProtocolCodec {
     /// # Errors
     ///
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
-    pub fn decode_history(
-        self,
-        frame: &[u8],
-    ) -> Result<crate::DecodedHistoryMessage, ProtocolError> {
+    pub fn decode_history(frame: &[u8]) -> Result<crate::DecodedHistoryMessage, ProtocolError> {
         crate::history::decode(frame)
     }
 
@@ -534,10 +591,7 @@ impl RithmicProtocolCodec {
     /// # Errors
     ///
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
-    pub fn decode_order(
-        self,
-        frame: &[u8],
-    ) -> Result<Option<crate::DecodedOrderMessage>, ProtocolError> {
+    pub fn decode_order(frame: &[u8]) -> Result<Option<crate::DecodedOrderMessage>, ProtocolError> {
         crate::order_plant::decode(frame)
     }
 
@@ -546,7 +600,7 @@ impl RithmicProtocolCodec {
     /// # Errors
     ///
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
-    pub fn decode_pnl(self, frame: &[u8]) -> Result<crate::DecodedPnlMessage, ProtocolError> {
+    pub fn decode_pnl(frame: &[u8]) -> Result<crate::DecodedPnlMessage, ProtocolError> {
         crate::pnl_plant::decode(frame)
     }
 
@@ -556,7 +610,6 @@ impl RithmicProtocolCodec {
     ///
     /// Returns an error for oversized, malformed, unsupported, or unbounded input.
     pub fn decode_repository(
-        self,
         frame: &[u8],
     ) -> Result<crate::DecodedRepositoryMessage, ProtocolError> {
         crate::repository_plant::decode(frame)
@@ -793,9 +846,7 @@ mod kit {
     fn encode_market_data(request: MarketDataSubscription<'_>) -> Result<Vec<u8>, ProtocolError> {
         validate_field("symbol", request.symbol)?;
         validate_field("exchange", request.exchange)?;
-        let update_bits = u32::from(request.trades)
-            | (u32::from(request.quotes) << 1)
-            | (u32::from(request.order_book) << 2);
+        let update_bits = u32::from(request.subscription.0);
         if update_bits == 0 {
             return Err(ProtocolError::EmptyMarketDataSelection);
         }
@@ -940,8 +991,7 @@ mod kit {
             template_id: TIME_BAR_REPLAY_REQUEST,
             user_msg: request
                 .correlation_id
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default(),
+                .map_or_else(Vec::new, |id| vec![id.to_string()]),
             symbol: Some(request.symbol.to_string()),
             exchange: Some(request.exchange.to_string()),
             bar_type: Some(bar_type),
@@ -986,8 +1036,7 @@ mod kit {
             template_id: TICK_BAR_REPLAY_REQUEST,
             user_msg: request
                 .correlation_id
-                .map(|id| vec![id.to_string()])
-                .unwrap_or_default(),
+                .map_or_else(Vec::new, |id| vec![id.to_string()]),
             symbol: Some(request.symbol.to_string()),
             exchange: Some(request.exchange.to_string()),
             bar_type: Some(rti::request_tick_bar_replay::BarType::TickBar.into()),
@@ -1114,20 +1163,7 @@ mod kit {
             }
             SYSTEM_INFO_RESPONSE => decode_systems(frame),
             LOGIN_RESPONSE => decode_login(frame),
-            LOGOUT_RESPONSE => {
-                let response =
-                    rti::ResponseLogout::decode(frame).map_err(|_| ProtocolError::Decode)?;
-                validate_response_fields(&response.user_msg, &response.rp_code)?;
-                if !accepted(&response.rp_code) {
-                    aeris_observability::diagnostic!(
-                        "Aeris Rithmic logout rejected (template 13): rp_code={:?}",
-                        response.rp_code
-                    );
-                }
-                Ok(DecodedControlMessage::Logout {
-                    accepted: accepted(&response.rp_code),
-                })
-            }
+            LOGOUT_RESPONSE => decode_logout(frame),
             HEARTBEAT_RESPONSE => {
                 let response =
                     rti::ResponseHeartbeat::decode(frame).map_err(|_| ProtocolError::Decode)?;
@@ -1142,33 +1178,55 @@ mod kit {
             MARKET_DATA_RESPONSE => {
                 let response = rti::ResponseMarketDataUpdate::decode(frame)
                     .map_err(|_| ProtocolError::Decode)?;
-                validate_response_fields(&response.user_msg, &response.rp_code)?;
-                if !accepted(&response.rp_code) {
-                    aeris_observability::diagnostic!(
-                        "Aeris Rithmic market data subscription rejected (template 101): rp_code={:?}",
-                        response.rp_code
-                    );
-                }
                 Ok(DecodedControlMessage::MarketDataSubscription {
-                    accepted: accepted(&response.rp_code),
+                    accepted: subscription_accepted(
+                        &response.user_msg,
+                        &response.rp_code,
+                        MARKET_DATA_RESPONSE,
+                    )?,
                 })
             }
             DEPTH_BY_ORDER_UPDATES_RESPONSE => {
                 let response = rti::ResponseDepthByOrderUpdates::decode(frame)
                     .map_err(|_| ProtocolError::Decode)?;
-                validate_response_fields(&response.user_msg, &response.rp_code)?;
-                if !accepted(&response.rp_code) {
-                    aeris_observability::diagnostic!(
-                        "Aeris Rithmic depth-by-order subscription rejected (template 118): rp_code={:?}",
-                        response.rp_code
-                    );
-                }
                 Ok(DecodedControlMessage::DepthByOrderSubscription {
-                    accepted: accepted(&response.rp_code),
+                    accepted: subscription_accepted(
+                        &response.user_msg,
+                        &response.rp_code,
+                        DEPTH_BY_ORDER_UPDATES_RESPONSE,
+                    )?,
                 })
             }
             template => Err(ProtocolError::UnsupportedTemplate(template)),
         }
+    }
+
+    fn decode_logout(frame: &[u8]) -> Result<DecodedControlMessage, ProtocolError> {
+        let response = rti::ResponseLogout::decode(frame).map_err(|_| ProtocolError::Decode)?;
+        validate_response_fields(&response.user_msg, &response.rp_code)?;
+        let accepted = accepted(&response.rp_code);
+        if !accepted {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic logout rejected (template 13): rp_code={:?}",
+                response.rp_code
+            );
+        }
+        Ok(DecodedControlMessage::Logout { accepted })
+    }
+
+    fn subscription_accepted(
+        user_msg: &[String],
+        codes: &[String],
+        template: i32,
+    ) -> Result<bool, ProtocolError> {
+        validate_response_fields(user_msg, codes)?;
+        let accepted = accepted(codes);
+        if !accepted {
+            aeris_observability::diagnostic!(
+                "Aeris Rithmic subscription rejected (template {template}): rp_code={codes:?}"
+            );
+        }
+        Ok(accepted)
     }
 
     fn decode_systems(frame: &[u8]) -> Result<DecodedControlMessage, ProtocolError> {
@@ -1349,8 +1407,8 @@ mod tests {
     }
 
     const FIXTURE_ACCOUNT: crate::RithmicAccountKey<'static> = crate::RithmicAccountKey {
-        fcm_id: "fixture-fcm",
-        ib_id: "fixture-ib",
+        fcm: "fixture-fcm",
+        ib: "fixture-ib",
         account_id: "fixture-account",
     };
 
@@ -1358,38 +1416,17 @@ mod tests {
         crate::RithmicDecimal::try_new(units, 2).expect("fixture scale is bounded")
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn every_outbound_request() -> Vec<OutboundRequest<'static>> {
-        use crate::{
-            AccountListRequest, AccountRmsInfoRequest, BracketLevelUpdateRequest,
-            BracketOrderRequest, CancelAllOrdersRequest, CancelOrderRequest,
-            ExchangePermissionsRequest, ExecutionReplayRequest, ExitPositionRequest,
-            FillHistoryRequest, ModifyOrderRequest, NewOrderRequest, OrderPlantRequest,
-            PnlPlantRequest, PnlPositionUpdatesRequest, RithmicBracketLevel, RithmicOrderDuration,
-            RithmicOrderPlacement, RithmicOrderSide, RithmicOrderType, RithmicUserType,
-            TradeRoutesRequest,
-        };
-        let entry = NewOrderRequest {
-            account: FIXTURE_ACCOUNT,
-            user_tag: "fixture-client-order-1",
-            symbol: "ESM7",
-            exchange: "CME",
-            trade_route: "fixture-route",
-            side: RithmicOrderSide::Buy,
-            quantity: 1,
-            duration: RithmicOrderDuration::Day,
-            order_type: RithmicOrderType::Limit {
-                price: fixture_price(510_025),
-            },
-            placement: RithmicOrderPlacement::Manual,
-        };
-        let level_update = BracketLevelUpdateRequest {
-            account: FIXTURE_ACCOUNT,
-            basket_id: "fixture-basket",
-            current_ticks: 8,
-            new_ticks: 12,
-        };
-        let mut requests = vec![
+    use crate::{
+        AccountListRequest, AccountRmsInfoRequest, BracketLevelUpdateRequest, BracketOrderRequest,
+        CancelAllOrdersRequest, CancelOrderRequest, ExchangePermissionsRequest,
+        ExecutionReplayRequest, ExitPositionRequest, FillHistoryRequest, ModifyOrderRequest,
+        NewOrderRequest, OrderPlantRequest, PnlPlantRequest, PnlPositionUpdatesRequest,
+        RithmicBracketLevel, RithmicOrderDuration, RithmicOrderPlacement, RithmicOrderSide,
+        RithmicOrderType, RithmicUserType, TradeRoutesRequest,
+    };
+
+    fn ticker_requests() -> [OutboundRequest<'static>; 10] {
+        [
             OutboundRequest::DiscoverSystems,
             OutboundRequest::Login(LoginRequest {
                 user: "fixture-user",
@@ -1405,9 +1442,7 @@ mod tests {
                 symbol: "ESM7",
                 exchange: "CME",
                 action: SubscriptionAction::Subscribe,
-                trades: true,
-                quotes: true,
-                order_book: true,
+                subscription: crate::RithmicReadOnlySubscription::ALL,
             }),
             OutboundRequest::DepthByOrder(DepthByOrderSubscription {
                 symbol: "ESM7",
@@ -1430,6 +1465,11 @@ mod tests {
                 symbol: "ESM7",
                 exchange: "CME",
             }),
+        ]
+    }
+
+    fn history_requests() -> [OutboundRequest<'static>; 4] {
+        [
             OutboundRequest::TimeBarUpdate(TimeBarSubscription {
                 symbol: "ESM7",
                 exchange: "CME",
@@ -1462,8 +1502,29 @@ mod tests {
                 maximum_bars: 100,
                 correlation_id: Some("req:2"),
             }),
-        ];
-        let order = [
+        ]
+    }
+
+    fn entry_request() -> NewOrderRequest<'static> {
+        NewOrderRequest {
+            account: FIXTURE_ACCOUNT,
+            user_tag: "fixture-client-order-1",
+            symbol: "ESM7",
+            exchange: "CME",
+            trade_route: "fixture-route",
+            side: RithmicOrderSide::Buy,
+            quantity: 1,
+            duration: RithmicOrderDuration::Day,
+            order_type: RithmicOrderType::Limit {
+                price: fixture_price(510_025),
+            },
+            placement: RithmicOrderPlacement::Manual,
+        }
+    }
+
+    fn order_requests() -> [OrderPlantRequest<'static>; 10] {
+        let entry = entry_request();
+        [
             OrderPlantRequest::LoginInfo,
             OrderPlantRequest::AccountList(AccountListRequest {
                 fcm_id: Some("fixture-fcm"),
@@ -1500,6 +1561,18 @@ mod tests {
                 placement: RithmicOrderPlacement::Manual,
             }),
             OrderPlantRequest::ShowOrders(FIXTURE_ACCOUNT),
+        ]
+    }
+
+    fn bracket_and_account_requests() -> [OrderPlantRequest<'static>; 10] {
+        let entry = entry_request();
+        let level_update = BracketLevelUpdateRequest {
+            account: FIXTURE_ACCOUNT,
+            basket_id: "fixture-basket",
+            current_ticks: 8,
+            new_ticks: 12,
+        };
+        [
             OrderPlantRequest::BracketOrder(BracketOrderRequest {
                 entry,
                 user_type: RithmicUserType::Trader,
@@ -1539,8 +1612,18 @@ mod tests {
                 finish_seconds: 1_800_003_600,
                 maximum_records: Some(100),
             }),
-        ];
-        requests.extend(order.into_iter().map(OutboundRequest::Order));
+        ]
+    }
+
+    fn every_outbound_request() -> Vec<OutboundRequest<'static>> {
+        let mut requests = Vec::from(ticker_requests());
+        requests.extend(history_requests());
+        requests.extend(
+            order_requests()
+                .into_iter()
+                .chain(bracket_and_account_requests())
+                .map(OutboundRequest::Order),
+        );
         requests.extend(
             [
                 PnlPlantRequest::PositionUpdates(PnlPositionUpdatesRequest {
@@ -1556,12 +1639,60 @@ mod tests {
     }
 
     #[test]
+    fn market_data_wire_bits_preserve_every_stream_combination() {
+        use RithmicDataFamily::{OrderBook, Quotes, Trades};
+        use rti::request_market_data_update::Request;
+        let cases = [
+            (
+                RithmicReadOnlySubscription::try_new([Trades]).expect("trades"),
+                1,
+            ),
+            (
+                RithmicReadOnlySubscription::try_new([Quotes]).expect("quotes"),
+                2,
+            ),
+            (RithmicReadOnlySubscription::LEVEL_ONE, 3),
+            (
+                RithmicReadOnlySubscription::try_new([OrderBook]).expect("depth"),
+                4,
+            ),
+            (
+                RithmicReadOnlySubscription::try_new([Trades, OrderBook])
+                    .expect("trades and depth"),
+                5,
+            ),
+            (RithmicReadOnlySubscription::QUOTES_AND_DEPTH, 6),
+            (RithmicReadOnlySubscription::ALL, 7),
+        ];
+        for (action, operation) in [
+            (SubscriptionAction::Subscribe, Request::Subscribe),
+            (SubscriptionAction::Unsubscribe, Request::Unsubscribe),
+        ] {
+            for (subscription, bits) in cases {
+                let frame = RithmicProtocolCodec::encode(OutboundRequest::MarketData(
+                    MarketDataSubscription {
+                        action,
+                        subscription,
+                        symbol: "ESM7",
+                        exchange: "CME",
+                    },
+                ))
+                .expect("market update encodes");
+                let request = rti::RequestMarketDataUpdate::decode(frame.as_bytes())
+                    .expect("market update decodes");
+                assert_eq!(request.template_id, 100);
+                assert_eq!(request.update_bits, Some(bits));
+                assert_eq!(request.request, Some(operation.into()));
+            }
+        }
+    }
+
+    #[test]
     fn outbound_surface_emits_only_allowlisted_templates() {
-        let codec = RithmicProtocolCodec;
         let emitted = every_outbound_request()
             .into_iter()
             .map(|request| {
-                let frame = codec.encode(request).expect("request encodes");
+                let frame = RithmicProtocolCodec::encode(request).expect("request encodes");
                 template_id(&frame)
             })
             .collect::<Vec<_>>();
@@ -1595,8 +1726,7 @@ mod tests {
 
     #[test]
     fn product_code_listing_asks_every_exchange_for_time_of_interest_products() {
-        let frame = RithmicProtocolCodec
-            .encode(OutboundRequest::ProductCodes)
+        let frame = RithmicProtocolCodec::encode(OutboundRequest::ProductCodes)
             .expect("product-code listing encodes");
         let request = rti::RequestProductCodes::decode(frame.as_bytes())
             .expect("product-code listing decodes");
@@ -1644,7 +1774,6 @@ mod tests {
 
     #[test]
     fn control_responses_decode_to_bounded_sanitized_messages() {
-        let codec = RithmicProtocolCodec;
         let systems = rti::ResponseRithmicSystemInfo {
             template_id: 17,
             user_msg: Vec::new(),
@@ -1654,7 +1783,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_control(&systems).expect("systems decode"),
+            RithmicProtocolCodec::decode_control(&systems).expect("systems decode"),
             DecodedControlMessage::Systems {
                 accepted: true,
                 names: vec!["Rithmic Test".to_string()],
@@ -1668,15 +1797,13 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_control(&reject).expect("reject decodes"),
+            RithmicProtocolCodec::decode_control(&reject).expect("reject decodes"),
             DecodedControlMessage::Reject
         );
 
         let forced_logout = rti::ForcedLogout { template_id: 77 }.encode_to_vec();
         assert_eq!(
-            codec
-                .decode_control(&forced_logout)
-                .expect("forced logout decodes"),
+            RithmicProtocolCodec::decode_control(&forced_logout).expect("forced logout decodes"),
             DecodedControlMessage::ForcedLogout
         );
 
@@ -1689,7 +1816,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_control(&malformed_codes),
+            RithmicProtocolCodec::decode_control(&malformed_codes),
             Err(ProtocolError::ResponseCodeShape)
         ));
 
@@ -1700,8 +1827,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec
-                .decode_control(&rejected_subscription)
+            RithmicProtocolCodec::decode_control(&rejected_subscription)
                 .expect("single-code rejection decodes"),
             DecodedControlMessage::MarketDataSubscription { accepted: false }
         );
@@ -1713,12 +1839,14 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec
-                .decode_control(&accepted_depth)
+            RithmicProtocolCodec::decode_control(&accepted_depth)
                 .expect("DBO subscription acknowledgement decodes"),
             DecodedControlMessage::DepthByOrderSubscription { accepted: true }
         );
+    }
 
+    #[test]
+    fn login_decodes_heartbeat_and_unique_user() {
         let login = rti::ResponseLogin {
             template_id: 11,
             template_version: Some(env!("RITHMIC_TEMPLATE_VERSION").to_string()),
@@ -1733,7 +1861,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_control(&login).expect("login decodes"),
+            RithmicProtocolCodec::decode_control(&login).expect("login decodes"),
             DecodedControlMessage::Login {
                 accepted: true,
                 heartbeat_seconds: Some(10.0),
@@ -1745,7 +1873,6 @@ mod tests {
 
     #[test]
     fn every_login_refusal_decodes_as_a_rejection() {
-        let codec = RithmicProtocolCodec;
         let rejection = |codes: &[&str]| {
             rti::ResponseLogin {
                 template_id: 11,
@@ -1768,7 +1895,7 @@ mod tests {
             &["3", "bad username or password"],
         ] {
             assert!(matches!(
-                codec.decode_control(&rejection(codes)),
+                RithmicProtocolCodec::decode_control(&rejection(codes)),
                 Ok(DecodedControlMessage::Login {
                     accepted: false,
                     ..
@@ -1779,7 +1906,6 @@ mod tests {
 
     #[test]
     fn bounds_and_redaction_fail_closed() {
-        let codec = RithmicProtocolCodec;
         let login = LoginRequest {
             user: "fixture-user",
             password: "fixture-password",
@@ -1793,30 +1919,27 @@ mod tests {
         assert!(!debug.contains("fixture-password"));
 
         assert!(matches!(
-            codec.encode(OutboundRequest::MarketData(MarketDataSubscription {
+            RithmicProtocolCodec::encode(OutboundRequest::MarketData(MarketDataSubscription {
                 symbol: "ESM7",
                 exchange: "CME",
                 action: SubscriptionAction::Subscribe,
-                trades: false,
-                quotes: false,
-                order_book: false,
+                subscription: crate::RithmicReadOnlySubscription::EMPTY,
             })),
             Err(ProtocolError::EmptyMarketDataSelection)
         ));
 
         let oversized = vec![0_u8; 1024 * 1024 + 1];
         assert!(matches!(
-            codec.decode_control(&oversized),
+            RithmicProtocolCodec::decode_control(&oversized),
             Err(ProtocolError::FrameTooLarge { .. })
         ));
 
         for system_name in ["Rithmic Paper Trading", "Rithmic 01", "Apex"] {
-            let frame = codec
-                .encode(OutboundRequest::Login(LoginRequest {
-                    system_name,
-                    ..login
-                }))
-                .expect("a discovered system name encodes");
+            let frame = RithmicProtocolCodec::encode(OutboundRequest::Login(LoginRequest {
+                system_name,
+                ..login
+            }))
+            .expect("a discovered system name encodes");
             let wire = rti::RequestLogin::decode(frame.as_bytes()).expect("login wire decodes");
             assert_eq!(wire.system_name.as_deref(), Some(system_name));
         }
@@ -1828,18 +1951,17 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                codec
-                    .encode(OutboundRequest::Login(LoginRequest {
-                        system_name,
-                        ..login
-                    }))
-                    .err(),
+                RithmicProtocolCodec::encode(OutboundRequest::Login(LoginRequest {
+                    system_name,
+                    ..login
+                }))
+                .err(),
                 Some(expected)
             );
         }
 
         assert!(matches!(
-            codec.encode(OutboundRequest::TimeBarReplay(TimeBarReplayRequest {
+            RithmicProtocolCodec::encode(OutboundRequest::TimeBarReplay(TimeBarReplayRequest {
                 symbol: "ESM7",
                 exchange: "CME",
                 bar_type: TimeBarType::Minute,
@@ -1855,7 +1977,6 @@ mod tests {
 
     #[test]
     fn login_wire_uses_installed_version_and_plant_specific_fields() {
-        let codec = RithmicProtocolCodec;
         for (plant, expected_infra, expected_aggregated_quotes) in [
             (
                 RithmicPlant::Ticker,
@@ -1878,16 +1999,15 @@ mod tests {
                 None,
             ),
         ] {
-            let frame = codec
-                .encode(OutboundRequest::Login(LoginRequest {
-                    user: "fixture-user",
-                    password: "fixture-password",
-                    app_name: RITHMIC_APPLICATION_NAME,
-                    app_version: "0.1.0",
-                    system_name: "Rithmic Test",
-                    plant,
-                }))
-                .expect("login encodes");
+            let frame = RithmicProtocolCodec::encode(OutboundRequest::Login(LoginRequest {
+                user: "fixture-user",
+                password: "fixture-password",
+                app_name: RITHMIC_APPLICATION_NAME,
+                app_version: "0.1.0",
+                system_name: "Rithmic Test",
+                plant,
+            }))
+            .expect("login encodes");
             let wire = rti::RequestLogin::decode(frame.as_bytes()).expect("login wire decodes");
             assert_eq!(
                 wire.template_version.as_deref(),
@@ -1901,7 +2021,6 @@ mod tests {
 
     #[test]
     fn successful_login_requires_current_version_and_bounded_heartbeat() {
-        let codec = RithmicProtocolCodec;
         let response = |template_version: Option<&str>, heartbeat_interval| {
             rti::ResponseLogin {
                 template_id: 11,
@@ -1918,22 +2037,22 @@ mod tests {
             .encode_to_vec()
         };
         assert!(matches!(
-            codec.decode_control(&response(Some("broken"), Some(10.0))),
+            RithmicProtocolCodec::decode_control(&response(Some("broken"), Some(10.0))),
             Err(ProtocolError::TemplateVersionMismatch)
         ));
         assert!(matches!(
-            codec.decode_control(&response(None, Some(10.0))),
+            RithmicProtocolCodec::decode_control(&response(None, Some(10.0))),
             Err(ProtocolError::TemplateVersionMismatch)
         ));
         assert!(matches!(
-            codec.decode_control(&response(
+            RithmicProtocolCodec::decode_control(&response(
                 Some(env!("RITHMIC_SCHEMA_TEMPLATE_VERSION")),
                 Some(10.0)
             )),
             Ok(DecodedControlMessage::Login { accepted: true, .. })
         ));
         assert!(matches!(
-            codec.decode_control(&response(
+            RithmicProtocolCodec::decode_control(&response(
                 Some(env!("RITHMIC_TEMPLATE_VERSION")),
                 Some(301.0)
             )),

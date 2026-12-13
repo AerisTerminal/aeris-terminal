@@ -10,6 +10,7 @@
 //! calendar, picker, table, tree, sheet, text-view, and animation stacks are
 //! intentionally omitted from this crate.
 
+mod a11y_disabled;
 pub mod actions;
 pub mod animation;
 mod auto_scroll;

@@ -121,10 +121,10 @@ pub use pnl_plant::{
 pub use protocol::{
     DecodedControlMessage, DepthByOrderSnapshotRequest, DepthByOrderSubscription,
     InstrumentReferenceRequest, InstrumentType, LoginRequest, MarketDataSubscription,
-    OutboundRequest, ProtocolError, RithmicKitUnavailable, RithmicPlant, RithmicProtocolBackend,
-    RithmicProtocolCodec, SearchPattern, SensitiveFrame, SubscriptionAction, SymbolSearchRequest,
-    TickBarReplayRequest, TickBarSubscription, TimeBarReplayRequest, TimeBarSubscription,
-    TimeBarType,
+    OutboundRequest, ProtocolError, RithmicDataFamily, RithmicKitUnavailable, RithmicPlant,
+    RithmicProtocolBackend, RithmicProtocolCodec, RithmicReadOnlySubscription, SearchPattern,
+    SensitiveFrame, SubscriptionAction, SymbolSearchRequest, TickBarReplayRequest,
+    TickBarSubscription, TimeBarReplayRequest, TimeBarSubscription, TimeBarType,
 };
 pub use provider_runtime::{
     ConnectTrigger, NetworkEvent, ProviderCredentialRequirement, ProviderSessionDriver,
@@ -139,8 +139,8 @@ pub use provider_session::{
     RithmicProviderCallback, RithmicProviderCommandError, RithmicProviderConfig,
     RithmicProviderConfigError, RithmicProviderDriver, RithmicProviderDriverError,
     RithmicProviderEventError, RithmicProviderEvents, RithmicProviderInstrument,
-    RithmicReadOnlySubscription, RithmicRetryScheduler, RithmicRetryTicket, RithmicSessionTiming,
-    RithmicSymbolSearch, apply_rithmic_environment_event, try_recv_rithmic_event,
+    RithmicRetryScheduler, RithmicRetryTicket, RithmicSessionTiming, RithmicSymbolSearch,
+    apply_rithmic_environment_event, try_recv_rithmic_event,
 };
 pub use repository_plant::{
     AgreementBodyChunk, DecodedRepositoryMessage, RITHMIC_WEB_AGREEMENTS_URL,

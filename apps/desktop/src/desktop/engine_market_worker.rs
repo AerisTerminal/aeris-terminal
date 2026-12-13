@@ -125,6 +125,8 @@ enum SelectionState {
     },
 }
 
+type SelectedReplacement = (u64, ChartInterval, ReplacementOrigin);
+
 impl SelectionState {
     const fn initial(pending: bool) -> Self {
         if pending {
@@ -197,7 +199,7 @@ impl SelectionState {
     fn finish_selected(
         &mut self,
     ) -> (
-        Option<(u64, ChartInterval, ReplacementOrigin)>,
+        Option<SelectedReplacement>,
         Option<aeris_market_runtime::MarketConsumerEvent>,
     ) {
         match std::mem::replace(self, Self::Settled) {
@@ -354,8 +356,7 @@ impl WorkspaceMarketFactory {
         let consumer_id = allocate_consumer_id(&self.next_consumer_id)?;
         let (worker, mut endpoint) = worker_endpoint_for_market(
             &self.market,
-            workspace_id,
-            pane_id,
+            (workspace_id, pane_id),
             product,
             consumer_id,
             interval,
@@ -427,28 +428,6 @@ const fn checked_add_one(value: u64) -> Option<u64> {
     value.checked_add(1)
 }
 
-#[cfg(test)]
-fn start() -> Result<
-    (
-        MarketWorkerStartup,
-        MarketDataWorker,
-        WorkspaceMarketFactory,
-    ),
-    String,
-> {
-    let product = fixture_public_crypto();
-    let (mut workers, factory) = start_group(
-        aeris_market_providers::start_market_service()?,
-        vec![(DEFAULT_WORKSPACE_ID, product)],
-        crate::desktop::tests::test_trading_service(),
-        Arc::new(aeris_trading_runtime::clock::SystemClock::default()),
-    )?;
-    let (startup, worker) = workers
-        .pop()
-        .ok_or_else(|| "market worker group is empty".to_string())?;
-    Ok((startup, worker, factory))
-}
-
 pub(super) fn start_workspace_tabs(
     market: &MarketService,
     workspace: &WorkspaceState,
@@ -470,8 +449,7 @@ pub(super) fn start_workspace_tabs(
         );
         let (worker, mut endpoint) = worker_endpoint_for_market(
             market,
-            pane.workspace_id,
-            pane.pane_id,
+            (pane.workspace_id, pane.pane_id),
             pane.instrument.unwrap_or_default(),
             pane.consumer_id,
             pane.interval,
@@ -538,6 +516,29 @@ pub(super) fn restored_workspace_boot_plan(
     })
 }
 
+fn restored_interval(
+    requested: Option<ChartInterval>,
+    instrument: Option<&InstallProviderInstrument>,
+    presentation: Option<&aeris_market_runtime::ProviderPresentationDescriptor>,
+) -> Option<ChartInterval> {
+    let Some((instrument, presentation)) = instrument.zip(presentation) else {
+        return Some(requested.unwrap_or(ChartInterval::Minute1));
+    };
+    if let Some(interval) = requested
+        && aeris_market_runtime::resolve_series_key(instrument, interval, presentation).is_ok()
+    {
+        return Some(interval);
+    }
+    let offered = presentation
+        .chart_interval_labels
+        .iter()
+        .filter_map(|label| aeris_market_runtime::persisted_interval(label))
+        .collect::<Vec<_>>();
+    requested
+        .unwrap_or(ChartInterval::Minute1)
+        .nearest_offered(&offered)
+}
+
 fn restored_workspace_pane_specs(
     workspace: &WorkspaceState,
 ) -> Result<(Vec<RestoredWorkspacePaneSpec>, Vec<String>), String> {
@@ -562,33 +563,7 @@ fn restored_workspace_pane_specs(
                         .as_ref()
                         .and_then(aeris_market_runtime::legacy_interval)
                 });
-            let interval = requested
-                .filter(|interval| {
-                    instrument.as_ref().zip(presentation).is_none_or(
-                        |(instrument, presentation)| {
-                            aeris_market_runtime::resolve_series_key(
-                                instrument,
-                                *interval,
-                                presentation,
-                            )
-                            .is_ok()
-                        },
-                    )
-                })
-                .or_else(|| {
-                    let offered = presentation
-                        .into_iter()
-                        .flat_map(|presentation| presentation.chart_interval_labels.iter())
-                        .filter_map(|label| aeris_market_runtime::persisted_interval(label))
-                        .collect::<Vec<_>>();
-                    if instrument.is_none() || presentation.is_none() {
-                        Some(requested.unwrap_or(ChartInterval::Minute1))
-                    } else {
-                        requested
-                            .unwrap_or(ChartInterval::Minute1)
-                            .nearest_offered(&offered)
-                    }
-                });
+            let interval = restored_interval(requested, instrument.as_ref(), presentation);
             let Some(interval) = interval else {
                 notices.push(tr!(workspace::PANE_SKIPPED_INTERVAL, pane = pane.pane_id));
                 continue;
@@ -653,68 +628,9 @@ struct WorkerEndpoint {
     active: bool,
 }
 
-#[cfg(test)]
-fn start_group(
-    market: MarketService,
-    configurations: Vec<(u64, InstallProviderInstrument)>,
-    trading: aeris_trading_runtime::TradingService,
-    clock: Arc<dyn Clock>,
-) -> Result<
-    (
-        Vec<(MarketWorkerStartup, MarketDataWorker)>,
-        WorkspaceMarketFactory,
-    ),
-    String,
-> {
-    let client_id = random_order_book_identity()?;
-    let mut workers = Vec::with_capacity(configurations.len());
-    let mut endpoints = Vec::with_capacity(configurations.len());
-    let mut maximum_workspace_id = 0;
-    let mut maximum_pane_id = 1;
-    let mut maximum_consumer_id = 0;
-    for (workspace_id, product) in configurations {
-        let consumer_id = random_order_book_identity()?;
-        let pane_id = random_order_book_identity()?;
-        maximum_workspace_id = maximum_workspace_id.max(workspace_id);
-        maximum_pane_id = maximum_pane_id.max(pane_id);
-        maximum_consumer_id = maximum_consumer_id.max(consumer_id);
-        let (worker, endpoint) = worker_endpoint_for_market(
-            &market,
-            workspace_id,
-            pane_id,
-            product,
-            consumer_id,
-            ChartInterval::Minute1,
-            (None, INITIAL_GENERATION),
-        );
-        workers.push((worker.startup, worker.worker));
-        endpoints.push(endpoint);
-    }
-    let (addition_tx, addition_rx) = mpsc::sync_channel(WORKSPACE_ADDITION_CAPACITY);
-    spawn_group(
-        market.clone(),
-        client_id,
-        endpoints,
-        Some(addition_rx),
-        trading,
-        clock,
-    )?;
-    Ok((
-        workers,
-        WorkspaceMarketFactory {
-            market,
-            additions: addition_tx,
-            next_workspace_id: Arc::new(AtomicU64::new(maximum_workspace_id.saturating_add(1))),
-            next_pane_id: Arc::new(AtomicU64::new(maximum_pane_id.saturating_add(1))),
-            next_consumer_id: Arc::new(AtomicU64::new(maximum_consumer_id.saturating_add(1))),
-        },
-    ))
-}
-
 fn worker_endpoint_for_market(
     market: &MarketService,
-    workspace_id: u64,
-    pane_id: u64,
+    pane: (u64, u64),
     product: InstallProviderInstrument,
     consumer_id: u64,
     interval: ChartInterval,
@@ -723,8 +639,7 @@ fn worker_endpoint_for_market(
     let wake_market = market.clone();
     worker_endpoint_with_wake(
         Arc::new(move || wake_market.wake_bridges()),
-        workspace_id,
-        pane_id,
+        pane,
         product,
         consumer_id,
         interval,
@@ -734,8 +649,7 @@ fn worker_endpoint_for_market(
 
 fn worker_endpoint_with_wake(
     wake: Arc<dyn Fn() + Send + Sync>,
-    workspace_id: u64,
-    pane_id: u64,
+    (workspace_id, pane_id): (u64, u64),
     product: InstallProviderInstrument,
     consumer_id: u64,
     interval: ChartInterval,
@@ -797,8 +711,7 @@ fn worker_endpoint_with_wake(
 
 #[cfg(test)]
 fn worker_endpoint(
-    workspace_id: u64,
-    pane_id: u64,
+    pane: (u64, u64),
     product: InstallProviderInstrument,
     consumer_id: u64,
     interval: ChartInterval,
@@ -807,8 +720,7 @@ fn worker_endpoint(
 ) -> (WorkspaceMarketPane, EndpointRecord) {
     worker_endpoint_with_wake(
         Arc::new(|| {}),
-        workspace_id,
-        pane_id,
+        pane,
         product,
         consumer_id,
         interval,
@@ -824,7 +736,8 @@ pub(super) fn restored_selection_for_pane_harness(
     interval: ChartInterval,
     consumer_id: u64,
 ) -> aeris_market_runtime::SelectionRequest {
-    let (_, mut record) = worker_endpoint(1, consumer_id, product, consumer_id, interval, None, 1);
+    let (_, mut record) =
+        worker_endpoint((1, consumer_id), product, consumer_id, interval, None, 1);
     record.initial_instrument = aeris_market_runtime::InstrumentRequest::restored(&record.product);
     let mut requests = Vec::new();
     selection_commands::dispatch_initial_selection(&record, StreamRequirements::BARS, |request| {
@@ -1017,6 +930,48 @@ mod tests {
     };
     use std::collections::BTreeMap;
 
+    fn start() -> Result<
+        (
+            MarketWorkerStartup,
+            MarketDataWorker,
+            WorkspaceMarketFactory,
+        ),
+        String,
+    > {
+        let product = fixture_public_crypto();
+        let market = aeris_market_providers::start_market_service()?;
+        let trading = crate::desktop::tests::test_trading_service();
+        let clock = Arc::new(aeris_trading_runtime::clock::SystemClock::default());
+        let client_id = random_order_book_identity()?;
+        let consumer_id = random_order_book_identity()?;
+        let pane_id = random_order_book_identity()?;
+        let (worker, endpoint) = worker_endpoint_for_market(
+            &market,
+            (DEFAULT_WORKSPACE_ID, pane_id),
+            product,
+            consumer_id,
+            ChartInterval::Minute1,
+            (None, INITIAL_GENERATION),
+        );
+        let (additions, receiver) = mpsc::sync_channel(WORKSPACE_ADDITION_CAPACITY);
+        spawn_group(
+            market.clone(),
+            client_id,
+            vec![endpoint],
+            Some(receiver),
+            trading,
+            clock,
+        )?;
+        let factory = WorkspaceMarketFactory {
+            market,
+            additions,
+            next_workspace_id: Arc::new(AtomicU64::new(DEFAULT_WORKSPACE_ID.saturating_add(1))),
+            next_pane_id: Arc::new(AtomicU64::new(pane_id.max(1).saturating_add(1))),
+            next_consumer_id: Arc::new(AtomicU64::new(consumer_id.saturating_add(1))),
+        };
+        Ok((worker.startup, worker.worker, factory))
+    }
+
     fn fixture_descriptor(
         product: &InstallProviderInstrument,
     ) -> aeris_market_runtime::InstrumentDescriptor {
@@ -1116,7 +1071,7 @@ mod tests {
     fn depth_visibility_during_startup_resolution_is_retained_for_the_resolved_demand() {
         let product = fixture_public_crypto();
         let (_pane, mut record) =
-            worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 5);
+            worker_endpoint((1, 2), product, 41, ChartInterval::Minute1, None, 5);
 
         // The order book opens while the restored instrument is still being
         // resolved: no demand exists yet, so the intent is retained for selection.
@@ -1138,8 +1093,7 @@ mod tests {
     fn depth_opened_before_a_restored_selection_resolves_waits_for_the_selection() {
         let market = aeris_market_providers::start_market_service().expect("market runtime");
         let (_pane, mut record) = worker_endpoint(
-            1,
-            2,
+            (1, 2),
             fixture_public_crypto(),
             41,
             ChartInterval::Minute1,
@@ -1161,14 +1115,21 @@ mod tests {
         assert_eq!(record.endpoint.order_book, OrderBookDetail::Depth);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn runtime_snapshot(
+    #[derive(Clone, Copy)]
+    struct PublicationSource {
         consumer_id: u64,
         generation: u64,
-        series: BarSeriesKey,
         provider_generation: u64,
-        price_scale: u32,
-        quantity_scale: u32,
+    }
+
+    fn runtime_snapshot(
+        PublicationSource {
+            consumer_id,
+            generation,
+            provider_generation,
+        }: PublicationSource,
+        series: BarSeriesKey,
+        (price_scale, quantity_scale): (u32, u32),
         bars: Vec<MarketBar>,
         publication_generation: u64,
         forming: bool,
@@ -1191,12 +1152,13 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn runtime_update(
-        consumer_id: u64,
-        generation: u64,
+        PublicationSource {
+            consumer_id,
+            generation,
+            provider_generation,
+        }: PublicationSource,
         series: BarSeriesKey,
-        provider_generation: u64,
         bar: MarketBar,
         forming: bool,
         publication_generation: u64,
@@ -1216,34 +1178,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn runtime_bar_bridge_keeps_coordinator_envelopes_and_rejects_retired_selection() {
-        use aeris_market_runtime::fence::{ConsumerTag, EpochSequence, Fenced};
-        let product = fixture_public_crypto();
-        let (mut pane, record) =
-            worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
-        let series = series_key(&product, ChartInterval::Minute1).expect("series");
-        let bar = MarketBar {
-            source_sequence: 1,
-            exchange_timestamp_seconds: 60,
-            exchange_timestamp_unix_nanos: 60_000_000_000,
+    fn minute_bar(sequence: u64) -> MarketBar {
+        let seconds = i64::try_from(sequence).expect("sequence") * 60;
+        MarketBar {
+            source_sequence: sequence,
+            exchange_timestamp_seconds: seconds,
+            exchange_timestamp_unix_nanos: seconds * 1_000_000_000,
             open: 100,
             high: 110,
             low: 90,
             close: 105,
             volume: 7,
-        };
+        }
+    }
+
+    fn projected_event(message: PaneProjectionEvent) -> Option<MarketRuntimeEvent> {
+        match message {
+            PaneProjectionEvent::RuntimeProjection(projection) => Some(projection.event.value),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn runtime_bar_bridge_keeps_coordinator_envelopes_and_rejects_retired_selection() {
+        use aeris_market_runtime::fence::{ConsumerTag, EpochSequence, Fenced};
+        let product = fixture_public_crypto();
+        let (mut pane, record) =
+            worker_endpoint((1, 2), product.clone(), 41, ChartInterval::Minute1, None, 3);
+        let series = series_key(&product, ChartInterval::Minute1).expect("series");
+        let bar = minute_bar(1);
         let mut epochs = EpochSequence::<ConsumerTag>::default();
         let epoch = epochs.next();
         let snapshot = |generation| Fenced {
             epoch,
             value: MarketRuntimeEvent::SeriesSnapshot(runtime_snapshot(
-                41,
-                generation,
+                PublicationSource {
+                    consumer_id: 41,
+                    generation,
+                    provider_generation: product.session_generation,
+                },
                 series.clone(),
-                product.session_generation,
-                product.price_scale,
-                product.quantity_scale,
+                (product.price_scale, product.quantity_scale),
                 vec![bar],
                 1,
                 false,
@@ -1256,10 +1231,12 @@ mod tests {
         let tail = Fenced {
             epoch,
             value: MarketRuntimeEvent::SeriesUpdate(runtime_update(
-                41,
-                3,
+                PublicationSource {
+                    consumer_id: 41,
+                    generation: 3,
+                    provider_generation: product.session_generation,
+                },
                 series,
-                product.session_generation,
                 bar,
                 true,
                 2,
@@ -1298,7 +1275,7 @@ mod tests {
 
         let product = fixture_futures_contracts().remove(0);
         let (_worker, record) =
-            worker_endpoint(2, 9, product.clone(), 41, ChartInterval::Minute5, None, 7);
+            worker_endpoint((2, 9), product.clone(), 41, ChartInterval::Minute5, None, 7);
         assert_eq!(record.workspace_id, 2);
         assert_eq!(record.endpoint.consumer_id, 41);
         assert_eq!(record.product.instrument_id, product.instrument_id);
@@ -1309,7 +1286,7 @@ mod tests {
     fn workspace_endpoint_keeps_click_before_queued_viewport_and_engine_selection() {
         let product = fixture_public_crypto();
         let (pane, record) =
-            worker_endpoint(2, 9, product.clone(), 41, ChartInterval::Minute1, None, 7);
+            worker_endpoint((2, 9), product.clone(), 41, ChartInterval::Minute1, None, 7);
         let provider_selection = SelectProviderInstrument {
             startup_resolve: false,
             consumer_id: 0,
@@ -1358,8 +1335,7 @@ mod tests {
     fn catalog_endpoint_defers_demand_and_starts_selection_at_one() {
         let placeholder = fixture_futures_contract("MNQ");
         let (pane, mut record) = worker_endpoint(
-            DEFAULT_WORKSPACE_ID,
-            9,
+            (DEFAULT_WORKSPACE_ID, 9),
             placeholder,
             41,
             ChartInterval::Minute1,
@@ -1452,7 +1428,7 @@ mod tests {
     fn loading_worker_startup_routes_catalog_events() {
         let product = fixture_futures_contracts().remove(0);
         let (mut pane, mut record) =
-            worker_endpoint(2, 9, product.clone(), 41, ChartInterval::Minute5, None, 7);
+            worker_endpoint((2, 9), product.clone(), 41, ChartInterval::Minute5, None, 7);
         let startup = &pane.startup;
         assert_eq!(startup.product, product);
         assert_eq!(startup.interval, ChartInterval::Minute5);
@@ -1488,7 +1464,7 @@ mod tests {
             }, .. })] if *received_epoch == epoch && result.search_generation == 3
         ));
 
-        let mut selected = product.clone();
+        let mut selected = product;
         selected.selection_generation = 5;
         assert!(runtime::deliver_provider_catalog_event(
             &mut record,
@@ -1628,8 +1604,7 @@ mod tests {
         let mut requests = Vec::new();
         for (pane, expected) in plan.panes.iter().zip(&instruments) {
             let (worker, mut record) = worker_endpoint(
-                pane.workspace_id,
-                pane.pane_id,
+                (pane.workspace_id, pane.pane_id),
                 pane.instrument.clone().expect("saved pane instrument"),
                 pane.consumer_id,
                 pane.interval,
@@ -1664,8 +1639,7 @@ mod tests {
         let pane = &plan.panes[0];
         assert!(pane.instrument.is_none());
         let (worker, mut record) = worker_endpoint(
-            pane.workspace_id,
-            pane.pane_id,
+            (pane.workspace_id, pane.pane_id),
             pane.instrument.clone().unwrap_or_default(),
             pane.consumer_id,
             pane.interval,
@@ -1799,12 +1773,13 @@ mod tests {
         let mut product = fixture_futures_contract("MNQ");
         product.quantity_scale = 8;
         let publication = runtime_snapshot(
-            1,
-            1,
+            PublicationSource {
+                consumer_id: 1,
+                generation: 1,
+                provider_generation: 8,
+            },
             series_key(&product, ChartInterval::Minute1).expect("series"),
-            8,
-            2,
-            8,
+            (2, 8),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 1_700_000_000,
@@ -1844,12 +1819,13 @@ mod tests {
         let bound = fixture_descriptor(&selected);
         let series = series_key(&selected, ChartInterval::Minute1).expect("series");
         let snapshot = runtime_snapshot(
-            1,
-            1,
+            PublicationSource {
+                consumer_id: 1,
+                generation: 1,
+                provider_generation: 8,
+            },
             series,
-            8,
-            8,
-            8,
+            (8, 8),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 60,
@@ -1879,8 +1855,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn replay_conversion_uses_bound_descriptor() {
+    fn opaque_descriptor() -> aeris_market_runtime::InstrumentDescriptor {
         let mut product = fixture_public_crypto();
         product.provider = "fixture-venue".into();
         product.instrument_id = "opaque-71a9".into();
@@ -1895,35 +1870,33 @@ mod tests {
         )
         .expect("base descriptor");
         descriptor.instrument = product.clone();
-        descriptor.entitlement_id = product.entitlement_id.clone();
+        descriptor.entitlement_id = product.entitlement_id;
         descriptor.display_symbol = "Descriptor Symbol".into();
         descriptor.venue = "Fixture Market".into();
         descriptor.asset_class = aeris_instruments::InstrumentClass::Equity;
         descriptor.currency = Some("EUR".into());
         descriptor.price_scale = 3;
+        descriptor
+    }
+    #[test]
+    fn replay_conversion_uses_bound_descriptor() {
+        let descriptor = opaque_descriptor();
+        let product = descriptor.instrument.clone();
         let snapshot = runtime_snapshot(
-            1,
-            1,
+            PublicationSource {
+                consumer_id: 1,
+                generation: 1,
+                provider_generation: 1,
+            },
             BarSeriesKey {
                 provider_id: product.provider.clone(),
                 instrument_id: product.instrument_id.clone(),
-                entitlement_id: product.entitlement_id.clone(),
+                entitlement_id: product.entitlement_id,
                 period: BarPeriod::time(60).expect("minute"),
                 definition_version: 1,
             },
-            1,
-            3,
-            4,
-            vec![MarketBar {
-                source_sequence: 1,
-                exchange_timestamp_seconds: 60,
-                exchange_timestamp_unix_nanos: 60_000_000_000,
-                open: 100,
-                high: 110,
-                low: 90,
-                close: 105,
-                volume: 7,
-            }],
+            (3, 4),
+            vec![minute_bar(1)],
             1,
             false,
         );
@@ -1969,12 +1942,13 @@ mod tests {
         ] {
             let descriptor = fixture_descriptor(&product);
             let publication = runtime_snapshot(
-                1,
-                1,
+                PublicationSource {
+                    consumer_id: 1,
+                    generation: 1,
+                    provider_generation: 1,
+                },
                 series_key(&product, ChartInterval::Minute1).expect("series"),
-                1,
-                u32::from(descriptor.price_scale),
-                product.quantity_scale,
+                (u32::from(descriptor.price_scale), product.quantity_scale),
                 vec![MarketBar {
                     source_sequence: 1,
                     exchange_timestamp_seconds: 60,
@@ -1990,7 +1964,7 @@ mod tests {
             );
             let replay =
                 replay_runtime_snapshot(&publication, &descriptor, 1).expect("fixture replay");
-            let mut chart = AerisChartView::with_replay_and_theme(&replay, AerisTheme::dark());
+            let mut chart = AerisChartView::with_replay_and_theme(&replay, &AerisTheme::dark());
             chart.set_provider_display_name(
                 runtime_provider_display_name(&product.provider),
                 &replay,
@@ -2006,14 +1980,16 @@ mod tests {
     fn runtime_live_update_preserves_one_tail_without_rebuilding_history() {
         let update = replay_runtime_tail_update(
             &runtime_update(
-                1,
-                2,
+                PublicationSource {
+                    consumer_id: 1,
+                    generation: 2,
+                    provider_generation: 7,
+                },
                 series_key(
                     fixture_futures_contracts().first().expect("BTC product"),
                     ChartInterval::Minute1,
                 )
                 .expect("series"),
-                7,
                 MarketBar {
                     source_sequence: 3,
                     exchange_timestamp_seconds: 120,
@@ -2083,12 +2059,15 @@ mod tests {
             presentation: None,
         };
 
-        runtime::deliver_runtime_series_event(
-            &endpoint,
-            fenced_event(MarketRuntimeEvent::SeriesState(state(
-                SeriesLoadState::Partial,
-                Some("Showing retained canonical history while provider coverage repairs"),
-            ))),
+        let deliver = |load, detail| {
+            runtime::deliver_runtime_series_event(
+                &endpoint,
+                fenced_event(MarketRuntimeEvent::SeriesState(state(load, detail))),
+            )
+        };
+        deliver(
+            SeriesLoadState::Partial,
+            Some("Showing retained canonical history while provider coverage repairs"),
         )
         .expect("a partial series is not a failure");
         assert_eq!(
@@ -2103,28 +2082,15 @@ mod tests {
             "retained history has to read as loading, with the engine's own reason"
         );
 
-        runtime::deliver_runtime_series_event(
-            &endpoint,
-            fenced_event(MarketRuntimeEvent::SeriesState(state(
-                SeriesLoadState::Ready,
-                None,
-            ))),
-        )
-        .expect("provider history can precede the live handoff");
+        deliver(SeriesLoadState::Ready, None)
+            .expect("provider history can precede the live handoff");
         assert_eq!(
             drained_states(&receiver),
             vec![(SeriesLoadState::Ready, None)],
             "the replacement stays covered until the trade handoff is live"
         );
 
-        runtime::deliver_runtime_series_event(
-            &endpoint,
-            fenced_event(MarketRuntimeEvent::SeriesState(state(
-                SeriesLoadState::Live,
-                None,
-            ))),
-        )
-        .expect("the handoff completes");
+        deliver(SeriesLoadState::Live, None).expect("the handoff completes");
         assert_eq!(
             drained_states(&receiver),
             vec![(SeriesLoadState::Live, None)]
@@ -2133,14 +2099,8 @@ mod tests {
         // The same state now means a backfill repairing history behind a chart
         // that is streaming. Reporting that as loading would flap the surface on
         // every viewport repair.
-        runtime::deliver_runtime_series_event(
-            &endpoint,
-            fenced_event(MarketRuntimeEvent::SeriesState(state(
-                SeriesLoadState::Partial,
-                Some("visible coverage repairs"),
-            ))),
-        )
-        .expect("a backfill is not a failure");
+        deliver(SeriesLoadState::Partial, Some("visible coverage repairs"))
+            .expect("a backfill is not a failure");
         assert_eq!(
             drained_states(&receiver),
             vec![(
@@ -2212,23 +2172,14 @@ mod tests {
         let endpoint = series_endpoint(sender, 1, 1);
         let snapshot = |publication_generation: u64, sequence: u64| {
             runtime_snapshot(
-                1,
-                1,
+                PublicationSource {
+                    consumer_id: 1,
+                    generation: 1,
+                    provider_generation: 7,
+                },
                 series.clone(),
-                7,
-                2,
-                8,
-                vec![MarketBar {
-                    source_sequence: sequence,
-                    exchange_timestamp_seconds: i64::try_from(sequence).expect("sequence") * 60,
-                    exchange_timestamp_unix_nanos: i64::try_from(sequence).expect("sequence")
-                        * 60_000_000_000,
-                    open: 100,
-                    high: 110,
-                    low: 90,
-                    close: 105,
-                    volume: 7,
-                }],
+                (2, 8),
+                vec![minute_bar(sequence)],
                 publication_generation,
                 false,
             )
@@ -2258,33 +2209,18 @@ mod tests {
         assert!(!disconnected);
         let forwarded = messages
             .into_iter()
-            .filter_map(|message| match message {
-                PaneProjectionEvent::RuntimeProjection(
-                    aeris_desktop::market_worker::RuntimeProjection {
-                        event:
-                            Fenced {
-                                value: MarketRuntimeEvent::SeriesSnapshot(snapshot),
-                                ..
-                            },
-                        ..
-                    },
-                ) => Some((
-                    snapshot.publication_generation,
-                    (
-                        snapshot
-                            .snapshot
-                            .bars
-                            .first()
-                            .expect("first bar")
-                            .source_sequence,
-                        snapshot
-                            .snapshot
-                            .bars
-                            .last()
-                            .expect("last bar")
-                            .source_sequence,
-                    ),
-                )),
+            .filter_map(projected_event)
+            .filter_map(|event| match event {
+                MarketRuntimeEvent::SeriesSnapshot(snapshot) => {
+                    let bars = &snapshot.snapshot.bars;
+                    Some((
+                        snapshot.publication_generation,
+                        (
+                            bars.first().expect("first bar").source_sequence,
+                            bars.last().expect("last bar").source_sequence,
+                        ),
+                    ))
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -2295,18 +2231,19 @@ mod tests {
     fn recovery_completes_from_pushed_snapshot_without_blocking_the_shared_reader() {
         let product = fixture_public_crypto();
         let (mut pane, mut record) =
-            worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
+            worker_endpoint((1, 2), product.clone(), 41, ChartInterval::Minute1, None, 3);
         record.endpoint.pending_recovery = Some(ReplayRecoveryCommand {
             request_id: 9,
             reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
         });
         let snapshot = MarketRuntimeEvent::SeriesSnapshot(runtime_snapshot(
-            41,
-            3,
+            PublicationSource {
+                consumer_id: 41,
+                generation: 3,
+                provider_generation: product.session_generation,
+            },
             series_key(&product, ChartInterval::Minute1).expect("series"),
-            product.session_generation,
-            product.price_scale,
-            product.quantity_scale,
+            (product.price_scale, product.quantity_scale),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 60,
@@ -2321,7 +2258,7 @@ mod tests {
             false,
         ));
 
-        let fenced = fenced_event(snapshot.clone());
+        let fenced = fenced_event(snapshot);
         let epoch = fenced.epoch;
         assert!(
             complete_pending_recovery(
@@ -2344,17 +2281,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn recovery_acknowledgements_keep_pending_request_under_mailbox_backpressure() {
-        let product = fixture_public_crypto();
-        let (mut pane, mut record) =
-            worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
-        let pending = ReplayRecoveryCommand {
-            request_id: 9,
-            reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
-        };
-        record.endpoint.pending_recovery = Some(pending);
-        let sender = record.endpoint.messages.clone();
+    fn fill_control_mailbox(sender: &MarketProjectionSender) -> usize {
         let mut count = 0;
         loop {
             match sender.send(PaneProjectionEvent::LocalFailure {
@@ -2368,31 +2295,50 @@ mod tests {
             assert!(count < 4096, "control mailbox must be bounded");
         }
         assert!(count > 0);
+        count
+    }
+
+    fn assert_superseded(
+        messages: &[PaneProjectionEvent],
+        expected_generation: u64,
+        expected_request: u64,
+    ) {
+        let [
+            PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::Recovery {
+                generation,
+                request_id,
+                failure: MarketRecoveryFailure::Superseded,
+            }),
+        ] = messages
+        else {
+            panic!("expected superseded recovery");
+        };
+        assert_eq!(
+            (*generation, *request_id),
+            (expected_generation, expected_request)
+        );
+    }
+
+    #[test]
+    fn recovery_acknowledgements_keep_pending_request_under_mailbox_backpressure() {
+        let product = fixture_public_crypto();
+        let (mut pane, mut record) =
+            worker_endpoint((1, 2), product.clone(), 41, ChartInterval::Minute1, None, 3);
+        let pending = ReplayRecoveryCommand {
+            request_id: 9,
+            reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
+        };
+        record.endpoint.pending_recovery = Some(pending);
+        let count = fill_control_mailbox(&record.endpoint.messages);
         assert!(cancel_pending_recovery(&mut record.endpoint).is_err());
         assert_eq!(record.endpoint.pending_recovery, Some(pending));
         assert_eq!(pane.worker.drain_messages().0.len(), count);
         cancel_pending_recovery(&mut record.endpoint).expect("retry delivers cancellation");
         assert!(record.endpoint.pending_recovery.is_none());
-        assert!(matches!(
-            pane.worker.drain_messages().0.as_slice(),
-            [PaneProjectionEvent::LocalCommandOutcome(
-                LocalCommandOutcome::Recovery {
-                    generation: 3,
-                    request_id: 9,
-                    failure: MarketRecoveryFailure::Superseded,
-                }
-            )]
-        ));
+        assert_superseded(&pane.worker.drain_messages().0, 3, 9);
 
         record.endpoint.pending_recovery = Some(pending);
-        for _ in 0..count {
-            sender
-                .send(PaneProjectionEvent::LocalFailure {
-                    scope: aeris_desktop::market_worker::LocalFailureScope::Catalog,
-                    message: "fixture".to_string(),
-                })
-                .expect("control reserve fills");
-        }
+        assert_eq!(fill_control_mailbox(&record.endpoint.messages), count);
         let event = MarketRuntimeEvent::DemandError(MarketDemandError {
             consumer_id: MarketConsumerId(NonZeroU64::new(41).expect("consumer")),
             generation: MarketGenerationId(NonZeroU64::new(3).expect("generation")),
@@ -2417,7 +2363,7 @@ mod tests {
         assert_eq!(pane.worker.drain_messages().0.len(), count);
         assert!(
             complete_pending_recovery(
-                &fenced_event(event.clone()),
+                &fenced_event(event),
                 Some(&fixture_descriptor(&product)),
                 &mut record.endpoint,
                 1_000_000_000
@@ -2441,7 +2387,7 @@ mod tests {
     fn engine_selection_cancels_old_recovery_before_new_snapshot_can_complete_it() {
         let product = fixture_public_crypto();
         let (mut pane, mut record) =
-            worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
+            worker_endpoint((1, 2), product.clone(), 41, ChartInterval::Minute1, None, 3);
         record.endpoint.pending_recovery = Some(ReplayRecoveryCommand {
             request_id: 9,
             reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
@@ -2450,12 +2396,13 @@ mod tests {
         cancel_pending_recovery(&mut record.endpoint).expect("selection cancels old recovery");
         record.endpoint.active_generation = 4;
         let snapshot = MarketRuntimeEvent::SeriesSnapshot(runtime_snapshot(
-            41,
-            4,
+            PublicationSource {
+                consumer_id: 41,
+                generation: 4,
+                provider_generation: product.session_generation,
+            },
             series_key(&product, ChartInterval::Minute1).expect("series"),
-            product.session_generation,
-            product.price_scale,
-            product.quantity_scale,
+            (product.price_scale, product.quantity_scale),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 60,
@@ -2497,7 +2444,7 @@ mod tests {
     fn queued_recovery_from_previous_generation_is_rejected_if_selection_advances_first() {
         let product = fixture_public_crypto();
         let (mut pane, mut record) =
-            worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 7);
+            worker_endpoint((1, 2), product.clone(), 41, ChartInterval::Minute1, None, 7);
         pane.worker
             .try_send_recovery(ReplayRecoveryCommand {
                 request_id: 10,
@@ -2544,16 +2491,7 @@ mod tests {
         assert!(record.endpoint.pending_recovery.is_none());
         let (messages, disconnected) = pane.worker.drain_messages();
         assert!(!disconnected);
-        assert!(matches!(
-            messages.as_slice(),
-            [PaneProjectionEvent::LocalCommandOutcome(
-                LocalCommandOutcome::Recovery {
-                    generation: 7,
-                    request_id: 10,
-                    failure: MarketRecoveryFailure::Superseded,
-                }
-            )]
-        ));
+        assert_superseded(&messages, 7, 10);
 
         let current = ReplayRecoveryCommand {
             request_id: 11,
@@ -2579,23 +2517,16 @@ mod tests {
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN));
         let endpoint = series_endpoint(sender, 1, 1);
+        let source = PublicationSource {
+            consumer_id: 1,
+            generation: 1,
+            provider_generation: 7,
+        };
         let snapshot = runtime_snapshot(
-            1,
-            1,
+            source,
             series.clone(),
-            7,
-            2,
-            0,
-            vec![MarketBar {
-                source_sequence: 1,
-                exchange_timestamp_seconds: 60,
-                exchange_timestamp_unix_nanos: 60_000_000_000,
-                open: 100,
-                high: 110,
-                low: 90,
-                close: 105,
-                volume: 7,
-            }],
+            (2, 0),
+            vec![minute_bar(1)],
             1,
             false,
         );
@@ -2608,10 +2539,8 @@ mod tests {
             Ok(())
         );
         let skipped_tail = runtime_update(
-            1,
-            1,
+            source,
             series,
-            7,
             MarketBar {
                 source_sequence: 3,
                 exchange_timestamp_seconds: 180,
@@ -2642,7 +2571,7 @@ mod tests {
             chart
                 .expect("the covering snapshot builds a chart")
                 .replay_bridge_metrics()
-                .recovery_pending,
+                .recovery_pending(),
             "the worker must forward the gap and leave recovery ownership to the chart validator"
         );
     }
@@ -2672,12 +2601,13 @@ mod tests {
             runtime::deliver_runtime_series_publication(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::SeriesSnapshot(runtime_snapshot(
-                    1,
-                    1,
+                    PublicationSource {
+                        consumer_id: 1,
+                        generation: 1,
+                        provider_generation: 7
+                    },
                     series.clone(),
-                    7,
-                    2,
-                    0,
+                    (2, 0),
                     vec![burst_bar(1)],
                     1,
                     false,
@@ -2691,10 +2621,12 @@ mod tests {
                 runtime::deliver_runtime_series_publication(
                     &endpoint,
                     fenced_event(MarketRuntimeEvent::SeriesUpdate(runtime_update(
-                        1,
-                        1,
+                        PublicationSource {
+                            consumer_id: 1,
+                            generation: 1,
+                            provider_generation: 7
+                        },
                         series.clone(),
-                        7,
                         burst_bar(sequence),
                         sequence == BURST,
                         sequence,
@@ -2720,7 +2652,7 @@ mod tests {
             !chart
                 .expect("a chart was built")
                 .replay_bridge_metrics()
-                .recovery_pending,
+                .recovery_pending(),
             "an unbroken burst must never leave the bridge asking for a resnapshot"
         );
     }
@@ -2775,7 +2707,7 @@ mod tests {
                         );
                         chart = Some(AerisChartView::with_replay_and_theme(
                             snapshot,
-                            AerisTheme::dark(),
+                            &AerisTheme::dark(),
                         ));
                     }
                     update => {
@@ -2817,12 +2749,13 @@ mod tests {
         product.session_generation = 2;
         let series = series_key(&product, ChartInterval::Minute1).expect("series");
         let snapshot = runtime_snapshot(
-            1,
-            7,
+            PublicationSource {
+                consumer_id: 1,
+                generation: 7,
+                provider_generation: 1,
+            },
             series,
-            1,
-            product.price_scale,
-            product.quantity_scale,
+            (product.price_scale, product.quantity_scale),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 60,
@@ -3073,12 +3006,13 @@ mod tests {
         let product = fixture_futures_contract("MNQ");
         let series = series_key(&product, ChartInterval::Week1).expect("calendar series");
         let snapshot = runtime_snapshot(
-            1,
-            7,
+            PublicationSource {
+                consumer_id: 1,
+                generation: 7,
+                provider_generation: 1,
+            },
             series,
-            1,
-            2,
-            8,
+            (2, 8),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 0,
@@ -3141,12 +3075,13 @@ mod tests {
         let series = series_key(&product, ChartInterval::Minute1).expect("series");
         let snapshot = |provider_generation, publication_generation, source_sequence| {
             MarketRuntimeEvent::SeriesSnapshot(runtime_snapshot(
-                1,
-                1,
+                PublicationSource {
+                    consumer_id: 1,
+                    generation: 1,
+                    provider_generation,
+                },
                 series.clone(),
-                provider_generation,
-                2,
-                8,
+                (2, 8),
                 vec![MarketBar {
                     source_sequence,
                     exchange_timestamp_seconds: i64::try_from(source_sequence).unwrap_or(i64::MAX),
@@ -3163,7 +3098,8 @@ mod tests {
                 false,
             ))
         };
-        let (sender, receiver) = market_projection_channel(NonZeroUsize::new(4).unwrap());
+        let (sender, receiver) =
+            market_projection_channel(NonZeroUsize::new(4).expect("nonzero fixture value"));
         let endpoint = series_endpoint(sender, 1, 1);
         assert_eq!(
             runtime::deliver_runtime_series_publication(
@@ -3327,7 +3263,7 @@ mod tests {
     fn older_history_demand_error_keeps_the_live_chart_and_its_pending_recovery() {
         let product = fixture_public_crypto();
         let (mut pane, mut record) =
-            worker_endpoint(1, 2, product.clone(), 41, ChartInterval::Minute1, None, 3);
+            worker_endpoint((1, 2), product.clone(), 41, ChartInterval::Minute1, None, 3);
         record.endpoint.pending_recovery = Some(ReplayRecoveryCommand {
             request_id: 9,
             reason: aeris_chart_integration::feed::ResnapshotReason::QueueOverflow,
@@ -3428,22 +3364,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn order_level_views_reach_the_book_as_queues_only_while_current() {
-        use aeris_market_data::{BookSide, OrderQueueLevel, OrderQueueState, RestingOrder};
+    fn ready_order_levels() -> aeris_market_runtime::MarketOrderLevelView {
+        use aeris_market_data::{BookSide, RestingOrder};
         use aeris_market_runtime::{
             MarketOrderLevelStatus, MarketOrderLevelView, MarketOrderQueue,
         };
-
-        let product = fixture_futures_contract("MNQ");
-        let snapshot = mnq_top_of_book_snapshot(&product);
-        assert_eq!(
-            runtime_order_book_frame(&snapshot, &product, 1)
-                .expect("depth frame")
-                .order_queues,
-            None,
-            "a consumer that demanded no order levels gets no queues"
-        );
         let order = |order_id: &str, quantity, priority| RestingOrder {
             order_id: order_id.into(),
             side: BookSide::Bid,
@@ -3451,7 +3376,7 @@ mod tests {
             quantity,
             priority,
         };
-        let ready = MarketOrderLevelView {
+        MarketOrderLevelView {
             status: MarketOrderLevelStatus::Ready,
             provider_generation: 1,
             image: 1,
@@ -3465,7 +3390,53 @@ mod tests {
                 quantity: 8,
             }],
             asks: Vec::new(),
-        };
+        }
+    }
+    fn inactive_order_queue_states() -> [(
+        aeris_market_runtime::MarketOrderLevelStatus,
+        aeris_market_data::OrderQueueState,
+    ); 5] {
+        use aeris_market_data::OrderQueueState;
+        use aeris_market_runtime::MarketOrderLevelStatus;
+        [
+            (
+                MarketOrderLevelStatus::AwaitingSnapshot,
+                OrderQueueState::Loading,
+            ),
+            (
+                MarketOrderLevelStatus::Recovering(
+                    aeris_market_data::OrderLevelInterruption::SequenceGap,
+                ),
+                OrderQueueState::Recovering,
+            ),
+            (MarketOrderLevelStatus::Stale, OrderQueueState::Recovering),
+            (
+                MarketOrderLevelStatus::Unavailable(
+                    aeris_market_data::OrderLevelInterruption::SnapshotRefused,
+                ),
+                OrderQueueState::Unavailable,
+            ),
+            (
+                MarketOrderLevelStatus::BudgetExhausted,
+                OrderQueueState::LimitReached,
+            ),
+        ]
+    }
+    #[test]
+    fn order_level_views_reach_the_book_as_queues_only_while_current() {
+        use aeris_market_data::{OrderQueueLevel, OrderQueueState};
+        use aeris_market_runtime::MarketOrderLevelView;
+
+        let product = fixture_futures_contract("MNQ");
+        let snapshot = mnq_top_of_book_snapshot(&product);
+        assert_eq!(
+            runtime_order_book_frame(&snapshot, &product, 1)
+                .expect("depth frame")
+                .order_queues,
+            None,
+            "a consumer that demanded no order levels gets no queues"
+        );
+        let ready = ready_order_levels();
         let queues_for = |view: &MarketOrderLevelView| {
             let mut snapshot = snapshot.clone();
             snapshot.order_levels = Some(Box::new(view.clone()));
@@ -3494,29 +3465,7 @@ mod tests {
             "another session's queues are never current"
         );
 
-        for (status, state) in [
-            (
-                MarketOrderLevelStatus::AwaitingSnapshot,
-                OrderQueueState::Loading,
-            ),
-            (
-                MarketOrderLevelStatus::Recovering(
-                    aeris_market_data::OrderLevelInterruption::SequenceGap,
-                ),
-                OrderQueueState::Recovering,
-            ),
-            (MarketOrderLevelStatus::Stale, OrderQueueState::Recovering),
-            (
-                MarketOrderLevelStatus::Unavailable(
-                    aeris_market_data::OrderLevelInterruption::SnapshotRefused,
-                ),
-                OrderQueueState::Unavailable,
-            ),
-            (
-                MarketOrderLevelStatus::BudgetExhausted,
-                OrderQueueState::LimitReached,
-            ),
-        ] {
+        for (status, state) in inactive_order_queue_states() {
             let mut view = ready.clone();
             view.status = status;
             let queues = queues_for(&view);
@@ -3558,17 +3507,11 @@ mod tests {
         let (messages, _) = receiver.drain();
         let frame = messages
             .into_iter()
-            .find_map(|message| match message {
-                PaneProjectionEvent::RuntimeProjection(
-                    aeris_desktop::market_worker::RuntimeProjection {
-                        event:
-                            Fenced {
-                                value: MarketRuntimeEvent::OrderBookSnapshot(snapshot),
-                                ..
-                            },
-                        ..
-                    },
-                ) => runtime_order_book_frame(&snapshot, &product, 1),
+            .filter_map(projected_event)
+            .find_map(|event| match event {
+                MarketRuntimeEvent::OrderBookSnapshot(snapshot) => {
+                    runtime_order_book_frame(&snapshot, &product, 1)
+                }
                 _ => None,
             })
             .expect("Rithmic depth must reach the Order Book panel");
@@ -3588,20 +3531,12 @@ mod tests {
             frame.best_ask.as_ref().map(|level| level.price),
             Some(7_798_671)
         );
-        assert_eq!(
-            frame.rows[0]
-                .bid
-                .as_ref()
-                .map(|level| level.traded_volume_text.as_str()),
-            Some("")
-        );
-        assert_eq!(
-            frame.rows[0]
-                .ask
-                .as_ref()
-                .map(|level| level.traded_volume_text.as_str()),
-            Some("")
-        );
+        for side in [&frame.rows[0].bid, &frame.rows[0].ask] {
+            assert_eq!(
+                side.as_ref().map(|level| level.traded_volume_text.as_str()),
+                Some("")
+            );
+        }
     }
 
     #[test]
@@ -3768,12 +3703,13 @@ mod tests {
         let product = fixture_public_crypto();
         let series = series_key(&product, ChartInterval::Minute1).expect("HL series");
         let publication = runtime_snapshot(
-            1,
-            1,
+            PublicationSource {
+                consumer_id: 1,
+                generation: 1,
+                provider_generation: 7,
+            },
             series,
-            7,
-            8,
-            8,
+            (8, 8),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 60,
@@ -3799,12 +3735,13 @@ mod tests {
     fn hyperliquid_publication_uses_hyperliquid_worker_identity() {
         let product = fixture_public_crypto();
         let snapshot = runtime_snapshot(
-            1,
-            1,
+            PublicationSource {
+                consumer_id: 1,
+                generation: 1,
+                provider_generation: 7,
+            },
             series_key(&product, ChartInterval::Minute1).expect("HL series"),
-            7,
-            8,
-            8,
+            (8, 8),
             vec![MarketBar {
                 source_sequence: 1,
                 exchange_timestamp_seconds: 60,

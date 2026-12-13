@@ -12,6 +12,8 @@ use std::{
 
 const CONTROL_RESERVE: usize = 8;
 
+type ProjectionWake = Arc<dyn Fn() + Send + Sync>;
+
 struct PaneProjectionQueue<T> {
     queue: Mutex<VecDeque<T>>,
     capacity: usize,
@@ -21,7 +23,7 @@ struct PaneProjectionQueue<T> {
     supersedes: fn(&T, &T) -> bool,
     sender_count: AtomicUsize,
     receiver_alive: AtomicBool,
-    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    wake: Mutex<Option<ProjectionWake>>,
     wake_pending: AtomicBool,
     publications_enabled: AtomicBool,
 }
@@ -138,7 +140,7 @@ impl<T> PaneProjectionReceiver<T> {
         previous
     }
 
-    pub fn set_wake(&self, callback: Arc<dyn Fn() + Send + Sync>) {
+    pub fn set_wake(&self, callback: ProjectionWake) {
         *self
             .state
             .wake
@@ -236,10 +238,13 @@ mod tests {
 
     #[test]
     fn pane_projection_fifo_budget_and_overflow() {
-        let (sender, receiver) =
-            pane_projection_channel(NonZeroUsize::new(10_000).unwrap(), |_| true, |_, _| false);
+        let (sender, receiver) = pane_projection_channel(
+            NonZeroUsize::new(10_000).expect("nonzero fixture value"),
+            |_| true,
+            |_, _| false,
+        );
         for sequence in 0..10_000 {
-            sender.send(sequence).unwrap();
+            sender.send(sequence).expect("send test message");
         }
         assert_eq!(sender.send(10_000), Err(MarketWorkerSendError::Full));
         for frame in 0..157 {
@@ -258,12 +263,12 @@ mod tests {
     fn a_superseding_event_drops_the_queued_one_it_replaces_and_keeps_order() {
         // Even numbers stand for images of one key: a newer one replaces every older one.
         let (sender, receiver) = pane_projection_channel(
-            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(8).expect("nonzero fixture value"),
             |_| true,
             |next: &u32, queued: &u32| next.is_multiple_of(2) && queued.is_multiple_of(2),
         );
         for event in [2, 1, 4, 3, 6] {
-            sender.send(event).unwrap();
+            sender.send(event).expect("send test message");
         }
         assert_eq!(receiver.drain().0, vec![1, 3, 6]);
     }

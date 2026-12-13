@@ -98,12 +98,13 @@ struct LauncherIdentityReport {
     install_generation: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct UpdatePoll {
-    pub changed: bool,
-    pub restart_prepared: bool,
-    /// The update just became ready to restart, for a version not announced before.
-    pub announce_ready: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UpdatePoll {
+    Unchanged,
+    Changed,
+    /// The update is ready for a version not yet announced this session.
+    AnnounceReady,
+    RestartPrepared,
 }
 
 pub struct DesktopUpdater {
@@ -191,95 +192,73 @@ impl DesktopUpdater {
     pub fn poll(&mut self) -> UpdatePoll {
         let now = Instant::now();
         let scheduled = self.request_periodic_check_if_due(now);
-        let changed = UpdatePoll {
-            changed: true,
-            ..UpdatePoll::default()
-        };
-        let result = match self.results.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => {
-                return UpdatePoll {
-                    changed: scheduled,
-                    ..UpdatePoll::default()
-                };
+        match self.results.try_recv() {
+            Ok(result) => self.apply_result(result, now),
+            Err(mpsc::TryRecvError::Empty) if scheduled => UpdatePoll::Changed,
+            Err(mpsc::TryRecvError::Disconnected) if self.request_pending => {
+                self.request_pending = false;
+                self.presentation.state =
+                    UpdateState::Error(tr!(panels::UPDATE_CLIENT_STOPPED).to_string());
+                UpdatePoll::Changed
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                if self.request_pending {
-                    self.request_pending = false;
-                    self.presentation.state =
-                        UpdateState::Error(tr!(panels::UPDATE_CLIENT_STOPPED).to_string());
-                    return changed;
-                }
-                return UpdatePoll::default();
+            Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
+                UpdatePoll::Unchanged
             }
-        };
+        }
+    }
+
+    fn apply_result(&mut self, result: UpdateResult, now: Instant) -> UpdatePoll {
+        self.request_pending = false;
         match result {
             UpdateResult::Checked {
                 system_version,
                 result,
             } => {
                 self.presentation.system_version = system_version;
-                self.presentation.state = match result {
+                match result {
                     Ok(report) if report.update_available => {
                         self.request_pending = true;
-                        UpdateState::Downloading {
+                        self.presentation.state = UpdateState::Downloading {
                             latest_version: report.latest_version,
-                        }
+                        };
                     }
-                    Ok(_) => {
-                        self.request_pending = false;
-                        self.record_check_success(now);
-                        UpdateState::Current
-                    }
-                    Err(error) => {
-                        self.request_pending = false;
-                        self.record_check_failure(now);
-                        UpdateState::Error(error)
-                    }
-                };
-                changed
-            }
-            UpdateResult::Prepared(result) => {
-                self.request_pending = false;
-                let mut announce_ready = false;
-                self.presentation.state = match result {
-                    Ok(report) if report.update_available => {
-                        announce_ready =
-                            self.announced_version.as_ref() != Some(&report.latest_version);
-                        self.announced_version = Some(report.latest_version.clone());
-                        UpdateState::ReadyToRestart {
-                            latest_version: report.latest_version,
-                        }
-                    }
-                    Ok(_) => {
-                        self.record_check_success(now);
-                        UpdateState::Current
-                    }
-                    Err(error) => {
-                        self.record_check_failure(now);
-                        UpdateState::Error(error)
-                    }
-                };
-                UpdatePoll {
-                    announce_ready,
-                    ..changed
+                    Ok(_) => self.mark_current(now),
+                    Err(error) => self.check_failed(now, error),
                 }
             }
+            UpdateResult::Prepared(Ok(report)) if report.update_available => {
+                let announce = self.announced_version.as_ref() != Some(&report.latest_version);
+                self.announced_version = Some(report.latest_version.clone());
+                self.presentation.state = UpdateState::ReadyToRestart {
+                    latest_version: report.latest_version,
+                };
+                if announce {
+                    return UpdatePoll::AnnounceReady;
+                }
+            }
+            UpdateResult::Prepared(Ok(_)) => self.mark_current(now),
+            UpdateResult::Prepared(Err(error)) => self.check_failed(now, error),
             UpdateResult::RestartPrepared(Ok(prepared)) => {
-                self.request_pending = false;
                 self.prepared_restart = Some(prepared);
-                UpdatePoll {
-                    restart_prepared: true,
-                    ..changed
-                }
+                return UpdatePoll::RestartPrepared;
             }
             UpdateResult::RestartPrepared(Err(error)) => {
-                self.request_pending = false;
                 self.presentation.state = UpdateState::Error(error);
-                changed
             }
         }
+        UpdatePoll::Changed
     }
+
+    fn mark_current(&mut self, now: Instant) {
+        self.record_check_success(now);
+        self.presentation.state = UpdateState::Current;
+    }
+
+    fn check_failed(&mut self, now: Instant, error: String) {
+        self.record_check_failure(now);
+        self.presentation.state = UpdateState::Error(error);
+    }
+
     /// Sends the launcher's explicit post-durability commit immediately before
     /// global shutdown. A helper that has already exited or whose commit pipe
     /// cannot be written is rejected and the desktop remains open.
@@ -1081,7 +1060,7 @@ mod tests {
 
     use super::{
         CHECK_RETRY_INITIAL, CHECK_RETRY_MAXIMUM, ChildCleanup, DesktopUpdater,
-        LauncherUpdateCheck, PERIODIC_CHECK_INTERVAL, PreparedRestart, RestartSlot,
+        LauncherUpdateCheck, PERIODIC_CHECK_INTERVAL, PreparedRestart, RestartSlot, UpdatePoll,
         UpdatePresentation, UpdateRequest, UpdateResult, UpdateState, await_launcher_promotion,
         claim_restart_slot, launcher_files_match, launcher_is_trusted_with,
         launcher_promotion_applies, release_restart_slot, send_restart_commit, terminate_and_reap,
@@ -1212,23 +1191,34 @@ mod tests {
         }
     }
 
-    #[test]
-    fn checked_update_downloads_before_restart_becomes_available() {
+    fn pending_update(
+        presentation: UpdatePresentation,
+    ) -> (
+        DesktopUpdater,
+        mpsc::Receiver<UpdateRequest>,
+        mpsc::SyncSender<UpdateResult>,
+    ) {
         let (request_tx, request_rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::sync_channel(1);
-        let mut updater = DesktopUpdater {
+        let updater = DesktopUpdater {
             requests: request_tx,
             results: result_rx,
-            presentation: UpdatePresentation {
-                system_version: "Detecting system…".to_string(),
-                state: UpdateState::Checking,
-            },
+            presentation,
             request_pending: true,
             prepared_restart: None,
             next_check_at: Instant::now() + PERIODIC_CHECK_INTERVAL,
             check_retry_delay: CHECK_RETRY_INITIAL,
             announced_version: None,
         };
+        (updater, request_rx, result_tx)
+    }
+
+    #[test]
+    fn checked_update_downloads_before_restart_becomes_available() {
+        let (mut updater, request_rx, result_tx) = pending_update(UpdatePresentation {
+            system_version: "Detecting system…".to_string(),
+            state: UpdateState::Checking,
+        });
         let report = update_report(true);
 
         result_tx
@@ -1237,7 +1227,7 @@ mod tests {
                 result: Ok(report.clone()),
             })
             .expect("checked result queues");
-        assert!(updater.poll().changed);
+        assert_eq!(updater.poll(), UpdatePoll::Changed);
         assert_eq!(
             updater.presentation.state,
             UpdateState::Downloading {
@@ -1251,9 +1241,9 @@ mod tests {
             .send(UpdateResult::Prepared(Ok(report.clone())))
             .expect("prepared result queues");
         let prepared = updater.poll();
-        assert!(prepared.changed);
-        assert!(
-            prepared.announce_ready,
+        assert_eq!(
+            prepared,
+            UpdatePoll::AnnounceReady,
             "a newly ready version is announced"
         );
         assert_eq!(
@@ -1277,42 +1267,31 @@ mod tests {
                 "restart helper failed".to_string()
             )))
             .expect("failed restart queues");
-        assert!(updater.poll().changed);
+        assert_eq!(updater.poll(), UpdatePoll::Changed);
         result_tx
             .send(UpdateResult::Prepared(Ok(report)))
             .expect("prepared again queues");
         let prepared_again = updater.poll();
-        assert!(prepared_again.changed);
-        assert!(
-            !prepared_again.announce_ready,
+        assert_eq!(
+            prepared_again,
+            UpdatePoll::Changed,
             "a version already announced this session is not announced again"
         );
     }
 
     #[test]
     fn prepared_refresh_can_resolve_to_current_without_restart() {
-        let (request_tx, _request_rx) = mpsc::sync_channel(1);
-        let (result_tx, result_rx) = mpsc::sync_channel(1);
-        let mut updater = DesktopUpdater {
-            requests: request_tx,
-            results: result_rx,
-            presentation: UpdatePresentation {
-                system_version: "Windows".to_string(),
-                state: UpdateState::Downloading {
-                    latest_version: "0.3.0".to_string(),
-                },
+        let (mut updater, _request_rx, result_tx) = pending_update(UpdatePresentation {
+            system_version: "Windows".to_string(),
+            state: UpdateState::Downloading {
+                latest_version: "0.3.0".to_string(),
             },
-            request_pending: true,
-            prepared_restart: None,
-            next_check_at: Instant::now() + PERIODIC_CHECK_INTERVAL,
-            check_retry_delay: CHECK_RETRY_INITIAL,
-            announced_version: None,
-        };
+        });
         result_tx
             .send(UpdateResult::Prepared(Ok(update_report(false))))
             .expect("prepared current result queues");
 
-        assert!(updater.poll().changed);
+        assert_eq!(updater.poll(), UpdatePoll::Changed);
         assert_eq!(updater.presentation.state, UpdateState::Current);
         assert!(!updater.request_pending);
         assert!(updater.request_restart().is_err());
@@ -1339,7 +1318,7 @@ mod tests {
         };
 
         let scheduled = updater.poll();
-        assert!(scheduled.changed);
+        assert_eq!(scheduled, UpdatePoll::Changed);
         assert!(updater.request_pending);
         assert_eq!(updater.presentation.state, UpdateState::Checking);
         assert!(matches!(
@@ -1353,7 +1332,7 @@ mod tests {
                 result: Err("temporary channel failure".to_string()),
             })
             .expect("failed check result queues");
-        assert!(updater.poll().changed);
+        assert_eq!(updater.poll(), UpdatePoll::Changed);
         assert!(!updater.request_pending);
         assert_eq!(updater.check_retry_delay, CHECK_RETRY_INITIAL * 2);
         assert!(updater.check_retry_delay <= CHECK_RETRY_MAXIMUM);
@@ -1593,7 +1572,7 @@ mod tests {
             .expect("prepared restart result queues");
 
         let poll = updater.poll();
-        assert!(poll.restart_prepared);
+        assert_eq!(poll, UpdatePoll::RestartPrepared);
         assert!(SLOT.load(Ordering::Acquire));
         let error = updater
             .commit_restart()

@@ -20,6 +20,36 @@ fn live_snapshot_gaps_keep_the_metric_and_bound_the_evidence() {
 }
 
 #[test]
+fn footprint_extension_switches_keep_their_released_wire_tags() {
+    for mask in 0_u8..8 {
+        let mut bytes = Vec::new();
+        for (bit, tag) in [(1, 0x98), (2, 0xa0), (4, 0xa8)] {
+            if mask & bit != 0 {
+                bytes.extend_from_slice(&[tag, 0x01, 0x01]);
+            }
+        }
+        let saved: WorkspaceOrderFlowSettingsState =
+            prost::Message::decode(bytes.as_slice()).expect("released footprint fields decode");
+        let settings = restored_order_flow_settings(&saved).expect("valid footprint options");
+        let extensions = settings.footprint_extensions;
+        assert_eq!(extensions[FootprintExtension::NakedPocs], mask & 1 != 0);
+        assert_eq!(
+            extensions[FootprintExtension::StackedImbalanceZones],
+            mask & 2 != 0
+        );
+        assert_eq!(
+            extensions[FootprintExtension::UnfinishedAuctions],
+            mask & 4 != 0
+        );
+        let encoded = prost::Message::encode_to_vec(&persisted_order_flow_settings(settings));
+        assert_eq!(encoded, bytes);
+        let reopened: WorkspaceOrderFlowSettingsState =
+            prost::Message::decode(encoded.as_slice()).expect("saved footprint fields decode");
+        assert_eq!(restored_order_flow_settings(&reopened), Some(settings));
+    }
+}
+
+#[test]
 fn chart_countdown_stops_only_for_the_products_closed_session() {
     use aeris_market_runtime::{MarketSessionPhase, MarketSessionSource, MarketSessionStatus};
     let product = InstallProviderInstrument {
@@ -113,7 +143,7 @@ fn chart_trading_visibility_shows_only_order_lines_by_default_and_explicit_choic
         ChartTradingVisibilitySettings {
             show_order_management_lines: true,
             show_execution_marks: false,
-            extend_order_lines_left: false,
+            order_line_span: chart_ui_types::OrderLineSpan::FromLabel,
         },
         "execution marks and extended order lines start off"
     );
@@ -137,7 +167,7 @@ fn chart_trading_visibility_shows_only_order_lines_by_default_and_explicit_choic
         ChartTradingVisibilitySettings {
             show_order_management_lines: false,
             show_execution_marks: true,
-            extend_order_lines_left: true,
+            order_line_span: chart_ui_types::OrderLineSpan::FullWidth,
         }
     );
 }
@@ -203,9 +233,9 @@ fn footprint_switches_and_live_only_mode_survive_a_save() {
         live_only: true,
         ..OrderFlowSettings::default()
     };
-    settings.footprint_extensions.show_naked_pocs = true;
-    settings.footprint_extensions.show_stacked_imbalance_zones = true;
-    settings.footprint_extensions.show_unfinished_auctions = true;
+    settings.footprint_extensions[FootprintExtension::NakedPocs] = true;
+    settings.footprint_extensions[FootprintExtension::StackedImbalanceZones] = true;
+    settings.footprint_extensions[FootprintExtension::UnfinishedAuctions] = true;
     let bytes = prost::Message::encode_to_vec(&persisted_order_flow_settings(settings));
     let decoded: WorkspaceOrderFlowSettingsState =
         prost::Message::decode(bytes.as_slice()).expect("saved settings decode");
@@ -409,19 +439,10 @@ fn missing_custom_package_does_not_starve_later_independent_study_restore() {
     let builtin = default_runtime_study(2, ChartIndicator::Sma, true).expect("SMA study");
     let studies = StudiesController::restore(vec![
         PendingRuntimeStudyState {
-            persisted: missing,
-            resolved_chart_series: None,
             blocked: true,
-            remove_on_registration: false,
-            persist_on_registration: false,
+            ..PendingRuntimeStudyState::restored(missing)
         },
-        PendingRuntimeStudyState {
-            persisted: builtin,
-            resolved_chart_series: None,
-            blocked: false,
-            remove_on_registration: false,
-            persist_on_registration: false,
-        },
+        PendingRuntimeStudyState::restored(builtin),
     ]);
     assert_eq!(studies.next_deferred_index(), Some(1));
 }
@@ -528,7 +549,6 @@ fn rejected_automatic_study_reinitialization_waits_before_retrying_the_same_seri
 
 #[test]
 fn unqueued_study_work_reports_once_and_waits_before_retrying_the_same_series() {
-    let study_id = StudyInstanceId::try_from_u64(1).expect("study id");
     let failed = custom_package_series("instrument:rithmic:CME:MNQ");
     let other = custom_package_series("instrument:rithmic:CME:ES");
     let now = std::time::Instant::now();
@@ -541,12 +561,21 @@ fn unqueued_study_work_reports_once_and_waits_before_retrying_the_same_series() 
     assert!(studies.registration_due(Some(&other), now));
     assert!(studies.registration_due(None, now));
     assert!(studies.registration_due(Some(&failed), later));
-    assert!(!studies.defer_registration(Some(failed.clone()), later));
+    assert!(!studies.defer_registration(Some(failed), later));
     assert!(studies.defer_registration(None, later));
     assert!(!studies.registration_due(None, later));
     assert!(!studies.discard_unregistered());
     assert!(studies.registration_due(None, later));
+}
 
+#[test]
+fn deferred_reinitialization_reports_once_per_series() {
+    let study_id = StudyInstanceId::try_from_u64(1).expect("study id");
+    let failed = custom_package_series("instrument:rithmic:CME:MNQ");
+    let other = custom_package_series("instrument:rithmic:CME:ES");
+    let now = std::time::Instant::now();
+    let later = now + STUDY_RETRY_DELAY;
+    let mut studies = StudiesController::default();
     assert!(studies.defer_reinitialization(study_id, failed.clone(), now));
     assert!(!studies.reinitialization_due(study_id, &failed, now));
     assert!(studies.reinitialization_due(study_id, &other, now));
@@ -624,8 +653,10 @@ fn install_dependent_output(
 ) {
     chart
         .install_study_output(
-            study_id.get(),
-            0,
+            aeris_chart_integration::ChartStudyOutputId {
+                study_id: study_id.get(),
+                output_index: 0,
+            },
             dependent_output_descriptor(),
             generation,
             &[60_i64 * 1_000_000_000],
@@ -642,18 +673,7 @@ fn dependency_chain_reinitialization_keeps_downstream_presentation_suppressed_un
     install_dependent_output(&mut chart, downstream_id, 1, 1.0);
     assert_eq!(chart.study_visible(downstream_id.get()), Some(true));
 
-    assert_eq!(studies.complete_reinitialization(root_id), Some(false));
-    assert!(!studies.is_reinitializing(root_id));
-    assert!(studies.is_reinitializing(downstream_id));
-    assert!(studies.suppresses_output(root_id));
-    assert!(studies.suppresses_output(downstream_id));
-
-    studies.invalidate_study_outputs(&[root_id, downstream_id]);
-    chart.remove_study_outputs(&[root_id.get(), downstream_id.get()]);
-    assert!(!studies.suppresses_output(root_id));
-    assert!(studies.suppresses_output(downstream_id));
-    assert!(studies.is_reinitializing(downstream_id));
-    assert_eq!(chart.study_visible(downstream_id.get()), None);
+    check_upstream_invalidation(&mut studies, &mut chart, root_id, downstream_id);
 
     if !studies.suppresses_output(downstream_id) {
         install_dependent_output(&mut chart, downstream_id, 2, 2.0);
@@ -681,6 +701,25 @@ fn dependency_chain_reinitialization_keeps_downstream_presentation_suppressed_un
             .all(|state| state.resolved_chart_series.as_ref() == Some(&new_series))
     );
 }
+fn check_upstream_invalidation(
+    studies: &mut StudiesController,
+    chart: &mut AerisChartView,
+    root_id: StudyInstanceId,
+    downstream_id: StudyInstanceId,
+) {
+    assert_eq!(studies.complete_reinitialization(root_id), Some(false));
+    assert!(!studies.is_reinitializing(root_id));
+    assert!(studies.is_reinitializing(downstream_id));
+    assert!(studies.suppresses_output(root_id));
+    assert!(studies.suppresses_output(downstream_id));
+
+    studies.invalidate_study_outputs(&[root_id, downstream_id]);
+    chart.remove_study_outputs(&[root_id.get(), downstream_id.get()]);
+    assert!(!studies.suppresses_output(root_id));
+    assert!(studies.suppresses_output(downstream_id));
+    assert!(studies.is_reinitializing(downstream_id));
+    assert_eq!(chart.study_visible(downstream_id.get()), None);
+}
 
 fn dependent_legacy_study(local_id: u64, upstream_local_id: u64) -> WorkspaceChartStudyState {
     let mut study =
@@ -699,11 +738,8 @@ fn pending_runtime_study(
     blocked: bool,
 ) -> PendingRuntimeStudyState {
     PendingRuntimeStudyState {
-        persisted,
-        resolved_chart_series: None,
-        remove_on_registration: false,
-        persist_on_registration: false,
         blocked,
+        ..PendingRuntimeStudyState::restored(persisted)
     }
 }
 
@@ -752,11 +788,14 @@ fn runtime_subtree_removal_fixture() -> (StudiesController, StudyInstanceId, Stu
 fn manual_runtime_subtree_removal_waits_for_authoritative_ack_before_durable_cleanup() {
     let (mut studies, root_id, downstream_id) = runtime_subtree_removal_fixture();
 
-    let persisted_before_ack = studies
-        .persisted_states(|_| None)
-        .into_iter()
-        .map(|state| state.local_id)
-        .collect::<Vec<_>>();
+    let persisted_ids = |studies: &StudiesController| {
+        studies
+            .persisted_states(|_| None)
+            .into_iter()
+            .map(|state| state.local_id)
+            .collect::<Vec<_>>()
+    };
+    let persisted_before_ack = persisted_ids(&studies);
     assert_eq!(
         persisted_before_ack,
         vec![1, 2, 3, 4, 5, 6],
@@ -766,22 +805,14 @@ fn manual_runtime_subtree_removal_waits_for_authoritative_ack_before_durable_cle
     assert!(!studies.removal_failed(root_id));
     assert!(!studies.is_removing(root_id));
     assert_eq!(
-        studies
-            .persisted_states(|_| None)
-            .into_iter()
-            .map(|state| state.local_id)
-            .collect::<Vec<_>>(),
+        persisted_ids(&studies),
         persisted_before_ack,
         "manual removal failure leaves the ordinary durable graph unchanged"
     );
 
     studies.mark_removing(root_id);
     assert_eq!(
-        studies
-            .persisted_states(|_| None)
-            .into_iter()
-            .map(|state| state.local_id)
-            .collect::<Vec<_>>(),
+        persisted_ids(&studies),
         persisted_before_ack,
         "retrying manual removal still cannot advance durable cleanup ahead of runtime authority"
     );
@@ -811,11 +842,7 @@ fn manual_runtime_subtree_removal_waits_for_authoritative_ack_before_durable_cle
     );
     assert_eq!(studies.count(), 2);
     assert_eq!(
-        studies
-            .persisted_states(|_| None)
-            .into_iter()
-            .map(|state| state.local_id)
-            .collect::<Vec<_>>(),
+        persisted_ids(&studies),
         vec![3, 6],
         "persisted graph excludes the removed runtime subtree and every pending/deferred durable descendant"
     );
@@ -879,7 +906,7 @@ fn persisted_runtime_managed_indicators_are_restored_by_the_runtime_owner_only()
         runtime_study_uses_current_chart(&state.persisted)
             && state.resolved_chart_series.is_none()
             && !state.remove_on_registration
-            && !state.persist_on_registration
+            && !state.persist_on_registration()
             && !state.blocked
     }));
 }
@@ -1007,7 +1034,7 @@ fn tpo_and_session_volume_profile_settings_round_trip_and_damaged_values_restore
         },
         WorkspaceSessionProfileState {
             value_area_percent: 300,
-            ..tpo_state.clone()
+            ..tpo_state
         },
     ] {
         assert_eq!(restored_tpo_settings(&damaged), None, "{damaged:?}");
@@ -1247,31 +1274,22 @@ fn runtime_study_plan_count_excludes_removing_and_cancelled_pending_instances() 
     studies.mark_removing(removing);
     studies.insert_pending(
         3,
-        PendingRuntimeStudyState {
-            persisted: default_runtime_study(3, ChartIndicator::Ema, true).expect("EMA study"),
-            resolved_chart_series: None,
-            remove_on_registration: false,
-            persist_on_registration: true,
-            blocked: false,
-        },
+        PendingRuntimeStudyState::edited(
+            default_runtime_study(3, ChartIndicator::Ema, true).expect("EMA study"),
+        ),
     );
     studies.insert_pending(
         4,
         PendingRuntimeStudyState {
-            persisted: default_runtime_study(4, ChartIndicator::Sma, true).expect("SMA study"),
-            resolved_chart_series: None,
             remove_on_registration: true,
-            persist_on_registration: true,
-            blocked: false,
+            ..PendingRuntimeStudyState::edited(
+                default_runtime_study(4, ChartIndicator::Sma, true).expect("SMA study"),
+            )
         },
     );
-    studies.push_deferred(PendingRuntimeStudyState {
-        persisted: default_runtime_study(5, ChartIndicator::Sma, true).expect("SMA study"),
-        resolved_chart_series: None,
-        remove_on_registration: false,
-        persist_on_registration: false,
-        blocked: false,
-    });
+    studies.push_deferred(PendingRuntimeStudyState::restored(
+        default_runtime_study(5, ChartIndicator::Sma, true).expect("SMA study"),
+    ));
 
     assert_eq!(studies.count(), 3);
 }
@@ -1293,14 +1311,7 @@ fn automatic_study_removal_retries_after_full_without_resurrecting_presentation_
         Err(TrySendError::Full(received))
     }));
     assert_eq!(attempts, 1);
-    assert!(studies.is_automatic_removal(study_id));
-    assert!(!studies.is_removing(study_id));
-    assert!(studies.suppresses_output(study_id));
-    assert_eq!(studies.count(), 0);
-    assert_eq!(
-        studies.persisted_states(|_| None),
-        [] as [aeris_contracts::WorkspaceChartStudyState; 0]
-    );
+    assert_waiting_for_removal(&studies, study_id);
 
     assert!(studies.dispatch_automatic_removals(now, |received| {
         attempts += 1;
@@ -1317,6 +1328,16 @@ fn automatic_study_removal_retries_after_full_without_resurrecting_presentation_
     assert_eq!(studies.active(), [] as [RuntimeStudyState; 0]);
     assert!(!studies.is_automatic_removal(study_id));
     assert!(!studies.is_removing(study_id));
+}
+fn assert_waiting_for_removal(studies: &StudiesController, study_id: StudyInstanceId) {
+    assert!(studies.is_automatic_removal(study_id));
+    assert!(!studies.is_removing(study_id));
+    assert!(studies.suppresses_output(study_id));
+    assert_eq!(studies.count(), 0);
+    assert_eq!(
+        studies.persisted_states(|_| None),
+        [] as [aeris_contracts::WorkspaceChartStudyState; 0]
+    );
 }
 
 #[test]
@@ -1336,8 +1357,7 @@ fn automatic_study_removal_retries_after_runtime_failure() {
     }));
     assert!(studies.is_removing(study_id));
     assert!(studies.removal_failed(study_id));
-    assert!(!studies.is_removing(study_id));
-    assert!(studies.is_automatic_removal(study_id));
+    assert_waiting_for_removal(&studies, study_id);
 
     let mut retries = 0;
     assert!(studies.dispatch_automatic_removals(now, |received| {
@@ -1355,21 +1375,13 @@ fn clearing_unregistered_runtime_studies_cancels_pending_and_drops_deferred_work
     let mut studies = StudiesController::default();
     studies.insert_pending(
         1,
-        PendingRuntimeStudyState {
-            persisted: default_runtime_study(1, ChartIndicator::Ema, true).expect("EMA study"),
-            resolved_chart_series: None,
-            remove_on_registration: false,
-            persist_on_registration: true,
-            blocked: false,
-        },
+        PendingRuntimeStudyState::edited(
+            default_runtime_study(1, ChartIndicator::Ema, true).expect("EMA study"),
+        ),
     );
-    studies.push_deferred(PendingRuntimeStudyState {
-        persisted: default_runtime_study(2, ChartIndicator::Sma, true).expect("SMA study"),
-        resolved_chart_series: None,
-        remove_on_registration: false,
-        persist_on_registration: false,
-        blocked: false,
-    });
+    studies.push_deferred(PendingRuntimeStudyState::restored(
+        default_runtime_study(2, ChartIndicator::Sma, true).expect("SMA study"),
+    ));
 
     assert!(studies.discard_unregistered());
     assert_eq!(studies.deferred(), [] as [PendingRuntimeStudyState; 0]);
@@ -1476,14 +1488,16 @@ mod instrument_drawings {
         let (view, cx) = cx.add_window_view(move |window, cx| {
             gpui_base::init(cx);
             SurfaceHarness(workspace_surface_entity(
-                MarketWorkerStartup {
-                    product,
-                    interval: ChartInterval::Minute1,
-                    restored_viewport: None,
-                    subscription_id: "drawings_test".into(),
-                    worker_label: "drawings_test".into(),
-                },
-                worker,
+                (
+                    MarketWorkerStartup {
+                        product,
+                        interval: ChartInterval::Minute1,
+                        restored_viewport: None,
+                        subscription_id: "drawings_test".into(),
+                        worker_label: "drawings_test".into(),
+                    },
+                    worker,
+                ),
                 &DesktopLifecycle::new_for_test(),
                 chart_chrome::ChartChromePreferences::default(),
                 WorkspaceSurfaceRestore {
@@ -1524,103 +1538,7 @@ mod instrument_drawings {
             .expect("loaded chart state")
     }
 
-    #[gpui::test]
-    fn a_fresh_pane_starts_without_execution_marks_or_extended_order_lines(
-        cx: &mut TestAppContext,
-    ) {
-        let (surface, _requests, cx) = open_surface(cx, instrument("A"), None);
-        show(&surface, "A", cx);
-        let (visibility, extends_left) = cx.read(|cx| {
-            let surface = surface.read(cx);
-            (
-                surface.chart_trading_visibility,
-                surface
-                    .chart
-                    .as_ref()
-                    .map(|chart| chart.read(cx).order_lines_extend_left()),
-            )
-        });
-        assert_eq!(visibility, ChartTradingVisibilitySettings::default());
-        assert_eq!(
-            extends_left,
-            Some(false),
-            "the chart draws order lines from their price label, not the pane's left edge"
-        );
-        let state = saved(&surface, cx);
-        assert_eq!(state.show_order_management_lines, Some(true));
-        assert_eq!(state.show_execution_marks, Some(false));
-        assert_eq!(state.extend_order_lines_left, Some(false));
-    }
-
-    #[gpui::test]
-    fn pane_settings_saved_during_chart_loading_match_the_loaded_chart(cx: &mut TestAppContext) {
-        use prost::Message as _;
-        let original = WorkspaceChartState {
-            chart_type: "bars".into(),
-            time_zone: "Etc/UTC".into(),
-            show_order_management_lines: Some(true),
-            show_execution_marks: Some(true),
-            extend_order_lines_left: Some(true),
-            ..WorkspaceChartState::default()
-        };
-        let (surface, _requests, cx) = open_surface(cx, instrument("A"), Some(original));
-        surface.update(cx, |surface, _| {
-            surface.chart_time_zone = "America/New_York".into();
-            surface.chart_trading_visibility = ChartTradingVisibilitySettings {
-                show_order_management_lines: false,
-                show_execution_marks: false,
-                extend_order_lines_left: false,
-            };
-        });
-        let pending = cx
-            .read(|cx| surface.read(cx).workspace_chart_state(cx))
-            .expect("presentation saves before the snapshot");
-        assert_eq!(pending.chart_type, "bars");
-        assert_eq!(pending.time_zone, "America/New_York");
-        assert_eq!(pending.show_order_management_lines, Some(false));
-        assert_eq!(pending.show_execution_marks, Some(false));
-        assert_eq!(pending.extend_order_lines_left, Some(false));
-
-        let decoded = WorkspaceChartState::decode(pending.encode_to_vec().as_slice())
-            .expect("pending presentation survives protobuf");
-        let (reopened, _requests, cx) = open_surface(cx, instrument("A"), Some(decoded));
-        show(&reopened, "A", cx);
-        let reopened_state = saved(&reopened, cx);
-        assert_eq!(reopened_state.time_zone, pending.time_zone);
-        assert_eq!(
-            reopened_state.show_order_management_lines,
-            pending.show_order_management_lines
-        );
-        assert_eq!(
-            reopened_state.show_execution_marks,
-            pending.show_execution_marks
-        );
-        assert_eq!(
-            reopened_state.extend_order_lines_left,
-            pending.extend_order_lines_left
-        );
-
-        show(&surface, "A", cx);
-        let loaded = saved(&surface, cx);
-        assert_eq!(loaded.time_zone, pending.time_zone);
-        assert_eq!(
-            loaded.show_order_management_lines,
-            pending.show_order_management_lines
-        );
-        assert_eq!(loaded.show_execution_marks, pending.show_execution_marks);
-        assert_eq!(
-            loaded.extend_order_lines_left,
-            pending.extend_order_lines_left
-        );
-    }
-
-    #[gpui::test]
-    fn pane_presentation_round_trips_all_chart_preferences(cx: &mut TestAppContext) {
-        use prost::Message as _;
-
-        let (source, _requests, cx) = open_surface(cx, instrument("A"), None);
-        show(&source, "A", cx);
-        let mut original = saved(&source, cx);
+    fn configure_chart_preferences(original: &mut WorkspaceChartState) {
         original.chart_type = ChartType::HeikinAshi.identifier().into();
         original.indicators = vec![
             WorkspaceChartIndicatorState {
@@ -1673,6 +1591,106 @@ mod instrument_drawings {
         original.show_order_management_lines = Some(false);
         original.show_execution_marks = Some(false);
         original.extend_order_lines_left = Some(false);
+    }
+
+    #[gpui::test]
+    fn a_fresh_pane_starts_without_execution_marks_or_extended_order_lines(
+        cx: &mut TestAppContext,
+    ) {
+        let (surface, _requests, cx) = open_surface(cx, instrument("A"), None);
+        show(&surface, "A", cx);
+        let (visibility, extends_left) = cx.read(|cx| {
+            let surface = surface.read(cx);
+            (
+                surface.chart_trading_visibility,
+                surface
+                    .chart
+                    .as_ref()
+                    .map(|chart| chart.read(cx).order_lines_extend_left()),
+            )
+        });
+        assert_eq!(visibility, ChartTradingVisibilitySettings::default());
+        assert_eq!(
+            extends_left,
+            Some(false),
+            "the chart draws order lines from their price label, not the pane's left edge"
+        );
+        let state = saved(&surface, cx);
+        assert_eq!(state.show_order_management_lines, Some(true));
+        assert_eq!(state.show_execution_marks, Some(false));
+        assert_eq!(state.extend_order_lines_left, Some(false));
+    }
+
+    #[gpui::test]
+    fn pane_settings_saved_during_chart_loading_match_the_loaded_chart(cx: &mut TestAppContext) {
+        use prost::Message as _;
+        let original = WorkspaceChartState {
+            chart_type: "bars".into(),
+            time_zone: "Etc/UTC".into(),
+            show_order_management_lines: Some(true),
+            show_execution_marks: Some(true),
+            extend_order_lines_left: Some(true),
+            ..WorkspaceChartState::default()
+        };
+        let (surface, _requests, cx) = open_surface(cx, instrument("A"), Some(original));
+        surface.update(cx, |surface, _| {
+            surface.chart_time_zone = "America/New_York".into();
+            surface.chart_trading_visibility = ChartTradingVisibilitySettings {
+                show_order_management_lines: false,
+                show_execution_marks: false,
+                order_line_span: chart_ui_types::OrderLineSpan::FromLabel,
+            };
+        });
+        let pending = cx
+            .read(|cx| surface.read(cx).workspace_chart_state(cx))
+            .expect("presentation saves before the snapshot");
+        assert_eq!(pending.chart_type, "bars");
+        assert_eq!(pending.time_zone, "America/New_York");
+        assert_eq!(pending.show_order_management_lines, Some(false));
+        assert_eq!(pending.show_execution_marks, Some(false));
+        assert_eq!(pending.extend_order_lines_left, Some(false));
+
+        let decoded = WorkspaceChartState::decode(pending.encode_to_vec().as_slice())
+            .expect("pending presentation survives protobuf");
+        let (reopened, _requests, cx) = open_surface(cx, instrument("A"), Some(decoded));
+        show(&reopened, "A", cx);
+        let reopened_state = saved(&reopened, cx);
+        assert_eq!(reopened_state.time_zone, pending.time_zone);
+        assert_eq!(
+            reopened_state.show_order_management_lines,
+            pending.show_order_management_lines
+        );
+        assert_eq!(
+            reopened_state.show_execution_marks,
+            pending.show_execution_marks
+        );
+        assert_eq!(
+            reopened_state.extend_order_lines_left,
+            pending.extend_order_lines_left
+        );
+
+        show(&surface, "A", cx);
+        let loaded = saved(&surface, cx);
+        assert_eq!(loaded.time_zone, pending.time_zone);
+        assert_eq!(
+            loaded.show_order_management_lines,
+            pending.show_order_management_lines
+        );
+        assert_eq!(loaded.show_execution_marks, pending.show_execution_marks);
+        assert_eq!(
+            loaded.extend_order_lines_left,
+            pending.extend_order_lines_left
+        );
+    }
+
+    #[gpui::test]
+    fn pane_presentation_round_trips_all_chart_preferences(cx: &mut TestAppContext) {
+        use prost::Message as _;
+
+        let (source, _requests, cx) = open_surface(cx, instrument("A"), None);
+        show(&source, "A", cx);
+        let mut original = saved(&source, cx);
+        configure_chart_preferences(&mut original);
 
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), Some(original.clone()));
         let pending = cx
@@ -1687,6 +1705,10 @@ mod instrument_drawings {
         assert_eq!(decoded, original);
         show(&surface, "A", cx);
         let loaded = saved(&surface, cx);
+        assert_chart_preferences(&loaded, &original);
+    }
+
+    fn assert_chart_preferences(loaded: &WorkspaceChartState, original: &WorkspaceChartState) {
         assert_eq!(loaded.chart_type, original.chart_type);
         assert_eq!(loaded.indicators, original.indicators);
         assert_eq!(loaded.price_axis.as_ref().map(|axis| axis.mode), Some(1));
@@ -1826,6 +1848,14 @@ mod instrument_drawings {
         );
         assert!(!layout.has_unsaved_changes());
 
+        check_reopened_drawings(&layout, on_b, cx);
+    }
+
+    fn check_reopened_drawings(
+        layout: &LayoutDrawings,
+        on_b: WorkspaceChartState,
+        cx: &mut TestAppContext,
+    ) {
         let mut restarted = LayoutDrawings::from_saved(&layout.entries());
         let (reopened, _reopened_requests, cx) = open_surface(cx, instrument("B"), Some(on_b));
         let panes = [reopened.clone()];

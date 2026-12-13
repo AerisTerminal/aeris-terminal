@@ -54,6 +54,7 @@ use gpui::{
 use std::collections::BTreeMap;
 use std::{
     cell::Cell,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -173,6 +174,12 @@ fn platform_tabular_numerals() -> gpui::FontFeatures {
     )]))
 }
 
+struct AutoCenter {
+    following: bool,
+    hovered: bool,
+    last: Option<Instant>,
+}
+
 /// Flush, square-edged GPUI view for one immutable read-only Order Book frame.
 pub struct ReadOnlyOrderBookView {
     frame: Option<Arc<OrderBookFrame>>,
@@ -191,15 +198,12 @@ pub struct ReadOnlyOrderBookView {
     connection_state: OrderBookConnectionState,
     theme: AerisTheme,
     ladder_scroll: UniformListScrollHandle,
-    follow_center: bool,
-    /// True while the user's cursor is hovering inside the DOM; pauses auto-centering.
-    is_hovered: bool,
-    last_auto_center: Option<Instant>,
+    auto_center: AutoCenter,
     /// Last rendered visible item range reported by `uniform_list` for inner-band auto-centering.
-    visible_range: Arc<Cell<Option<(usize, usize)>>>,
+    visible_range: Rc<Cell<Option<(usize, usize)>>>,
     /// EMA-smoothed 90th-percentile visible depth/trade reference scales (stops bar flicker).
-    smoothed_depth_max: Arc<Cell<f64>>,
-    smoothed_trade_max: Arc<Cell<f64>>,
+    smoothed_depth_max: Rc<Cell<f64>>,
+    smoothed_trade_max: Rc<Cell<f64>>,
     /// Jigsaw/Quantower-style sticky inside-market recent `SELL`/`BUY` trades + last print.
     sticky_trades: StickyInsideTrades,
     /// Subtle 180ms size-change cues per resting price level.
@@ -216,7 +220,7 @@ impl EventEmitter<OrderBookLevelDrop> for ReadOnlyOrderBookView {}
 
 impl ReadOnlyOrderBookView {
     #[must_use]
-    pub fn new(theme: AerisTheme) -> Self {
+    pub fn new(theme: &AerisTheme) -> Self {
         Self {
             frame: None,
             static_grid: None,
@@ -229,14 +233,16 @@ impl ReadOnlyOrderBookView {
             position_marker: None,
             unavailable: false,
             connection_state: OrderBookConnectionState::Online,
-            theme,
+            theme: *theme,
             ladder_scroll: UniformListScrollHandle::new(),
-            follow_center: true,
-            is_hovered: false,
-            last_auto_center: None,
-            visible_range: Arc::new(Cell::new(None)),
-            smoothed_depth_max: Arc::new(Cell::new(0.0)),
-            smoothed_trade_max: Arc::new(Cell::new(0.0)),
+            auto_center: AutoCenter {
+                following: true,
+                hovered: false,
+                last: None,
+            },
+            visible_range: Rc::new(Cell::new(None)),
+            smoothed_depth_max: Rc::new(Cell::new(0.0)),
+            smoothed_trade_max: Rc::new(Cell::new(0.0)),
             sticky_trades: StickyInsideTrades::default(),
             size_cues: SizeChangeCueTracker::default(),
             columns: OrderBookColumnVisibility::default(),
@@ -396,11 +402,11 @@ impl ReadOnlyOrderBookView {
             self.smoothed_trade_max.set(0.0);
             self.size_cues.clear();
             self.refresh_volume_peak();
-            self.follow_center = true;
+            self.auto_center.following = true;
             if let Some(index) = ladder_recenter_index_with_grid(self.static_grid, frame.as_ref()) {
                 self.ladder_scroll
                     .scroll_to_item_strict(index, ScrollStrategy::Center);
-                self.last_auto_center = Some(Instant::now());
+                self.auto_center.last = Some(Instant::now());
             }
         }
         cx.notify();
@@ -415,11 +421,11 @@ impl ReadOnlyOrderBookView {
 
     #[must_use]
     pub const fn is_hovered(&self) -> bool {
-        self.is_hovered
+        self.auto_center.hovered
     }
 
     fn set_hovered(&mut self, hovered: bool) {
-        self.is_hovered = hovered;
+        self.auto_center.hovered = hovered;
     }
 
     fn refresh_volume_peak(&mut self) {
@@ -442,18 +448,18 @@ impl ReadOnlyOrderBookView {
 
     /// A deliberate ladder scroll suspends automatic spread following until reset.
     fn pause_auto_center(&mut self) {
-        self.follow_center = false;
+        self.auto_center.following = false;
     }
 
     /// Returns to the current mid-price immediately and resumes smart inner-band following.
     pub fn recenter_ladder(&mut self, cx: &mut Context<Self>) {
-        self.follow_center = true;
+        self.auto_center.following = true;
         if let Some(frame) = self.frame.as_deref()
             && let Some(index) = ladder_recenter_index_with_grid(self.static_grid, frame)
         {
             self.ladder_scroll
                 .scroll_to_item_strict(index, ScrollStrategy::Center);
-            self.last_auto_center = Some(Instant::now());
+            self.auto_center.last = Some(Instant::now());
             cx.notify();
         }
     }
@@ -534,7 +540,7 @@ impl ReadOnlyOrderBookView {
         self.static_grid = None;
         self.grouping_override = None;
         self.last_visual_install = None;
-        self.last_auto_center = None;
+        self.auto_center.last = None;
         self.visible_range.set(None);
         self.smoothed_depth_max.set(0.0);
         self.smoothed_trade_max.set(0.0);
@@ -556,9 +562,9 @@ impl ReadOnlyOrderBookView {
         }
     }
 
-    pub fn set_theme(&mut self, theme: AerisTheme, cx: &mut Context<Self>) {
-        if self.theme != theme {
-            self.theme = theme;
+    pub fn set_theme(&mut self, theme: &AerisTheme, cx: &mut Context<Self>) {
+        if self.theme != *theme {
+            self.theme = *theme;
             cx.notify();
         }
     }
@@ -616,13 +622,30 @@ impl ReadOnlyOrderBookView {
             .is_none()
                 && ladder_recenter_index_with_grid(next_grid, frame.as_ref()).is_some());
 
-        // Update sticky inside-market recent trades and resting size-change cues.
-        let best_bid_price = display_best_bid(frame.as_ref()).map(|l| l.price);
-        let best_ask_price = display_best_ask(frame.as_ref()).map(|l| l.price);
+        self.update_trade_cues(&frame, next_grid, now);
+
+        self.static_grid = next_grid;
+        self.frame = Some(frame);
+        self.last_visual_install = Some(now);
+        self.refresh_volume_peak();
+        self.unavailable = false;
+
+        self.center_after_install(hard_recenter, now);
+        cx.notify();
+    }
+
+    fn update_trade_cues(
+        &mut self,
+        frame: &OrderBookFrame,
+        next_grid: Option<PriceGridLayout>,
+        now: Instant,
+    ) {
+        let best_bid_price = display_best_bid(frame).map(|l| l.price);
+        let best_ask_price = display_best_ask(frame).map(|l| l.price);
         self.sticky_trades
             .update(&frame.traded_volumes, best_bid_price, best_ask_price, now);
         if let Some(grid) = next_grid {
-            let grouped = GroupedBookLevels::new(frame.as_ref(), grid.tick);
+            let grouped = GroupedBookLevels::new(frame, grid.tick);
             let bid_iter = frame
                 .rows
                 .iter()
@@ -651,41 +674,30 @@ impl ReadOnlyOrderBookView {
                 .filter_map(|p| grouped.quantity(BookColumnSide::Ask, p).map(|q| (p, q)));
             self.size_cues.observe_levels(bid_iter, ask_iter, now);
         }
+    }
 
-        self.static_grid = next_grid;
-        self.frame = Some(frame);
-        self.last_visual_install = Some(now);
-        self.refresh_volume_peak();
-        self.unavailable = false;
-
+    fn center_after_install(&mut self, hard_recenter: bool, now: Instant) {
         if hard_recenter {
-            self.follow_center = true;
-            if let Some(index) = self
-                .frame
-                .as_deref()
-                .and_then(|f| ladder_recenter_index_with_grid(self.static_grid, f))
-            {
-                self.ladder_scroll
-                    .scroll_to_item_strict(index, ScrollStrategy::Center);
-                self.last_auto_center = Some(now);
-            }
-        } else if self.follow_center && !self.is_hovered {
-            let cooldown_ready = self
-                .last_auto_center
-                .is_none_or(|last| now.saturating_duration_since(last) >= AUTO_CENTER_COOLDOWN);
-            if cooldown_ready
-                && let Some(target) = self
-                    .frame
-                    .as_deref()
-                    .and_then(|f| ladder_recenter_index_with_grid(self.static_grid, f))
-                && should_soft_auto_center(self.visible_range.get(), target)
-            {
-                self.ladder_scroll
-                    .scroll_to_item_strict(target, ScrollStrategy::Center);
-                self.last_auto_center = Some(now);
-            }
+            self.auto_center.following = true;
+        } else if !self.auto_center.following
+            || self.auto_center.hovered
+            || self
+                .auto_center
+                .last
+                .is_some_and(|last| now.saturating_duration_since(last) < AUTO_CENTER_COOLDOWN)
+        {
+            return;
         }
-        cx.notify();
+        if let Some(target) = self
+            .frame
+            .as_deref()
+            .and_then(|f| ladder_recenter_index_with_grid(self.static_grid, f))
+            && (hard_recenter || should_soft_auto_center(self.visible_range.get(), target))
+        {
+            self.ladder_scroll
+                .scroll_to_item_strict(target, ScrollStrategy::Center);
+            self.auto_center.last = Some(now);
+        }
     }
 }
 
@@ -716,72 +728,54 @@ fn frame_precedes(candidate: &OrderBookFrame, current: &OrderBookFrame) -> bool 
                                 < current.trade_source_watermark)))))
 }
 
+type SizeCues = std::collections::HashMap<(BookColumnSide, i64), (SizeChangeDirection, f32)>;
+
+impl ReadOnlyOrderBookView {
+    fn active_size_cues(&self, now: Instant) -> SizeCues {
+        let mut cues = SizeCues::new();
+        let Some((frame, grid)) = self.frame.as_deref().zip(self.static_grid) else {
+            return cues;
+        };
+        let mut record = |side, price| {
+            let tick_price = match side {
+                BookColumnSide::Bid => floor_price_to_tick(price, grid.tick),
+                BookColumnSide::Ask => ceil_price_to_tick(price, grid.tick),
+            };
+            if let Some(price) = tick_price
+                && let Some(cue) = self.size_cues.active_cue(side, price, now)
+            {
+                cues.insert((side, price), cue);
+            }
+        };
+        if frame.rows.is_empty() {
+            if let Some(bid) = &frame.best_bid {
+                record(BookColumnSide::Bid, bid.price);
+            }
+            if let Some(ask) = &frame.best_ask {
+                record(BookColumnSide::Ask, ask.price);
+            }
+        } else {
+            for row in &frame.rows {
+                if let Some(bid) = &row.bid {
+                    record(BookColumnSide::Bid, bid.price);
+                }
+                if let Some(ask) = &row.ask {
+                    record(BookColumnSide::Ask, ask.price);
+                }
+            }
+        }
+        cues
+    }
+}
+
 impl Render for ReadOnlyOrderBookView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_started = Instant::now();
         let colors = self.theme.colors;
-        let state = self.frame.as_deref().map(|frame| frame.state);
-        let watermark = self
-            .frame
-            .as_deref()
-            .map_or(0, |frame| frame.source_watermark);
-        let empty_copy = empty_book_copy(self.unavailable, self.frame.is_some());
-        let frame = self.frame.clone();
-        let static_grid = self.static_grid;
-        let working_orders = self.working_orders.clone();
-        let position_marker = self.position_marker.clone();
-        let ladder_scroll = self.ladder_scroll.clone();
+        let frame = &self.frame;
         let columns = self.columns;
         let order_book = cx.entity();
         let hover_order_book = order_book.clone();
-        let sticky_volumes = Arc::new(self.sticky_trades.volumes().clone());
-        let last_traded_price = self.sticky_trades.last_traded_price();
-        let size_cues = Arc::new(
-            self.frame
-                .as_deref()
-                .zip(static_grid)
-                .map(|(f, grid)| {
-                    let mut map = std::collections::HashMap::new();
-                    let now = render_started;
-                    for row in &f.rows {
-                        if let Some(b) = row.bid.as_ref()
-                            && let Some(p) = floor_price_to_tick(b.price, grid.tick)
-                            && let Some(cue) =
-                                self.size_cues.active_cue(BookColumnSide::Bid, p, now)
-                        {
-                            map.insert((BookColumnSide::Bid, p), cue);
-                        }
-                        if let Some(a) = row.ask.as_ref()
-                            && let Some(p) = ceil_price_to_tick(a.price, grid.tick)
-                            && let Some(cue) =
-                                self.size_cues.active_cue(BookColumnSide::Ask, p, now)
-                        {
-                            map.insert((BookColumnSide::Ask, p), cue);
-                        }
-                    }
-                    if f.rows.is_empty() {
-                        if let Some(b) = f.best_bid.as_ref()
-                            && let Some(p) = floor_price_to_tick(b.price, grid.tick)
-                            && let Some(cue) =
-                                self.size_cues.active_cue(BookColumnSide::Bid, p, now)
-                        {
-                            map.insert((BookColumnSide::Bid, p), cue);
-                        }
-                        if let Some(a) = f.best_ask.as_ref()
-                            && let Some(p) = ceil_price_to_tick(a.price, grid.tick)
-                            && let Some(cue) =
-                                self.size_cues.active_cue(BookColumnSide::Ask, p, now)
-                        {
-                            map.insert((BookColumnSide::Ask, p), cue);
-                        }
-                    }
-                    map
-                })
-                .unwrap_or_default(),
-        );
-        let visible_range = Arc::clone(&self.visible_range);
-        let smoothed_depth_max = Arc::clone(&self.smoothed_depth_max);
-        let smoothed_trade_max = Arc::clone(&self.smoothed_trade_max);
 
         let content = div()
             .id("read_only_order_book")
@@ -807,8 +801,8 @@ impl Render for ReadOnlyOrderBookView {
                     .child(render_header(
                         columns,
                         frame.as_deref(),
-                        static_grid.map(|g| g.tick),
-                        !sticky_volumes.is_empty(),
+                        self.static_grid.map(|g| g.tick),
+                        !self.sticky_trades.volumes().is_empty(),
                         &order_book,
                         &self.theme,
                     ))
@@ -818,49 +812,14 @@ impl Render for ReadOnlyOrderBookView {
                         self.unavailable,
                         &self.theme,
                     ))
-                    .children(
-                        (self.connection_state == OrderBookConnectionState::Online)
-                            .then(|| {
-                                state.and_then(|state| {
-                                    if frame.as_deref().is_some_and(|frame| {
-                                        frame.top_of_book_only
-                                            && frame.state == OrderBookState::Ready
-                                    }) {
-                                        None
-                                    } else {
-                                        status_banner(state, watermark, &self.theme)
-                                    }
-                                })
-                            })
-                            .flatten(),
-                    )
+                    .children(self.ladder_status())
                     .children(
                         (self.connection_state == OrderBookConnectionState::Online
                             && columns.is_visible(OrderBookColumn::Queue))
                         .then(|| order_queue_banner(frame.as_deref(), &self.theme))
                         .flatten(),
                     )
-                    .child(render_ladder(
-                        frame.clone(),
-                        static_grid,
-                        empty_copy,
-                        columns,
-                        &ladder_scroll,
-                        visible_range,
-                        smoothed_depth_max,
-                        smoothed_trade_max,
-                        sticky_volumes,
-                        last_traded_price,
-                        size_cues,
-                        LadderInteraction {
-                            theme: &self.theme,
-                            order_book: &order_book,
-                            working_orders: &working_orders,
-                            position_marker: position_marker.as_ref(),
-                            highlights: self.highlights,
-                            volume_peak: self.volume_peak,
-                        },
-                    ))
+                    .child(self.render_ladder(order_book, render_started))
                     .children(
                         frame
                             .as_deref()
@@ -906,6 +865,113 @@ fn feed_depth_badge_label(frame: &OrderBookFrame) -> &'static str {
     }
 }
 
+fn inside_market_summary(frame: &OrderBookFrame, theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    let badge = feed_depth_badge_label(frame);
+    let best_bid = display_best_bid(frame);
+    let best_ask = display_best_ask(frame);
+    let spread_text = best_bid.zip(best_ask).and_then(|(bid, ask)| {
+        ask.price
+            .checked_sub(bid.price)
+            .filter(|delta| *delta >= 0)
+            .map(|delta| grouped_fixed_point_text(delta, frame.price_scale))
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex_none()
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
+                .border(px(theme.dimensions.border_width))
+                .border_color(gpui_color(colors.border_secondary))
+                .bg(gpui_color(colors.surface_primary))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_secondary))
+                .child(badge),
+        )
+        .children(best_bid.map(|bid| {
+            div()
+                .flex_none()
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_positive))
+                .child(bid.price_text.clone())
+        }))
+        .children(spread_text.map(|spread| {
+            div()
+                .flex_none()
+                .px(px(5.0))
+                .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+                .bg(gpui_color(colors.surface_primary))
+                .text_color(gpui_color(colors.text_secondary))
+                .child(spread)
+        }))
+        .children(best_ask.map(|ask| {
+            div()
+                .flex_none()
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_negative))
+                .child(ask.price_text.clone())
+        }))
+}
+
+fn ladder_controls(
+    tick_label: Option<String>,
+    has_sticky_trades: bool,
+    order_book: &Entity<ReadOnlyOrderBookView>,
+    theme: &AerisTheme,
+) -> Div {
+    let colors = theme.colors;
+    let cycle_step = order_book.clone();
+    let reset_trades = order_book.clone();
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_1()
+        .children(tick_label.map(|step| {
+            div()
+                .id("order_book_tick_step_selector")
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
+                .border(px(theme.dimensions.border_width))
+                .border_color(gpui_color(colors.border_secondary))
+                .bg(gpui_color(colors.surface_primary))
+                .text_color(gpui_color(colors.text_default))
+                .cursor_pointer()
+                .hover(move |el| el.bg(gpui_color(colors.hover_bg)))
+                .on_click(move |_, _, cx| {
+                    cycle_step.update(cx, ReadOnlyOrderBookView::cycle_tick_grouping);
+                    cx.stop_propagation();
+                })
+                .child(step)
+        }))
+        .children(has_sticky_trades.then(|| {
+            div()
+                .id("order_book_reset_trades")
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
+                .border(px(theme.dimensions.border_width))
+                .border_color(gpui_color(colors.border_secondary))
+                .bg(gpui_color(colors.surface_primary))
+                .text_color(gpui_color(colors.text_secondary))
+                .cursor_pointer()
+                .hover(move |el| el.bg(gpui_color(colors.hover_bg)))
+                .on_click(move |_, _, cx| {
+                    reset_trades.update(cx, ReadOnlyOrderBookView::reset_sticky_trades);
+                    cx.stop_propagation();
+                })
+                .child("CLR")
+        }))
+}
+
 fn render_header(
     columns: OrderBookColumnVisibility,
     frame: Option<&OrderBookFrame>,
@@ -916,19 +982,8 @@ fn render_header(
 ) -> impl IntoElement + use<> {
     let colors = theme.colors;
     let l1_bar = frame.map(|frame| {
-        let badge = feed_depth_badge_label(frame);
-        let best_bid = display_best_bid(frame);
-        let best_ask = display_best_ask(frame);
-        let spread_text = best_bid.zip(best_ask).and_then(|(bid, ask)| {
-            ask.price
-                .checked_sub(bid.price)
-                .filter(|delta| *delta >= 0)
-                .map(|delta| grouped_fixed_point_text(delta, frame.price_scale))
-        });
         let tick_label =
             effective_tick.map(|tick| fixed_tick_price_text(tick, frame.price_scale, tick));
-        let cycle_step = order_book.clone();
-        let reset_trades = order_book.clone();
         div()
             .id("order_book_l1_summary_bar")
             .h(px(L1_SUMMARY_BAR_HEIGHT))
@@ -944,93 +999,13 @@ fn render_header(
             .font_family(platform_numeric_font_family())
             .font_features(platform_tabular_numerals())
             .text_size(px(HEADER_TEXT_SIZE))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(4.0))
-                            .py(px(1.0))
-                            .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
-                            .border(px(theme.dimensions.border_width))
-                            .border_color(gpui_color(colors.border_secondary))
-                            .bg(gpui_color(colors.surface_primary))
-                            .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                            .text_color(gpui_color(colors.text_secondary))
-                            .child(badge),
-                    )
-                    .children(best_bid.map(|bid| {
-                        div()
-                            .flex_none()
-                            .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                            .text_color(gpui_color(colors.text_positive))
-                            .child(bid.price_text.clone())
-                    }))
-                    .children(spread_text.map(|spread| {
-                        div()
-                            .flex_none()
-                            .px(px(5.0))
-                            .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
-                            .bg(gpui_color(colors.surface_primary))
-                            .text_color(gpui_color(colors.text_secondary))
-                            .child(spread)
-                    }))
-                    .children(best_ask.map(|ask| {
-                        div()
-                            .flex_none()
-                            .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                            .text_color(gpui_color(colors.text_negative))
-                            .child(ask.price_text.clone())
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(tick_label.map(|step| {
-                        div()
-                            .id("order_book_tick_step_selector")
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
-                            .border(px(theme.dimensions.border_width))
-                            .border_color(gpui_color(colors.border_secondary))
-                            .bg(gpui_color(colors.surface_primary))
-                            .text_color(gpui_color(colors.text_default))
-                            .cursor_pointer()
-                            .hover(move |el| el.bg(gpui_color(colors.hover_bg)))
-                            .on_click(move |_, _, cx| {
-                                cycle_step.update(cx, ReadOnlyOrderBookView::cycle_tick_grouping);
-                                cx.stop_propagation();
-                            })
-                            .child(step)
-                    }))
-                    .children(has_sticky_trades.then(|| {
-                        div()
-                            .id("order_book_reset_trades")
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
-                            .border(px(theme.dimensions.border_width))
-                            .border_color(gpui_color(colors.border_secondary))
-                            .bg(gpui_color(colors.surface_primary))
-                            .text_color(gpui_color(colors.text_secondary))
-                            .cursor_pointer()
-                            .hover(move |el| el.bg(gpui_color(colors.hover_bg)))
-                            .on_click(move |_, _, cx| {
-                                reset_trades.update(cx, ReadOnlyOrderBookView::reset_sticky_trades);
-                                cx.stop_propagation();
-                            })
-                            .child("CLR")
-                    })),
-            )
+            .child(inside_market_summary(frame, theme))
+            .child(ladder_controls(
+                tick_label,
+                has_sticky_trades,
+                order_book,
+                theme,
+            ))
     });
 
     let labels = div()
@@ -1066,6 +1041,34 @@ fn render_header(
         .bg(gpui_color(colors.surface_primary))
         .children(l1_bar)
         .child(labels)
+}
+
+fn depth_bar(bid_ratio: f32, ask_ratio: f32, theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    div()
+        .flex_1()
+        .min_w(px(24.0))
+        .h(px(6.0))
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .overflow_hidden()
+        .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+        .bg(gpui_color(colors.disabled_bg))
+        .children((bid_ratio > 0.0).then(|| {
+            div()
+                .h_full()
+                .w(relative(bid_ratio))
+                .rounded_l(px(f32::from(RadiusToken::Full.logical_pixels())))
+                .bg(gpui_color(colors.positive))
+        }))
+        .children((ask_ratio > 0.0).then(|| {
+            div()
+                .h_full()
+                .w(relative(ask_ratio))
+                .rounded_r(px(f32::from(RadiusToken::Full.logical_pixels())))
+                .bg(gpui_color(theme.book_ask()))
+        }))
 }
 
 fn render_depth_footer(
@@ -1107,32 +1110,7 @@ fn render_depth_footer(
                             .child(totals.bid_total_text),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(24.0))
-                    .h(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .overflow_hidden()
-                    .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
-                    .bg(gpui_color(colors.disabled_bg))
-                    .children((totals.bid_ratio > 0.0).then(|| {
-                        div()
-                            .h_full()
-                            .w(relative(totals.bid_ratio))
-                            .rounded_l(px(f32::from(RadiusToken::Full.logical_pixels())))
-                            .bg(gpui_color(colors.positive))
-                    }))
-                    .children((totals.ask_ratio > 0.0).then(|| {
-                        div()
-                            .h_full()
-                            .w(relative(totals.ask_ratio))
-                            .rounded_r(px(f32::from(RadiusToken::Full.logical_pixels())))
-                            .bg(gpui_color(theme.book_ask()))
-                    })),
-            )
+            .child(depth_bar(totals.bid_ratio, totals.ask_ratio, theme))
             .child(
                 div()
                     .flex_none()
@@ -1167,304 +1145,352 @@ fn empty_book_copy(unavailable: bool, has_frame: bool) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_ladder(
-    frame: Option<Arc<OrderBookFrame>>,
-    static_grid: Option<PriceGridLayout>,
-    empty_copy: &'static str,
+struct LadderRows {
+    frame: Arc<OrderBookFrame>,
     columns: OrderBookColumnVisibility,
-    ladder_scroll: &UniformListScrollHandle,
-    visible_range: Arc<Cell<Option<(usize, usize)>>>,
-    smoothed_depth_max: Arc<Cell<f64>>,
-    smoothed_trade_max: Arc<Cell<f64>>,
+    visible_range: Rc<Cell<Option<(usize, usize)>>>,
+    smoothed_depth_max: Rc<Cell<f64>>,
+    smoothed_trade_max: Rc<Cell<f64>>,
     sticky_volumes: Arc<std::collections::BTreeMap<i64, AggressorTradeVolumes>>,
     last_traded_price: Option<i64>,
-    size_cues: Arc<std::collections::HashMap<(BookColumnSide, i64), (SizeChangeDirection, f32)>>,
-    interaction: LadderInteraction<'_>,
-) -> impl IntoElement + use<> {
-    let theme = interaction.theme;
-    let body = div()
-        .id("read_only_order_book_rows")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h_0()
-        .overflow_hidden();
-    let Some(frame) = frame else {
-        return body.child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(gpui_color(theme.colors.text_secondary))
-                .child(empty_copy),
-        );
-    };
-    if frame.rows.is_empty() && static_grid.is_none() {
-        return body.child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(gpui_color(theme.colors.text_secondary))
-                .child(empty_copy),
-        );
-    }
-    let list = render_virtualized_ladder_list(
-        &frame,
-        static_grid,
-        columns,
-        ladder_scroll,
-        visible_range,
-        smoothed_depth_max,
-        smoothed_trade_max,
-        sticky_volumes,
-        last_traded_price,
-        size_cues,
-        interaction,
-    );
-
-    body.child(div().relative().size_full().overflow_hidden().child(list))
+    size_cues: SizeCues,
+    theme: AerisTheme,
+    order_book: Entity<ReadOnlyOrderBookView>,
+    working_orders: Vec<OrderBookWorkingOrder>,
+    position_marker: Option<OrderBookPositionMarker>,
+    highlights: OrderBookHighlights,
+    volume_peak: Option<VolumeProfilePeak>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_virtualized_ladder_list(
-    frame: &Arc<OrderBookFrame>,
-    static_grid: Option<PriceGridLayout>,
-    columns: OrderBookColumnVisibility,
-    ladder_scroll: &UniformListScrollHandle,
-    visible_range: Arc<Cell<Option<(usize, usize)>>>,
-    smoothed_depth_max: Arc<Cell<f64>>,
-    smoothed_trade_max: Arc<Cell<f64>>,
-    sticky_volumes: Arc<std::collections::BTreeMap<i64, AggressorTradeVolumes>>,
-    last_traded_price: Option<i64>,
-    size_cues: Arc<std::collections::HashMap<(BookColumnSide, i64), (SizeChangeDirection, f32)>>,
-    interaction: LadderInteraction<'_>,
-) -> AnyElement {
-    let list_frame = Arc::clone(frame);
-    let list_theme = *interaction.theme;
-    let list_order_book = interaction.order_book.clone();
-    let scroll_order_book = interaction.order_book.clone();
-    let fallback_scroll_order_book = interaction.order_book.clone();
-    let list_working_orders = interaction.working_orders.to_vec();
-    let list_position_marker = interaction.position_marker.cloned();
-    let highlights = interaction.highlights;
-    let volume_peak = interaction.volume_peak;
-    if let Some(grid) = static_grid {
-        let best_bid_bucket =
-            display_best_bid(frame.as_ref()).and_then(|l| floor_price_to_tick(l.price, grid.tick));
-        let best_ask_bucket =
-            display_best_ask(frame.as_ref()).and_then(|l| ceil_price_to_tick(l.price, grid.tick));
-        let last_trade_bucket = last_traded_price.and_then(|p| floor_price_to_tick(p, grid.tick));
-        return uniform_list(
-            "read_only_order_book_ladder",
-            grid.item_count(),
-            move |range, _, _| {
-                visible_range.set(Some((range.start, range.end)));
-                let levels = GroupedBookLevels::new(list_frame.as_ref(), grid.tick);
-                let sample_depth = price_grid_visible_p90_quantity(&levels, grid, range.clone());
-                let next_depth = smooth_reference_max(smoothed_depth_max.get(), sample_depth);
-                smoothed_depth_max.set(next_depth);
-                let maximum_quantity = (next_depth.round() as i64).max(sample_depth.min(1));
-
-                let sample_trade = price_grid_visible_p90_trade_quantity(
-                    sticky_volumes.as_ref(),
-                    grid,
-                    range.clone(),
-                );
-                let next_trade = smooth_reference_max(smoothed_trade_max.get(), sample_trade);
-                smoothed_trade_max.set(next_trade);
-                let maximum_trade_quantity = (next_trade.round() as i64).max(sample_trade.min(1));
-
-                range
-                    .filter_map(|index| {
-                        let price = grid.price_at(index)?;
-                        let side = row_side_for_price(list_frame.as_ref(), price, grid.tick);
-                        let bid_level =
-                            levels.level(list_frame.as_ref(), BookColumnSide::Bid, price);
-                        let ask_level =
-                            levels.level(list_frame.as_ref(), BookColumnSide::Ask, price);
-                        let sticky_vol = grouped_trade_volumes_at_price(
-                            sticky_volumes.as_ref(),
-                            price,
-                            grid.tick,
-                        );
-                        let profile_vol = grouped_trade_volumes_at_price(
-                            &list_frame.traded_volumes,
-                            price,
-                            grid.tick,
-                        );
-                        let is_best_bid = best_bid_bucket == Some(price);
-                        let is_best_ask = best_ask_bucket == Some(price);
-                        let is_last_traded = last_trade_bucket == Some(price);
-                        let bid_cue = size_cues.get(&(BookColumnSide::Bid, price)).copied();
-                        let ask_cue = size_cues.get(&(BookColumnSide::Ask, price)).copied();
-                        Some(render_static_price_row(
-                            list_frame.as_ref(),
-                            price,
-                            grid.tick,
-                            side,
-                            bid_level.as_ref(),
-                            ask_level.as_ref(),
-                            bid_cue,
-                            ask_cue,
-                            is_best_bid,
-                            is_best_ask,
-                            is_last_traded,
-                            columns,
-                            maximum_quantity,
-                            maximum_trade_quantity,
-                            sticky_vol,
-                            profile_vol,
-                            LadderInteraction {
-                                theme: &list_theme,
-                                order_book: &list_order_book,
-                                working_orders: &list_working_orders,
-                                position_marker: list_position_marker.as_ref(),
-                                highlights,
-                                volume_peak,
-                            },
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-            },
-        )
-        .track_scroll(ladder_scroll)
-        .on_scroll(move |event, window, cx| {
-            if event.delta.pixel_delta(window.line_height()).y != px(0.0) {
-                scroll_order_book.update(cx, |order_book, _| order_book.pause_auto_center());
-            }
-        })
-        .size_full()
-        .into_any_element();
-    }
-
-    let layout = ladder_layout(frame.as_ref());
-    uniform_list(
-        "read_only_order_book_ladder",
-        layout.item_count(),
-        move |range, _, _| {
-            visible_range.set(Some((range.start, range.end)));
-            let sample_depth =
-                ladder_visible_p90_quantity(list_frame.as_ref(), layout, range.clone());
-            let next_depth = smooth_reference_max(smoothed_depth_max.get(), sample_depth);
-            smoothed_depth_max.set(next_depth);
-            let maximum_quantity = (next_depth.round() as i64).max(sample_depth.min(1));
-
-            let sample_trade = ladder_visible_p90_trade_quantity(
-                list_frame.as_ref(),
-                sticky_volumes.as_ref(),
-                layout,
-                range.clone(),
-            );
-            let next_trade = smooth_reference_max(smoothed_trade_max.get(), sample_trade);
-            smoothed_trade_max.set(next_trade);
-            let maximum_trade_quantity = (next_trade.round() as i64).max(sample_trade.min(1));
-
-            range
-                .filter_map(|index| {
-                    render_ladder_item(
-                        list_frame.as_ref(),
-                        sticky_volumes.as_ref(),
-                        last_traded_price,
-                        layout,
-                        index,
-                        columns,
-                        maximum_quantity,
-                        maximum_trade_quantity,
-                        LadderInteraction {
-                            theme: &list_theme,
-                            order_book: &list_order_book,
-                            working_orders: &list_working_orders,
-                            position_marker: list_position_marker.as_ref(),
-                            highlights,
-                            volume_peak,
-                        },
-                    )
-                })
-                .collect::<Vec<_>>()
-        },
-    )
-    .track_scroll(ladder_scroll)
-    .on_scroll(move |event, window, cx| {
-        if event.delta.pixel_delta(window.line_height()).y != px(0.0) {
-            fallback_scroll_order_book.update(cx, |order_book, _| order_book.pause_auto_center());
+impl ReadOnlyOrderBookView {
+    fn ladder_status(&self) -> Option<impl IntoElement + use<>> {
+        if self.connection_state != OrderBookConnectionState::Online {
+            return None;
         }
-    })
-    .size_full()
-    .into_any_element()
+        let frame = self.frame.as_ref()?;
+        if frame.top_of_book_only && frame.state == OrderBookState::Ready {
+            return None;
+        }
+        status_banner(frame.state, frame.source_watermark, &self.theme)
+    }
+
+    fn render_ladder(&self, order_book: Entity<Self>, now: Instant) -> impl IntoElement + use<> {
+        let body = div()
+            .id("read_only_order_book_rows")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden();
+        let Some(frame) = self
+            .frame
+            .as_ref()
+            .filter(|frame| !frame.rows.is_empty() || self.static_grid.is_some())
+        else {
+            return body.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(gpui_color(self.theme.colors.text_secondary))
+                    .child(empty_book_copy(self.unavailable, self.frame.is_some())),
+            );
+        };
+        let rows = LadderRows {
+            frame: Arc::clone(frame),
+            columns: self.columns,
+            visible_range: Rc::clone(&self.visible_range),
+            smoothed_depth_max: Rc::clone(&self.smoothed_depth_max),
+            smoothed_trade_max: Rc::clone(&self.smoothed_trade_max),
+            sticky_volumes: Arc::clone(self.sticky_trades.volumes()),
+            last_traded_price: self.sticky_trades.last_traded_price(),
+            size_cues: self.active_size_cues(now),
+            theme: self.theme,
+            order_book,
+            working_orders: self.working_orders.clone(),
+            position_marker: self.position_marker.clone(),
+            highlights: self.highlights,
+            volume_peak: self.volume_peak,
+        };
+        let list = rows.render_list(self.static_grid, &self.ladder_scroll);
+        body.child(div().relative().size_full().overflow_hidden().child(list))
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_static_price_row(
-    frame: &OrderBookFrame,
+struct PriceBuckets {
+    bid: Option<i64>,
+    ask: Option<i64>,
+    last: Option<i64>,
+}
+
+impl LadderRows {
+    fn render_list(
+        self,
+        grid: Option<PriceGridLayout>,
+        scroll: &UniformListScrollHandle,
+    ) -> AnyElement {
+        let order_book = self.order_book.clone();
+        let list = if let Some(grid) = grid {
+            let buckets = PriceBuckets {
+                bid: display_best_bid(&self.frame)
+                    .and_then(|l| floor_price_to_tick(l.price, grid.tick)),
+                ask: display_best_ask(&self.frame)
+                    .and_then(|l| ceil_price_to_tick(l.price, grid.tick)),
+                last: self
+                    .last_traded_price
+                    .and_then(|p| floor_price_to_tick(p, grid.tick)),
+            };
+            uniform_list(
+                "read_only_order_book_ladder",
+                grid.item_count(),
+                move |range, _, _| {
+                    self.visible_range.set(Some((range.start, range.end)));
+                    let levels = GroupedBookLevels::new(&self.frame, grid.tick);
+                    let stats = self.scales(
+                        price_grid_visible_p90_quantity(&levels, grid, range.clone()),
+                        price_grid_visible_p90_trade_quantity(
+                            &self.sticky_volumes,
+                            grid,
+                            range.clone(),
+                        ),
+                    );
+                    range
+                        .filter_map(|index| {
+                            let price = grid.price_at(index)?;
+                            Some(self.grid_row(&levels, price, grid.tick, &buckets, stats))
+                        })
+                        .collect::<Vec<_>>()
+                },
+            )
+        } else {
+            let layout = ladder_layout(&self.frame);
+            uniform_list(
+                "read_only_order_book_ladder",
+                layout.item_count(),
+                move |range, _, _| {
+                    self.visible_range.set(Some((range.start, range.end)));
+                    let stats = self.scales(
+                        ladder_visible_p90_quantity(&self.frame, layout, range.clone()),
+                        ladder_visible_p90_trade_quantity(
+                            &self.frame,
+                            &self.sticky_volumes,
+                            layout,
+                            range.clone(),
+                        ),
+                    );
+                    range
+                        .filter_map(|index| self.level_row(layout, index, stats))
+                        .collect::<Vec<_>>()
+                },
+            )
+        };
+        list.track_scroll(scroll)
+            .on_scroll(move |event, window, cx| {
+                if event.delta.pixel_delta(window.line_height()).y != px(0.0) {
+                    order_book.update(cx, |order_book, _| order_book.pause_auto_center());
+                }
+            })
+            .size_full()
+            .into_any_element()
+    }
+
+    fn scales(&self, depth: i64, trade: i64) -> RowRenderStats {
+        RowRenderStats::raw(
+            smooth_reference_max(&self.smoothed_depth_max, depth),
+            smooth_reference_max(&self.smoothed_trade_max, trade),
+        )
+    }
+
+    fn grid_row(
+        &self,
+        levels: &GroupedBookLevels,
+        price: i64,
+        tick: i64,
+        buckets: &PriceBuckets,
+        stats: RowRenderStats,
+    ) -> AnyElement {
+        let frame = &self.frame;
+        let side = row_side_for_price(frame, price, tick);
+        let click_side = order_book_level_side(side);
+        let working_order = grouped_working_order_at(&self.working_orders, click_side, price, tick);
+        let position_marker = self.position_marker.as_ref().filter(|marker| {
+            let mapped = match marker.side {
+                OrderBookLevelSide::Bid => floor_price_to_tick(marker.price, tick),
+                OrderBookLevelSide::Ask => ceil_price_to_tick(marker.price, tick),
+            };
+            mapped == Some(price) && marker.side == click_side
+        });
+        let bid = levels.level(frame, BookColumnSide::Bid, price);
+        let ask = levels.level(frame, BookColumnSide::Ask, price);
+        let inside = InsideMarket {
+            bid: buckets.bid == Some(price),
+            ask: buckets.ask == Some(price),
+        };
+        let row = LadderRow {
+            id: "order_book_static_row",
+            price,
+            side,
+            price_text: fixed_tick_price_text(price, frame.price_scale, tick).into(),
+            bid: bid.as_ref(),
+            ask: ask.as_ref(),
+            bid_cue: self.size_cues.get(&(BookColumnSide::Bid, price)).copied(),
+            ask_cue: self.size_cues.get(&(BookColumnSide::Ask, price)).copied(),
+            working_order: working_order.as_ref(),
+            position_marker,
+            inside,
+            is_last_traded: buckets.last == Some(price),
+            sticky: grouped_trade_volumes_at_price(&self.sticky_volumes, price, tick),
+            profile: grouped_trade_volumes_at_price(&frame.traded_volumes, price, tick),
+            queue_color: if inside.bid || inside.ask {
+                self.theme.colors.text_primary
+            } else {
+                order_book_side_appearance(&self.theme, side).text
+            },
+        };
+        self.render_row(&row, stats)
+    }
+
+    fn level_row(
+        &self,
+        layout: LadderLayout,
+        index: usize,
+        stats: RowRenderStats,
+    ) -> Option<AnyElement> {
+        let (side, level, id) = match ladder_item_index(layout, index)? {
+            LadderItemIndex::Ask(i) => (
+                BookColumnSide::Ask,
+                self.frame.rows.get(i)?.ask.as_ref()?,
+                "order_book_ask_row",
+            ),
+            LadderItemIndex::Bid(i) => (
+                BookColumnSide::Bid,
+                self.frame.rows.get(i)?.bid.as_ref()?,
+                "order_book_bid_row",
+            ),
+        };
+        let price = level.price;
+        let click_side = order_book_level_side(side);
+        let inside = is_inside_market_level(&self.frame, side, price);
+        let row = LadderRow {
+            id,
+            price,
+            side,
+            price_text: level.price_text.clone().into(),
+            bid: (side == BookColumnSide::Bid).then_some(level),
+            ask: (side == BookColumnSide::Ask).then_some(level),
+            bid_cue: None,
+            ask_cue: None,
+            working_order: self
+                .working_orders
+                .iter()
+                .find(|order| order.price == price && order.side == click_side),
+            position_marker: self
+                .position_marker
+                .as_ref()
+                .filter(|marker| marker.price == price && marker.side == click_side),
+            inside: InsideMarket {
+                bid: side == BookColumnSide::Bid && inside,
+                ask: side == BookColumnSide::Ask && inside,
+            },
+            is_last_traded: self.last_traded_price == Some(price),
+            sticky: self.sticky_volumes.get(&price).copied().unwrap_or_default(),
+            profile: self
+                .frame
+                .traded_volumes
+                .get(&price)
+                .copied()
+                .unwrap_or_default(),
+            queue_color: order_book_side_appearance(&self.theme, side).text,
+        };
+        Some(self.render_row(&row, stats))
+    }
+
+    fn render_row(&self, row: &LadderRow<'_>, stats: RowRenderStats) -> AnyElement {
+        let theme = &self.theme;
+        let price = row.price;
+        let click_side = order_book_level_side(row.side);
+        let drag = row
+            .working_order
+            .map(|order| working_order_drag(order, price, self.frame.price_scale, theme));
+        let traded = TradedRow {
+            price,
+            volumes: row.sticky,
+            quantity_scale: self.frame.quantity_scale,
+            maximum_trade_quantity: stats.maximum_trade_quantity,
+            highlights: self.highlights,
+            volume_peak: self.volume_peak,
+            theme,
+        };
+        let context = LevelCellContext {
+            columns: self.columns,
+            price_color: order_book_side_appearance(theme, row.side).text,
+            theme,
+            maximum_quantity: stats.maximum_quantity,
+            traded,
+            profile_traded: TradedRow {
+                volumes: row.profile,
+                ..traded
+            },
+            quantity_scale: self.frame.quantity_scale,
+            price_scale: self.frame.price_scale,
+            working_order: row.working_order,
+            position_marker: row.position_marker,
+            pnl_position: self.position_marker.as_ref(),
+            queue: order_queue_at(&self.frame, row.side, price),
+            inside: row.inside,
+            is_last_traded: row.is_last_traded,
+        };
+        ladder_row_body(row.id, price, click_side, drag, theme, &self.order_book)
+            .children(
+                OrderBookColumn::ALL
+                    .into_iter()
+                    .filter(|column| self.columns.is_visible(*column))
+                    .map(|column| render_level_cell(column, row, &context)),
+            )
+            .children(column_rails(self.columns, theme))
+            .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct InsideMarket {
+    bid: bool,
+    ask: bool,
+}
+
+struct LadderRow<'a> {
+    id: &'static str,
     price: i64,
-    tick: i64,
     side: BookColumnSide,
-    bid_level: Option<&OrderBookColumnLevel>,
-    ask_level: Option<&OrderBookColumnLevel>,
+    price_text: gpui::SharedString,
+    bid: Option<&'a OrderBookColumnLevel>,
+    ask: Option<&'a OrderBookColumnLevel>,
     bid_cue: Option<(SizeChangeDirection, f32)>,
     ask_cue: Option<(SizeChangeDirection, f32)>,
-    is_best_bid: bool,
-    is_best_ask: bool,
+    working_order: Option<&'a OrderBookWorkingOrder>,
+    position_marker: Option<&'a OrderBookPositionMarker>,
+    inside: InsideMarket,
     is_last_traded: bool,
-    columns: OrderBookColumnVisibility,
-    maximum_quantity: i64,
-    maximum_trade_quantity: i64,
-    sticky_volumes: AggressorTradeVolumes,
-    profile_volumes: AggressorTradeVolumes,
-    interaction: LadderInteraction<'_>,
-) -> AnyElement {
-    let theme = interaction.theme;
-    let colors = theme.colors;
-    let appearance = order_book_side_appearance(theme, side);
-    let click_side = order_book_level_side(side);
-    let order_book = interaction.order_book.clone();
-    let drop_order_book = interaction.order_book.clone();
-    let working_order =
-        grouped_working_order_at(interaction.working_orders, click_side, price, tick);
-    let drag = working_order
-        .as_ref()
-        .map(|order| working_order_drag(order, price, frame.price_scale, theme));
-    let position_marker = interaction.position_marker.filter(|marker| {
-        let mapped = match marker.side {
-            OrderBookLevelSide::Bid => floor_price_to_tick(marker.price, tick),
-            OrderBookLevelSide::Ask => ceil_price_to_tick(marker.price, tick),
-        };
-        mapped == Some(price) && marker.side == click_side
-    });
-    let active_level = match side {
-        BookColumnSide::Bid => bid_level,
-        BookColumnSide::Ask => ask_level,
-    };
-    let price_text = fixed_tick_price_text(price, frame.price_scale, tick);
-    let traded_sticky = TradedRow {
-        price,
-        volumes: sticky_volumes,
-        quantity_scale: frame.quantity_scale,
-        maximum_trade_quantity,
-        highlights: interaction.highlights,
-        volume_peak: interaction.volume_peak,
-        theme,
-    };
-    let traded_profile = TradedRow {
-        price,
-        volumes: profile_volumes,
-        quantity_scale: frame.quantity_scale,
-        maximum_trade_quantity,
-        highlights: interaction.highlights,
-        volume_peak: interaction.volume_peak,
-        theme,
-    };
-    let is_inside_market = is_best_bid || is_best_ask;
-    let queue = order_queue_at(frame, side, price);
+    sticky: AggressorTradeVolumes,
+    profile: AggressorTradeVolumes,
+    queue_color: ThemeColor,
+}
 
+fn ladder_row_body(
+    id: &'static str,
+    price: i64,
+    click_side: OrderBookLevelSide,
+    drag: Option<OrderBookLevelDrag>,
+    theme: &AerisTheme,
+    entity: &Entity<ReadOnlyOrderBookView>,
+) -> gpui::Stateful<Div> {
+    let colors = theme.colors;
+    let order_book = entity.clone();
+    let drop_order_book = entity.clone();
     div()
-        .id(("order_book_static_row", signed_price_element_id(price)))
+        .id((id, signed_price_element_id(price)))
         .w_full()
         .h(px(ROW_HEIGHT))
         .flex_none()
@@ -1501,131 +1527,6 @@ fn render_static_price_row(
         .when_some(drag, |row, drag| {
             row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
         })
-        .children(
-            OrderBookColumn::ALL
-                .into_iter()
-                .filter(|column| columns.is_visible(*column))
-                .map(|column| {
-                    let width = columns.width(column);
-                    match column {
-                        OrderBookColumn::ProfitLoss => pnl_cell(
-                            width,
-                            interaction.position_marker,
-                            price,
-                            frame.price_scale,
-                            theme,
-                        )
-                        .into_any_element(),
-                        OrderBookColumn::Bid => resting_quantity_cell_direct(
-                            width,
-                            bid_level,
-                            BookColumnSide::Bid,
-                            frame.quantity_scale,
-                            maximum_quantity,
-                            interaction.highlights,
-                            is_best_bid,
-                            bid_cue,
-                            theme,
-                        ),
-                        OrderBookColumn::SellTrades => sell_trades_cell(width, traded_sticky),
-                        OrderBookColumn::Price => price_spine_cell(
-                            width,
-                            price_text.clone(),
-                            appearance.text,
-                            is_best_bid,
-                            is_best_ask,
-                            is_last_traded,
-                            working_order.as_ref(),
-                            position_marker,
-                            theme,
-                        )
-                        .into_any_element(),
-                        OrderBookColumn::BuyTrades => buy_trades_cell(width, traded_sticky),
-                        OrderBookColumn::Ask => resting_quantity_cell_direct(
-                            width,
-                            ask_level,
-                            BookColumnSide::Ask,
-                            frame.quantity_scale,
-                            maximum_quantity,
-                            interaction.highlights,
-                            is_best_ask,
-                            ask_cue,
-                            theme,
-                        ),
-                        OrderBookColumn::Delta => delta_cell(width, traded_profile),
-                        OrderBookColumn::Volume => volume_cell(width, traded_profile),
-                        OrderBookColumn::Orders => working_order_cell(
-                            width,
-                            working_order.as_ref(),
-                            position_marker,
-                            active_level.and_then(|l| l.order_count),
-                            theme,
-                        )
-                        .into_any_element(),
-                        OrderBookColumn::Queue => queue_cell(
-                            width,
-                            queue,
-                            frame.quantity_scale,
-                            if is_inside_market {
-                                colors.text_primary
-                            } else {
-                                appearance.text
-                            },
-                        )
-                        .into_any_element(),
-                    }
-                }),
-        )
-        .children(column_rails(columns, theme))
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_ladder_item(
-    frame: &OrderBookFrame,
-    sticky_volumes: &std::collections::BTreeMap<i64, AggressorTradeVolumes>,
-    last_traded_price: Option<i64>,
-    layout: LadderLayout,
-    index: usize,
-    columns: OrderBookColumnVisibility,
-    maximum_quantity: i64,
-    maximum_trade_quantity: i64,
-    interaction: LadderInteraction<'_>,
-) -> Option<AnyElement> {
-    match ladder_item_index(layout, index)? {
-        LadderItemIndex::Ask(row_index) => frame.rows.get(row_index)?.ask.as_ref().map(|level| {
-            render_level_row(
-                frame,
-                level,
-                BookColumnSide::Ask,
-                columns,
-                interaction,
-                sticky_volumes
-                    .get(&level.price)
-                    .copied()
-                    .unwrap_or_default(),
-                last_traded_price == Some(level.price),
-                RowRenderStats::raw(maximum_quantity, maximum_trade_quantity),
-            )
-            .into_any_element()
-        }),
-        LadderItemIndex::Bid(row_index) => frame.rows.get(row_index)?.bid.as_ref().map(|level| {
-            render_level_row(
-                frame,
-                level,
-                BookColumnSide::Bid,
-                columns,
-                interaction,
-                sticky_volumes
-                    .get(&level.price)
-                    .copied()
-                    .unwrap_or_default(),
-                last_traded_price == Some(level.price),
-                RowRenderStats::raw(maximum_quantity, maximum_trade_quantity),
-            )
-            .into_any_element()
-        }),
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -1667,16 +1568,6 @@ const fn order_book_level_side(side: BookColumnSide) -> OrderBookLevelSide {
         BookColumnSide::Bid => OrderBookLevelSide::Bid,
         BookColumnSide::Ask => OrderBookLevelSide::Ask,
     }
-}
-
-#[derive(Clone, Copy)]
-struct LadderInteraction<'a> {
-    theme: &'a AerisTheme,
-    order_book: &'a Entity<ReadOnlyOrderBookView>,
-    working_orders: &'a [OrderBookWorkingOrder],
-    position_marker: Option<&'a OrderBookPositionMarker>,
-    highlights: OrderBookHighlights,
-    volume_peak: Option<VolumeProfilePeak>,
 }
 
 #[derive(Clone)]
@@ -1747,8 +1638,7 @@ struct LevelCellContext<'a> {
     position_marker: Option<&'a OrderBookPositionMarker>,
     pnl_position: Option<&'a OrderBookPositionMarker>,
     queue: Option<&'a OrderQueueLevel>,
-    is_best_bid: bool,
-    is_best_ask: bool,
+    inside: InsideMarket,
     is_last_traded: bool,
 }
 
@@ -1772,124 +1662,6 @@ fn is_inside_market_level(frame: &OrderBookFrame, side: BookColumnSide, price: i
         BookColumnSide::Bid => display_best_bid(frame).is_some_and(|best| best.price == price),
         BookColumnSide::Ask => display_best_ask(frame).is_some_and(|best| best.price == price),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_level_row(
-    frame: &OrderBookFrame,
-    level: &OrderBookColumnLevel,
-    side: BookColumnSide,
-    columns: OrderBookColumnVisibility,
-    interaction: LadderInteraction<'_>,
-    sticky_volumes: AggressorTradeVolumes,
-    is_last_traded: bool,
-    stats: RowRenderStats,
-) -> impl IntoElement + use<> {
-    let theme = interaction.theme;
-    let colors = theme.colors;
-    let appearance = order_book_side_appearance(theme, side);
-    let row_id = match side {
-        BookColumnSide::Bid => "order_book_bid_row",
-        BookColumnSide::Ask => "order_book_ask_row",
-    };
-    let click_side = order_book_level_side(side);
-    let click_price = level.price;
-    let order_book = interaction.order_book.clone();
-    let drop_order_book = interaction.order_book.clone();
-    let profile_volumes = frame
-        .traded_volumes
-        .get(&level.price)
-        .copied()
-        .unwrap_or_default();
-    let working_order = interaction
-        .working_orders
-        .iter()
-        .find(|order| order.price == level.price && order.side == order_book_level_side(side));
-    let drag = working_order
-        .map(|order| working_order_drag(order, level.price, frame.price_scale, interaction.theme));
-    let is_inside_market = is_inside_market_level(frame, side, level.price);
-    let is_best_bid = side == BookColumnSide::Bid && is_inside_market;
-    let is_best_ask = side == BookColumnSide::Ask && is_inside_market;
-    let context = LevelCellContext {
-        columns,
-        price_color: appearance.text,
-        theme,
-        maximum_quantity: stats.maximum_quantity,
-        traded: TradedRow {
-            price: level.price,
-            volumes: sticky_volumes,
-            quantity_scale: frame.quantity_scale,
-            maximum_trade_quantity: stats.maximum_trade_quantity,
-            highlights: interaction.highlights,
-            volume_peak: interaction.volume_peak,
-            theme,
-        },
-        profile_traded: TradedRow {
-            price: level.price,
-            volumes: profile_volumes,
-            quantity_scale: frame.quantity_scale,
-            maximum_trade_quantity: stats.maximum_trade_quantity,
-            highlights: interaction.highlights,
-            volume_peak: interaction.volume_peak,
-            theme,
-        },
-        quantity_scale: frame.quantity_scale,
-        price_scale: frame.price_scale,
-        working_order,
-        position_marker: interaction.position_marker.filter(|marker| {
-            marker.price == level.price && marker.side == order_book_level_side(side)
-        }),
-        pnl_position: interaction.position_marker,
-        queue: order_queue_at(frame, side, level.price),
-        is_best_bid,
-        is_best_ask,
-        is_last_traded,
-    };
-    div()
-        .id((row_id, signed_price_element_id(level.price)))
-        .w_full()
-        .h(px(ROW_HEIGHT))
-        .flex_none()
-        .flex()
-        .items_center()
-        .relative()
-        .overflow_hidden()
-        .cursor_pointer()
-        .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border_primary))
-        .font_family(platform_numeric_font_family())
-        .font_weight(platform_font_weight(TypographyRole::Normal))
-        .font_features(platform_tabular_numerals())
-        .text_size(px(TEXT_SIZE))
-        .hover(move |row| row.bg(gpui_color(colors.hover_bg)))
-        .on_click(move |_, _, cx| {
-            order_book.update(cx, |_, order_book_cx| {
-                order_book_cx.emit(OrderBookLevelClick {
-                    price: click_price,
-                    side: click_side,
-                });
-            });
-        })
-        .on_drop(move |drag: &OrderBookLevelDrag, _, cx| {
-            drop_order_book.update(cx, |_, order_book_cx| {
-                order_book_cx.emit(OrderBookLevelDrop {
-                    source_price: drag.price,
-                    source_side: drag.side,
-                    target_price: click_price,
-                    target_side: click_side,
-                });
-            });
-        })
-        .when_some(drag, |row, drag| {
-            row.on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
-        })
-        .children(
-            OrderBookColumn::ALL
-                .into_iter()
-                .filter(|column| columns.is_visible(*column))
-                .map(|column| render_level_cell(column, level, side, &context)),
-        )
-        .children(column_rails(columns, theme))
 }
 
 fn working_order_drag(
@@ -1921,8 +1693,7 @@ const fn signed_price_element_id(price: i64) -> u64 {
 
 fn render_level_cell(
     column: OrderBookColumn,
-    level: &OrderBookColumnLevel,
-    side: BookColumnSide,
+    row: &LadderRow<'_>,
     context: &LevelCellContext<'_>,
 ) -> gpui::AnyElement {
     let width = context.columns.width(column);
@@ -1930,54 +1701,33 @@ fn render_level_cell(
         OrderBookColumn::ProfitLoss => pnl_cell(
             width,
             context.pnl_position,
-            level.price,
+            row.price,
             context.price_scale,
             context.theme,
         )
         .into_any_element(),
-        OrderBookColumn::Bid => resting_quantity_cell_direct(
-            width,
-            (side == BookColumnSide::Bid).then_some(level),
-            BookColumnSide::Bid,
-            context.quantity_scale,
-            context.maximum_quantity,
-            context.traded.highlights,
-            context.is_best_bid,
-            None,
-            context.theme,
-        ),
+        OrderBookColumn::Bid => {
+            resting_quantity_cell_direct(width, row.bid, BookColumnSide::Bid, row.bid_cue, context)
+        }
         OrderBookColumn::SellTrades => sell_trades_cell(width, context.traded),
-        OrderBookColumn::Price => price_spine_cell(
-            width,
-            level.price_text.clone(),
-            context.price_color,
-            context.is_best_bid,
-            context.is_best_ask,
-            context.is_last_traded,
-            context.working_order,
-            context.position_marker,
-            context.theme,
-        )
-        .into_any_element(),
+        OrderBookColumn::Price => {
+            price_spine_cell(width, row.price_text.clone(), context).into_any_element()
+        }
         OrderBookColumn::BuyTrades => buy_trades_cell(width, context.traded),
-        OrderBookColumn::Ask => resting_quantity_cell_direct(
-            width,
-            (side == BookColumnSide::Ask).then_some(level),
-            BookColumnSide::Ask,
-            context.quantity_scale,
-            context.maximum_quantity,
-            context.traded.highlights,
-            context.is_best_ask,
-            None,
-            context.theme,
-        ),
+        OrderBookColumn::Ask => {
+            resting_quantity_cell_direct(width, row.ask, BookColumnSide::Ask, row.ask_cue, context)
+        }
         OrderBookColumn::Delta => delta_cell(width, context.profile_traded),
         OrderBookColumn::Volume => volume_cell(width, context.profile_traded),
         OrderBookColumn::Orders => working_order_cell(
             width,
             context.working_order,
             context.position_marker,
-            level.order_count,
+            match row.side {
+                BookColumnSide::Bid => row.bid,
+                BookColumnSide::Ask => row.ask,
+            }
+            .and_then(|level| level.order_count),
             context.theme,
         )
         .into_any_element(),
@@ -1985,42 +1735,49 @@ fn render_level_cell(
             width,
             context.queue,
             context.quantity_scale,
-            context.price_color,
+            row.queue_color,
         )
         .into_any_element(),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn price_spine_cell(
-    width: f32,
-    price_text: String,
-    price_color: ThemeColor,
-    is_best_bid: bool,
-    is_best_ask: bool,
-    is_last_traded: bool,
-    working_order: Option<&OrderBookWorkingOrder>,
-    position_marker: Option<&OrderBookPositionMarker>,
-    theme: &AerisTheme,
-) -> Div {
-    let colors = theme.colors;
-    let is_inside_market = is_best_bid || is_best_ask;
-    let accent = if position_marker.is_some() {
+fn price_accent(context: &LevelCellContext<'_>) -> Option<ThemeColor> {
+    let colors = context.theme.colors;
+    if context.position_marker.is_some() {
         Some(colors.accent)
-    } else if let Some(order) = working_order {
+    } else if let Some(order) = context.working_order {
         Some(match order.order_side {
             OrderSide::Buy => colors.text_positive,
             OrderSide::Sell => colors.text_negative,
         })
-    } else if is_last_traded {
+    } else if context.is_last_traded {
         Some(colors.accent)
-    } else if is_best_bid {
+    } else if context.inside.bid {
         Some(colors.text_positive)
-    } else if is_best_ask {
+    } else if context.inside.ask {
         Some(colors.text_negative)
     } else {
         None
-    };
+    }
+}
+
+fn price_spine_cell(
+    width: f32,
+    price_text: gpui::SharedString,
+    context: &LevelCellContext<'_>,
+) -> Div {
+    let theme = context.theme;
+    let position_marker = context.position_marker;
+    let working_order = context.working_order;
+    let price_color = context.price_color;
+    let is_last_traded = context.is_last_traded;
+    let InsideMarket {
+        bid: is_best_bid,
+        ask: is_best_ask,
+    } = context.inside;
+    let accent = price_accent(context);
+    let colors = theme.colors;
+    let is_inside_market = is_best_bid || is_best_ask;
     let bg = if position_marker.is_some() {
         colors.accent_subtle
     } else if is_last_traded {
@@ -2281,18 +2038,21 @@ fn highlight_cell(cell: Div, highlighted: bool, color: ThemeColor, theme: &Aeris
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn resting_quantity_cell_direct(
     width: f32,
     level: Option<&OrderBookColumnLevel>,
     column_side: BookColumnSide,
-    quantity_scale: u8,
-    maximum_quantity: i64,
-    highlights: OrderBookHighlights,
-    is_inside_market: bool,
     size_cue: Option<(SizeChangeDirection, f32)>,
-    theme: &AerisTheme,
+    context: &LevelCellContext<'_>,
 ) -> AnyElement {
+    let theme = context.theme;
+    let highlights = context.traded.highlights;
+    let maximum_quantity = context.maximum_quantity;
+    let quantity_scale = context.quantity_scale;
+    let is_inside_market = match column_side {
+        BookColumnSide::Bid => context.inside.bid,
+        BookColumnSide::Ask => context.inside.ask,
+    };
     let appearance = order_book_side_appearance(theme, column_side);
     let large_lot = level.is_some_and(|level| {
         is_large_lot(
@@ -2735,7 +2495,7 @@ mod tests {
 
     #[test]
     fn retiring_a_book_discards_the_displayed_frame() {
-        let mut view = ReadOnlyOrderBookView::new(AerisTheme::dark());
+        let mut view = ReadOnlyOrderBookView::new(&AerisTheme::dark());
         view.frame = Some(Arc::new(frame(1, 8, 40, OrderBookState::Ready, true)));
         assert!(view.discard_frames());
         assert!(view.frame.is_none());
@@ -2809,7 +2569,7 @@ mod tests {
     fn measured_ladder_render_cost_stays_inside_one_frame(cx: &mut gpui::TestAppContext) {
         const BURST_FRAMES: u64 = 512;
         const FRAME_BUDGET_NANOS: u64 = 16_000_000;
-        let (view, cx) = cx.add_window_view(|_, _| ReadOnlyOrderBookView::new(AerisTheme::dark()));
+        let (view, cx) = cx.add_window_view(|_, _| ReadOnlyOrderBookView::new(&AerisTheme::dark()));
         view.update(cx, |view, _| {
             view.working_orders = (0..32)
                 .map(|index| OrderBookWorkingOrder {
@@ -3096,7 +2856,7 @@ mod tests {
 
         // Inside market ticks up by 25: the stationary grid MUST keep the exact same top_price
         // and row indexes so prices never jump underneath the cursor.
-        let mut next = first.clone();
+        let mut next = first;
         next.best_bid = Some(grid_level(20_025, 5));
         next.best_ask = Some(grid_level(20_125, 7));
         next.rows[0].bid = Some(grid_level(20_025, 5));
@@ -3118,28 +2878,35 @@ mod tests {
         assert!(!should_soft_auto_center(None, 125));
     }
 
+    fn assert_queued_center(view: &ReadOnlyOrderBookView, center: usize) {
+        let queued = view
+            .ladder_scroll
+            .0
+            .borrow_mut()
+            .deferred_scroll_to_item
+            .take();
+        assert_eq!(queued.map(|scroll| scroll.item_index), Some(center));
+    }
+
     #[gpui::test]
     fn ladder_centers_initially_pauses_on_hover_and_scroll_and_resumes_on_recenter(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (view, cx) = cx.add_window_view(|_, _| ReadOnlyOrderBookView::new(AerisTheme::dark()));
+        let (view, cx) = cx.add_window_view(|_, _| ReadOnlyOrderBookView::new(&AerisTheme::dark()));
         let first = price_grid_frame();
         view.update(cx, |view, view_cx| {
             view.install_frame(Arc::new(first.clone()), view_cx);
             let grid = view.static_grid.expect("static grid built");
             let center = grid_recenter_index(grid, &first).expect("center index");
-            let queued = view
-                .ladder_scroll
-                .0
-                .borrow_mut()
-                .deferred_scroll_to_item
-                .take();
-            assert_eq!(queued.map(|scroll| scroll.item_index), Some(center));
+            assert_queued_center(view, center);
 
             // Next tick inside the safe band must NOT trigger a scroll jump!
             view.visible_range
                 .set(Some((center.saturating_sub(25), center + 25)));
-            view.last_auto_center = Some(Instant::now() - Duration::from_secs(2));
+            let prior_center = Instant::now()
+                .checked_sub(Duration::from_secs(2))
+                .expect("test clock must accommodate the auto-center cooldown");
+            view.auto_center.last = Some(prior_center);
             let mut next = first.clone();
             next.revision += 1;
             next.source_watermark += 1;
@@ -3157,7 +2924,7 @@ mod tests {
             // Even when mid drifts outside safe band, hovering pauses auto-centering!
             view.set_hovered(true);
             view.visible_range.set(Some((0, 40)));
-            view.last_auto_center = Some(Instant::now() - Duration::from_secs(2));
+            view.auto_center.last = Some(prior_center);
             let mut drifted = next.clone();
             drifted.revision += 1;
             view.install_frame(Arc::new(drifted.clone()), view_cx);
@@ -3172,16 +2939,10 @@ mod tests {
 
             // Manual Space/Center recenter ALWAYS snaps immediately even while hovered!
             view.recenter_ladder(view_cx);
-            let queued = view
-                .ladder_scroll
-                .0
-                .borrow_mut()
-                .deferred_scroll_to_item
-                .take();
-            assert_eq!(queued.map(|scroll| scroll.item_index), Some(center));
+            assert_queued_center(view, center);
 
             // Reconnect empty frame for the same instrument preserves last valid snapshot!
-            let mut empty_recovering = drifted.clone();
+            let mut empty_recovering = drifted;
             empty_recovering.revision += 1;
             empty_recovering.state = OrderBookState::Stale;
             empty_recovering.rows.clear();
@@ -3241,8 +3002,10 @@ mod tests {
         );
         let tick = effective_tick_size(&btc, None).expect("effective tick");
         let grouped = GroupedBookLevels::new(&btc, tick);
-        let bid_bucket = floor_price_to_tick(7_000_000_000_000, tick).unwrap();
-        let ask_bucket = ceil_price_to_tick(7_000_010_000_000, tick).unwrap();
+        let bid_bucket = floor_price_to_tick(7_000_000_000_000, tick)
+            .expect("floor_price_to_tick should be present");
+        let ask_bucket = ceil_price_to_tick(7_000_010_000_000, tick)
+            .expect("ceil_price_to_tick should be present");
         assert!(
             bid_bucket < ask_bucket,
             "grouped bids floor and asks ceil without crossing"
@@ -3257,6 +3020,25 @@ mod tests {
         );
         assert_eq!(compact_dom_quantity_text(150_000_000_000, 8), "1.5K");
         assert_eq!(compact_dom_quantity_text(480_000_000_000_000, 8), "4.8M");
+    }
+
+    #[test]
+    fn ladder_reference_preserves_fractional_decay_and_saturates_large_samples() {
+        let reference = Cell::new(0.0);
+        assert_eq!(smooth_reference_max(&reference, 100), 100);
+        assert_eq!(smooth_reference_max(&reference, 200), 125);
+        assert_eq!(smooth_reference_max(&reference, 0), 115);
+        assert_eq!(smooth_reference_max(&reference, 0), 106);
+        assert!((reference.get() - 105.8).abs() < 1e-10);
+        assert_eq!(smooth_reference_max(&Cell::new(0.0), i64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn ladder_abbreviations_keep_sign_and_remove_only_trailing_decimal_zero() {
+        assert_eq!(compact_dom_quantity_text(999, 0), "999");
+        assert_eq!(compact_dom_quantity_text(-1_000, 0), "-1K");
+        assert_eq!(compact_dom_quantity_text(100_000, 0), "100K");
+        assert_eq!(compact_dom_quantity_text(1_500_000_000, 0), "1.5B");
     }
 
     #[test]
@@ -3685,6 +3467,10 @@ mod tests {
 
         let restored = OrderBookColumnVisibility::default().with_chosen_bits(columns.chosen_bits());
         assert_eq!(restored, columns);
+    }
+
+    #[test]
+    fn saved_queue_choice_survives_while_unknown_column_bits_are_discarded() {
         let queue_and_unknown = OrderBookColumnVisibility::default()
             .with_chosen_bits(OrderBookColumn::Queue.bit() | 1 << 15);
         assert_eq!(
@@ -3693,6 +3479,10 @@ mod tests {
             "unknown bits are dropped and an unoffered choice is kept"
         );
         assert!(!queue_and_unknown.is_visible(OrderBookColumn::Queue));
+    }
+
+    #[test]
+    fn delta_and_volume_have_distinct_cell_alignments() {
         assert!(matches!(
             column_alignment(OrderBookColumn::Delta),
             CellAlignment::Right
@@ -3872,7 +3662,7 @@ mod tests {
     fn volume_profile_follows_the_installed_selection_and_its_retained_tape(
         cx: &mut gpui::TestAppContext,
     ) {
-        let (view, cx) = cx.add_window_view(|_, _| ReadOnlyOrderBookView::new(AerisTheme::dark()));
+        let (view, cx) = cx.add_window_view(|_, _| ReadOnlyOrderBookView::new(&AerisTheme::dark()));
         let first = price_grid_frame();
         view.update(cx, |view, view_cx| {
             view.install_frame(Arc::new(first.clone()), view_cx);

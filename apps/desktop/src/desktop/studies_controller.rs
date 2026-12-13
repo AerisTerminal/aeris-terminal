@@ -886,11 +886,8 @@ mod tests {
 
     fn pending(local_id: u64, remove_on_registration: bool) -> PendingRuntimeStudyState {
         PendingRuntimeStudyState {
-            persisted: study(local_id),
-            resolved_chart_series: None,
             remove_on_registration,
-            persist_on_registration: false,
-            blocked: false,
+            ..PendingRuntimeStudyState::restored(study(local_id))
         }
     }
 

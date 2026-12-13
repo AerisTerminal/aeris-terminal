@@ -134,11 +134,11 @@ use aeris_chart_integration::{
     ChartTradingExecution, ChartTradingGroupId, ChartTradingIntent, ChartTradingIntentAction,
     ChartTradingPosition, ChartTradingPriceScale, ChartTradingSnapshot, ChartType,
     ChartWorkingOrder, ChartWorkspaceLayout, DEFAULT_STUDY_LINE_WIDTH, FootprintDisplayMode,
-    MAXIMUM_STUDY_LINE_WIDTH, OrderFlowAggregation, OrderFlowApplyError, OrderFlowSettings,
-    OrderFlowTapeChange, OrderFlowTrade, PriceAxisMenuAction, PriceAxisMenuState,
-    SessionProfileKind, SessionProfileSettings, SessionVolumeProfileSettings, TpoCells,
-    TpoSettings, VolumeAverageKind, VolumeAverageSettings, VolumeDefaultColors, VolumePlacement,
-    VolumeSettings,
+    FootprintExtension, MAXIMUM_STUDY_LINE_WIDTH, OrderFlowAggregation, OrderFlowApplyError,
+    OrderFlowSettings, OrderFlowTapeChange, OrderFlowTrade, PriceAxisMenuAction,
+    PriceAxisMenuState, SessionProfileKind, SessionProfileSettings, SessionVolumeProfileSettings,
+    TpoCells, TpoSettings, VolumeAverageKind, VolumeAverageSettings, VolumeDefaultColors,
+    VolumePlacement, VolumeSettings,
 };
 use aeris_contracts::{
     InstallProviderInstrument, PriceAlertCondition, PriceAlertFrequency, PriceAlertStatus,
@@ -218,7 +218,6 @@ use chrome_menu::chrome_menu_extent;
 use chrome_menu::{
     CHROME_MENU_LIST_HEIGHT, CHROME_MENU_MAX_HEIGHT, CHROME_MENU_SEARCH_HEIGHT, CHROME_MENU_WIDTH,
 };
-use command_palette::command_palette_layer;
 use drawing_settings_dialog::{DrawingSettingsDialogState, drawing_settings_dialog_layer};
 use drawing_toolbar::{
     DrawingFavoritesToolbar, DrawingSidebar, DrawingToolChoice, DrawingToolbarState,
@@ -886,6 +885,37 @@ struct ObservedChart {
     selected_drawing: Option<ChartDrawingId>,
 }
 
+#[derive(Default)]
+struct PaneScripts {
+    local: Vec<aeris_study_sdk::project::StudyProjectManifest>,
+    refresh: workspace_surface::ScriptRefresh,
+    value_formats:
+        std::collections::BTreeMap<String, aeris_chart_integration::ChartStudyValueFormat>,
+    candle_panes: std::collections::BTreeMap<String, aeris_chart_integration::ChartStudyPaneTarget>,
+    candle_titles: std::collections::BTreeMap<String, String>,
+    compiled: std::collections::BTreeMap<String, workspace_surface::CachedUserWasmStudy>,
+    community: Vec<aeris_account_runtime::CloudScriptSummary>,
+    loading: bool,
+    error: Option<String>,
+    installing: Option<String>,
+    toolchain_prompt: Option<workspace_surface::CloudToolchainPrompt>,
+}
+#[derive(Default)]
+struct PaneRequests {
+    context_menu: Option<ChartContextRequest>,
+    activation: PaneActivationRequest,
+    settings: Option<LegendSettingsRequest>,
+    remove_study: Option<StudyInstanceId>,
+    update_study: Option<StudyInstanceId>,
+    drawing_tool_default: Option<(ChartDrawingKind, String)>,
+}
+#[derive(Default)]
+struct ChartSyncOutbox {
+    events: VecDeque<aeris_chart_integration::ChartSyncEvent>,
+    instrument: Option<InstallProviderInstrument>,
+    /// The timeframe this pane's user last chose, until the tab's sync relays it.
+    interval: Option<ChartInterval>,
+}
 struct WorkspaceSurface {
     chart: Option<Entity<AerisChartView>>,
     order_book: Entity<ReadOnlyOrderBookView>,
@@ -893,10 +923,7 @@ struct WorkspaceSurface {
     /// The trader's selected IANA chart time zone. The surface owns it so every chart this
     /// pane creates (restore, symbol or timeframe swap) and every save use the same value.
     chart_time_zone: String,
-    pending_chart_sync_events: VecDeque<aeris_chart_integration::ChartSyncEvent>,
-    pending_linked_instrument: Option<InstallProviderInstrument>,
-    /// The timeframe this pane's user last chose, until the tab's sync relays it.
-    pending_linked_interval: Option<ChartInterval>,
+    sync_outbox: ChartSyncOutbox,
     chrome: pane_chrome_state::PaneChromeState,
     scrolls: WorkspaceScrollHandles,
     chart_state: ChartState,
@@ -929,19 +956,7 @@ struct WorkspaceSurface {
     studies: studies_controller::StudiesController,
     study_retry: workspace_surface::StudyRetryTimer,
     indicator_settings_dialog: Option<IndicatorSettingsDialog>,
-    cached_user_scripts: Vec<aeris_study_sdk::project::StudyProjectManifest>,
-    cached_study_value_formats:
-        std::collections::BTreeMap<String, aeris_chart_integration::ChartStudyValueFormat>,
-    cached_study_candle_panes:
-        std::collections::BTreeMap<String, aeris_chart_integration::ChartStudyPaneTarget>,
-    cached_study_candle_titles: std::collections::BTreeMap<String, String>,
-    cached_user_wasm_studies:
-        std::collections::BTreeMap<String, workspace_surface::CachedUserWasmStudy>,
-    cached_community_scripts: Vec<aeris_account_runtime::CloudScriptSummary>,
-    community_scripts_loading: bool,
-    community_scripts_error: Option<String>,
-    installing_cloud_script_id: Option<String>,
-    cloud_toolchain_prompt: Option<workspace_surface::CloudToolchainPrompt>,
+    scripts: PaneScripts,
     chrome_focus: FocusHandle,
     provider: ProviderId,
     product: Option<InstallProviderInstrument>,
@@ -957,12 +972,7 @@ struct WorkspaceSurface {
     observed_chart: ObservedChart,
     bar_replay: bar_replay::BarReplayHost,
     recording_replay: recording_replay::RecordingReplayHost,
-    pending_chart_context_menu: Option<ChartContextRequest>,
-    pending_pane_activate: PaneActivationRequest,
-    pending_settings_request: Option<LegendSettingsRequest>,
-    pending_study_remove_request: Option<StudyInstanceId>,
-    pending_study_update_request: Option<StudyInstanceId>,
-    pending_drawing_tool_default: Option<(ChartDrawingKind, String)>,
+    requests: PaneRequests,
     resource_class: ConsumerResourceClass,
     chart_chrome: chart_chrome::ChartChromePreferences,
     retained_chart_presentation: RetainedChartPresentation,
@@ -1125,13 +1135,40 @@ struct RuntimeStudyState {
     resolved_chart_series: Option<BarSeriesKey>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StudyRegistrationSource {
+    SavedLayout,
+    UserEdit,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct PendingRuntimeStudyState {
     persisted: WorkspaceChartStudyState,
     resolved_chart_series: Option<BarSeriesKey>,
     remove_on_registration: bool,
-    persist_on_registration: bool,
+    source: StudyRegistrationSource,
     blocked: bool,
+}
+
+impl PendingRuntimeStudyState {
+    fn restored(persisted: WorkspaceChartStudyState) -> Self {
+        Self {
+            persisted,
+            resolved_chart_series: None,
+            remove_on_registration: false,
+            source: StudyRegistrationSource::SavedLayout,
+            blocked: false,
+        }
+    }
+    fn edited(persisted: WorkspaceChartStudyState) -> Self {
+        Self {
+            source: StudyRegistrationSource::UserEdit,
+            ..Self::restored(persisted)
+        }
+    }
+    fn persist_on_registration(&self) -> bool {
+        self.source == StudyRegistrationSource::UserEdit
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2219,7 +2256,7 @@ fn app_stale_order_notice_and_line(
     current: &aeris_trading::Order,
     cx: &mut Context<WorkspaceSurface>,
 ) {
-    let mut snapshot = chart.read(cx).trading_snapshot().clone();
+    let mut snapshot = chart.read(cx).trading_snapshot();
     if let Ok(id) = ChartOrderId::new(current.client_order_id.as_str()) {
         snapshot.orders.retain(|order| order.id != id);
         if current.status.is_open()
@@ -2686,6 +2723,16 @@ fn dispatch_chart_trading_intent(
         dispatch_chart_create_protection(chart, intent, app, cx);
         return;
     }
+    dispatch_existing_chart_order(chart, intent, app, cx);
+}
+fn dispatch_existing_chart_order(
+    chart: Entity<AerisChartView>,
+    intent: &ChartTradingIntent,
+    app: &mut WorkspaceSurface,
+    cx: &mut Context<WorkspaceSurface>,
+) {
+    let sequence = intent.sequence;
+    let action = intent.action;
     if let Some((client_order_id, detachable)) = chart_intent_planned_leg(intent, app, cx) {
         if action == ChartTradingIntentAction::ModifyOrder {
             dispatch_chart_move_planned_leg(chart, intent, client_order_id, app, cx);
@@ -2943,99 +2990,113 @@ fn observe_chart(chart: Option<&Entity<AerisChartView>>, cx: &mut Context<Worksp
                 cx.notify();
             }
             app.close_vanished_drawing_settings_dialog(cx);
-            let (intents, sync_events) = chart.update(cx, |chart, _| {
-                (chart.take_trading_intents(), chart.take_sync_events())
-            });
-            let had_sync_events = !sync_events.is_empty();
-            for event in sync_events {
-                if app.pending_chart_sync_events.len() == CHART_SYNC_EVENTS_PER_SURFACE {
-                    app.pending_chart_sync_events.pop_front();
-                }
-                app.pending_chart_sync_events.push_back(event);
-            }
-            for intent in intents {
-                if !app.chart_chrome.trading_shortcuts.one_click()
-                    && matches!(
-                        intent.action,
-                        ChartTradingIntentAction::ModifyOrder
-                            | ChartTradingIntentAction::CancelOrder
-                            | ChartTradingIntentAction::CreateTakeProfit
-                            | ChartTradingIntentAction::CreateStopLoss
-                    )
-                    && !order_ticket::is_ticket_limit_draft_intent(&intent)
-                    && !app.recording_replay_on()
-                {
-                    // Keep the last accepted state while the modal owns the proposed change.
-                    chart.update(cx, |chart, cx| {
-                        chart.resolve_trading_intent(intent.sequence, false, cx)
-                    });
-                    cx.emit(trading_hotkeys::ChartTradeRequest::Edit(
-                        chart.clone(),
-                        Box::new(intent),
-                    ));
-                } else {
-                    dispatch_chart_trading_intent(chart.clone(), &intent, app, cx);
-                }
-            }
-            let (alert_create_requests, alert_remove_requests) = chart.update(cx, |chart, _| {
-                (
-                    chart.take_alert_create_requests(),
-                    chart.take_alert_remove_requests(),
-                )
-            });
-            let alert_request = alert_create_requests.into_iter().last();
-            let had_alert_request = alert_request.is_some() || !alert_remove_requests.is_empty();
-            for removal in alert_remove_requests {
-                app.delete_price_alert(removal.id.as_str(), cx);
-            }
-            if let Some(request) = alert_request {
-                app.open_cursor_price_menu(request, chart.read(cx).action_menu_origin(), cx);
-            }
-            if had_alert_request || had_sync_events {
-                cx.notify();
-            }
-            let durable_viewport = {
-                let chart = chart.read(cx);
-                durable_workspace_viewport(
-                    app.persistence.restored_viewport(),
-                    chart.has_market_data(),
-                    chart.is_at_latest(),
-                    chart.visible_time_range_unix_nanos(),
-                )
-            };
-            if app.persistence.observe_durable_viewport(durable_viewport) {
-                cx.notify();
-            }
-            app.follow_chart_bridge(cx);
-            if chart.read(cx).has_market_data() {
-                app.retained_chart_presentation.indicators = chart.read(cx).indicator_states();
-                app.retained_chart_presentation.price_precision =
-                    chart.read(cx).selected_price_precision();
-            }
-            if provider_presentation(app.provider).is_some()
-                && let Some(viewport) = app
-                    .bar_replay_history_viewport(cx)
-                    .or_else(|| chart.read(cx).visible_time_range_unix_nanos())
-            {
-                let (geom, theme_pal) = chart_study_context(chart.read(cx));
-                let market_worker = &app.market_worker;
-                app.persistence.report_study_context(
-                    viewport,
-                    geom,
-                    Some(theme_pal),
-                    |(start, end), g, t| {
-                        market_worker
-                            .try_set_chart_viewport_with_context(start, end, g, t)
-                            .is_ok()
-                    },
-                );
-            }
+            drain_chart_requests(app, &chart, cx);
+            follow_chart_viewport(app, &chart, cx);
         })
         .detach();
         cx.subscribe(chart, |app, _, event: &ChartHostEvent, cx| {
             follow_chart_host_event(app, event, cx);
         })
         .detach();
+    }
+}
+
+fn drain_chart_requests(
+    app: &mut WorkspaceSurface,
+    chart: &Entity<AerisChartView>,
+    cx: &mut Context<WorkspaceSurface>,
+) {
+    let (intents, sync_events) = chart.update(cx, |chart, _| {
+        (chart.take_trading_intents(), chart.take_sync_events())
+    });
+    let had_sync_events = !sync_events.is_empty();
+    for event in sync_events {
+        if app.sync_outbox.events.len() == CHART_SYNC_EVENTS_PER_SURFACE {
+            app.sync_outbox.events.pop_front();
+        }
+        app.sync_outbox.events.push_back(event);
+    }
+    for intent in intents {
+        if !app.chart_chrome.trading_shortcuts.one_click()
+            && matches!(
+                intent.action,
+                ChartTradingIntentAction::ModifyOrder
+                    | ChartTradingIntentAction::CancelOrder
+                    | ChartTradingIntentAction::CreateTakeProfit
+                    | ChartTradingIntentAction::CreateStopLoss
+            )
+            && !order_ticket::is_ticket_limit_draft_intent(&intent)
+            && !app.recording_replay_on()
+        {
+            // Keep the last accepted state while the modal owns the proposed change.
+            chart.update(cx, |chart, cx| {
+                chart.resolve_trading_intent(intent.sequence, false, cx)
+            });
+            cx.emit(trading_hotkeys::ChartTradeRequest::Edit(
+                chart.clone(),
+                Box::new(intent),
+            ));
+        } else {
+            dispatch_chart_trading_intent(chart.clone(), &intent, app, cx);
+        }
+    }
+    let (alert_create_requests, alert_remove_requests) = chart.update(cx, |chart, _| {
+        (
+            chart.take_alert_create_requests(),
+            chart.take_alert_remove_requests(),
+        )
+    });
+    let alert_request = alert_create_requests.into_iter().last();
+    let had_alert_request = alert_request.is_some() || !alert_remove_requests.is_empty();
+    for removal in alert_remove_requests {
+        app.delete_price_alert(removal.id.as_str(), cx);
+    }
+    if let Some(request) = alert_request {
+        app.open_cursor_price_menu(request, chart.read(cx).action_menu_origin(), cx);
+    }
+    if had_alert_request || had_sync_events {
+        cx.notify();
+    }
+}
+fn follow_chart_viewport(
+    app: &mut WorkspaceSurface,
+    chart: &Entity<AerisChartView>,
+    cx: &mut Context<WorkspaceSurface>,
+) {
+    let durable_viewport = {
+        let chart = chart.read(cx);
+        durable_workspace_viewport(
+            app.persistence.restored_viewport(),
+            chart.has_market_data(),
+            chart.is_at_latest(),
+            chart.visible_time_range_unix_nanos(),
+        )
+    };
+    if app.persistence.observe_durable_viewport(durable_viewport) {
+        cx.notify();
+    }
+    app.follow_chart_bridge(cx);
+    if chart.read(cx).has_market_data() {
+        app.retained_chart_presentation.indicators = chart.read(cx).indicator_states();
+        app.retained_chart_presentation.price_precision = chart.read(cx).selected_price_precision();
+    }
+    if provider_presentation(app.provider).is_some()
+        && let Some(viewport) = app
+            .bar_replay_history_viewport(cx)
+            .or_else(|| chart.read(cx).visible_time_range_unix_nanos())
+    {
+        let (geom, theme_pal) = chart_study_context(chart.read(cx));
+        let market_worker = &app.market_worker;
+        app.persistence.report_study_context(
+            viewport,
+            geom,
+            Some(theme_pal),
+            |(start, end), g, t| {
+                market_worker
+                    .try_set_chart_viewport_with_context(start, end, g, t)
+                    .is_ok()
+            },
+        );
     }
 }
 
@@ -3046,24 +3107,24 @@ fn follow_chart_host_event(
 ) {
     match event {
         ChartHostEvent::Activate => {
-            app.pending_pane_activate = PaneActivationRequest::Pending;
+            app.requests.activation = PaneActivationRequest::Pending;
         }
         ChartHostEvent::ContextMenu(request) => {
-            app.pending_chart_context_menu = Some(request.clone());
+            app.requests.context_menu = Some(request.clone());
         }
         ChartHostEvent::Settings(request) => {
             if let Some(request) = legend_settings_request(*request) {
-                app.pending_settings_request = Some(request);
+                app.requests.settings = Some(request);
             }
         }
         ChartHostEvent::RemoveStudy(study_id) => {
             if let Some(study_id) = StudyInstanceId::try_from_u64(*study_id) {
-                app.pending_study_remove_request = Some(study_id);
+                app.requests.remove_study = Some(study_id);
             }
         }
         ChartHostEvent::UpdateStudy(study_id) => {
             if let Some(study_id) = StudyInstanceId::try_from_u64(*study_id) {
-                app.pending_study_update_request = Some(study_id);
+                app.requests.update_study = Some(study_id);
             }
         }
         ChartHostEvent::HostEdit { edit, undo } => {
@@ -3626,53 +3687,7 @@ impl MarketSummaryEntry {
         let previous_message = self.message.clone();
         let previous_symbol = self.instrument.display_symbol.clone();
         for message in messages {
-            match message {
-                PaneProjectionEvent::LocalCommandOutcome(
-                    aeris_desktop::market_worker::LocalCommandOutcome::BoundDescriptor {
-                        generation,
-                        descriptor,
-                        ..
-                    },
-                ) if generation == engine_market_worker::INITIAL_GENERATION
-                    && descriptor.instrument.provider == self.instrument.provider
-                    && descriptor.instrument.instrument_id == self.instrument.instrument_id
-                    && descriptor.entitlement_id == self.instrument.entitlement_id =>
-                {
-                    self.instrument = descriptor.instrument.clone();
-                    self.descriptor = Some(*descriptor);
-                }
-                PaneProjectionEvent::RuntimeProjection(
-                    aeris_desktop::market_worker::RuntimeProjection {
-                        event: aeris_market_runtime::MarketConsumerEvent {
-                            value: aeris_market_runtime::MarketRuntimeEvent::ProviderInstrumentSelection(selection),
-                            ..
-                        },
-                        ..
-                    },
-                ) if aeris_desktop::market_worker::verified_terms_supersede(
-                    &self.instrument,
-                    &selection.instrument,
-                ) => {
-                    self.instrument = selection.instrument;
-                    self.descriptor = engine_market_worker::refreshed_descriptor(
-                        &self.instrument,
-                        self.descriptor.take(),
-                    );
-                }
-                PaneProjectionEvent::RuntimeProjection(
-                    aeris_desktop::market_worker::RuntimeProjection {
-                        event,
-                        received_unix_nanos: Some(received_unix_nanos),
-                        recovery_request_id: None,
-                        selection_generation: None,
-                    },
-                ) => self.apply_runtime_publication(event, received_unix_nanos),
-                PaneProjectionEvent::LocalFailure {
-                    scope: aeris_desktop::market_worker::LocalFailureScope::Catalog,
-                    message,
-                } => self.message = Some(message),
-                _ => {}
-            }
+            self.apply_summary_message(message);
         }
         if disconnected {
             self.message = Some(tr!(workspace::MARKET_DATA_UNAVAILABLE).to_string());
@@ -3684,6 +3699,60 @@ impl MarketSummaryEntry {
             || self.tick_reference != previous_tick_reference
             || self.message != previous_message
             || self.instrument.display_symbol != previous_symbol
+    }
+    fn apply_summary_message(&mut self, message: PaneProjectionEvent) {
+        match message {
+            PaneProjectionEvent::LocalCommandOutcome(
+                aeris_desktop::market_worker::LocalCommandOutcome::BoundDescriptor {
+                    generation,
+                    descriptor,
+                    ..
+                },
+            ) if generation == engine_market_worker::INITIAL_GENERATION
+                && descriptor.instrument.provider == self.instrument.provider
+                && descriptor.instrument.instrument_id == self.instrument.instrument_id
+                && descriptor.entitlement_id == self.instrument.entitlement_id =>
+            {
+                self.instrument = descriptor.instrument.clone();
+                self.descriptor = Some(*descriptor);
+            }
+            PaneProjectionEvent::RuntimeProjection(
+                aeris_desktop::market_worker::RuntimeProjection {
+                    event:
+                        aeris_market_runtime::MarketConsumerEvent {
+                            value:
+                                aeris_market_runtime::MarketRuntimeEvent::ProviderInstrumentSelection(
+                                    selection,
+                                ),
+                            ..
+                        },
+                    ..
+                },
+            ) if aeris_desktop::market_worker::verified_terms_supersede(
+                &self.instrument,
+                &selection.instrument,
+            ) =>
+            {
+                self.instrument = selection.instrument;
+                self.descriptor = engine_market_worker::refreshed_descriptor(
+                    &self.instrument,
+                    self.descriptor.take(),
+                );
+            }
+            PaneProjectionEvent::RuntimeProjection(
+                aeris_desktop::market_worker::RuntimeProjection {
+                    event,
+                    received_unix_nanos: Some(received_unix_nanos),
+                    recovery_request_id: None,
+                    selection_generation: None,
+                },
+            ) => self.apply_runtime_publication(event, received_unix_nanos),
+            PaneProjectionEvent::LocalFailure {
+                scope: aeris_desktop::market_worker::LocalFailureScope::Catalog,
+                message,
+            } => self.message = Some(message),
+            _ => {}
+        }
     }
 
     fn values(&self) -> MarketSummaryValues {
@@ -3940,7 +4009,7 @@ fn terminal_startup_state(startup: MarketWorkerStartup) -> TerminalStartupState 
             chart: None,
             chart_state: ChartState::Error,
             chart_failure: Some(ChartFailure::UnsupportedProvider),
-            replay_label: message.clone(),
+            replay_label: message,
             worker_label: startup.worker_label,
             subscription_id: startup.subscription_id,
             connection_state: None,
@@ -3969,11 +4038,7 @@ fn initialize_chart_chrome(
     if let Some(chart) = chart {
         chart.update(cx, |chart, chart_cx| {
             chart_cx.notify();
-            chart.apply_indicator_chrome_preferences(
-                preferences.indicator_name_labels_visible,
-                preferences.indicator_value_labels_visible,
-                preferences.indicator_price_lines_visible,
-            );
+            chart.apply_indicator_chrome_preferences(preferences.indicator_chrome());
             chart.set_chart_type(preferences.chart_type);
         });
     }
@@ -4449,7 +4514,7 @@ fn run_candidate_services(
             workspace_revision,
             provider_count: status.providers.len(),
             workspace_restored: true,
-            validation_mode,
+            validation_mode: validation_mode.into(),
             instance_lock: true,
             log_path,
             vault_namespace: vault_namespace.to_string(),
@@ -5091,32 +5156,9 @@ fn subscribe_order_book_trading_drop(
                 if event.source_side != event.target_side {
                     return;
                 }
-                let (account_id, store) = {
-                    let surface = drop_workspace.read(cx);
-                    if surface.recording_replay_on() {
-                        surface.refuse_recording_replay_order();
-                        return;
-                    }
-                    // The ladder shows live prices; a replaying chart trades only the past.
-                    if surface.bar_replay_on(cx) {
-                        surface.lifecycle.trading_feedback().record_for_pane(
-                            &surface.trading_pane_token,
-                            Err(tr!(panels::REPLAY_BOOK_LIVE).to_string()),
-                        );
-                        return;
-                    }
-                    if surface.selected_account_lock_reason(cx).is_some() {
-                        return;
-                    }
-                    let Some(account_id) =
-                        surface.trading_pnl.order_entry.selected_account_id.clone()
-                    else {
-                        return;
-                    };
-                    let Some(store) = surface.lifecycle.trading_store() else {
-                        return;
-                    };
-                    (account_id, store)
+                let Some((account_id, store)) = ladder_drop_account(drop_workspace.read(cx), cx)
+                else {
+                    return;
                 };
                 let Some(frame) = drop_order_book.read(cx).frame().cloned() else {
                     return;
@@ -5133,12 +5175,7 @@ fn subscribe_order_book_trading_drop(
                 let Some(order) = store
                     .pane_view(&account_id, &instrument)
                     .orders()
-                    .find(|order| {
-                        order.status.is_open()
-                            && order_book_row_price(order).is_some_and(|(side, price)| {
-                                side == event.source_side && price.units() == event.source_price
-                            })
-                    })
+                    .find(|order| matches_ladder_drop(order, event))
                     .cloned()
                 else {
                     return;
@@ -5169,10 +5206,45 @@ fn subscribe_order_book_trading_drop(
         )
         .detach();
 }
-
+fn matches_ladder_drop(order: &aeris_trading::Order, event: &OrderBookLevelDrop) -> bool {
+    order.status.is_open()
+        && order_book_row_price(order).is_some_and(|(side, price)| {
+            side == event.source_side && price.units() == event.source_price
+        })
+}
+fn ladder_drop_account(
+    surface: &WorkspaceSurface,
+    cx: &App,
+) -> Option<(
+    aeris_trading::TradingAccountId,
+    Entity<trading_store::TradingStore>,
+)> {
+    if surface.recording_replay_on() {
+        surface.refuse_recording_replay_order();
+        return None;
+    }
+    // The ladder shows live prices; a replaying chart trades only the past.
+    if surface.bar_replay_on(cx) {
+        surface.lifecycle.trading_feedback().record_for_pane(
+            &surface.trading_pane_token,
+            Err(tr!(panels::REPLAY_BOOK_LIVE).to_string()),
+        );
+        return None;
+    }
+    if surface.selected_account_lock_reason(cx).is_some() {
+        return None;
+    }
+    Some((
+        surface
+            .trading_pnl
+            .order_entry
+            .selected_account_id
+            .clone()?,
+        surface.lifecycle.trading_store()?,
+    ))
+}
 fn workspace_surface_entity(
-    bootstrap: MarketWorkerStartup,
-    market_worker: MarketDataWorker,
+    (bootstrap, market_worker): (MarketWorkerStartup, MarketDataWorker),
     lifecycle: &DesktopLifecycle,
     chart_chrome: chart_chrome::ChartChromePreferences,
     restored: WorkspaceSurfaceRestore,
@@ -5207,15 +5279,16 @@ fn workspace_surface_entity(
     let workspace = cx.new(move |cx| {
         WorkspaceSurface::new(
             cx,
-            bootstrap,
-            market_worker,
+            (bootstrap, market_worker),
             workspace_lifecycle,
-            symbol_input,
-            indicator_input,
-            timeframe_input,
-            time_zone_input,
-            order_quantity,
-            order_ticket,
+            workspace_surface::PaneInputs {
+                symbol_input,
+                indicator_input,
+                timeframe_input,
+                time_zone_input,
+                order_quantity,
+                order_ticket,
+            },
             chart_chrome,
             restored.chart,
         )
@@ -5353,7 +5426,7 @@ fn workspace_tab_state(workspace: &WorkspaceTab, cx: &App) -> WorkspaceTabState 
                     pane_id: pane.id,
                     consumer_id: pane.consumer_id,
                     kind: WorkspacePaneKind::Chart as i32,
-                    instrument: Some(instrument.clone()),
+                    instrument: Some(instrument),
                     series: None,
                     viewport_start_unix_nanos: viewport.map(|range| range.0),
                     viewport_end_unix_nanos: viewport.map(|range| range.1),
@@ -5719,23 +5792,7 @@ pub(super) fn run(
     let account_service = aeris_account_runtime::AccountService::new(
         aeris_account_runtime::AccountServiceConfig::production(),
     );
-    let launcher_promotion = update::launcher_promotion_applies(
-        &command_arguments,
-        aeris_release_lifecycle::current_release_identity().install_generation,
-    )
-    .then(|| {
-        aeris_platform_runtime::active_data_root()
-            .ok()
-            .and_then(|root| {
-                root.run_installed_app_side_effect(
-                    aeris_platform_runtime::InstalledAppSideEffect::LauncherPromotion,
-                    update::schedule_versioned_launcher_promotion,
-                )
-            })
-    });
-    if let Some(Some(Err(error))) = launcher_promotion {
-        diagnostic!("Aeris launcher promotion deferred: {error}");
-    }
+    promote_installed_launcher(&command_arguments);
     let trading = match trading_database_path().and_then(start_trading_service) {
         Ok(trading) => trading,
         Err(aeris_trading_runtime::StoreError::Corrupt {
@@ -5767,12 +5824,40 @@ pub(super) fn run(
     let instance_lock = Arc::new(instance_lock);
     let startup = SignedInStartup {
         command_arguments,
-        trading: trading.clone(),
-        account_service: account_service.clone(),
-        account: account.clone(),
+        trading,
+        account_service,
+        account,
         persistence,
     };
-    if let Some(account) = account {
+    launch_desktop_session(startup, instance_lock, &initial_theme);
+}
+fn promote_installed_launcher(command_arguments: &[std::ffi::OsString]) {
+    let launcher_promotion = update::launcher_promotion_applies(
+        command_arguments,
+        aeris_release_lifecycle::current_release_identity().install_generation,
+    )
+    .then(|| {
+        aeris_platform_runtime::active_data_root()
+            .ok()
+            .and_then(|root| {
+                root.run_installed_app_side_effect(
+                    aeris_platform_runtime::InstalledAppSideEffect::LauncherPromotion,
+                    update::schedule_versioned_launcher_promotion,
+                )
+            })
+    });
+    if let Some(Some(Err(error))) = launcher_promotion {
+        diagnostic!("Aeris launcher promotion deferred: {error}");
+    }
+}
+fn launch_desktop_session(
+    startup: SignedInStartup,
+    instance_lock: Arc<aeris_platform_runtime::InstanceLock>,
+    initial_theme: &AerisTheme,
+) {
+    let trading = startup.trading.clone();
+    let account_service = startup.account_service.clone();
+    if let Some(account) = startup.account.clone() {
         run_sign_in(
             sign_in_gate::SignInGate::new(
                 account,
@@ -5780,9 +5865,9 @@ pub(super) fn run(
                 trading,
                 account_service,
                 instance_lock,
-                &initial_theme,
+                initial_theme,
             ),
-            &initial_theme,
+            initial_theme,
         );
         return;
     }
@@ -6009,14 +6094,7 @@ fn mount_desktop(
     mut existing_window: Option<&mut Window>,
     cx: &mut App,
 ) -> Option<Entity<TerminalApp>> {
-    let market_workers = configured.market_workers;
-    let workspace_panes = configured.workspace_panes;
-    let restored_workspace = configured.restored_workspace;
-    let workspace_factory = configured.workspace_factory;
-    let layout = configured.layout;
     let chart_chrome = configured.chart_chrome;
-    let workspace_notice = configured.workspace_notice;
-    let restore_outcome = configured.restore_outcome;
     let restored_theme = chart_chrome.theme();
     cx.set_global(base_theme(&restored_theme));
     if let Err(error) = bind_desktop_keys(&chart_chrome.shortcut_overrides, cx) {
@@ -6026,17 +6104,15 @@ fn mount_desktop(
     register_quit_hooks(&lifecycle, cx);
     let failure_lifecycle = lifecycle.clone();
     let mut existing_root = None;
-    let mut window_failure = None;
-    match layout {
+    let mut openings = Vec::new();
+    match configured.layout {
         DesktopLayout::Windows => {
-            for (window_index, (bootstrap, market_worker)) in market_workers.into_iter().enumerate()
-            {
+            for (window_index, market) in configured.market_workers.into_iter().enumerate() {
                 let window_lifecycle = lifecycle.clone();
-                let window_factory = workspace_factory.clone();
+                let window_factory = configured.workspace_factory.clone();
                 let build = move |window: &mut Window, cx: &mut App| {
                     terminal_root(
-                        bootstrap,
-                        market_worker,
+                        market,
                         window_factory,
                         &window_lifecycle,
                         chart_chrome,
@@ -6048,30 +6124,27 @@ fn mount_desktop(
                     existing_root = Some(build(window, cx));
                 } else {
                     let options = desktop_window_options(window_index, cx);
-                    if let Err(error) = cx.open_window(options, build) {
-                        diagnostic!("Aeris terminal window could not open: {error}");
-                        window_failure.get_or_insert_with(|| error.to_string());
-                    }
+                    openings.push(cx.open_window(options, build));
                 }
             }
         }
         DesktopLayout::WorkspaceTabs => {
-            let Some(workspace_factory) = workspace_factory else {
+            let Some(workspace_factory) = configured.workspace_factory else {
                 diagnostic!("Aeris workspace factory is unavailable");
                 quit_without_window(tr!(workspace::WORKSPACE_UNPREPARED), &lifecycle, cx);
                 return None;
             };
             let build = move |window: &mut Window, cx: &mut App| {
                 workspace_tabs_root(
-                    workspace_panes,
+                    configured.workspace_panes,
                     WorkspaceTabsRestore {
-                        state: &restored_workspace,
-                        notice: workspace_notice,
-                        restore_outcome,
+                        chart_chrome,
+                        state: &configured.restored_workspace,
+                        notice: configured.workspace_notice,
+                        restore_outcome: configured.restore_outcome,
                     },
                     workspace_factory,
                     &lifecycle,
-                    chart_chrome,
                     window,
                     cx,
                 )
@@ -6080,15 +6153,37 @@ fn mount_desktop(
                 existing_root = Some(build(window, cx));
             } else {
                 let options = desktop_window_options(0, cx);
-                if let Err(error) = cx.open_window(options, build) {
-                    diagnostic!("Aeris workspace window could not open: {error}");
-                    window_failure = Some(error.to_string());
-                }
+                openings.push(cx.open_window(options, build));
             }
         }
     }
-    finish_mount(window_failure.as_deref(), &failure_lifecycle, cx);
+    finish_window_openings(openings, failure_lifecycle, cx);
     existing_root
+}
+fn finish_window_openings<T: 'static, E: std::fmt::Display + 'static>(
+    openings: Vec<gpui::Task<Result<T, E>>>,
+    failure_lifecycle: DesktopLifecycle,
+    cx: &mut App,
+) {
+    if openings.is_empty() {
+        finish_mount(None, &failure_lifecycle, cx);
+    } else {
+        cx.spawn(async move |cx| {
+            let mut failure = None;
+            for opening in openings {
+                if let Err(error) = opening.await {
+                    diagnostic!("Aeris window could not open: {error}");
+                    failure.get_or_insert_with(|| error.to_string());
+                }
+            }
+            cx.update(|cx| {
+                if !failure_lifecycle.shutdown_started() {
+                    finish_mount(failure.as_deref(), &failure_lifecycle, cx);
+                }
+            });
+        })
+        .detach();
+    }
 }
 
 fn register_quit_hooks(lifecycle: &DesktopLifecycle, cx: &mut App) {

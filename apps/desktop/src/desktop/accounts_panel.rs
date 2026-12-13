@@ -173,11 +173,12 @@ pub(super) fn accounts_panel_content(
     app_state: &WorkspaceSurface,
     app: &Entity<WorkspaceSurface>,
     connections: ConnectionsView<'_>,
-    working_set: Option<&aeris_trading_runtime::WorkingSet>,
     panel_size: gpui::Size<Pixels>,
     theme: &AerisTheme,
     cx: &App,
 ) -> impl IntoElement {
+    let store = app_state.lifecycle.trading_store();
+    let working_set = store.as_ref().and_then(|store| store.read(cx).current());
     let tab = app_state.chrome.accounts_tab();
     let groups = match tab {
         AccountsTab::Connections => connections_groups(connections, theme, cx),
@@ -263,16 +264,12 @@ fn panel_title_bar(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> impl I
         .child(super::chrome_menu::chrome_menu_close_button(app, theme))
 }
 
-/// Section tabs, with the account this workspace trades on pinned under them.
-fn panel_sidebar(
-    app_state: &WorkspaceSurface,
+fn account_tabs(
     app: &Entity<WorkspaceSurface>,
     selected: AccountsTab,
-    working_set: Option<&aeris_trading_runtime::WorkingSet>,
     theme: &AerisTheme,
 ) -> impl IntoElement {
-    let colors = theme.colors;
-    let tabs = TabList::sidebar("accounts_panel_tabs", tr!(trading::ACCOUNTS_SECTIONS))
+    TabList::sidebar("accounts_panel_tabs", tr!(trading::ACCOUNTS_SECTIONS))
         .flex_1()
         .min_h_0()
         .children(AccountsTab::ALL.into_iter().map(|tab| {
@@ -289,7 +286,19 @@ fn panel_sidebar(
                 })
                 .child(header_icon(tab.icon()).with_size(px(16.0)))
                 .child(tab.label())
-        }));
+        }))
+}
+
+/// Section tabs, with the account this workspace trades on pinned under them.
+fn panel_sidebar(
+    app_state: &WorkspaceSurface,
+    app: &Entity<WorkspaceSurface>,
+    selected: AccountsTab,
+    working_set: Option<&aeris_trading_runtime::WorkingSet>,
+    theme: &AerisTheme,
+) -> impl IntoElement {
+    let colors = theme.colors;
+    let tabs = account_tabs(app, selected, theme);
     let trading = &app_state.trading_pnl;
     let active = trading
         .order_entry
@@ -461,22 +470,37 @@ fn credential_feed_level_pill(
     ))
 }
 
-/// A credential connection. Connect opens the login form in place; the connection row keeps
-/// its status while the form is open.
-fn credential_group(
+fn connection_status(connected: bool, theme: &AerisTheme) -> AnyElement {
+    let colors = theme.colors;
+    if connected {
+        pill(
+            tr!(trading::CONNECTED),
+            colors.positive_subtle,
+            colors.text_positive,
+            None,
+            theme,
+        )
+    } else {
+        pill(
+            tr!(trading::NOT_CONNECTED),
+            colors.surface_secondary,
+            colors.text_secondary,
+            Some(colors.border_divider),
+            theme,
+        )
+    }
+}
+
+fn credential_controls(
     connections: ConnectionsView<'_>,
     provider: ProviderId,
     index: usize,
+    view: &provider_login::ProviderLoginView,
     theme: &AerisTheme,
-    cx: &App,
 ) -> AnyElement {
-    let colors = theme.colors;
-    let descriptor = provider.descriptor().expect("published provider");
-    let view = connections.data.view(provider).cloned().unwrap_or_default();
     let connected = view.connected();
     let busy = view.busy();
     let form_open = provider_login::provider_login_form_open(connections.provider_login, provider);
-    let presentation = provider_presentation(provider);
     let detected_feed_level = connected
         .then(|| {
             connections
@@ -519,33 +543,32 @@ fn credential_group(
         .disabled(busy)
         .into_any_element()
     });
-    let status = if connected {
-        pill(
-            tr!(trading::CONNECTED),
-            colors.positive_subtle,
-            colors.text_positive,
-            None,
-            theme,
-        )
-    } else {
-        pill(
-            tr!(trading::NOT_CONNECTED),
-            colors.surface_secondary,
-            colors.text_secondary,
-            Some(colors.border_divider),
-            theme,
-        )
-    };
+    control_strip(
+        credential_feed_level_pill(connected, detected_feed_level, theme)
+            .into_iter()
+            .chain(std::iter::once(connection_status(connected, theme)))
+            .chain(agreements_action)
+            .chain(action),
+    )
+}
+
+/// A credential connection. Connect opens the login form in place; the connection row keeps
+/// its status while the form is open.
+fn credential_group(
+    connections: ConnectionsView<'_>,
+    provider: ProviderId,
+    index: usize,
+    theme: &AerisTheme,
+    cx: &App,
+) -> AnyElement {
+    let colors = theme.colors;
+    let descriptor = provider.descriptor().expect("published provider");
+    let view = connections.data.view(provider).cloned().unwrap_or_default();
+    let presentation = provider_presentation(provider);
     let mut rows = vec![described_setting_row(
         descriptor.display_name,
         [SharedString::from(view.detail())],
-        control_strip(
-            credential_feed_level_pill(connected, detected_feed_level, theme)
-                .into_iter()
-                .chain(std::iter::once(status))
-                .chain(agreements_action)
-                .chain(action),
-        ),
+        credential_controls(connections, provider, index, &view, theme),
         theme,
     )];
     rows.extend(view.message.as_ref().map(|message| {
@@ -675,6 +698,18 @@ pub(super) fn environment_badge(
     }
 }
 
+fn practice_account_detail(account: &aeris_trading::TradingAccount) -> String {
+    account.starting_equity.map_or_else(
+        || tr!(trading::SIMULATED_FUNDS).to_string(),
+        |equity| {
+            tr!(
+                trading::STARTED_WITH,
+                equity = super::order_ticket::format_money(&account.currency, equity)
+            )
+        },
+    )
+}
+
 fn practice_accounts(
     app_state: &WorkspaceSurface,
     app: &Entity<WorkspaceSurface>,
@@ -683,14 +718,14 @@ fn practice_accounts(
 ) -> AnyElement {
     let trading = &app_state.trading_pnl;
     let selected = trading.order_entry.selected_account_id.as_ref();
-    let practice = working_set
+    let mut practice = working_set
         .map_or(&[][..], |set| set.accounts.as_slice())
         .iter()
         .enumerate()
         .filter(|(_, account)| account.environment == aeris_trading::AccountEnvironment::Simulated)
-        .collect::<Vec<_>>();
+        .peekable();
     let mut rows = Vec::new();
-    if practice.is_empty() && trading.account_creator.is_none() {
+    if practice.peek().is_none() && trading.account_creator.is_none() {
         rows.push(
             div()
                 .py_2()
@@ -705,21 +740,12 @@ fn practice_accounts(
             rows.push(delete_confirmation(app, account, theme));
             continue;
         }
-        let detail = account.starting_equity.map_or_else(
-            || tr!(trading::SIMULATED_FUNDS).to_string(),
-            |equity| {
-                tr!(
-                    trading::STARTED_WITH,
-                    equity = super::order_ticket::format_money(&account.currency, equity)
-                )
-            },
-        );
         rows.push(account_row(
             app,
             AccountRow {
                 index,
                 account,
-                detail,
+                detail: practice_account_detail(account),
                 selected: selected == Some(&account.id),
             },
             theme,
@@ -800,24 +826,24 @@ fn broker_accounts(
                         .view(ProviderId(descriptor.id))
                         .is_some_and(provider_login::ProviderLoginView::connected)
             });
-        if has_saved_broker_login {
-            match &set.broker_venue_status {
-                aeris_trading::venue::BrokerVenueStatus::Connecting => {
-                    rows.push(described_setting_row(
-                        tr!(trading::ORDER_PLANT_CONNECTING),
-                        [SharedString::from("")],
-                        pill(
-                            tr!(trading::CONNECTING_STATUS),
-                            theme.colors.surface_secondary,
-                            theme.colors.text_secondary,
-                            Some(theme.colors.border_divider),
-                            theme,
-                        ),
-                        theme,
-                    ));
-                }
-                _ => {}
-            }
+        if has_saved_broker_login
+            && matches!(
+                &set.broker_venue_status,
+                aeris_trading::venue::BrokerVenueStatus::Connecting
+            )
+        {
+            rows.push(described_setting_row(
+                tr!(trading::ORDER_PLANT_CONNECTING),
+                [SharedString::from("")],
+                pill(
+                    tr!(trading::CONNECTING_STATUS),
+                    theme.colors.surface_secondary,
+                    theme.colors.text_secondary,
+                    Some(theme.colors.border_divider),
+                    theme,
+                ),
+                theme,
+            ));
         }
     }
     (!rows.is_empty()).then(|| settings_group(tr!(trading::BROKER_ACCOUNTS), rows, theme))

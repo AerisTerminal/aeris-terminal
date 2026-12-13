@@ -71,67 +71,61 @@ impl From<StreamProtocolError> for ReplayValidationError {
     }
 }
 
+const INVALID_PROVENANCE_REVISION: &str =
+    "market provenance session generation and schema version must be non-zero";
+const SNAPSHOT_CHECKSUM_MISMATCH: &str =
+    "snapshot checksum does not match its canonical market values";
+
 impl fmt::Display for ReplayValidationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut sequence =
+            |message: &str, number: &u64| write!(f, "{message} source sequence {number}");
         match self {
-            Self::Instrument(error) => write!(formatter, "invalid replay instrument: {error}"),
-            Self::MarketData(error) => write!(formatter, "invalid replay market data: {error}"),
-            Self::Stream(error) => write!(formatter, "invalid replay stream: {error}"),
-            Self::NonIncreasingTimestamp { source_sequence } => write!(
-                formatter,
-                "replay timestamp did not increase at source sequence {source_sequence}"
-            ),
-            Self::TailTimestampChanged { source_sequence } => write!(
-                formatter,
-                "forming replay timestamp changed at source sequence {source_sequence}"
-            ),
-            Self::TailOperationMismatch { source_sequence } => write!(
-                formatter,
-                "engine tail operation does not match source sequence {source_sequence}"
-            ),
+            Self::Instrument(error) => write!(f, "invalid replay instrument: {error}"),
+            Self::MarketData(error) => write!(f, "invalid replay market data: {error}"),
+            Self::Stream(error) => write!(f, "invalid replay stream: {error}"),
+            Self::NonIncreasingTimestamp { source_sequence } => {
+                sequence("replay timestamp did not increase at", source_sequence)
+            }
+            Self::TailTimestampChanged { source_sequence } => {
+                sequence("forming replay timestamp changed at", source_sequence)
+            }
+            Self::TailOperationMismatch { source_sequence } => {
+                sequence("engine tail operation does not match", source_sequence)
+            }
             Self::ProvenanceSequenceMismatch { bar, provenance } => write!(
-                formatter,
+                f,
                 "bar sequence {bar} does not match provenance sequence {provenance}"
             ),
-            Self::ExchangeTimestampOverflow { source_sequence } => write!(
-                formatter,
-                "bar exchange timestamp overflows nanoseconds at source sequence {source_sequence}"
+            Self::ExchangeTimestampOverflow { source_sequence } => sequence(
+                "bar exchange timestamp overflows nanoseconds at",
+                source_sequence,
             ),
             Self::ProvenanceExchangeTimestampMismatch {
                 source_sequence,
                 bar_seconds,
                 provenance_nanos,
             } => write!(
-                formatter,
+                f,
                 "bar exchange timestamp {bar_seconds}s does not match provenance timestamp {provenance_nanos}ns at source sequence {source_sequence}"
             ),
             Self::MissingProvenance(field) => {
-                write!(
-                    formatter,
-                    "market provenance field {field} must not be empty"
-                )
+                write!(f, "market provenance field {field} must not be empty")
             }
-            Self::InvalidProvenanceRevision => formatter.write_str(
-                "market provenance session generation and schema version must be non-zero",
-            ),
+            Self::InvalidProvenanceRevision => f.write_str(INVALID_PROVENANCE_REVISION),
             Self::InvalidSnapshotEvidence(field) => {
-                write!(
-                    formatter,
-                    "snapshot evidence field {field} must be non-zero"
-                )
+                write!(f, "snapshot evidence field {field} must be non-zero")
             }
             Self::SnapshotEvidenceMismatch(field) => write!(
-                formatter,
+                f,
                 "snapshot evidence field {field} does not match its market values"
             ),
-            Self::SnapshotChecksumMismatch => {
-                formatter.write_str("snapshot checksum does not match its canonical market values")
-            }
+            Self::SnapshotChecksumMismatch => f.write_str(SNAPSHOT_CHECKSUM_MISMATCH),
             Self::SnapshotSessionGenerationRegression {
                 current_generation,
                 actual_generation,
             } => write!(
-                formatter,
+                f,
                 "snapshot session generation {actual_generation} regresses current generation {current_generation}"
             ),
             Self::StaleSnapshot {
@@ -140,11 +134,11 @@ impl fmt::Display for ReplayValidationError {
                 actual_generation,
                 actual_last_sequence,
             } => write!(
-                formatter,
+                f,
                 "snapshot generation {actual_generation} sequence {actual_last_sequence} does not advance current generation {current_generation} sequence {current_last_sequence}"
             ),
             Self::UncorrelatedRecoverySnapshot { request_id } => write!(
-                formatter,
+                f,
                 "snapshot cannot bypass active recovery request {request_id}"
             ),
         }

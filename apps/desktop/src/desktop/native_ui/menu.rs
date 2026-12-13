@@ -500,26 +500,14 @@ fn row_detail(detail: SharedString, scale: MenuScale, ink: ThemeColor) -> Div {
         .child(detail)
 }
 
-impl RenderOnce for MenuRow {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let colors = self.theme.colors;
-        let presentation = self.presentation();
-        let check_mark = self.check_mark();
-        let hover = self.hover;
-        let scale = self.scale;
-        let highlighted = self.behavior.highlighted;
+impl MenuRow {
+    fn label_element(&self, presentation: &MenuRowPresentation) -> Stateful<Div> {
         let (label_ink, hover_ink) = (presentation.label_ink, presentation.hover_ink);
-        let leading_icon = self.leading_icon.map(|icon| {
-            icon.color(gpui_color(presentation.icon_ink))
-                .when_some(hover_ink, |icon, hover_ink| {
-                    icon.group_hover_color(MENU_ROW_GROUP, gpui_color(hover_ink))
-                })
-        });
         // GPUI fixes a text run's colour at layout, before the row's group hitbox exists, so a
         // group-hover text colour only applies to an element that keeps hover state: one with an
         // id. Without it the glyph (coloured at paint) turns while the label never does.
         let described = self.description.is_some();
-        let label = div()
+        div()
             .id("menu_row_label")
             .when(described, |label| {
                 label.flex_shrink_0().max_w(gpui::relative(0.5))
@@ -533,22 +521,29 @@ impl RenderOnce for MenuRow {
                     style.text_color(gpui_color(hover_ink))
                 })
             })
-            .child(self.label.clone());
+            .child(self.label.clone())
+    }
 
-        let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
-        let focus_border = platform_border_width(&self.theme);
+    fn take_content(&mut self, presentation: &MenuRowPresentation, radius: Pixels) -> Div {
+        let colors = self.theme.colors;
+        let check_mark = self.check_mark();
+        let scale = self.scale;
+        let highlighted = self.behavior.highlighted;
+        let label = self.label_element(presentation);
+        let hover_ink = presentation.hover_ink;
+        let leading_icon = self.leading_icon.take().map(|icon| {
+            icon.color(gpui_color(presentation.icon_ink))
+                .when_some(hover_ink, |icon, hover_ink| {
+                    icon.group_hover_color(MENU_ROW_GROUP, gpui_color(hover_ink))
+                })
+        });
         let row_gap = if self.kind == RowKind::Dense {
             scale.rems(0.375)
         } else {
             scale.rems(0.5)
         };
-        let row_text_size = if self.kind == RowKind::Dense {
-            scale.rems(0.75)
-        } else {
-            scale.rems(0.875)
-        };
         // The visible pill: inset inside the row so neighbouring fills and dividers never touch.
-        let fill = div()
+        div()
             .size_full()
             .flex()
             .items_center()
@@ -564,23 +559,41 @@ impl RenderOnce for MenuRow {
                 })
             })
             .children(leading_icon)
-            .children(self.leading)
+            .children(self.leading.take())
             .child(label)
             .children(
                 self.description
+                    .take()
                     .map(|description| row_description(description, colors.text_secondary)),
             )
             .children(
                 self.detail
+                    .take()
                     .map(|detail| row_detail(detail, scale, colors.text_tertiary)),
             )
             .children(check_mark)
-            .children(self.trailing);
-
+            .children(self.trailing.take())
+    }
+}
+impl RenderOnce for MenuRow {
+    fn render(mut self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+        let colors = self.theme.colors;
+        let presentation = self.presentation();
+        let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
+        let focus_border = platform_border_width(&self.theme);
+        let fill = self.take_content(&presentation, radius);
+        let hover = self.hover;
+        let scale = self.scale;
+        let label_ink = presentation.label_ink;
+        let row_text_size = if self.kind == RowKind::Dense {
+            scale.rems(0.75)
+        } else {
+            scale.rems(0.875)
+        };
         BaseButton::new(self.id)
             .group(MENU_ROW_GROUP)
             .disabled(!presentation.enabled)
-            .accessibility_label(self.label.clone())
+            .accessibility_label(self.label)
             .when_some(self.behavior.checked, |row, checked| {
                 row.aria_toggled(if checked {
                     Toggled::True

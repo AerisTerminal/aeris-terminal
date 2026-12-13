@@ -2,6 +2,9 @@
 //!
 //! Based on the `Input` example from the `gpui` crate.
 //! https://github.com/zed-industries/zed/blob/main/crates/gpui/examples/input.rs
+use super::rope_ext::{
+    next_grapheme_boundary, next_word_end, previous_grapheme_boundary, previous_word_start,
+};
 use gpui::TextAlign;
 use gpui::{
     Action, App, AppContext, Bounds, ClipboardItem, Context, Edges, Entity, EntityInputHandler,
@@ -18,7 +21,6 @@ use std::marker::PhantomData;
 use std::ops::Range;
 use std::rc::Rc;
 use sum_tree::Bias;
-use unicode_segmentation::*;
 
 use super::{
     DisplayMap, InputContextMenuCapabilities, InputEditorStyle, MASK_CHAR, MaskPattern, NativeMenu,
@@ -1170,13 +1172,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let offset = self.selected_range.start;
         let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        // FIXME: Avoid to_string
-        let left_part = self.text.slice(0..offset).to_string();
-
-        UnicodeSegmentation::split_word_bound_indices(left_part.as_str())
-            .rfind(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, _)| i)
-            .unwrap_or(0)
+        previous_word_start(&self.text, offset)
     }
 
     /// Return the next end offset of the next word.
@@ -1188,12 +1184,7 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         let offset = self.cursor();
         let offset = self.offset_from_utf16(self.offset_to_utf16(offset));
-        let right_part = self.text.slice(offset..self.text.len()).to_string();
-
-        UnicodeSegmentation::split_word_bound_indices(right_part.as_str())
-            .find(|(_, s)| !s.trim_start().is_empty())
-            .map(|(i, s)| offset + i + s.len())
-            .unwrap_or(self.text.len())
+        next_word_end(&self.text, offset)
     }
 
     /// Get start of line byte offset of cursor.
@@ -2064,25 +2055,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     pub(super) fn previous_boundary(&self, offset: usize) -> usize {
-        let mut offset = self.text.clip_offset(offset.saturating_sub(1), Bias::Left);
-        if let Some(ch) = self.text.char_at(offset)
-            && ch == '\r'
-        {
-            offset = offset.saturating_sub(1);
-        }
-
-        offset
+        previous_grapheme_boundary(&self.text, offset)
     }
 
     pub(super) fn next_boundary(&self, offset: usize) -> usize {
-        let mut offset = self.text.clip_offset(offset + 1, Bias::Right);
-        if let Some(ch) = self.text.char_at(offset)
-            && ch == '\r'
-        {
-            offset += 1;
-        }
-
-        offset
+        next_grapheme_boundary(&self.text, offset)
     }
 
     /// Returns the true to let InputElement to render cursor, when Input is focused and current BlinkCursor is visible.
@@ -2544,12 +2521,12 @@ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
             }
 
             if !self.mask_pattern.is_none() {
-                let mask_text = self.mask_pattern.mask(&pending_text);
+                let (mask_text, masked_offset) = self
+                    .mask_pattern
+                    .mask_with_cursor(&pending_text, new_offset);
                 mask_changed = mask_text.as_str() != pending_text;
                 self.text = Rope::from(mask_text.as_str());
-                let new_text_len =
-                    (new_text.len() + mask_text.len()).saturating_sub(pending_text.len());
-                new_offset = (range.start + new_text_len).min(mask_text.len());
+                new_offset = masked_offset;
             }
         }
 
@@ -3142,18 +3119,12 @@ mod tests {
         ) -> Self {
             let mut input: Option<Entity<InputBaseState<M>>> = None;
 
-            let window = cx.update(|cx| {
-                cx.open_window(Default::default(), |window, cx| {
-                    // Set up the theme first
-                    cx.set_global(Theme::default());
-                    // Initialize input keybindings
-                    super::super::init(cx);
-
-                    input = Some(cx.new(|cx| make(window, cx)));
-
-                    cx.new(|_| TestRoot(input.clone().unwrap()))
-                })
-                .unwrap()
+            let window = cx.add_window(|window, cx| {
+                cx.set_global(Theme::default());
+                super::super::init(cx);
+                let state = cx.new(|cx| make(window, cx));
+                input = Some(state.clone());
+                TestRoot(state)
             });
 
             Self {

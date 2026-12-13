@@ -16,13 +16,21 @@ use std::time::Instant;
 /// Repository-plant acceptance operations.
 pub const RITHMIC_WEB_AGREEMENTS_URL: &str = "https://rtraderpro.rithmic.com/rtraderpro-web/";
 
+#[cfg(rithmic_kit)]
 pub(crate) const LIST_UNACCEPTED_AGREEMENTS_REQUEST: i32 = 500;
+#[cfg(rithmic_kit)]
 const LIST_UNACCEPTED_AGREEMENTS_RESPONSE: i32 = 501;
+#[cfg(rithmic_kit)]
 pub(crate) const ACCEPT_AGREEMENT_REQUEST: i32 = 504;
+#[cfg(rithmic_kit)]
 const ACCEPT_AGREEMENT_RESPONSE: i32 = 505;
+#[cfg(rithmic_kit)]
 pub(crate) const SHOW_AGREEMENT_REQUEST: i32 = 506;
+#[cfg(rithmic_kit)]
 const SHOW_AGREEMENT_RESPONSE: i32 = 507;
+#[cfg(rithmic_kit)]
 pub(crate) const SET_MARKET_DATA_SELF_CERT_REQUEST: i32 = 508;
+#[cfg(rithmic_kit)]
 const SET_MARKET_DATA_SELF_CERT_RESPONSE: i32 = 509;
 
 #[cfg(rithmic_kit)]
@@ -117,6 +125,24 @@ pub enum DecodedRepositoryMessage {
     NoData,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AgreementRequirement {
+    Acceptance,
+    UsageCapacity,
+    SelfCertification,
+}
+impl AgreementRequirement {
+    fn classify(title: &str, request: Option<&str>, body: &str) -> Self {
+        if indicates_self_certification(title, request, body) {
+            Self::SelfCertification
+        } else if indicates_usage_capacity_required(title, request) {
+            Self::UsageCapacity
+        } else {
+            Self::Acceptance
+        }
+    }
+}
+
 /// Full agreement assembled from `ResponseListUnacceptedAgreements` and
 /// `ResponseShowAgreement` frames.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,23 +151,46 @@ pub struct RithmicAgreementDocument {
     pub title: String,
     pub body: String,
     pub mandatory: bool,
-    pub requires_usage_capacity: bool,
-    pub is_self_certification: bool,
+    requirement: AgreementRequirement,
 }
 
 impl RithmicAgreementDocument {
+    #[must_use]
+    pub fn requires_usage_capacity(&self) -> bool {
+        self.requirement != AgreementRequirement::Acceptance
+    }
+
+    #[must_use]
+    pub fn is_self_certification(&self) -> bool {
+        self.requirement == AgreementRequirement::SelfCertification
+    }
+
     /// Projects into the provider-neutral SPI representation for UI display.
     #[must_use]
     pub fn into_pending_agreement(self) -> PendingAgreement {
+        let requires_usage_capacity = self.requires_usage_capacity();
         PendingAgreement {
             id: self.id,
             title: self.title,
             body: self.body,
             url: Some(RITHMIC_WEB_AGREEMENTS_URL.to_string()),
             mandatory: self.mandatory,
-            requires_usage_capacity: self.requires_usage_capacity,
+            requires_usage_capacity,
         }
     }
+}
+
+fn append_agreement_bytes(
+    body: &mut Vec<u8>,
+    chunk: Option<Vec<u8>>,
+) -> Result<(), RithmicSessionError> {
+    if let Some(bytes) = chunk {
+        if body.len().saturating_add(bytes.len()) > MAXIMUM_AGREEMENT_BODY_BYTES {
+            return Err(RithmicSessionError::Protocol);
+        }
+        body.extend_from_slice(&bytes);
+    }
+    Ok(())
 }
 
 /// Wire string expected by Rithmic for `market_data_usage_capacity`.
@@ -186,7 +235,7 @@ impl RithmicRepositoryConnection {
         let mut items = Vec::new();
         loop {
             match self.read_repository_message(deadline)? {
-                DecodedRepositoryMessage::NoData => continue,
+                DecodedRepositoryMessage::NoData => {}
                 DecodedRepositoryMessage::UnacceptedAgreement(item) => {
                     if items.len() >= MAXIMUM_PENDING_AGREEMENTS {
                         return Err(RithmicSessionError::Protocol);
@@ -231,7 +280,7 @@ impl RithmicRepositoryConnection {
 
         loop {
             match self.read_repository_message(deadline)? {
-                DecodedRepositoryMessage::NoData => continue,
+                DecodedRepositoryMessage::NoData => {}
                 DecodedRepositoryMessage::AgreementChunk(chunk) => {
                     chunks = chunks.saturating_add(1);
                     if chunks > MAXIMUM_AGREEMENT_CHUNKS {
@@ -253,22 +302,8 @@ impl RithmicRepositoryConnection {
                     if let Some(request) = chunk.acceptance_request {
                         acceptance_request = Some(request);
                     }
-                    if let Some(bytes) = chunk.plain_text {
-                        if plain_bytes.len().saturating_add(bytes.len())
-                            > MAXIMUM_AGREEMENT_BODY_BYTES
-                        {
-                            return Err(RithmicSessionError::Protocol);
-                        }
-                        plain_bytes.extend_from_slice(&bytes);
-                    }
-                    if let Some(bytes) = chunk.html {
-                        if html_bytes.len().saturating_add(bytes.len())
-                            > MAXIMUM_AGREEMENT_BODY_BYTES
-                        {
-                            return Err(RithmicSessionError::Protocol);
-                        }
-                        html_bytes.extend_from_slice(&bytes);
-                    }
+                    append_agreement_bytes(&mut plain_bytes, chunk.plain_text)?;
+                    append_agreement_bytes(&mut html_bytes, chunk.html)?;
                 }
                 DecodedRepositoryMessage::AgreementComplete { accepted: true } => break,
                 DecodedRepositoryMessage::AgreementComplete { accepted: false } => {
@@ -285,18 +320,15 @@ impl RithmicRepositoryConnection {
         } else {
             String::new()
         };
-        let is_self_certification =
-            indicates_self_certification(&title, acceptance_request.as_deref(), &body);
-        let requires_usage_capacity = is_self_certification
-            || indicates_usage_capacity_required(&title, acceptance_request.as_deref());
+        let requirement =
+            AgreementRequirement::classify(&title, acceptance_request.as_deref(), &body);
 
         Ok(RithmicAgreementDocument {
             id: summary.agreement_id.clone(),
             title,
             body,
             mandatory,
-            requires_usage_capacity,
-            is_self_certification,
+            requirement,
         })
     }
 
@@ -438,13 +470,11 @@ pub(crate) fn html_to_plain_text(html: &str) -> String {
                             output.push('\n');
                         }
                     }
-                    "li" => {
-                        if !in_style_or_script {
-                            if !output.ends_with('\n') && !output.is_empty() {
-                                output.push('\n');
-                            }
-                            output.push_str("• ");
+                    "li" if !in_style_or_script => {
+                        if !output.ends_with('\n') && !output.is_empty() {
+                            output.push('\n');
                         }
+                        output.push_str("• ");
                     }
                     _ => {}
                 }
@@ -548,11 +578,6 @@ pub(crate) fn encode(request: RepositoryPlantRequest<'_>) -> Result<Vec<u8>, Pro
             .encode_to_vec())
         }
     }
-}
-
-#[cfg(not(rithmic_kit))]
-pub(crate) fn encode(_request: RepositoryPlantRequest<'_>) -> Result<Vec<u8>, ProtocolError> {
-    Err(ProtocolError::KitUnavailable)
 }
 
 #[cfg(rithmic_kit)]
@@ -840,18 +865,17 @@ mod tests {
 
     #[cfg(rithmic_kit)]
     #[test]
-    fn encodes_and_decodes_repository_agreement_frames() {
+    fn encodes_repository_agreement_requests() {
         use crate::{RithmicPlant, RithmicProtocolCodec, generated::rti};
         use prost::Message;
 
-        let codec = RithmicProtocolCodec;
         let list_req =
             OutboundRequest::Repository(RepositoryPlantRequest::ListUnacceptedAgreements);
         assert!(list_req.permitted_on(RithmicPlant::Repository));
         assert!(!list_req.permitted_on(RithmicPlant::Ticker));
         assert!(!list_req.permitted_on(RithmicPlant::Order));
 
-        let encoded_list = codec.encode(list_req).expect("list encodes");
+        let encoded_list = RithmicProtocolCodec::encode(list_req).expect("list encodes");
         let decoded_list_req =
             rti::RequestListUnacceptedAgreements::decode(encoded_list.as_bytes())
                 .expect("list decodes");
@@ -860,14 +884,13 @@ mod tests {
             LIST_UNACCEPTED_AGREEMENTS_REQUEST
         );
 
-        let encoded_accept = codec
-            .encode(OutboundRequest::Repository(
-                RepositoryPlantRequest::AcceptAgreement {
-                    agreement_id: "cme-md-1",
-                    market_data_usage_capacity: Some("Non-Professional"),
-                },
-            ))
-            .expect("accept encodes");
+        let encoded_accept = RithmicProtocolCodec::encode(OutboundRequest::Repository(
+            RepositoryPlantRequest::AcceptAgreement {
+                agreement_id: "cme-md-1",
+                market_data_usage_capacity: Some("Non-Professional"),
+            },
+        ))
+        .expect("accept encodes");
         let decoded_accept_req =
             rti::RequestAcceptAgreement::decode(encoded_accept.as_bytes()).expect("accept decodes");
         assert_eq!(decoded_accept_req.template_id, ACCEPT_AGREEMENT_REQUEST);
@@ -877,14 +900,13 @@ mod tests {
             Some("Non-Professional")
         );
 
-        let encoded_self_cert = codec
-            .encode(OutboundRequest::Repository(
-                RepositoryPlantRequest::SetMarketDataSelfCertStatus {
-                    agreement_id: "cme-md-1",
-                    market_data_usage_capacity: "Professional",
-                },
-            ))
-            .expect("self-cert encodes");
+        let encoded_self_cert = RithmicProtocolCodec::encode(OutboundRequest::Repository(
+            RepositoryPlantRequest::SetMarketDataSelfCertStatus {
+                agreement_id: "cme-md-1",
+                market_data_usage_capacity: "Professional",
+            },
+        ))
+        .expect("self-cert encodes");
         let decoded_self_cert =
             rti::RequestSetRithmicMrktDataSelfCertStatus::decode(encoded_self_cert.as_bytes())
                 .expect("self-cert decodes");
@@ -896,6 +918,13 @@ mod tests {
             decoded_self_cert.market_data_usage_capacity.as_deref(),
             Some("Professional")
         );
+    }
+
+    #[cfg(rithmic_kit)]
+    #[test]
+    fn decodes_repository_agreement_responses() {
+        use crate::{RithmicProtocolCodec, generated::rti};
+        use prost::Message;
 
         let list_item = rti::ResponseListUnacceptedAgreements {
             template_id: LIST_UNACCEPTED_AGREEMENTS_RESPONSE,
@@ -907,7 +936,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_repository(&list_item).expect("item decodes"),
+            RithmicProtocolCodec::decode_repository(&list_item).expect("item decodes"),
             DecodedRepositoryMessage::UnacceptedAgreement(UnacceptedAgreementSummary {
                 agreement_id: "cme-md-1".to_string(),
                 title: "CME Market Data Self-Certification".to_string(),
@@ -926,7 +955,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_repository(&show_chunk).expect("chunk decodes"),
+            RithmicProtocolCodec::decode_repository(&show_chunk).expect("chunk decodes"),
             DecodedRepositoryMessage::AgreementChunk(AgreementBodyChunk {
                 agreement_id: Some("cme-md-1".to_string()),
                 title: Some("CME Market Data Self-Certification".to_string()),
@@ -944,9 +973,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec
-                .decode_repository(&accept_ok)
-                .expect("accept reply decodes"),
+            RithmicProtocolCodec::decode_repository(&accept_ok).expect("accept reply decodes"),
             DecodedRepositoryMessage::AcceptAgreement { accepted: true }
         );
 
@@ -957,8 +984,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec
-                .decode_repository(&self_cert_err)
+            RithmicProtocolCodec::decode_repository(&self_cert_err)
                 .expect("self-cert rejection decodes"),
             DecodedRepositoryMessage::SetMarketDataSelfCertStatus { accepted: false }
         );

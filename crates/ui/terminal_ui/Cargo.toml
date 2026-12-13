@@ -8,15 +8,22 @@ publish.workspace = true
 
 [features]
 default = ["gpui"]
-gpui = ["dep:aeris_design_system", "dep:gpui"]
+gpui = [
+    "dep:aeris_design_system",
+    "dep:aeris_localization",
+    "dep:aeris_trading",
+    "dep:gpui",
+    "dep:num-traits",
+]
 
 [dependencies]
 aeris_instruments = { path = "../../domain/instruments" }
-aeris_localization = { path = "../../localization" }
+aeris_localization = { path = "../../localization", optional = true }
 aeris_design_system = { path = "../design_system", optional = true }
 aeris_market_data = { path = "../../domain/market_data" }
-aeris_trading = { path = "../../domain/trading" }
+aeris_trading = { path = "../../domain/trading", optional = true }
 gpui = { workspace = true, optional = true }
+num-traits = { workspace = true, optional = true }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

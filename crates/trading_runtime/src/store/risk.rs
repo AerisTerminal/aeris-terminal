@@ -327,27 +327,34 @@ impl TradingStore {
     }
 }
 
-impl TradingStore {
-    pub(crate) fn put_risk_lock(&self, lock: &RiskLock) -> Result<(), String> {
-        lock.validate()?;
-        let transaction = StepTx::begin_shared(&self.connection).map_err(database_error)?;
-        transaction
-            .execute(
-                "INSERT INTO risk_locks(account_id, kind, reason, locked_at_unix_nanos,
+pub(super) fn upsert_risk_lock(
+    transaction: &Transaction<'_>,
+    account: &TradingAccountId,
+    lock: &RiskLock,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT INTO risk_locks(account_id, kind, reason, locked_at_unix_nanos,
                     profile_id, profile_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(account_id) DO UPDATE SET kind=excluded.kind, reason=excluded.reason,
                     locked_at_unix_nanos=excluded.locked_at_unix_nanos,
                     profile_id=excluded.profile_id, profile_version=excluded.profile_version",
-                params![
-                    lock.account_id.as_str(),
-                    lock.kind.as_str(),
-                    lock.reason,
-                    lock.locked_at_unix_nanos,
-                    lock.profile_id,
-                    lock.profile_version,
-                ],
-            )
-            .map_err(database_error)?;
+        params![
+            account.as_str(),
+            lock.kind.as_str(),
+            lock.reason,
+            lock.locked_at_unix_nanos,
+            lock.profile_id,
+            lock.profile_version,
+        ],
+    )?;
+    Ok(())
+}
+
+impl TradingStore {
+    pub(crate) fn put_risk_lock(&self, lock: &RiskLock) -> Result<(), String> {
+        lock.validate()?;
+        let transaction = StepTx::begin_shared(&self.connection).map_err(database_error)?;
+        upsert_risk_lock(&transaction, &lock.account_id, lock).map_err(database_error)?;
         transaction.commit().map_err(database_error)
     }
 
@@ -395,7 +402,7 @@ impl TradingStore {
                     SELECT rowid FROM economic_event_risk_actions
                     ORDER BY applied_unix_nanos DESC LIMIT -1 OFFSET ?1
                  )",
-                [usize_to_i64(self.retention.maximum_user_records_per_kind)?],
+                [usize_to_i64(self.retention.user_record_limit_per_kind)?],
             )
             .map_err(database_error)?;
         StepTx::commit_revision(transaction).map_err(database_error)
@@ -553,6 +560,10 @@ impl TradingStore {
     pub(super) fn load_risk_sessions(
         &self,
     ) -> Result<BTreeMap<TradingAccountId, RiskSession>, String> {
+        // Pre-group stores stop at V23 until conversion seeds sessions from profiles.
+        if !self.risk_sessions_table_present()? {
+            return Ok(BTreeMap::new());
+        }
         let mut result = BTreeMap::new();
         let mut statement = self
             .connection

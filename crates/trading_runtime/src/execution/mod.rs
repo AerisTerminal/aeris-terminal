@@ -90,16 +90,13 @@ impl TradingCore {
         &self,
         client_order_id: &ClientOrderId,
         expected_revision: Option<u32>,
-    ) -> Result<Result<(), Box<Order>>, String> {
+    ) -> Result<Result<&Order, Box<Order>>, &'static str> {
         let current = self
             .state
             .orders
             .by_client(client_order_id)
             .ok_or("order client identifier is not registered")?;
-        Ok(crate::book::lifecycle::expect_revision(
-            current,
-            expected_revision,
-        ))
+        Ok(crate::book::lifecycle::expect_revision(current, expected_revision).map(|()| current))
     }
 
     pub(super) fn modify_order_from_market_checked_internal(
@@ -108,12 +105,7 @@ impl TradingCore {
         chart_move: bool,
     ) -> Result<Result<Order, Box<Order>>, String> {
         match self.checked_order(&command.order.client_order_id, command.expected_revision)? {
-            Ok(()) => {
-                let current = self
-                    .state
-                    .orders
-                    .by_client(&command.order.client_order_id)
-                    .ok_or("order client identifier is not registered")?;
+            Ok(current) => {
                 let quote = self.market_observation(&current.instrument_id)?;
                 command.order.provenance = quote.provenance.clone();
                 self.modify_order(command.order, Some(quote), chart_move)
@@ -128,7 +120,7 @@ impl TradingCore {
         command: &RevisionedCancelOrder,
     ) -> Result<Result<Order, Box<Order>>, String> {
         match self.checked_order(&command.client_order_id, command.expected_revision)? {
-            Ok(()) => self.cancel_order(&command.client_order_id).map(Ok),
+            Ok(_) => self.cancel_order(&command.client_order_id).map(Ok),
             Err(current) => Ok(Err(current)),
         }
     }
@@ -245,6 +237,27 @@ impl TradingCore {
         Ok(cancelled)
     }
 
+    fn stage_cascade(
+        &self,
+        step: &mut OrderStep,
+        id: &OrderId,
+    ) -> Result<(), super::OrderCommandError> {
+        if let Some(order) = self.state.orders.get(id)
+            && order.status.is_open()
+            && !step
+                .updated
+                .iter()
+                .any(|(updated, _)| updated.id == order.id)
+        {
+            self.stage_cancellation(
+                step,
+                order.clone(),
+                false,
+                crate::book::lifecycle::CancellationCause::Cascade,
+            )?;
+        }
+        Ok(())
+    }
     fn stage_bracket_termination(
         &self,
         step: &mut OrderStep,
@@ -277,51 +290,23 @@ impl TradingCore {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| "order group revision overflowed".to_string())?;
-            let legs = group.legs.clone();
-            let entry_id = group.entry.clone();
-            step.groups.push(group);
-            for (index, leg) in legs.iter().enumerate() {
+            for (index, leg) in group.legs.iter().enumerate() {
                 if Some(index) == terminated_leg {
                     continue;
                 }
                 if targets_only && !matches!(leg.role, super::LegRole::TakeProfit { .. }) {
                     continue;
                 }
-                let Some(order) = self.state.orders.get(&leg.order_id).cloned() else {
-                    continue;
-                };
-                if order.status.is_open()
-                    && !step
-                        .updated
-                        .iter()
-                        .any(|(updated, _)| updated.id == order.id)
-                {
-                    self.stage_cancellation(
-                        step,
-                        order,
-                        false,
-                        crate::book::lifecycle::CancellationCause::Cascade,
-                    )?;
-                }
+                self.stage_cascade(step, &leg.order_id)
+                    .map_err(|error| error.to_string())?;
             }
             // A pending group terminated through one of its held legs must also cancel the
             // still-working entry; otherwise the naked entry can fill without protection.
-            if !targets_only
-                && let Some(entry_id) = entry_id
-                && let Some(entry) = self.state.orders.get(&entry_id).cloned()
-                && entry.status.is_open()
-                && !step
-                    .updated
-                    .iter()
-                    .any(|(updated, _)| updated.id == entry.id)
-            {
-                self.stage_cancellation(
-                    step,
-                    entry,
-                    false,
-                    crate::book::lifecycle::CancellationCause::Cascade,
-                )?;
+            if !targets_only && let Some(entry_id) = &group.entry {
+                self.stage_cascade(step, entry_id)
+                    .map_err(|error| error.to_string())?;
             }
+            step.groups.push(group);
         }
         // A standalone protection group retires when its only order is terminal; a fill
         // retires it in the quote path instead.
@@ -541,30 +526,18 @@ impl TradingCore {
         self.commit_order_step(step, Vec::new())
     }
 
-    pub(super) fn modify_order(
-        &mut self,
-        mut command: ModifyOrder,
-        quote: Option<SimulatedMarketObservation>,
-        chart_move: bool,
-    ) -> Result<Order, String> {
-        let mut order = self
-            .state
-            .orders
-            .by_client(&command.client_order_id)
-            .cloned()
-            .ok_or_else(|| "order client identifier is not registered".to_string())?;
-        let account = self
-            .state
-            .accounts
-            .get(&order.account_id)
-            .ok_or_else(|| "trading account is not registered".to_string())?;
-        let route = VenueRoute::from_account(account)?;
-        if chart_move
-            && let Some(price) = command.limit_price
+    fn apply_chart_move(
+        &self,
+        order: &mut Order,
+        command: &mut ModifyOrder,
+        quote: Option<&SimulatedMarketObservation>,
+        route: VenueRoute,
+    ) -> Result<(), super::OrderCommandError> {
+        if let Some(price) = command.limit_price
             && matches!(order.order_type, OrderType::Limit | OrderType::StopLimit)
             && self.owned_leg_role(&order.client_order_id).is_none()
         {
-            let observation = quote.as_ref().ok_or("a current quote is required")?;
+            let observation = quote.ok_or("a current quote is required")?;
             let kind = crate::core::admission::resting_kind(
                 order.side,
                 price,
@@ -580,30 +553,16 @@ impl TradingCore {
             order.triggered_unix_nanos = None;
             command.stop_price = (kind == OrderType::StopLimit).then_some(price);
         }
-        match route {
-            VenueRoute::Simulated => {}
-            VenueRoute::Broker => return self.modify_broker_order(order, &command),
-        }
-        if let Some(lock) = self.state.risk_locks.get(&order.account_id)
-            && self.owned_leg_role(&order.client_order_id).is_none()
-            && !self.order_strictly_reduces_position(&order)
-        {
-            return Err(format!("account is risk-locked: {}", lock.reason));
-        }
-        command.provenance.venue_id.clone_from(&account.venue_id);
-        if !matches!(
-            order.status,
-            OrderStatus::Working | OrderStatus::PartiallyFilled
-        ) {
-            return Err("only working orders can be modified".to_string());
-        }
-        let instrument = self
-            .state
-            .instruments
-            .get(&order.instrument_id)
-            .ok_or_else(|| "trading instrument is not registered".to_string())?;
+        Ok(())
+    }
+    fn modified_order(
+        &self,
+        order: Order,
+        command: &ModifyOrder,
+        instrument: &TradingInstrument,
+    ) -> Result<Order, super::OrderCommandError> {
         if command.modified_unix_nanos <= 0 {
-            return Err("order modification timestamp must be positive".to_string());
+            return Err("order modification timestamp must be positive".into());
         }
         command
             .provenance
@@ -615,7 +574,7 @@ impl TradingCore {
             .chain(command.stop_price)
             .any(|price| price.scale() != instrument.price_scale)
         {
-            return Err("modified order scales do not match the instrument".to_string());
+            return Err("modified order scales do not match the instrument".into());
         }
         crate::core::admission::validate_time_in_force(order.order_type, command.time_in_force)
             .and_then(|()| {
@@ -642,29 +601,84 @@ impl TradingCore {
             stop_price: command.stop_price,
             expires_at_unix_nanos,
             provenance: command.provenance.clone(),
-            ..order.clone()
+            ..order
         };
         let modified = crate::book::lifecycle::modify(modified, self.command_now)
             .map_err(|error| error.to_string())?;
         modified.validate().map_err(|error| error.to_string())?;
-        let taker_fill = quote.and_then(|quote| {
-            if modified.order_type != OrderType::Limit
-                || (modified.time_in_force == TimeInForce::Day
-                    && modified
-                        .expires_at_unix_nanos
-                        .is_none_or(|deadline| deadline <= self.command_now))
-                || self.check_practice_market(instrument).is_err()
-            {
-                return None;
-            }
-            let price = crate::core::admission::taker_touch_price(&modified, quote.bid, quote.ask)?;
-            Some((quote, price))
-        });
+        Ok(modified)
+    }
+    fn amendment_touch(
+        &self,
+        modified: &Order,
+        quote: SimulatedMarketObservation,
+        instrument: &TradingInstrument,
+    ) -> Option<(SimulatedMarketObservation, FixedPoint)> {
+        if modified.order_type != OrderType::Limit
+            || (modified.time_in_force == TimeInForce::Day
+                && modified
+                    .expires_at_unix_nanos
+                    .is_none_or(|deadline| deadline <= self.command_now))
+            || self.check_practice_market(instrument).is_err()
+        {
+            return None;
+        }
+        let price = crate::core::admission::taker_touch_price(modified, quote.bid, quote.ask)?;
+        Some((quote, price))
+    }
+    pub(super) fn modify_order(
+        &mut self,
+        mut command: ModifyOrder,
+        quote: Option<SimulatedMarketObservation>,
+        chart_move: bool,
+    ) -> Result<Order, String> {
+        let mut order = self
+            .state
+            .orders
+            .by_client(&command.client_order_id)
+            .cloned()
+            .ok_or_else(|| "order client identifier is not registered".to_string())?;
+        let account = self
+            .state
+            .accounts
+            .get(&order.account_id)
+            .ok_or_else(|| "trading account is not registered".to_string())?;
+        let route = VenueRoute::from_account(account)?;
+        if chart_move {
+            self.apply_chart_move(&mut order, &mut command, quote.as_ref(), route)
+                .map_err(|error| error.to_string())?;
+        }
+        match route {
+            VenueRoute::Simulated => {}
+            VenueRoute::Broker => return self.modify_broker_order(order, &command),
+        }
+        if let Some(lock) = self.state.risk_locks.get(&order.account_id)
+            && self.owned_leg_role(&order.client_order_id).is_none()
+            && !self.order_strictly_reduces_position(&order)
+        {
+            return Err(format!("account is risk-locked: {}", lock.reason));
+        }
+        command.provenance.venue_id.clone_from(&account.venue_id);
+        if !matches!(
+            order.status,
+            OrderStatus::Working | OrderStatus::PartiallyFilled
+        ) {
+            return Err("only working orders can be modified".to_string());
+        }
+        let instrument = self
+            .state
+            .instruments
+            .get(&order.instrument_id)
+            .ok_or_else(|| "trading instrument is not registered".to_string())?;
+        let modified = self
+            .modified_order(order, &command, instrument)
+            .map_err(|error| error.to_string())?;
+        let taker_fill = quote.and_then(|quote| self.amendment_touch(&modified, quote, instrument));
         let sequence = self.state.next_sequence;
         let event = OrderEvent {
             id: OrderEventId::try_new(format!("sim-event-{sequence}"))
                 .map_err(|error| error.to_string())?,
-            order_id: order.id.clone(),
+            order_id: modified.id.clone(),
             sequence,
             kind: OrderEventKind::Modified,
             reason: None,
@@ -766,6 +780,37 @@ impl TradingCore {
         Ok((cancelled, failure))
     }
 
+    fn touch_fill(
+        order: &Order,
+        sequence: u64,
+        price: FixedPoint,
+        observation: &SimulatedMarketObservation,
+    ) -> Result<(Fill, OrderEvent), aeris_trading::TradingValidationError> {
+        let fill = Fill {
+            id: FillId::try_new(format!("sim-fill-{sequence}"))?,
+            order_id: order.id.clone(),
+            account_id: order.account_id.clone(),
+            instrument_id: order.instrument_id.clone(),
+            side: order.side,
+            price: TouchPrice.price(price),
+            quantity: TouchLiquidity.executable_quantity(order.quantity),
+            execution_unix_nanos: observation.provenance.observed_unix_nanos,
+            provenance: observation.provenance.clone(),
+        };
+        fill.validate()?;
+        let event = OrderEvent {
+            id: OrderEventId::try_new(format!("sim-event-{sequence}"))?,
+            order_id: order.id.clone(),
+            sequence,
+            kind: OrderEventKind::Filled,
+            reason: Some(aeris_trading::OrderEventReason::TouchFill),
+            event_unix_nanos: fill.execution_unix_nanos,
+            detail: Some("touch fill".to_string()),
+            note: None,
+            provenance: fill.provenance.clone(),
+        };
+        Ok((fill, event))
+    }
     pub(super) fn execute_market_fills(
         &mut self,
         candidates: Vec<(OrderId, FixedPoint)>,
@@ -799,36 +844,13 @@ impl TradingCore {
                 order = self.trigger_simulated_stop(order, observation)?;
             }
             let sequence = self.state.next_sequence;
-            let fill = Fill {
-                id: FillId::try_new(format!("sim-fill-{sequence}"))
-                    .map_err(|error| error.to_string())?,
-                order_id: order.id.clone(),
-                account_id: order.account_id.clone(),
-                instrument_id: order.instrument_id.clone(),
-                side: order.side,
-                price: TouchPrice.price(price),
-                quantity: TouchLiquidity.executable_quantity(order.quantity),
-                execution_unix_nanos: observation.provenance.observed_unix_nanos,
-                provenance: observation.provenance.clone(),
-            };
-            fill.validate().map_err(|error| error.to_string())?;
-            let event = OrderEvent {
-                id: OrderEventId::try_new(format!("sim-event-{sequence}"))
-                    .map_err(|error| error.to_string())?,
-                order_id: order.id.clone(),
-                sequence,
-                kind: OrderEventKind::Filled,
-                reason: Some(aeris_trading::OrderEventReason::TouchFill),
-                event_unix_nanos: fill.execution_unix_nanos,
-                detail: Some("touch fill".to_string()),
-                note: None,
-                provenance: fill.provenance.clone(),
-            };
+            let (fill, event) = Self::touch_fill(&order, sequence, price, observation)
+                .map_err(|error| error.to_string())?;
             let position_key = (order.account_id.clone(), order.instrument_id.clone());
-            let previous_position = self.state.positions.get(&position_key).cloned();
+            let previous_position = self.state.positions.get(&position_key);
             let (position, cost_basis, policy_update) = self.apply_fill(
                 &fill,
-                previous_position.as_ref(),
+                previous_position,
                 self.state
                     .accounts
                     .get(&order.account_id)

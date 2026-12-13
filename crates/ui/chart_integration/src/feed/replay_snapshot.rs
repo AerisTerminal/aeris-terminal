@@ -22,6 +22,22 @@ pub struct ReplaySnapshot {
     evidence: SnapshotEvidence,
 }
 
+fn validate_snapshot_evidence(evidence: &SnapshotEvidence) -> Result<(), ReplayValidationError> {
+    for (invalid, field) in [
+        (evidence.session_generation == 0, "session_generation"),
+        (
+            evidence.publication_generation == 0,
+            "publication_generation",
+        ),
+        (evidence.schema_version == 0, "schema_version"),
+    ] {
+        if invalid {
+            return Err(ReplayValidationError::InvalidSnapshotEvidence(field));
+        }
+    }
+    Ok(())
+}
+
 impl ReplaySnapshot {
     /// Validates an immutable embedded replay snapshot before it crosses into a UI adapter.
     ///
@@ -70,26 +86,11 @@ impl ReplaySnapshot {
     ) -> Result<Self, ReplayValidationError> {
         instrument.validate()?;
         bar_definition.validate()?;
-        if evidence.session_generation == 0 {
-            return Err(ReplayValidationError::InvalidSnapshotEvidence(
-                "session_generation",
-            ));
-        }
-        if evidence.publication_generation == 0 {
-            return Err(ReplayValidationError::InvalidSnapshotEvidence(
-                "publication_generation",
-            ));
-        }
-        if evidence.schema_version == 0 {
-            return Err(ReplayValidationError::InvalidSnapshotEvidence(
-                "schema_version",
-            ));
-        }
+        validate_snapshot_evidence(&evidence)?;
         let Some(first_item) = bars.first() else {
             return Err(StreamProtocolError::EmptySnapshot.into());
         };
 
-        validate_provenanced_market_bar(first_item)?;
         let first_bar = *first_item.value();
         let mut previous = first_bar;
         let mut previous_timestamp = first_item.provenance().exchange_timestamp_unix_nanos;
@@ -480,6 +481,58 @@ mod tests {
             snapshot.bars()[0].value().exchange_timestamp_seconds,
             snapshot.bars()[1].value().exchange_timestamp_seconds
         );
+    }
+
+    #[test]
+    fn bounded_generation_preserves_old_readers_on_revision_and_eviction() {
+        use super::super::MarketBarClientModel;
+        use std::num::NonZeroUsize;
+
+        for capacity in [1, 2] {
+            let mut model =
+                MarketBarClientModel::new(NonZeroUsize::new(capacity).expect("positive"));
+            let snapshot = EmbeddedReplaySource
+                .load_snapshot(LoadEmbeddedReplay {
+                    bar_count: capacity,
+                })
+                .expect("fixture");
+            let original = snapshot.bars().last().expect("tail").clone();
+            let mut bar = *original.value();
+            bar.volume += 1;
+            let revision = ReplayTailUpdate::try_new(
+                Provenanced::new(bar, original.provenance().clone()),
+                snapshot.evidence().publication_generation + 1,
+                true,
+                ReplayTailOperation::Revise,
+            )
+            .expect("revision");
+            model
+                .apply_update(ReplayStreamUpdate::Snapshot(snapshot))
+                .expect("install");
+            let before = model.current_generation().expect("initial").clone();
+            model
+                .apply_update(ReplayStreamUpdate::Tail(revision))
+                .expect("revise");
+            let revised = model.current_generation().expect("revised").clone();
+            assert_eq!(revised.sequence_range(), before.sequence_range());
+            let delta = EmbeddedReplaySource
+                .load_delta(bar.source_sequence)
+                .expect("load")
+                .expect("next bar");
+            let next = delta.item().clone();
+            model
+                .apply_update(ReplayStreamUpdate::Delta(delta))
+                .expect("append");
+            let current = model.current_generation().expect("appended");
+            assert_eq!(current.items().len(), capacity);
+            assert_eq!(current.sequence_range(), (2, bar.source_sequence + 1));
+            assert_eq!(current.items().last(), Some(&next));
+            assert_eq!(before.items().last(), Some(&original));
+            assert_eq!(revised.items().last().map(Provenanced::value), Some(&bar));
+            if capacity == 2 {
+                assert_eq!(current.items()[0].value(), &bar);
+            }
+        }
     }
 
     #[test]

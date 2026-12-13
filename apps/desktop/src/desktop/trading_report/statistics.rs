@@ -5,7 +5,7 @@
 
 use super::period::ReportZone;
 use super::{InstrumentLabel, ReportError};
-use aeris_trading::{AccountEnvironment, OrderSide, TradingAccount, TradingAccountId};
+use aeris_trading::{AccountEnvironment, OrderSide, TradingAccount};
 use aeris_trading_runtime::{TradeLeg, TradeRoundTrip};
 use chrono::{Datelike, NaiveDate, Timelike};
 use std::collections::BTreeMap;
@@ -169,83 +169,58 @@ pub(super) fn build_report(
     instruments: &BTreeMap<aeris_instruments::InstrumentId, InstrumentLabel>,
     zone: ReportZone,
 ) -> Result<ReportSummary, ReportError> {
-    let account_of = |id: &TradingAccountId| accounts.iter().find(|account| account.id == *id);
-    let group_key = |account: &TradingAccount| {
-        (
-            ReportSource::of(account.environment),
-            account.currency.clone(),
-        )
-    };
-    // Every amount of a group shares the finest scale among its accounts and P&L values, so
-    // sums stay exact.
+    let mut by_id = BTreeMap::new();
     let mut scales = BTreeMap::<(ReportSource, String), u8>::new();
     for account in accounts {
+        by_id.entry(&account.id).or_insert(account);
         let scale = scales.entry(group_key(account)).or_default();
         *scale = (*scale).max(account.currency_scale);
     }
+    let mut grouped = BTreeMap::<_, Vec<_>>::new();
     for trade in trades {
-        if let (Some(account), Some(pnl)) = (account_of(&trade.account_id), trade.final_pnl) {
-            let scale = scales.entry(group_key(account)).or_default();
-            *scale = (*scale).max(pnl.scale());
-        }
-    }
-    let mut grouped = BTreeMap::<(ReportSource, String), Vec<(&TradeRoundTrip, i64)>>::new();
-    for trade in trades {
-        let (Some(account), Some(exit)) = (account_of(&trade.account_id), trade.exit) else {
+        let Some(account) = by_id.get(&trade.account_id) else {
             continue;
         };
-        grouped
-            .entry(group_key(account))
-            .or_default()
-            .push((trade, exit.last_unix_nanos));
+        let key = group_key(account);
+        // Use the finest account or P&L scale before converting any amount.
+        if let Some(pnl) = trade.final_pnl {
+            let scale = scales.entry(key.clone()).or_default();
+            *scale = (*scale).max(pnl.scale());
+        }
+        if let Some(exit) = trade.exit {
+            grouped
+                .entry(key)
+                .or_default()
+                .push((trade, exit.last_unix_nanos));
+        }
     }
     let mut groups = Vec::with_capacity(grouped.len());
     for ((source, currency), mut members) in grouped {
-        members.sort_by(|left, right| {
-            left.1.cmp(&right.1).then_with(|| {
-                left.0
+        members.sort_by_key(|(trade, time)| {
+            (
+                *time,
+                trade
                     .exit_fill_id
                     .as_ref()
-                    .map(aeris_trading::FillId::as_str)
-                    .cmp(
-                        &right
-                            .0
-                            .exit_fill_id
-                            .as_ref()
-                            .map(aeris_trading::FillId::as_str),
-                    )
-            })
+                    .map(aeris_trading::FillId::as_str),
+            )
         });
         let scale = scales
             .get(&(source, currency.clone()))
             .copied()
             .unwrap_or_default();
         let report_trades = members
-            .iter()
+            .into_iter()
             .filter_map(|(trade, _)| {
+                let account = by_id.get(&trade.account_id)?;
                 let exit = trade.exit?;
-                let label = instruments.get(&trade.instrument_id);
-                Some(Ok(ReportTrade {
-                    account: account_of(&trade.account_id).map_or_else(
-                        || trade.account_id.as_str().to_string(),
-                        |account| account.display_name.clone(),
-                    ),
-                    symbol: label.map_or_else(
-                        || trade.instrument_id.as_str().to_string(),
-                        |label| label.symbol.clone(),
-                    ),
-                    price_grid: label.map(|label| label.price_grid),
-                    side: trade.side,
-                    entry: trade.entry,
+                Some(report_trade(
+                    trade,
                     exit,
-                    pnl: match trade.final_pnl {
-                        Some(pnl) => match at_scale(pnl, scale) {
-                            Some(units) => Some(units),
-                            None => return Some(Err(ReportError::AmountOverflow)),
-                        },
-                        None => None,
-                    },
-                }))
+                    account,
+                    instruments.get(&trade.instrument_id),
+                    scale,
+                ))
             })
             .collect::<Result<Vec<_>, _>>()?;
         groups.push(group_statistics(
@@ -262,41 +237,121 @@ pub(super) fn build_report(
     })
 }
 
+fn group_key(account: &TradingAccount) -> (ReportSource, String) {
+    (
+        ReportSource::of(account.environment),
+        account.currency.clone(),
+    )
+}
+
+fn report_trade(
+    trade: &TradeRoundTrip,
+    exit: TradeLeg,
+    account: &TradingAccount,
+    label: Option<&InstrumentLabel>,
+    scale: u8,
+) -> Result<ReportTrade, ReportError> {
+    Ok(ReportTrade {
+        account: account.display_name.clone(),
+        symbol: label.map_or_else(
+            || trade.instrument_id.as_str().to_string(),
+            |label| label.symbol.clone(),
+        ),
+        price_grid: label.map(|label| label.price_grid),
+        side: trade.side,
+        entry: trade.entry,
+        exit,
+        pnl: trade
+            .final_pnl
+            .map(|pnl| at_scale(pnl, scale).ok_or(ReportError::AmountOverflow))
+            .transpose()?,
+    })
+}
+
 /// One line per reported account at its group's scale, simulated accounts first.
 fn account_lines(
     trades: &[TradeRoundTrip],
     accounts: &[TradingAccount],
     scales: &BTreeMap<(ReportSource, String), u8>,
 ) -> Result<Vec<AccountLine>, ReportError> {
+    let mut totals = BTreeMap::new();
     let mut lines = Vec::with_capacity(accounts.len());
     for account in accounts {
-        let key = (
-            ReportSource::of(account.environment),
-            account.currency.clone(),
-        );
-        let scale = scales.get(&key).copied().unwrap_or(account.currency_scale);
-        let mut line = AccountLine {
+        let scale = scales
+            .get(&group_key(account))
+            .copied()
+            .unwrap_or(account.currency_scale);
+        totals
+            .entry(&account.id)
+            .or_insert((scale, 0_usize, 0_i128));
+    }
+    for trade in trades {
+        let Some((scale, count, net)) = totals.get_mut(&trade.account_id) else {
+            continue;
+        };
+        *count += 1;
+        if let Some(pnl) = trade.final_pnl {
+            let units = at_scale(pnl, *scale).ok_or(ReportError::AmountOverflow)?;
+            *net = net.checked_add(units).ok_or(ReportError::AmountOverflow)?;
+        }
+    }
+    for account in accounts {
+        let (scale, trades, net) = totals[&account.id];
+        lines.push(AccountLine {
             name: account.display_name.clone(),
             environment: account.environment,
             currency: account.currency.clone(),
             scale,
-            trades: 0,
-            net: 0,
-        };
-        for trade in trades.iter().filter(|trade| trade.account_id == account.id) {
-            line.trades += 1;
-            if let Some(pnl) = trade.final_pnl {
-                let units = at_scale(pnl, scale).ok_or(ReportError::AmountOverflow)?;
-                line.net = line
-                    .net
-                    .checked_add(units)
-                    .ok_or(ReportError::AmountOverflow)?;
-            }
-        }
-        lines.push(line);
+            trades,
+            net,
+        });
     }
     lines.sort_by_key(|line| ReportSource::of(line.environment));
     Ok(lines)
+}
+
+#[derive(Default)]
+struct EquityCurve {
+    peak: i128,
+    win_streak: usize,
+    loss_streak: usize,
+}
+
+impl EquityCurve {
+    fn record(&mut self, summary: &mut Summary, pnl: i128) -> Result<CurvePoint, ReportError> {
+        let overflow = || ReportError::AmountOverflow;
+        summary.net = summary.net.checked_add(pnl).ok_or_else(overflow)?;
+        match pnl.cmp(&0) {
+            std::cmp::Ordering::Greater => {
+                summary.wins += 1;
+                summary.gross_profit =
+                    summary.gross_profit.checked_add(pnl).ok_or_else(overflow)?;
+                summary.largest_win = summary.largest_win.max(pnl);
+                self.win_streak += 1;
+                self.loss_streak = 0;
+            }
+            std::cmp::Ordering::Less => {
+                summary.losses += 1;
+                summary.gross_loss = summary.gross_loss.checked_sub(pnl).ok_or_else(overflow)?;
+                summary.largest_loss = summary.largest_loss.min(pnl);
+                self.loss_streak += 1;
+                self.win_streak = 0;
+            }
+            std::cmp::Ordering::Equal => {
+                self.win_streak = 0;
+                self.loss_streak = 0;
+            }
+        }
+        summary.longest_win_streak = summary.longest_win_streak.max(self.win_streak);
+        summary.longest_loss_streak = summary.longest_loss_streak.max(self.loss_streak);
+        self.peak = self.peak.max(summary.net);
+        let drawdown = self.peak.checked_sub(summary.net).ok_or_else(overflow)?;
+        summary.max_drawdown = summary.max_drawdown.max(drawdown);
+        Ok(CurvePoint {
+            cumulative: summary.net,
+            drawdown,
+        })
+    }
 }
 
 fn group_statistics(
@@ -311,8 +366,7 @@ fn group_statistics(
         ..Summary::default()
     };
     let mut curve = Vec::with_capacity(trades.len());
-    let mut peak = 0_i128;
-    let (mut win_streak, mut loss_streak) = (0_usize, 0_usize);
+    let mut equity = EquityCurve::default();
     let mut daily = BTreeMap::<NaiveDate, Breakdown>::new();
     let mut instruments = BTreeMap::<String, Breakdown>::new();
     let (mut long, mut short) = (Breakdown::default(), Breakdown::default());
@@ -323,38 +377,7 @@ fn group_statistics(
             summary.unknown_pnl += 1;
             continue;
         };
-        let overflow = || ReportError::AmountOverflow;
-        summary.net = summary.net.checked_add(pnl).ok_or_else(overflow)?;
-        match pnl.cmp(&0) {
-            std::cmp::Ordering::Greater => {
-                summary.wins += 1;
-                summary.gross_profit =
-                    summary.gross_profit.checked_add(pnl).ok_or_else(overflow)?;
-                summary.largest_win = summary.largest_win.max(pnl);
-                win_streak += 1;
-                loss_streak = 0;
-            }
-            std::cmp::Ordering::Less => {
-                summary.losses += 1;
-                summary.gross_loss = summary.gross_loss.checked_sub(pnl).ok_or_else(overflow)?;
-                summary.largest_loss = summary.largest_loss.min(pnl);
-                loss_streak += 1;
-                win_streak = 0;
-            }
-            std::cmp::Ordering::Equal => {
-                win_streak = 0;
-                loss_streak = 0;
-            }
-        }
-        summary.longest_win_streak = summary.longest_win_streak.max(win_streak);
-        summary.longest_loss_streak = summary.longest_loss_streak.max(loss_streak);
-        peak = peak.max(summary.net);
-        let drawdown = peak.checked_sub(summary.net).ok_or_else(overflow)?;
-        summary.max_drawdown = summary.max_drawdown.max(drawdown);
-        curve.push(CurvePoint {
-            cumulative: summary.net,
-            drawdown,
-        });
+        curve.push(equity.record(&mut summary, pnl)?);
         let exit = zone.local(trade.exit.last_unix_nanos);
         daily.entry(exit.date()).or_default().add(pnl)?;
         instruments
@@ -420,7 +443,7 @@ mod tests {
 
     fn account(id: &str, environment: AccountEnvironment, currency: &str) -> TradingAccount {
         TradingAccount {
-            id: TradingAccountId::try_new(id).expect("account"),
+            id: aeris_trading::TradingAccountId::try_new(id).expect("account"),
             display_name: format!("{id} name"),
             environment,
             venue_id: "fixture-venue".to_string(),
@@ -457,7 +480,26 @@ mod tests {
         let [group] = summary.groups.as_slice() else {
             panic!("one group");
         };
-        let stats = &group.summary;
+        assert_trade_statistics(&group.summary);
+        // Cumulative: 100, 60, 120, 40, 30; the peak 120 falls to 30.
+        assert_eq!(group.summary.max_drawdown, 9_000);
+        assert_eq!(
+            group
+                .curve
+                .iter()
+                .map(|point| point.cumulative)
+                .collect::<Vec<_>>(),
+            vec![10_000, 6_000, 12_000, 4_000, 3_000]
+        );
+        assert_eq!(group.trades.len(), 6, "unknown P&L trades are still listed");
+        assert_eq!(group.long.trades, 5);
+        assert_eq!(group.weekdays[3].trades, 5, "1970-01-01 was a Thursday");
+        assert_eq!(group.hours[0].net, 3_000);
+        assert_eq!(summary.accounts[0].trades, 6);
+        assert_eq!(summary.accounts[0].net, 3_000);
+    }
+
+    fn assert_trade_statistics(stats: &Summary) {
         assert_eq!((stats.trades, stats.unknown_pnl, stats.known()), (6, 1, 5));
         assert_eq!((stats.wins, stats.losses), (2, 3));
         assert_eq!(stats.net, 3_000);
@@ -468,26 +510,10 @@ mod tests {
         assert_eq!(stats.expectancy(), Some(600));
         assert_eq!(stats.win_rate(), Some(0.4));
         assert!((stats.profit_factor().expect("factor") - 16.0 / 13.0).abs() < 1e-12);
-        // Cumulative: 100, 60, 120, 40, 30; the peak 120 falls to 30.
-        assert_eq!(stats.max_drawdown, 9_000);
-        assert_eq!(
-            group
-                .curve
-                .iter()
-                .map(|point| point.cumulative)
-                .collect::<Vec<_>>(),
-            vec![10_000, 6_000, 12_000, 4_000, 3_000]
-        );
         assert_eq!(
             (stats.longest_win_streak, stats.longest_loss_streak),
             (1, 2)
         );
-        assert_eq!(group.trades.len(), 6, "unknown P&L trades are still listed");
-        assert_eq!(group.long.trades, 5);
-        assert_eq!(group.weekdays[3].trades, 5, "1970-01-01 was a Thursday");
-        assert_eq!(group.hours[0].net, 3_000);
-        assert_eq!(summary.accounts[0].trades, 6);
-        assert_eq!(summary.accounts[0].net, 3_000);
     }
 
     #[test]

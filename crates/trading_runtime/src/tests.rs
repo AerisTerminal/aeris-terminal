@@ -64,7 +64,7 @@ pub(crate) fn config(directory: &TestDirectory) -> TradingServiceConfig {
             maximum_orders: 4_096,
             maximum_fills: 8,
             maximum_order_events: 16,
-            maximum_user_records_per_kind: 4,
+            user_record_limit_per_kind: 4,
         },
         clock: Arc::new(crate::clock::SystemClock::default()),
         execution: ExecutionPolicy::default(),
@@ -134,9 +134,7 @@ fn simulated_currency_mismatch_is_typed_before_an_order_fact() {
         aeris_trading::RejectReason::CurrencyMismatch.to_string()
     );
     assert_eq!(service.snapshot().expect("unchanged"), before);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -199,32 +197,19 @@ fn unknown_grid_order_is_accepted_with_a_persisted_warning() {
                 .is_some_and(|detail| detail.contains("price grid is unverified"))
         );
     }
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = TradingService::start(config(&directory)).expect("restart");
     assert_eq!(
         restarted.snapshot().expect("restored").order_events,
         snapshot.order_events
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
 fn owner_serializes_eight_submitters_and_recovers_exact_order_revisions() {
     let directory = TestDirectory::new("owner-concurrency");
-    let (service, _clock) = routed_fixture(
-        &directory,
-        &instrument(),
-        market_feed::route(),
-        10_000,
-        10_025,
-    );
-    service
-        .register_instrument(instrument())
-        .expect("instrument");
+    let (service, _clock) = registered_with_quote(&directory);
     let baseline = service.status().expect("baseline").revision;
     let workers = (0..8)
         .map(|worker| {
@@ -279,16 +264,12 @@ fn owner_serializes_eight_submitters_and_recovers_exact_order_revisions() {
             .len(),
         1_000
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = TradingService::start(config(&directory)).expect("restart");
     let recovered = restarted.snapshot().expect("recovered");
     assert_eq!(recovered.revision, snapshot.revision);
     assert_eq!(recovered.orders, snapshot.orders);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -309,9 +290,7 @@ fn idle_manual_clock_owner_does_not_run_timer_before_deadline() {
         service.status().expect("status");
     }
     assert_eq!(diagnostics().1, timer_calls);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -333,6 +312,56 @@ fn production_shutdown_deadline_expires_while_owner_is_blocked() {
     service.join_expired_shutdown_for_test();
 }
 
+fn resting_buy(id: &str, sequence: u64, submitted: i64) -> PlaceOrder {
+    let mut order = market_order(id, OrderSide::Buy, sequence, submitted);
+    order.order_type = OrderType::Limit;
+    order.time_in_force = TimeInForce::GoodTillCancelled;
+    order.limit_price = Some(FixedPoint::try_new(9_000, 2).expect("limit"));
+    order
+}
+
+fn assert_cancel_after_clock_rollback(service: &TradingService) {
+    let second = resting_buy("clock-limit-2", 2, 1_002_000_000_000);
+    service
+        .place_order_caller_priced(second)
+        .expect("second accepted");
+    let cancelled = service
+        .cancel_order(ClientOrderId::try_new("clock-limit-2").expect("id"))
+        .expect("second cancel");
+    assert_eq!(cancelled.revision, 2);
+    assert_eq!(cancelled.updated_unix_nanos, 1_090_000_000_000);
+    assert_eq!(cancelled.terminal_unix_nanos, Some(1_090_000_000_000));
+    let last = service.snapshot().expect("snapshot");
+    let event = last
+        .order_events
+        .iter()
+        .rev()
+        .find(|e| e.kind == OrderEventKind::Cancelled)
+        .expect("second cancel event");
+    assert!(event.event_unix_nanos >= 1_090_000_000_000);
+}
+
+fn modify_after_clock_rollback(service: &TradingService) -> Order {
+    let third = resting_buy("clock-modify", 1, 1_002_000_000_000);
+    let accepted = service
+        .place_order_caller_priced(third)
+        .expect("third accepted");
+    let modified = service
+        .modify_order_caller_priced(ModifyOrder {
+            client_order_id: accepted.client_order_id,
+            time_in_force: TimeInForce::GoodTillCancelled,
+            limit_price: Some(FixedPoint::try_new(8_975, 2).expect("new limit")),
+            stop_price: None,
+            modified_unix_nanos: 1_002_000_000_000,
+            provenance: provenance(3, 1_002_000_000_000),
+        })
+        .expect("modify");
+    assert_eq!(modified.revision, 2);
+    assert_eq!(modified.updated_unix_nanos, 1_090_000_000_000);
+    assert_eq!(modified.eligible_after_unix_nanos, 1_090_000_000_000);
+    modified
+}
+
 #[test]
 fn cancellation_uses_command_time_even_when_wall_clock_moves_backwards() {
     let directory = TestDirectory::new("cancel-command-time");
@@ -347,10 +376,7 @@ fn cancellation_uses_command_time_even_when_wall_clock_moves_backwards() {
     service
         .register_instrument(instrument())
         .expect("instrument");
-    let mut order = market_order("clock-limit", OrderSide::Buy, 1, 1_000_000_000_000);
-    order.order_type = OrderType::Limit;
-    order.time_in_force = TimeInForce::GoodTillCancelled;
-    order.limit_price = Some(FixedPoint::try_new(9_000, 2).expect("limit"));
+    let order = resting_buy("clock-limit", 1, 1_000_000_000_000);
     let accepted = service.place_order_caller_priced(order).expect("accepted");
     assert_eq!(accepted.accepted_unix_nanos, 1_000_000_000_000);
     assert_eq!(accepted.updated_unix_nanos, 1_000_000_000_000);
@@ -377,50 +403,9 @@ fn cancellation_uses_command_time_even_when_wall_clock_moves_backwards() {
     // Command time stays clamped at 1_090s, so admission needs a quote received by then.
     push_live_quote(&feed, &instrument(), 90_000, 10_000, 10_025, 2);
     service.status().expect("fresh quote drains");
-    let mut second = market_order("clock-limit-2", OrderSide::Buy, 2, 1_002_000_000_000);
-    second.order_type = OrderType::Limit;
-    second.time_in_force = TimeInForce::GoodTillCancelled;
-    second.limit_price = Some(FixedPoint::try_new(9_000, 2).expect("limit"));
-    service
-        .place_order_caller_priced(second)
-        .expect("second accepted");
-    let cancelled = service
-        .cancel_order(ClientOrderId::try_new("clock-limit-2").expect("id"))
-        .expect("second cancel");
-    assert_eq!(cancelled.revision, 2);
-    assert_eq!(cancelled.updated_unix_nanos, 1_090_000_000_000);
-    assert_eq!(cancelled.terminal_unix_nanos, Some(1_090_000_000_000));
-    let last = service.snapshot().expect("snapshot");
-    let event = last
-        .order_events
-        .iter()
-        .rev()
-        .find(|e| e.kind == OrderEventKind::Cancelled)
-        .expect("second cancel event");
-    assert!(event.event_unix_nanos >= 1_090_000_000_000);
-    let mut third = market_order("clock-modify", OrderSide::Buy, 1, 1_002_000_000_000);
-    third.order_type = OrderType::Limit;
-    third.time_in_force = TimeInForce::GoodTillCancelled;
-    third.limit_price = Some(FixedPoint::try_new(9_000, 2).expect("limit"));
-    let accepted = service
-        .place_order_caller_priced(third)
-        .expect("third accepted");
-    let modified = service
-        .modify_order_caller_priced(ModifyOrder {
-            client_order_id: accepted.client_order_id.clone(),
-            time_in_force: TimeInForce::GoodTillCancelled,
-            limit_price: Some(FixedPoint::try_new(8_975, 2).expect("new limit")),
-            stop_price: None,
-            modified_unix_nanos: 1_002_000_000_000,
-            provenance: provenance(3, 1_002_000_000_000),
-        })
-        .expect("modify");
-    assert_eq!(modified.revision, 2);
-    assert_eq!(modified.updated_unix_nanos, 1_090_000_000_000);
-    assert_eq!(modified.eligible_after_unix_nanos, 1_090_000_000_000);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    assert_cancel_after_clock_rollback(&service);
+    let modified = modify_after_clock_rollback(&service);
+    service.shutdown_for_test("shutdown");
     let restarted = TradingService::start(config(&directory)).expect("restart");
     let orders = restarted.snapshot().expect("restored").orders;
     assert!(orders.contains(&modified));
@@ -430,30 +415,15 @@ fn cancellation_uses_command_time_even_when_wall_clock_moves_backwards() {
             .filter(|order| order.status == OrderStatus::Cancelled)
             .all(|order| order.terminal_unix_nanos == Some(1_090_000_000_000))
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
 fn stale_modify_and_cancel_return_current_order_without_committing_facts() {
     let directory = TestDirectory::new("stale-order-revision");
-    let (service, _clock) = routed_fixture(
-        &directory,
-        &instrument(),
-        market_feed::route(),
-        10_000,
-        10_025,
-    );
-    service
-        .register_instrument(instrument())
-        .expect("instrument");
-    let mut request = market_order("stale-order", OrderSide::Buy, 1, 1_000);
-    request.order_type = OrderType::Limit;
-    request.time_in_force = TimeInForce::GoodTillCancelled;
-    request.limit_price = Some(FixedPoint::try_new(9_000, 2).expect("price"));
+    let (service, _clock) = registered_with_quote(&directory);
     let accepted = service
-        .place_order_caller_priced(request)
+        .place_order_caller_priced(resting_buy("stale-order", 1, 1_000))
         .expect("accepted");
     let modify = ModifyOrder {
         client_order_id: accepted.client_order_id.clone(),
@@ -499,9 +469,7 @@ fn stale_modify_and_cancel_return_current_order_without_committing_facts() {
         modified.updated_unix_nanos
     );
     assert!(modified.eligible_after_unix_nanos >= accepted.eligible_after_unix_nanos);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = start_service(&directory);
     let before = restarted.snapshot().expect("restored");
     assert_eq!(
@@ -512,28 +480,17 @@ fn stale_modify_and_cancel_return_current_order_without_committing_facts() {
             })
             .expect_err("stale after restart"),
         OrderCommandError::StaleRevision {
-            current: Box::new(modified.clone())
+            current: Box::new(modified)
         }
     );
     assert_eq!(restarted.snapshot().expect("still unchanged"), before);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
 fn off_grid_or_unsupported_amendments_are_rejected_without_committing_facts() {
     let directory = TestDirectory::new("off-grid-amend");
-    let (service, _clock) = routed_fixture(
-        &directory,
-        &instrument(),
-        market_feed::route(),
-        10_000,
-        10_025,
-    );
-    service
-        .register_instrument(instrument())
-        .expect("instrument");
+    let (service, _clock) = registered_with_quote(&directory);
     let mut request = market_order("off-grid-amend", OrderSide::Buy, 1, 1_000);
     request.order_type = OrderType::Limit;
     request.time_in_force = TimeInForce::GoodTillCancelled;
@@ -544,7 +501,7 @@ fn off_grid_or_unsupported_amendments_are_rejected_without_committing_facts() {
     let before = service.snapshot().expect("before");
     // 90.13 is not a multiple of the fixture's 0.25 tick.
     let off_grid = ModifyOrder {
-        client_order_id: accepted.client_order_id.clone(),
+        client_order_id: accepted.client_order_id,
         time_in_force: TimeInForce::GoodTillCancelled,
         limit_price: Some(FixedPoint::try_new(9_013, 2).expect("price")),
         stop_price: None,
@@ -581,9 +538,7 @@ fn off_grid_or_unsupported_amendments_are_rejected_without_committing_facts() {
         aeris_trading::RejectReason::TifNotSupported.to_string()
     );
     assert_eq!(service.snapshot().expect("unchanged"), before);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -641,24 +596,13 @@ fn stale_revision_after_fill_returns_the_terminal_order_without_a_new_fact() {
         }
     );
     assert_eq!(service.snapshot().expect("unchanged"), before);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
 fn client_id_resubmission_is_idempotent_only_for_matching_instructions_after_restart() {
     let directory = TestDirectory::new("client-id-reuse");
-    let (service, _clock) = routed_fixture(
-        &directory,
-        &instrument(),
-        market_feed::route(),
-        10_000,
-        10_025,
-    );
-    service
-        .register_instrument(instrument())
-        .expect("instrument");
+    let (service, _clock) = registered_with_quote(&directory);
     let mut request = market_order("reused-id", OrderSide::Buy, 1, 1_000_000_000_000);
     request.order_type = OrderType::Limit;
     request.time_in_force = TimeInForce::GoodTillCancelled;
@@ -677,9 +621,7 @@ fn client_id_resubmission_is_idempotent_only_for_matching_instructions_after_res
     );
     assert_eq!(service.snapshot().expect("idempotent facts"), baseline);
 
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = TradingService::start(config(&directory)).expect("restart");
     assert_eq!(
         restarted
@@ -723,9 +665,7 @@ fn client_id_resubmission_is_idempotent_only_for_matching_instructions_after_res
             .expect("terminal retry"),
         cancelled
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 pub(crate) fn instrument() -> TradingInstrument {
@@ -795,6 +735,19 @@ fn high_precision_crypto_instrument() -> TradingInstrument {
     }
 }
 
+fn crypto_route(crypto: &TradingInstrument) -> aeris_trading::market::MarketRoute {
+    aeris_trading::market::MarketRoute {
+        provider_id: "fixture".into(),
+        instrument_id: crypto.instrument_id.clone(),
+        provider_symbol: "BTC".into(),
+        display_symbol: "BTC".into(),
+        venue_id: "HYPERLIQUID".into(),
+        entitlement_id: None,
+        price_scale: 8,
+        quantity_scale: 8,
+    }
+}
+
 #[test]
 fn significant_figure_market_quotes_do_not_require_a_fixed_tick() {
     let directory = TestDirectory::new("significant-figure-quote");
@@ -805,16 +758,7 @@ fn significant_figure_market_quotes_do_not_require_a_fixed_tick() {
         max_decimals: 6,
     };
     let (service, _clock, feed) = live_feed_service(&directory);
-    let route = aeris_trading::market::MarketRoute {
-        provider_id: "fixture".into(),
-        instrument_id: crypto.instrument_id.clone(),
-        provider_symbol: "BTC".into(),
-        display_symbol: "BTC".into(),
-        venue_id: "HYPERLIQUID".into(),
-        entitlement_id: None,
-        price_scale: 8,
-        quantity_scale: 8,
-    };
+    let route = crypto_route(&crypto);
     service
         .register_instrument(crypto.clone())
         .expect("terms register");
@@ -849,8 +793,7 @@ fn significant_figure_market_quotes_do_not_require_a_fixed_tick() {
             &feed,
             &crypto,
             1,
-            8_209_000_000_000,
-            8_210_000_000_000,
+            (8_209_000_000_000, 8_210_000_000_000),
             1_000_000_000_000,
         ),
         []
@@ -867,9 +810,7 @@ fn significant_figure_market_quotes_do_not_require_a_fixed_tick() {
         .len(),
         1
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -935,19 +876,46 @@ pub(crate) fn observation(
     }
 }
 
+type FeedFixture = (
+    TradingService,
+    Arc<crate::clock::ManualClock>,
+    Arc<crate::core::market::feed::MarketFeedInbox>,
+);
+
+#[track_caller]
+fn registered_with_quote(
+    directory: &TestDirectory,
+) -> (TradingService, Arc<crate::clock::ManualClock>) {
+    let (service, clock) = routed_fixture(
+        directory,
+        &instrument(),
+        market_feed::route(),
+        10_000,
+        10_025,
+    );
+    service
+        .register_instrument(instrument())
+        .expect("instrument");
+    (service, clock)
+}
+
+#[track_caller]
+fn registered_awaiting_quote(directory: &TestDirectory) -> FeedFixture {
+    let fixture = awaiting_quote_fixture(directory, &instrument(), market_feed::route());
+    fixture
+        .0
+        .register_instrument(instrument())
+        .expect("instrument registers");
+    fixture
+}
+
 /// Starts a service on a fixed clock and returns its market-feed inbox; emergency commands
 /// price from the owner's verified quote book, so tests that flatten or reverse must deliver
 /// quotes through the real feed path instead of the direct-observation shortcut.
-pub(crate) fn live_feed_service(
-    directory: &TestDirectory,
-) -> (
-    TradingService,
-    std::sync::Arc<crate::clock::ManualClock>,
-    std::sync::Arc<crate::core::market::feed::MarketFeedInbox>,
-) {
+pub(crate) fn live_feed_service(directory: &TestDirectory) -> FeedFixture {
     let clock = std::sync::Arc::new(crate::clock::ManualClock::new(1_000_000_000_000));
     let mut configuration = config(directory);
-    configuration.clock = clock.clone();
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(&clock);
     let service = start_service_with_config(configuration);
     let feed = service
         .attach_market_feed(std::sync::Arc::new(market_feed::RecordedInterest::default()))
@@ -1056,7 +1024,7 @@ fn winning_round_trips(
             let now = clock.wall_unix_nanos();
             *sequence += 1;
             let label = format!("{label_prefix}-{sequence}");
-            deliver_quote_at(service, feed, &instrument(), *sequence, bid, ask, now);
+            deliver_quote_at(service, feed, &instrument(), *sequence, (bid, ask), now);
             service
                 .place_order_caller_priced(market_order(&label, side, *sequence, now))
                 .expect("round-trip order accepted");
@@ -1078,8 +1046,7 @@ pub(crate) fn push_live_quote(
         feed,
         instrument,
         sequence,
-        bid,
-        ask,
+        (bid, ask),
         price_scale,
         1_000_000_000_000 + i64::try_from(sequence).expect("sequence") * 1_000_000,
     );
@@ -1090,8 +1057,7 @@ pub(crate) fn push_live_quote_at(
     feed: &crate::core::market::feed::MarketFeedInbox,
     instrument: &TradingInstrument,
     sequence: u64,
-    bid: i64,
-    ask: i64,
+    (bid, ask): (i64, i64),
     price_scale: u8,
     received_unix_nanos: i64,
 ) {
@@ -1150,11 +1116,7 @@ pub(crate) fn awaiting_quote_fixture(
     directory: &TestDirectory,
     instrument: &TradingInstrument,
     route: aeris_trading::market::MarketRoute,
-) -> (
-    TradingService,
-    Arc<crate::clock::ManualClock>,
-    Arc<crate::core::market::feed::MarketFeedInbox>,
-) {
+) -> FeedFixture {
     let (service, clock, feed) = live_feed_service(directory);
     bootstrap_live_feed(&feed, instrument, route);
     service
@@ -1175,7 +1137,7 @@ pub(crate) fn reopen_awaiting_quote(
     Arc<crate::core::market::feed::MarketFeedInbox>,
 ) {
     let mut configuration = config(directory);
-    configuration.clock = clock.clone();
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(clock);
     let service = start_service_with_config(configuration);
     let feed = service
         .attach_market_feed(Arc::new(market_feed::RecordedInterest::default()))
@@ -1200,8 +1162,7 @@ pub(crate) fn deliver_quote(
         feed,
         instrument,
         sequence,
-        bid,
-        ask,
+        (bid, ask),
         1_000_000_000_000 + i64::try_from(sequence).expect("sequence") * 1_000_000,
     )
 }
@@ -1212,8 +1173,7 @@ pub(crate) fn deliver_quote_at(
     feed: &crate::core::market::feed::MarketFeedInbox,
     instrument: &TradingInstrument,
     sequence: u64,
-    bid: i64,
-    ask: i64,
+    (bid, ask): (i64, i64),
     received_unix_nanos: i64,
 ) -> Vec<Fill> {
     let before = service.snapshot().expect("snapshot before quote").fills;
@@ -1221,8 +1181,7 @@ pub(crate) fn deliver_quote_at(
         feed,
         instrument,
         sequence,
-        bid,
-        ask,
+        (bid, ask),
         instrument.price_scale,
         received_unix_nanos,
     );
@@ -1272,7 +1231,7 @@ fn whole_unit_contract_rejects_fractional_orders_at_market_data_scale() {
     assert_eq!(
         service
             .place_order_caller_priced(order.clone())
-            .unwrap_err(),
+            .expect_err("place order caller priced must fail"),
         "order quantity must use whole provider units"
     );
     order.client_order_id = ClientOrderId::try_new("whole-contract").expect("client id");
@@ -1280,14 +1239,14 @@ fn whole_unit_contract_rejects_fractional_orders_at_market_data_scale() {
     service
         .place_order_caller_priced(order)
         .expect("whole contract accepted");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let reopened = start_service(&directory);
     let mut fractional = market_order("fractional-after-restart", OrderSide::Buy, 2, 2_000);
     fractional.quantity = FixedPoint::try_new(50_000_000, 8).expect("half contract");
     assert_eq!(
-        reopened.place_order_caller_priced(fractional).unwrap_err(),
+        reopened
+            .place_order_caller_priced(fractional)
+            .expect_err("place order caller priced must fail"),
         "order quantity must use whole provider units"
     );
 }
@@ -1309,7 +1268,7 @@ fn refreshed_contract_terms_keep_one_instrument_and_an_open_position() {
         "entry fills"
     );
 
-    let mut refreshed = first.clone();
+    let mut refreshed = first;
     refreshed.contract.provenance.session_generation = 2;
     service
         .register_instrument(refreshed.clone())
@@ -1333,23 +1292,16 @@ fn practice_order_rejects_contract_with_another_currency() {
     assert_eq!(
         service
             .place_order_caller_priced(market_order("eur-against-usd", OrderSide::Buy, 1, 1_000))
-            .unwrap_err(),
+            .expect_err("place order caller priced must fail"),
         "Practice contract currency differs from the account currency"
     );
 }
 
-#[test]
-fn future_and_equity_practice_round_trips_use_their_point_values() {
-    let directory = TestDirectory::new("contract-pnl");
-    let future = instrument();
-    let (service, _clock, feed) = awaiting_quote_fixture(&directory, &future, market_feed::route());
-    assert_eq!(
-        tick_value(&future, 2).expect("ES tick value"),
-        FixedPoint::try_new(1_250, 2).expect("$12.50")
-    );
-    service
-        .register_instrument(future.clone())
-        .expect("ES registers");
+fn register_equity(
+    service: &TradingService,
+    feed: &crate::MarketFeedInbox,
+    future: &TradingInstrument,
+) -> TradingInstrument {
     let mut equity = future.clone();
     equity.instrument_id = InstrumentId::try_new("fixture:Equity:AAPL").expect("equity id");
     equity.contract.point_value = Some(InstrumentDecimal::try_new(1, 0).expect("one per share"));
@@ -1366,8 +1318,24 @@ fn future_and_equity_practice_round_trips_use_their_point_values() {
     service
         .set_ticket_interest(vec![market_feed::route(), equity_route.clone()])
         .expect("ticket interest");
-    bootstrap_live_feed(&feed, &equity, equity_route);
+    bootstrap_live_feed(feed, &equity, equity_route);
     service.status().expect("AAPL feed drains");
+    equity
+}
+
+#[test]
+fn future_and_equity_practice_round_trips_use_their_point_values() {
+    let directory = TestDirectory::new("contract-pnl");
+    let future = instrument();
+    let (service, _clock, feed) = awaiting_quote_fixture(&directory, &future, market_feed::route());
+    assert_eq!(
+        tick_value(&future, 2).expect("ES tick value"),
+        FixedPoint::try_new(1_250, 2).expect("$12.50")
+    );
+    service
+        .register_instrument(future.clone())
+        .expect("ES registers");
+    let equity = register_equity(&service, &feed, &future);
 
     let es_buy = market_order("es-buy", OrderSide::Buy, 1, 1_000);
     service.place_order_caller_priced(es_buy).expect("ES buy");
@@ -1434,45 +1402,18 @@ fn practice_accounts_are_user_created_with_durable_opening_equity() {
     let pnl = &service.snapshot().expect("snapshot").account_pnl[0];
     assert_eq!(pnl.balance, created.starting_equity);
     assert_eq!(pnl.equity, created.starting_equity);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let reopened = TradingService::start(config(&directory)).expect("service reopens");
     assert_eq!(
         reopened.snapshot().expect("restored snapshot").accounts[0],
         created
     );
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    reopened.shutdown_for_test("service stops");
 }
 
-#[test]
-fn high_precision_crypto_pnl_updates_live_and_closes_without_overflow() {
-    let directory = TestDirectory::new("crypto-pnl");
-    let (service, _clock, feed) = live_feed_service(&directory);
-    let instrument = high_precision_crypto_instrument();
-    service
-        .register_instrument(instrument.clone())
-        .expect("crypto instrument registers");
-    bootstrap_live_feed(
-        &feed,
-        &instrument,
-        aeris_trading::market::MarketRoute {
-            provider_id: "fixture".into(),
-            instrument_id: instrument.instrument_id.clone(),
-            provider_symbol: "BTC".into(),
-            display_symbol: "BTC".into(),
-            venue_id: "HYPERLIQUID".into(),
-            entitlement_id: None,
-            price_scale: 8,
-            quantity_scale: 8,
-        },
-    );
-    service.status().expect("feed drains");
-    let account_id = TradingAccountId::try_new("aeris-sim-1").expect("account");
-    let order = PlaceOrder {
+fn crypto_entry(instrument: &TradingInstrument, account_id: &TradingAccountId) -> PlaceOrder {
+    PlaceOrder {
         client_order_id: ClientOrderId::try_new("btc-entry").expect("client id"),
         account_id: account_id.clone(),
         instrument_id: instrument.instrument_id.clone(),
@@ -1490,9 +1431,23 @@ fn high_precision_crypto_pnl_updates_live_and_closes_without_overflow() {
             source_sequence: 1,
             observed_unix_nanos: 1_000,
         },
-    };
+    }
+}
+
+#[test]
+fn high_precision_crypto_pnl_updates_live_and_closes_without_overflow() {
+    let directory = TestDirectory::new("crypto-pnl");
+    let (service, _clock, feed) = live_feed_service(&directory);
+    let instrument = high_precision_crypto_instrument();
     service
-        .place_order_caller_priced(order.clone())
+        .register_instrument(instrument.clone())
+        .expect("crypto instrument registers");
+    bootstrap_live_feed(&feed, &instrument, crypto_route(&instrument));
+    service.status().expect("feed drains");
+    let account_id = TradingAccountId::try_new("aeris-sim-1").expect("account");
+    let order = crypto_entry(&instrument, &account_id);
+    service
+        .place_order_caller_priced(order)
         .expect("entry accepted");
 
     push_live_quote(
@@ -1567,11 +1522,7 @@ fn scale_in_realized_pnl_uses_the_exact_cost_basis_across_a_restart() {
     // exactly 0.04 points — 2.00 USD at the fixture's 50 USD point value — where the
     // rounded display average of 100.02 would have realized only 1.50 USD.
     let directory = TestDirectory::new("exact-cost-basis");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
 
     let first = market_order("basis-first", OrderSide::Buy, 1, 1_000);
     service
@@ -1601,9 +1552,7 @@ fn scale_in_realized_pnl_uses_the_exact_cost_basis_across_a_restart() {
         open.average_entry_price,
         Some(FixedPoint::try_new(10_002, 2).expect("display average"))
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let (service, feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
@@ -1635,11 +1584,7 @@ fn fee_schedule_charges_maker_and_taker_fills_per_the_model() {
     // fill pays maker basis points, each evaluated exactly and rounded once at the account
     // currency scale.
     let directory = TestDirectory::new("fee-maker-taker");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
     let mut schedule = aeris_trading::FeeSchedule::default();
     schedule.by_class.insert(
@@ -1755,17 +1700,11 @@ fn assert_checkpoint_rows(
     );
 }
 
-#[test]
-fn retention_writes_checkpoints_and_recovers_the_exact_projection() {
-    // VAL-TRD-059: the retention run folds pruned fills and their ledger entries into
-    // checkpoints in one transaction; after a restart every position equals its checkpoint
-    // plus the retained suffix and the balance is unchanged.
-    use crate::clock::Clock;
-    let directory = TestDirectory::new("retention-checkpoint");
+fn retention_fixture(directory: &TestDirectory, maximum_fills: usize) -> FeedFixture {
     let clock = Arc::new(crate::clock::ManualClock::new(1_000_000_000_000));
-    let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
-    configuration.retention.maximum_fills = 4;
+    let mut configuration = config(directory);
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(&clock);
+    configuration.retention.maximum_fills = maximum_fills;
     let service = start_service_with_config(configuration);
     let feed = service
         .attach_market_feed(Arc::new(market_feed::RecordedInterest::default()))
@@ -1777,6 +1716,60 @@ fn retention_writes_checkpoints_and_recovers_the_exact_projection() {
     service
         .register_instrument(instrument())
         .expect("instrument registers");
+    (service, clock, feed)
+}
+fn seed_checkpoint_positions(
+    service: &TradingService,
+    feed: &crate::MarketFeedInbox,
+    clock: &crate::clock::ManualClock,
+) {
+    use crate::clock::Clock;
+    // Every round trip wins (+25.00 gross before fees), so no discipline lock engages.
+    let mut sequence = 1_u64;
+    for _ in 0..6 {
+        for (side, bid, ask) in [
+            (OrderSide::Buy, 9_999, 10_000),
+            (OrderSide::Sell, 10_050, 10_051),
+        ] {
+            clock.advance(Duration::from_secs(10));
+            let now = clock.wall_unix_nanos();
+            sequence += 1;
+            let label = format!("rt-{sequence}");
+            // The quote is delivered before the placement, so the market order fills at its
+            // touch.
+            deliver_quote_at(service, feed, &instrument(), sequence, (bid, ask), now);
+            service
+                .place_order_caller_priced(market_order(&label, side, sequence, now))
+                .expect("round-trip order accepted");
+        }
+    }
+    // One open long 2 stays behind the round trips.
+    clock.advance(Duration::from_secs(10));
+    let now = clock.wall_unix_nanos();
+    sequence += 1;
+    let mut open_buy = market_order("open-buy", OrderSide::Buy, sequence, now);
+    open_buy.time_in_force = TimeInForce::GoodTillCancelled;
+    open_buy.quantity = FixedPoint::try_new(2, 0).expect("quantity");
+    deliver_quote_at(
+        service,
+        feed,
+        &instrument(),
+        sequence,
+        (10_000, 10_001),
+        now,
+    );
+    service
+        .place_order_caller_priced(open_buy)
+        .expect("open buy accepted");
+}
+
+#[test]
+fn retention_writes_checkpoints_and_recovers_the_exact_projection() {
+    // VAL-TRD-059: the retention run folds pruned fills and their ledger entries into
+    // checkpoints in one transaction; after a restart every position equals its checkpoint
+    // plus the retained suffix and the balance is unchanged.
+    let directory = TestDirectory::new("retention-checkpoint");
+    let (service, clock, feed) = retention_fixture(&directory, 4);
     let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
     let mut schedule = aeris_trading::FeeSchedule::default();
     schedule.by_class.insert(
@@ -1794,44 +1787,7 @@ fn retention_writes_checkpoints_and_recovers_the_exact_projection() {
         .set_ticket_interest(vec![market_feed::route()])
         .expect("ticket interest");
 
-    // Every round trip wins (+25.00 gross before fees), so no discipline lock engages.
-    let mut sequence = 1_u64;
-    for _ in 0..6 {
-        for (side, bid, ask) in [
-            (OrderSide::Buy, 9_999, 10_000),
-            (OrderSide::Sell, 10_050, 10_051),
-        ] {
-            clock.advance(Duration::from_secs(10));
-            let now = clock.wall_unix_nanos();
-            sequence += 1;
-            let label = format!("rt-{sequence}");
-            // The quote is delivered before the placement, so the market order fills at its
-            // touch.
-            deliver_quote_at(&service, &feed, &instrument(), sequence, bid, ask, now);
-            service
-                .place_order_caller_priced(market_order(&label, side, sequence, now))
-                .expect("round-trip order accepted");
-        }
-    }
-    // One open long 2 stays behind the round trips.
-    clock.advance(Duration::from_secs(10));
-    let now = clock.wall_unix_nanos();
-    sequence += 1;
-    let mut open_buy = market_order("open-buy", OrderSide::Buy, sequence, now);
-    open_buy.time_in_force = TimeInForce::GoodTillCancelled;
-    open_buy.quantity = FixedPoint::try_new(2, 0).expect("quantity");
-    deliver_quote_at(
-        &service,
-        &feed,
-        &instrument(),
-        sequence,
-        10_000,
-        10_001,
-        now,
-    );
-    service
-        .place_order_caller_priced(open_buy)
-        .expect("open buy accepted");
+    seed_checkpoint_positions(&service, &feed, &clock);
 
     let before = service.snapshot().expect("pre-retention snapshot");
     // Owner memory mirrors the retention window; the durable store holds all 13 fills.
@@ -1862,16 +1818,12 @@ fn retention_writes_checkpoints_and_recovers_the_exact_projection() {
         before.account_pnl[0].balance.expect("balance").units(),
     );
 
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = start_service(&directory);
     let recovered = restarted.snapshot().expect("recovered snapshot");
     assert_eq!(recovered.positions, before.positions);
     assert_eq!(recovered.account_pnl, before.account_pnl);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 fn assert_failed_retention_is_atomic(
@@ -1907,45 +1859,18 @@ fn assert_failed_retention_is_atomic(
         .expect("remove failure");
 }
 
-#[test]
-fn retention_never_prunes_fills_pinned_by_a_live_group() {
-    // VAL-TRD-059: rows referenced by an active group are never deleted, even when they fall
-    // outside the retention window.
-    use crate::clock::Clock;
-    let directory = TestDirectory::new("retention-group-pin");
-    let clock = Arc::new(crate::clock::ManualClock::new(1_000_000_000_000));
-    let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
-    configuration.retention.maximum_fills = 1;
-    let service = start_service_with_config(configuration);
-    let feed = service
-        .attach_market_feed(Arc::new(market_feed::RecordedInterest::default()))
-        .expect("feed");
-    bootstrap_live_feed(&feed, &instrument(), market_feed::route());
-    service
-        .status()
-        .expect("owner drains verified fixture feed");
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    // An open ticket keeps the quote subscribed across the flat periods, so the owner's
-    // observation revisions stay monotone while the round trips trade.
-    service
-        .set_ticket_interest(vec![market_feed::route()])
-        .expect("ticket interest");
-
-    // Winning round trips keep discipline locks out of the way.
-    let mut sequence = 1_u64;
-    winning_round_trips(&service, &feed, &clock, &mut sequence, 3, "pin-rt");
-    clock.advance(Duration::from_secs(10));
-    let now = clock.wall_unix_nanos();
-    sequence += 1;
+fn activate_pinned_entry(
+    service: &TradingService,
+    feed: &crate::MarketFeedInbox,
+    sequence: u64,
+    now: i64,
+) -> TradingSnapshot {
     let mut entry = market_order("pinned-entry", OrderSide::Buy, sequence, now);
     entry.quantity = FixedPoint::try_new(2, 0).expect("quantity");
     entry.time_in_force = TimeInForce::GoodTillCancelled;
     // A provider resume drops the retained quote, so the entry waits for a quote received
     // after its acceptance instead of filling at the placement.
-    resume_live_without_quote(&feed, &instrument());
+    resume_live_without_quote(feed, &instrument());
     service.status().expect("owner drains the provider resume");
     let awaiting = service
         .place_inline_bracket_caller_priced(PlaceInlineBracket {
@@ -1960,12 +1885,11 @@ fn retention_never_prunes_fills_pinned_by_a_live_group() {
     // A quote is eligible only after the entry's acceptance time.
     assert_eq!(
         deliver_quote_at(
-            &service,
-            &feed,
+            service,
+            feed,
             &instrument(),
             sequence,
-            9_975,
-            10_000,
+            (9_975, 10_000),
             now + 1_000_000,
         )
         .len(),
@@ -1974,6 +1898,29 @@ fn retention_never_prunes_fills_pinned_by_a_live_group() {
     );
     let active = service.snapshot().expect("active snapshot");
     assert_eq!(active.managed_brackets[0].status, BracketViewStatus::Active);
+    active
+}
+
+#[test]
+fn retention_never_prunes_fills_pinned_by_a_live_group() {
+    // VAL-TRD-059: rows referenced by an active group are never deleted, even when they fall
+    // outside the retention window.
+    use crate::clock::Clock;
+    let directory = TestDirectory::new("retention-group-pin");
+    let (service, clock, feed) = retention_fixture(&directory, 1);
+    // An open ticket keeps the quote subscribed across the flat periods, so the owner's
+    // observation revisions stay monotone while the round trips trade.
+    service
+        .set_ticket_interest(vec![market_feed::route()])
+        .expect("ticket interest");
+
+    // Winning round trips keep discipline locks out of the way.
+    let mut sequence = 1_u64;
+    winning_round_trips(&service, &feed, &clock, &mut sequence, 3, "pin-rt");
+    clock.advance(Duration::from_secs(10));
+    let now = clock.wall_unix_nanos();
+    sequence += 1;
+    let active = activate_pinned_entry(&service, &feed, sequence, now);
     let entry_order = active
         .orders
         .iter()
@@ -2011,9 +1958,7 @@ fn retention_never_prunes_fills_pinned_by_a_live_group() {
         .expect("position checkpoint row");
     assert_eq!(checkpointed_fills, 6, "the prunable prefix folded exactly");
 
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = start_service(&directory);
     let recovered = restarted.snapshot().expect("recovered snapshot");
     assert_eq!(recovered.positions, active.positions);
@@ -2031,7 +1976,7 @@ fn retention_keeps_fills_and_events_referenced_by_an_open_order() {
     let directory = TestDirectory::new("retention-open-order-pin");
     let clock = Arc::new(crate::clock::ManualClock::new(1_000_000_000_000));
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(&clock);
     configuration.retention.maximum_fills = 1;
     configuration.retention.maximum_order_events = 1;
     let service = start_service_with_config(configuration);
@@ -2092,15 +2037,17 @@ fn retention_keeps_fills_and_events_referenced_by_an_open_order() {
             "{table} rows referenced by the open order survive"
         );
     }
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 fn equity_watch_profile() -> RiskProfile {
+    test_risk_profile("equity-watch")
+}
+
+fn test_risk_profile(id: &str) -> RiskProfile {
     RiskProfile {
         account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-        profile_id: "equity-watch".to_string(),
+        profile_id: id.to_string(),
         version: 1,
         session_start_unix_nanos: 1,
         session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("baseline"),
@@ -2117,32 +2064,13 @@ fn equity_watch_profile() -> RiskProfile {
     }
 }
 
-#[test]
-fn equity_samples_follow_fills_timer_changes_sessions_and_restart() {
-    // VAL-TRD-059: every fill writes one equity sample, the 60 s timer writes only when
-    // equity changed plus one sample at each risk session boundary, and the in-memory ring
-    // is rebuilt from the durable history across a restart.
+fn assert_equity_fill_sample(
+    service: &TradingService,
+    feed: &crate::MarketFeedInbox,
+    clock: &crate::clock::ManualClock,
+    initial: usize,
+) {
     use crate::clock::Clock;
-    let directory = TestDirectory::new("equity-samples");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    service
-        .register_risk_profile(equity_watch_profile())
-        .expect("profile registers");
-
-    // The first equity tick fires one interval after open and writes the initial sample.
-    clock.advance(Duration::from_secs(61));
-    service.status().expect("startup tick");
-    let initial = service
-        .snapshot()
-        .expect("initial snapshot")
-        .equity_samples
-        .len();
-    assert!(initial >= 1, "the startup tick samples the account");
-
     // One sample per fill, even when equity is unchanged.
     clock.advance(Duration::from_secs(1));
     let accepted_at = clock.wall_unix_nanos();
@@ -2152,7 +2080,7 @@ fn equity_samples_follow_fills_timer_changes_sessions_and_restart() {
     // A quote is eligible only after the order's acceptance time.
     clock.advance(Duration::from_millis(1));
     let now = clock.wall_unix_nanos();
-    let fills = deliver_quote_at(&service, &feed, &instrument(), 1, 10_000, 10_001, now);
+    let fills = deliver_quote_at(service, feed, &instrument(), 1, (10_000, 10_001), now);
     assert_eq!(fills.len(), 1, "fill");
     let after_fill = service.snapshot().expect("post-fill snapshot");
     assert_eq!(after_fill.equity_samples.len(), initial + 1);
@@ -2165,7 +2093,13 @@ fn equity_samples_follow_fills_timer_changes_sessions_and_restart() {
         now,
         "the fill sample carries the fill time"
     );
+}
 
+fn assert_equity_settles(
+    service: &TradingService,
+    clock: &crate::clock::ManualClock,
+    initial: usize,
+) -> usize {
     // The next tick settles the post-fill mark once; after that an unchanged equity stops
     // the timer from writing.
     clock.advance(Duration::from_secs(61));
@@ -2192,10 +2126,44 @@ fn equity_samples_follow_fills_timer_changes_sessions_and_restart() {
             "unchanged equity wrote a sample on tick {tick}"
         );
     }
+    settled
+}
+
+#[test]
+fn equity_samples_follow_fills_timer_changes_sessions_and_restart() {
+    // VAL-TRD-059: every fill writes one equity sample, the 60 s timer writes only when
+    // equity changed plus one sample at each risk session boundary, and the in-memory ring
+    // is rebuilt from the durable history across a restart.
+    use crate::clock::Clock;
+    let directory = TestDirectory::new("equity-samples");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
+    service
+        .register_risk_profile(equity_watch_profile())
+        .expect("profile registers");
+
+    // The first equity tick fires one interval after open and writes the initial sample.
+    clock.advance(Duration::from_secs(61));
+    service.status().expect("startup tick");
+    let initial = service
+        .snapshot()
+        .expect("initial snapshot")
+        .equity_samples
+        .len();
+    assert!(initial >= 1, "the startup tick samples the account");
+
+    assert_equity_fill_sample(&service, &feed, &clock, initial);
+    let settled = assert_equity_settles(&service, &clock, initial);
 
     // A quote move changes unrealized, so the next timer tick samples once.
     let moved_at = clock.wall_unix_nanos();
-    deliver_quote_at(&service, &feed, &instrument(), 2, 10_050, 10_051, moved_at);
+    deliver_quote_at(
+        &service,
+        &feed,
+        &instrument(),
+        2,
+        (10_050, 10_051),
+        moved_at,
+    );
     clock.advance(Duration::from_secs(61));
     service.status().expect("changed tick");
     let after_move = service.snapshot().expect("changed snapshot");
@@ -2219,21 +2187,17 @@ fn equity_samples_follow_fills_timer_changes_sessions_and_restart() {
 
     // The ring is rebuilt from the durable history; sampling resumes one interval after
     // open, so the immediate post-restart snapshot replays the samples unchanged.
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     // Reopen on the same clock so no session boundary passes across the restart.
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = clock;
     let restarted = start_service_with_config(configuration);
     let recovered = restarted
         .snapshot()
         .expect("recovered snapshot")
         .equity_samples;
     assert_eq!(recovered, before_restart);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 #[test]
 fn per_instrument_fee_override_wins_over_the_class_model_across_a_restart() {
@@ -2254,7 +2218,7 @@ fn per_instrument_fee_override_wins_over_the_class_model_across_a_restart() {
         },
     );
     schedule.by_instrument.insert(
-        instrument().instrument_id.clone(),
+        instrument().instrument_id,
         aeris_trading::FeeModel::PerContract {
             per_side: FixedPoint::try_new(250, 2).expect("override fee"),
         },
@@ -2271,7 +2235,7 @@ fn per_instrument_fee_override_wins_over_the_class_model_across_a_restart() {
         "fill"
     );
     let before = service.snapshot().expect("snapshot");
-    assert_eq!(before.fee_schedules, vec![(account.clone(), schedule)]);
+    assert_eq!(before.fee_schedules, vec![(account, schedule)]);
     let fees = before
         .ledger_entries
         .iter()
@@ -2279,9 +2243,7 @@ fn per_instrument_fee_override_wins_over_the_class_model_across_a_restart() {
         .map(|entry| entry.amount.units())
         .collect::<Vec<_>>();
     assert_eq!(fees, [-250]);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let (service, inbox) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
@@ -2307,49 +2269,58 @@ fn per_instrument_fee_override_wins_over_the_class_model_across_a_restart() {
     assert_eq!(fees, [-250, -250]);
 }
 
-#[test]
-fn per_unit_fee_clamps_to_its_minimum_and_notional_cap() {
-    // VAL-TRD-055: per-unit charges clamp to the configured minimum and the notional cap,
-    // and an unset or explicit none model charges nothing.
+fn fee_fixture_fill(price: i64, quantity: i64) -> Fill {
     let instrument = instrument();
-    let fill = |price: i64, quantity: i64| Fill {
+    Fill {
         id: aeris_trading::FillId::try_new("fill-1").expect("fill"),
         order_id: aeris_trading::OrderId::try_new("sim-order-1").expect("order"),
         account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-        instrument_id: instrument.instrument_id.clone(),
+        instrument_id: instrument.instrument_id,
         side: OrderSide::Buy,
         price: FixedPoint::try_new(price, 2).expect("price"),
         quantity: FixedPoint::try_new(quantity, 0).expect("quantity"),
         execution_unix_nanos: 1_000,
         provenance: provenance(1, 1_000),
-    };
-    let fee = |model: aeris_trading::FeeModel, fill: &Fill, liquidity: aeris_trading::Liquidity| {
-        let mut schedule = aeris_trading::FeeSchedule::default();
-        schedule
-            .by_class
-            .insert(aeris_instruments::InstrumentClass::Future, model);
-        crate::core::ledger::fee_for_fill(Some(&schedule), &instrument, fill, liquidity, 2)
-            .expect("fee")
-    };
+    }
+}
+
+fn fixture_fee(
+    model: aeris_trading::FeeModel,
+    fill: &Fill,
+    liquidity: aeris_trading::Liquidity,
+) -> FixedPoint {
+    let mut schedule = aeris_trading::FeeSchedule::default();
+    schedule
+        .by_class
+        .insert(aeris_instruments::InstrumentClass::Future, model);
+    crate::core::ledger::fee_for_fill(Some(&schedule), &instrument(), fill, liquidity, 2)
+        .expect("fee")
+}
+
+#[test]
+fn per_unit_fee_clamps_to_its_minimum_and_notional_cap() {
+    // VAL-TRD-055: per-unit charges clamp to the configured minimum and the notional cap,
+    // and an unset or explicit none model charges nothing.
+    let instrument = instrument();
     // 0.10 per unit on one unit clamps up to the 0.50 minimum.
-    let clamped = fee(
+    let clamped = fixture_fee(
         aeris_trading::FeeModel::PerUnit {
             per_unit: FixedPoint::try_new(10, 2).expect("rate"),
             minimum: Some(FixedPoint::try_new(50, 2).expect("minimum")),
             maximum_bps: None,
         },
-        &fill(10_000, 1),
+        &fee_fixture_fill(10_000, 1),
         aeris_trading::Liquidity::Taker,
     );
     assert_eq!(clamped, FixedPoint::try_new(50, 2).expect("minimum fee"));
     // 5.00 per unit on ten units clamps down to 1 bps of the 50_000.00 notional: 5.00.
-    let capped = fee(
+    let capped = fixture_fee(
         aeris_trading::FeeModel::PerUnit {
             per_unit: FixedPoint::try_new(500, 2).expect("rate"),
             minimum: None,
             maximum_bps: Some(1),
         },
-        &fill(10_000, 10),
+        &fee_fixture_fill(10_000, 10),
         aeris_trading::Liquidity::Taker,
     );
     assert_eq!(capped, FixedPoint::try_new(500, 2).expect("capped fee"));
@@ -2359,18 +2330,26 @@ fn per_unit_fee_clamps_to_its_minimum_and_notional_cap() {
         taker_bps: 3,
     };
     assert_eq!(
-        fee(model, &fill(10_000, 1), aeris_trading::Liquidity::Maker),
+        fixture_fee(
+            model,
+            &fee_fixture_fill(10_000, 1),
+            aeris_trading::Liquidity::Maker
+        ),
         FixedPoint::try_new(50, 2).expect("maker fee")
     );
     assert_eq!(
-        fee(model, &fill(10_000, 1), aeris_trading::Liquidity::Taker),
+        fixture_fee(
+            model,
+            &fee_fixture_fill(10_000, 1),
+            aeris_trading::Liquidity::Taker
+        ),
         FixedPoint::try_new(150, 2).expect("taker fee")
     );
     // Free models and missing schedules charge nothing.
     assert_eq!(
-        fee(
+        fixture_fee(
             aeris_trading::FeeModel::None,
-            &fill(10_000, 1),
+            &fee_fixture_fill(10_000, 1),
             aeris_trading::Liquidity::Taker
         ),
         FixedPoint::try_new(0, 2).expect("free")
@@ -2379,7 +2358,7 @@ fn per_unit_fee_clamps_to_its_minimum_and_notional_cap() {
         crate::core::ledger::fee_for_fill(
             None,
             &instrument,
-            &fill(10_000, 1),
+            &fee_fixture_fill(10_000, 1),
             aeris_trading::Liquidity::Taker,
             2,
         )
@@ -2459,14 +2438,23 @@ fn fee_schedule_rejects_unknown_accounts_instruments_and_invalid_models() {
     assert!(broker.contains("simulated"));
 }
 
+fn remove_position_average(directory: &TestDirectory) {
+    let connection =
+        rusqlite::Connection::open(directory.0.join("trading.sqlite3")).expect("database opens");
+    connection
+        .execute(
+            "UPDATE positions
+             SET average_units = NULL, average_scale = NULL, unrealized_units = 999
+             WHERE account_id = 'aeris-sim-1' AND instrument_id = ?1",
+            [instrument().instrument_id.as_str()],
+        )
+        .expect("legacy corruption injected");
+}
+
 #[test]
 fn startup_repairs_legacy_nonflat_position_with_missing_average_from_fill_ledger() {
     let directory = TestDirectory::new("position-repair");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
 
     let mut first = market_order("repair-first", OrderSide::Buy, 1, 1_000);
     first.quantity = FixedPoint::try_new(3, 0).expect("quantity");
@@ -2499,21 +2487,9 @@ fn startup_repairs_legacy_nonflat_position_with_missing_average_from_fill_ledger
         before_position.average_entry_price,
         Some(FixedPoint::try_new(10_001, 2).expect("rounded average"))
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
-    let connection =
-        rusqlite::Connection::open(directory.0.join("trading.sqlite3")).expect("database opens");
-    connection
-        .execute(
-            "UPDATE positions
-             SET average_units = NULL, average_scale = NULL, unrealized_units = 999
-             WHERE account_id = 'aeris-sim-1' AND instrument_id = ?1",
-            [instrument().instrument_id.as_str()],
-        )
-        .expect("legacy corruption injected");
-    drop(connection);
+    remove_position_average(&directory);
 
     let (reopened, reopened_feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
@@ -2546,31 +2522,10 @@ fn startup_repairs_legacy_nonflat_position_with_missing_average_from_fill_ledger
         .expect("updated position");
     assert_eq!(position.net_quantity.units(), 8);
     assert!(position.average_entry_price.is_some());
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    reopened.shutdown_for_test("service stops");
 }
 
-#[test]
-fn irreparable_legacy_position_fails_before_committing_another_fill_and_can_be_deleted() {
-    let directory = TestDirectory::new("position-preflight");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    service
-        .place_order_caller_priced(market_order("legacy-entry", OrderSide::Buy, 1, 1_000))
-        .expect("entry accepted");
-    assert_eq!(
-        deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000).len(),
-        1,
-        "entry fills"
-    );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
-
+fn remove_position_cost_and_fills(directory: &TestDirectory) {
     let connection =
         rusqlite::Connection::open(directory.0.join("trading.sqlite3")).expect("database opens");
     connection
@@ -2587,7 +2542,23 @@ fn irreparable_legacy_position_fails_before_committing_another_fill_and_can_be_d
             [],
         )
         .expect("legacy corruption injected");
-    drop(connection);
+}
+
+#[test]
+fn irreparable_legacy_position_fails_before_committing_another_fill_and_can_be_deleted() {
+    let directory = TestDirectory::new("position-preflight");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
+    service
+        .place_order_caller_priced(market_order("legacy-entry", OrderSide::Buy, 1, 1_000))
+        .expect("entry accepted");
+    assert_eq!(
+        deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000).len(),
+        1,
+        "entry fills"
+    );
+    service.shutdown_for_test("service stops");
+
+    remove_position_cost_and_fills(&directory);
 
     let (reopened, feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
@@ -2633,31 +2604,10 @@ fn irreparable_legacy_position_fails_before_committing_another_fill_and_can_be_d
             .iter()
             .all(|account| account.id.as_str() != "aeris-sim-1")
     );
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    reopened.shutdown_for_test("service stops");
 }
 
-#[test]
-fn confirmed_practice_account_delete_purges_open_state_and_is_durable() {
-    let directory = TestDirectory::new("practice-account-delete");
-    let (service, _clock) = routed_fixture(
-        &directory,
-        &instrument(),
-        market_feed::route(),
-        9_975,
-        10_000,
-    );
-    let created = service
-        .create_practice_account(CreatePracticeAccount {
-            display_name: "Disposable".to_string(),
-            starting_equity: FixedPoint::try_new(5_000_000, 2).expect("equity"),
-        })
-        .expect("account creates");
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-
+fn seed_disposable_account(service: &TradingService, created: &TradingAccount) {
     let mut working = market_order("delete-guard", OrderSide::Buy, 1, 1_000);
     working.account_id = created.id.clone();
     working.order_type = OrderType::Limit;
@@ -2685,6 +2635,29 @@ fn confirmed_practice_account_delete_purges_open_state_and_is_durable() {
     assert!(before.positions.iter().any(|position| {
         position.account_id == created.id && position.net_quantity.units() != 0
     }));
+}
+
+#[test]
+fn confirmed_practice_account_delete_purges_open_state_and_is_durable() {
+    let directory = TestDirectory::new("practice-account-delete");
+    let (service, _clock) = routed_fixture(
+        &directory,
+        &instrument(),
+        market_feed::route(),
+        9_975,
+        10_000,
+    );
+    let created = service
+        .create_practice_account(CreatePracticeAccount {
+            display_name: "Disposable".to_string(),
+            starting_equity: FixedPoint::try_new(5_000_000, 2).expect("equity"),
+        })
+        .expect("account creates");
+    service
+        .register_instrument(instrument())
+        .expect("instrument registers");
+
+    seed_disposable_account(&service, &created);
 
     let deleted = service
         .delete_practice_account(created.id.clone())
@@ -2716,9 +2689,7 @@ fn confirmed_practice_account_delete_purges_open_state_and_is_durable() {
             .all(|position| position.account_id != created.id)
     );
 
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let reopened = TradingService::start(config(&directory)).expect("service reopens");
     assert!(
         reopened
@@ -2728,9 +2699,7 @@ fn confirmed_practice_account_delete_purges_open_state_and_is_durable() {
             .iter()
             .all(|account| account.id != created.id)
     );
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    reopened.shutdown_for_test("service stops");
 }
 
 fn bracket_template() -> BracketStrategyTemplate {
@@ -2766,11 +2735,7 @@ fn cancelling_a_held_leg_cancels_the_pending_entry_too() {
     // Regression: a pending bracket terminated through a held leg left its working entry
     // naked; the cascade must retire the entry with the group.
     let directory = TestDirectory::new("held-leg-cascade");
-    let (service, _clock, _feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, _feed) = registered_awaiting_quote(&directory);
     let entry = market_order("held-leg-entry", OrderSide::Buy, 1, 1_000);
     let awaiting = service
         .place_inline_bracket_caller_priced(PlaceInlineBracket {
@@ -2808,9 +2773,7 @@ fn cancelling_a_held_leg_cancels_the_pending_entry_too() {
         cancelled.managed_brackets[0].status,
         BracketViewStatus::Cancelled
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -2851,7 +2814,7 @@ fn cancelling_pending_bracket_entry_cascades_to_every_held_leg() {
                 .orders
                 .iter()
                 .find(|order| order.id == leg)
-                .unwrap()
+                .expect("matching entry")
                 .status,
             OrderStatus::Cancelled
         );
@@ -2862,35 +2825,10 @@ fn cancelling_pending_bracket_entry_cascades_to_every_held_leg() {
             aeris_trading::OrderEventReason::Cascade,
         );
     }
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
-#[test]
-fn managed_bracket_activates_after_entry_and_oco_survives_restart() {
-    let directory = TestDirectory::new("managed-bracket");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    let mut entry = market_order("bracket-entry", OrderSide::Buy, 1, 1_000);
-    entry.quantity = FixedPoint::try_new(2, 0).expect("quantity");
-    let awaiting = service
-        .place_inline_bracket_caller_priced(PlaceInlineBracket {
-            entry,
-            template: bracket_template(),
-        })
-        .expect("bracket accepted");
-    let PlacementOutcome::Managed(awaiting) = awaiting else {
-        panic!("a simulated bracket is managed locally");
-    };
-    assert_eq!(awaiting.status, BracketViewStatus::AwaitingEntry);
-    assert!(awaiting.stop_client_order_id.is_none());
-
-    let entry_fills = deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000);
-    assert_eq!(entry_fills.len(), 1, "entry fills");
+fn assert_initial_bracket_coverage(service: &TradingService) {
     let active = service.snapshot().expect("active snapshot");
     let bracket = &active.managed_brackets[0];
     assert_eq!(bracket.status, BracketViewStatus::Active);
@@ -2907,9 +2845,9 @@ fn managed_bracket_activates_after_entry_and_oco_survives_restart() {
             && order.stop_price == Some(FixedPoint::try_new(9_800, 2).expect("stop"))
             && order.quantity == FixedPoint::try_new(2, 0).expect("quantity")
     }));
+}
 
-    let target_fills = deliver_quote(&service, &feed, &instrument(), 3, 10_200, 10_225);
-    assert_eq!(target_fills.len(), 1, "first target fills");
+fn assert_scaled_bracket(service: &TradingService) {
     let scaled = service.snapshot().expect("scaled snapshot");
     assert!(
         scaled.completed_trade_pnl.is_empty(),
@@ -2937,6 +2875,33 @@ fn managed_bracket_activates_after_entry_and_oco_survives_restart() {
         aeris_trading::OrderEventReason::CoverageShrink,
     );
     assert_eq!(stop.stop_price, Some(price(10_025)));
+}
+
+#[test]
+fn managed_bracket_activates_after_entry_and_oco_survives_restart() {
+    let directory = TestDirectory::new("managed-bracket");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
+    let mut entry = market_order("bracket-entry", OrderSide::Buy, 1, 1_000);
+    entry.quantity = FixedPoint::try_new(2, 0).expect("quantity");
+    let awaiting = service
+        .place_inline_bracket_caller_priced(PlaceInlineBracket {
+            entry,
+            template: bracket_template(),
+        })
+        .expect("bracket accepted");
+    let PlacementOutcome::Managed(awaiting) = awaiting else {
+        panic!("a simulated bracket is managed locally");
+    };
+    assert_eq!(awaiting.status, BracketViewStatus::AwaitingEntry);
+    assert!(awaiting.stop_client_order_id.is_none());
+
+    let entry_fills = deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000);
+    assert_eq!(entry_fills.len(), 1, "entry fills");
+    assert_initial_bracket_coverage(&service);
+
+    let target_fills = deliver_quote(&service, &feed, &instrument(), 3, 10_200, 10_225);
+    assert_eq!(target_fills.len(), 1, "first target fills");
+    assert_scaled_bracket(&service);
 
     let stop_fills = deliver_quote(&service, &feed, &instrument(), 4, 10_000, 10_025);
     assert_eq!(stop_fills.len(), 1, "stop fills");
@@ -2959,16 +2924,12 @@ fn managed_bracket_activates_after_entry_and_oco_survives_restart() {
     );
     assert!(complete.orders.iter().all(|order| !order.status.is_open()));
     assert_eq!(complete.positions[0].net_quantity.units(), 0);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let restarted = start_service(&directory);
     let restored = restarted.snapshot().expect("restored snapshot");
     assert_eq!(restored.managed_brackets, complete.managed_brackets);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -3018,7 +2979,7 @@ fn chart_limits_restage_on_every_move_and_restore_their_kind() {
             );
             assert_eq!(service.snapshot().expect("snapshot").fills.len(), 0);
         }
-        service.shutdown_after_owner_exit_for_test().expect("stop");
+        service.shutdown_for_test("stop");
         let (service, feed) =
             reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
         assert_eq!(
@@ -3035,7 +2996,7 @@ fn chart_limits_restage_on_every_move_and_restore_their_kind() {
         let fills = deliver_quote(&service, &feed, &instrument(), 3, bid, bid + 25);
         assert_eq!(fills.len(), 1);
         assert_eq!(fills[0].price, price(crossing));
-        service.shutdown_after_owner_exit_for_test().expect("stop");
+        service.shutdown_for_test("stop");
     }
 }
 
@@ -3091,7 +3052,7 @@ fn manual_pending_exits_can_be_removed_independently() {
         assert!(state.orders.contains(&parent));
         assert_eq!(state.fills.len(), 0);
     }
-    service.shutdown_after_owner_exit_for_test().expect("stop");
+    service.shutdown_for_test("stop");
 }
 
 #[test]
@@ -3136,9 +3097,7 @@ fn attach_target_then_stop_to_working_limit() {
         assert_eq!(leg.status, OrderStatus::Inactive);
         assert_eq!(service.snapshot().expect("snapshot").fills.len(), 0);
         if role == ProtectionRole::TakeProfit {
-            service
-                .shutdown_after_owner_exit_for_test()
-                .expect("save held target");
+            service.shutdown_for_test("save held target");
             (service, feed) =
                 reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
             assert_eq!(
@@ -3155,9 +3114,7 @@ fn attach_target_then_stop_to_working_limit() {
         }
     }
     check_attached_exits(&service, &feed);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 fn check_attached_exits(
@@ -3256,9 +3213,7 @@ fn stop_entry_bracket_rests_above_the_market_and_arms_at_its_entry() {
             .all(|order| order.time_in_force == TimeInForce::GoodTillCancelled),
         "activated stop and targets must be GTC regardless of the entry's time in force"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -3313,9 +3268,7 @@ fn resting_buy_and_sell_limits_fill_at_their_limit_not_the_better_touch() {
             .price,
         price(10_200)
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -3348,9 +3301,7 @@ fn crossed_limits_execute_by_price_then_acceptance_sequence() {
         fills.iter().map(|fill| &fill.order_id).collect::<Vec<_>>(),
         vec![&placed[1].id, &placed[2].id, &placed[0].id]
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -3389,9 +3340,7 @@ fn crossed_stops_precede_limits_in_trigger_price_order() {
         fills.iter().map(|fill| &fill.order_id).collect::<Vec<_>>(),
         vec![&placed[2].id, &placed[1].id, &placed[0].id]
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -3457,32 +3406,12 @@ fn point_value_scales_exact_marks_and_closed_trade_pnl() {
                 .units(),
             expected_realized
         );
-        service
-            .shutdown_after_owner_exit_for_test()
-            .expect("shutdown");
+        service.shutdown_for_test("shutdown");
     }
 }
 
-#[test]
-fn a_pending_bracket_carries_its_held_legs_and_arms_them_where_they_were_moved() {
-    let directory = TestDirectory::new("planned-bracket-legs");
-    let route = market_feed::route();
-    let (service, clock, _feed) = quoted_fixture(&directory, &instrument(), route, 9_975, 10_000);
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    let mut entry = market_order("planned-entry", OrderSide::Buy, 1, 1_000);
-    entry.order_type = OrderType::Stop;
-    entry.stop_price = Some(price(10_100));
-    entry.quantity = quantity(2);
-    service
-        .place_inline_bracket_caller_priced(PlaceInlineBracket {
-            entry,
-            template: fixed_stop_bracket_template(),
-        })
-        .expect("bracket accepted");
-
-    let (stop_client, stop_order) = pending_held_stop(&service);
+fn move_pending_stop(service: &TradingService) -> (ClientOrderId, aeris_trading::OrderId) {
+    let (stop_client, stop_order) = pending_held_stop(service);
     let expected_revision = service
         .snapshot()
         .expect("pending bracket")
@@ -3512,7 +3441,14 @@ fn a_pending_bracket_carries_its_held_legs_and_arms_them_where_they_were_moved()
         OrderEventKind::Modified,
         aeris_trading::OrderEventReason::LegMoved,
     );
+    (stop_client, stop_order)
+}
 
+fn reprice_pending_entry(
+    service: &TradingService,
+    stop_client: &ClientOrderId,
+    stop_order: &aeris_trading::OrderId,
+) -> Vec<HeldBracketLeg> {
     service
         .modify_order_caller_priced(ModifyOrder {
             client_order_id: ClientOrderId::try_new("planned-entry").expect("client id"),
@@ -3527,7 +3463,7 @@ fn a_pending_bracket_carries_its_held_legs_and_arms_them_where_they_were_moved()
     let moved_legs = held_bracket_legs(&moved);
     let followed = moved_legs
         .iter()
-        .find(|(id, _, _, _, _)| *id == stop_client)
+        .find(|(id, _, _, _, _)| id == stop_client)
         .expect("held stop follows the entry");
     assert_eq!(
         followed.3,
@@ -3536,13 +3472,35 @@ fn a_pending_bracket_carries_its_held_legs_and_arms_them_where_they_were_moved()
     );
     assert_leg_event(
         &moved,
-        &stop_order,
+        stop_order,
         OrderEventKind::Modified,
         aeris_trading::OrderEventReason::ParentRepriced,
     );
+    moved_legs
+}
+
+#[test]
+fn a_pending_bracket_carries_its_held_legs_and_arms_them_where_they_were_moved() {
+    let directory = TestDirectory::new("planned-bracket-legs");
+    let route = market_feed::route();
+    let (service, clock, _feed) = quoted_fixture(&directory, &instrument(), route, 9_975, 10_000);
     service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+        .register_instrument(instrument())
+        .expect("instrument registers");
+    let mut entry = market_order("planned-entry", OrderSide::Buy, 1, 1_000);
+    entry.order_type = OrderType::Stop;
+    entry.stop_price = Some(price(10_100));
+    entry.quantity = quantity(2);
+    service
+        .place_inline_bracket_caller_priced(PlaceInlineBracket {
+            entry,
+            template: fixed_stop_bracket_template(),
+        })
+        .expect("bracket accepted");
+
+    let (stop_client, stop_order) = move_pending_stop(&service);
+    let moved_legs = reprice_pending_entry(&service, &stop_client, &stop_order);
+    service.shutdown_for_test("service stops");
 
     let (restarted, feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
@@ -3573,9 +3531,7 @@ fn a_pending_bracket_carries_its_held_legs_and_arms_them_where_they_were_moved()
         OrderEventKind::Activated,
         aeris_trading::OrderEventReason::LocalManaged,
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
 /// Asserts the pending bracket's held stop and scale-out targets and returns the stop's
@@ -3632,16 +3588,16 @@ fn pending_held_stop(service: &TradingService) -> (ClientOrderId, aeris_trading:
     (stop_client, stop_order)
 }
 
-/// The held legs of pending group-owned brackets: inactive orders keyed by client id.
-fn held_bracket_legs(
-    snapshot: &TradingSnapshot,
-) -> Vec<(
+type HeldBracketLeg = (
     ClientOrderId,
     OrderSide,
     OrderType,
     Option<FixedPoint>,
     FixedPoint,
-)> {
+);
+
+/// The held legs of pending group-owned brackets: inactive orders keyed by client id.
+fn held_bracket_legs(snapshot: &TradingSnapshot) -> Vec<HeldBracketLeg> {
     let mut legs = snapshot
         .orders
         .iter()
@@ -3725,17 +3681,45 @@ fn bracket_children_wait_for_next_quote_and_stop_cancels_targets() {
         BracketViewStatus::Completed
     );
     assert!(settled.orders.iter().all(|order| !order.status.is_open()));
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let reopened = start_service(&directory);
     let restored = reopened.snapshot().expect("restored");
     assert_eq!(restored.orders, settled.orders);
     assert_eq!(restored.fills, settled.fills);
     assert_eq!(restored.managed_brackets, settled.managed_brackets);
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    reopened.shutdown_for_test("shutdown");
+}
+
+fn assert_cascade_targets(
+    after: &TradingSnapshot,
+    targets: Vec<&Order>,
+    cancelled: &Order,
+    cancel_stop: bool,
+) {
+    for target in targets {
+        let current = after
+            .orders
+            .iter()
+            .find(|order| order.id == target.id)
+            .expect("target persists");
+        let cascaded = cancel_stop && target.id != cancelled.id;
+        assert_eq!(
+            current.status,
+            if cascaded || target.id == cancelled.id {
+                OrderStatus::Cancelled
+            } else {
+                OrderStatus::Working
+            }
+        );
+        if cascaded {
+            assert_leg_event(
+                after,
+                &target.id,
+                OrderEventKind::Cancelled,
+                aeris_trading::OrderEventReason::Cascade,
+            );
+        }
+    }
 }
 
 #[test]
@@ -3770,30 +3754,7 @@ fn active_bracket_cancellation_cascades_only_from_the_stop() {
             .cancel_order(cancelled.client_order_id.clone())
             .expect("cancel active leg");
         let after = service.snapshot().expect("cascade");
-        for target in targets {
-            let current = after
-                .orders
-                .iter()
-                .find(|order| order.id == target.id)
-                .expect("target persists");
-            let cascaded = cancel_stop && target.id != cancelled.id;
-            assert_eq!(
-                current.status,
-                if cascaded || target.id == cancelled.id {
-                    OrderStatus::Cancelled
-                } else {
-                    OrderStatus::Working
-                }
-            );
-            if cascaded {
-                assert_leg_event(
-                    &after,
-                    &target.id,
-                    OrderEventKind::Cancelled,
-                    aeris_trading::OrderEventReason::Cascade,
-                );
-            }
-        }
+        assert_cascade_targets(&after, targets, cancelled, cancel_stop);
         let current_stop = after
             .orders
             .iter()
@@ -3807,9 +3768,7 @@ fn active_bracket_cancellation_cascades_only_from_the_stop() {
                 OrderStatus::Working
             }
         );
-        service
-            .shutdown_after_owner_exit_for_test()
-            .expect("shutdown");
+        service.shutdown_for_test("shutdown");
     }
 }
 
@@ -3874,9 +3833,40 @@ fn last_target_fill_cancels_the_resized_stop_with_typed_cascade() {
         OrderEventKind::Cancelled,
         aeris_trading::OrderEventReason::Cascade,
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
+}
+
+fn assert_maker_settlement(settled: &TradingSnapshot, account: &TradingAccountId) {
+    assert_eq!(settled.positions[0].net_quantity, quantity(0));
+    assert_eq!(
+        settled.managed_brackets[0].status,
+        BracketViewStatus::Completed
+    );
+    for target in settled.orders.iter().filter(|order| {
+        order.order_type == OrderType::Limit && order.client_order_id.as_str() != "maker-bracket"
+    }) {
+        assert_leg_event(
+            settled,
+            &target.id,
+            OrderEventKind::Cancelled,
+            aeris_trading::OrderEventReason::Cascade,
+        );
+    }
+    let entries = settled
+        .ledger_entries
+        .iter()
+        .filter(|entry| entry.account_id == *account)
+        .map(|entry| (entry.kind, entry.amount.units()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        entries,
+        [
+            (aeris_trading::LedgerEntryKind::Deposit, 5_000_000),
+            (aeris_trading::LedgerEntryKind::Commission, -10),
+            (aeris_trading::LedgerEntryKind::RealizedPnl, -22_500),
+            (aeris_trading::LedgerEntryKind::Commission, -10),
+        ]
+    );
 }
 
 #[test]
@@ -3917,9 +3907,7 @@ fn maker_bracket_entry_stop_and_fees_survive_both_restarts() {
     assert_eq!(active.fills.len(), 1);
     assert_eq!(active.fills[0].price, price(9_900));
     assert_eq!(active.managed_brackets[0].status, BracketViewStatus::Active);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let (restarted, feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
     assert_eq!(
@@ -3930,48 +3918,15 @@ fn maker_bracket_entry_stop_and_fees_survive_both_restarts() {
     assert_eq!(exit.len(), 1);
     assert_eq!(exit[0].price, price(9_675));
     let settled = restarted.snapshot().expect("settled");
-    assert_eq!(settled.positions[0].net_quantity, quantity(0));
-    assert_eq!(
-        settled.managed_brackets[0].status,
-        BracketViewStatus::Completed
-    );
-    for target in settled.orders.iter().filter(|order| {
-        order.order_type == OrderType::Limit && order.client_order_id.as_str() != "maker-bracket"
-    }) {
-        assert_leg_event(
-            &settled,
-            &target.id,
-            OrderEventKind::Cancelled,
-            aeris_trading::OrderEventReason::Cascade,
-        );
-    }
-    let entries = settled
-        .ledger_entries
-        .iter()
-        .filter(|entry| entry.account_id == account)
-        .map(|entry| (entry.kind, entry.amount.units()))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        entries,
-        [
-            (aeris_trading::LedgerEntryKind::Deposit, 5_000_000),
-            (aeris_trading::LedgerEntryKind::Commission, -10),
-            (aeris_trading::LedgerEntryKind::RealizedPnl, -22_500),
-            (aeris_trading::LedgerEntryKind::Commission, -10),
-        ]
-    );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    assert_maker_settlement(&settled, &account);
+    restarted.shutdown_for_test("shutdown");
     let again = start_service(&directory);
     let recovered = again.snapshot().expect("second restart");
     assert_eq!(recovered.orders, settled.orders);
     assert_eq!(recovered.fills, settled.fills);
     assert_eq!(recovered.ledger_entries, settled.ledger_entries);
     assert_eq!(recovered.managed_brackets, settled.managed_brackets);
-    again
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    again.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -3983,9 +3938,7 @@ fn identical_verified_terms_after_restart_do_not_advance_trading_revision() {
         .register_instrument(terms.clone())
         .expect("first terms");
     let before = service.snapshot().expect("before restart");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let restarted = start_service(&directory);
     assert_eq!(
         restarted.snapshot().expect("recovered").revision,
@@ -3999,9 +3952,7 @@ fn identical_verified_terms_after_restart_do_not_advance_trading_revision() {
         before.revision,
         "a repeated identical Terms event is not a new durable fact"
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -4029,14 +3980,10 @@ fn bracket_off_grid_child_refuses_entry_without_writing_facts() {
         aeris_trading::RejectReason::OffGrid.to_string()
     );
     assert_eq!(service.snapshot().expect("after"), before);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     let reopened = start_service(&directory);
     assert_eq!(reopened.snapshot().expect("restored"), before);
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    reopened.shutdown_for_test("shutdown");
 }
 
 fn place_managed_bracket(service: &TradingService, entry: PlaceOrder) {
@@ -4056,11 +4003,7 @@ fn quantity(units: i64) -> FixedPoint {
 #[test]
 fn bracket_entry_that_reverses_a_position_protects_only_the_reversed_exposure() {
     let directory = TestDirectory::new("bracket-reversal");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     service
         .place_order_caller_priced(market_order("existing-long", OrderSide::Buy, 1, 1_000))
         .expect("long accepted");
@@ -4126,11 +4069,7 @@ fn bracket_entry_that_reverses_a_position_protects_only_the_reversed_exposure() 
 #[test]
 fn bracket_entry_that_only_reduces_a_position_completes_without_children() {
     let directory = TestDirectory::new("bracket-reduction");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     let mut long = market_order("existing-long", OrderSide::Buy, 1, 1_000);
     long.quantity = quantity(2);
     service
@@ -4162,11 +4101,7 @@ fn bracket_entry_that_only_reduces_a_position_completes_without_children() {
 #[test]
 fn bracket_that_cannot_be_armed_is_rejected_once_and_other_orders_still_fill() {
     let directory = TestDirectory::new("bracket-arming-failure");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     place_managed_bracket(
         &service,
         market_order("unprotectable-entry", OrderSide::Buy, 1, 1_000),
@@ -4213,9 +4148,7 @@ fn bracket_that_cannot_be_armed_is_rejected_once_and_other_orders_still_fill() {
     let flat = service.snapshot().expect("flat snapshot");
     assert_eq!(flat.market_observation_error, None);
     assert_eq!(flat.positions[0].net_quantity.units(), 0);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let restarted = start_service(&directory);
     assert_eq!(
@@ -4265,21 +4198,14 @@ fn bracket_targets_split_in_whole_order_increments() {
     assert!(split(150_000_000, 8, &[100], 100_000_000).is_err());
 }
 
-#[test]
-fn protective_orders_reduce_locked_positions_without_reopening_risk() {
-    let directory = TestDirectory::new("protective-order");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+fn open_locked_position(service: &TradingService, feed: &crate::MarketFeedInbox) {
     let mut entry = market_order("protected-entry", OrderSide::Buy, 1, 1_000);
     entry.quantity = FixedPoint::try_new(2, 0).expect("quantity");
     service
         .place_order_caller_priced(entry)
         .expect("entry accepted");
     assert_eq!(
-        deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000).len(),
+        deliver_quote(service, feed, &instrument(), 2, 9_975, 10_000).len(),
         1,
         "entry fills"
     );
@@ -4290,6 +4216,13 @@ fn protective_orders_reduce_locked_positions_without_reopening_risk() {
             3_000,
         )
         .expect("account locks");
+}
+
+#[test]
+fn protective_orders_reduce_locked_positions_without_reopening_risk() {
+    let directory = TestDirectory::new("protective-order");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
+    open_locked_position(&service, &feed);
 
     let mut protective = market_order("protective-stop", OrderSide::Sell, 3, 3_000);
     protective.order_type = OrderType::Stop;
@@ -4328,9 +4261,7 @@ fn protective_orders_reduce_locked_positions_without_reopening_risk() {
             role: ProtectionRole::StopLoss,
         }]
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let restarted = start_service(&directory);
     assert_eq!(
         restarted
@@ -4340,19 +4271,13 @@ fn protective_orders_reduce_locked_positions_without_reopening_risk() {
             .len(),
         1
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
 #[test]
 fn position_protection_reports_the_stop_and_target_that_trigger_first() {
     let directory = TestDirectory::new("position-protection");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     let mut entry = market_order("protected-long", OrderSide::Buy, 1, 1_000);
     entry.quantity = FixedPoint::try_new(2, 0).expect("quantity");
     service
@@ -4403,9 +4328,7 @@ fn position_protection_reports_the_stop_and_target_that_trigger_first() {
         snapshot.position_protection(&other, &instrument().instrument_id),
         PositionProtection::default()
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 /// Opens a long position of `quantity` and protects all of it with a stop at 98.00 and a
@@ -4513,9 +4436,7 @@ fn protection_follows_the_position_as_it_grows_shrinks_and_closes() {
         protection, grown,
         "adding to the position grows its stop and target"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let (service, feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
@@ -4538,9 +4459,7 @@ fn protection_follows_the_position_as_it_grows_shrinks_and_closes() {
         Vec::<(String, i64)>::new(),
         "closing the position cancels its protection"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -4561,9 +4480,7 @@ fn a_filled_stop_cancels_the_target_and_a_reversal_cancels_protection() {
     );
     let snapshot = service.snapshot().expect("snapshot");
     assert_eq!(snapshot.positions[0].net_quantity.units(), 0);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let directory = TestDirectory::new("protection-reversal");
     let (service, _clock, feed) =
@@ -4577,39 +4494,21 @@ fn a_filled_stop_cancels_the_target_and_a_reversal_cancels_protection() {
         Vec::<(String, i64)>::new(),
         "a sell protection cannot protect the short a reversal opened"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
 fn intraday_trailing_drawdown_tracks_peak_on_every_market_observation() {
     use crate::clock::Clock;
     let directory = TestDirectory::new("intraday-drawdown");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
     service
         .register_risk_profile(RiskProfile {
-            account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-            profile_id: "intraday-100".to_string(),
-            version: 1,
             // The session starts at the deterministic clock so no session boundary passes
             // during the test.
             session_start_unix_nanos: clock.wall_unix_nanos(),
-            session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("baseline"),
-            daily_loss_limit: FixedPoint::try_new(100_000, 2).expect("daily loss"),
             trailing_drawdown: Some(FixedPoint::try_new(10_000, 2).expect("drawdown")),
-            trailing_mode: TrailingDrawdownMode::Intraday,
-            max_contracts: FixedPoint::try_new(5, 0).expect("contracts"),
-            consistency_max_single_trade_percent: None,
-            restricted_until_unix_nanos: None,
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
+            ..test_risk_profile("intraday-100")
         })
         .expect("profile registers");
     service
@@ -4637,52 +4536,27 @@ fn intraday_trailing_drawdown_tracks_peak_on_every_market_observation() {
         locked.risk_meters[0].trailing_drawdown_remaining,
         Some(FixedPoint::try_new(0, 2).expect("remaining"))
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     // Restart on the same deterministic clock: a system-clock restart would roll the risk
     // session across every boundary since the fixture epoch and reset the trailing peak.
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = clock;
     let restarted = start_service_with_config(configuration);
     let restored = restarted.snapshot().expect("snapshot");
     assert_eq!(restored.risk_rule_states, locked.risk_rule_states);
     assert_eq!(restored.risk_locks, locked.risk_locks);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
 #[test]
 fn maximum_contracts_counts_all_working_order_scenarios() {
     let directory = TestDirectory::new("working-exposure");
-    let (service, _clock, _feed) = quoted_fixture(
-        &directory,
-        &instrument(),
-        market_feed::route(),
-        10_000,
-        10_025,
-    );
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock) = registered_with_quote(&directory);
     service
         .register_risk_profile(RiskProfile {
-            account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-            profile_id: "two-contracts".to_string(),
-            version: 1,
-            session_start_unix_nanos: 1,
-            session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("baseline"),
-            daily_loss_limit: FixedPoint::try_new(100_000, 2).expect("daily loss"),
-            trailing_drawdown: None,
             trailing_mode: TrailingDrawdownMode::EndOfDay,
             max_contracts: FixedPoint::try_new(2, 0).expect("contracts"),
-            consistency_max_single_trade_percent: None,
-            restricted_until_unix_nanos: None,
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
+            ..test_risk_profile("two-contracts")
         })
         .expect("profile registers");
     for (id, sequence) in [("working-one", 1), ("working-two", 2)] {
@@ -4732,9 +4606,7 @@ fn maximum_contracts_counts_all_working_order_scenarios() {
             .contains("maximum-contract")
     );
     let events = service.snapshot().expect("before restart").order_events;
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let restarted = start_service(&directory);
     assert_eq!(
         restarted
@@ -4743,19 +4615,13 @@ fn maximum_contracts_counts_all_working_order_scenarios() {
             .order_events,
         events
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
 #[test]
 fn bracket_is_blocked_when_its_stop_would_reach_a_loss_limit() {
     let directory = TestDirectory::new("bracket-stop-risk");
-    let (service, _clock, _feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, _feed) = registered_awaiting_quote(&directory);
     let account_id = TradingAccountId::try_new("aeris-sim-1").expect("account");
     let profile = |version, daily_loss_units| RiskProfile {
         account_id: account_id.clone(),
@@ -4805,41 +4671,28 @@ fn bracket_is_blocked_when_its_stop_would_reach_a_loss_limit() {
             .expect_err("profile revisions cannot regress")
             .contains("revision must advance")
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
+}
+
+fn consistency_profile() -> RiskProfile {
+    RiskProfile {
+        trailing_mode: TrailingDrawdownMode::EndOfDay,
+        max_contracts: FixedPoint::try_new(2, 0).expect("contracts"),
+        consistency_max_single_trade_percent: Some(50),
+        ..test_risk_profile("fifty-percent-consistency")
+    }
 }
 
 #[test]
 fn consistency_rule_tracks_completed_trades_atomically_across_restart() {
     let directory = TestDirectory::new("consistency");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     // An open ticket keeps the quote subscribed while the position is flat between trades.
     service
         .set_ticket_interest(vec![market_feed::route()])
         .expect("ticket interest");
     service
-        .register_risk_profile(RiskProfile {
-            account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-            profile_id: "fifty-percent-consistency".to_string(),
-            version: 1,
-            session_start_unix_nanos: 1,
-            session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("baseline"),
-            daily_loss_limit: FixedPoint::try_new(100_000, 2).expect("daily loss"),
-            trailing_drawdown: None,
-            trailing_mode: TrailingDrawdownMode::EndOfDay,
-            max_contracts: FixedPoint::try_new(2, 0).expect("contracts"),
-            consistency_max_single_trade_percent: Some(50),
-            restricted_until_unix_nanos: None,
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
-        })
+        .register_risk_profile(consistency_profile())
         .expect("profile registers");
 
     for (entry_id, exit_id, sequence) in [
@@ -4891,30 +4744,18 @@ fn consistency_rule_tracks_completed_trades_atomically_across_restart() {
         );
     }
     let before_restart = service.snapshot().expect("snapshot").risk_rule_states;
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let restarted = start_service(&directory);
     assert_eq!(
         restarted.snapshot().expect("snapshot").risk_rule_states,
         before_restart
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
-#[test]
-fn session_plan_enforces_checklist_hours_and_maximum_loss_across_restart() {
-    let directory = TestDirectory::new("session-plan");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    let account_id = TradingAccountId::try_new("aeris-sim-1").expect("account");
-    let plan = |revision: u32, completed: bool| SessionPlan {
-        account_id: account_id.clone(),
+fn morning_plan(revision: u32, completed: bool) -> SessionPlan {
+    SessionPlan {
+        account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
         plan_id: "morning-plan".to_string(),
         revision,
         session_start_unix_nanos: 500,
@@ -4934,9 +4775,15 @@ fn session_plan_enforces_checklist_hours_and_maximum_loss_across_restart() {
             label: "overnight high".to_string(),
             price: FixedPoint::try_new(10_250, 2).expect("level"),
         }],
-    };
+    }
+}
+
+#[test]
+fn session_plan_enforces_checklist_hours_and_maximum_loss_across_restart() {
+    let directory = TestDirectory::new("session-plan");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     service
-        .register_session_plan(plan(1, false))
+        .register_session_plan(morning_plan(1, false))
         .expect("draft plan registers");
     assert!(
         service
@@ -4945,7 +4792,7 @@ fn session_plan_enforces_checklist_hours_and_maximum_loss_across_restart() {
             .contains("checklist")
     );
     service
-        .register_session_plan(plan(2, true))
+        .register_session_plan(morning_plan(2, true))
         .expect("ready plan revision registers");
     assert!(
         service
@@ -4968,7 +4815,7 @@ fn session_plan_enforces_checklist_hours_and_maximum_loss_across_restart() {
         .place_order_caller_priced(market_order("planned-loss", OrderSide::Sell, 5, 3_000))
         .expect("planned exit accepted");
     let snapshot = service.snapshot().expect("snapshot");
-    assert_eq!(snapshot.session_plans, vec![plan(2, true)]);
+    assert_eq!(snapshot.session_plans, vec![morning_plan(2, true)]);
     assert_eq!(snapshot.session_adherence_reviews.len(), 1);
     assert!(!snapshot.session_adherence_reviews[0].maximum_loss_respected);
     assert!(
@@ -4976,9 +4823,7 @@ fn session_plan_enforces_checklist_hours_and_maximum_loss_across_restart() {
             .reason
             .contains("session plan maximum loss")
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let restarted = start_service(&directory);
     let restored = restarted.snapshot().expect("snapshot");
     assert_eq!(restored.session_plans, snapshot.session_plans);
@@ -4987,19 +4832,13 @@ fn session_plan_enforces_checklist_hours_and_maximum_loss_across_restart() {
         snapshot.session_adherence_reviews
     );
     assert_eq!(restored.risk_locks, snapshot.risk_locks);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
 #[test]
 fn losing_trades_never_cap_size_or_lock_the_account() {
     let directory = TestDirectory::new("losses-do-not-lock");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     // An open ticket keeps the quote subscribed while the position is flat between trades.
     service
         .set_ticket_interest(vec![market_feed::route()])
@@ -5038,19 +4877,13 @@ fn losing_trades_never_cap_size_or_lock_the_account() {
         .place_order_caller_priced(larger)
         .expect("a larger entry after two quick losses is accepted");
     assert_eq!(service.snapshot().expect("snapshot").risk_locks, Vec::new());
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
 fn filled_stop_produces_a_fast_reentry_warning() {
     let directory = TestDirectory::new("stop-reentry");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     let template = BracketStrategyTemplate {
         template_id: "single-target-stop".to_string(),
         revision: 1,
@@ -5098,19 +4931,13 @@ fn filled_stop_produces_a_fast_reentry_warning() {
         !order_acceptance_detail(&evaluation.warnings).contains("RISK WARNING"),
         "display text must not be a control-flow discriminator"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
-#[test]
-fn management_moves_the_stop_only_at_one_tick_or_more() {
-    let directory = TestDirectory::new("management-sub-tick");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+fn activate_trailing_stop(
+    service: &TradingService,
+    feed: &crate::MarketFeedInbox,
+) -> ClientOrderId {
     // One trailing rule: activate 12 ticks above the entry, then trail 6 ticks behind.
     let template = BracketStrategyTemplate {
         template_id: "managed-sub-tick".to_string(),
@@ -5136,11 +4963,18 @@ fn management_moves_the_stop_only_at_one_tick_or_more() {
         })
         .expect("bracket accepted");
     assert_eq!(
-        deliver_quote(&service, &feed, &instrument(), 2, 9_975, 10_000).len(),
+        deliver_quote(service, feed, &instrument(), 2, 9_975, 10_000).len(),
         1,
         "entry fills at 100.00; stop starts at 98.00"
     );
-    let stop_client = managed_child_client_order_id(&entry_client, "stop", 0).expect("stop id");
+    managed_child_client_order_id(&entry_client, "stop", 0).expect("stop id")
+}
+
+#[test]
+fn management_moves_the_stop_only_at_one_tick_or_more() {
+    let directory = TestDirectory::new("management-sub-tick");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
+    let stop_client = activate_trailing_stop(&service, &feed);
     let stop_price = |service: &TradingService| {
         service
             .snapshot()
@@ -5203,29 +5037,17 @@ fn management_moves_the_stop_only_at_one_tick_or_more() {
         OrderEventKind::Modified,
         aeris_trading::OrderEventReason::Management,
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 fn replace_risk_policy_mid_trade(service: &TradingService) {
     service
         .register_risk_profile(RiskProfile {
-            account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-            profile_id: "mid-trade-policy".to_string(),
-            version: 1,
-            session_start_unix_nanos: 1,
             session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("session baseline"),
             daily_loss_limit: FixedPoint::try_new(1_000_000, 2).expect("loss limit"),
-            trailing_drawdown: None,
-            trailing_mode: TrailingDrawdownMode::Intraday,
             max_contracts: FixedPoint::try_new(100, 0).expect("contract limit"),
-            consistency_max_single_trade_percent: None,
-            restricted_until_unix_nanos: None,
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
             enabled: false,
+            ..test_risk_profile("mid-trade-policy")
         })
         .expect("changing risk policy mid-trade does not reset trade P&L");
 }
@@ -5250,14 +5072,7 @@ fn assert_completed_trade_pnl(snapshot: &TradingSnapshot, expected: FixedPoint) 
     );
 }
 
-#[test]
-fn simulated_execution_and_records_survive_restart_and_export() {
-    let directory = TestDirectory::new("restart");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+fn assert_idempotent_entry(service: &TradingService, feed: &crate::MarketFeedInbox) {
     let first = service
         .place_order_caller_priced(market_order("client-open", OrderSide::Buy, 1, 1_000))
         .expect("buy accepted");
@@ -5266,7 +5081,7 @@ fn simulated_execution_and_records_survive_restart_and_export() {
         .place_order_caller_priced(market_order("client-open", OrderSide::Buy, 2, 1_001))
         .expect("duplicate is idempotent");
     assert_eq!(duplicate.id, first.id);
-    let fills = deliver_quote(&service, &feed, &instrument(), 3, 9_975, 10_000);
+    let fills = deliver_quote(service, feed, &instrument(), 3, 9_975, 10_000);
     assert_eq!(fills.len(), 1);
     let open_snapshot = service.snapshot().expect("snapshot");
     assert!(open_snapshot.completed_trade_pnl.is_empty());
@@ -5280,10 +5095,15 @@ fn simulated_execution_and_records_survive_restart_and_export() {
         open_snapshot.position_pnl[0].unrealized_ticks,
         Some(FixedPoint::try_new(-1, 0).expect("unrealized ticks"))
     );
+}
+
+#[test]
+fn simulated_execution_and_records_survive_restart_and_export() {
+    let directory = TestDirectory::new("restart");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
+    assert_idempotent_entry(&service, &feed);
     replace_risk_policy_mid_trade(&service);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("open trade survives a clean shutdown");
+    service.shutdown_for_test("open trade survives a clean shutdown");
     let (service, feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
     service
@@ -5322,11 +5142,13 @@ fn simulated_execution_and_records_survive_restart_and_export() {
     service
         .export(directory.0.join("export"))
         .expect("export succeeds");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
-    let restarted = start_service(&directory);
+    assert_execution_exports(&directory, &snapshot);
+}
+
+fn assert_execution_exports(directory: &TestDirectory, snapshot: &TradingSnapshot) {
+    let restarted = start_service(directory);
     let restored = restarted.snapshot().expect("restored snapshot");
     assert_eq!(restored.orders.len(), 2);
     assert_eq!(restored.orders, snapshot.orders);
@@ -5350,9 +5172,7 @@ fn simulated_execution_and_records_survive_restart_and_export() {
             .expect("JSON export")
             .contains("disciplined trade")
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("restarted service stops");
+    restarted.shutdown_for_test("restarted service stops");
 }
 
 fn assert_filled_lifecycle(accepted: &Order, filled: &Order) {
@@ -5392,24 +5212,7 @@ fn contracts(units: i64) -> FixedPoint {
     FixedPoint::try_new(units, 0).expect("quantity")
 }
 
-#[test]
-fn entry_and_exit_fills_form_one_round_trip_with_its_final_pnl() {
-    let directory = TestDirectory::new("round-trip");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    execute_market_order(&service, &feed, 1, OrderSide::Buy, 1, (9_975, 10_000));
-    let open = service.snapshot().expect("open snapshot");
-    assert_eq!(open.round_trips.len(), 1);
-    assert!(!open.round_trips[0].closed);
-    assert_eq!(open.round_trips[0].exit_fill_id, None);
-    assert_eq!(open.round_trips[0].final_pnl, None);
-    assert_eq!(open.round_trips[0].exit, None);
-
-    execute_market_order(&service, &feed, 2, OrderSide::Sell, 1, (10_100, 10_125));
-    let snapshot = service.snapshot().expect("closed snapshot");
+fn assert_closed_round_trip(snapshot: &TradingSnapshot) {
     assert_eq!(snapshot.fills.len(), 2);
     let [trip] = snapshot.round_trips.as_slice() else {
         panic!("one round trip, not one row per fill");
@@ -5440,6 +5243,23 @@ fn entry_and_exit_fills_form_one_round_trip_with_its_final_pnl() {
     assert_eq!(trip.current_pnl(), trip.final_pnl);
 }
 
+#[test]
+fn entry_and_exit_fills_form_one_round_trip_with_its_final_pnl() {
+    let directory = TestDirectory::new("round-trip");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
+    execute_market_order(&service, &feed, 1, OrderSide::Buy, 1, (9_975, 10_000));
+    let open = service.snapshot().expect("open snapshot");
+    assert_eq!(open.round_trips.len(), 1);
+    assert!(!open.round_trips[0].closed);
+    assert_eq!(open.round_trips[0].exit_fill_id, None);
+    assert_eq!(open.round_trips[0].final_pnl, None);
+    assert_eq!(open.round_trips[0].exit, None);
+
+    execute_market_order(&service, &feed, 2, OrderSide::Sell, 1, (10_100, 10_125));
+    let snapshot = service.snapshot().expect("closed snapshot");
+    assert_closed_round_trip(&snapshot);
+}
+
 fn assert_exit_fill_id_matches_owner_fills(snapshot: &TradingSnapshot) {
     assert!(
         snapshot
@@ -5466,41 +5286,24 @@ fn assert_exit_fill_id_matches_owner_fills(snapshot: &TradingSnapshot) {
     );
 }
 
-#[test]
-fn open_round_trip_pnl_follows_live_marks_and_partial_exits() {
-    let directory = TestDirectory::new("open-round-trip-pnl");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-
-    execute_market_order(&service, &feed, 1, OrderSide::Buy, 2, (9_975, 10_000));
-    let snapshot = service.snapshot().expect("open snapshot");
-    assert_eq!(snapshot.round_trips[0].current_pnl(), Some(price(-2_500)));
-    assert_eq!(snapshot.round_trips[0].final_pnl, None);
-
-    deliver_quote(&service, &feed, &instrument(), 5, 10_100, 10_125);
-    let snapshot = service.snapshot().expect("marked snapshot");
-    assert_eq!(snapshot.round_trips[0].current_pnl(), Some(price(10_000)));
-
-    execute_market_order(&service, &feed, 2, OrderSide::Sell, 1, (10_100, 10_125));
-    let snapshot = service.snapshot().expect("partial exit snapshot");
-    let open_trade = |trips: &[TradeRoundTrip]| {
-        let [open] = trips.iter().filter(|trip| !trip.closed).collect::<Vec<_>>()[..] else {
-            panic!("one open trade, got {trips:?}");
-        };
-        open.clone()
+fn open_trade(trips: &[TradeRoundTrip]) -> &TradeRoundTrip {
+    let [open] = trips.iter().filter(|trip| !trip.closed).collect::<Vec<_>>()[..] else {
+        panic!("one open trade, got {trips:?}");
     };
-    let closing_pnl = |trips: &[TradeRoundTrip]| {
-        trips
-            .iter()
-            .filter(|trip| trip.closed)
-            .map(|trip| (trip.exit.map(|exit| exit.quantity), trip.final_pnl))
-            .collect::<Vec<_>>()
-    };
+    open
+}
+
+fn closing_pnl(trips: &[TradeRoundTrip]) -> Vec<(Option<FixedPoint>, Option<FixedPoint>)> {
+    trips
+        .iter()
+        .filter(|trip| trip.closed)
+        .map(|trip| (trip.exit.map(|exit| exit.quantity), trip.final_pnl))
+        .collect::<Vec<_>>()
+}
+
+fn assert_partial_exit(snapshot: &TradingSnapshot) {
     let open = open_trade(&snapshot.round_trips);
-    assert_exit_fill_id_matches_owner_fills(&snapshot);
+    assert_exit_fill_id_matches_owner_fills(snapshot);
     assert_eq!(open.current_pnl(), Some(price(10_000)));
     assert_eq!(open.final_pnl, None);
     assert_eq!(
@@ -5519,6 +5322,25 @@ fn open_round_trip_pnl_follows_live_marks_and_partial_exits() {
         account.equity,
         "equity is the balance plus open P&L"
     );
+}
+
+#[test]
+fn open_round_trip_pnl_follows_live_marks_and_partial_exits() {
+    let directory = TestDirectory::new("open-round-trip-pnl");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
+
+    execute_market_order(&service, &feed, 1, OrderSide::Buy, 2, (9_975, 10_000));
+    let snapshot = service.snapshot().expect("open snapshot");
+    assert_eq!(snapshot.round_trips[0].current_pnl(), Some(price(-2_500)));
+    assert_eq!(snapshot.round_trips[0].final_pnl, None);
+
+    deliver_quote(&service, &feed, &instrument(), 5, 10_100, 10_125);
+    let snapshot = service.snapshot().expect("marked snapshot");
+    assert_eq!(snapshot.round_trips[0].current_pnl(), Some(price(10_000)));
+
+    execute_market_order(&service, &feed, 2, OrderSide::Sell, 1, (10_100, 10_125));
+    let snapshot = service.snapshot().expect("partial exit snapshot");
+    assert_partial_exit(&snapshot);
 
     deliver_quote(&service, &feed, &instrument(), 7, 10_200, 10_225);
     let snapshot = service.snapshot().expect("updated mark snapshot");
@@ -5527,9 +5349,7 @@ fn open_round_trip_pnl_follows_live_marks_and_partial_exits() {
         Some(price(15_000))
     );
 
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let (restarted, restarted_feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
     let snapshot = restarted.snapshot().expect("restored open snapshot");
@@ -5589,11 +5409,7 @@ fn assert_historical_partial_exits_match_owner(
 #[test]
 fn scale_ins_partial_exits_and_reversals_group_by_position_cycle() {
     let directory = TestDirectory::new("round-trip-reversal");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     // An open ticket keeps the quote subscribed while the position is flat between fills.
     service
         .set_ticket_interest(vec![market_feed::route()])
@@ -5646,34 +5462,21 @@ fn scale_ins_partial_exits_and_reversals_group_by_position_cycle() {
 fn v21_reversal_and_scale_out_accounting_agrees_across_views_and_restart() {
     use crate::clock::Clock;
     let directory = TestDirectory::new("v21-fill-accounting");
-    let (service, clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument");
+    let (service, clock, feed) = registered_awaiting_quote(&directory);
     // An open ticket keeps the quote subscribed while the position is flat between fills.
     service
         .set_ticket_interest(vec![market_feed::route()])
         .expect("ticket interest");
     service
         .register_risk_profile(RiskProfile {
-            account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-            profile_id: "accounting-agreement".to_string(),
-            version: 1,
             // The session starts at the deterministic clock so no session boundary passes
             // during the test.
             session_start_unix_nanos: clock.wall_unix_nanos(),
             session_start_realized_pnl: price(0),
             daily_loss_limit: price(100_000),
-            trailing_drawdown: None,
             trailing_mode: TrailingDrawdownMode::EndOfDay,
             max_contracts: contracts(10),
-            consistency_max_single_trade_percent: None,
-            restricted_until_unix_nanos: None,
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
+            ..test_risk_profile("accounting-agreement")
         })
         .expect("risk profile");
     let steps = [
@@ -5711,14 +5514,12 @@ fn v21_reversal_and_scale_out_accounting_agrees_across_views_and_restart() {
         );
     }
     let before = service.snapshot().expect("before restart");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     assert_v21_accounting_rows(&directory);
     // Restart on the same deterministic clock: a system-clock restart would roll the risk
     // session across every boundary since the fixture epoch and re-baseline realized P&L.
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = clock;
     let restarted = start_service_with_config(configuration);
     let after = restarted.snapshot().expect("after restart");
     assert_eq!(after.fill_realized_pnl, before.fill_realized_pnl);
@@ -5726,9 +5527,7 @@ fn v21_reversal_and_scale_out_accounting_agrees_across_views_and_restart() {
     assert_eq!(after.round_trips, before.round_trips);
     assert_eq!(after.account_pnl, before.account_pnl);
     assert_eq!(after.risk_meters, before.risk_meters);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 fn assert_v21_accounting_rows(directory: &TestDirectory) {
@@ -5776,11 +5575,7 @@ fn assert_v21_accounting_rows(directory: &TestDirectory) {
 #[test]
 fn a_trade_opened_before_retained_history_keeps_its_exit_pnl_without_a_guessed_entry() {
     let directory = TestDirectory::new("round-trip-retention");
-    let (service, _clock, feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, feed) = registered_awaiting_quote(&directory);
     // An open ticket keeps the quote subscribed while the position is flat between fills.
     service
         .set_ticket_interest(vec![market_feed::route()])
@@ -5825,31 +5620,15 @@ fn a_trade_opened_before_retained_history_keeps_its_exit_pnl_without_a_guessed_e
     }
 }
 
-#[test]
-fn risk_profile_cancel_and_lock_state_are_authoritative_and_restart_safe() {
-    let directory = TestDirectory::new("risk");
-    let (service, _clock, _feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+fn assert_practice_risk_limits(service: &TradingService) {
     service
         .register_risk_profile(RiskProfile {
-            account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-            profile_id: "practice-rules".to_string(),
-            version: 1,
-            session_start_unix_nanos: 1,
             session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("session baseline"),
             daily_loss_limit: FixedPoint::try_new(100_000, 2).expect("loss limit"),
             trailing_drawdown: Some(FixedPoint::try_new(200_000, 2).expect("drawdown")),
-            trailing_mode: TrailingDrawdownMode::Intraday,
             max_contracts: FixedPoint::try_new(1, 0).expect("contracts"),
             consistency_max_single_trade_percent: Some(50),
-            restricted_until_unix_nanos: None,
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
+            ..test_risk_profile("practice-rules")
         })
         .expect("risk profile stores");
     let meter = service.snapshot().expect("risk meter snapshot").risk_meters;
@@ -5862,6 +5641,13 @@ fn risk_profile_cancel_and_lock_state_are_authoritative_and_restart_safe() {
         meter[0].contracts_remaining,
         FixedPoint::try_new(1, 0).expect("contracts remaining")
     );
+}
+
+#[test]
+fn risk_profile_cancel_and_lock_state_are_authoritative_and_restart_safe() {
+    let directory = TestDirectory::new("risk");
+    let (service, _clock, _feed) = registered_awaiting_quote(&directory);
+    assert_practice_risk_limits(&service);
 
     let working = service
         .place_order_caller_priced(market_order("risk-open", OrderSide::Buy, 1, 1_000))
@@ -5878,7 +5664,7 @@ fn risk_profile_cancel_and_lock_state_are_authoritative_and_restart_safe() {
         .expect("modify accepted");
     assert_eq!(modified.time_in_force, TimeInForce::GoodTillCancelled);
     let cancelled = service
-        .cancel_order(working.client_order_id.clone())
+        .cancel_order(working.client_order_id)
         .expect("cancel accepted");
     assert_eq!(cancelled.status, OrderStatus::Cancelled);
     assert!(
@@ -5901,9 +5687,7 @@ fn risk_profile_cancel_and_lock_state_are_authoritative_and_restart_safe() {
         .place_order_caller_priced(market_order("risk-locked", OrderSide::Buy, 2, 2_001))
         .expect_err("locked account rejects order");
     assert!(locked.contains("risk-locked"));
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let restarted = start_service(&directory);
     let restored = restarted.snapshot().expect("restored snapshot");
@@ -5920,36 +5704,20 @@ fn risk_profile_cancel_and_lock_state_are_authoritative_and_restart_safe() {
         restarted.snapshot().expect("snapshot").risk_locks,
         [] as [risk::RiskLock; 0]
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("restarted service stops");
+    restarted.shutdown_for_test("restarted service stops");
 }
 
 #[test]
 fn news_time_restriction_blocks_and_persists_a_hard_lock() {
     let directory = TestDirectory::new("news-restriction");
-    let (service, _clock, _feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+    let (service, _clock, _feed) = registered_awaiting_quote(&directory);
     service
         .register_risk_profile(RiskProfile {
-            account_id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
-            profile_id: "news-rules".to_string(),
-            version: 1,
-            session_start_unix_nanos: 1,
-            session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("baseline"),
             daily_loss_limit: FixedPoint::try_new(100_000, 2).expect("loss limit"),
-            trailing_drawdown: None,
             trailing_mode: TrailingDrawdownMode::EndOfDay,
             max_contracts: FixedPoint::try_new(2, 0).expect("contracts"),
-            consistency_max_single_trade_percent: None,
             restricted_until_unix_nanos: Some(5_000),
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
+            ..test_risk_profile("news-rules")
         })
         .expect("restricted profile stores");
     assert!(
@@ -5963,18 +5731,14 @@ fn news_time_restriction_blocks_and_persists_a_hard_lock() {
             .reason
             .contains("news/session restriction")
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let restarted = start_service(&directory);
     assert!(
         restarted.snapshot().expect("snapshot").risk_locks[0]
             .reason
             .contains("news/session restriction")
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -6015,9 +5779,7 @@ fn flatten_closes_positions_and_survives_a_restart() {
         flattened.terminal_unix_nanos,
         Some(flattened.updated_unix_nanos)
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let mut configuration = config(&directory);
     configuration.clock = clock;
@@ -6026,9 +5788,7 @@ fn flatten_closes_positions_and_survives_a_restart() {
     assert_eq!(restored.positions[0].net_quantity.units(), 0);
     assert_eq!(restored.fills.len(), 2);
     assert_eq!(restored.orders, snapshot.orders);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("restarted service stops");
+    restarted.shutdown_for_test("restarted service stops");
 }
 
 #[test]
@@ -6071,9 +5831,21 @@ fn close_position_closes_position_without_cancelling_unrelated_working_limit_ord
         .expect("resting limit order present");
     assert_eq!(limit.status, OrderStatus::Working);
 
+    service.shutdown_for_test("service stops");
+}
+
+fn register_event_lock(service: &TradingService, account_id: &TradingAccountId) {
     service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+        .register_risk_profile(RiskProfile {
+            account_id: account_id.clone(),
+            economic_event_rule: Some(EconomicEventRiskRule {
+                action: EconomicEventRiskAction::Lock,
+                minimum_importance: EconomicEventRiskImportance::High,
+                lead_seconds: 300,
+            }),
+            ..test_risk_profile("high-impact-lock")
+        })
+        .expect("profile registers");
 }
 
 #[test]
@@ -6081,29 +5853,7 @@ fn economic_event_lock_is_profile_driven_durable_and_idempotent() {
     let directory = TestDirectory::new("economic-event-lock");
     let service = start_service(&directory);
     let account_id = TradingAccountId::try_new("aeris-sim-1").expect("account");
-    service
-        .register_risk_profile(RiskProfile {
-            account_id: account_id.clone(),
-            profile_id: "high-impact-lock".to_string(),
-            version: 1,
-            session_start_unix_nanos: 1,
-            session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("baseline"),
-            daily_loss_limit: FixedPoint::try_new(100_000, 2).expect("daily loss"),
-            trailing_drawdown: None,
-            trailing_mode: TrailingDrawdownMode::Intraday,
-            max_contracts: FixedPoint::try_new(5, 0).expect("contracts"),
-            consistency_max_single_trade_percent: None,
-            restricted_until_unix_nanos: None,
-            economic_event_rule: Some(EconomicEventRiskRule {
-                action: EconomicEventRiskAction::Lock,
-                minimum_importance: EconomicEventRiskImportance::High,
-                lead_seconds: 300,
-            }),
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
-        })
-        .expect("profile registers");
+    register_event_lock(&service, &account_id);
     let scheduled = 1_000_000_000_000;
     let observed = scheduled - 60_000_000_000;
     let event = EconomicEventRiskTrigger {
@@ -6139,9 +5889,7 @@ fn economic_event_lock_is_profile_driven_durable_and_idempotent() {
             })
             .expect("distinct event applies");
     }
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let database = rusqlite::Connection::open(&config(&directory).database_path)
         .expect("database reopens for retention assertion");
     let retained_actions = database
@@ -6158,20 +5906,10 @@ fn economic_event_lock_is_profile_driven_durable_and_idempotent() {
         restarted.snapshot().expect("snapshot").risk_locks[0].account_id,
         account_id
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    restarted.shutdown_for_test("service stops");
 }
 
-#[test]
-fn global_flatten_closes_every_registered_account() {
-    let directory = TestDirectory::new("flatten-all");
-    let (service, _clock, feed) = live_feed_service(&directory);
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    bootstrap_live_feed(&feed, &instrument(), market_feed::route());
-    service.status().expect("feed drains");
+fn register_secondary_account(service: &TradingService) -> TradingAccountId {
     let secondary = TradingAccountId::try_new("aeris-sim-2").expect("secondary account");
     service
         .register_account(TradingAccount {
@@ -6185,6 +5923,19 @@ fn global_flatten_closes_every_registered_account() {
             starting_equity: None,
         })
         .expect("secondary account registers");
+    secondary
+}
+
+#[test]
+fn global_flatten_closes_every_registered_account() {
+    let directory = TestDirectory::new("flatten-all");
+    let (service, _clock, feed) = live_feed_service(&directory);
+    service
+        .register_instrument(instrument())
+        .expect("instrument registers");
+    bootstrap_live_feed(&feed, &instrument(), market_feed::route());
+    service.status().expect("feed drains");
+    let secondary = register_secondary_account(&service);
     service
         .place_order_caller_priced(market_order("flatten-all-one", OrderSide::Buy, 1, 1_000))
         .expect("primary order accepted");
@@ -6214,9 +5965,7 @@ fn global_flatten_closes_every_registered_account() {
             .iter()
             .all(|position| position.net_quantity.units() == 0)
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -6245,22 +5994,26 @@ fn reverse_closes_and_reopens_the_exact_opposite_position() {
     assert_eq!(fills.pending_exits, []);
     let position = service.snapshot().expect("snapshot").positions[0].clone();
     assert_eq!(position.net_quantity.units(), -1);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
-#[test]
-fn account_flatten_closes_two_positions_without_desktop_interest_in_second_instrument() {
-    let directory = TestDirectory::new("account-flatten-chartless");
-    let (service, clock, feed) = live_feed_service(&directory);
-    let btc = instrument();
-    let mut eth = instrument();
-    eth.instrument_id =
-        InstrumentId::try_new("instrument:fixture:CME:CLZ6").expect("second instrument");
-    let eth_route = aeris_trading::market::MarketRoute {
+fn register_flatten_instruments(
+    service: &TradingService,
+    feed: &crate::MarketFeedInbox,
+) -> (TradingInstrument, TradingInstrument) {
+    let first = instrument();
+    let mut second = instrument();
+    second.instrument_id =
+        InstrumentId::try_new("instrument:fixture:CME:CLZ6").expect("second instrument id");
+    service
+        .register_instrument(first.clone())
+        .expect("first instrument registers");
+    service
+        .register_instrument(second.clone())
+        .expect("second instrument registers");
+    let second_route = aeris_trading::market::MarketRoute {
         provider_id: "fixture".into(),
-        instrument_id: eth.instrument_id.clone(),
+        instrument_id: second.instrument_id.clone(),
         provider_symbol: "CLZ6".into(),
         display_symbol: "CLZ6".into(),
         venue_id: "CME".into(),
@@ -6268,14 +6021,22 @@ fn account_flatten_closes_two_positions_without_desktop_interest_in_second_instr
         price_scale: 2,
         quantity_scale: 0,
     };
-    service.register_instrument(btc.clone()).expect("btc");
-    service.register_instrument(eth.clone()).expect("eth");
+    // Both instruments carry ticket demand, as they would with open charts; otherwise the
+    // interest recompute evicts the idle instrument's quote-book entry on the next command.
     service
-        .set_ticket_interest(vec![market_feed::route(), eth_route.clone()])
-        .expect("initial desktop interest");
-    bootstrap_live_feed(&feed, &btc, market_feed::route());
-    bootstrap_live_feed(&feed, &eth, eth_route);
+        .set_ticket_interest(vec![market_feed::route(), second_route.clone()])
+        .expect("ticket interest");
+    bootstrap_live_feed(feed, &first, market_feed::route());
+    bootstrap_live_feed(feed, &second, second_route);
     service.status().expect("feed drains");
+    (first, second)
+}
+
+#[test]
+fn account_flatten_closes_two_positions_without_desktop_interest_in_second_instrument() {
+    let directory = TestDirectory::new("account-flatten-chartless");
+    let (service, clock, feed) = live_feed_service(&directory);
+    let (btc, eth) = register_flatten_instruments(&service, &feed);
     service
         .place_order_caller_priced(market_order("btc-entry", OrderSide::Buy, 1, 1_000))
         .expect("btc buy");
@@ -6324,9 +6085,7 @@ fn account_flatten_closes_two_positions_without_desktop_interest_in_second_instr
             .iter()
             .all(|position| position.net_quantity.units() == 0)
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 
     let mut configuration = config(&directory);
     configuration.clock = clock;
@@ -6339,56 +6098,15 @@ fn account_flatten_closes_two_positions_without_desktop_interest_in_second_instr
             .iter()
             .all(|position| position.net_quantity.units() == 0)
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
 fn flatten_scope_isolates_one_account_instrument_pair() {
     let directory = TestDirectory::new("flatten-scope");
     let (service, _clock, feed) = live_feed_service(&directory);
-    let first = instrument();
-    let mut second = instrument();
-    second.instrument_id =
-        InstrumentId::try_new("instrument:fixture:CME:CLZ6").expect("second instrument id");
-    service
-        .register_instrument(first.clone())
-        .expect("first instrument registers");
-    service
-        .register_instrument(second.clone())
-        .expect("second instrument registers");
-    let second_route = aeris_trading::market::MarketRoute {
-        provider_id: "fixture".into(),
-        instrument_id: second.instrument_id.clone(),
-        provider_symbol: "CLZ6".into(),
-        display_symbol: "CLZ6".into(),
-        venue_id: "CME".into(),
-        entitlement_id: None,
-        price_scale: 2,
-        quantity_scale: 0,
-    };
-    // Both instruments carry ticket demand, as they would with open charts; otherwise the
-    // interest recompute evicts the idle instrument's quote-book entry on the next command.
-    service
-        .set_ticket_interest(vec![market_feed::route(), second_route.clone()])
-        .expect("ticket interest");
-    bootstrap_live_feed(&feed, &first, market_feed::route());
-    bootstrap_live_feed(&feed, &second, second_route);
-    service.status().expect("feed drains");
-    let secondary = TradingAccountId::try_new("aeris-sim-2").expect("secondary account");
-    service
-        .register_account(TradingAccount {
-            id: secondary.clone(),
-            display_name: "Secondary SIM".to_string(),
-            environment: AccountEnvironment::Simulated,
-            venue_id: "aeris-sim".to_string(),
-            broker_ref: None,
-            currency: "USD".to_string(),
-            currency_scale: 2,
-            starting_equity: None,
-        })
-        .expect("secondary account registers");
+    let (first, second) = register_flatten_instruments(&service, &feed);
+    let secondary = register_secondary_account(&service);
     let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
     service
         .place_order_caller_priced(market_order("scope-a-one", OrderSide::Buy, 1, 1_000))
@@ -6435,9 +6153,42 @@ fn flatten_scope_isolates_one_account_instrument_pair() {
     assert_eq!(net(&account, &first.instrument_id), Some(0));
     assert_eq!(net(&account, &second.instrument_id), Some(1));
     assert_eq!(net(&secondary, &first.instrument_id), Some(1));
+    service.shutdown_for_test("service stops");
+}
+
+fn open_unpriced_bracket(
+    service: &TradingService,
+    feed: &crate::MarketFeedInbox,
+    unquoted: &TradingInstrument,
+    unquoted_route: aeris_trading::market::MarketRoute,
+) {
+    bootstrap_live_feed(feed, unquoted, unquoted_route);
+    service.status().expect("unquoted terms drain");
     service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+        .place_inline_bracket_caller_priced(PlaceInlineBracket {
+            entry: {
+                let mut entry = market_order("unpriced-entry", OrderSide::Buy, 3, 1_002);
+                entry.instrument_id = unquoted.instrument_id.clone();
+                entry
+            },
+            template: BracketStrategyTemplate {
+                template_id: "unpriced-bracket".to_string(),
+                revision: 1,
+                name: "Unpriced protection".to_string(),
+                stop_offset_ticks: 8,
+                targets: vec![BracketTarget {
+                    offset_ticks: 8,
+                    quantity_percent: 100,
+                }],
+                trailing_stop: None,
+                break_even: None,
+                enabled: true,
+            },
+        })
+        .expect("bracket accepted");
+    push_live_quote(feed, unquoted, 4, 7_975, 8_000, 2);
+    service.status().expect("unquoted entry fills");
+    assert_eq!(service.snapshot().expect("snapshot").fills.len(), 2);
 }
 
 #[test]
@@ -6468,33 +6219,7 @@ fn flatten_keeps_and_reports_positions_without_a_verified_quote() {
     // The unpriced instrument has verified Terms and a Live session, but its only quote
     // later goes stale, so the owner has no verified quote for it and flatten must report
     // it instead of guessing.
-    bootstrap_live_feed(&feed, &unquoted, unquoted_route);
-    service.status().expect("unquoted terms drain");
-    service
-        .place_inline_bracket_caller_priced(PlaceInlineBracket {
-            entry: {
-                let mut entry = market_order("unpriced-entry", OrderSide::Buy, 3, 1_002);
-                entry.instrument_id = unquoted.instrument_id.clone();
-                entry
-            },
-            template: BracketStrategyTemplate {
-                template_id: "unpriced-bracket".to_string(),
-                revision: 1,
-                name: "Unpriced protection".to_string(),
-                stop_offset_ticks: 8,
-                targets: vec![BracketTarget {
-                    offset_ticks: 8,
-                    quantity_percent: 100,
-                }],
-                trailing_stop: None,
-                break_even: None,
-                enabled: true,
-            },
-        })
-        .expect("bracket accepted");
-    push_live_quote(&feed, &unquoted, 4, 7_975, 8_000, 2);
-    service.status().expect("unquoted entry fills");
-    assert_eq!(service.snapshot().expect("snapshot").fills.len(), 2);
+    open_unpriced_bracket(&service, &feed, &unquoted, unquoted_route);
 
     // Both quotes age past the freshness window; only the priced instrument receives a
     // fresh one before the flatten.
@@ -6529,9 +6254,41 @@ fn flatten_keeps_and_reports_positions_without_a_verified_quote() {
             .find(|position| position.instrument_id == priced.instrument_id)
             .is_some_and(|position| position.net_quantity.units() == 0)
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
+}
+
+fn assert_kill_switch_coverage(
+    snapshot: &TradingSnapshot,
+    bracketed_long: &TradingInstrument,
+    protected_short: &TradingInstrument,
+    working_only: &TradingInstrument,
+    stale: &TradingInstrument,
+) {
+    assert_eq!(
+        net_position_on(snapshot, &bracketed_long.instrument_id),
+        Some(0)
+    );
+    assert_eq!(
+        net_position_on(snapshot, &protected_short.instrument_id),
+        Some(0)
+    );
+    assert_eq!(net_position_on(snapshot, &stale.instrument_id), Some(1));
+    assert_eq!(
+        working_orders_on(snapshot, &bracketed_long.instrument_id),
+        0,
+        "the flattened long retires its protection"
+    );
+    assert_eq!(
+        working_orders_on(snapshot, &protected_short.instrument_id),
+        0,
+        "the flattened short retires its protection"
+    );
+    assert_eq!(working_orders_on(snapshot, &working_only.instrument_id), 0);
+    assert_eq!(
+        working_orders_on(snapshot, &stale.instrument_id),
+        2,
+        "the unpriced position keeps its stop and target working"
+    );
 }
 
 #[test]
@@ -6575,30 +6332,12 @@ fn the_kill_switch_flattens_priced_instruments_and_keeps_stale_protection() {
         OrderEventKind::Cancelled,
         aeris_trading::OrderEventReason::KillSwitch,
     );
-    assert_eq!(
-        net_position_on(&snapshot, &bracketed_long.instrument_id),
-        Some(0)
-    );
-    assert_eq!(
-        net_position_on(&snapshot, &protected_short.instrument_id),
-        Some(0)
-    );
-    assert_eq!(net_position_on(&snapshot, &stale.instrument_id), Some(1));
-    assert_eq!(
-        working_orders_on(&snapshot, &bracketed_long.instrument_id),
-        0,
-        "the flattened long retires its protection"
-    );
-    assert_eq!(
-        working_orders_on(&snapshot, &protected_short.instrument_id),
-        0,
-        "the flattened short retires its protection"
-    );
-    assert_eq!(working_orders_on(&snapshot, &working_only.instrument_id), 0);
-    assert_eq!(
-        working_orders_on(&snapshot, &stale.instrument_id),
-        2,
-        "the unpriced position keeps its stop and target working"
+    assert_kill_switch_coverage(
+        &snapshot,
+        &bracketed_long,
+        &protected_short,
+        &working_only,
+        &stale,
     );
     assert!(
         snapshot
@@ -6611,9 +6350,7 @@ fn the_kill_switch_flattens_priced_instruments_and_keeps_stale_protection() {
         .place_order_caller_priced(market_order("after-kill", OrderSide::Buy, 1, 1_004))
         .expect_err("a locked account accepts no new order");
     assert!(refused.contains("AccountLocked"), "{refused}");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     assert_kill_switch_replay(&directory, clock, &snapshot, &stale.instrument_id);
 }
 
@@ -6635,13 +6372,9 @@ fn working_orders_on(snapshot: &TradingSnapshot, instrument_id: &InstrumentId) -
         .count()
 }
 
-/// The four-instrument kill-switch world with entries filled: a bracketed long on the
-/// first instrument, a protected short on the second, a non-protective resting limit on
-/// the third and a bracketed position on the fourth. Returns the instruments in that
-/// order.
-fn kill_switch_world(
+fn register_kill_switch_instruments(
     service: &TradingService,
-    feed: &crate::core::market::feed::MarketFeedInbox,
+    feed: &crate::MarketFeedInbox,
 ) -> [TradingInstrument; 4] {
     let bracketed_long = instrument();
     let mut protected_short = instrument();
@@ -6681,6 +6414,18 @@ fn kill_switch_world(
         .set_ticket_interest(routes)
         .expect("ticket interest");
     service.status().expect("feed drains");
+    instruments
+}
+
+/// The four-instrument kill-switch world with entries filled: a bracketed long on the
+/// first instrument, a protected short on the second, a non-protective resting limit on
+/// the third and a bracketed position on the fourth. Returns the instruments in that
+/// order.
+fn kill_switch_world(
+    service: &TradingService,
+    feed: &crate::core::market::feed::MarketFeedInbox,
+) -> [TradingInstrument; 4] {
+    let instruments = register_kill_switch_instruments(service, feed);
     let bracket =
         |client: &str, side: OrderSide, quantity: u64, at: i64, on: &TradingInstrument| {
             let mut entry = market_order(client, side, quantity, at);
@@ -6773,9 +6518,7 @@ fn assert_kill_switch_replay(
         2,
         "the unpriced position's protection survives the restart"
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("restarted service stops");
+    restarted.shutdown_for_test("restarted service stops");
 }
 
 #[test]
@@ -6798,28 +6541,17 @@ fn reverse_rejected_by_risk_leaves_the_position_untouched() {
     service
         .register_risk_profile(RiskProfile {
             account_id: account.clone(),
-            profile_id: "tight-contracts".to_string(),
-            version: 1,
-            session_start_unix_nanos: 1,
-            session_start_realized_pnl: FixedPoint::try_new(0, 2).expect("baseline"),
             daily_loss_limit: FixedPoint::try_new(100_000, 2).expect("daily"),
-            trailing_drawdown: None,
-            trailing_mode: TrailingDrawdownMode::Intraday,
             max_contracts: FixedPoint::try_new(1, 0).expect("contracts"),
-            consistency_max_single_trade_percent: None,
-            restricted_until_unix_nanos: None,
-            economic_event_rule: None,
-            daily_profit_target: None,
-            maximum_drawdown: None,
-            enabled: true,
+            ..test_risk_profile("tight-contracts")
         })
         .expect("risk profile registers");
     push_live_quote(&feed, &instrument(), 3, 10_100, 10_125, 2);
     service.status().expect("reverse quote");
     let before = service.snapshot().expect("before reverse");
     let error = service
-        .reverse_position_at(account.clone(), instrument().instrument_id)
-        .unwrap_err();
+        .reverse_position_at(account, instrument().instrument_id)
+        .expect_err("reverse position at must fail");
     assert!(
         error.contains("maximum-contract"),
         "risk rejection names the rule: {error}"
@@ -6829,9 +6561,7 @@ fn reverse_rejected_by_risk_leaves_the_position_untouched() {
     assert_eq!(after.fills, before.fills);
     assert_eq!(after.positions, before.positions);
     assert_eq!(after.revision, before.revision);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -6871,9 +6601,7 @@ fn reverse_on_a_locked_account_returns_account_locked_without_a_fill() {
         before,
         "the refused reverse leaves the position and every fact untouched"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 use crate::clock::Clock as _;
@@ -6983,20 +6711,8 @@ fn daily_loss_locked_world(
     service
         .register_instrument(instrument.clone())
         .expect("instrument registers");
-    feed.push(MarketFeedEvent::Terms(InstrumentTerms {
-        route: market_feed::route(),
-        instrument_class: instrument.contract.instrument_class,
-        price_grid: instrument.contract.price_grid,
-        point_value: instrument.contract.point_value,
-        quantity_increment: instrument.contract.order_quantity_increment,
-        currency: instrument.contract.currency.clone(),
-        expiry: instrument.contract.expiry,
-        first_notice: instrument.contract.first_notice,
-        last_trade: instrument.contract.last_trade,
-        session_hours: instrument.contract.session_hours.clone(),
-        session_generation: 1,
-    }))
-    .expect("terms");
+    feed.push(MarketFeedEvent::Terms(market_feed::terms()))
+        .expect("terms");
     open_session_feed(&feed, &instrument);
     service.status().expect("feed drains");
     let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
@@ -7048,6 +6764,33 @@ fn daily_loss_locked_world(
     (service, clock, feed, account)
 }
 
+fn assert_rolled_session(service: &TradingService, account: TradingAccountId) {
+    let rolled = service.snapshot().expect("rolled snapshot");
+    assert_eq!(
+        rolled.risk_sessions,
+        [RiskSession {
+            account_id: account,
+            boundary: RiskSessionBoundary::UtcMidnight,
+            session_start_unix_nanos: rollover_wall_nanos("2026-10-17T00:00:00Z"),
+            session_start_realized_pnl: FixedPoint::try_new(-5_000, 2).expect("rolled baseline"),
+        }],
+        "the rolled session is durable with the realized baseline"
+    );
+    assert!(
+        rolled.risk_locks.is_empty(),
+        "the daily-loss lock released at the boundary"
+    );
+    let meter = &rolled.risk_meters[0];
+    assert_eq!(
+        meter.current_realized_pnl,
+        FixedPoint::try_new(0, 2).expect("zero")
+    );
+    assert_eq!(
+        meter.daily_loss_remaining,
+        FixedPoint::try_new(1_000, 2).expect("limit")
+    );
+}
+
 #[test]
 fn risk_sessions_roll_over_at_the_utc_midnight_boundary() {
     // VAL-TRD-065: the default UTC-midnight boundary resets the daily meter, releases the
@@ -7088,30 +6831,7 @@ fn risk_sessions_roll_over_at_the_utc_midnight_boundary() {
         &clock,
         rollover_wall_nanos("2026-10-17T00:00:01Z"),
     );
-    let rolled = service.snapshot().expect("rolled snapshot");
-    assert_eq!(
-        rolled.risk_sessions,
-        [RiskSession {
-            account_id: account.clone(),
-            boundary: RiskSessionBoundary::UtcMidnight,
-            session_start_unix_nanos: rollover_wall_nanos("2026-10-17T00:00:00Z"),
-            session_start_realized_pnl: FixedPoint::try_new(-5_000, 2).expect("rolled baseline"),
-        }],
-        "the rolled session is durable with the realized baseline"
-    );
-    assert!(
-        rolled.risk_locks.is_empty(),
-        "the daily-loss lock released at the boundary"
-    );
-    let meter = &rolled.risk_meters[0];
-    assert_eq!(
-        meter.current_realized_pnl,
-        FixedPoint::try_new(0, 2).expect("zero")
-    );
-    assert_eq!(
-        meter.daily_loss_remaining,
-        FixedPoint::try_new(1_000, 2).expect("limit")
-    );
+    assert_rolled_session(&service, account);
     // The account trades again immediately after the roll.
     clock.set_wall_unix_nanos(rollover_wall_nanos("2026-10-17T00:00:02Z"));
     let instrument = instrument();
@@ -7132,9 +6852,7 @@ fn risk_sessions_roll_over_at_the_utc_midnight_boundary() {
     service
         .cancel_order(accepted.client_order_id)
         .expect("resting order cancels");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -7147,7 +6865,7 @@ fn a_manual_lock_survives_the_session_rollover() {
         .expect("daily lock clears");
     service
         .lock_account(
-            account.clone(),
+            account,
             "manual hold".to_string(),
             rollover_wall_nanos("2026-10-16T12:00:07Z"),
         )
@@ -7164,9 +6882,7 @@ fn a_manual_lock_survives_the_session_rollover() {
         next.risk_sessions[0].session_start_unix_nanos,
         rollover_wall_nanos("2026-10-18T00:00:00Z")
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -7179,7 +6895,7 @@ fn risk_sessions_survive_restart_within_a_session_and_roll_across_one() {
     )));
     let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(&clock);
     let service = start_service_with_config(configuration);
     service
         .register_risk_profile(risk_profile_for(
@@ -7187,13 +6903,11 @@ fn risk_sessions_survive_restart_within_a_session_and_roll_across_one() {
             rollover_wall_nanos("2026-10-16T12:00:00Z"),
         ))
         .expect("profile registers");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("first stop");
+    service.shutdown_for_test("first stop");
 
     clock.set_wall_unix_nanos(rollover_wall_nanos("2026-10-16T18:00:00Z"));
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(&clock);
     let reopened = start_service_with_config(configuration);
     tick_timer_at(
         &reopened,
@@ -7206,13 +6920,11 @@ fn risk_sessions_survive_restart_within_a_session_and_roll_across_one() {
         rollover_wall_nanos("2026-10-16T12:00:00Z"),
         "a restart inside the session keeps the running session"
     );
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("second stop");
+    reopened.shutdown_for_test("second stop");
 
     clock.set_wall_unix_nanos(rollover_wall_nanos("2026-10-17T01:00:00Z"));
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(&clock);
     let reopened = start_service_with_config(configuration);
     tick_timer_at(
         &reopened,
@@ -7225,9 +6937,7 @@ fn risk_sessions_survive_restart_within_a_session_and_roll_across_one() {
         rollover_wall_nanos("2026-10-17T00:00:00Z"),
         "the first tick after a restart across the boundary rolls the session"
     );
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("final stop");
+    reopened.shutdown_for_test("final stop");
 }
 
 #[test]
@@ -7245,7 +6955,7 @@ fn risk_sessions_roll_over_at_the_configured_chicago_close() {
         ))
         .expect("profile registers");
     service
-        .set_risk_session_boundary(account.clone(), RiskSessionBoundary::ChicagoClose)
+        .set_risk_session_boundary(account, RiskSessionBoundary::ChicagoClose)
         .expect("boundary updates");
     tick_timer_at(
         &service,
@@ -7281,9 +6991,7 @@ fn risk_sessions_roll_over_at_the_configured_chicago_close() {
         rollover_wall_nanos("2027-01-14T23:00:00Z"),
         "the CST boundary rolls at 23:00Z"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -7347,9 +7055,7 @@ fn a_bracket_entry_counts_its_template_stop_as_attached() {
         Some("accepted by local simulated venue"),
         "the bracket entry attaches its template stop"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 #[test]
 fn invalid_json_never_enters_the_store() {
@@ -7365,19 +7071,10 @@ fn invalid_json_never_enters_the_store() {
         })
         .expect_err("invalid JSON rejected");
     assert!(error.contains("valid JSON"));
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
-#[test]
-fn trade_copier_is_durable_bounded_and_checks_each_target_independently() {
-    let directory = TestDirectory::new("copier");
-    let (service, _clock, _feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
+fn register_copy_targets(service: &TradingService) {
     for id in ["aeris-sim-2", "aeris-sim-3"] {
         service
             .register_account(TradingAccount {
@@ -7392,6 +7089,13 @@ fn trade_copier_is_durable_bounded_and_checks_each_target_independently() {
             })
             .expect("account registers");
     }
+}
+
+#[test]
+fn trade_copier_is_durable_bounded_and_checks_each_target_independently() {
+    let directory = TestDirectory::new("copier");
+    let (service, _clock, _feed) = registered_awaiting_quote(&directory);
+    register_copy_targets(&service);
     let blocked = TradingAccountId::try_new("aeris-sim-2").expect("blocked account");
     service
         .lock_account(blocked.clone(), "target kill switch".to_string(), 1)
@@ -7441,36 +7145,19 @@ fn trade_copier_is_durable_bounded_and_checks_each_target_independently() {
     assert!(snapshot.copy_dispatches.iter().any(|dispatch| {
         dispatch.target_account_id.as_str() == "aeris-sim-3" && dispatch.accepted
     }));
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let restarted = start_service(&directory);
     let restored = restarted.snapshot().expect("restored snapshot");
     assert_eq!(restored.trade_copiers.len(), 1);
     assert_eq!(restored.trade_copiers[0].targets.len(), 2);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("restarted service stops");
+    restarted.shutdown_for_test("restarted service stops");
 }
 
 /// Copies the fixture account `aeris-sim-1` to `aeris-sim-2` at half and `aeris-sim-3` at
 /// double its quantity.
 fn register_halving_and_doubling_copier(service: &TradingService) -> TradeCopierConfig {
-    for id in ["aeris-sim-2", "aeris-sim-3"] {
-        service
-            .register_account(TradingAccount {
-                id: TradingAccountId::try_new(id).expect("account id"),
-                display_name: format!("SIM {id}"),
-                environment: AccountEnvironment::Simulated,
-                venue_id: "aeris-sim".to_string(),
-                broker_ref: None,
-                currency: "USD".to_string(),
-                currency_scale: 2,
-                starting_equity: None,
-            })
-            .expect("account registers");
-    }
+    register_copy_targets(service);
     let target = |id: &str, units, scale| TradeCopierTarget {
         account_id: TradingAccountId::try_new(id).expect("target"),
         quantity_multiplier: FixedPoint::try_new(units, scale).expect("multiplier"),
@@ -7507,26 +7194,11 @@ fn place_past_the_copy_dispatch_bound(service: &TradingService) -> String {
     format!("copier-bound-{orders}")
 }
 
-#[test]
-fn the_working_set_publishes_trade_copiers_and_their_bounded_recent_dispatches() {
-    let directory = TestDirectory::new("copier-working-set");
-    let (service, _clock, _feed) =
-        awaiting_quote_fixture(&directory, &instrument(), market_feed::route());
-    service
-        .register_instrument(instrument())
-        .expect("instrument registers");
-    let mut config = register_halving_and_doubling_copier(&service);
+fn assert_copy_quantities(service: &TradingService, config: &TradeCopierConfig) {
     let source = config.source_account_id.clone();
     let halved = config.targets[0].account_id.clone();
     let doubled = config.targets[1].account_id.clone();
     let working_set = || service.request(Command::WorkingSet).expect("working set");
-    let published = working_set();
-    assert_eq!(published.trade_copiers, vec![config.clone()]);
-    assert_eq!(published.copy_dispatches, []);
-
-    service
-        .place_order_caller_priced(market_order("copier-source", OrderSide::Buy, 1, 1_000))
-        .expect("source accepts");
     let published = working_set();
     assert_eq!(published.copy_dispatches.len(), 2);
     let dispatch = |account: &TradingAccountId| {
@@ -7535,7 +7207,6 @@ fn the_working_set_publishes_trade_copiers_and_their_bounded_recent_dispatches()
             .iter()
             .find(|dispatch| &dispatch.target_account_id == account)
             .expect("one dispatch per target")
-            .clone()
     };
     let refused = dispatch(&halved);
     assert_eq!(refused.source_account_id, source);
@@ -7559,6 +7230,22 @@ fn the_working_set_publishes_trade_copiers_and_their_bounded_recent_dispatches()
             .any(|terms| terms.instrument_id == instrument().instrument_id),
         "a dispatch names an instrument the working set describes"
     );
+}
+
+#[test]
+fn the_working_set_publishes_trade_copiers_and_their_bounded_recent_dispatches() {
+    let directory = TestDirectory::new("copier-working-set");
+    let (service, _clock, _feed) = registered_awaiting_quote(&directory);
+    let mut config = register_halving_and_doubling_copier(&service);
+    let working_set = || service.request(Command::WorkingSet).expect("working set");
+    let published = working_set();
+    assert_eq!(published.trade_copiers, vec![config.clone()]);
+    assert_eq!(published.copy_dispatches, []);
+
+    service
+        .place_order_caller_priced(market_order("copier-source", OrderSide::Buy, 1, 1_000))
+        .expect("source accepts");
+    assert_copy_quantities(&service, &config);
 
     let newest = place_past_the_copy_dispatch_bound(&service);
     let published = working_set();
@@ -7597,9 +7284,7 @@ fn the_working_set_publishes_trade_copiers_and_their_bounded_recent_dispatches()
         Some(newest.as_str()),
         "a paused copier copies nothing"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -7640,9 +7325,7 @@ fn bracket_strategy_templates_are_revisioned_and_restart_safe() {
             .expect_err("stale revision rejected")
             .contains("revision must advance")
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 
     let restarted = start_service(&directory);
     assert!(
@@ -7652,29 +7335,10 @@ fn bracket_strategy_templates_are_revisioned_and_restart_safe() {
             .strategy_templates
             .contains(&template)
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("restarted service stops");
+    restarted.shutdown_for_test("restarted service stops");
 }
 
-#[test]
-#[ignore = "manual release-mode D3 storage measurement"]
-fn measured_store_workload_is_bounded_and_restartable() {
-    const EXECUTIONS: u64 = 500;
-    const USER_RECORDS: u64 = 2_000;
-    let directory = TestDirectory::new("measurement");
-    let measured_config = TradingServiceConfig {
-        database_path: directory.0.join("trading.sqlite3"),
-        retention: TradingRetention {
-            maximum_orders: 4_096,
-            maximum_fills: usize::try_from(EXECUTIONS).expect("execution count"),
-            maximum_order_events: usize::try_from(EXECUTIONS * 2).expect("event count"),
-            maximum_user_records_per_kind: usize::try_from(USER_RECORDS).expect("record count"),
-        },
-        clock: Arc::new(crate::clock::SystemClock::default()),
-        execution: ExecutionPolicy::default(),
-    };
-    let service = TradingService::start(measured_config.clone()).expect("service starts");
+fn register_measurement_account_and_instrument(service: &TradingService) {
     service
         .register_account(TradingAccount {
             id: TradingAccountId::try_new("aeris-sim-1").expect("account"),
@@ -7690,6 +7354,27 @@ fn measured_store_workload_is_bounded_and_restartable() {
     service
         .register_instrument(instrument())
         .expect("instrument registers");
+}
+
+#[test]
+#[ignore = "manual release-mode D3 storage measurement"]
+fn measured_store_workload_is_bounded_and_restartable() {
+    const EXECUTIONS: u64 = 500;
+    const USER_RECORDS: u64 = 2_000;
+    let directory = TestDirectory::new("measurement");
+    let measured_config = TradingServiceConfig {
+        database_path: directory.0.join("trading.sqlite3"),
+        retention: TradingRetention {
+            maximum_orders: 4_096,
+            maximum_fills: usize::try_from(EXECUTIONS).expect("execution count"),
+            maximum_order_events: usize::try_from(EXECUTIONS * 2).expect("event count"),
+            user_record_limit_per_kind: usize::try_from(USER_RECORDS).expect("record count"),
+        },
+        clock: Arc::new(crate::clock::SystemClock::default()),
+        execution: ExecutionPolicy::default(),
+    };
+    let service = TradingService::start(measured_config.clone()).expect("service starts");
+    register_measurement_account_and_instrument(&service);
     let write_started = std::time::Instant::now();
     for index in 0..EXECUTIONS {
         let sequence = index * 3 + 1;
@@ -7718,9 +7403,7 @@ fn measured_store_workload_is_bounded_and_restartable() {
             .expect("measurement record");
     }
     let write_elapsed = write_started.elapsed();
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
     let database_bytes = fs::metadata(&measured_config.database_path)
         .expect("database metadata")
         .len();
@@ -7739,9 +7422,7 @@ fn measured_store_workload_is_bounded_and_restartable() {
     println!(
         "D3 sqlite measurement: {EXECUTIONS} executions + {USER_RECORDS} user records in {write_elapsed:?}; quick_check {quick_check_elapsed:?}; reopen {reopen_elapsed:?}; database {database_bytes} bytes"
     );
-    reopened
-        .shutdown_after_owner_exit_for_test()
-        .expect("reopened service stops");
+    reopened.shutdown_for_test("reopened service stops");
 }
 
 #[test]
@@ -7782,7 +7463,5 @@ fn cancelling_a_protective_stop_leaves_it_cancelled() {
         .map(|order| order.client_order_id.as_str().to_string())
         .collect::<Vec<_>>();
     assert!(open.is_empty(), "open orders after cancel: {open:?}");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }

@@ -152,9 +152,7 @@ fn the_daily_profit_target_locks_live_and_refuses_new_exposure() {
         refused.starts_with("AccountLocked") && refused.ends_with("daily profit target reached"),
         "{refused}"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
 #[test]
@@ -210,32 +208,25 @@ fn the_daily_profit_target_locks_at_admission_and_releases_at_the_session_bounda
         Some(money(10_000)),
         "the new session measures its own profit"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
-#[test]
-fn an_intraday_maximum_drawdown_peak_persists_and_its_lock_outlasts_the_session() {
-    let directory = TestDirectory::new("maximum-drawdown-intraday");
-    let (service, clock, feed) = prop_firm_world(&directory);
-    let rule = MaximumDrawdownRule {
-        amount: money(20_000),
-        mode: TrailingDrawdownMode::Intraday,
-        floor_stops_at: None,
-    };
+fn revise_preserving_peak(service: &TradingService, rule: MaximumDrawdownRule) {
+    let mut revision = prop_firm_profile(2, None, Some(rule));
+    revision.daily_loss_limit = money(90_000);
     service
-        .register_risk_profile(prop_firm_profile(1, None, Some(rule)))
-        .expect("profile registers");
+        .register_risk_profile(revision)
+        .expect("revision registers");
     assert_eq!(
-        equity_peak(&service),
-        Some(money(5_000_000)),
-        "registration starts the peak at the current equity"
+        equity_peak(service),
+        Some(money(5_015_000)),
+        "a revision that keeps the rule keeps its peak"
     );
-    buy_one_at_one_hundred(&service, &feed, &clock);
-    quote_at(&service, &feed, &clock, "2026-10-16T12:00:03Z", 3, 10_300);
-    assert_eq!(equity_peak(&service), Some(money(5_015_000)));
-    let raised = meter(&service);
+}
+
+fn assert_raised_drawdown_peak(service: &TradingService) {
+    assert_eq!(equity_peak(service), Some(money(5_015_000)));
+    let raised = meter(service);
     assert_eq!(
         raised.maximum_drawdown.map(|m| m.peak),
         Some(money(5_015_000))
@@ -248,25 +239,41 @@ fn an_intraday_maximum_drawdown_peak_persists_and_its_lock_outlasts_the_session(
         raised.maximum_drawdown.map(|m| m.remaining),
         Some(money(20_000))
     );
+}
+
+fn register_intraday_drawdown(service: &TradingService) -> MaximumDrawdownRule {
+    let rule = MaximumDrawdownRule {
+        amount: money(20_000),
+        mode: TrailingDrawdownMode::Intraday,
+        floor_stops_at: None,
+    };
+    service
+        .register_risk_profile(prop_firm_profile(1, None, Some(rule)))
+        .expect("profile registers");
+    assert_eq!(
+        equity_peak(service),
+        Some(money(5_000_000)),
+        "registration starts the peak at the current equity"
+    );
+    rule
+}
+
+#[test]
+fn an_intraday_maximum_drawdown_peak_persists_and_its_lock_outlasts_the_session() {
+    let directory = TestDirectory::new("maximum-drawdown-intraday");
+    let (service, clock, feed) = prop_firm_world(&directory);
+    let rule = register_intraday_drawdown(&service);
+    buy_one_at_one_hundred(&service, &feed, &clock);
+    quote_at(&service, &feed, &clock, "2026-10-16T12:00:03Z", 3, 10_300);
+    assert_raised_drawdown_peak(&service);
 
     quote_at(&service, &feed, &clock, "2026-10-16T12:00:04Z", 4, 9_950);
     assert!(
         lock_kinds(&service).is_empty(),
         "$49,975.00 is above the floor"
     );
-    let mut revision = prop_firm_profile(2, None, Some(rule));
-    revision.daily_loss_limit = money(90_000);
-    service
-        .register_risk_profile(revision)
-        .expect("revision registers");
-    assert_eq!(
-        equity_peak(&service),
-        Some(money(5_015_000)),
-        "a revision that keeps the rule keeps its peak"
-    );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    revise_preserving_peak(&service, rule);
+    service.shutdown_for_test("service stops");
 
     let (restarted, feed) =
         reopen_awaiting_quote(&directory, &clock, &instrument(), market_feed::route());
@@ -310,9 +317,7 @@ fn an_intraday_maximum_drawdown_peak_persists_and_its_lock_outlasts_the_session(
         .unlock_account(account())
         .expect("explicit unlock");
     assert_eq!(lock_kinds(&restarted), Vec::<RiskLockKind>::new());
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("restarted service stops");
+    restarted.shutdown_for_test("restarted service stops");
 }
 
 #[test]
@@ -382,20 +387,10 @@ fn an_end_of_day_maximum_drawdown_moves_only_at_rollovers_and_stops_trailing() {
     );
     quote_at(&service, &feed, &clock, "2026-10-18T00:00:03Z", 6, 10_000);
     assert_eq!(lock_kinds(&service), [RiskLockKind::MaximumDrawdown]);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }
 
-#[test]
-fn prop_firm_rules_are_validated_and_the_maximum_drawdown_is_practice_only() {
-    let directory = TestDirectory::new("prop-firm-validation");
-    let service = start_service(&directory);
-    let rule = MaximumDrawdownRule {
-        amount: money(20_000),
-        mode: TrailingDrawdownMode::Intraday,
-        floor_stops_at: None,
-    };
+fn assert_invalid_rules_refused(service: &TradingService, rule: MaximumDrawdownRule) {
     let refusals = [
         (
             prop_firm_profile(1, Some(money(0)), None),
@@ -449,6 +444,18 @@ fn prop_firm_rules_are_validated_and_the_maximum_drawdown_is_practice_only() {
             .expect_err("an invalid prop-firm rule is refused");
         assert!(error.contains(expected), "{error} names {expected}");
     }
+}
+
+#[test]
+fn prop_firm_rules_are_validated_and_the_maximum_drawdown_is_practice_only() {
+    let directory = TestDirectory::new("prop-firm-validation");
+    let service = start_service(&directory);
+    let rule = MaximumDrawdownRule {
+        amount: money(20_000),
+        mode: TrailingDrawdownMode::Intraday,
+        floor_stops_at: None,
+    };
+    assert_invalid_rules_refused(&service, rule);
 
     let mut broker_profile = prop_firm_profile(1, None, Some(rule));
     let broker = TradingAccount {
@@ -480,7 +487,5 @@ fn prop_firm_rules_are_validated_and_the_maximum_drawdown_is_practice_only() {
     service
         .register_risk_profile(prop_firm_profile(1, Some(money(10_000)), Some(rule)))
         .expect("a valid practice profile registers");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("service stops");
+    service.shutdown_for_test("service stops");
 }

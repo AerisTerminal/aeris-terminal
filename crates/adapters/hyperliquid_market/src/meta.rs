@@ -7,7 +7,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, btree_map::Entry},
 };
 
 use serde::Deserialize;
@@ -172,25 +172,24 @@ fn decimal_parts(value: &str) -> (&str, &str) {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(non_snake_case)]
+#[serde(rename_all = "camelCase")]
 struct PerpMeta {
     #[serde(default)]
     universe: Vec<PerpAsset>,
     #[serde(default)]
-    collateralToken: Option<u32>,
+    collateral_token: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(non_snake_case)]
+#[serde(rename_all = "camelCase")]
 struct PerpAsset {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    szDecimals: u32,
+    sz_decimals: u32,
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(non_snake_case)]
 struct SpotMeta {
     #[serde(default)]
     universe: Vec<SpotPair>,
@@ -199,7 +198,6 @@ struct SpotMeta {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(non_snake_case)]
 struct SpotPair {
     #[serde(default)]
     name: String,
@@ -211,12 +209,12 @@ struct SpotPair {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(non_snake_case)]
+#[serde(rename_all = "camelCase")]
 struct SpotToken {
     #[serde(default)]
     name: String,
     #[serde(default)]
-    szDecimals: u32,
+    sz_decimals: u32,
     #[serde(default)]
     index: u32,
 }
@@ -246,35 +244,29 @@ pub struct RawMetaBundle {
 /// catalog.
 pub fn decode_catalog(bundle: &RawMetaBundle) -> Result<HyperliquidCatalog, String> {
     let mut instruments = BTreeMap::new();
-    let mut display_collisions = BTreeSet::new();
-
-    let core: PerpMeta = serde_json::from_value(bundle.core_perp_meta.clone())
+    let core = PerpMeta::deserialize(&bundle.core_perp_meta)
         .map_err(|_| "hyperliquid perp meta is malformed".to_string())?;
     if core.universe.is_empty() || core.universe.len() > 10_000 {
         return Err("hyperliquid perp meta is malformed".to_string());
     }
-    let spot: SpotMeta = serde_json::from_value(bundle.spot_meta.clone())
+    let spot = SpotMeta::deserialize(&bundle.spot_meta)
         .map_err(|_| "hyperliquid spot meta is malformed".to_string())?;
     if spot.universe.len() > 10_000 || spot.tokens.len() > 10_000 {
         return Err("hyperliquid spot meta is malformed".to_string());
     }
-    let token_names: BTreeMap<u32, String> = spot
-        .tokens
-        .iter()
-        .map(|token| (token.index, token.name.clone()))
-        .collect();
-    let token_decimals: BTreeMap<u32, u32> = spot
-        .tokens
-        .iter()
-        .map(|token| (token.index, token.szDecimals))
-        .collect();
-    let core_quote = perp_quote_asset(core.collateralToken, &token_names)?;
+    let mut token_names = BTreeMap::new();
+    let mut token_decimals = BTreeMap::new();
+    for token in spot.tokens {
+        token_names.insert(token.index, token.name);
+        token_decimals.insert(token.index, token.sz_decimals);
+    }
+    let core_quote = perp_quote_asset(core.collateral_token, &token_names)?;
     for asset in &core.universe {
         if asset.name.trim().is_empty() || asset.name.len() > 64 {
             continue;
         }
-        let instrument = core_perp_with_quote(&asset.name, core_quote, asset.szDecimals)?;
-        insert_checked(&mut instruments, &mut display_collisions, instrument)?;
+        let instrument = core_perp_with_quote(&asset.name, core_quote, asset.sz_decimals)?;
+        insert_checked(&mut instruments, instrument)?;
     }
 
     for (position, pair) in spot.universe.iter().enumerate() {
@@ -282,61 +274,58 @@ pub fn decode_catalog(bundle: &RawMetaBundle) -> Result<HyperliquidCatalog, Stri
         // fallback for older payloads.
         let fallback = u32::try_from(position).unwrap_or(u32::MAX);
         let pair_index = pair.index.unwrap_or(fallback);
-        if pair.tokens.len() != 2 {
+        let [base, quote] = pair.tokens.as_slice() else {
             continue;
-        }
+        };
         // Sizes settle in the base asset, so the market precision is the
         // base token's `szDecimals` — never the maximum of both sides.
-        let Some(decimals) = token_decimals.get(&pair.tokens[0]).copied() else {
+        let Some(decimals) = token_decimals.get(base).copied() else {
             continue;
         };
-        // Derive the human pair name from token metadata (`HFUN/USDC`);
-        // the raw wire name may itself be an `@<index>` placeholder.
-        let pair_name = match (
-            token_names.get(&pair.tokens[0]),
-            token_names.get(&pair.tokens[1]),
-        ) {
-            (Some(base), Some(quote)) if !base.trim().is_empty() && !quote.trim().is_empty() => {
-                format!("{base}/{quote}")
-            }
-            _ if !pair.name.trim().is_empty() && pair.name.len() <= 64 => pair.name.clone(),
-            _ => continue,
+        let Some(pair_name) = spot_display_name(pair, &token_names) else {
+            continue;
         };
-        let instrument = spot_pair(
-            &pair_name,
-            pair_index,
-            (pair.tokens[0], pair.tokens[1]),
-            decimals,
-        )?;
-        insert_checked(&mut instruments, &mut display_collisions, instrument)?;
+        let instrument = spot_pair(&pair_name, pair_index, (*base, *quote), decimals)?;
+        insert_checked(&mut instruments, instrument)?;
     }
 
     for (dex, meta) in &bundle.builder_metas {
-        let parsed: PerpMeta = serde_json::from_value(meta.clone())
+        let parsed: PerpMeta = PerpMeta::deserialize(meta)
             .map_err(|_| "hyperliquid builder meta is malformed".to_string())?;
-        let quote_asset = perp_quote_asset(parsed.collateralToken, &token_names)?;
+        let quote_asset = perp_quote_asset(parsed.collateral_token, &token_names)?;
         for asset in &parsed.universe {
             if asset.name.trim().is_empty() || asset.name.len() > 64 {
                 continue;
             }
             let instrument =
-                builder_perp_with_quote(dex, &asset.name, quote_asset, asset.szDecimals)?;
-            insert_checked(&mut instruments, &mut display_collisions, instrument)?;
+                builder_perp_with_quote(dex, &asset.name, quote_asset, asset.sz_decimals)?;
+            insert_checked(&mut instruments, instrument)?;
         }
     }
 
     if instruments.is_empty() {
         return Err("hyperliquid catalog is empty".to_string());
     }
-    // Display collisions are legal (identical bases across namespaces); the
-    // stable ids above already keep them distinct. The set is retained only
-    // to prove the invariant in tests.
-    let _ = display_collisions;
+
     Ok(HyperliquidCatalog {
         instruments,
         day_notional_volume: BTreeMap::new(),
         price_increment: BTreeMap::new(),
     })
+}
+
+// Wire names can be @index placeholders. Prefer token names where available.
+fn spot_display_name(pair: &SpotPair, names: &BTreeMap<u32, String>) -> Option<String> {
+    let [base, quote] = pair.tokens.as_slice() else {
+        return None;
+    };
+    match (names.get(base), names.get(quote)) {
+        (Some(base), Some(quote)) if !base.trim().is_empty() && !quote.trim().is_empty() => {
+            Some(format!("{base}/{quote}"))
+        }
+        _ if !pair.name.trim().is_empty() && pair.name.len() <= 64 => Some(pair.name.clone()),
+        _ => None,
+    }
 }
 
 fn perp_quote_asset(
@@ -353,17 +342,14 @@ fn perp_quote_asset(
 
 fn insert_checked(
     instruments: &mut BTreeMap<String, HyperliquidInstrument>,
-    collisions: &mut BTreeSet<String>,
     instrument: HyperliquidInstrument,
 ) -> Result<(), String> {
     instrument.validate()?;
-    if !collisions.insert(instrument.display.clone()) {
-        // Same display seen before in another namespace: allowed, ids differ.
-    }
-    if instruments.contains_key(&instrument.instrument_id) {
+    // Display names may coincide across namespaces. Only stable IDs must be unique.
+    let Entry::Vacant(slot) = instruments.entry(instrument.instrument_id.clone()) else {
         return Err("hyperliquid catalog contains a duplicate market".to_string());
-    }
-    instruments.insert(instrument.instrument_id.clone(), instrument);
+    };
+    slot.insert(instrument);
     Ok(())
 }
 
@@ -525,10 +511,13 @@ mod tests {
         let catalog = decode_catalog(&bundle()).expect("catalog");
         // Core BTC and builder xyz:BTC share the base but not the id.
         assert_ne!(
-            catalog.get("hyperliquid:perp:BTC").unwrap().instrument_id,
+            catalog
+                .get("hyperliquid:perp:BTC")
+                .expect("expected entry")
+                .instrument_id,
             catalog
                 .get("hyperliquid:builder:xyz:BTC")
-                .unwrap()
+                .expect("expected entry")
                 .instrument_id
         );
     }

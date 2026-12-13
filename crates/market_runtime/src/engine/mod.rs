@@ -121,11 +121,26 @@ impl Viewport {
     }
 }
 
+/// Decimal scales supplied by the provider, checked when installing series data.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SeriesScales {
+    pub price: u8,
+    pub quantity: u8,
+}
+
+impl SeriesScales {
+    #[must_use]
+    pub const fn new(price: u8, quantity: u8) -> Self {
+        Self { price, quantity }
+    }
+}
+
+/// Upper bounds on engine resources across all subscriptions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MarketEngineConfig {
-    pub maximum_consumers: NonZeroUsize,
-    pub maximum_series: NonZeroUsize,
-    pub maximum_bars: NonZeroUsize,
+    pub consumers: NonZeroUsize,
+    pub series: NonZeroUsize,
+    pub bars: NonZeroUsize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -201,95 +216,74 @@ impl From<MarketDataValidationError> for EngineError {
     }
 }
 
+fn write_limit(f: &mut fmt::Formatter<'_>, resource: &str, maximum: NonZeroUsize) -> fmt::Result {
+    write!(f, "{resource} limit {maximum} exceeded")
+}
 impl fmt::Display for EngineError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidProviderIdentity => formatter.write_str("provider identity is invalid"),
-            Self::InvalidProviderReconnectPolicy => {
-                formatter.write_str("provider reconnect policy is invalid")
-            }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::InvalidProviderIdentity => "provider identity is invalid",
+            Self::InvalidProviderReconnectPolicy => "provider reconnect policy is invalid",
             Self::DuplicateProvider(provider) => {
-                write!(formatter, "provider {provider} is already registered")
+                return write!(f, "provider {provider} is already registered");
             }
             Self::UnknownProvider(provider) => {
-                write!(formatter, "provider {provider} is not registered")
+                return write!(f, "provider {provider} is not registered");
             }
-            Self::StaleProviderGeneration { .. } => {
-                formatter.write_str("provider generation is stale")
-            }
+            Self::StaleProviderGeneration { .. } => "provider generation is stale",
             Self::ProviderSessionUnavailable(provider) => {
-                write!(formatter, "provider {provider} has no active session")
+                return write!(f, "provider {provider} has no active session");
             }
             Self::UnsupportedProviderRequest { provider, request } => {
-                write!(
-                    formatter,
-                    "provider {provider} does not support {request:?}"
-                )
+                return write!(f, "provider {provider} does not support {request:?}");
             }
-            Self::DuplicateConsumer(consumer) => {
-                write!(formatter, "consumer {} is already registered", consumer.0)
+            Self::DuplicateConsumer(id) => {
+                return write!(f, "consumer {} is already registered", id.0);
             }
-            Self::UnknownConsumer(consumer) => {
-                write!(formatter, "consumer {} is not registered", consumer.0)
+            Self::UnknownConsumer(id) => {
+                return write!(f, "consumer {} is not registered", id.0);
             }
-            Self::ConsumerHasNoSeries(consumer) => {
-                write!(formatter, "consumer {} has no series demand", consumer.0)
+            Self::ConsumerHasNoSeries(id) => {
+                return write!(f, "consumer {} has no series demand", id.0);
             }
-            Self::ConsumerLimitExceeded { maximum } => {
-                write!(formatter, "consumer limit {maximum} exceeded")
-            }
+            Self::ConsumerLimitExceeded { maximum } => return write_limit(f, "consumer", *maximum),
             Self::DataLeaseLimitExceeded { maximum } => {
-                write!(formatter, "market data lease limit {maximum} exceeded")
+                return write_limit(f, "market data lease", *maximum);
             }
-            Self::DataLeaseIdentityExhausted => {
-                formatter.write_str("market data lease identity exhausted")
+            Self::DataLeaseIdentityExhausted => "market data lease identity exhausted",
+            Self::UnknownDataLease(id) => {
+                return write!(f, "market data lease {} is not registered", id.0);
             }
-            Self::UnknownDataLease(lease_id) => {
-                write!(
-                    formatter,
-                    "market data lease {} is not registered",
-                    lease_id.0
-                )
+            Self::InvalidInstrumentStreamKey => "instrument stream identity is invalid",
+            Self::EmptyStreamRequirements => "consumer demand must request at least one stream",
+            Self::StaleConsumerGeneration { .. } => "consumer generation is stale",
+            Self::InvalidViewport => "viewport start must precede end",
+            Self::InvalidSeriesPrecision => "series decimal precision exceeds 18 places",
+            Self::EmptySeries => "series snapshot must contain bars",
+            Self::DiscontinuousSeries { expected, received } => {
+                return write!(
+                    f,
+                    "series sequence gap: expected {expected}, received {received}"
+                );
             }
-            Self::InvalidInstrumentStreamKey => {
-                formatter.write_str("instrument stream identity is invalid")
+            Self::NonIncreasingSeriesTime => "series timestamps must increase",
+            Self::SeriesLimitExceeded { maximum } => return write_limit(f, "series", *maximum),
+            Self::BarLimitExceeded { maximum, requested } => {
+                return write!(
+                    f,
+                    "bar limit {maximum} exceeded by requested total {requested}"
+                );
             }
-            Self::EmptyStreamRequirements => {
-                formatter.write_str("consumer demand must request at least one stream")
-            }
-            Self::StaleConsumerGeneration { .. } => {
-                formatter.write_str("consumer generation is stale")
-            }
-            Self::InvalidViewport => formatter.write_str("viewport start must precede end"),
-            Self::InvalidSeriesPrecision => {
-                formatter.write_str("series decimal precision exceeds 18 places")
-            }
-            Self::EmptySeries => formatter.write_str("series snapshot must contain bars"),
-            Self::DiscontinuousSeries { expected, received } => write!(
-                formatter,
-                "series sequence gap: expected {expected}, received {received}"
-            ),
-            Self::NonIncreasingSeriesTime => formatter.write_str("series timestamps must increase"),
-            Self::SeriesLimitExceeded { maximum } => {
-                write!(formatter, "series limit {maximum} exceeded")
-            }
-            Self::BarLimitExceeded { maximum, requested } => write!(
-                formatter,
-                "bar limit {maximum} exceeded by requested total {requested}"
-            ),
-            Self::StaleSeriesGeneration { .. } => {
-                formatter.write_str("series provider generation is stale")
-            }
+            Self::StaleSeriesGeneration { .. } => "series provider generation is stale",
             Self::ConflictingSeriesGeneration(_) => {
-                formatter.write_str("one provider generation produced conflicting series snapshots")
+                "one provider generation produced conflicting series snapshots"
             }
-            Self::CapacityOverflow => {
-                formatter.write_str("market engine capacity arithmetic overflowed")
-            }
+            Self::CapacityOverflow => "market engine capacity arithmetic overflowed",
             Self::InvalidMarketData(error) => {
-                write!(formatter, "canonical market data is invalid: {error}")
+                return write!(f, "canonical market data is invalid: {error}");
             }
-        }
+        };
+        f.write_str(message)
     }
 }
 
@@ -314,7 +308,7 @@ pub struct MarketEngine {
 impl MarketEngine {
     #[must_use]
     pub fn new(config: MarketEngineConfig) -> Self {
-        Self::with_lease_capacity(config, config.maximum_series)
+        Self::with_lease_capacity(config, config.series)
     }
 
     /// Reserves one shared bounded lease capacity for series and instrument
@@ -322,10 +316,10 @@ impl MarketEngine {
     #[must_use]
     pub fn with_lease_capacity(config: MarketEngineConfig, maximum_leases: NonZeroUsize) -> Self {
         Self {
-            demands: DemandRegistry::new(config.maximum_consumers),
+            demands: DemandRegistry::new(config.consumers),
             data_leases: DataLeaseRegistry::new(maximum_leases),
             providers: ProviderManager::new(),
-            series: SeriesStore::new(config.maximum_series, config.maximum_bars),
+            series: SeriesStore::new(config.series, config.bars),
             subscriptions: SubscriptionRegistry::new(),
             publications: PublicationManager::new(),
         }
@@ -901,19 +895,18 @@ impl MarketEngine {
         series: &BarSeriesKey,
         price_scale: u8,
         quantity_scale: u8,
-        bars: Vec<MarketBar>,
+        bars: impl AsRef<[MarketBar]>,
     ) -> Result<Vec<ConsumerPublication>, EngineError> {
         self.providers
             .verify_generation(&series.provider_id, provider_generation)?;
         self.providers
             .verify_request(&series.provider_id, ProviderRequest::HistoricalBars)?;
-        let bars = bars.into_boxed_slice();
         let snapshot = self.series.install(
             series.clone(),
             provider_generation,
             price_scale,
             quantity_scale,
-            &bars,
+            bars.as_ref(),
         )?;
         self.publish_snapshot(series, &snapshot)
     }
@@ -933,22 +926,20 @@ impl MarketEngine {
         &mut self,
         provider_generation: ProviderGeneration,
         series: &BarSeriesKey,
-        price_scale: u8,
-        quantity_scale: u8,
-        bars: Vec<MarketBar>,
+        scales: SeriesScales,
+        bars: impl AsRef<[MarketBar]>,
         publish: bool,
     ) -> Result<Vec<ConsumerPublication>, EngineError> {
         self.providers
             .verify_generation(&series.provider_id, provider_generation)?;
         self.providers
             .verify_request(&series.provider_id, ProviderRequest::HistoricalBars)?;
-        let bars = bars.into_boxed_slice();
         let snapshot = self.series.replace_covering(
             series,
             provider_generation,
-            price_scale,
-            quantity_scale,
-            &bars,
+            scales.price,
+            scales.quantity,
+            bars.as_ref(),
         )?;
         if publish {
             self.publish_snapshot(series, &snapshot)
@@ -971,22 +962,20 @@ impl MarketEngine {
         &mut self,
         provider_generation: ProviderGeneration,
         series: &BarSeriesKey,
-        price_scale: u8,
-        quantity_scale: u8,
-        bars: Vec<MarketBar>,
+        scales: SeriesScales,
+        bars: impl AsRef<[MarketBar]>,
         publish: bool,
     ) -> Result<Vec<ConsumerPublication>, EngineError> {
         self.providers
             .verify_generation(&series.provider_id, provider_generation)?;
         self.providers
             .verify_request(&series.provider_id, ProviderRequest::HistoricalBars)?;
-        let bars = bars.into_boxed_slice();
         let snapshot = self.series.replace_window(
             series,
             provider_generation,
-            price_scale,
-            quantity_scale,
-            &bars,
+            scales.price,
+            scales.quantity,
+            bars.as_ref(),
         )?;
         if publish {
             self.publish_snapshot(series, &snapshot)
@@ -1021,22 +1010,19 @@ impl MarketEngine {
         &mut self,
         provider_generation: ProviderGeneration,
         series: &BarSeriesKey,
-        price_scale: u8,
-        quantity_scale: u8,
-        bars: Vec<MarketBar>,
+        scales: SeriesScales,
+        bars: impl AsRef<[MarketBar]>,
         forming: bool,
     ) -> Result<Vec<ConsumerPublication>, EngineError> {
         self.providers
             .verify_generation(&series.provider_id, provider_generation)?;
         self.providers
             .verify_request(&series.provider_id, ProviderRequest::RealtimeBars)?;
-        let bars = bars.into_boxed_slice();
         let snapshot = self.series.install_realtime(
             series.clone(),
             provider_generation,
-            price_scale,
-            quantity_scale,
-            &bars,
+            scales,
+            bars.as_ref(),
             forming,
         )?;
         self.publish_snapshot(series, &snapshot)
@@ -1068,8 +1054,7 @@ impl MarketEngine {
         &mut self,
         provider_generation: ProviderGeneration,
         series: &BarSeriesKey,
-        price_scale: u8,
-        quantity_scale: u8,
+        scales: SeriesScales,
         bar: MarketBar,
         forming: bool,
     ) -> Result<Vec<ConsumerSeriesUpdate>, EngineError> {
@@ -1077,14 +1062,9 @@ impl MarketEngine {
             .verify_generation(&series.provider_id, provider_generation)?;
         self.providers
             .verify_request(&series.provider_id, ProviderRequest::RealtimeBars)?;
-        let tail = self.series.install_realtime_tail(
-            series,
-            provider_generation,
-            price_scale,
-            quantity_scale,
-            bar,
-            forming,
-        )?;
+        let tail =
+            self.series
+                .install_realtime_tail(series, provider_generation, scales, bar, forming)?;
         self.demands
             .matching(series)
             .into_iter()
@@ -1355,9 +1335,9 @@ mod tests {
         maximum_bars: usize,
     ) -> MarketEngine {
         let mut engine = MarketEngine::new(MarketEngineConfig {
-            maximum_consumers: NonZeroUsize::new(maximum_consumers).expect("consumer bound"),
-            maximum_series: NonZeroUsize::new(maximum_series).expect("series bound"),
-            maximum_bars: NonZeroUsize::new(maximum_bars).expect("bar bound"),
+            consumers: NonZeroUsize::new(maximum_consumers).expect("consumer bound"),
+            series: NonZeroUsize::new(maximum_series).expect("series bound"),
+            bars: NonZeroUsize::new(maximum_bars).expect("bar bound"),
         });
         engine
             .register_provider(
@@ -1734,18 +1714,36 @@ mod tests {
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
             .expect("history installs");
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            )
             .expect("forming bar appends");
         let mut revised = bars(3);
         revised[2].close = 106;
         let publication = engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, revised, true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                revised,
+                true,
+            )
             .expect("forming bar revises");
         assert_eq!(publication, [] as [publication::ConsumerPublication; 0]);
         let mut corrupted = bars(4);
         corrupted[0].close = 106;
         assert!(matches!(
-            engine.install_realtime(provider_generation(1), &btc, 2, 8, corrupted, true),
+            engine.install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                corrupted,
+                true
+            ),
             Err(EngineError::ConflictingSeriesGeneration(_))
         ));
     }
@@ -1758,12 +1756,24 @@ mod tests {
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
             .expect("history installs");
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            )
             .expect("covering realtime state installs");
         let mut revised = bars(3).pop().expect("forming bar exists");
         revised.close = 106;
         engine
-            .install_realtime_tail(provider_generation(1), &btc, 2, 8, revised, true)
+            .install_realtime_tail(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                revised,
+                true,
+            )
             .expect("forming tail remains incrementally revisable");
         let snapshot = engine
             .series_snapshot(&btc)
@@ -1787,8 +1797,7 @@ mod tests {
             .install_realtime_tail(
                 provider_generation(1),
                 &btc,
-                2,
-                8,
+                SeriesScales::new(2, 8),
                 bars(3).pop().expect("third bar"),
                 true,
             )
@@ -1797,8 +1806,7 @@ mod tests {
             .install_realtime_tail(
                 provider_generation(1),
                 &btc,
-                2,
-                8,
+                SeriesScales::new(2, 8),
                 bars(4).pop().expect("fourth bar"),
                 true,
             )
@@ -1836,12 +1844,24 @@ mod tests {
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
             .expect("history installs");
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            )
             .expect("forming bar appends");
         let mut repaired = bars(3);
         repaired[2].close = 107;
         engine
-            .replace_covering_history(provider_generation(1), &btc, 2, 8, repaired, true)
+            .replace_covering_history(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                repaired,
+                true,
+            )
             .expect("covering repair installs");
 
         let snapshot = engine
@@ -1860,7 +1880,13 @@ mod tests {
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
             .expect("history installs");
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            )
             .expect("forming tail appends");
 
         let mut repaired = bars(3);
@@ -1869,7 +1895,13 @@ mod tests {
             bar.exchange_timestamp_unix_nanos -= 60_000_000_000;
         }
         engine
-            .replace_covering_history(provider_generation(1), &btc, 2, 8, repaired, true)
+            .replace_covering_history(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                repaired,
+                true,
+            )
             .expect("older covering repair installs");
 
         let snapshot = engine.series_snapshot(&btc).expect("series materializes");
@@ -1897,7 +1929,13 @@ mod tests {
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
             .expect("history installs");
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            )
             .expect("forming tail appends");
         let before = engine.series_snapshot(&btc).expect("live snapshot");
         assert!(before.forming);
@@ -1908,7 +1946,13 @@ mod tests {
             bar.exchange_timestamp_unix_nanos -= 3_600_000_000_000;
         }
         engine
-            .replace_history_window(provider_generation(1), &btc, 2, 8, historical, true)
+            .replace_history_window(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                historical,
+                true,
+            )
             .expect("detached historical window replaces canonical state");
 
         let after = engine.series_snapshot(&btc).expect("historical window");
@@ -1945,7 +1989,13 @@ mod tests {
             .expect("new session begins");
 
         assert!(matches!(
-            engine.replace_history_window(provider_generation(1), &btc, 2, 8, bars(1), true,),
+            engine.replace_history_window(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(1),
+                true,
+            ),
             Err(EngineError::StaleProviderGeneration { .. })
         ));
         let after = engine
@@ -1969,7 +2019,13 @@ mod tests {
         let before = engine.series_snapshot(&eth).expect("second snapshot");
 
         assert!(matches!(
-            engine.replace_history_window(provider_generation(1), &eth, 2, 8, bars(3), true,),
+            engine.replace_history_window(
+                provider_generation(1),
+                &eth,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            ),
             Err(EngineError::BarLimitExceeded { requested: 6, .. })
         ));
         assert_eq!(engine.metrics().stored_bars, 5);
@@ -1987,13 +2043,25 @@ mod tests {
             .install_history(provider_generation(1), &btc, 2, 8, bars(3))
             .expect("history installs");
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(4), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(4),
+                true,
+            )
             .expect("forming bar appends");
 
         let mut repaired = bars(3);
         repaired[0].close = 101;
         engine
-            .replace_covering_history(provider_generation(1), &btc, 2, 8, repaired, true)
+            .replace_covering_history(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                repaired,
+                true,
+            )
             .expect("repair ending before forming tail installs");
 
         let snapshot = engine
@@ -2006,17 +2074,74 @@ mod tests {
         assert_eq!(snapshot.bars[3].source_sequence, 4);
     }
 
-    #[test]
-    fn realtime_tail_revisions_share_completed_history_until_bucket_roll() {
+    fn subscribed_tail_engine(btc: &BarSeriesKey) -> MarketEngine {
         let mut engine = engine(2, 1, 8);
-        let btc = series("rithmic:spot:BTC-USD");
         register(&mut engine, 1, 1);
         register(&mut engine, 2, 1);
         for consumer in 1..=2 {
             engine
-                .set_series_demand(id(consumer), generation(1), &btc)
+                .set_series_demand(id(consumer), generation(1), btc)
                 .expect("demand installs");
         }
+        engine
+    }
+
+    fn assert_rolled_tail_repairs(
+        engine: &mut MarketEngine,
+        btc: &BarSeriesKey,
+        mut repaired: Vec<MarketBar>,
+    ) {
+        repaired[2].close = 107;
+        engine
+            .replace_covering_history(
+                provider_generation(1),
+                btc,
+                SeriesScales::new(2, 8),
+                repaired,
+                true,
+            )
+            .expect("closed tail repairs after a live bucket roll");
+        assert_eq!(engine.metrics().stored_bars, 4);
+        assert_eq!(
+            engine
+                .series_snapshot(btc)
+                .expect("repaired series materializes")
+                .bars[2]
+                .close,
+            107
+        );
+    }
+    fn append_shared_tail(
+        engine: &mut MarketEngine,
+        btc: &BarSeriesKey,
+        completed: &Arc<[MarketBar]>,
+    ) -> MarketBar {
+        let tail = bars(3).pop().expect("tail exists");
+        let first = engine
+            .install_realtime_tail(
+                provider_generation(1),
+                btc,
+                SeriesScales::new(2, 8),
+                tail,
+                true,
+            )
+            .expect("tail appends");
+        assert_eq!(first.len(), 2);
+        assert_eq!(engine.metrics().stored_bars, 3);
+        assert!(Arc::ptr_eq(
+            completed,
+            &engine
+                .series
+                .completed_bars(btc)
+                .expect("completed history remains shared")
+        ));
+        tail
+    }
+
+    #[test]
+    fn realtime_tail_revisions_share_completed_history_until_bucket_roll() {
+        let btc = series("rithmic:spot:BTC-USD");
+        let mut engine = subscribed_tail_engine(&btc);
         engine
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
             .expect("history installs");
@@ -2025,23 +2150,17 @@ mod tests {
             .completed_bars(&btc)
             .expect("completed history is retained");
 
-        let mut tail = bars(3).pop().expect("tail exists");
-        let first = engine
-            .install_realtime_tail(provider_generation(1), &btc, 2, 8, tail, true)
-            .expect("tail appends");
-        assert_eq!(first.len(), 2);
-        assert_eq!(engine.metrics().stored_bars, 3);
-        assert!(Arc::ptr_eq(
-            &completed,
-            &engine
-                .series
-                .completed_bars(&btc)
-                .expect("completed history remains shared")
-        ));
+        let mut tail = append_shared_tail(&mut engine, &btc, &completed);
 
         tail.close = 106;
         let revised = engine
-            .install_realtime_tail(provider_generation(1), &btc, 2, 8, tail, true)
+            .install_realtime_tail(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                tail,
+                true,
+            )
             .expect("forming tail revises");
         assert_eq!(revised.len(), 2);
         assert!(revised.iter().all(|update| update.bar.close == 106));
@@ -2055,7 +2174,13 @@ mod tests {
 
         let next = bars(4).pop().expect("next tail exists");
         engine
-            .install_realtime_tail(provider_generation(1), &btc, 2, 8, next, true)
+            .install_realtime_tail(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                next,
+                true,
+            )
             .expect("next bucket appends");
         assert_eq!(engine.metrics().stored_bars, 4);
         assert!(!Arc::ptr_eq(
@@ -2071,20 +2196,7 @@ mod tests {
         assert_eq!(snapshot.bars.len(), 4);
         assert_eq!(snapshot.bars[2].close, 106);
 
-        let mut repaired = snapshot.bars.to_vec();
-        repaired[2].close = 107;
-        engine
-            .replace_covering_history(provider_generation(1), &btc, 2, 8, repaired, true)
-            .expect("closed tail repairs after a live bucket roll");
-        assert_eq!(engine.metrics().stored_bars, 4);
-        assert_eq!(
-            engine
-                .series_snapshot(&btc)
-                .expect("repaired series materializes")
-                .bars[2]
-                .close,
-            107
-        );
+        assert_rolled_tail_repairs(&mut engine, &btc, snapshot.bars.to_vec());
     }
 
     #[test]
@@ -2095,7 +2207,13 @@ mod tests {
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
             .expect("history installs");
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            )
             .expect("forming tail appends");
         let completed = engine
             .install_history(provider_generation(1), &btc, 2, 8, bars(2))
@@ -2108,7 +2226,13 @@ mod tests {
         assert_eq!(snapshot.bars.len(), 3);
 
         engine
-            .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+            .install_realtime(
+                provider_generation(1),
+                &btc,
+                SeriesScales::new(2, 8),
+                bars(3),
+                true,
+            )
             .expect("forming tail resumes");
         let mut finalized = bars(3);
         finalized[2].close = 106;
@@ -2223,18 +2347,20 @@ mod tests {
         register_quotes_provider(&mut engine);
         let key = InstrumentStreamKey {
             provider: "quotes".into(),
-            instrument: InstrumentId::try_new("BTC").unwrap(),
+            instrument: InstrumentId::try_new("BTC").expect("valid instrument id"),
             entitlement: Some("public".into()),
         };
         let quotes = StreamRequirements::NONE.with(MarketStream::Quotes);
         let keys = std::collections::BTreeSet::from([key.clone()]);
         engine
             .set_instrument_leases(LeaseOwner::Trading, keys.clone(), quotes)
-            .unwrap();
+            .expect("set instrument leases");
         engine
-            .set_instrument_leases(LeaseOwner::PriceAlerts, keys.clone(), quotes)
-            .unwrap();
-        let standalone = engine.acquire_instrument_lease(&key, quotes).unwrap();
+            .set_instrument_leases(LeaseOwner::PriceAlerts, keys, quotes)
+            .expect("set instrument leases");
+        let standalone = engine
+            .acquire_instrument_lease(&key, quotes)
+            .expect("acquire instrument lease");
         assert_eq!(
             engine.instrument_subscriptions().collect::<Vec<_>>(),
             vec![(key.clone(), quotes)]
@@ -2246,7 +2372,7 @@ mod tests {
                 std::collections::BTreeSet::default(),
                 quotes,
             )
-            .unwrap();
+            .expect("set instrument leases");
         assert_eq!(engine.instrument_subscriptions().count(), 1);
         assert!(engine.release_data_lease(standalone));
         assert_eq!(engine.instrument_subscriptions().count(), 1);
@@ -2256,7 +2382,7 @@ mod tests {
                 std::collections::BTreeSet::default(),
                 quotes,
             )
-            .unwrap();
+            .expect("set instrument leases");
         assert_eq!(engine.instrument_subscriptions().count(), 0);
         assert_eq!(engine.data_lease_count(), 0);
     }
@@ -2267,18 +2393,18 @@ mod tests {
         register_quotes_provider(&mut engine);
         let key = |instrument| InstrumentStreamKey {
             provider: "quotes".into(),
-            instrument: InstrumentId::try_new(instrument).unwrap(),
+            instrument: InstrumentId::try_new(instrument).expect("valid instrument id"),
             entitlement: None,
         };
         let quotes = StreamRequirements::NONE.with(MarketStream::Quotes);
         let original = key("BTC");
         engine
             .set_instrument_leases(LeaseOwner::Trading, [original.clone()].into(), quotes)
-            .unwrap();
+            .expect("set instrument leases");
         let study = series("rithmic:spot:ETH-USD");
         let (study_lease, _) = engine
             .acquire_data_lease(&study, StreamRequirements::BARS)
-            .unwrap();
+            .expect("acquire data lease");
         assert!(matches!(
             engine.set_instrument_leases(
                 LeaseOwner::Trading,
@@ -2294,7 +2420,7 @@ mod tests {
         assert!(engine.release_data_lease(study_lease));
         engine
             .set_instrument_leases(LeaseOwner::Trading, [key("ETH")].into(), quotes)
-            .unwrap();
+            .expect("set instrument leases");
         assert_eq!(engine.data_lease_count(), 1);
     }
 
@@ -2312,7 +2438,7 @@ mod tests {
                     reconnect_delay: std::time::Duration::from_millis(250),
                 },
             )
-            .unwrap();
+            .expect("register provider");
     }
 
     #[test]
@@ -2523,7 +2649,13 @@ mod tests {
         assert!(!engine.has_publication(id(1)));
         assert_eq!(
             engine
-                .install_realtime(provider_generation(1), &btc, 2, 8, bars(3), true)
+                .install_realtime(
+                    provider_generation(1),
+                    &btc,
+                    SeriesScales::new(2, 8),
+                    bars(3),
+                    true
+                )
                 .expect("parked state remains cacheable"),
             [] as [publication::ConsumerPublication; 0]
         );
@@ -2605,8 +2737,7 @@ mod tests {
                 .install_realtime_tail(
                     provider_generation(1),
                     &key,
-                    2,
-                    0,
+                    SeriesScales::new(2, 0),
                     bars(7)[index],
                     index == 6,
                 )
@@ -2635,11 +2766,17 @@ mod tests {
         let key = series("rithmic:spot:BTC-USD");
         let input = bars(140);
         engine
-            .install_history(provider_generation(1), &key, 2, 0, input[..4].to_vec())
+            .install_history(provider_generation(1), &key, 2, 0, &input[..4])
             .expect("history");
         for bar in &input[4..] {
             engine
-                .install_realtime_tail(provider_generation(1), &key, 2, 0, *bar, true)
+                .install_realtime_tail(
+                    provider_generation(1),
+                    &key,
+                    SeriesScales::new(2, 0),
+                    *bar,
+                    true,
+                )
                 .expect("live append");
         }
         let old = engine.series_view(&key).expect("view");

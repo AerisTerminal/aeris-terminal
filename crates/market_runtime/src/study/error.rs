@@ -137,59 +137,60 @@ impl fmt::Display for StudyRuntimeError {
             Self::OutputGenerationExhausted => {
                 formatter.write_str("study output generation exhausted")
             }
-            Self::DependencyIndexOutOfBounds {
-                study_id,
-                dependency_index,
-            } => write!(
-                formatter,
-                "study {} has no dependency at index {dependency_index}",
-                study_id.get()
-            ),
-            Self::DependencyIsNotMarket {
-                study_id,
-                dependency_index,
-            } => write!(
-                formatter,
-                "study {} dependency {dependency_index} is not a market series",
-                study_id.get()
-            ),
-            Self::CrossConsumerDependency { .. }
+            Self::DependencyIndexOutOfBounds { .. }
+            | Self::DependencyIsNotMarket { .. }
+            | Self::CrossConsumerDependency { .. }
             | Self::DependencyOrderViolation { .. }
             | Self::OutputInterfaceChanged(_) => fmt_dependency_contract_error(self, formatter),
-            Self::StudyNotExecutable(study_id) => {
-                write!(formatter, "study {} has no native program", study_id.get())
-            }
-            Self::OutputPointLimitExceeded { maximum, requested } => write!(
-                formatter,
-                "study output point limit {maximum} exceeded by {requested} rows"
-            ),
-            Self::TotalOutputPointLimitExceeded { maximum, requested } => write!(
-                formatter,
-                "study runtime output point limit {maximum} exceeded by {requested} values"
-            ),
-            Self::StateMemoryLimitExceeded { maximum, requested } => write!(
-                formatter,
-                "study state limit {maximum} bytes exceeded by {requested} bytes"
-            ),
-            Self::TotalStateMemoryLimitExceeded { maximum, requested } => write!(
-                formatter,
-                "study runtime state limit {maximum} bytes exceeded by {requested} bytes"
-            ),
-            Self::StateInitializationRejected { detail } => {
-                write!(formatter, "study state initialization failed: {detail}")
-            }
-            Self::ExecutionRejected { study_id, detail } => {
-                write!(
-                    formatter,
-                    "study {} execution failed: {detail}",
-                    study_id.get()
-                )
-            }
+            Self::StudyNotExecutable(_)
+            | Self::OutputPointLimitExceeded { .. }
+            | Self::TotalOutputPointLimitExceeded { .. }
+            | Self::StateMemoryLimitExceeded { .. }
+            | Self::TotalStateMemoryLimitExceeded { .. }
+            | Self::StateInitializationRejected { .. }
+            | Self::ExecutionRejected { .. } => fmt_execution_error(self, formatter),
             Self::MarketDemand(error) => write!(formatter, "study market demand failed: {error}"),
         }
     }
 }
 
+fn fmt_execution_error(
+    error: &StudyRuntimeError,
+    formatter: &mut fmt::Formatter<'_>,
+) -> fmt::Result {
+    match error {
+        StudyRuntimeError::StudyNotExecutable(study_id) => {
+            write!(formatter, "study {} has no native program", study_id.get())
+        }
+        StudyRuntimeError::OutputPointLimitExceeded { maximum, requested } => write!(
+            formatter,
+            "study output point limit {maximum} exceeded by {requested} rows"
+        ),
+        StudyRuntimeError::TotalOutputPointLimitExceeded { maximum, requested } => write!(
+            formatter,
+            "study runtime output point limit {maximum} exceeded by {requested} values"
+        ),
+        StudyRuntimeError::StateMemoryLimitExceeded { maximum, requested } => write!(
+            formatter,
+            "study state limit {maximum} bytes exceeded by {requested} bytes"
+        ),
+        StudyRuntimeError::TotalStateMemoryLimitExceeded { maximum, requested } => write!(
+            formatter,
+            "study runtime state limit {maximum} bytes exceeded by {requested} bytes"
+        ),
+        StudyRuntimeError::StateInitializationRejected { detail } => {
+            write!(formatter, "study state initialization failed: {detail}")
+        }
+        StudyRuntimeError::ExecutionRejected { study_id, detail } => {
+            write!(
+                formatter,
+                "study {} execution failed: {detail}",
+                study_id.get()
+            )
+        }
+        _ => Err(fmt::Error),
+    }
+}
 fn fmt_setting_error(error: &StudyRuntimeError, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     match error {
         StudyRuntimeError::TooManySettings { maximum } => {
@@ -217,6 +218,22 @@ fn fmt_dependency_contract_error(
     formatter: &mut fmt::Formatter<'_>,
 ) -> fmt::Result {
     match error {
+        StudyRuntimeError::DependencyIndexOutOfBounds {
+            study_id,
+            dependency_index,
+        } => write!(
+            formatter,
+            "study {} has no dependency at index {dependency_index}",
+            study_id.get()
+        ),
+        StudyRuntimeError::DependencyIsNotMarket {
+            study_id,
+            dependency_index,
+        } => write!(
+            formatter,
+            "study {} dependency {dependency_index} is not a market series",
+            study_id.get()
+        ),
         StudyRuntimeError::CrossConsumerDependency {
             study_id,
             dependency,

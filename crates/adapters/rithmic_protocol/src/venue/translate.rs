@@ -280,7 +280,7 @@ pub(super) fn broker_fill(
 
 /// The account's net position in one instrument; `None` without a reported net quantity.
 pub(super) fn venue_position(row: &RithmicInstrumentPnl) -> Option<VenuePosition> {
-    let net = row.quantities.net_quantity?;
+    let net = row.quantities.net?;
     Some(VenuePosition {
         instrument_id: instrument(&row.exchange, &row.symbol)?,
         net_quantity: FixedPoint::try_new(i64::from(net), 0).ok()?,
@@ -511,6 +511,10 @@ mod tests {
         );
         assert!(!snapshot_working(None, Some(&notification)));
 
+        let mut incomplete = notification.clone();
+        incomplete.order.side = None;
+        assert!(broker_fill(&incomplete, 99).is_none());
+
         let exit = RithmicExchangeOrderNotification {
             order: RithmicOrderDetails {
                 original_basket_id: Some("entry".into()),
@@ -533,7 +537,7 @@ mod tests {
             symbol: "ESZ5".into(),
             exchange: "CME".into(),
             quantities: RithmicPositionQuantities {
-                net_quantity: Some(-2),
+                net: Some(-2),
                 ..RithmicPositionQuantities::default()
             },
             average_open_fill_price: Some(decimal(5_000_125, 3)),
@@ -550,7 +554,7 @@ mod tests {
         assert_eq!(position.open_pnl, Some(point(-125, 0)));
         let flat = RithmicInstrumentPnl {
             quantities: RithmicPositionQuantities {
-                net_quantity: Some(0),
+                net: Some(0),
                 ..RithmicPositionQuantities::default()
             },
             ..row.clone()

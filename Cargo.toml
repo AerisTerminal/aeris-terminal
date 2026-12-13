@@ -95,16 +95,17 @@ regex = "=1.13.2"
 ropey = { version = "=2.0.0-beta.1", features = ["metric_chars", "metric_lines_lf", "metric_utf16"] }
 schemars = "=1.2.3"
 smallvec = "=1.16.6"
-sum-tree = { version = "=0.2.0", package = "zed-sum-tree" }
+sum-tree = { package = "gpui_sum_tree", git = "https://github.com/zed-industries/gpui", rev = "29358526635178823e10facbc4c0d1f713deeb0f", version = "=0.3.0" }
+unicode-bidi = "=0.3.18"
 unicode-segmentation = "=1.13.3"
-gpui = { git = "https://github.com/zed-industries/zed", rev = "2a1fed50ce8dc9e662fd0035ec577481f90fba25", version = "=0.2.2", default-features = false, features = ["windows-manifest"] }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "2a1fed50ce8dc9e662fd0035ec577481f90fba25", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "29358526635178823e10facbc4c0d1f713deeb0f", version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "29358526635178823e10facbc4c0d1f713deeb0f", version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
-aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "01bfd9cf5b8d467711b2eb8dee31c3974f9fc3f9", version = "=0.3.0" }
-aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "01bfd9cf5b8d467711b2eb8dee31c3974f9fc3f9", version = "=0.3.0" }
-aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "01bfd9cf5b8d467711b2eb8dee31c3974f9fc3f9", version = "=0.3.0" }
-aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "01bfd9cf5b8d467711b2eb8dee31c3974f9fc3f9", version = "=0.3.0", features = ["gpui-backend"] }
-aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "01bfd9cf5b8d467711b2eb8dee31c3974f9fc3f9", version = "=0.3.0" }
+aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
+aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
+aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
+aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0", features = ["gpui-backend"] }
+aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
 
 [profile.release]
 codegen-units = 1

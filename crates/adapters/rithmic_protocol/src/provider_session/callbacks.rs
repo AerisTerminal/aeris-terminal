@@ -82,7 +82,7 @@ impl RithmicProviderConfig {
         for instrument in &instruments {
             if instrument.descriptor.validate().is_err()
                 || !valid_identity(&instrument.entitlement_id)
-                || !(instrument.trades || instrument.quotes || instrument.order_book)
+                || instrument.subscription.is_empty()
                 || !provider_identities.insert((
                     &instrument.descriptor.venue_id,
                     &instrument.descriptor.provider_symbol,

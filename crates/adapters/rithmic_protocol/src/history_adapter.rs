@@ -127,14 +127,14 @@ mod chart_interval_tests {
                 rithmic_chart_aggregation(interval),
                 RithmicChartAggregation::Time {
                     unit,
-                    period: NonZeroU16::new(period).unwrap()
+                    period: NonZeroU16::new(period).expect("nonzero fixture value")
                 }
             );
         }
         assert_eq!(
             rithmic_chart_aggregation(ChartInterval::Tick100),
             RithmicChartAggregation::Trades {
-                trades_per_bar: NonZeroU16::new(100).unwrap()
+                trades_per_bar: NonZeroU16::new(100).expect("nonzero fixture value")
             }
         );
         for (interval, period) in [
@@ -144,7 +144,7 @@ mod chart_interval_tests {
             ),
             (
                 ChartInterval::Day3,
-                RithmicDailyAggregation::Days(NonZeroU16::new(3).unwrap()),
+                RithmicDailyAggregation::Days(NonZeroU16::new(3).expect("nonzero fixture value")),
             ),
             (ChartInterval::Week1, RithmicDailyAggregation::Week),
             (ChartInterval::Month1, RithmicDailyAggregation::Month),
@@ -253,11 +253,10 @@ impl RithmicTimeBarResolution {
 
 /// Explicit lookback, span, and page bounds for Rithmic history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_field_names)]
 pub struct RithmicHistoryLimits {
-    maximum_lookback_nanos: NonZeroU64,
-    maximum_request_span_nanos: NonZeroU64,
-    maximum_bars: NonZeroUsize,
+    lookback_nanos: NonZeroU64,
+    request_span_nanos: NonZeroU64,
+    bars: NonZeroUsize,
 }
 
 impl RithmicHistoryLimits {
@@ -282,10 +281,61 @@ impl RithmicHistoryLimits {
             return Err(RithmicHistoryAdapterError::InvalidConfiguration);
         }
         Ok(Self {
-            maximum_lookback_nanos,
-            maximum_request_span_nanos,
-            maximum_bars,
+            lookback_nanos: maximum_lookback_nanos,
+            request_span_nanos: maximum_request_span_nanos,
+            bars: maximum_bars,
         })
+    }
+
+    fn validate_range(
+        self,
+        request: &HistoryPageRequest,
+        resolution: &RithmicTimeBarResolution,
+    ) -> Result<(i32, i32, usize), RithmicHistoryAdapterError> {
+        let span_nanos = request
+            .range
+            .end_unix_nanos
+            .checked_sub(request.range.start_unix_nanos)
+            .and_then(|value| u64::try_from(value).ok())
+            .filter(|value| *value != 0 && *value <= self.request_span_nanos.get())
+            .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
+        let now_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
+            .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
+        let start_nanos = u64::try_from(request.range.start_unix_nanos)
+            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
+        let end_nanos = u64::try_from(request.range.end_unix_nanos)
+            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
+        if end_nanos > now_nanos
+            || now_nanos.saturating_sub(start_nanos) > self.lookback_nanos.get()
+        {
+            return Err(RithmicHistoryAdapterError::InvalidRequest);
+        }
+        let interval_nanos = resolution
+            .interval_seconds()?
+            .checked_mul(NANOS_PER_SECOND)
+            .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
+        if start_nanos % interval_nanos != 0
+            || end_nanos % interval_nanos != 0
+            || span_nanos % interval_nanos != 0
+        {
+            return Err(RithmicHistoryAdapterError::InvalidRequest);
+        }
+        let expected_bars = usize::try_from(span_nanos / interval_nanos)
+            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
+        if expected_bars == 0
+            || expected_bars > request.maximum_items.get()
+            || expected_bars > self.bars.get()
+        {
+            return Err(RithmicHistoryAdapterError::InvalidRequest);
+        }
+        let start_seconds = i32::try_from(start_nanos / NANOS_PER_SECOND)
+            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
+        let end_seconds = i32::try_from(end_nanos / NANOS_PER_SECOND)
+            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
+        Ok((start_seconds, end_seconds, expected_bars))
     }
 }
 
@@ -362,15 +412,18 @@ impl RithmicHistorySessionTransport {
     }
 }
 
-impl RithmicHistoryTransport for RithmicHistorySessionTransport {
-    fn collect_history(
+impl RithmicHistorySessionTransport {
+    fn send_replay(
         &mut self,
-        request: HistoryCollectionRequest,
-    ) -> Result<CollectedHistory, RithmicHistoryAdapterError> {
+        request: &HistoryCollectionRequest,
+    ) -> Result<u64, RithmicHistoryAdapterError> {
         let maximum_bars = u16::try_from(request.maximum_bars.get())
             .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
         let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+        self.next_request_id = self
+            .next_request_id
+            .checked_add(1)
+            .ok_or(RithmicHistoryAdapterError::SessionPoisoned)?;
         let correlation_tag = format!("req:{request_id}");
         match request.series {
             HistorySeries::Time { bar_type, period } => {
@@ -405,6 +458,16 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
             }
         }
         .map_err(RithmicHistoryAdapterError::Session)?;
+        Ok(request_id)
+    }
+}
+
+impl RithmicHistoryTransport for RithmicHistorySessionTransport {
+    fn collect_history(
+        &mut self,
+        request: HistoryCollectionRequest,
+    ) -> Result<CollectedHistory, RithmicHistoryAdapterError> {
+        let request_id = self.send_replay(&request)?;
         let req_sent = Instant::now();
         let mut first_frame_ms: Option<u128> = None;
         let mut last_frame_ms: u128 = 0;
@@ -420,9 +483,7 @@ impl RithmicHistoryTransport for RithmicHistorySessionTransport {
             {
                 RithmicSessionMessage::History(message) => {
                     let elapsed_ms = req_sent.elapsed().as_millis();
-                    if first_frame_ms.is_none() {
-                        first_frame_ms = Some(elapsed_ms);
-                    }
+                    first_frame_ms.get_or_insert(elapsed_ms);
                     match collector.accept(message) {
                         Ok(CollectionProgress::Pending) => {
                             last_frame_ms = elapsed_ms;
@@ -535,9 +596,9 @@ impl<T> RithmicHistoryCapabilityAdapter<T> {
         }
         let bars = DatasetCapability::supported(
             resolution_map.keys().cloned(),
-            limits.maximum_lookback_nanos,
-            limits.maximum_request_span_nanos,
-            limits.maximum_bars,
+            limits.lookback_nanos,
+            limits.request_span_nanos,
+            limits.bars,
             PaginationStyle::None,
             RateLimit {
                 requests: NonZeroU32::MIN,
@@ -579,7 +640,7 @@ impl<T> RithmicHistoryCapabilityAdapter<T> {
             || request.account_id != RITHMIC_TEST_MARKET_DATA_ACCOUNT_ID
             || request.data_class != DataClass::Bars
             || request.continuation.is_some()
-            || request.maximum_items.get() > self.limits.maximum_bars.get()
+            || request.maximum_items.get() > self.limits.bars.get()
         {
             return Err(RithmicHistoryAdapterError::InvalidRequest);
         }
@@ -587,59 +648,16 @@ impl<T> RithmicHistoryCapabilityAdapter<T> {
             .instruments
             .get(&request.instrument_id)
             .filter(|instrument| instrument.entitlement_id == request.entitlement_revision)
-            .cloned()
             .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
         let resolution = self
             .resolutions
             .get(&request.resolution)
-            .cloned()
             .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
-        let span_nanos = request
-            .range
-            .end_unix_nanos
-            .checked_sub(request.range.start_unix_nanos)
-            .and_then(|value| u64::try_from(value).ok())
-            .filter(|value| *value != 0 && *value <= self.limits.maximum_request_span_nanos.get())
-            .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
-        let now_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
-            .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
-        let start_nanos = u64::try_from(request.range.start_unix_nanos)
-            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
-        let end_nanos = u64::try_from(request.range.end_unix_nanos)
-            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
-        if end_nanos > now_nanos
-            || now_nanos.saturating_sub(start_nanos) > self.limits.maximum_lookback_nanos.get()
-        {
-            return Err(RithmicHistoryAdapterError::InvalidRequest);
-        }
-        let interval_nanos = resolution
-            .interval_seconds()?
-            .checked_mul(NANOS_PER_SECOND)
-            .ok_or(RithmicHistoryAdapterError::InvalidRequest)?;
-        if start_nanos % interval_nanos != 0
-            || end_nanos % interval_nanos != 0
-            || span_nanos % interval_nanos != 0
-        {
-            return Err(RithmicHistoryAdapterError::InvalidRequest);
-        }
-        let expected_bars = usize::try_from(span_nanos / interval_nanos)
-            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
-        if expected_bars == 0
-            || expected_bars > request.maximum_items.get()
-            || expected_bars > self.limits.maximum_bars.get()
-        {
-            return Err(RithmicHistoryAdapterError::InvalidRequest);
-        }
-        let start_seconds = i32::try_from(start_nanos / NANOS_PER_SECOND)
-            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
-        let end_seconds = i32::try_from(end_nanos / NANOS_PER_SECOND)
-            .map_err(|_| RithmicHistoryAdapterError::InvalidRequest)?;
+        let (start_seconds, end_seconds, expected_bars) =
+            self.limits.validate_range(request, resolution)?;
         Ok(PreparedRequest {
-            instrument,
-            resolution,
+            instrument: instrument.clone(),
+            resolution: resolution.clone(),
             start_seconds,
             end_seconds,
             expected_bars,
@@ -815,7 +833,8 @@ pub fn collect_rithmic_trade_history<T: RithmicHistoryTransport>(
 /// Rithmic's 10,000-bar truncation limit in bounded chunks.
 ///
 /// # Errors
-/// Returns an error for invalid ranges, transport failures, or malformed tick bars.
+/// Returns an error for invalid ranges, transport failures, malformed tick bars,
+/// or a replay whose completeness cannot be established within the budget.
 pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
     transport: &mut T,
     instrument: &RithmicProviderInstrument,
@@ -824,157 +843,106 @@ pub fn collect_rithmic_footprint_ticks<T: RithmicHistoryTransport>(
     maximum_ticks: usize,
     stop: &Arc<AtomicBool>,
 ) -> Result<Vec<crate::tick_cache::CachedTick>, RithmicHistoryAdapterError> {
-    use crate::tick_cache::CachedTick;
-    use aeris_market_data::AggressorSide;
     use std::sync::atomic::Ordering;
-
     const MAX_CHUNKS: usize = 12;
     const TRUNCATION_THRESHOLD: usize = 4_500;
 
-    if start_seconds < 0 || start_seconds >= end_seconds || maximum_ticks == 0 {
+    if start_seconds < 0 || start_seconds > end_seconds || maximum_ticks == 0 {
         return Err(RithmicHistoryAdapterError::InvalidRequest);
     }
     let cap = maximum_ticks.min(crate::tick_cache::MAXIMUM_CACHED_TICKS_PER_SYMBOL);
     let mut collected = Vec::new();
-    let mut prev_chunk_max_nanos: Option<i64> = None;
     let mut cursor_start = start_seconds;
-    let mut chunks = 0_usize;
-    let mut truncated = false;
-
-    while cursor_start < end_seconds && collected.len() < cap && chunks < MAX_CHUNKS {
+    for _ in 0..MAX_CHUNKS {
         if stop.load(Ordering::Acquire) {
-            break;
+            return Err(RithmicHistoryAdapterError::IncompleteCoverage);
         }
-        chunks += 1;
-        let remaining = cap - collected.len();
-        let page_cap = remaining.min(MAXIMUM_REPLAY_BARS);
+        let page_cap = (cap - collected.len()).min(MAXIMUM_REPLAY_BARS);
         let request = HistoryCollectionRequest {
             symbol: instrument.descriptor.provider_symbol.clone(),
             exchange: instrument.descriptor.venue_id.clone(),
             series: HistorySeries::Tick { trades_per_bar: 1 },
             start_seconds: cursor_start,
             finish_seconds: end_seconds,
-            maximum_bars: NonZeroUsize::new(page_cap).unwrap_or(NonZeroUsize::MIN),
+            maximum_bars: NonZeroUsize::new(page_cap)
+                .ok_or(RithmicHistoryAdapterError::IncompleteCoverage)?,
         };
-        let history = transport.collect_history(request)?;
-        let HistoryBars::Tick(bars) = history.bars else {
+        let HistoryBars::Tick(bars) = transport.collect_history(request)?.bars else {
             return Err(RithmicHistoryAdapterError::MalformedHistory);
         };
-        let returned_bars = bars.len();
-        if returned_bars == 0 {
-            aeris_observability::diagnostic!(
-                "Aeris Rithmic footprint tick replay chunk {chunks} returned 0 bars for {}:{} range={}..={}",
-                instrument.descriptor.venue_id,
-                instrument.descriptor.provider_symbol,
-                cursor_start,
-                end_seconds
-            );
-            break;
-        }
-        let mut last_bar_seconds = cursor_start;
-        let mut chunk_max_nanos = prev_chunk_max_nanos;
+        let mut last = cursor_start;
         for bar in &bars {
-            let Some(last_key) = bar.keys.last() else {
-                continue;
-            };
-            if last_key.seconds < 0 || !(0..1_000_000).contains(&last_key.microseconds) {
-                continue;
+            let seconds = append_footprint_bar(&mut collected, instrument, bar, cap)?;
+            if !(cursor_start..=end_seconds).contains(&seconds) {
+                return Err(RithmicHistoryAdapterError::MalformedHistory);
             }
-            last_bar_seconds = last_bar_seconds.max(last_key.seconds);
-            let Some(exchange_unix_nanos) = i64::from(last_key.seconds)
-                .checked_mul(NANOS_PER_SECOND_I64)
-                .and_then(|s| s.checked_add(i64::from(last_key.microseconds) * 1_000))
-            else {
-                continue;
-            };
-            // On continuation chunks, skip prints already emitted up through the
-            // prior chunk's newest timestamp, while preserving all genuine
-            // same-microsecond fills within the current chunk.
-            if prev_chunk_max_nanos.is_some_and(|prev| exchange_unix_nanos <= prev) {
-                continue;
-            }
-            chunk_max_nanos = Some(
-                chunk_max_nanos.map_or(exchange_unix_nanos, |cur| cur.max(exchange_unix_nanos)),
-            );
-            let Ok(price) = fixed_price(bar.ohlc.close, instrument.descriptor.price_scale) else {
-                continue;
-            };
-            let bid_vol = bar.bid_volume.unwrap_or(0);
-            let ask_vol = bar.ask_volume.unwrap_or(0);
-            let total_vol = bar.volume.unwrap_or(bid_vol.saturating_add(ask_vol));
-            if total_vol == 0 {
-                continue;
-            }
-            let mut push_tick = |raw_qty: u64, aggressor: AggressorSide| {
-                if raw_qty == 0 || collected.len() >= cap {
-                    return;
-                }
-                if let Ok(quantity) = fixed_volume(raw_qty, instrument.descriptor.quantity_scale)
-                    && quantity > 0
-                {
-                    collected.push(CachedTick {
-                        exchange_unix_nanos,
-                        price,
-                        quantity,
-                        aggressor,
-                    });
-                }
-            };
-            if ask_vol > 0 && bid_vol > 0 {
-                push_tick(ask_vol, AggressorSide::Buy);
-                push_tick(bid_vol, AggressorSide::Sell);
-            } else if ask_vol > 0 {
-                push_tick(total_vol, AggressorSide::Buy);
-            } else if bid_vol > 0 {
-                push_tick(total_vol, AggressorSide::Sell);
-            } else {
-                push_tick(total_vol, AggressorSide::Unknown);
-            }
+            last = last.max(seconds);
         }
-        prev_chunk_max_nanos = chunk_max_nanos;
-        let likely_truncated = returned_bars >= page_cap.min(TRUNCATION_THRESHOLD);
-        aeris_observability::diagnostic!(
-            "Aeris Rithmic footprint tick replay chunk {chunks} for {}:{} range={}..={} bars={} total_ticks={} last_sec={} truncated={}",
-            instrument.descriptor.venue_id,
-            instrument.descriptor.provider_symbol,
-            cursor_start,
-            end_seconds,
-            returned_bars,
-            collected.len(),
-            last_bar_seconds,
-            likely_truncated
-        );
-        if !likely_truncated || last_bar_seconds >= end_seconds {
-            break;
+        if stop.load(Ordering::Acquire) || collected.len() >= cap {
+            return Err(RithmicHistoryAdapterError::IncompleteCoverage);
         }
-        truncated = true;
-        // Advance cursor to last received second (or +1s if all 10k ticks fell in
-        // one second) so we resume right across Rithmic's truncation boundary;
-        // boundary duplicates are stripped by `seen`.
-        cursor_start = if last_bar_seconds > cursor_start {
-            last_bar_seconds
-        } else {
-            cursor_start.saturating_add(1)
-        };
+        if bars.len() < page_cap.min(TRUNCATION_THRESHOLD) {
+            collected
+                .sort_unstable_by_key(|tick| (tick.exchange_unix_nanos, tick.price, tick.quantity));
+            return Ok(collected);
+        }
+        if last <= cursor_start {
+            return Err(RithmicHistoryAdapterError::IncompleteCoverage);
+        }
+        // Replay the entire boundary second. Distinct fills can share a timestamp.
+        cursor_start = last;
+        let boundary = i64::from(cursor_start) * NANOS_PER_SECOND_I64;
+        collected.retain(|tick| tick.exchange_unix_nanos < boundary);
     }
-    collected.sort_unstable_by_key(|tick| (tick.exchange_unix_nanos, tick.price, tick.quantity));
-    let earliest = collected
-        .first()
-        .map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
-    let latest = collected
+    Err(RithmicHistoryAdapterError::IncompleteCoverage)
+}
+
+fn append_footprint_bar(
+    collected: &mut Vec<crate::tick_cache::CachedTick>,
+    instrument: &RithmicProviderInstrument,
+    bar: &crate::DecodedTickBar,
+    cap: usize,
+) -> Result<i32, RithmicHistoryAdapterError> {
+    use aeris_market_data::AggressorSide;
+    let key = bar
+        .keys
         .last()
-        .map(|t| t.exchange_unix_nanos / NANOS_PER_SECOND_I64);
-    aeris_observability::diagnostic!(
-        "Aeris Rithmic footprint backfill complete for {}:{}: chunks={} ticks={} earliest_sec={:?} latest_sec={:?} truncated={}",
-        instrument.descriptor.venue_id,
-        instrument.descriptor.provider_symbol,
-        chunks,
-        collected.len(),
-        earliest,
-        latest,
-        truncated
-    );
-    Ok(collected)
+        .ok_or(RithmicHistoryAdapterError::MalformedHistory)?;
+    if key.seconds < 0 || !(0..1_000_000).contains(&key.microseconds) {
+        return Err(RithmicHistoryAdapterError::MalformedHistory);
+    }
+    let exchange_unix_nanos =
+        i64::from(key.seconds) * NANOS_PER_SECOND_I64 + i64::from(key.microseconds) * 1_000;
+    let price = fixed_price(bar.ohlc.close, instrument.descriptor.price_scale)?;
+    let bid = bar.bid_volume.unwrap_or(0);
+    let ask = bar.ask_volume.unwrap_or(0);
+    let total = bar.volume.unwrap_or(bid.saturating_add(ask));
+    let mut push = |raw, aggressor| {
+        if collected.len() >= cap {
+            return Err(RithmicHistoryAdapterError::IncompleteCoverage);
+        }
+        let quantity = fixed_volume(raw, instrument.descriptor.quantity_scale)?;
+        collected.push(crate::tick_cache::CachedTick {
+            exchange_unix_nanos,
+            price,
+            quantity,
+            aggressor,
+        });
+        Ok(())
+    };
+    if total == 0 {
+        return Err(RithmicHistoryAdapterError::MalformedHistory);
+    }
+    match (bid, ask) {
+        (0, 0) => push(total, AggressorSide::Unknown)?,
+        (0, _) => push(total, AggressorSide::Buy)?,
+        (_, 0) => push(total, AggressorSide::Sell)?,
+        (_, _) => {
+            push(ask, AggressorSide::Buy)?;
+            push(bid, AggressorSide::Sell)?;
+        }
+    }
+    Ok(key.seconds)
 }
 
 /// Collects one bounded canonical chart-history response for any supported Rithmic interval.
@@ -1746,6 +1714,50 @@ pub struct RithmicCoveringRecoveryEvidence {
     pub recovered_watermark: u64,
 }
 
+fn recovery_evidence_page(last_sequence: u64) -> HistoryPage {
+    let request = HistoryPageRequest {
+        provider_id: PROVIDER_ID.to_string(),
+        account_id: RITHMIC_TEST_MARKET_DATA_ACCOUNT_ID.to_string(),
+        entitlement_revision: "deterministic-resilience-evidence-v1".to_string(),
+        instrument_id: "evidence-instrument".to_string(),
+        data_class: DataClass::Bars,
+        resolution: "1m".to_string(),
+        range: HistoryRange {
+            start_unix_nanos: 0,
+            end_unix_nanos: i64::try_from(last_sequence)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(NANOS_PER_SECOND_I64),
+        },
+        maximum_items: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
+        continuation: None,
+    };
+    let items = (1..=last_sequence)
+        .map(|sequence| {
+            let timestamp = i64::try_from(sequence).unwrap_or(i64::MAX);
+            let bar = MarketBar {
+                source_sequence: sequence,
+                exchange_timestamp_seconds: timestamp,
+                exchange_timestamp_unix_nanos: timestamp * NANOS_PER_SECOND_I64,
+                open: 100,
+                high: 100,
+                low: 100,
+                close: 100,
+                volume: 1,
+            };
+            HistoryItem {
+                sequence,
+                event_time_unix_nanos: timestamp.saturating_mul(NANOS_PER_SECOND_I64),
+                payload: encode_history_bar(bar),
+            }
+        })
+        .collect();
+    HistoryPage {
+        request,
+        items,
+        next: None,
+    }
+}
+
 /// Exercises the production Rithmic history/live continuity state machine.
 ///
 /// # Errors
@@ -1754,53 +1766,9 @@ pub struct RithmicCoveringRecoveryEvidence {
 /// covering the observed watermark restores the handoff.
 pub fn collect_rithmic_covering_recovery_evidence()
 -> Result<RithmicCoveringRecoveryEvidence, RithmicHistoryAdapterError> {
-    fn page(last_sequence: u64) -> HistoryPage {
-        let request = HistoryPageRequest {
-            provider_id: PROVIDER_ID.to_string(),
-            account_id: RITHMIC_TEST_MARKET_DATA_ACCOUNT_ID.to_string(),
-            entitlement_revision: "deterministic-resilience-evidence-v1".to_string(),
-            instrument_id: "evidence-instrument".to_string(),
-            data_class: DataClass::Bars,
-            resolution: "1m".to_string(),
-            range: HistoryRange {
-                start_unix_nanos: 0,
-                end_unix_nanos: i64::try_from(last_sequence)
-                    .unwrap_or(i64::MAX)
-                    .saturating_mul(NANOS_PER_SECOND_I64),
-            },
-            maximum_items: NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN),
-            continuation: None,
-        };
-        let items = (1..=last_sequence)
-            .map(|sequence| {
-                let timestamp = i64::try_from(sequence).unwrap_or(i64::MAX);
-                let bar = MarketBar {
-                    source_sequence: sequence,
-                    exchange_timestamp_seconds: timestamp,
-                    exchange_timestamp_unix_nanos: timestamp * NANOS_PER_SECOND_I64,
-                    open: 100,
-                    high: 100,
-                    low: 100,
-                    close: 100,
-                    volume: 1,
-                };
-                HistoryItem {
-                    sequence,
-                    event_time_unix_nanos: timestamp.saturating_mul(NANOS_PER_SECOND_I64),
-                    payload: encode_history_bar(bar),
-                }
-            })
-            .collect();
-        HistoryPage {
-            request,
-            items,
-            next: None,
-        }
-    }
-
     let mut continuity =
         RithmicBarContinuity::new(NonZeroUsize::new(4).unwrap_or(NonZeroUsize::MIN));
-    continuity.install_covering_page(NonZeroU64::MIN, &page(2))?;
+    continuity.install_covering_page(NonZeroU64::MIN, &recovery_evidence_page(2))?;
     let gap = SequencedHistory {
         sequence: NonZeroU64::new(4).unwrap_or(NonZeroU64::MIN),
         value: MarketBar {
@@ -1823,7 +1791,10 @@ pub fn collect_rithmic_covering_recovery_evidence()
     {
         return Err(RithmicHistoryAdapterError::IncompleteCoverage);
     }
-    continuity.install_covering_page(NonZeroU64::new(2).unwrap_or(NonZeroU64::MIN), &page(4))?;
+    continuity.install_covering_page(
+        NonZeroU64::new(2).unwrap_or(NonZeroU64::MIN),
+        &recovery_evidence_page(4),
+    )?;
     if continuity.state()
         != (HandoffState::Live {
             generation: 2,
@@ -1962,16 +1933,89 @@ mod tests {
                 })),
             },
             entitlement_id: "rithmic-test-cme".to_string(),
-            trades: true,
-            quotes: false,
-            order_book: false,
+            subscription: crate::RithmicReadOnlySubscription::try_new([
+                crate::RithmicDataFamily::Trades,
+            ])
+            .expect("trade stream"),
             order_levels: false,
         }
     }
 
     fn resolution() -> RithmicTimeBarResolution {
-        RithmicTimeBarResolution::try_new("1m", TimeBarType::Minute, NonZeroU16::new(1).unwrap())
-            .expect("resolution validates")
+        RithmicTimeBarResolution::try_new(
+            "1m",
+            TimeBarType::Minute,
+            NonZeroU16::new(1).expect("nonzero fixture value"),
+        )
+        .expect("resolution validates")
+    }
+
+    #[test]
+    fn paginated_footprints_replace_the_boundary_second_without_losing_equal_fills() {
+        let request = HistoryCollectionRequest {
+            symbol: "ES".into(),
+            exchange: "CME".into(),
+            series: HistorySeries::Tick { trades_per_bar: 1 },
+            start_seconds: 100,
+            finish_seconds: 102,
+            maximum_bars: NonZeroUsize::new(10_000).expect("page capacity"),
+        };
+        let mut first = EchoChartTransport
+            .collect_history(request)
+            .expect("tick response");
+        let HistoryBars::Tick(bars) = &mut first.bars else {
+            panic!("expected ticks")
+        };
+        let mut boundary = bars[0].clone();
+        boundary.keys[0].seconds = 101;
+        bars.resize(4_499, bars[0].clone());
+        bars.push(boundary.clone());
+        let second = CollectedHistory {
+            request: first.request.clone(),
+            bars: HistoryBars::Tick(vec![boundary.clone(), boundary]),
+            observed_range: None,
+            duplicate_count: 0,
+        };
+        let mut transport = FixtureTransport {
+            responses: Rc::new(RefCell::new(VecDeque::from([Ok(first), Ok(second)]))),
+        };
+        let ticks = collect_rithmic_footprint_ticks(
+            &mut transport,
+            &instrument(),
+            100,
+            102,
+            10_000,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .expect("complete replay");
+        assert_eq!(ticks.len(), 4_501);
+        assert_eq!(ticks[4_499], ticks[4_500]);
+        assert_eq!(ticks[4_499].exchange_unix_nanos, 101_123_456_000);
+    }
+
+    #[test]
+    fn capped_or_cancelled_footprints_never_claim_complete_coverage() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let collect = |cap| {
+            collect_rithmic_footprint_ticks(
+                &mut EchoChartTransport,
+                &instrument(),
+                100,
+                101,
+                cap,
+                &stop,
+            )
+        };
+        assert_eq!(collect(2).expect("complete replay").len(), 1);
+        assert!(matches!(
+            collect(1),
+            Err(RithmicHistoryAdapterError::IncompleteCoverage)
+        ));
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            collect(2),
+            Err(RithmicHistoryAdapterError::IncompleteCoverage)
+        ));
     }
 
     #[test]
@@ -2042,7 +2086,7 @@ mod tests {
             payload: encode_history_bar(bar),
         };
         assert_eq!(decode_rithmic_history_bar(&current), Ok(bar));
-        let mut mismatched = current.clone();
+        let mut mismatched = current;
         mismatched.event_time_unix_nanos += 1;
         assert!(decode_rithmic_history_bar(&mismatched).is_err());
 
@@ -2205,7 +2249,7 @@ mod tests {
                 start_unix_nanos: session_open(20_261_013) * NANOS_PER_SECOND_I64,
                 end_unix_nanos: session_open(20_261_022) * NANOS_PER_SECOND_I64,
             },
-            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(8).expect("nonzero fixture value"),
         )
         .expect("three-day history collects");
         let request = &transport.requests[0];
@@ -2243,10 +2287,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn session_history_folds_the_open_trading_date_from_minute_bars() {
-        let today = session_open(20_261_022);
-        let closed_days = || {
+    fn open_session_replies(today: i64) -> VecDeque<Vec<DecodedTimeBar>> {
+        let closed_days = {
             [13, 14, 15, 16, 19, 20, 21]
                 .into_iter()
                 .map(|day| daily_replay_bar(20_261_000 + day, 5_100.0, 10))
@@ -2254,7 +2296,7 @@ mod tests {
         };
         // Minute markers are close times; the padded replay also returns the
         // minute that closed as the session opened.
-        let minutes = || {
+        let minutes = {
             [
                 (0, 5_090.0, 99),
                 (60, 5_101.0, 1),
@@ -2262,17 +2304,27 @@ mod tests {
                 (180, 5_102.0, 3),
             ]
             .map(|(close_offset, close, volume)| {
-                time_bar(i32::try_from(today + close_offset).unwrap(), close, volume)
+                time_bar(
+                    i32::try_from(today + close_offset).expect("fixture fits i32"),
+                    close,
+                    volume,
+                )
             })
             .to_vec()
         };
+        VecDeque::from([closed_days, minutes])
+    }
+
+    #[test]
+    fn session_history_folds_the_open_trading_date_from_minute_bars() {
+        let today = session_open(20_261_022);
         let range = HistoryRange {
             start_unix_nanos: session_open(20_261_013) * NANOS_PER_SECOND_I64,
             end_unix_nanos: (today + 3 * 3_600) * NANOS_PER_SECOND_I64,
         };
         let collect = |interval| {
             let mut transport = RecordingTransport {
-                replies: VecDeque::from([closed_days(), minutes()]),
+                replies: open_session_replies(today),
                 requests: Vec::new(),
             };
             let history = collect_rithmic_session_history(
@@ -2280,7 +2332,7 @@ mod tests {
                 &instrument(),
                 interval,
                 range,
-                NonZeroUsize::new(8).unwrap(),
+                NonZeroUsize::new(8).expect("nonzero fixture value"),
             )
             .expect("session history collects");
             (history, transport.requests)
@@ -2300,7 +2352,7 @@ mod tests {
         );
         assert_eq!(
             requests[1].start_seconds,
-            i32::try_from(today - 60).unwrap()
+            i32::try_from(today - 60).expect("fixture fits i32")
         );
         assert_eq!(daily.closed.len(), 7);
         let open = daily.open.expect("the trading date is open");
@@ -2334,9 +2386,10 @@ mod tests {
 
     fn limits() -> RithmicHistoryLimits {
         RithmicHistoryLimits::try_new(
-            NonZeroU64::new(NANOS_PER_SECOND.saturating_mul(86_400 * 30)).unwrap(),
-            NonZeroU64::new(NANOS_PER_SECOND.saturating_mul(3_600)).unwrap(),
-            NonZeroUsize::new(64).unwrap(),
+            NonZeroU64::new(NANOS_PER_SECOND.saturating_mul(86_400 * 30))
+                .expect("nonzero fixture value"),
+            NonZeroU64::new(NANOS_PER_SECOND.saturating_mul(3_600)).expect("nonzero fixture value"),
+            NonZeroUsize::new(64).expect("nonzero fixture value"),
         )
         .expect("limits validate")
     }
@@ -2392,7 +2445,7 @@ mod tests {
                 finish_seconds: start_seconds
                     .saturating_add(i32::try_from(bars.len().saturating_mul(60)).unwrap_or(0))
                     .saturating_sub(1),
-                maximum_bars: NonZeroUsize::new(bars.len().max(1)).unwrap(),
+                maximum_bars: NonZeroUsize::new(bars.len().max(1)).expect("nonzero fixture value"),
             },
             bars: HistoryBars::Time(bars.to_vec()),
             observed_range: bars.first().map(|first| ObservedHistoryRange {
@@ -2417,7 +2470,7 @@ mod tests {
                 start_unix_nanos: start_nanos,
                 end_unix_nanos: end_nanos,
             },
-            maximum_items: NonZeroUsize::new(maximum_items).unwrap(),
+            maximum_items: NonZeroUsize::new(maximum_items).expect("nonzero fixture value"),
             continuation: None,
         }
     }
@@ -2457,7 +2510,7 @@ mod tests {
         assert_eq!(page.items.len(), 3);
         assert_eq!(
             page.items[0].sequence,
-            u64::try_from(start_seconds / 60).unwrap() + 1
+            u64::try_from(start_seconds / 60).expect("fixture fits u64") + 1
         );
         assert_eq!(page.items[0].event_time_unix_nanos, start_nanos);
         assert!(page.next.is_none());
@@ -2507,7 +2560,7 @@ mod tests {
                 start_unix_nanos: i64::from(start) * NANOS_PER_SECOND_I64,
                 end_unix_nanos: i64::from(start + 15) * NANOS_PER_SECOND_I64,
             },
-            NonZeroUsize::new(8).unwrap(),
+            NonZeroUsize::new(8).expect("nonzero fixture value"),
         )
         .expect("second history collects");
         assert_eq!(
@@ -2543,7 +2596,7 @@ mod tests {
                         start_unix_nanos: start_nanos,
                         end_unix_nanos: end_nanos,
                     },
-                    NonZeroUsize::new(8).unwrap(),
+                    NonZeroUsize::new(8).expect("nonzero fixture value"),
                 ),
                 Err(error)
             );
@@ -2580,7 +2633,7 @@ mod tests {
         ))])));
         let mut capability = RithmicHistoryCapabilityAdapter::try_with_transport(
             FixtureTransport {
-                responses: responses.clone(),
+                responses: Rc::clone(&responses),
             },
             vec![instrument()],
             vec![resolution()],
@@ -2616,9 +2669,11 @@ mod tests {
         let first_page = capability
             .fetch_page(&request(start_nanos, end_nanos, 3))
             .expect("first covering page");
-        let mut continuity = RithmicBarContinuity::new(NonZeroUsize::new(4).unwrap());
+        let mut continuity =
+            RithmicBarContinuity::new(NonZeroUsize::new(4).expect("nonzero fixture value"));
         let live_overlap = decode_rithmic_history_bar(&first_page.items[2]).expect("overlap bar");
-        let overlap_sequence = NonZeroU64::new(first_page.items[2].sequence).unwrap();
+        let overlap_sequence =
+            NonZeroU64::new(first_page.items[2].sequence).expect("nonzero fixture value");
         assert_eq!(
             continuity
                 .push_live(SequencedHistory {
@@ -2628,7 +2683,9 @@ mod tests {
                 .expect("overlap buffers before snapshot"),
             LiveAcceptance::Buffered
         );
-        let next_sequence = overlap_sequence.checked_add(1).unwrap();
+        let next_sequence = overlap_sequence
+            .checked_add(1)
+            .expect("checked_add should be present");
         let live_next = MarketBar {
             source_sequence: next_sequence.get(),
             exchange_timestamp_seconds: i64::from(start_seconds + 180),
@@ -2646,7 +2703,10 @@ mod tests {
             })
             .expect("contiguous live buffers");
         let batch = continuity
-            .install_covering_page(NonZeroU64::new(1).unwrap(), &first_page)
+            .install_covering_page(
+                NonZeroU64::new(1).expect("nonzero fixture value"),
+                &first_page,
+            )
             .expect("covering cutover");
         assert_eq!(batch.snapshot.items().len(), 3);
         assert_eq!(
@@ -2664,9 +2724,20 @@ mod tests {
             }
         );
 
+        assert_incomplete_recovery(&mut continuity, &first_page, next_sequence, start_seconds);
+    }
+
+    fn assert_incomplete_recovery(
+        continuity: &mut RithmicBarContinuity,
+        first_page: &HistoryPage,
+        next_sequence: NonZeroU64,
+        start_seconds: i32,
+    ) {
         assert_eq!(
             continuity.push_live(SequencedHistory {
-                sequence: next_sequence.checked_add(2).unwrap(),
+                sequence: next_sequence
+                    .checked_add(2)
+                    .expect("checked_add should be present"),
                 value: MarketBar {
                     source_sequence: next_sequence.get() + 2,
                     exchange_timestamp_seconds: i64::from(start_seconds + 300),
@@ -2687,12 +2758,18 @@ mod tests {
         ));
 
         assert_eq!(
-            continuity.install_covering_page(NonZeroU64::new(1).unwrap(), &first_page),
+            continuity.install_covering_page(
+                NonZeroU64::new(1).expect("nonzero fixture value"),
+                first_page
+            ),
             Err(RithmicHistoryAdapterError::IncompleteCoverage)
         );
         assert!(continuity.is_failed());
         assert_eq!(
-            continuity.install_covering_page(NonZeroU64::new(2).unwrap(), &first_page),
+            continuity.install_covering_page(
+                NonZeroU64::new(2).expect("nonzero fixture value"),
+                first_page
+            ),
             Err(RithmicHistoryAdapterError::SessionPoisoned)
         );
     }
@@ -2705,7 +2782,7 @@ mod tests {
             next: None,
         };
         assert_eq!(
-            covering_snapshot_from_page(NonZeroU64::new(1).unwrap(), &empty),
+            covering_snapshot_from_page(NonZeroU64::new(1).expect("nonzero fixture value"), &empty),
             Err(RithmicHistoryAdapterError::IncompleteCoverage)
         );
     }

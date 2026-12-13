@@ -28,11 +28,35 @@ pub struct ReadinessReport {
     /// built-in provider; zero means the candidate was built without its providers.
     pub provider_count: usize,
     pub workspace_restored: bool,
-    pub validation_mode: bool,
+    pub validation_mode: ReadinessRoot,
     pub instance_lock: bool,
     pub log_path: String,
     pub vault_namespace: String,
     pub services: ServiceReadiness,
+}
+
+/// Data root used by the candidate, encoded as the schema's validation flag.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum ReadinessRoot {
+    Production,
+    Validation,
+}
+
+impl From<bool> for ReadinessRoot {
+    fn from(validation: bool) -> Self {
+        if validation {
+            Self::Validation
+        } else {
+            Self::Production
+        }
+    }
+}
+
+impl From<ReadinessRoot> for bool {
+    fn from(root: ReadinessRoot) -> Self {
+        root == ReadinessRoot::Validation
+    }
 }
 
 /// Whether each in-process owner started.
@@ -116,7 +140,10 @@ impl ReadinessReport {
                 self.workspace_restored,
                 ReadinessRejection::WorkspaceNotRestored,
             ),
-            (!self.validation_mode, ReadinessRejection::ValidationRoot),
+            (
+                self.validation_mode == ReadinessRoot::Production,
+                ReadinessRejection::ValidationRoot,
+            ),
             (self.instance_lock, ReadinessRejection::InstanceLockNotHeld),
             (
                 !self.log_path.is_empty(),
@@ -168,7 +195,7 @@ mod tests {
             workspace_revision: 9,
             provider_count: 2,
             workspace_restored: true,
-            validation_mode: false,
+            validation_mode: ReadinessRoot::Production,
             instance_lock: true,
             log_path: "C:\\Aeris\\logs\\aeris.log".to_string(),
             vault_namespace: PRODUCTION_VAULT_NAMESPACE.to_string(),
@@ -236,7 +263,7 @@ mod tests {
                 ReadinessRejection::WorkspaceNotRestored,
             ),
             (
-                |r| r.validation_mode = true,
+                |r| r.validation_mode = ReadinessRoot::Validation,
                 ReadinessRejection::ValidationRoot,
             ),
             (

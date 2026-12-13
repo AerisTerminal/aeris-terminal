@@ -2,16 +2,27 @@ use super::super::{
     ChartAppearanceColor, ChartAppearanceSettings, ChartAxisAppearance, ChartIndicator,
     ChartIndicatorState, ChartInterval, ChartLegendOptions, ChartStudyInputRequirements,
     ChartStudyInputStream, ChartStudyPaneTarget, ChartStudyPlotKind, ChartStudyPointStyle,
-    ChartStudyScaleTarget, ChartStudyThresholdRegion, FootprintDisplayMode, MarketStream,
-    OrderFlowSettings, RejectedSavedPresentation, SessionProfileKind, SessionProfileSettings,
-    SessionVolumeProfileSettings, StreamRequirements, StudyPaneTarget, StudyPlotKind,
-    StudyPointStyle, StudyScaleTarget, StudyThresholdRegion, ToPrimitive, TpoCells, TpoSettings,
-    VolumeAverageKind, VolumeAverageSettings, VolumePlacement, VolumeSettings,
+    ChartStudyScaleTarget, ChartStudyThresholdRegion, FootprintDisplayMode, FootprintExtension,
+    MarketStream, OrderFlowSettings, RejectedSavedPresentation, SessionProfileKind,
+    SessionProfileSettings, SessionVolumeProfileSettings, StreamRequirements, StudyPaneTarget,
+    StudyPlotKind, StudyPointStyle, StudyScaleTarget, StudyThresholdRegion, ToPrimitive, TpoCells,
+    TpoSettings, VolumeAverageKind, VolumeAverageSettings, VolumePlacement, VolumeSettings,
     WorkspaceChartAppearanceState, WorkspaceChartIndicatorState, WorkspaceChartLegendState,
     WorkspaceChartState, WorkspaceOrderFlowSettingsState, WorkspaceSessionProfileState,
     WorkspaceVolumeSettingsState,
 };
+use aeris_chart_integration::{
+    ChartStudyHorizontalAnchor, ChartStudyLabelPlacement, ChartStudyLabelShape, ChartStudySceneBox,
+    ChartStudySceneCircle, ChartStudySceneDelta, ChartStudySceneLabel, ChartStudySceneLine,
+    ChartStudySceneLineFill, ChartStudySceneObject, ChartStudyScenePolyline, ChartStudySceneTable,
+    ChartStudySceneTableCell, ChartStudyTablePosition, ChartStudyTextOverflow,
+};
 use aeris_localization::{tr, workspace};
+use aeris_market_runtime::study::{
+    StudyBoxObject, StudyCircleObject, StudyColor, StudyHorizontalAnchor, StudyLabelObject,
+    StudyLabelStyle, StudyLineExtend, StudySceneDelta, StudySceneObject, StudyTableObject,
+    StudyTablePosition, StudyTextOverflow,
+};
 
 /// Saved legend switches, or the default legend when an older workspace has none: everything on,
 /// its indicator rows unfolded.
@@ -186,9 +197,11 @@ pub(super) fn persisted_order_flow_settings(
             FootprintDisplayMode::VolumeBox => 5,
         },
         ticks_per_row: settings.ticks_per_row,
-        show_naked_pocs: settings.footprint_extensions.show_naked_pocs,
-        show_stacked_imbalance_zones: settings.footprint_extensions.show_stacked_imbalance_zones,
-        show_unfinished_auctions: settings.footprint_extensions.show_unfinished_auctions,
+        show_naked_pocs: settings.footprint_extensions[FootprintExtension::NakedPocs],
+        show_stacked_imbalance_zones: settings.footprint_extensions
+            [FootprintExtension::StackedImbalanceZones],
+        show_unfinished_auctions: settings.footprint_extensions
+            [FootprintExtension::UnfinishedAuctions],
         show_extended_summary: settings.show_extended_summary,
         live_only: settings.live_only,
         ..WorkspaceOrderFlowSettingsState::default()
@@ -218,9 +231,9 @@ pub(super) fn restored_order_flow_settings(
         ..OrderFlowSettings::default()
     };
     let extensions = &mut restored.footprint_extensions;
-    extensions.show_naked_pocs = settings.show_naked_pocs;
-    extensions.show_stacked_imbalance_zones = settings.show_stacked_imbalance_zones;
-    extensions.show_unfinished_auctions = settings.show_unfinished_auctions;
+    extensions[FootprintExtension::NakedPocs] = settings.show_naked_pocs;
+    extensions[FootprintExtension::StackedImbalanceZones] = settings.show_stacked_imbalance_zones;
+    extensions[FootprintExtension::UnfinishedAuctions] = settings.show_unfinished_auctions;
     Some(restored)
 }
 
@@ -324,286 +337,208 @@ const fn chart_study_text_size(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-pub(super) fn chart_study_scene_deltas(
-    deltas: &[aeris_market_runtime::study::StudySceneDelta],
-) -> Vec<aeris_chart_integration::ChartStudySceneDelta> {
-    use aeris_chart_integration::{
-        ChartStudyHorizontalAnchor, ChartStudyLabelPlacement, ChartStudyLabelShape,
-        ChartStudySceneBox, ChartStudySceneDelta, ChartStudySceneLabel, ChartStudySceneLine,
-        ChartStudySceneLineFill, ChartStudySceneObject, ChartStudyScenePolyline,
-        ChartStudySceneTable, ChartStudySceneTableCell, ChartStudyTablePosition,
-    };
-    use aeris_market_runtime::study::{
-        StudyHorizontalAnchor, StudyLabelStyle, StudyLineExtend, StudySceneDelta, StudySceneObject,
-        StudyTablePosition,
-    };
+pub(super) fn chart_study_scene_deltas(deltas: &[StudySceneDelta]) -> Vec<ChartStudySceneDelta> {
+    deltas
+        .iter()
+        .map(|delta| match delta {
+            StudySceneDelta::Create { id, object } => ChartStudySceneDelta::Create {
+                object_id: id.0,
+                object: chart_scene_object(object),
+            },
+            StudySceneDelta::Update { id, object } => ChartStudySceneDelta::Update {
+                object_id: id.0,
+                object: chart_scene_object(object),
+            },
+            StudySceneDelta::Delete { id } => ChartStudySceneDelta::Delete { object_id: id.0 },
+        })
+        .collect()
+}
 
-    let convert_anchor = |anchor: StudyHorizontalAnchor| match anchor {
+const fn convert_anchor(anchor: StudyHorizontalAnchor) -> ChartStudyHorizontalAnchor {
+    match anchor {
         StudyHorizontalAnchor::Time => ChartStudyHorizontalAnchor::Time,
         StudyHorizontalAnchor::LeftEdgePx => ChartStudyHorizontalAnchor::LeftEdgePx,
         StudyHorizontalAnchor::RightEdgePx => ChartStudyHorizontalAnchor::RightEdgePx,
-    };
+    }
+}
 
-    let convert_object = |object: &StudySceneObject| -> Option<ChartStudySceneObject> {
-        match object {
-            StudySceneObject::Line(line) => {
-                Some(ChartStudySceneObject::Line(ChartStudySceneLine {
-                    x1_unix_nanos: line.start.timestamp_unix_nanos,
-                    y1: line.start.price,
-                    x2_unix_nanos: line.end.timestamp_unix_nanos,
-                    y2: line.end.price,
-                    color_rgba: line.color.to_rgba_u32(),
-                    width: line.width,
-                    style: chart_study_line_style(line.style),
-                    extend_left: matches!(
-                        line.extend,
-                        StudyLineExtend::Left | StudyLineExtend::Both
-                    ),
-                    extend_right: matches!(
-                        line.extend,
-                        StudyLineExtend::Right | StudyLineExtend::Both
-                    ),
-                    x_anchor: convert_anchor(line.x_anchor),
-                }))
-            }
-            StudySceneObject::LineFill(fill) => {
-                Some(ChartStudySceneObject::LineFill(ChartStudySceneLineFill {
-                    first_object_id: fill.first_line.0,
-                    second_object_id: fill.second_line.0,
-                    color_rgba: fill.color.to_rgba_u32(),
-                }))
-            }
-            StudySceneObject::Box(rect) => Some(ChartStudySceneObject::Box(ChartStudySceneBox {
-                left_unix_nanos: rect.top_left.timestamp_unix_nanos,
-                top: rect.top_left.price,
-                right_unix_nanos: rect.bottom_right.timestamp_unix_nanos,
-                bottom: rect.bottom_right.price,
-                border_color_rgba: Some(rect.border_color.to_rgba_u32()),
-                fill_color_rgba: rect
-                    .fill_color
-                    .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                border_width: rect.border_width,
-                border_style: chart_study_line_style(rect.border_style),
-                extend_left: matches!(rect.extend, StudyLineExtend::Left | StudyLineExtend::Both),
-                extend_right: matches!(rect.extend, StudyLineExtend::Right | StudyLineExtend::Both),
-                text: rect.text.clone(),
-                text_color_rgba: rect
-                    .text_color
-                    .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                text_halign: chart_study_text_align(rect.text_halign),
-                text_valign: chart_study_text_valign(rect.text_valign),
-                text_size: chart_study_text_size(rect.text_size),
-                text_overflow: match rect.text_overflow {
-                    aeris_market_runtime::study::StudyTextOverflow::Visible => {
-                        aeris_chart_integration::ChartStudyTextOverflow::Visible
-                    }
-                    aeris_market_runtime::study::StudyTextOverflow::Clip => {
-                        aeris_chart_integration::ChartStudyTextOverflow::Clip
-                    }
-                    aeris_market_runtime::study::StudyTextOverflow::Hide => {
-                        aeris_chart_integration::ChartStudyTextOverflow::Hide
-                    }
-                },
-                text_padding: Some(f64::from(rect.text_padding_millipx.max(0)) / 1000.0),
-                text_auto_contrast: rect.text_auto_contrast,
-                x_anchor: convert_anchor(rect.x_anchor),
-            })),
-            StudySceneObject::Polyline(poly) => {
-                Some(ChartStudySceneObject::Polyline(ChartStudyScenePolyline {
-                    points: poly
-                        .points
-                        .iter()
-                        .map(|pt| (pt.timestamp_unix_nanos, pt.price))
-                        .collect(),
-                    closed: poly.closed,
-                    line_color_rgba: poly.color.to_rgba_u32(),
-                    fill_color_rgba: poly
-                        .fill_color
-                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                    width: poly.width,
-                    style: chart_study_line_style(poly.style),
-                    x_anchor: convert_anchor(poly.x_anchor),
-                }))
-            }
-            StudySceneObject::Circle(circle) => Some(ChartStudySceneObject::Circle(
-                aeris_chart_integration::ChartStudySceneCircle {
-                    x_unix_nanos: circle.center.timestamp_unix_nanos,
-                    y: circle.center.price,
-                    radius_px: circle.radius_px,
-                    dx_px: circle.dx_px,
-                    dy_px: circle.dy_px,
-                    start_angle_rad: circle.start_angle_rad,
-                    sweep_angle_rad: circle.sweep_angle_rad,
-                    fill_color_rgba: circle
-                        .fill_color
-                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                    border_color_rgba: circle
-                        .border_color
-                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                    border_width: circle.border_width,
-                    text: circle.text.clone(),
-                    text_color_rgba: circle
-                        .text_color
-                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                    text_size: chart_study_text_size(circle.text_size),
-                    x_anchor: convert_anchor(circle.x_anchor),
-                    text_overflow: match circle.text_overflow {
-                        aeris_market_runtime::study::StudyTextOverflow::Visible => {
-                            aeris_chart_integration::ChartStudyTextOverflow::Visible
-                        }
-                        aeris_market_runtime::study::StudyTextOverflow::Clip => {
-                            aeris_chart_integration::ChartStudyTextOverflow::Clip
-                        }
-                        aeris_market_runtime::study::StudyTextOverflow::Hide => {
-                            aeris_chart_integration::ChartStudyTextOverflow::Hide
-                        }
-                    },
-                    text_auto_contrast: circle.text_auto_contrast,
-                },
-            )),
-            StudySceneObject::Label(label) => {
-                let (placement, shape) = match label.style {
-                    StudyLabelStyle::LabelDown => (
-                        ChartStudyLabelPlacement::Above,
-                        ChartStudyLabelShape::CalloutDown,
-                    ),
-                    StudyLabelStyle::LabelUp => (
-                        ChartStudyLabelPlacement::Below,
-                        ChartStudyLabelShape::CalloutUp,
-                    ),
-                    StudyLabelStyle::LabelLeft => (
-                        ChartStudyLabelPlacement::Right,
-                        ChartStudyLabelShape::CalloutLeft,
-                    ),
-                    StudyLabelStyle::LabelRight => (
-                        ChartStudyLabelPlacement::Left,
-                        ChartStudyLabelShape::CalloutRight,
-                    ),
-                    StudyLabelStyle::TextOnly => {
-                        let text_placement = match label.x_anchor {
-                            StudyHorizontalAnchor::RightEdgePx => ChartStudyLabelPlacement::Left,
-                            StudyHorizontalAnchor::LeftEdgePx => ChartStudyLabelPlacement::Right,
-                            StudyHorizontalAnchor::Time => ChartStudyLabelPlacement::Center,
-                        };
-                        (text_placement, ChartStudyLabelShape::TextOnly)
-                    }
-                    StudyLabelStyle::Circle => (
-                        ChartStudyLabelPlacement::Center,
-                        ChartStudyLabelShape::Circle,
-                    ),
-                    StudyLabelStyle::TriangleUp => (
-                        ChartStudyLabelPlacement::Below,
-                        ChartStudyLabelShape::TriangleUp,
-                    ),
-                    StudyLabelStyle::TriangleDown => (
-                        ChartStudyLabelPlacement::Above,
-                        ChartStudyLabelShape::TriangleDown,
-                    ),
-                    StudyLabelStyle::ArrowUp => (
-                        ChartStudyLabelPlacement::Below,
-                        ChartStudyLabelShape::ArrowUp,
-                    ),
-                    StudyLabelStyle::ArrowDown => (
-                        ChartStudyLabelPlacement::Above,
-                        ChartStudyLabelShape::ArrowDown,
-                    ),
-                    StudyLabelStyle::Cross => (
-                        ChartStudyLabelPlacement::Center,
-                        ChartStudyLabelShape::Cross,
-                    ),
-                    StudyLabelStyle::Diamond => (
-                        ChartStudyLabelPlacement::Center,
-                        ChartStudyLabelShape::Diamond,
-                    ),
-                    StudyLabelStyle::Square => (
-                        ChartStudyLabelPlacement::Center,
-                        ChartStudyLabelShape::Square,
-                    ),
-                    StudyLabelStyle::Flag => {
-                        (ChartStudyLabelPlacement::Above, ChartStudyLabelShape::Flag)
-                    }
-                };
-                let bg = (label.color.a > 0).then(|| label.color.to_rgba_u32());
-                Some(ChartStudySceneObject::Label(ChartStudySceneLabel {
-                    x_unix_nanos: label.point.timestamp_unix_nanos,
-                    y: label.point.price,
-                    text: label.text.clone(),
-                    text_color_rgba: label.text_color.to_rgba_u32(),
-                    background_color_rgba: bg,
-                    placement,
-                    shape,
-                    size: chart_study_text_size(label.size),
-                    x_anchor: convert_anchor(label.x_anchor),
-                }))
-            }
-            StudySceneObject::Table(table) => {
-                let position = match table.position {
-                    StudyTablePosition::TopLeft => ChartStudyTablePosition::TopLeft,
-                    StudyTablePosition::TopCenter => ChartStudyTablePosition::TopCenter,
-                    StudyTablePosition::TopRight => ChartStudyTablePosition::TopRight,
-                    StudyTablePosition::MiddleLeft => ChartStudyTablePosition::MiddleLeft,
-                    StudyTablePosition::MiddleCenter => ChartStudyTablePosition::MiddleCenter,
-                    StudyTablePosition::MiddleRight => ChartStudyTablePosition::MiddleRight,
-                    StudyTablePosition::BottomLeft => ChartStudyTablePosition::BottomLeft,
-                    StudyTablePosition::BottomCenter => ChartStudyTablePosition::BottomCenter,
-                    StudyTablePosition::BottomRight => ChartStudyTablePosition::BottomRight,
-                };
-                let cells = table
-                    .cells
-                    .iter()
-                    .map(|(&(col, row), cell)| ChartStudySceneTableCell {
-                        row,
-                        col,
-                        text: cell.text.clone(),
-                        text_color_rgba: cell
-                            .text_color
-                            .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                        background_color_rgba: cell
-                            .background_color
-                            .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                        align: Some(chart_study_text_align(cell.align)),
-                        text_size: chart_study_text_size(cell.text_size),
-                        bold: cell.bold,
-                        colspan: cell.colspan.max(1),
-                        rowspan: cell.rowspan.max(1),
-                    })
-                    .collect();
-                Some(ChartStudySceneObject::Table(ChartStudySceneTable {
-                    position,
-                    rows: table.rows,
-                    cols: table.columns,
-                    border_color_rgba: table
-                        .border_color
-                        .map(aeris_market_runtime::study::StudyColor::to_rgba_u32),
-                    background_color_rgba: None,
-                    border_width: table.border_width.max(1),
-                    cells,
-                }))
-            }
+const fn text_overflow(overflow: StudyTextOverflow) -> ChartStudyTextOverflow {
+    match overflow {
+        StudyTextOverflow::Visible => ChartStudyTextOverflow::Visible,
+        StudyTextOverflow::Clip => ChartStudyTextOverflow::Clip,
+        StudyTextOverflow::Hide => ChartStudyTextOverflow::Hide,
+    }
+}
+
+fn chart_scene_object(object: &StudySceneObject) -> ChartStudySceneObject {
+    match object {
+        StudySceneObject::Line(line) => ChartStudySceneObject::Line(ChartStudySceneLine {
+            x1_unix_nanos: line.start.timestamp_unix_nanos,
+            y1: line.start.price,
+            x2_unix_nanos: line.end.timestamp_unix_nanos,
+            y2: line.end.price,
+            color_rgba: line.color.to_rgba_u32(),
+            width: line.width,
+            style: chart_study_line_style(line.style),
+            extend_left: matches!(line.extend, StudyLineExtend::Left | StudyLineExtend::Both),
+            extend_right: matches!(line.extend, StudyLineExtend::Right | StudyLineExtend::Both),
+            x_anchor: convert_anchor(line.x_anchor),
+        }),
+        StudySceneObject::LineFill(fill) => {
+            ChartStudySceneObject::LineFill(ChartStudySceneLineFill {
+                first_object_id: fill.first_line.0,
+                second_object_id: fill.second_line.0,
+                color_rgba: fill.color.to_rgba_u32(),
+            })
         }
-    };
+        StudySceneObject::Polyline(poly) => {
+            ChartStudySceneObject::Polyline(ChartStudyScenePolyline {
+                points: poly
+                    .points
+                    .iter()
+                    .map(|pt| (pt.timestamp_unix_nanos, pt.price))
+                    .collect(),
+                closed: poly.closed,
+                line_color_rgba: poly.color.to_rgba_u32(),
+                fill_color_rgba: poly.fill_color.map(StudyColor::to_rgba_u32),
+                width: poly.width,
+                style: chart_study_line_style(poly.style),
+                x_anchor: convert_anchor(poly.x_anchor),
+            })
+        }
+        StudySceneObject::Box(rect) => ChartStudySceneObject::Box(chart_box(rect)),
+        StudySceneObject::Circle(circle) => ChartStudySceneObject::Circle(chart_circle(circle)),
+        StudySceneObject::Label(label) => ChartStudySceneObject::Label(chart_label(label)),
+        StudySceneObject::Table(table) => ChartStudySceneObject::Table(chart_table(table)),
+    }
+}
 
-    deltas
+fn chart_box(rect: &StudyBoxObject) -> ChartStudySceneBox {
+    ChartStudySceneBox {
+        left_unix_nanos: rect.top_left.timestamp_unix_nanos,
+        top: rect.top_left.price,
+        right_unix_nanos: rect.bottom_right.timestamp_unix_nanos,
+        bottom: rect.bottom_right.price,
+        border_color_rgba: Some(rect.border_color.to_rgba_u32()),
+        fill_color_rgba: rect.fill_color.map(StudyColor::to_rgba_u32),
+        border_width: rect.border_width,
+        border_style: chart_study_line_style(rect.border_style),
+        extend_left: matches!(rect.extend, StudyLineExtend::Left | StudyLineExtend::Both),
+        extend_right: matches!(rect.extend, StudyLineExtend::Right | StudyLineExtend::Both),
+        text: rect.text.clone(),
+        text_color_rgba: rect.text_color.map(StudyColor::to_rgba_u32),
+        text_halign: chart_study_text_align(rect.text_halign),
+        text_valign: chart_study_text_valign(rect.text_valign),
+        text_size: chart_study_text_size(rect.text_size),
+        text_overflow: text_overflow(rect.text_overflow),
+        text_padding: Some(f64::from(rect.text_padding_millipx.max(0)) / 1000.0),
+        text_auto_contrast: rect.text_auto_contrast,
+        x_anchor: convert_anchor(rect.x_anchor),
+    }
+}
+
+fn chart_circle(circle: &StudyCircleObject) -> ChartStudySceneCircle {
+    ChartStudySceneCircle {
+        x_unix_nanos: circle.center.timestamp_unix_nanos,
+        y: circle.center.price,
+        radius_px: circle.radius_px,
+        dx_px: circle.dx_px,
+        dy_px: circle.dy_px,
+        start_angle_rad: circle.start_angle_rad,
+        sweep_angle_rad: circle.sweep_angle_rad,
+        fill_color_rgba: circle.fill_color.map(StudyColor::to_rgba_u32),
+        border_color_rgba: circle.border_color.map(StudyColor::to_rgba_u32),
+        border_width: circle.border_width,
+        text: circle.text.clone(),
+        text_color_rgba: circle.text_color.map(StudyColor::to_rgba_u32),
+        text_size: chart_study_text_size(circle.text_size),
+        x_anchor: convert_anchor(circle.x_anchor),
+        text_overflow: text_overflow(circle.text_overflow),
+        text_auto_contrast: circle.text_auto_contrast,
+    }
+}
+
+fn label_geometry(label: &StudyLabelObject) -> (ChartStudyLabelPlacement, ChartStudyLabelShape) {
+    use ChartStudyLabelPlacement as Placement;
+    use ChartStudyLabelShape as Shape;
+    match label.style {
+        StudyLabelStyle::LabelDown => (Placement::Above, Shape::CalloutDown),
+        StudyLabelStyle::LabelUp => (Placement::Below, Shape::CalloutUp),
+        StudyLabelStyle::LabelLeft => (Placement::Right, Shape::CalloutLeft),
+        StudyLabelStyle::LabelRight => (Placement::Left, Shape::CalloutRight),
+        StudyLabelStyle::TextOnly => {
+            let text_placement = match label.x_anchor {
+                StudyHorizontalAnchor::RightEdgePx => Placement::Left,
+                StudyHorizontalAnchor::LeftEdgePx => Placement::Right,
+                StudyHorizontalAnchor::Time => Placement::Center,
+            };
+            (text_placement, Shape::TextOnly)
+        }
+        StudyLabelStyle::Circle => (Placement::Center, Shape::Circle),
+        StudyLabelStyle::TriangleUp => (Placement::Below, Shape::TriangleUp),
+        StudyLabelStyle::TriangleDown => (Placement::Above, Shape::TriangleDown),
+        StudyLabelStyle::ArrowUp => (Placement::Below, Shape::ArrowUp),
+        StudyLabelStyle::ArrowDown => (Placement::Above, Shape::ArrowDown),
+        StudyLabelStyle::Cross => (Placement::Center, Shape::Cross),
+        StudyLabelStyle::Diamond => (Placement::Center, Shape::Diamond),
+        StudyLabelStyle::Square => (Placement::Center, Shape::Square),
+        StudyLabelStyle::Flag => (Placement::Above, Shape::Flag),
+    }
+}
+
+fn chart_label(label: &StudyLabelObject) -> ChartStudySceneLabel {
+    let (placement, shape) = label_geometry(label);
+    let bg = (label.color.a > 0).then(|| label.color.to_rgba_u32());
+    ChartStudySceneLabel {
+        x_unix_nanos: label.point.timestamp_unix_nanos,
+        y: label.point.price,
+        text: label.text.clone(),
+        text_color_rgba: label.text_color.to_rgba_u32(),
+        background_color_rgba: bg,
+        placement,
+        shape,
+        size: chart_study_text_size(label.size),
+        x_anchor: convert_anchor(label.x_anchor),
+    }
+}
+
+fn chart_table(table: &StudyTableObject) -> ChartStudySceneTable {
+    let position = match table.position {
+        StudyTablePosition::TopLeft => ChartStudyTablePosition::TopLeft,
+        StudyTablePosition::TopCenter => ChartStudyTablePosition::TopCenter,
+        StudyTablePosition::TopRight => ChartStudyTablePosition::TopRight,
+        StudyTablePosition::MiddleLeft => ChartStudyTablePosition::MiddleLeft,
+        StudyTablePosition::MiddleCenter => ChartStudyTablePosition::MiddleCenter,
+        StudyTablePosition::MiddleRight => ChartStudyTablePosition::MiddleRight,
+        StudyTablePosition::BottomLeft => ChartStudyTablePosition::BottomLeft,
+        StudyTablePosition::BottomCenter => ChartStudyTablePosition::BottomCenter,
+        StudyTablePosition::BottomRight => ChartStudyTablePosition::BottomRight,
+    };
+    let cells = table
+        .cells
         .iter()
-        .filter_map(|delta| match delta {
-            StudySceneDelta::Create { id, object } => {
-                convert_object(object).map(|object| ChartStudySceneDelta::Create {
-                    object_id: id.0,
-                    object,
-                })
-            }
-            StudySceneDelta::Update { id, object } => {
-                convert_object(object).map(|object| ChartStudySceneDelta::Update {
-                    object_id: id.0,
-                    object,
-                })
-            }
-            StudySceneDelta::Delete { id } => {
-                Some(ChartStudySceneDelta::Delete { object_id: id.0 })
-            }
+        .map(|(&(col, row), cell)| ChartStudySceneTableCell {
+            row,
+            col,
+            text: cell.text.clone(),
+            text_color_rgba: cell.text_color.map(StudyColor::to_rgba_u32),
+            background_color_rgba: cell.background_color.map(StudyColor::to_rgba_u32),
+            align: Some(chart_study_text_align(cell.align)),
+            text_size: chart_study_text_size(cell.text_size),
+            bold: cell.bold,
+            colspan: cell.colspan.max(1),
+            rowspan: cell.rowspan.max(1),
         })
-        .collect()
+        .collect();
+    ChartStudySceneTable {
+        position,
+        rows: table.rows,
+        cols: table.columns,
+        border_color_rgba: table.border_color.map(StudyColor::to_rgba_u32),
+        background_color_rgba: None,
+        border_width: table.border_width.max(1),
+        cells,
+    }
 }
 
 pub(super) const fn chart_study_pane(pane: StudyPaneTarget) -> ChartStudyPaneTarget {

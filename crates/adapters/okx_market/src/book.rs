@@ -3,9 +3,9 @@
 
 use aeris_crypto_common::{
     BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
-    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, multiply_fixed_decimal,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, book::BookEvent, multiply_fixed_decimal,
 };
-use aeris_market_data::{DepthSnapshot, EventMetadata, QualifiedTimestamp, TopOfBookQuote};
+use aeris_market_data::{DepthSnapshot, TopOfBookQuote};
 use serde::Deserialize;
 
 /// Maximum depth levels per side on OKX `books` channel.
@@ -110,56 +110,22 @@ impl OkxBookState {
     /// Returns an error if domain validation fails.
     pub fn to_depth_snapshot(
         &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
+        event: BookEvent<'_>,
         ts_ms: i64,
-        received_unix_nanos: i64,
     ) -> CryptoResult<DepthSnapshot> {
         let exchange_nanos = ts_ms
             .checked_mul(NANOS_PER_MILLI)
             .ok_or_else(|| CryptoError::OrderBook("okx book timestamp overflowed".to_string()))?;
-        let metadata = EventMetadata {
-            provider_id: "okx".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("okx", exchange_nanos);
         self.book
             .to_depth_snapshot(metadata, MAXIMUM_OKX_BOOK_LEVELS)
     }
 
     /// Projects the top of book into a [`TopOfBookQuote`].
     #[must_use]
-    pub fn to_top_of_book(
-        &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
-        ts_ms: i64,
-        received_unix_nanos: i64,
-    ) -> Option<TopOfBookQuote> {
+    pub fn to_top_of_book(&self, event: BookEvent<'_>, ts_ms: i64) -> Option<TopOfBookQuote> {
         let exchange_nanos = ts_ms.checked_mul(NANOS_PER_MILLI)?;
-        let metadata = EventMetadata {
-            provider_id: "okx".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("okx", exchange_nanos);
         self.book.to_top_of_book(metadata)
     }
 }
@@ -240,8 +206,9 @@ mod tests {
             r#"[{"bids":[["65000.0","150","0","4"]],"asks":[["65001.0","200","0","2"]],"ts":"1700000000000","seqId":500,"prevSeqId":-1}]"#
                 .to_string(),
         )
-        .unwrap();
-        let msgs = decode_books(&snap_raw, "snapshot", ct_val).unwrap();
+        .expect("valid fixture JSON");
+        let msgs =
+            decode_books(&snap_raw, "snapshot", ct_val).expect("decode_books should succeed");
         let mut state = OkxBookState::new();
         assert_eq!(state.apply(&msgs[0]), OkxBookApplyOutcome::Updated);
         // 150 contracts * 0.01 BTC = 1.5 BTC = 150_000_000 at scale 8
@@ -255,8 +222,8 @@ mod tests {
             r#"[{"bids":[],"asks":[],"ts":"1700000000100","seqId":505,"prevSeqId":502}]"#
                 .to_string(),
         )
-        .unwrap();
-        let gap = decode_books(&gap_raw, "update", ct_val).unwrap();
+        .expect("valid fixture JSON");
+        let gap = decode_books(&gap_raw, "update", ct_val).expect("decode_books should succeed");
         assert_eq!(state.apply(&gap[0]), OkxBookApplyOutcome::NeedsResync);
         assert!(!state.is_synced());
     }

@@ -6,17 +6,17 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
 
 use aeris_binance_market_adapter::{
     BINANCE_FUTURES_MARKET_WS_URL, BINANCE_FUTURES_PUBLIC_WS_URL, BINANCE_SPOT_WS_URL,
-    BinanceCatalog, BinanceHttpClient, BinanceHttpConfig, BinanceMarketKind, BinanceOrderBookSync,
-    BinanceWsEvent, binance_interval_for_period, book::BookSyncOutcome, build_subscribe,
-    build_unsubscribe, decode_agg_trade_raw, decode_book_ticker_raw, decode_depth_update,
-    decode_force_order, decode_live_candle, parse_provider_symbol, parse_ws_frame,
+    BinanceHttpClient, BinanceHttpConfig, BinanceMarketKind, BinanceOrderBookSync, BinanceWsEvent,
+    binance_interval_for_period, book::BookSyncOutcome, build_subscribe, build_unsubscribe,
+    decode_agg_trade_raw, decode_book_ticker_raw, decode_depth_update, decode_force_order,
+    decode_live_candle, parse_provider_symbol, parse_ws_frame,
 };
 use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDedupRing};
 use aeris_market_data::BarPeriod;
@@ -24,12 +24,12 @@ use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
 };
 use aeris_market_runtime::{
-    ProviderCatalogRejectionReason, ProviderCatalogSymbol, ProviderConnectionKind,
-    ProviderDailyBarCadence, ProviderFeedLevel, ProviderPresentationDescriptor,
+    ProviderCatalogSymbol, ProviderConnectionKind, ProviderDailyBarCadence, ProviderFeedLevel,
+    ProviderPresentationDescriptor,
     plugin::{
-        AlertDemandUpdate, CalendarBarStamp, CandleDemandPolicy, CatalogPublisher,
+        AlertDemandUpdate, CalendarBarStamp, CandleAdmission, CandleDemandPolicy, CatalogPublisher,
         CatalogSessionBinding, ConcurrencyLimits, DemandFlushPolicy, DepthCapabilities, LiveModel,
-        ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor, ProviderEventSink,
+        ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor,
         ProviderHistoryCapabilities, ProviderRecoveryPolicy, ProviderRuntimeSpec, QuoteCapability,
         ReconnectPolicy, TradeDemandPolicy,
     },
@@ -38,11 +38,11 @@ use aeris_observability::diagnostic;
 use aeris_platform_runtime::{MarketSocket, MarketSocketPoll};
 
 use crate::crypto_runtime::{
-    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCandleBatcher,
-    CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
-    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, CryptoTradeBatcher,
-    READ_TIMEOUT, SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
-    emit_lifecycle, next_session_sink, now_unix_nanos, publish_catalog_event, reject_catalog,
+    CONNECT_TIMEOUT, CatalogWorker, CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand,
+    CryptoEventSender, CryptoHistorySource, CryptoInstrument, CryptoInstrumentDemand,
+    CryptoRealtimeControl, CryptoRealtimeEvent, CryptoWorkerConfig, DirectFeed, DirectSockets,
+    READ_TIMEOUT, SharedCryptoCatalogs, SocketStatus, crypto_provider_spec, now_unix_nanos,
+    run_direct,
 };
 
 pub(crate) const BINANCE_PUBLIC_ACCOUNT_ID: &str = "binance-public";
@@ -109,7 +109,7 @@ const BINANCE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     live_model: LiveModel::ProviderCandles,
     calendar_bar_stamp: CalendarBarStamp::TradingDateMidnightUtc,
     overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-    candle_requires_connected: true,
+    candle_admission: CandleAdmission::Connected,
     candle_correction_detail: "Binance candle replacement requires covering history",
     candle_wire_interval: Some(binance_candle_interval),
     candle_demand_policy: CandleDemandPolicy::ReconcileAfterSelection,
@@ -131,10 +131,12 @@ pub(crate) fn provider_spec(
         BINANCE_DESCRIPTOR,
         CryptoHistorySource::Binance(BinanceHttpClient::default()),
         realtime_enabled,
-        CATALOG_WORKER_NAME,
-        PROVIDER_WORKER_NAME,
-        "Binance live session is recovering",
-        binance_interval_for_period,
+        CryptoWorkerConfig {
+            catalog_worker_name: CATALOG_WORKER_NAME,
+            realtime_worker_name: PROVIDER_WORKER_NAME,
+            recovering_detail: "Binance live session is recovering",
+            interval_for_period: binance_interval_for_period,
+        },
         move |controls, events, ws_gen, stop| {
             run_catalog(controls, events, ws_gen, stop, &shared_catalogs);
         },
@@ -199,7 +201,6 @@ pub(crate) fn binance_supported_period(period: BarPeriod) -> Result<(), String> 
     crate::resample::supports_or_derives(period, BINANCE_NATIVE_SECONDS)
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_catalog(
     controls: &Receiver<CryptoCatalogControl>,
     events: &CatalogPublisher<CryptoCatalogEvent>,
@@ -207,158 +208,50 @@ fn run_catalog(
     stop: &Arc<AtomicBool>,
     shared_catalogs: &SharedCryptoCatalogs,
 ) {
-    let mut catalog: Option<Arc<BinanceCatalog>> = None;
-    let mut fetched_at: Option<Instant> = None;
-    let mut selection_generation: u64 = 0;
-    let mut next_refresh = Instant::now();
+    CatalogWorker {
+        controls,
+        events,
+        ws_generation,
+        stop,
+        provider: "binance",
+    }
+    .run(
+        |refresh| {
+            let loaded = shared_catalogs.get_or_fetch_binance(refresh)?;
 
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let wait = if catalog.is_none() {
-            CATALOG_POLL_INTERVAL
-        } else {
-            next_refresh
-                .saturating_duration_since(Instant::now())
-                .min(CATALOG_POLL_INTERVAL)
-        };
-        match controls.recv_timeout(wait) {
-            Ok(CryptoCatalogControl::Search(search)) => {
-                if catalog.is_none() {
-                    match shared_catalogs.get_or_fetch_binance(false) {
-                        Ok(loaded) => {
-                            catalog = Some(loaded);
-                            fetched_at = Some(Instant::now());
-                            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                        }
-                        Err(_error) => {
-                            if reject_catalog(
-                                events,
-                                search.consumer_id,
-                                "binance",
-                                search.search_generation,
-                                ProviderCatalogRejectionReason::SearchRejected,
-                                false,
-                                stop,
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
+            Ok(loaded)
+        },
+        |cat, search, generation| {
+            cat.search(
+                &search.query,
+                usize::try_from(search.maximum_results).unwrap_or(50),
+                search.consumer_id,
+                generation,
+                search.search_generation,
+            )
+        },
+        |cat, select, selection_generation| {
+            let item = cat.get(&select.symbol)?;
+            Some(
+                CryptoInstrument {
+                    instrument_id: item.instrument_id.clone(),
+                    provider_symbol: item.provider_symbol.clone(),
+                    display_symbol: item.display_symbol.clone(),
+                    venue_id: item.kind.exchange_label().to_string(),
+                    quantity_decimals: item.quantity_decimals,
+                    tick_size_fixed: item.tick_size_fixed,
+                    is_spot: item.kind == BinanceMarketKind::Spot,
+                    quote_asset: &item.quote_asset,
                 }
-                if let Some(cat) = catalog.as_ref() {
-                    let result = cat.search(
-                        &search.query,
-                        usize::try_from(search.maximum_results).unwrap_or(50),
-                        search.consumer_id,
-                        ws_generation.load(Ordering::Acquire).max(1),
-                        search.search_generation,
-                    );
-                    if publish_catalog_event(
-                        events,
-                        CryptoCatalogEvent::SearchCompleted(result),
-                        stop,
-                    ) {
-                        return;
-                    }
-                }
-            }
-            Ok(CryptoCatalogControl::Select(select)) => {
-                if catalog.is_none() {
-                    match shared_catalogs.get_or_fetch_binance(false) {
-                        Ok(loaded) => {
-                            catalog = Some(loaded);
-                            fetched_at = Some(Instant::now());
-                            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                        }
-                        Err(_error) => {
-                            if reject_catalog(
-                                events,
-                                select.consumer_id,
-                                "binance",
-                                select.selection_generation,
-                                ProviderCatalogRejectionReason::InstrumentUnavailable,
-                                true,
-                                stop,
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let Some(item) = catalog.as_ref().and_then(|c| c.get(&select.symbol)) else {
-                    if reject_catalog(
-                        events,
-                        select.consumer_id,
-                        "binance",
-                        select.selection_generation,
-                        ProviderCatalogRejectionReason::InstrumentUnavailable,
-                        true,
-                        stop,
-                    ) {
-                        return;
-                    }
-                    continue;
-                };
-                selection_generation = selection_generation.saturating_add(1).max(1);
-                let install = build_install_instrument(
+                .install(
                     "binance",
                     BINANCE_PUBLIC_ENTITLEMENT_ID,
                     ws_generation.load(Ordering::Acquire),
                     selection_generation,
-                    item.instrument_id.clone(),
-                    item.provider_symbol.clone(),
-                    item.display_symbol.clone(),
-                    item.kind.exchange_label().to_string(),
-                    item.quantity_decimals,
-                    item.tick_size_fixed,
-                    item.kind == BinanceMarketKind::Spot,
-                    &item.quote_asset,
-                );
-                if publish_catalog_event(
-                    events,
-                    CryptoCatalogEvent::SelectionResolved {
-                        consumer_id: select.consumer_id,
-                        command_generation: select.selection_generation,
-                        instrument: install,
-                    },
-                    stop,
-                ) {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-
-        if let Some(at) = fetched_at {
-            next_refresh = next_refresh.max(at + CATALOG_REFRESH_INTERVAL);
-        }
-        if catalog.is_some() && Instant::now() >= next_refresh {
-            match shared_catalogs.get_or_fetch_binance(true) {
-                Ok(loaded) => {
-                    catalog = Some(loaded);
-                    fetched_at = Some(Instant::now());
-                    next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                }
-                Err(error) => {
-                    next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                    if publish_catalog_event(
-                        events,
-                        CryptoCatalogEvent::RefreshFailed {
-                            detail: error.into_message(),
-                        },
-                        stop,
-                    ) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
+                ),
+            )
+        },
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -545,7 +438,6 @@ fn find_instrument<'a>(
     list.iter().find(|item| item.provider_symbol == expected)
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_realtime(
     controls: &Receiver<CryptoRealtimeControl>,
     events: &CryptoEventSender,
@@ -554,299 +446,212 @@ fn run_realtime(
     wake: &ProviderCoordinatorWake,
     liquidation_ledger: &LiquidationLedger,
 ) {
-    let mut demand = CryptoDemand::default();
     let mut http = BinanceHttpClient::default();
+    run_direct(
+        controls,
+        events,
+        stop,
+        ws_generation,
+        wake,
+        |feed, demand| {
+            let futures_market = SegmentSocket::new(
+                BinanceMarketKind::UsdmPerp,
+                SegmentRole::FuturesMarket,
+                BINANCE_FUTURES_MARKET_WS_URL,
+            );
+            let futures_public = SegmentSocket::new(
+                BinanceMarketKind::UsdmPerp,
+                SegmentRole::FuturesPublic,
+                BINANCE_FUTURES_PUBLIC_WS_URL,
+            );
+            let spot = SegmentSocket::new(
+                BinanceMarketKind::Spot,
+                SegmentRole::All,
+                BINANCE_SPOT_WS_URL,
+            );
+            feed.drive(
+                controls,
+                demand,
+                BinanceSockets {
+                    futures_market,
+                    futures_public,
+                    spot,
+                    http: &mut http,
+                    liquidation_ledger,
+                    backfilled_trades: BTreeSet::new(),
+                    last_ping: Instant::now(),
+                },
+            )
+        },
+    );
+}
 
-    let mut reconnect = None;
+struct BinanceSockets<'a> {
+    futures_market: SegmentSocket,
+    futures_public: SegmentSocket,
+    spot: SegmentSocket,
+    http: &'a mut BinanceHttpClient,
+    liquidation_ledger: &'a LiquidationLedger,
+    backfilled_trades: BTreeSet<String>,
+    last_ping: Instant,
+}
 
-    loop {
-        let Some(sink) = next_session_sink(controls, stop, &mut demand, &mut reconnect) else {
-            return;
-        };
-
-        let generation = sink.epoch.get().get();
-        ws_generation.store(generation, Ordering::Release);
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connecting(generation),
-            wake,
-            stop,
-        ) {
-            return;
+impl DirectSockets for BinanceSockets<'_> {
+    fn close(&mut self) {
+        self.futures_market.close();
+        self.futures_public.close();
+        self.spot.close();
+    }
+    fn reconcile(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus {
+        let Self {
+            futures_market,
+            futures_public,
+            spot,
+            ..
+        } = self;
+        let stop = feed.stop;
+        let reconcile_ok = std::thread::scope(|scope| {
+            let fm = scope.spawn(|| futures_market.reconcile(demand, stop));
+            let fp = scope.spawn(|| futures_public.reconcile(demand, stop));
+            let sp = scope.spawn(|| spot.reconcile(demand, stop));
+            fm.join().is_ok_and(|res| res.is_ok())
+                && fp.join().is_ok_and(|res| res.is_ok())
+                && sp.join().is_ok_and(|res| res.is_ok())
+        });
+        if !reconcile_ok {
+            return SocketStatus::Failed;
         }
-
-        let mut futures_market = SegmentSocket::new(
-            BinanceMarketKind::UsdmPerp,
-            SegmentRole::FuturesMarket,
-            BINANCE_FUTURES_MARKET_WS_URL,
+        backfill_binance_trades(
+            demand,
+            &mut self.backfilled_trades,
+            self.http,
+            &mut futures_market.trade_dedup,
+            &mut spot.trade_dedup,
+            feed,
         );
-        let mut futures_public = SegmentSocket::new(
-            BinanceMarketKind::UsdmPerp,
-            SegmentRole::FuturesPublic,
-            BINANCE_FUTURES_PUBLIC_WS_URL,
-        );
-        let mut spot = SegmentSocket::new(
-            BinanceMarketKind::Spot,
-            SegmentRole::All,
-            BINANCE_SPOT_WS_URL,
-        );
-        let mut seq: u64 = 0;
-        let mut demand_dirty = true;
-        let mut connected = false;
-        let mut failed = false;
-        let mut backfilled_trades: BTreeSet<String> = BTreeSet::new();
-        let mut trade_batcher = CryptoTradeBatcher::new();
-        let mut candle_batcher = CryptoCandleBatcher::new();
-        let mut last_ping = Instant::now();
-
-        'session: loop {
-            if stop.load(Ordering::Acquire) {
-                trade_batcher.clear();
-                candle_batcher.clear();
-                futures_market.close();
-                futures_public.close();
-                spot.close();
-                return;
-            }
-            while let Ok(ctrl) = controls.try_recv() {
-                match ctrl {
-                    CryptoRealtimeControl::Connect(next) => {
-                        trade_batcher.clear();
-                        candle_batcher.clear();
-                        futures_market.close();
-                        futures_public.close();
-                        spot.close();
-                        reconnect = Some(next);
-                        break 'session;
-                    }
-                    CryptoRealtimeControl::Stop => {
-                        trade_batcher.clear();
-                        candle_batcher.clear();
-                        futures_market.close();
-                        futures_public.close();
-                        spot.close();
-                        break 'session;
-                    }
-                    CryptoRealtimeControl::Subscribe(next) => {
-                        demand = next;
-                        demand_dirty = true;
-                    }
-                }
-            }
-
-            if demand_dirty {
-                let reconcile_ok = std::thread::scope(|scope| {
-                    let fm = scope.spawn(|| futures_market.reconcile(&demand, stop));
-                    let fp = scope.spawn(|| futures_public.reconcile(&demand, stop));
-                    let sp = scope.spawn(|| spot.reconcile(&demand, stop));
-                    fm.join().is_ok_and(|res| res.is_ok())
-                        && fp.join().is_ok_and(|res| res.is_ok())
-                        && sp.join().is_ok_and(|res| res.is_ok())
-                });
-                if !reconcile_ok {
-                    failed = true;
-                    break 'session;
-                }
-                backfill_binance_trades(
-                    &demand,
-                    &mut backfilled_trades,
-                    &mut http,
-                    &mut futures_market.trade_dedup,
-                    &mut spot.trade_dedup,
-                    &mut trade_batcher,
-                    sink,
-                    events,
-                    wake,
-                    stop,
-                    generation,
-                    &mut seq,
-                );
-                // Immediately republish any already-synced order book when a new
-                // consumer demands depth on an already-active symbol.
-                let now_nanos = now_unix_nanos();
-                let now_ms = now_nanos / 1_000_000;
-                for seg in [&futures_public, &spot] {
-                    for inst in &demand.books {
-                        if let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol)
-                            && sym_ref.kind == seg.kind
-                            && let Some(sync) = seg.books.get(&sym_ref.wire_symbol)
-                            && sync.is_synced()
-                        {
-                            seq = seq.saturating_add(1).max(1);
-                            if let Ok(snapshot) = sync.to_depth_snapshot(
-                                &inst.instrument_id,
-                                &inst.entitlement_id,
-                                generation,
-                                seq,
-                                now_ms,
-                                now_nanos,
-                            ) {
-                                emit_data(
-                                    sink,
-                                    events,
-                                    CryptoRealtimeEvent::Depth(generation, snapshot),
-                                    wake,
-                                );
-                            }
-                        }
-                    }
-                }
-                demand_dirty = false;
-                if !connected
-                    && (futures_market.socket.is_some()
-                        || futures_public.socket.is_some()
-                        || spot.socket.is_some())
+        // Immediately republish any already-synced order book when a new
+        // consumer demands depth on an already-active symbol.
+        let now_nanos = now_unix_nanos();
+        let now_ms = now_nanos / 1_000_000;
+        for seg in [&*futures_public, &*spot] {
+            for inst in &demand.books {
+                if let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol)
+                    && sym_ref.kind == seg.kind
+                    && let Some(sync) = seg.books.get(&sym_ref.wire_symbol)
+                    && sync.is_synced()
                 {
-                    if !emit_lifecycle(
-                        sink,
-                        events,
-                        CryptoRealtimeEvent::Connected(generation),
-                        wake,
-                        stop,
+                    feed.seq = feed.seq.saturating_add(1).max(1);
+                    if let Ok(snapshot) = sync.to_depth_snapshot(
+                        inst.book_event(feed.generation, feed.seq, now_nanos),
+                        now_ms,
                     ) {
-                        futures_market.close();
-                        futures_public.close();
-                        spot.close();
-                        return;
-                    }
-                    connected = true;
-                }
-            }
-
-            let send_ping = last_ping.elapsed() >= PING_INTERVAL;
-            let mut any_socket = false;
-            for seg in [&mut futures_market, &mut futures_public, &mut spot] {
-                if seg.socket.is_none() {
-                    continue;
-                }
-                any_socket = true;
-                if seg.last_activity.elapsed() > SILENCE_TIMEOUT {
-                    diagnostic!("Aeris binance {:?} silent for >45s; reconnecting", seg.kind);
-                    failed = true;
-                    break 'session;
-                }
-                if send_ping
-                    && let Some(sock) = seg.socket.as_mut()
-                    && let Err(err) = sock.send_ping()
-                {
-                    diagnostic!(
-                        "Aeris binance {:?} keepalive failed ({err}); reconnecting",
-                        seg.kind
-                    );
-                    failed = true;
-                    break 'session;
-                }
-                let deadline = Instant::now() + READ_TIMEOUT;
-                for _ in 0..32 {
-                    let Some(mut sock) = seg.socket.take() else {
-                        break;
-                    };
-                    let mut saw_text = false;
-                    let read = sock.read_event_with(deadline, |text| {
-                        saw_text = true;
-                        seg.last_activity = Instant::now();
-                        handle_binance_frame(
-                            seg,
-                            text,
-                            &demand,
-                            &mut http,
-                            liquidation_ledger,
-                            &mut trade_batcher,
-                            &mut candle_batcher,
-                            sink,
-                            events,
-                            wake,
-                            stop,
-                            generation,
-                            &mut seq,
-                        );
-                    });
-                    seg.socket = Some(sock);
-                    match read {
-                        Ok(MarketSocketPoll::Text) => {
-                            let _ = saw_text;
-                        }
-                        Ok(MarketSocketPoll::Pong) => {
-                            seg.last_activity = Instant::now();
-                            emit_data(
-                                sink,
-                                events,
-                                CryptoRealtimeEvent::Heartbeat(generation, None),
-                                wake,
-                            );
-                        }
-                        Err(err) if err.is_read_timeout() => break,
-                        Err(err) => {
-                            diagnostic!(
-                                "Aeris binance {:?} socket disconnected ({err}); reconnecting",
-                                seg.kind
-                            );
-                            failed = true;
-                            break 'session;
-                        }
+                        feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
                     }
                 }
             }
-            if send_ping {
-                last_ping = Instant::now();
+        }
+        if futures_market.socket.is_some()
+            || futures_public.socket.is_some()
+            || spot.socket.is_some()
+        {
+            SocketStatus::Active
+        } else {
+            SocketStatus::Idle
+        }
+    }
+    fn poll(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus {
+        let send_ping = self.last_ping.elapsed() >= PING_INTERVAL;
+        let mut status = SocketStatus::Idle;
+        for seg in [
+            &mut self.futures_market,
+            &mut self.futures_public,
+            &mut self.spot,
+        ] {
+            if seg.socket.is_none() {
+                continue;
             }
-
-            trade_batcher.flush_due(sink, events, wake, generation);
-            candle_batcher.flush(sink, events, wake, generation);
-
-            if !any_socket {
-                std::thread::sleep(Duration::from_millis(10));
+            status = SocketStatus::Active;
+            if !poll_segment(
+                seg,
+                send_ping,
+                demand,
+                self.http,
+                self.liquidation_ledger,
+                feed,
+            ) {
+                return SocketStatus::Failed;
             }
         }
-
-        trade_batcher.clear();
-        candle_batcher.clear();
-        futures_market.close();
-        futures_public.close();
-        spot.close();
-        if failed {
-            if !emit_lifecycle(
-                sink,
-                events,
-                CryptoRealtimeEvent::Recovering(generation),
-                wake,
-                stop,
-            ) {
-                return;
-            }
-            if !emit_lifecycle(
-                sink,
-                events,
-                CryptoRealtimeEvent::Disconnected(generation),
-                wake,
-                stop,
-            ) {
-                return;
-            }
+        if send_ping {
+            self.last_ping = Instant::now();
         }
+        status
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn poll_segment(
+    seg: &mut SegmentSocket,
+    send_ping: bool,
+    demand: &CryptoDemand,
+    http: &mut BinanceHttpClient,
+    liquidation_ledger: &LiquidationLedger,
+    feed: &mut DirectFeed<'_>,
+) -> bool {
+    if seg.last_activity.elapsed() > SILENCE_TIMEOUT {
+        diagnostic!("Aeris binance {:?} silent for >45s; reconnecting", seg.kind);
+        return false;
+    }
+    if send_ping
+        && let Some(sock) = seg.socket.as_mut()
+        && let Err(err) = sock.send_ping()
+    {
+        diagnostic!(
+            "Aeris binance {:?} keepalive failed ({err}); reconnecting",
+            seg.kind
+        );
+        return false;
+    }
+    let deadline = Instant::now() + READ_TIMEOUT;
+    for _ in 0..32 {
+        let Some(mut sock) = seg.socket.take() else {
+            break;
+        };
+        let read = sock.read_event_with(deadline, |text| {
+            seg.last_activity = Instant::now();
+            handle_binance_frame(seg, text, demand, http, liquidation_ledger, feed);
+        });
+        seg.socket = Some(sock);
+        match read {
+            Ok(MarketSocketPoll::Text) => {}
+            Ok(MarketSocketPoll::Pong) => {
+                seg.last_activity = Instant::now();
+                feed.emit(CryptoRealtimeEvent::Heartbeat(feed.generation, None));
+            }
+            Err(err) if err.is_read_timeout() => break,
+            Err(err) => {
+                diagnostic!(
+                    "Aeris binance {:?} socket disconnected ({err}); reconnecting",
+                    seg.kind
+                );
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn backfill_binance_trades(
     demand: &CryptoDemand,
     backfilled: &mut BTreeSet<String>,
     http_client: &mut BinanceHttpClient,
     futures_dedup: &mut BTreeMap<String, TradeDedupRing<u64>>,
     spot_dedup: &mut BTreeMap<String, TradeDedupRing<u64>>,
-    trade_batcher: &mut CryptoTradeBatcher,
-    sink: ProviderEventSink,
-    events: &CryptoEventSender,
-    wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
-    generation: u64,
-    seq: &mut u64,
+    feed: &mut DirectFeed<'_>,
 ) {
     const BACKFILL_PAGES: usize = 5;
     backfilled.retain(|sym| demand.trades.iter().any(|t| t.provider_symbol == *sym));
     for inst in &demand.trades {
-        if stop.load(Ordering::Acquire) {
+        if feed.stop.load(Ordering::Acquire) {
             return;
         }
         if !backfilled.insert(inst.provider_symbol.clone()) {
@@ -856,16 +661,18 @@ fn backfill_binance_trades(
             continue;
         };
         let Ok(trades) = http_client.fetch_recent_agg_trades(
-            sym.kind,
-            &sym.wire_symbol,
-            &inst.instrument_id,
-            &inst.entitlement_id,
-            generation,
-            seq,
-            now_unix_nanos(),
-            BACKFILL_PAGES,
+            aeris_binance_market_adapter::http::TradeBackfill {
+                kind: sym.kind,
+                wire_symbol: &sym.wire_symbol,
+                instrument_id: &inst.instrument_id,
+                entitlement_id: &inst.entitlement_id,
+                session_generation: feed.generation,
+                next_sequence: &mut feed.seq,
+                received_unix_nanos: now_unix_nanos(),
+                max_pages: BACKFILL_PAGES,
+            },
             BinanceHttpConfig::default(),
-            stop,
+            feed.stop,
         ) else {
             continue;
         };
@@ -876,34 +683,27 @@ fn backfill_binance_trades(
         let dedup = dedup_map
             .entry(sym.wire_symbol.clone())
             .or_insert_with(|| TradeDedupRing::new(8_192));
-        trade_batcher.push_many(
+        feed.trades.push_many(
             trades
                 .into_iter()
                 .filter_map(|(agg_id, trade)| dedup.insert(agg_id).then_some(trade)),
-            sink,
-            events,
-            wake,
-            generation,
+            feed.sink,
+            feed.events,
+            feed.wake,
+            feed.generation,
         );
     }
-    trade_batcher.flush_now(sink, events, wake, generation);
+    feed.trades
+        .flush_now(feed.sink, feed.events, feed.wake, feed.generation);
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_binance_frame(
     seg: &mut SegmentSocket,
     text: &str,
     demand: &CryptoDemand,
     http: &mut BinanceHttpClient,
     liquidation_ledger: &LiquidationLedger,
-    trade_batcher: &mut CryptoTradeBatcher,
-    candle_batcher: &mut CryptoCandleBatcher,
-    sink: ProviderEventSink,
-    events: &CryptoEventSender,
-    wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
-    generation: u64,
-    seq: &mut u64,
+    feed: &mut DirectFeed<'_>,
 ) {
     let Ok(parsed) = parse_ws_frame(text) else {
         return;
@@ -911,32 +711,7 @@ fn handle_binance_frame(
     let received_nanos = now_unix_nanos();
     match parsed {
         BinanceWsEvent::AggTrade(raw) => {
-            let Ok(decoded) = decode_agg_trade_raw(&raw) else {
-                return;
-            };
-            let Some(inst) = demand.trades.iter().find(|inst| {
-                parse_provider_symbol(&inst.provider_symbol).is_ok_and(|sym_ref| {
-                    sym_ref.kind == seg.kind && sym_ref.wire_symbol == decoded.wire_symbol
-                })
-            }) else {
-                return;
-            };
-            *seq = seq.saturating_add(1).max(1);
-            if let Ok((sym, agg_id, trade)) = decoded.into_market_trade(
-                &inst.instrument_id,
-                &inst.entitlement_id,
-                generation,
-                *seq,
-                received_nanos,
-            ) {
-                let ring = seg
-                    .trade_dedup
-                    .entry(sym)
-                    .or_insert_with(|| TradeDedupRing::new(4_096));
-                if ring.insert(agg_id) {
-                    trade_batcher.push(trade, sink, events, wake, generation);
-                }
-            }
+            binance_trade(seg, &raw, demand, received_nanos, feed);
         }
         BinanceWsEvent::BookTicker(raw) => {
             let Ok(decoded) = decode_book_ticker_raw(&raw) else {
@@ -949,121 +724,25 @@ fn handle_binance_frame(
             }) else {
                 return;
             };
-            *seq = seq.saturating_add(1).max(1);
+            feed.seq = feed.seq.saturating_add(1).max(1);
             if let Ok((_, quote)) = decoded.into_top_of_book_quote(
                 &inst.instrument_id,
                 &inst.entitlement_id,
-                generation,
-                *seq,
+                feed.generation,
+                feed.seq,
                 received_nanos,
             ) {
-                emit_data(
-                    sink,
-                    events,
-                    CryptoRealtimeEvent::Quote(generation, quote),
-                    wake,
-                );
+                feed.emit(CryptoRealtimeEvent::Quote(feed.generation, quote));
             }
         }
         BinanceWsEvent::Kline(raw) => {
             if let Ok((sym, interval, live)) = decode_live_candle(&raw) {
                 let provider_symbol = format!("{}:{sym}", seg.kind.prefix());
-                candle_batcher.push(
-                    (provider_symbol, interval, live.bar),
-                    sink,
-                    events,
-                    wake,
-                    generation,
-                );
+                feed.candles.push((provider_symbol, interval, live.bar));
             }
         }
         BinanceWsEvent::DepthUpdate(raw) => {
-            let Ok(delta) = decode_depth_update(&raw) else {
-                return;
-            };
-            let sym = delta.symbol.clone();
-            let event_time_ms = delta.event_time_ms;
-            let Some(inst) = find_instrument(&demand.books, seg.kind, &sym) else {
-                return;
-            };
-            let sync = seg
-                .books
-                .entry(sym.clone())
-                .or_insert_with(|| BinanceOrderBookSync::new(seg.kind));
-            match sync.on_ws_delta(delta) {
-                BookSyncOutcome::Updated => {
-                    *seq = seq.saturating_add(1).max(1);
-                    if let Ok(snapshot) = sync.to_depth_snapshot(
-                        &inst.instrument_id,
-                        &inst.entitlement_id,
-                        generation,
-                        *seq,
-                        event_time_ms,
-                        received_nanos,
-                    ) {
-                        emit_data(
-                            sink,
-                            events,
-                            CryptoRealtimeEvent::Depth(generation, snapshot),
-                            wake,
-                        );
-                    }
-                    if let Some(quote) = sync.to_top_of_book(
-                        &inst.instrument_id,
-                        &inst.entitlement_id,
-                        generation,
-                        *seq,
-                        event_time_ms,
-                        received_nanos,
-                    ) {
-                        emit_data(
-                            sink,
-                            events,
-                            CryptoRealtimeEvent::Quote(generation, quote),
-                            wake,
-                        );
-                    }
-                }
-                BookSyncOutcome::BufferedAwaitingSnapshot | BookSyncOutcome::NeedsResync => {
-                    let can_resync = seg
-                        .last_resync
-                        .get(&sym)
-                        .is_none_or(|at| at.elapsed() >= RESYNC_COOLDOWN);
-                    if can_resync {
-                        seg.last_resync.insert(sym.clone(), Instant::now());
-                        if let Ok(rest_snap) = http.fetch_depth_snapshot(
-                            seg.kind,
-                            &sym,
-                            1_000,
-                            BinanceHttpConfig::default(),
-                            stop,
-                        ) {
-                            if sync.apply_rest_snapshot(&rest_snap).is_ok() {
-                                *seq = seq.saturating_add(1).max(1);
-                                if let Ok(snapshot) = sync.to_depth_snapshot(
-                                    &inst.instrument_id,
-                                    &inst.entitlement_id,
-                                    generation,
-                                    *seq,
-                                    event_time_ms,
-                                    received_nanos,
-                                ) {
-                                    emit_data(
-                                        sink,
-                                        events,
-                                        CryptoRealtimeEvent::Depth(generation, snapshot),
-                                        wake,
-                                    );
-                                }
-                            } else if let Some(fast_retry) =
-                                Instant::now().checked_sub(Duration::from_millis(1_750))
-                            {
-                                seg.last_resync.insert(sym.clone(), fast_retry);
-                            }
-                        }
-                    }
-                }
-            }
+            binance_depth(seg, &raw, demand, http, received_nanos, feed);
         }
         BinanceWsEvent::ForceOrder(raw) => {
             if let Ok((sym, event)) = decode_force_order(&raw) {
@@ -1071,6 +750,109 @@ fn handle_binance_frame(
             }
         }
         BinanceWsEvent::Ack | BinanceWsEvent::Ignored => {}
+    }
+}
+fn binance_trade(
+    seg: &mut SegmentSocket,
+    raw: &serde_json::value::RawValue,
+    demand: &CryptoDemand,
+    received_nanos: i64,
+    feed: &mut DirectFeed<'_>,
+) {
+    let Ok(decoded) = decode_agg_trade_raw(raw) else {
+        return;
+    };
+    let Some(inst) = demand.trades.iter().find(|inst| {
+        parse_provider_symbol(&inst.provider_symbol).is_ok_and(|sym_ref| {
+            sym_ref.kind == seg.kind && sym_ref.wire_symbol == decoded.wire_symbol
+        })
+    }) else {
+        return;
+    };
+    feed.seq = feed.seq.saturating_add(1).max(1);
+    if let Ok((sym, agg_id, trade)) = decoded.into_market_trade(
+        &inst.instrument_id,
+        &inst.entitlement_id,
+        feed.generation,
+        feed.seq,
+        received_nanos,
+    ) {
+        let ring = seg
+            .trade_dedup
+            .entry(sym)
+            .or_insert_with(|| TradeDedupRing::new(4_096));
+        if ring.insert(agg_id) {
+            feed.trades
+                .push(trade, feed.sink, feed.events, feed.wake, feed.generation);
+        }
+    }
+}
+fn binance_depth(
+    seg: &mut SegmentSocket,
+    raw: &serde_json::value::RawValue,
+    demand: &CryptoDemand,
+    http: &mut BinanceHttpClient,
+    received_nanos: i64,
+    feed: &mut DirectFeed<'_>,
+) {
+    let Ok(delta) = decode_depth_update(raw) else {
+        return;
+    };
+    let sym = delta.symbol.clone();
+    let event_time_ms = delta.event_time_ms;
+    let Some(inst) = find_instrument(&demand.books, seg.kind, &sym) else {
+        return;
+    };
+    let sync = seg
+        .books
+        .entry(sym.clone())
+        .or_insert_with(|| BinanceOrderBookSync::new(seg.kind));
+    match sync.on_ws_delta(delta) {
+        BookSyncOutcome::Updated => {
+            feed.seq = feed.seq.saturating_add(1).max(1);
+            if let Ok(snapshot) = sync.to_depth_snapshot(
+                inst.book_event(feed.generation, feed.seq, received_nanos),
+                event_time_ms,
+            ) {
+                feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
+            }
+            if let Some(quote) = sync.to_top_of_book(
+                inst.book_event(feed.generation, feed.seq, received_nanos),
+                event_time_ms,
+            ) {
+                feed.emit(CryptoRealtimeEvent::Quote(feed.generation, quote));
+            }
+        }
+        BookSyncOutcome::BufferedAwaitingSnapshot | BookSyncOutcome::NeedsResync => {
+            let can_resync = seg
+                .last_resync
+                .get(&sym)
+                .is_none_or(|at| at.elapsed() >= RESYNC_COOLDOWN);
+            if can_resync {
+                seg.last_resync.insert(sym.clone(), Instant::now());
+                if let Ok(rest_snap) = http.fetch_depth_snapshot(
+                    seg.kind,
+                    &sym,
+                    1_000,
+                    BinanceHttpConfig::default(),
+                    feed.stop,
+                ) {
+                    if sync.apply_rest_snapshot(&rest_snap).is_ok() {
+                        feed.seq = feed.seq.saturating_add(1).max(1);
+                        if let Ok(snapshot) = sync.to_depth_snapshot(
+                            inst.book_event(feed.generation, feed.seq, received_nanos),
+                            event_time_ms,
+                        ) {
+                            feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
+                        }
+                    } else if let Some(fast_retry) =
+                        Instant::now().checked_sub(Duration::from_millis(1_750))
+                    {
+                        seg.last_resync.insert(sym.clone(), fast_retry);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1089,6 +871,19 @@ mod tests {
         }
     }
 
+    fn multi_symbol_demand() -> CryptoDemand {
+        let instruments = vec![
+            make_demand_inst("BTCUSDT"),
+            make_demand_inst("ETHUSDT"),
+            make_demand_inst("SOLUSDT"),
+        ];
+        CryptoDemand {
+            trades: instruments.clone(),
+            quotes: instruments,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn single_decode_routes_agg_trade_and_book_ticker_to_matching_symbol_only() {
         let mut seg = SegmentSocket::new(
@@ -1096,27 +891,10 @@ mod tests {
             SegmentRole::FuturesPublic,
             BINANCE_FUTURES_PUBLIC_WS_URL,
         );
-        let demand = CryptoDemand {
-            trades: vec![
-                make_demand_inst("BTCUSDT"),
-                make_demand_inst("ETHUSDT"),
-                make_demand_inst("SOLUSDT"),
-            ]
-            .into_iter()
-            .collect(),
-            quotes: vec![
-                make_demand_inst("BTCUSDT"),
-                make_demand_inst("ETHUSDT"),
-                make_demand_inst("SOLUSDT"),
-            ]
-            .into_iter()
-            .collect(),
-            candles: Vec::new(),
-            books: Vec::new(),
-        };
+        let demand = multi_symbol_demand();
         let (tx, rx) = mpsc::sync_channel(16);
         let events = CryptoEventSender::new(tx, "binance");
-        let sink = ProviderEventSink {
+        let sink = aeris_market_runtime::plugin::ProviderEventSink {
             epoch: aeris_market_runtime::engine::fence::EpochSequence::<
                 aeris_market_runtime::engine::fence::ProviderTag,
             >::default()
@@ -1126,32 +904,23 @@ mod tests {
         let mut http = BinanceHttpClient::default();
         let stop = Arc::new(AtomicBool::new(false));
         let liquidation_ledger = LiquidationLedger::new();
-        let mut trade_batcher = CryptoTradeBatcher::new();
-        let mut candle_batcher = CryptoCandleBatcher::new();
-        let mut seq = 0u64;
-        let mut dispatch = |frame: &str, seq: &mut u64| {
+        let mut feed = DirectFeed::new(sink, &events, &wake, &stop, 7);
+        let mut dispatch = |frame: &str| {
             handle_binance_frame(
                 &mut seg,
                 frame,
                 &demand,
                 &mut http,
                 &liquidation_ledger,
-                &mut trade_batcher,
-                &mut candle_batcher,
-                sink,
-                &events,
-                &wake,
-                &stop,
-                7,
-                seq,
+                &mut feed,
             );
-            trade_batcher.flush_now(sink, &events, &wake, 7);
+            feed.trades.flush_now(sink, &events, &wake, 7);
+            feed.seq
         };
 
         // Trade for SOLUSDT (3rd instrument) should bump seq once and emit one trade for SOLUSDT.
-        dispatch(
+        let seq = dispatch(
             r#"{"stream":"solusdt@aggTrade","data":{"e":"aggTrade","E":1700000000100,"s":"SOLUSDT","a":42,"p":"150.25","q":"2.5","f":1,"l":1,"T":1700000000050,"m":false}}"#,
-            &mut seq,
         );
         assert_eq!(seq, 1);
         match rx.try_recv().expect("trade event").value {
@@ -1165,17 +934,15 @@ mod tests {
         }
 
         // Unmatched symbol must not bump seq or emit.
-        dispatch(
+        let seq = dispatch(
             r#"{"stream":"dogeusdt@aggTrade","data":{"e":"aggTrade","E":1700000000200,"s":"DOGEUSDT","a":99,"p":"0.20","q":"100","f":1,"l":1,"T":1700000000150,"m":true}}"#,
-            &mut seq,
         );
         assert_eq!(seq, 1);
         assert!(rx.try_recv().is_err());
 
         // BookTicker for ETHUSDT (2nd instrument) should bump seq once and emit quote for ETHUSDT.
-        dispatch(
+        let seq = dispatch(
             r#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":10,"s":"ETHUSDT","b":"3200.50","B":"1.5","a":"3200.60","A":"2.0","T":1700000000300,"E":1700000000301}}"#,
-            &mut seq,
         );
         assert_eq!(seq, 2);
         match rx.try_recv().expect("quote event").value {

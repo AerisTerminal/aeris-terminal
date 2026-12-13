@@ -218,14 +218,26 @@ impl AerisChartView {
 
     /// Replaces the pending wake with one at the engine's next input deadline, if any.
     pub(super) fn schedule_input_wake(&mut self, cx: &mut Context<Self>) {
+        let Some(deadline) = self.engine.input_wake_deadline_ms().map(f64::to_bits) else {
+            self.input_wake = None;
+            return;
+        };
+        if self
+            .input_wake
+            .as_ref()
+            .is_some_and(|(armed, _)| *armed == deadline)
+        {
+            return;
+        }
         self.input_wake = self.input.wake_delay(&self.engine).map(|delay| {
-            cx.spawn(async move |chart, cx| {
+            let wake = cx.spawn(async move |chart, cx| {
                 cx.background_executor().timer(delay).await;
                 let _ = chart.update(cx, |chart, chart_cx| {
                     chart.input_wake = None;
                     chart_cx.notify();
                 });
-            })
+            });
+            (deadline, wake)
         });
     }
 
@@ -240,8 +252,10 @@ impl AerisChartView {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        if self.live_evidence_enabled && self.live_evidence_mouse_downs < 8 {
-            self.live_evidence_mouse_downs = self.live_evidence_mouse_downs.saturating_add(1);
+        if self.diagnostics.live_evidence_enabled && self.diagnostics.live_evidence_mouse_downs < 8
+        {
+            self.diagnostics.live_evidence_mouse_downs =
+                self.diagnostics.live_evidence_mouse_downs.saturating_add(1);
             let x: f32 = event.position.x.into();
             let y: f32 = event.position.y.into();
             diagnostic!("AERIS_CHART_MOUSE_DOWN {{\"x\":{x},\"y\":{y}}}");
@@ -370,9 +384,21 @@ impl AerisChartView {
         !self.viewport_bounds.contains(&position)
     }
 
+    pub(super) fn window_activation_changed(&mut self, active: bool) -> bool {
+        if !self
+            .input
+            .window_activation_changed(&mut self.engine, active)
+        {
+            return false;
+        }
+        self.active_draft_order_drag = None;
+        self.hovering_draft_order = false;
+        true
+    }
+
     pub(super) fn on_pointer_left(&mut self, cx: &mut Context<Self>) {
         self.hovering_draft_order = false;
-        self.engine.input_pointer_leave();
+        self.input.hover_changed(&mut self.engine, false);
         self.after_input(cx);
     }
 

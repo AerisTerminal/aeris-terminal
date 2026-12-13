@@ -219,27 +219,81 @@ pub(super) fn platform_menu_layer(
     content: PlatformMenuContent<'_>,
     theme: &AerisTheme,
 ) -> AnyElement {
-    let PlatformMenuContent {
-        update,
-        download_offer,
-        update_prompt,
-        window_frame,
-        drawing_toolbar_visible,
-        language,
-        language_menu_open,
-        attribution,
-        now_unix_seconds,
-    } = content;
     let header = identity_header(account, theme);
-    let actions = account_actions(account, update_prompt);
-    let details = about_details(account, update);
+    let actions = account_actions(account, content.update_prompt);
+    let details = about_details(account, content.update);
     let layout = PlatformMenuLayout {
         identity: header.is_some(),
         actions: actions.len(),
         error: account.error.is_some(),
         about_details: details.len(),
-        attribution,
+        attribution: content.attribution,
     };
+    let (origin, animation_origin) = menu_position(layout, anchor, viewport, theme);
+    let select_theme = theme_callback(terminal);
+    let (toggle_frameless, toggle_drawing_toolbar) = window_toggles(terminal);
+    let run_update = update_callback(terminal);
+    let max_panel_height = (f32::from(viewport.height) - f32::from(origin.y) - 8.0).max(200.0);
+    let panel = MenuPanel::new("platform_menu", MenuPlacement::At(origin), theme)
+        .width(px(PLATFORM_MENU_WIDTH))
+        .max_height(px(max_panel_height))
+        .animate_from(animation_origin)
+        .children(header)
+        .when(layout.identity, MenuPanel::separator)
+        .children(account_action_rows(terminal, account, &actions, theme))
+        .children(
+            account
+                .error
+                .as_deref()
+                .map(|error| account_error(error, theme)),
+        )
+        .when(layout.has_account_rows(), MenuPanel::separator)
+        .child(theme_section(theme, &select_theme))
+        .child(window_section(
+            WindowSettings {
+                frameless: content.window_frame.frameless(),
+                drawing_toolbar_visible: content.drawing_toolbar_visible,
+            },
+            &toggle_frameless,
+            &toggle_drawing_toolbar,
+            theme,
+        ))
+        .child(language_section(
+            terminal,
+            content.language,
+            content.language_menu_open,
+            theme,
+        ))
+        .separator()
+        .child(keyboard_shortcuts_row(terminal, theme))
+        .child(market_recording_row(terminal, theme))
+        .separator()
+        .child(about_section(
+            details,
+            content.attribution,
+            content.now_unix_seconds,
+            &about_update_view(content.update, content.download_offer, theme),
+            &run_update,
+            theme,
+        ));
+    platform_menu_scrim(terminal, panel)
+}
+fn account_error(error: &str, theme: &AerisTheme) -> Div {
+    div()
+        .h(px(ACCOUNT_ERROR_HEIGHT))
+        .flex()
+        .items_center()
+        .px_2()
+        .text_xs()
+        .text_color(gpui_color(theme.colors.danger))
+        .child(error.to_string())
+}
+fn menu_position(
+    layout: PlatformMenuLayout,
+    anchor: gpui::Point<Pixels>,
+    viewport: gpui::Size<Pixels>,
+    theme: &AerisTheme,
+) -> (gpui::Point<Pixels>, PopupAnimationOrigin) {
     let header_bottom = WORKSPACE_TITLE_BAR_HEIGHT + PLATFORM_MENU_GAP;
     let panel_chrome = menu_panel_chrome_height(theme, MenuScale::BASE, px(ROOT_REM_PX));
     let panel_size = size(
@@ -256,69 +310,25 @@ pub(super) fn platform_menu_layer(
     );
     let animation_origin =
         PopupAnimationOrigin::from_trigger(anchor, Bounds::new(origin, panel_size));
+    (origin, animation_origin)
+}
+fn theme_callback(terminal: &Entity<TerminalApp>) -> ThemeSelect {
     let theme_terminal = terminal.clone();
-    let select_theme: ThemeSelect = Rc::new(move |selected, window, cx| {
+    Rc::new(move |selected, window, cx| {
         theme_terminal.update(cx, |terminal, terminal_cx| {
             terminal.set_theme(&selected, window, terminal_cx);
         });
-    });
-    let (toggle_frameless, toggle_drawing_toolbar) = window_toggles(terminal);
+    })
+}
+fn update_callback(terminal: &Entity<TerminalApp>) -> UpdateActivate {
     let update_terminal = terminal.clone();
-    let run_update: UpdateActivate = Rc::new(move |action, _, cx| {
+    Rc::new(move |action, _, cx| {
         update_terminal.update(cx, |terminal, terminal_cx| match action {
             UpdateAction::Restart => terminal.restart_to_update(terminal_cx),
             UpdateAction::Retry => terminal.retry_update_check(terminal_cx),
             UpdateAction::Download => terminal.open_download_page(terminal_cx),
         });
-    });
-    let max_panel_height = (f32::from(viewport.height) - f32::from(origin.y) - 8.0).max(200.0);
-    let panel = MenuPanel::new("platform_menu", MenuPlacement::At(origin), theme)
-        .width(px(PLATFORM_MENU_WIDTH))
-        .max_height(px(max_panel_height))
-        .animate_from(animation_origin)
-        .children(header)
-        .when(layout.identity, MenuPanel::separator)
-        .children(account_action_rows(terminal, account, &actions, theme))
-        .children(account.error.as_deref().map(|error| {
-            div()
-                .h(px(ACCOUNT_ERROR_HEIGHT))
-                .flex()
-                .items_center()
-                .px_2()
-                .text_xs()
-                .text_color(gpui_color(theme.colors.danger))
-                .child(error.to_string())
-        }))
-        .when(layout.has_account_rows(), MenuPanel::separator)
-        .child(theme_section(theme, &select_theme))
-        .child(window_section(
-            WindowSettings {
-                frameless: window_frame.frameless(),
-                drawing_toolbar_visible,
-            },
-            &toggle_frameless,
-            &toggle_drawing_toolbar,
-            theme,
-        ))
-        .child(language_section(
-            terminal,
-            language,
-            language_menu_open,
-            theme,
-        ))
-        .separator()
-        .child(keyboard_shortcuts_row(terminal, theme))
-        .child(market_recording_row(terminal, theme))
-        .separator()
-        .child(about_section(
-            details,
-            attribution,
-            now_unix_seconds,
-            &about_update_view(update, download_offer, theme),
-            &run_update,
-            theme,
-        ));
-    platform_menu_scrim(terminal, panel)
+    })
 }
 
 fn platform_menu_scrim(terminal: &Entity<TerminalApp>, panel: MenuPanel) -> AnyElement {
@@ -442,62 +452,7 @@ fn identity_header(
     let presentation = &account.presentation;
     let header = div().h(px(IDENTITY_HEIGHT)).flex().items_center().px_2();
     if account.signed_in() {
-        let name = if presentation.display_name.is_empty() {
-            presentation.state.to_string()
-        } else {
-            presentation.display_name.clone()
-        };
-        let detail = if account.offline() {
-            presentation.state.to_string()
-        } else {
-            presentation.email.clone()
-        };
-        return Some(
-            header
-                .gap_3()
-                .child(
-                    div()
-                        .size(px(32.0))
-                        .flex_none()
-                        .rounded_full()
-                        .overflow_hidden()
-                        .child(account_avatar_face(account, theme)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .text_color(gpui_color(colors.text_default))
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(gpui_color(colors.text_tertiary))
-                                .child(detail),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .px_2()
-                        .py(px(2.0))
-                        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-                        .border(platform_border_width(theme))
-                        .border_color(gpui_color(colors.border_secondary))
-                        .text_xs()
-                        .text_color(gpui_color(colors.text_secondary))
-                        .child(presentation.plan),
-                )
-                .into_any_element(),
-        );
+        return Some(signed_in_header(header, account, theme));
     }
     // The state names the session; the action rows below own the verbs.
     Some(
@@ -519,6 +474,68 @@ fn identity_header(
             )
             .into_any_element(),
     )
+}
+fn signed_in_header(
+    header: Div,
+    account: &aeris_desktop::account::AccountMenuState,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let colors = theme.colors;
+    let presentation = &account.presentation;
+    let name = if presentation.display_name.is_empty() {
+        presentation.state.to_string()
+    } else {
+        presentation.display_name.clone()
+    };
+    let detail = if account.offline() {
+        presentation.state.to_string()
+    } else {
+        presentation.email.clone()
+    };
+    header
+        .gap_3()
+        .child(
+            div()
+                .size(px(32.0))
+                .flex_none()
+                .rounded_full()
+                .overflow_hidden()
+                .child(account_avatar_face(account, theme)),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_sm()
+                        .text_color(gpui_color(colors.text_default))
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(gpui_color(colors.text_tertiary))
+                        .child(detail),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .px_2()
+                .py(px(2.0))
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+                .border(platform_border_width(theme))
+                .border_color(gpui_color(colors.border_secondary))
+                .text_xs()
+                .text_color(gpui_color(colors.text_secondary))
+                .child(presentation.plan),
+        )
+        .into_any_element()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -717,7 +734,7 @@ fn theme_section(theme: &AerisTheme, on_select: &ThemeSelect) -> Div {
     let modes = TabList::track("platform_menu_theme_modes", label, theme).children(
         THEME_MODES.map(|mode| {
             let preview = AerisTheme::for_mode(mode);
-            let on_select = on_select.clone();
+            let on_select = Rc::clone(on_select);
             Tab::new(theme_mode_tab_id(mode), theme)
                 .track()
                 .selected(theme.mode == mode)
@@ -793,7 +810,7 @@ fn window_switch(
     on_toggle: &WindowToggle,
     theme: &AerisTheme,
 ) -> Div {
-    let on_toggle = on_toggle.clone();
+    let on_toggle = Rc::clone(on_toggle);
     let switch = Switch::new(id, label, checked, theme).on_change(move |enabled, _, window, cx| {
         on_toggle(enabled, window, cx);
     });
@@ -829,37 +846,7 @@ fn language_section(
                 terminal.set_platform_language_menu_open(!open, terminal_cx);
             });
         });
-    let panel = open.then(|| {
-        MenuPanel::new(
-            "platform_menu_language_menu",
-            MenuPlacement::Anchored {
-                side: MenuSide::Below,
-                align: MenuAlign::Stretch,
-            },
-            theme,
-        )
-        .animate_from(PopupAnimationOrigin::TOP_LEFT)
-        .children(
-            LanguagePreference::ALL
-                .iter()
-                .enumerate()
-                .map(|(index, &preference)| {
-                    let pick = terminal.clone();
-                    MenuRow::compact(
-                        SharedString::from(format!("platform_menu_language_{index}")),
-                        language_choice_label(preference),
-                        theme,
-                    )
-                    .checked(preference == language)
-                    .on_click(move |_, window, cx| {
-                        pick.update(cx, |terminal, terminal_cx| {
-                            terminal.set_platform_language_menu_open(false, terminal_cx);
-                            terminal.set_language_preference(preference, window, terminal_cx);
-                        });
-                    })
-                }),
-        )
-    });
+    let panel = open.then(|| language_options(terminal, language, theme));
     let dismiss = terminal.clone();
     let control = div()
         .w(px(LANGUAGE_TRIGGER_WIDTH))
@@ -878,6 +865,41 @@ fn language_section(
     section()
         .h(px(LANGUAGE_SECTION_HEIGHT))
         .child(setting_row(tr!(menu::LANGUAGE), control, theme))
+}
+fn language_options(
+    terminal: &Entity<TerminalApp>,
+    language: LanguagePreference,
+    theme: &AerisTheme,
+) -> MenuPanel {
+    MenuPanel::new(
+        "platform_menu_language_menu",
+        MenuPlacement::Anchored {
+            side: MenuSide::Below,
+            align: MenuAlign::Stretch,
+        },
+        theme,
+    )
+    .animate_from(PopupAnimationOrigin::TOP_LEFT)
+    .children(
+        LanguagePreference::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, &preference)| {
+                let pick = terminal.clone();
+                MenuRow::compact(
+                    SharedString::from(format!("platform_menu_language_{index}")),
+                    language_choice_label(preference),
+                    theme,
+                )
+                .checked(preference == language)
+                .on_click(move |_, window, cx| {
+                    pick.update(cx, |terminal, terminal_cx| {
+                        terminal.set_platform_language_menu_open(false, terminal_cx);
+                        terminal.set_language_preference(preference, window, terminal_cx);
+                    });
+                })
+            }),
+    )
 }
 
 fn language_choice_label(preference: LanguagePreference) -> &'static str {
@@ -953,36 +975,7 @@ fn about_section(
         .h(px(height))
         .pb(px(SECTION_BOTTOM_PADDING))
         .child(section_title(tr!(shell::SECTION_ABOUT), theme))
-        .child(
-            div()
-                .h(px(ABOUT_BRAND_HEIGHT))
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .child(super::terminal_chrome::brand_logo_sized(px(28.0)))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(platform_font_weight(TypographyRole::Strong))
-                                .text_color(gpui_color(colors.text_default))
-                                .child("Aeris Terminal"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(gpui_color(colors.text_tertiary))
-                                .child(tr!(
-                                    shell::ABOUT_VERSION,
-                                    version = env!("CARGO_PKG_VERSION")
-                                )),
-                        ),
-                ),
-        )
+        .child(about_brand(theme))
         .children(details.into_iter().map(|(label, value)| {
             div()
                 .h(px(ABOUT_DETAIL_HEIGHT))
@@ -1013,6 +1006,37 @@ fn about_section(
             ))
         })
         .child(update_row(update, on_update, theme))
+}
+fn about_brand(theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    div()
+        .h(px(ABOUT_BRAND_HEIGHT))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(super::terminal_chrome::brand_logo_sized(px(28.0)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(platform_font_weight(TypographyRole::Strong))
+                        .text_color(gpui_color(colors.text_default))
+                        .child("Aeris Terminal"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(gpui_color(colors.text_tertiary))
+                        .child(tr!(
+                            shell::ABOUT_VERSION,
+                            version = env!("CARGO_PKG_VERSION")
+                        )),
+                ),
+        )
 }
 
 fn provider_notice_texts(
@@ -1181,7 +1205,7 @@ fn download_offer_view(offer: &DownloadOfferState, theme: &AerisTheme) -> Update
 fn update_row(view: &UpdateView, on_update: &UpdateActivate, theme: &AerisTheme) -> Div {
     let colors = theme.colors;
     let action_button = view.action.map(|action| {
-        let on_update = on_update.clone();
+        let on_update = Rc::clone(on_update);
         Button::new("platform_menu_update_action", theme)
             .variant(ButtonVariant::Inverse)
             .button_size(ButtonSize::Sm)
@@ -1386,7 +1410,7 @@ mod tests {
         let attribution = aeris_market_providers::built_in_provider_presentations()
             .iter()
             .find_map(|p| p.attribution)
-            .unwrap();
+            .expect("find map");
         let notices = provider_notice_texts(attribution, 2026);
         assert!(notices[0].contains("R | Protocol API™") && notices[0].contains("© 2026"));
         assert!(notices[1].starts_with("Trading Platform by Rithmic™ is a trademark"));

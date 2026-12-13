@@ -26,14 +26,22 @@ use std::{collections::BTreeSet, sync::mpsc::TrySendError};
 
 const NOT_ACKNOWLEDGED: &str = "the broker has not acknowledged this order yet; try again shortly";
 
+#[derive(Clone, Copy)]
+struct MirrorTerms<'a> {
+    broker_order_id: &'a str,
+    instrument_id: &'a InstrumentId,
+    side: OrderSide,
+    quantity: FixedPoint,
+}
+
 impl TradingCore {
     /// The broker account behind a registered broker-routed trading account.
-    fn broker_account(&self, account_id: &TradingAccountId) -> Result<String, String> {
+    fn broker_account(&self, account_id: &TradingAccountId) -> Result<String, &'static str> {
         self.state
             .accounts
             .get(account_id)
             .and_then(|account| account.broker_ref.clone())
-            .ok_or_else(|| "trading account has no broker account".into())
+            .ok_or("trading account has no broker account")
     }
 
     /// The trading account a venue event's broker account belongs to.
@@ -90,6 +98,11 @@ impl TradingCore {
         broker_account: &str,
         observed: &ObservedAccount,
     ) -> Result<(), String> {
+        let metadata = aeris_trading::venue::BrokerAccountMetadata {
+            system_name: observed.system_name.clone(),
+            account_name: observed.account_name.clone(),
+            fcm_id: observed.fcm_id.clone(),
+        };
         if let Some(account_id) = self.venue_account(broker_account) {
             let mut known = self
                 .state
@@ -101,20 +114,10 @@ impl TradingCore {
                 return Err("a broker account changed environment".into());
             }
             let newly_connected = self.connected_broker_accounts.insert(account_id.clone());
-            let metadata = aeris_trading::venue::BrokerAccountMetadata {
-                system_name: observed.system_name.clone(),
-                account_name: observed.account_name.clone(),
-                fcm_id: observed.fcm_id.clone(),
-            };
-            let metadata_changed = self
-                .broker_account_metadata
-                .insert(account_id, metadata)
-                .as_ref()
-                != Some(&aeris_trading::venue::BrokerAccountMetadata {
-                    system_name: observed.system_name.clone(),
-                    account_name: observed.account_name.clone(),
-                    fcm_id: observed.fcm_id.clone(),
-                });
+            let metadata_changed = self.broker_account_metadata.get(&account_id) != Some(&metadata);
+            if metadata_changed {
+                self.broker_account_metadata.insert(account_id, metadata);
+            }
             if known.display_name == observed.display_name {
                 return if newly_connected || metadata_changed {
                     self.bump_revision()
@@ -141,14 +144,8 @@ impl TradingCore {
         };
         let reconcile = self.reconcile_request(&account);
         self.connected_broker_accounts.insert(account.id.clone());
-        self.broker_account_metadata.insert(
-            account.id.clone(),
-            aeris_trading::venue::BrokerAccountMetadata {
-                system_name: observed.system_name.clone(),
-                account_name: observed.account_name.clone(),
-                fcm_id: observed.fcm_id.clone(),
-            },
-        );
+        self.broker_account_metadata
+            .insert(account.id.clone(), metadata);
         self.register_account(account)?;
         match reconcile {
             Some(request) if self.broker_venues.is_default_broker_attached() => {
@@ -229,54 +226,13 @@ impl TradingCore {
         self.place_broker_entry(command, Some(bracket))
     }
 
-    fn place_broker_entry(
-        &mut self,
+    fn pending_broker_order(
+        &self,
         command: &PlaceOrder,
-        bracket: Option<ServerBracket>,
-    ) -> Result<Order, String> {
-        if !self.broker_venues.is_default_broker_attached() {
-            return Err(BROKER_VENUE_UNAVAILABLE.into());
-        }
-        self.require_broker_ready(&command.account_id)?;
-        let instrument = self
-            .state
-            .instruments
-            .get(&command.instrument_id)
-            .ok_or("trading instrument is not registered")?
-            .clone();
-        let warnings = crate::core::admission::admit(
-            self,
-            &instrument,
-            command,
-            crate::VenueRoute::Broker,
-            0,
-            &[],
-            crate::core::admission::AdmissionRisk::Enforced {
-                attached_stop: command.stop_price.is_some() || bracket.is_some(),
-            },
-        )?;
-        // Every M3.2 check applies to broker orders. The practice rule that the contract
-        // currency equal the account currency does not: the broker converts profit and loss
-        // into the deposit currency.
-        let time_in_force =
-            crate::core::admission::RouteCapabilities::for_route(crate::VenueRoute::Broker)
-                .effective_tif(command.order_type, command.time_in_force);
-        let request = VenueRequest::Place(VenueOrder {
-            client_order_id: command.client_order_id.clone(),
-            broker_account: self.broker_account(&command.account_id)?,
-            instrument_id: command.instrument_id.clone(),
-            side: command.side,
-            order_type: command.order_type,
-            time_in_force,
-            quantity: command.quantity,
-            limit_price: command.limit_price,
-            stop_price: command.stop_price,
-            bracket: bracket.clone(),
-        });
-        request.validate().map_err(|error| error.to_string())?;
-        // Validate and persist before making a request visible to the relay.
-        let sequence = self.state.next_sequence;
-        let provenance = self.broker_provenance(self.command_now, sequence);
+        time_in_force: TimeInForce,
+        sequence: u64,
+        provenance: &TradingProvenance,
+    ) -> Result<Order, crate::OrderCommandError> {
         let order = Order {
             id: OrderId::try_new(format!("broker-order-{sequence}"))
                 .map_err(|error| error.to_string())?,
@@ -305,6 +261,69 @@ impl TradingCore {
         let order = crate::book::lifecycle::accept(order, self.command_now)
             .map_err(|error| error.to_string())?;
         order.validate().map_err(|error| error.to_string())?;
+        Ok(order)
+    }
+    fn place_request(
+        &self,
+        command: &PlaceOrder,
+        time_in_force: TimeInForce,
+        bracket: Option<&ServerBracket>,
+    ) -> Result<VenueRequest, crate::OrderCommandError> {
+        let request = VenueRequest::Place(VenueOrder {
+            client_order_id: command.client_order_id.clone(),
+            broker_account: self.broker_account(&command.account_id)?,
+            instrument_id: command.instrument_id.clone(),
+            side: command.side,
+            order_type: command.order_type,
+            time_in_force,
+            quantity: command.quantity,
+            limit_price: command.limit_price,
+            stop_price: command.stop_price,
+            bracket: bracket.cloned(),
+        });
+        request.validate().map_err(|error| error.to_string())?;
+        Ok(request)
+    }
+    fn place_broker_entry(
+        &mut self,
+        command: &PlaceOrder,
+        bracket: Option<ServerBracket>,
+    ) -> Result<Order, String> {
+        if !self.broker_venues.is_default_broker_attached() {
+            return Err(BROKER_VENUE_UNAVAILABLE.into());
+        }
+        self.require_broker_ready(&command.account_id)?;
+        let instrument = self
+            .state
+            .instruments
+            .get(&command.instrument_id)
+            .ok_or("trading instrument is not registered")?
+            .clone();
+        let warnings = crate::core::admission::admit(
+            self,
+            &instrument,
+            command,
+            crate::VenueRoute::Broker,
+            &[],
+            crate::core::admission::AdmissionRisk::Enforced {
+                attached_stop: command.stop_price.is_some() || bracket.is_some(),
+            },
+        )?;
+        // Every M3.2 check applies to broker orders. The practice rule that the contract
+        // currency equal the account currency does not: the broker converts profit and loss
+        // into the deposit currency.
+        let time_in_force =
+            crate::core::admission::RouteCapabilities::for_route(crate::VenueRoute::Broker)
+                .effective_tif(command.order_type, command.time_in_force);
+        let request = self
+            .place_request(command, time_in_force, bracket.as_ref())
+            .map_err(|e| e.to_string())?;
+        // Validate and persist before making a request visible to the relay.
+        let sequence = self.state.next_sequence;
+        let provenance = self.broker_provenance(self.command_now, sequence);
+        let order = self
+            .pending_broker_order(command, time_in_force, sequence, &provenance)
+            .map_err(|e| e.to_string())?;
         let mut event = Self::broker_event(
             &order,
             sequence,
@@ -314,10 +333,8 @@ impl TradingCore {
         )?;
         if !warnings.is_empty() {
             event.reason = Some(aeris_trading::OrderEventReason::RiskWarning);
-            event.note = Some(aeris_trading::OrderEventNote::RiskWarnings(
-                warnings.clone(),
-            ));
             event.detail = Some(broker_warnings_detail(&warnings));
+            event.note = Some(OrderEventNote::RiskWarnings(warnings));
             event.validate().map_err(|error| error.to_string())?;
         }
         let outbound = self
@@ -339,17 +356,15 @@ impl TradingCore {
         Ok(order)
     }
 
-    /// Requests a price change. The order keeps its current prices until the broker
-    /// reports the replacement, so a reconnect never applies an unconfirmed change.
-    pub(crate) fn modify_broker_order(
-        &mut self,
-        order: Order,
+    fn validate_broker_amendment(
+        &self,
+        order: &Order,
         command: &ModifyOrder,
-    ) -> Result<Order, String> {
+    ) -> Result<(), crate::OrderCommandError> {
         if let Some(lock) = self.state.risk_locks.get(&order.account_id)
-            && !self.order_strictly_reduces_position(&order)
+            && !self.order_strictly_reduces_position(order)
         {
-            return Err(format!("account is risk-locked: {}", lock.reason));
+            return Err(format!("account is risk-locked: {}", lock.reason).into());
         }
         if !matches!(
             order.status,
@@ -385,6 +400,17 @@ impl TradingCore {
             command.stop_price,
         )
         .map_err(|reason| reason.to_string())?;
+        Ok(())
+    }
+    /// Requests a price change. The order keeps its current prices until the broker
+    /// reports the replacement, so a reconnect never applies an unconfirmed change.
+    pub(crate) fn modify_broker_order(
+        &mut self,
+        order: Order,
+        command: &ModifyOrder,
+    ) -> Result<Order, String> {
+        self.validate_broker_amendment(&order, command)
+            .map_err(|e| e.to_string())?;
         let candidate = Order {
             limit_price: command.limit_price,
             stop_price: command.stop_price,
@@ -683,6 +709,32 @@ impl TradingCore {
         Ok(outcome)
     }
 
+    fn update_venue_status(&mut self, status: &aeris_trading::venue::BrokerVenueStatus) {
+        let disconnecting = matches!(
+            status,
+            aeris_trading::venue::BrokerVenueStatus::Idle
+                | aeris_trading::venue::BrokerVenueStatus::Offline { .. }
+        );
+        let mut changed = self.broker_venue_status != *status;
+        self.broker_venue_status = status.clone();
+        if disconnecting {
+            if !self.connected_broker_accounts.is_empty() {
+                self.connected_broker_accounts.clear();
+                changed = true;
+            }
+            if !self.broker_account_metadata.is_empty() {
+                self.broker_account_metadata.clear();
+                changed = true;
+            }
+            if !self.broker_day_pnl.is_empty() {
+                self.broker_day_pnl.clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.mark_working_set_dirty();
+        }
+    }
     pub(crate) fn apply_venue_event(&mut self, event: &VenueEvent) -> Result<(), String> {
         if let VenueUpdate::OrderEntryLoginFailed { reason } = &event.update {
             self.notify_order_entry_login_failure(reason.clone());
@@ -690,30 +742,7 @@ impl TradingCore {
             return Ok(());
         }
         if let VenueUpdate::SessionStatus(status) = &event.update {
-            let disconnecting = matches!(
-                status,
-                aeris_trading::venue::BrokerVenueStatus::Idle
-                    | aeris_trading::venue::BrokerVenueStatus::Offline { .. }
-            );
-            let mut changed = self.broker_venue_status != *status;
-            self.broker_venue_status = status.clone();
-            if disconnecting {
-                if !self.connected_broker_accounts.is_empty() {
-                    self.connected_broker_accounts.clear();
-                    changed = true;
-                }
-                if !self.broker_account_metadata.is_empty() {
-                    self.broker_account_metadata.clear();
-                    changed = true;
-                }
-                if !self.broker_day_pnl.is_empty() {
-                    self.broker_day_pnl.clear();
-                    changed = true;
-                }
-            }
-            if changed {
-                self.mark_working_set_dirty();
-            }
+            self.update_venue_status(status);
             return Ok(());
         }
         let generation = self.state.venue_generation;
@@ -743,8 +772,16 @@ impl TradingCore {
         let update = self
             .owner_scaled(&account_id, &event.update)
             .map_err(|error| error.to_string())?;
-        match &update {
-            VenueUpdate::AccountObserved(_) => Ok(()),
+        self.apply_account_update(account_id, &update, event.observed_unix_nanos, generation)
+    }
+    fn apply_account_update(
+        &mut self,
+        account_id: TradingAccountId,
+        update: &VenueUpdate,
+        observed: i64,
+        generation: u64,
+    ) -> Result<(), String> {
+        match update {
             VenueUpdate::Order {
                 order,
                 state,
@@ -754,26 +791,10 @@ impl TradingCore {
                 client_order_id,
                 reason,
             } => self.apply_refusal(&account_id, client_order_id, reason),
-            VenueUpdate::Fill(fill) => match self.apply_broker_fill(&account_id, fill) {
-                Ok(applied) => {
-                    self.complete_flat_reverses(&account_id)?;
-                    if applied {
-                        self.evaluate_live_risk(event.observed_unix_nanos)?;
-                    }
-                    Ok(())
-                }
-                // A deal that cannot be accounted keeps the account's new orders blocked
-                // and floors its next replay until a reconcile accounts it.
-                Err(error) => self.record_unresolved_contract(
-                    &account_id,
-                    &fill.instrument_id,
-                    Some(fill.executed_unix_nanos),
-                    UnaccountedCause::FillNotApplied(error),
-                ),
-            },
+            VenueUpdate::Fill(fill) => self.apply_live_deal(&account_id, fill, observed),
             VenueUpdate::Position(position) => {
                 if self.apply_open_pnl(&account_id, position)? {
-                    self.evaluate_live_risk(event.observed_unix_nanos)?;
+                    self.evaluate_live_risk(observed)?;
                 }
                 Ok(())
             }
@@ -801,7 +822,9 @@ impl TradingCore {
                 }
                 Ok(())
             }
-            VenueUpdate::SessionStatus(_) | VenueUpdate::OrderEntryLoginFailed { .. } => Ok(()),
+            VenueUpdate::AccountObserved(_)
+            | VenueUpdate::SessionStatus(_)
+            | VenueUpdate::OrderEntryLoginFailed { .. } => Ok(()),
             VenueUpdate::Snapshot(snapshot) => {
                 self.apply_snapshot(&account_id, snapshot)?;
                 self.complete_flat_reverses(&account_id)
@@ -814,6 +837,30 @@ impl TradingCore {
         }
     }
 
+    fn apply_live_deal(
+        &mut self,
+        account_id: &TradingAccountId,
+        fill: &BrokerFill,
+        observed: i64,
+    ) -> Result<(), String> {
+        match self.apply_broker_fill(account_id, fill) {
+            Ok(applied) => {
+                self.complete_flat_reverses(account_id)?;
+                if applied {
+                    self.evaluate_live_risk(observed)?;
+                }
+                Ok(())
+            }
+            // A deal that cannot be accounted keeps the account's new orders blocked
+            // and floors its next replay until a reconcile accounts it.
+            Err(error) => self.record_unresolved_contract(
+                account_id,
+                &fill.instrument_id,
+                Some(fill.executed_unix_nanos),
+                UnaccountedCause::FillNotApplied(error),
+            ),
+        }
+    }
     /// Applies the venue's open P&L to the position it describes and reports whether it
     /// changed. It is a live mark held in owner memory like a quote mark. A report whose
     /// quantity differs from the ledger waits for the fills, or the next reconcile, that
@@ -905,6 +952,47 @@ impl TradingCore {
         self.bump_revision()
     }
 
+    fn broker_fill_transition(
+        &self,
+        account_id: &TradingAccountId,
+        report: &BrokerFill,
+        current: &Order,
+        mirror: bool,
+        provenance: TradingProvenance,
+    ) -> Result<(Fill, Order, OrderEvent), crate::OrderCommandError> {
+        let sequence = self.state.next_sequence;
+        let fill = Fill {
+            id: FillId::try_new(format!("ct-fill-{}", report.broker_deal_id))
+                .map_err(|error| error.to_string())?,
+            order_id: current.id.clone(),
+            account_id: account_id.clone(),
+            instrument_id: report.instrument_id.clone(),
+            side: report.side,
+            price: report.price,
+            quantity: report.quantity,
+            execution_unix_nanos: report.executed_unix_nanos,
+            provenance: provenance.clone(),
+        };
+        fill.validate().map_err(|error| error.to_string())?;
+        let filled_by_deals = self.deal_quantity(&current.id, report.quantity)?;
+        let updated = crate::book::lifecycle::broker_deal(
+            current,
+            filled_by_deals,
+            mirror,
+            provenance,
+            self.command_now,
+        )
+        .map_err(|error| error.to_string())?;
+        updated.validate().map_err(|error| error.to_string())?;
+        let event = Self::broker_event(
+            &updated,
+            sequence,
+            OrderEventKind::Filled,
+            "filled at the broker",
+            updated.provenance.clone(),
+        )?;
+        Ok((fill, updated, event))
+    }
     /// Records one broker deal once and runs it through the account's net position exactly
     /// like a practice fill: position, cost basis, trade cycle, per-fill accounting and the
     /// rule and discipline state commit with the order transition. The broker holds the
@@ -924,45 +1012,13 @@ impl TradingCore {
         let sequence = self.state.next_sequence;
         let (current, origin) = self.deal_order(account_id, report, sequence, &provenance)?;
         let mirror = origin == DealOrigin::Mirrored;
-        let fill = Fill {
-            id: FillId::try_new(format!("ct-fill-{}", report.broker_deal_id))
-                .map_err(|error| error.to_string())?,
-            order_id: current.id.clone(),
-            account_id: account_id.clone(),
-            instrument_id: report.instrument_id.clone(),
-            side: report.side,
-            price: report.price,
-            quantity: report.quantity,
-            execution_unix_nanos: report.executed_unix_nanos,
-            provenance: provenance.clone(),
-        };
-        fill.validate().map_err(|error| error.to_string())?;
-        let filled_by_deals = self.deal_quantity(&current.id, report.quantity)?;
-        let updated = crate::book::lifecycle::broker_deal(
-            &current,
-            filled_by_deals,
-            mirror,
-            provenance,
-            self.command_now,
-        )
-        .map_err(|error| error.to_string())?;
-        updated.validate().map_err(|error| error.to_string())?;
-        let event = Self::broker_event(
-            &updated,
-            sequence,
-            OrderEventKind::Filled,
-            "filled at the broker",
-            updated.provenance.clone(),
-        )?;
+        let (fill, updated, event) = self
+            .broker_fill_transition(account_id, report, &current, mirror, provenance)
+            .map_err(|e| e.to_string())?;
         let position_key = (account_id.clone(), report.instrument_id.clone());
-        let previous = self.state.positions.get(&position_key).cloned();
-        let (position, cost_basis, mut policy_update) = self.apply_fill(
-            &fill,
-            previous.as_ref(),
-            &account,
-            &instrument,
-            Liquidity::Taker,
-        )?;
+        let previous = self.state.positions.get(&position_key);
+        let (position, cost_basis, mut policy_update) =
+            self.apply_fill(&fill, previous, &account, &instrument, Liquidity::Taker)?;
         policy_update.ledger_entries.clear();
         let released = self.ended_brackets(
             account_id,
@@ -1017,7 +1073,7 @@ impl TradingCore {
         &self,
         account_id: &TradingAccountId,
         report: &BrokerFill,
-    ) -> Result<(TradingAccount, TradingInstrument), String> {
+    ) -> Result<(TradingAccount, TradingInstrument), &'static str> {
         let instrument = self
             .state
             .instruments
@@ -1027,7 +1083,7 @@ impl TradingCore {
         if report.quantity.scale() != instrument.quantity_scale
             || report.price.scale() != instrument.price_scale
         {
-            return Err("broker fill scales do not match the instrument".into());
+            return Err("broker fill scales do not match the instrument");
         }
         let account = self
             .state
@@ -1074,10 +1130,12 @@ impl TradingCore {
         }
         let order = Self::mirror_order(
             account_id,
-            &report.broker_order_id,
-            &report.instrument_id,
-            report.side,
-            report.quantity,
+            MirrorTerms {
+                broker_order_id: &report.broker_order_id,
+                instrument_id: &report.instrument_id,
+                side: report.side,
+                quantity: report.quantity,
+            },
             sequence,
             provenance,
         )?;
@@ -1104,13 +1162,16 @@ impl TradingCore {
     /// the durable owner sequence, the same counter that keys orders Aeris places.
     fn mirror_order(
         account_id: &TradingAccountId,
-        broker_order_id: &str,
-        instrument_id: &InstrumentId,
-        side: OrderSide,
-        quantity: FixedPoint,
+        terms: MirrorTerms<'_>,
         sequence: u64,
         provenance: &TradingProvenance,
     ) -> Result<Order, String> {
+        let MirrorTerms {
+            broker_order_id,
+            instrument_id,
+            side,
+            quantity,
+        } = terms;
         let order = Order {
             id: OrderId::try_new(format!("broker-order-{sequence}"))
                 .map_err(|error| error.to_string())?,
@@ -1141,6 +1202,27 @@ impl TradingCore {
             .map_err(|error| error.to_string())
     }
 
+    fn apply_reported_terms(
+        order: &mut Order,
+        report: &BrokerOrder,
+        order_type: OrderType,
+    ) -> Result<(), aeris_trading::TradingValidationError> {
+        order.order_type = order_type;
+        if order_type != OrderType::Market {
+            order.time_in_force = TimeInForce::GoodTillCancelled;
+        }
+        if matches!(order_type, OrderType::Limit | OrderType::StopLimit) {
+            order.limit_price = report.limit_price;
+        }
+        if matches!(order_type, OrderType::Stop | OrderType::StopLimit) {
+            order.stop_price = report.stop_price;
+        }
+        order.filled_quantity = report.filled_quantity;
+        if report.filled_quantity.units() > 0 {
+            order.status = OrderStatus::PartiallyFilled;
+        }
+        order.validate()
+    }
     /// Mirrors a working broker order Aeris did not place when the venue first reports it,
     /// so it can be seen, cancelled and matched to its deals. An order of a kind Aeris does
     /// not place stays unmirrored until a deal arrives. Returns the mirrored order's id.
@@ -1170,28 +1252,16 @@ impl TradingCore {
         let provenance = self.broker_provenance(self.command_now, sequence);
         let mut order = Self::mirror_order(
             account_id,
-            &report.broker_order_id,
-            &report.instrument_id,
-            report.side,
-            report.quantity,
+            MirrorTerms {
+                broker_order_id: &report.broker_order_id,
+                instrument_id: &report.instrument_id,
+                side: report.side,
+                quantity: report.quantity,
+            },
             sequence,
             &provenance,
         )?;
-        order.order_type = order_type;
-        if order_type != OrderType::Market {
-            order.time_in_force = TimeInForce::GoodTillCancelled;
-        }
-        if matches!(order_type, OrderType::Limit | OrderType::StopLimit) {
-            order.limit_price = report.limit_price;
-        }
-        if matches!(order_type, OrderType::Stop | OrderType::StopLimit) {
-            order.stop_price = report.stop_price;
-        }
-        order.filled_quantity = report.filled_quantity;
-        if report.filled_quantity.units() > 0 {
-            order.status = OrderStatus::PartiallyFilled;
-        }
-        order.validate().map_err(|error| error.to_string())?;
+        Self::apply_reported_terms(&mut order, report, order_type).map_err(|e| e.to_string())?;
         let event = Self::broker_event(
             &order,
             sequence,
@@ -1300,15 +1370,7 @@ impl TradingCore {
                 crate::book::lifecycle::broker_missing(order, bound, self.command_now)
                     .map_err(|error| error.to_string())?;
             updated.provenance = self.venue_provenance();
-            let provenance = updated.provenance.clone();
-            self.record_broker_transition(
-                updated,
-                kind,
-                EventDetail { text, note },
-                None,
-                provenance,
-                None,
-            )?;
+            self.record_broker_transition(updated, kind, EventDetail { text, note }, None, None)?;
         }
         let mut unregistered = self.rebase_positions(account_id, &snapshot.positions)?;
         unregistered.extend(unregistered_orders);
@@ -1346,6 +1408,68 @@ impl TradingCore {
         Ok(unregistered)
     }
 
+    fn rebased_cycle(
+        previous: Option<&TradeCycle>,
+        position: &Position,
+        ledger_net: i64,
+        zero_money: FixedPoint,
+    ) -> Result<TradeCycle, crate::OrderCommandError> {
+        let net = position.net_quantity;
+        // The ledger's open cycle ends here, as a flatten or reversal would end it; the
+        // rebased cycle's P&L is unknown because fills Aeris never saw moved it.
+        let cycle_id = match previous {
+            Some(cycle) if ledger_net != 0 => cycle
+                .cycle_id
+                .checked_add(1)
+                .ok_or("trade cycle id overflowed")?,
+            Some(cycle) => cycle.cycle_id,
+            None => 0,
+        };
+        let cycle = TradeCycle {
+            account_id: position.account_id.clone(),
+            instrument_id: position.instrument_id.clone(),
+            cycle_id,
+            peak_quantity: FixedPoint::try_new(
+                net.units()
+                    .checked_abs()
+                    .ok_or("position quantity overflowed")?,
+                net.scale(),
+            )
+            .map_err(|error| error.to_string())?,
+            realized_pnl: zero_money,
+            risk_realized_pnl: zero_money,
+            pnl_known: false,
+            // Fills Aeris never saw opened the venue's position, so its open time is unknown.
+            opened_unix_nanos: None,
+        };
+        Ok(cycle)
+    }
+    fn venue_amounts(
+        report: Option<&VenuePosition>,
+        quantity_scale: u8,
+        currency_scale: u8,
+    ) -> Result<(FixedPoint, FixedPoint, FixedPoint), aeris_trading::TradingValidationError> {
+        let zero_money = FixedPoint::try_new(0, currency_scale)?;
+        let net = match report {
+            Some(report) => report.net_quantity.exact_rescale(quantity_scale),
+            None => FixedPoint::try_new(0, quantity_scale),
+        }?;
+        let open_pnl = match report.and_then(|report| report.open_pnl) {
+            Some(open_pnl) if net.units() != 0 => open_pnl.exact_rescale(currency_scale)?,
+            _ => zero_money,
+        };
+        Ok((zero_money, net, open_pnl))
+    }
+
+    fn refresh_venue_mark(&mut self, key: &(TradingAccountId, InstrumentId), open_pnl: FixedPoint) {
+        if let Some(position) = self.state.positions.get_mut(key)
+            && position.unrealized_pnl != open_pnl
+        {
+            position.unrealized_pnl = open_pnl;
+            self.mark_revision = self.mark_revision.saturating_add(1);
+        }
+    }
+
     /// Replaces a ledger position the venue disagrees with by the venue's net quantity and
     /// average price. The venue averages fills at instrument prices, so the average times the
     /// quantity is a whole number of price units up to the average's own rounding, and the
@@ -1371,33 +1495,18 @@ impl TradingCore {
             .ok_or("trading instrument is not registered")?;
         let (price_scale, quantity_scale) = (instrument.price_scale, instrument.quantity_scale);
         let key = (account_id.clone(), instrument_id.clone());
-        let current = self.state.positions.get(&key).cloned();
-        let zero_money =
-            FixedPoint::try_new(0, currency_scale).map_err(|error| error.to_string())?;
-        let net = match report {
-            Some(report) => report.net_quantity.exact_rescale(quantity_scale),
-            None => FixedPoint::try_new(0, quantity_scale),
-        }
-        .map_err(|error| error.to_string())?;
-        let open_pnl = match report.and_then(|report| report.open_pnl) {
-            Some(open_pnl) if net.units() != 0 => open_pnl
-                .exact_rescale(currency_scale)
-                .map_err(|error| error.to_string())?,
-            _ => zero_money,
-        };
+        let current = self.state.positions.get(&key);
+        let (zero_money, net, open_pnl) =
+            Self::venue_amounts(report, quantity_scale, currency_scale)
+                .map_err(|error| error.to_string())?;
         let ledger_net = current
-            .as_ref()
             .map(|position| position.net_quantity.exact_rescale(quantity_scale))
             .transpose()
             .map_err(|error| error.to_string())?
             .map_or(0, FixedPoint::units);
         if ledger_net == net.units() {
-            if let Some(position) = self.state.positions.get_mut(&key)
-                && net.units() != 0
-                && position.unrealized_pnl != open_pnl
-            {
-                position.unrealized_pnl = open_pnl;
-                self.mark_revision = self.mark_revision.saturating_add(1);
+            if net.units() != 0 {
+                self.refresh_venue_mark(&key, open_pnl);
             }
             return Ok(());
         }
@@ -1407,41 +1516,18 @@ impl TradingCore {
             instrument_id: instrument_id.clone(),
             net_quantity: net,
             average_entry_price,
-            realized_pnl: current
-                .as_ref()
-                .map_or(zero_money, |position| position.realized_pnl),
+            realized_pnl: current.map_or(zero_money, |position| position.realized_pnl),
             unrealized_pnl: open_pnl,
             last_fill_unix_nanos: current
-                .as_ref()
                 .map_or(self.command_now, |position| position.last_fill_unix_nanos),
         };
-        // The ledger's open cycle ends here, as a flatten or reversal would end it; the
-        // rebased cycle's P&L is unknown because fills Aeris never saw moved it.
-        let cycle_id = match self.state.trade_cycles.get(&key) {
-            Some(cycle) if ledger_net != 0 => cycle
-                .cycle_id
-                .checked_add(1)
-                .ok_or("trade cycle id overflowed")?,
-            Some(cycle) => cycle.cycle_id,
-            None => 0,
-        };
-        let cycle = TradeCycle {
-            account_id: account_id.clone(),
-            instrument_id: instrument_id.clone(),
-            cycle_id,
-            peak_quantity: FixedPoint::try_new(
-                net.units()
-                    .checked_abs()
-                    .ok_or("position quantity overflowed")?,
-                quantity_scale,
-            )
-            .map_err(|error| error.to_string())?,
-            realized_pnl: zero_money,
-            risk_realized_pnl: zero_money,
-            pnl_known: false,
-            // Fills Aeris never saw opened the venue's position, so its open time is unknown.
-            opened_unix_nanos: None,
-        };
+        let cycle = Self::rebased_cycle(
+            self.state.trade_cycles.get(&key),
+            &position,
+            ledger_net,
+            zero_money,
+        )
+        .map_err(|e| e.to_string())?;
         let released = if net.units() == 0 {
             self.ended_brackets(account_id, instrument_id, true, None)
         } else {
@@ -1535,7 +1621,6 @@ impl TradingCore {
             && state == BrokerOrderState::Cancelled)
             .then_some(OrderEventReason::UserCancel);
         updated.provenance = self.venue_provenance();
-        let provenance = updated.provenance.clone();
         let detail = match reason {
             Some(text) => EventDetail { text, note: None },
             None => EventDetail {
@@ -1548,7 +1633,6 @@ impl TradingCore {
             kind,
             detail,
             requested,
-            provenance,
             binding.then_some(report.broker_order_id.as_str()),
         )
     }
@@ -1576,7 +1660,6 @@ impl TradingCore {
             return Ok(());
         };
         updated.provenance = self.venue_provenance();
-        let provenance = updated.provenance.clone();
         self.record_broker_transition(
             updated,
             OrderEventKind::Rejected,
@@ -1585,7 +1668,6 @@ impl TradingCore {
                 note: None,
             },
             None,
-            provenance,
             None,
         )
     }
@@ -1676,7 +1758,6 @@ impl TradingCore {
         kind: OrderEventKind,
         detail: EventDetail<'_>,
         reason: Option<OrderEventReason>,
-        provenance: TradingProvenance,
         binding: Option<&str>,
     ) -> Result<(), String> {
         updated.validate().map_err(|error| error.to_string())?;
@@ -1686,7 +1767,7 @@ impl TradingCore {
             sequence,
             kind,
             bounded_detail(detail.text),
-            provenance,
+            updated.provenance.clone(),
         )?;
         event.reason = reason;
         event.note = detail.note;
@@ -1765,7 +1846,8 @@ fn venue_basis(average: FixedPoint, net: FixedPoint, scale: u8) -> Result<CostBa
             units,
             scale: reported,
         }
-        .rescaled(scale);
+        .rescaled(scale)
+        .map_err(str::to_owned);
     }
     let divisor = 10_i128
         .checked_pow(u32::from(reported - scale))

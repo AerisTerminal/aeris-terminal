@@ -913,27 +913,23 @@ impl RithmicPnlConnection {
 fn decode_order_frame(
     frame: &[u8],
 ) -> Result<Option<RithmicOrderPlantMessage>, RithmicSessionError> {
-    let codec = RithmicProtocolCodec;
-    match codec.decode_control(frame) {
+    match RithmicProtocolCodec::decode_control(frame) {
         Ok(message) => return Ok(Some(RithmicOrderPlantMessage::Control(message))),
         Err(ProtocolError::UnsupportedTemplate(_)) => {}
         Err(error) => return Err(map_protocol_error(error)),
     }
-    codec
-        .decode_order(frame)
+    RithmicProtocolCodec::decode_order(frame)
         .map(|message| message.map(|message| RithmicOrderPlantMessage::Order(Box::new(message))))
         .map_err(map_protocol_error)
 }
 
 fn decode_pnl_frame(frame: &[u8]) -> Result<RithmicPnlPlantMessage, RithmicSessionError> {
-    let codec = RithmicProtocolCodec;
-    match codec.decode_control(frame) {
+    match RithmicProtocolCodec::decode_control(frame) {
         Ok(message) => return Ok(RithmicPnlPlantMessage::Control(message)),
         Err(ProtocolError::UnsupportedTemplate(_)) => {}
         Err(error) => return Err(map_protocol_error(error)),
     }
-    codec
-        .decode_pnl(frame)
+    RithmicProtocolCodec::decode_pnl(frame)
         .map(|message| RithmicPnlPlantMessage::Pnl(Box::new(message)))
         .map_err(map_protocol_error)
 }

@@ -138,26 +138,7 @@ impl fmt::Display for VenueNoticeKind {
                 operation,
                 failure,
                 reason,
-            } => {
-                let subject = operation_subject(operation);
-                match failure {
-                    OperationFailure::Refused => {
-                        write!(formatter, "The broker refused {subject}: {reason}")
-                    }
-                    OperationFailure::Unanswered if *operation == VenueOperation::Reconcile => {
-                        write!(
-                            formatter,
-                            "The broker did not answer {subject}: {reason}; new orders stay \
-                             blocked until the venue reconnects"
-                        )
-                    }
-                    OperationFailure::Unanswered => write!(
-                        formatter,
-                        "The broker did not answer {subject}: {reason}; the account is being \
-                         reconciled"
-                    ),
-                }
-            }
+            } => format_operation_failure(formatter, operation, *failure, reason),
             Self::ReverseCancelled {
                 instrument_id,
                 cause,
@@ -180,6 +161,31 @@ impl fmt::Display for VenueNoticeKind {
     }
 }
 
+fn format_operation_failure(
+    formatter: &mut fmt::Formatter<'_>,
+    operation: &VenueOperation,
+    failure: OperationFailure,
+    reason: &str,
+) -> fmt::Result {
+    let subject = operation_subject(operation);
+    match failure {
+        OperationFailure::Refused => {
+            write!(formatter, "The broker refused {subject}: {reason}")
+        }
+        OperationFailure::Unanswered if *operation == VenueOperation::Reconcile => {
+            write!(
+                formatter,
+                "The broker did not answer {subject}: {reason}; new orders stay \
+                             blocked until the venue reconnects"
+            )
+        }
+        OperationFailure::Unanswered => write!(
+            formatter,
+            "The broker did not answer {subject}: {reason}; the account is being \
+                         reconciled"
+        ),
+    }
+}
 /// Owner memory of the broker venue's per-generation readiness, waiting reverses and recent
 /// notices. Unresolved contracts are durable store state instead.
 #[derive(Default)]

@@ -11,6 +11,7 @@ mod studies;
 
 use aeris_charts_indicators::IndicatorInput;
 use aeris_market_data::{ChartInterval, MarketBar};
+use num_traits::ToPrimitive;
 
 use crate::ProviderInstrumentSummary;
 
@@ -61,9 +62,8 @@ pub struct ScanNumber {
 }
 
 impl ScanNumber {
-    #[allow(clippy::cast_precision_loss)]
     fn value(self) -> f64 {
-        self.units as f64 / 10_f64.powi(i32::from(self.scale))
+        self.units.to_f64().unwrap_or(f64::NAN) / 10_f64.powi(i32::from(self.scale))
     }
 
     /// The number as a whole number, when it is one.
@@ -325,14 +325,13 @@ pub struct ScanBars {
 
 impl ScanBars {
     /// Converts fixed-point bars the way the chart does: each value divided by its scale.
-    #[allow(clippy::cast_precision_loss)]
     #[must_use]
     pub fn from_market_bars(bars: &[MarketBar], price_scale: u8, quantity_scale: u8) -> Self {
         let price = 10_f64.powi(i32::from(price_scale));
         let quantity = 10_f64.powi(i32::from(quantity_scale));
         let column = |value: fn(&MarketBar) -> i64, divisor: f64| {
             bars.iter()
-                .map(|bar| value(bar) as f64 / divisor)
+                .map(|bar| value(bar).to_f64().unwrap_or(f64::NAN) / divisor)
                 .collect::<Vec<_>>()
         };
         Self {
@@ -682,7 +681,14 @@ mod tests {
         )]);
         let outcome = evaluate(&scan, &bars(&[100.0, 103.0]));
         assert!(outcome.matched);
-        assert!((outcome.change_percent.unwrap() - 3.0).abs() < 1e-9);
+        assert!(
+            (outcome
+                .change_percent
+                .expect("outcome.change_percent should be present")
+                - 3.0)
+                .abs()
+                < 1e-9
+        );
     }
 
     #[test]
@@ -734,14 +740,12 @@ mod tests {
             definition(Vec::new()).validate(),
             Err(ScanDefinitionError::NoConditions)
         );
-        assert_eq!(
-            definition(vec![condition(CLOSE, ScanComparison::Above, sma(0))]).validate(),
-            Err(ScanDefinitionError::ParameterOutOfRange)
-        );
-        assert_eq!(
-            definition(vec![condition(CLOSE, ScanComparison::Above, sma(251))]).validate(),
-            Err(ScanDefinitionError::ParameterOutOfRange)
-        );
+        for period in [0, 251] {
+            assert_eq!(
+                definition(vec![condition(CLOSE, ScanComparison::Above, sma(period))]).validate(),
+                Err(ScanDefinitionError::ParameterOutOfRange)
+            );
+        }
         assert_eq!(
             definition(vec![condition(number(1), ScanComparison::Above, CLOSE)]).validate(),
             Err(ScanDefinitionError::ConstantLeftOperand)

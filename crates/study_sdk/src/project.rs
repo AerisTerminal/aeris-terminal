@@ -640,7 +640,7 @@ impl StudyProjectLibrary {
         }
         if self.projects.contains_key(&project.manifest.identifier) {
             return Err(StudyProjectLibraryError::DuplicateIdentifier(
-                project.manifest.identifier.clone(),
+                project.manifest.identifier,
             ));
         }
         project.manifest.validate()?;
@@ -918,7 +918,7 @@ mod tests {
                 StudyProjectTemplate::StatelessOverlay,
             )
             .expect("creates project");
-        let original_source = library.get("user.alpha").unwrap().source.clone();
+        let original_source = library.get("user.alpha").expect("alpha").source.clone();
         let digest = "a".repeat(64);
         library
             .record_build_success("user.alpha", digest.clone(), digest)
@@ -938,27 +938,34 @@ mod tests {
                 }],
             )
             .expect("records failure");
-        assert_eq!(library.get("user.alpha").unwrap().diagnostics.len(), 1);
+        let failed = library.get("user.alpha").expect("failed project");
+        assert_eq!(failed.diagnostics.len(), 1);
         library
             .revert_to_last_good("user.alpha")
             .expect("reverts cleanly");
-        assert_eq!(library.get("user.alpha").unwrap().source, original_source);
-        assert_eq!(
-            library.get("user.alpha").unwrap().diagnostics,
-            Vec::<StudyDiagnostic>::new()
-        );
+        let restored = library.get("user.alpha").expect("reverted project");
+        assert_eq!(restored.source, original_source);
+        assert_eq!(restored.diagnostics, Vec::<StudyDiagnostic>::new());
 
         library
             .duplicate("user.alpha", "user.beta", "Beta")
             .expect("duplicates cleanly");
         assert_eq!(library.len(), 2);
-        assert_eq!(library.get("user.beta").unwrap().source, original_source);
-        assert!(library.get("user.beta").unwrap().last_good_source.is_none());
+        let duplicate = library.get("user.beta").expect("duplicated project");
+        assert_eq!(duplicate.source, original_source);
+        assert!(duplicate.last_good_source.is_none());
 
         library
             .rename("user.beta", "user.gamma", "Gamma")
             .expect("renames cleanly");
         assert!(library.get("user.beta").is_none());
-        assert_eq!(library.get("user.gamma").unwrap().manifest.name, "Gamma");
+        assert_eq!(
+            library
+                .get("user.gamma")
+                .expect("expected entry")
+                .manifest
+                .name,
+            "Gamma"
+        );
     }
 }

@@ -43,7 +43,11 @@ pub fn fetch_open_interest(
         .ok()
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
         .unwrap_or(0);
-    let Some((contracts, notional_usd)) = decode_perp_open_interest(&bytes, coin)? else {
+    let Some(PerpInterest {
+        contracts,
+        notional_usd,
+    }) = decode_perp_open_interest(&bytes, coin)?
+    else {
         return Ok(Vec::new());
     };
     Ok(vec![OpenInterestSample {
@@ -63,10 +67,12 @@ fn align_bucket(timestamp_unix_nanos: i64, period: BarPeriod) -> i64 {
     timestamp_unix_nanos.div_euclid(bucket) * bucket
 }
 
-fn decode_perp_open_interest(
-    bytes: &[u8],
-    coin: &str,
-) -> Result<Option<(f64, Option<f64>)>, String> {
+struct PerpInterest {
+    contracts: f64,
+    notional_usd: Option<f64>,
+}
+
+fn decode_perp_open_interest(bytes: &[u8], coin: &str) -> Result<Option<PerpInterest>, String> {
     let value: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|_| "Hyperliquid metaAndAssetCtxs payload is malformed".to_string())?;
     let pair = value
@@ -104,7 +110,10 @@ fn decode_perp_open_interest(
         .and_then(serde_json::Value::as_str)
         .and_then(|s| s.parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0);
-    Ok(Some((contracts, mark.map(|px| contracts * px))))
+    Ok(Some(PerpInterest {
+        contracts,
+        notional_usd: mark.map(|px| contracts * px),
+    }))
 }
 
 #[cfg(test)]
@@ -120,7 +129,10 @@ mod tests {
                 {"openInterest": "120000.0", "markPx": "3000.0"}
             ]
         ]"#;
-        let (oi, usd) = decode_perp_open_interest(payload, "BTC")
+        let PerpInterest {
+            contracts: oi,
+            notional_usd: usd,
+        } = decode_perp_open_interest(payload, "BTC")
             .expect("decode")
             .expect("BTC present");
         assert!((oi - 35_241.5).abs() < 1e-6);

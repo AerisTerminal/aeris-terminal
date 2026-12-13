@@ -348,7 +348,7 @@ fn export_legend_rows(rows: Vec<LegendRow>, palette: ExportPalette) -> Vec<Expor
                     .as_deref()
                     .and_then(Color::parse_css)
                     .unwrap_or(palette.muted);
-                if (color.0 & 0xff) == 0 {
+                if color.0.trailing_zeros() >= 8 {
                     return None;
                 }
                 Some(ExportTextRun {

@@ -302,19 +302,50 @@ pub(super) enum ChartSettingsAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum OrderLineSpan {
+    FromLabel,
+    FullWidth,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ChartTradingVisibilitySettings {
     pub(super) show_order_management_lines: bool,
     pub(super) show_execution_marks: bool,
-    pub(super) extend_order_lines_left: bool,
+    pub(super) order_line_span: OrderLineSpan,
+}
+
+impl ChartTradingVisibilitySettings {
+    pub(super) fn restored(
+        lines: Option<bool>,
+        marks: Option<bool>,
+        extend_left: Option<bool>,
+    ) -> Self {
+        Self {
+            show_order_management_lines: lines.unwrap_or(true),
+            show_execution_marks: marks.unwrap_or(false),
+            order_line_span: if extend_left == Some(true) {
+                OrderLineSpan::FullWidth
+            } else {
+                OrderLineSpan::FromLabel
+            },
+        }
+    }
+
+    pub(super) fn extends_left(self) -> bool {
+        self.order_line_span == OrderLineSpan::FullWidth
+    }
+
+    pub(super) fn toggle_line_span(&mut self) {
+        self.order_line_span = match self.order_line_span {
+            OrderLineSpan::FromLabel => OrderLineSpan::FullWidth,
+            OrderLineSpan::FullWidth => OrderLineSpan::FromLabel,
+        };
+    }
 }
 
 impl Default for ChartTradingVisibilitySettings {
     fn default() -> Self {
-        Self {
-            show_order_management_lines: true,
-            show_execution_marks: false,
-            extend_order_lines_left: false,
-        }
+        Self::restored(None, None, None)
     }
 }
 

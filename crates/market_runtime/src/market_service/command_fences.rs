@@ -58,21 +58,30 @@ impl CommandFences {
         wire_generation: u64,
         now: Instant,
     ) -> Epoch<CommandTag> {
-        self.record_operation(consumer, provider, kind, wire_generation, false, now)
+        self.record_operation((consumer, provider, kind), wire_generation, false, now)
     }
 
-    pub(super) fn record_operation(
+    pub(super) fn record_selection(
         &mut self,
         consumer: ConsumerId,
         provider: String,
         kind: CommandKind,
+        wire_generation: u64,
+        now: Instant,
+    ) -> Epoch<CommandTag> {
+        self.record_operation((consumer, provider, kind), wire_generation, true, now)
+    }
+
+    fn record_operation(
+        &mut self,
+        key: (ConsumerId, String, CommandKind),
         wire_generation: u64,
         selection: bool,
         now: Instant,
     ) -> Epoch<CommandTag> {
         let epoch = self.sequence.next();
         self.pending.insert(
-            (consumer, provider, kind),
+            key,
             Pending {
                 wire_generation,
                 epoch,
@@ -280,12 +289,11 @@ mod tests {
         fences.record(consumer, "rithmic".into(), CommandKind::Search, 4, start);
         fences.record(consumer, "rithmic".into(), CommandKind::Screen, 5, start);
         fences.record(consumer, "rithmic".into(), CommandKind::Scan, 7, start);
-        fences.record_operation(
+        fences.record_selection(
             consumer,
             "rithmic".into(),
             CommandKind::Select,
             6,
-            true,
             start + Duration::from_secs(1),
         );
         assert_eq!(fences.next_deadline(), Some(start + RESPONSE_TIMEOUT));

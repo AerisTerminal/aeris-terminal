@@ -165,19 +165,13 @@ pub(super) fn market_screener_page(
         .into_any_element()
 }
 
-fn page_header(
-    terminal: &Entity<TerminalApp>,
-    screener: &MarketScreener,
-    theme: &AerisTheme,
-) -> Div {
-    let colors = theme.colors;
+fn screen_summary(screener: &MarketScreener, markets: bool) -> String {
     let mut summary = vec![
         screener
             .provider_name()
             .unwrap_or(tr!(panels::SCREENER_NO_PROVIDER_NAME))
             .to_string(),
     ];
-    let markets = screener.tab() == ScreenerTab::Markets;
     if markets && screener.status() == ScreenerStatus::Ready {
         summary.push(tr_count!(
             panels::SCREENER_MARKETS_COUNT,
@@ -190,6 +184,15 @@ fn page_header(
             time = capture_time_label(captured)
         ));
     }
+    summary.join(" · ")
+}
+fn page_header(
+    terminal: &Entity<TerminalApp>,
+    screener: &MarketScreener,
+    theme: &AerisTheme,
+) -> Div {
+    let colors = theme.colors;
+    let markets = screener.tab() == ScreenerTab::Markets;
     let refresh_terminal = terminal.clone();
     let refresh = Button::new("screener_refresh", theme)
         .variant(ButtonVariant::Default)
@@ -226,7 +229,7 @@ fn page_header(
                         .text_sm()
                         .truncate()
                         .text_color(gpui_color(colors.text_secondary))
-                        .child(summary.join(" · ")),
+                        .child(screen_summary(screener, markets)),
                 ),
         )
         .child(
@@ -422,6 +425,31 @@ fn table_body(
         .into_any_element()
 }
 
+fn symbol_cell(row: &ScreenerRow, logo: Option<assets::ExchangeLogo>, theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    let kind = row.kind.map(|kind| {
+        div()
+            .flex_none()
+            .px(px(6.0))
+            .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+            .bg(gpui_color(colors.surface_secondary))
+            .text_xs()
+            .text_color(gpui_color(colors.text_secondary))
+            .child(kind.label())
+    });
+    column_cell(COLUMNS[0], theme)
+        .gap_2()
+        .children(logo.map(|logo| exchange_mark(logo, px(EXCHANGE_LOGO_SIZE), false, &colors)))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_default))
+                .child(row.display_symbol.clone()),
+        )
+        .children(kind)
+}
 fn table_row(
     terminal: &Entity<TerminalApp>,
     index: usize,
@@ -433,16 +461,6 @@ fn table_row(
     let colors = theme.colors;
     let open_terminal = terminal.clone();
     let open_row = row.clone();
-    let kind = row.kind.map(|kind| {
-        div()
-            .flex_none()
-            .px(px(6.0))
-            .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-            .bg(gpui_color(colors.surface_secondary))
-            .text_xs()
-            .text_color(gpui_color(colors.text_secondary))
-            .child(kind.label())
-    });
     table_row_frame(ROW_HEIGHT)
         .id(("market_screener_row", index))
         // The final row meets the container's rounded border, which also separates it.
@@ -476,22 +494,7 @@ fn table_row(
                 .text_color(gpui_color(colors.text_tertiary))
                 .child((index + 1).to_string()),
         )
-        .child(
-            column_cell(COLUMNS[0], theme)
-                .gap_2()
-                .children(
-                    logo.map(|logo| exchange_mark(logo, px(EXCHANGE_LOGO_SIZE), false, &colors)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                        .text_color(gpui_color(colors.text_default))
-                        .child(row.display_symbol.clone()),
-                )
-                .children(kind),
-        )
+        .child(symbol_cell(row, logo, theme))
         .child(column_cell(COLUMNS[1], theme).child(row.price.clone()))
         .child(
             column_cell(COLUMNS[2], theme)

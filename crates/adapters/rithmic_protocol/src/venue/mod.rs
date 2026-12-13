@@ -90,6 +90,24 @@ impl ReconnectBackoff {
         }
     }
 
+    fn retry_delay(
+        &mut self,
+        retry: RetryDisposition,
+        started: Instant,
+        clock: VenueClock,
+    ) -> Option<Duration> {
+        match retry {
+            RetryDisposition::Transient => {
+                self.healthy_for(started, clock);
+                Some(self.transient_delay().max(MINIMUM_REPLACEMENT_DELAY))
+            }
+            RetryDisposition::Terminal => {
+                self.reset();
+                None
+            }
+        }
+    }
+
     fn transient_delay(&mut self) -> Duration {
         let factor = 2_u32.saturating_pow(self.attempts);
         self.attempts = self.attempts.saturating_add(1);
@@ -169,25 +187,15 @@ pub fn run(mut link: BrokerVenueLink, shutdown: &Arc<AtomicBool>, login: &Rithmi
                     reported_order_failure = Some(revision);
                 }
                 report_status(&link, clock, BrokerVenueStatus::Offline { reason });
-                let delay = match retry {
-                    RetryDisposition::Transient => {
-                        backoff.healthy_for(started, clock);
-                        Some(backoff.transient_delay().max(MINIMUM_REPLACEMENT_DELAY))
-                    }
-                    RetryDisposition::Terminal => {
-                        backoff.reset();
-                        None
-                    }
-                };
+                let delay = backoff.retry_delay(retry, started, clock);
                 wait(shutdown, clock, delay, &login_changed);
             }
             SessionEnd::Lost(reason) => {
                 reported_idle = None;
                 diagnostic!("Aeris broker venue lost its Rithmic session: {reason}");
                 report_status(&link, clock, BrokerVenueStatus::Offline { reason });
-                backoff.healthy_for(started, clock);
-                let delay = backoff.transient_delay().max(MINIMUM_REPLACEMENT_DELAY);
-                wait(shutdown, clock, Some(delay), &login_changed);
+                let delay = backoff.retry_delay(RetryDisposition::Transient, started, clock);
+                wait(shutdown, clock, delay, &login_changed);
             }
         }
     }

@@ -11,7 +11,8 @@ use aeris_market_data::{BarDefinition, MarketBar};
 /// Request metadata propagated through application boundaries.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RequestContext {
-    pub actor_id: String,
+    /// Opaque identifier of the actor initiating this request.
+    pub actor: String,
     pub correlation_id: String,
     pub causation_id: Option<String>,
 }

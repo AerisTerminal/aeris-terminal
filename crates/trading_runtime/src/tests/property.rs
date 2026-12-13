@@ -324,7 +324,7 @@ fn build_property_world(seed: u64) -> (PropertyWorld, TestDirectory, TradingServ
     let directory = TestDirectory::new(&format!("property-{seed}"));
     let clock = Arc::new(crate::clock::ManualClock::new(1_000_000_000_000));
     let mut configuration = config(&directory);
-    configuration.clock = clock.clone();
+    configuration.clock = Arc::<crate::clock::ManualClock>::clone(&clock);
     let world = PropertyWorld {
         service: start_service_with_config(configuration.clone()),
         clock,
@@ -366,6 +366,45 @@ fn build_property_world(seed: u64) -> (PropertyWorld, TestDirectory, TradingServ
     (world, directory, configuration)
 }
 
+fn next_operation(world: &mut PropertyWorld, step: usize) -> u64 {
+    world.step = step;
+    world.advance();
+    let roll = world.rng.below(100);
+    let op = match roll {
+        0..=29 => "place",
+        30..=44 => "cancel",
+        45..=54 => "modify",
+        55..=79 => "quote",
+        80..=84 => "close",
+        85..=87 => "scale_in",
+        88..=90 => "retention",
+        91..=93 => "restart",
+        94..=96 => "kill",
+        97..=98 => "unlock",
+        _ => "cancel_all",
+    };
+    world.op_log.push_back(format!("{step}:{op}"));
+    if world.op_log.len() > 40 {
+        world.op_log.pop_front();
+    }
+    roll
+}
+fn advance_retention(world: &mut PropertyWorld) -> Result<(), String> {
+    // Every retention run advances past the hourly interval; some jump a day or
+    // more so DAY orders cross session deadlines and equity session boundaries.
+    let seconds = if world.rng.below(3) == 0 {
+        86_400 + world.rng.below(43_200)
+    } else {
+        3_700
+    };
+    world.clock.advance(Duration::from_secs(seconds));
+    world.observe()?;
+    world
+        .service
+        .status()
+        .map_err(|error| format!("retention tick: {error}"))?;
+    Ok(())
+}
 fn run_property_steps(
     world: &mut PropertyWorld,
     steps: usize,
@@ -377,26 +416,7 @@ fn run_property_steps(
 
     let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
     for step in 0..steps {
-        world.step = step;
-        world.advance();
-        let roll = world.rng.below(100);
-        let op = match roll {
-            0..=29 => "place",
-            30..=44 => "cancel",
-            45..=54 => "modify",
-            55..=79 => "quote",
-            80..=84 => "close",
-            85..=87 => "scale_in",
-            88..=90 => "retention",
-            91..=93 => "restart",
-            94..=96 => "kill",
-            97..=98 => "unlock",
-            _ => "cancel_all",
-        };
-        world.op_log.push_back(format!("{step}:{op}"));
-        if world.op_log.len() > 40 {
-            world.op_log.pop_front();
-        }
+        let roll = next_operation(world, step);
         match roll {
             0..=29 => {
                 world.place()?;
@@ -423,19 +443,7 @@ fn run_property_steps(
                 totals.scale_in += 1;
             }
             88..=90 => {
-                // Every retention run advances past the hourly interval; some jump a day or
-                // more so DAY orders cross session deadlines and equity session boundaries.
-                let seconds = if world.rng.below(3) == 0 {
-                    86_400 + world.rng.below(43_200)
-                } else {
-                    3_700
-                };
-                world.clock.advance(Duration::from_secs(seconds));
-                world.observe()?;
-                world
-                    .service
-                    .status()
-                    .map_err(|error| format!("retention tick: {error}"))?;
+                advance_retention(world)?;
                 totals.retention += 1;
             }
             91..=93 => {
@@ -514,16 +522,48 @@ fn check_memory_invariants(world: &mut PropertyWorld, step: usize) -> Result<(),
     check_equity_ring(&snapshot, step)
 }
 
+fn order_diagnostics(snapshot: &TradingSnapshot) -> (String, String) {
+    let orders_dump = snapshot
+        .orders
+        .iter()
+        .map(|order| {
+            format!(
+                "{} {} {:?} {:?}",
+                order.id.as_str(),
+                order.client_order_id.as_str(),
+                order.order_type,
+                order.status
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let events = snapshot
+        .order_events
+        .iter()
+        .map(|event| {
+            format!(
+                "{} {:?} {:?}",
+                event.order_id.as_str(),
+                event.kind,
+                event.reason
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" | ");
+    (orders_dump, events)
+}
+
+fn status_by_client(snapshot: &TradingSnapshot, id: &ClientOrderId) -> Option<OrderStatus> {
+    snapshot
+        .orders
+        .iter()
+        .find(|order| order.client_order_id == *id)
+        .map(|order| order.status)
+}
 /// Group lifecycle coverage: an awaiting bracket keeps its entry open and holds its legs; a
 /// terminal bracket holds no executable leg (held inactive legs pin their history by design).
 fn check_group_lifecycle(snapshot: &TradingSnapshot, step: usize) -> Result<(), String> {
-    let order_status = |id: &ClientOrderId| {
-        snapshot
-            .orders
-            .iter()
-            .find(|order| order.client_order_id == *id)
-            .map(|order| order.status)
-    };
+    let order_status = |id: &ClientOrderId| status_by_client(snapshot, id);
     let leg_open = |id: &ClientOrderId| order_status(id).is_some_and(OrderStatus::is_open);
     // Held (inactive) legs of a terminal group pin their history by design; what must never
     // happen is an executable leg without live group coverage, or a missing working leg of a
@@ -580,33 +620,7 @@ fn check_group_lifecycle(snapshot: &TradingSnapshot, step: usize) -> Result<(), 
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let orders_dump = snapshot
-                        .orders
-                        .iter()
-                        .map(|order| {
-                            format!(
-                                "{} {} {:?} {:?}",
-                                order.id.as_str(),
-                                order.client_order_id.as_str(),
-                                order.order_type,
-                                order.status
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    let events = snapshot
-                        .order_events
-                        .iter()
-                        .map(|event| {
-                            format!(
-                                "{} {:?} {:?}",
-                                event.order_id.as_str(),
-                                event.kind,
-                                event.reason
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ");
+                    let (orders_dump, events) = order_diagnostics(snapshot);
                     return Err(format!(
                         "step {step}: terminal bracket {} ({:?}) still has an executable leg: {detail}; orders: {orders_dump}; events: {events}",
                         bracket.bracket_id, bracket.status
@@ -867,6 +881,45 @@ fn restart_with_durable_checks(
     check_reopen_equality(world.step, &before, &recovered)
 }
 
+fn check_position_checkpoints(
+    database: &rusqlite::Connection,
+    before: &TradingSnapshot,
+    step: usize,
+) -> Result<(), String> {
+    for position in &before.positions {
+        let checkpoint_net: i64 = database
+            .query_row(
+                "SELECT net_quantity_units FROM position_checkpoints
+                 WHERE account_id = ?1 AND instrument_id = ?2",
+                rusqlite::params![
+                    position.account_id.as_str(),
+                    position.instrument_id.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let suffix_net: i64 = database
+            .query_row(
+                "SELECT COALESCE(SUM(CASE WHEN side = 'buy' THEN quantity_units
+                    ELSE -quantity_units END), 0)
+                 FROM fills WHERE account_id = ?1 AND instrument_id = ?2",
+                rusqlite::params![
+                    position.account_id.as_str(),
+                    position.instrument_id.as_str()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(|error| format!("fill suffix sum: {error}"))?;
+        if checkpoint_net + suffix_net != position.net_quantity.units() {
+            return Err(format!(
+                "step {step}: position net {} != checkpoint {checkpoint_net} + suffix {suffix_net}",
+                position.net_quantity.units()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The durable identity while the service is down: no orphan group legs, every position equals
 /// its checkpoint plus the retained fill suffix, every balance equals its ledger checkpoint
 /// plus the remaining entries, and no DAY order rests past its deadline.
@@ -914,37 +967,7 @@ fn check_durable_identity(
             balance.units()
         ));
     }
-    for position in &before.positions {
-        let checkpoint_net: i64 = database
-            .query_row(
-                "SELECT net_quantity_units FROM position_checkpoints
-                 WHERE account_id = ?1 AND instrument_id = ?2",
-                rusqlite::params![
-                    position.account_id.as_str(),
-                    position.instrument_id.as_str()
-                ],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        let suffix_net: i64 = database
-            .query_row(
-                "SELECT COALESCE(SUM(CASE WHEN side = 'buy' THEN quantity_units
-                    ELSE -quantity_units END), 0)
-                 FROM fills WHERE account_id = ?1 AND instrument_id = ?2",
-                rusqlite::params![
-                    position.account_id.as_str(),
-                    position.instrument_id.as_str()
-                ],
-                |row| row.get(0),
-            )
-            .map_err(|error| format!("fill suffix sum: {error}"))?;
-        if checkpoint_net + suffix_net != position.net_quantity.units() {
-            return Err(format!(
-                "step {step}: position net {} != checkpoint {checkpoint_net} + suffix {suffix_net}",
-                position.net_quantity.units()
-            ));
-        }
-    }
+    check_position_checkpoints(&database, before, step)?;
     let stale_day_orders: i64 = database
         .query_row(
             "SELECT count(*) FROM orders WHERE status IN

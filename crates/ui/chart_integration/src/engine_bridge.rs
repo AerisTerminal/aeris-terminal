@@ -167,12 +167,25 @@ pub(crate) fn chart_data_queue_capacity() -> NonZeroUsize {
     NonZeroUsize::new(DEFAULT_CHART_DATA_QUEUE_CAPACITY).unwrap_or(NonZeroUsize::MIN)
 }
 
-pub(crate) fn replay_price_divisor(replay: &ReplaySnapshot) -> f64 {
-    10_f64.powi(i32::from(replay.instrument().precision.price_scale()))
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReplayDivisors {
+    pub(crate) price: f64,
+    quantity: f64,
 }
 
-pub(crate) fn replay_quantity_divisor(replay: &ReplaySnapshot) -> f64 {
-    10_f64.powi(i32::from(replay.instrument().precision.quantity_scale()))
+impl ReplayDivisors {
+    pub(crate) const UNIT: Self = Self {
+        price: 1.0,
+        quantity: 1.0,
+    };
+
+    pub(crate) fn from_snapshot(replay: &ReplaySnapshot) -> Self {
+        let precision = &replay.instrument().precision;
+        Self {
+            price: 10_f64.powi(i32::from(precision.price_scale())),
+            quantity: 10_f64.powi(i32::from(precision.quantity_scale())),
+        }
+    }
 }
 
 /// Presentation precision, not a price tick or a change to fixed-point storage.
@@ -303,15 +316,13 @@ fn install_volume_series(engine: &mut ChartEngine) -> u32 {
 pub(crate) fn apply_merged_chart_data(
     engine: &mut ChartEngine,
     product_series: ProductSeries,
-    price_divisor: &mut f64,
-    quantity_divisor: &mut f64,
+    divisors: &mut ReplayDivisors,
     chart_type: ChartType,
     product_bars: &mut ProductPriceBars,
     update: &MergedChartData,
 ) {
     if let Some(snapshot) = update.snapshot() {
-        *price_divisor = replay_price_divisor(snapshot);
-        *quantity_divisor = replay_quantity_divisor(snapshot);
+        *divisors = ReplayDivisors::from_snapshot(snapshot);
         install_replay_with_deltas(
             engine,
             product_series,
@@ -337,12 +348,12 @@ pub(crate) fn apply_merged_chart_data(
             (
                 time,
                 [
-                    fixed_price(bar.open, *price_divisor),
-                    fixed_price(bar.high, *price_divisor),
-                    fixed_price(bar.low, *price_divisor),
-                    fixed_price(bar.close, *price_divisor),
+                    fixed_price(bar.open, divisors.price),
+                    fixed_price(bar.high, divisors.price),
+                    fixed_price(bar.low, divisors.price),
+                    fixed_price(bar.close, divisors.price),
                 ],
-                volume_row(bar.volume, *quantity_divisor, time),
+                volume_row(bar.volume, divisors.quantity, time),
             )
         })
         .collect::<Vec<_>>();
@@ -452,8 +463,10 @@ pub(crate) fn install_replay_with_deltas(
     let mut low = Vec::with_capacity(item_count);
     let mut close = Vec::with_capacity(item_count);
     let mut volume = Vec::with_capacity(item_count);
-    let price_divisor = replay_price_divisor(replay);
-    let quantity_divisor = replay_quantity_divisor(replay);
+    let ReplayDivisors {
+        price: price_divisor,
+        quantity: quantity_divisor,
+    } = ReplayDivisors::from_snapshot(replay);
 
     for item in replay.bars().iter().chain(deltas) {
         let bar = *item.value();

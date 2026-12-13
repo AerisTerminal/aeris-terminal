@@ -1119,7 +1119,7 @@ fn refresh_quiesce_and_grant_admission_are_serialized() {
                 .claim_refresh_grant()
                 .expect("refresh lifecycle state locks")
         });
-        let quiesce_service = service.clone();
+        let quiesce_service = service;
         let quiesce_barrier = Arc::clone(&barrier);
         let quiesce = std::thread::spawn(move || {
             quiesce_barrier.wait();

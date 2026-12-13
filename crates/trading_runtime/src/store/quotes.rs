@@ -1,7 +1,7 @@
 //! Persists the complete simulated quote projection in a single rollback-on-drop transaction.
 //! The owner computes `after` on private speculative state before calling this function.
 
-use super::fills::{insert_fill_accounting, upsert_trade_cycle};
+use super::fills::{insert_fill, insert_fill_accounting, upsert_trade_cycle};
 use super::groups::upsert_order_group;
 use super::{
     EquitySample, FixedPoint, StepTx, StoredState, TradingStore, database_error, encode_provenance,
@@ -29,40 +29,10 @@ impl TradingStore {
             &tx,
             &after.ledger_entries[before.ledger_entries.len()..],
         )?;
-        for (key, position) in &after.positions {
-            if before.positions.get(key).is_none_or(|previous| {
-                let mut prior = previous.clone();
-                prior.unrealized_pnl = position.unrealized_pnl;
-                prior != *position
-            }) {
-                upsert_position(&tx, position)?;
-            }
-        }
-        // The basis changes exactly when a fill does; cleared entries belong to positions
-        // that went flat.
-        for (key, basis) in &after.cost_basis {
-            if before.cost_basis.get(key) != Some(basis) {
-                let position = after
-                    .positions
-                    .get(key)
-                    .ok_or("cost basis without a position")?;
-                upsert_position_basis(&tx, position, Some(*basis))?;
-            }
-        }
-        for key in before
-            .cost_basis
-            .keys()
-            .filter(|key| !after.cost_basis.contains_key(*key))
-        {
-            let position = after
-                .positions
-                .get(key)
-                .ok_or("cleared cost basis without a position")?;
-            upsert_position_basis(&tx, position, None)?;
-        }
+        persist_quote_positions(&tx, before, after)?;
         for (key, cycle) in &after.trade_cycles {
             if before.trade_cycles.get(key) != Some(cycle) {
-                upsert_trade_cycle(&tx, cycle)?;
+                upsert_trade_cycle(&tx, cycle).map_err(database_error)?;
             }
         }
         for (key, state) in &after.risk_rule_states {
@@ -77,23 +47,7 @@ impl TradingStore {
         }
         for (key, lock) in &after.risk_locks {
             if before.risk_locks.get(key) != Some(lock) {
-                tx.execute(
-                    "INSERT INTO risk_locks(account_id, kind, reason, locked_at_unix_nanos,
-                     profile_id, profile_version) VALUES (?1,?2,?3,?4,?5,?6)
-                     ON CONFLICT(account_id) DO UPDATE SET kind=excluded.kind,
-                     reason=excluded.reason,
-                     locked_at_unix_nanos=excluded.locked_at_unix_nanos,
-                     profile_id=excluded.profile_id, profile_version=excluded.profile_version",
-                    params![
-                        key.as_str(),
-                        lock.kind.as_str(),
-                        lock.reason,
-                        lock.locked_at_unix_nanos,
-                        lock.profile_id,
-                        lock.profile_version
-                    ],
-                )
-                .map_err(database_error)?;
+                super::risk::upsert_risk_lock(&tx, key, lock).map_err(database_error)?;
             }
         }
         // Groups transition inside the same transaction as the fills that caused them
@@ -111,6 +65,45 @@ impl TradingStore {
         .map_err(database_error)?;
         tx.commit_without_revision().map_err(database_error)
     }
+}
+
+fn persist_quote_positions(
+    tx: &StepTx<'_>,
+    before: &StoredState,
+    after: &StoredState,
+) -> Result<(), String> {
+    for (key, position) in &after.positions {
+        if before.positions.get(key).is_none_or(|previous| {
+            let mut prior = previous.clone();
+            prior.unrealized_pnl = position.unrealized_pnl;
+            prior != *position
+        }) {
+            upsert_position(tx, position)?;
+        }
+    }
+    // The basis changes exactly when a fill does; cleared entries belong to positions
+    // that went flat.
+    for (key, basis) in &after.cost_basis {
+        if before.cost_basis.get(key) != Some(basis) {
+            let position = after
+                .positions
+                .get(key)
+                .ok_or("cost basis without a position")?;
+            upsert_position_basis(tx, position, Some(*basis))?;
+        }
+    }
+    for key in before
+        .cost_basis
+        .keys()
+        .filter(|key| !after.cost_basis.contains_key(*key))
+    {
+        let position = after
+            .positions
+            .get(key)
+            .ok_or("cleared cost basis without a position")?;
+        upsert_position_basis(tx, position, None)?;
+    }
+    Ok(())
 }
 
 fn persist_quote_orders_and_fills(
@@ -167,30 +160,12 @@ fn persist_quote_orders_and_fills(
         .iter()
         .filter(|fill| !before.fill_accounting.contains_key(&fill.id))
     {
-        tx.execute(
-            "INSERT INTO fills(id, order_id, account_id, instrument_id, side, price_units,
-                 price_scale, quantity_units, quantity_scale, execution_unix_nanos, provenance_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                fill.id.as_str(),
-                fill.order_id.as_str(),
-                fill.account_id.as_str(),
-                fill.instrument_id.as_str(),
-                fill.side.as_str(),
-                fill.price.units(),
-                fill.price.scale(),
-                fill.quantity.units(),
-                fill.quantity.scale(),
-                fill.execution_unix_nanos,
-                encode_provenance(&fill.provenance),
-            ],
-        )
-        .map_err(database_error)?;
+        insert_fill(tx, fill).map_err(database_error)?;
         let accounting = after
             .fill_accounting
             .get(&fill.id)
             .ok_or("quote fill accounting is missing")?;
-        insert_fill_accounting(tx, fill, *accounting)?;
+        insert_fill_accounting(tx, fill, *accounting).map_err(database_error)?;
     }
     Ok(())
 }

@@ -214,7 +214,7 @@ mod tests {
             symbol: symbol.into(),
             exchange: "CME".into(),
             quantities: RithmicPositionQuantities {
-                net_quantity: net,
+                net,
                 ..RithmicPositionQuantities::default()
             },
             average_open_fill_price: RithmicDecimal::try_new(500_000, 2).ok(),

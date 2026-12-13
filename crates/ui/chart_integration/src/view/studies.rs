@@ -6,6 +6,22 @@ use super::{
 use aeris_charts_engine::IndicatorOutputStyle;
 use aeris_charts_render::color::Color;
 
+/// One output slot within a host study.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChartStudyOutputId {
+    pub study_id: u64,
+    pub output_index: usize,
+}
+
+/// Presentation of a study-owned OHLC series.
+#[derive(Clone, Copy, Debug)]
+pub struct ChartStudyCandleStyle<'a> {
+    pub title: &'a str,
+    pub pane: super::ChartStudyPaneTarget,
+    pub scale: super::ChartStudyScaleTarget,
+    pub as_bars: bool,
+}
+
 /// Stroke width Aeris Charts gives a study output until the host chooses one.
 pub const DEFAULT_STUDY_LINE_WIDTH: u8 = 2;
 /// Widest selectable study stroke, matching the chart's other line-width controls.
@@ -111,13 +127,16 @@ impl AerisChartView {
     /// replacing the previously installed output.
     pub fn install_study_output(
         &mut self,
-        study_id: u64,
-        output_index: usize,
+        output: ChartStudyOutputId,
         descriptor: ChartStudyOutputDescriptor<'_>,
         generation: u64,
         timestamps_unix_nanos: &[i64],
         values: &[Option<f64>],
     ) -> Result<bool, ChartStudyOutputError> {
+        let ChartStudyOutputId {
+            study_id,
+            output_index,
+        } = output;
         let created = self
             .engine
             .external_study_output_info(study_id, output_index)
@@ -430,18 +449,17 @@ impl AerisChartView {
     ///
     /// # Errors
     /// Returns the engine's typed validation or bounded-capacity error without partial mutation.
-    #[allow(clippy::too_many_arguments)]
     pub fn set_study_candles(
         &mut self,
-        study_id: u64,
-        output_index: usize,
-        title: &str,
-        pane: super::ChartStudyPaneTarget,
-        scale: super::ChartStudyScaleTarget,
-        as_bars: bool,
+        output: ChartStudyOutputId,
+        style: ChartStudyCandleStyle<'_>,
         generation: u64,
         candles: &[super::ChartStudyCandleBar],
     ) -> Result<bool, ChartStudyOutputError> {
+        let ChartStudyOutputId {
+            study_id,
+            output_index,
+        } = output;
         let created = self
             .engine
             .external_study_output_info(study_id, output_index)
@@ -449,10 +467,10 @@ impl AerisChartView {
         let changed = self.engine.set_external_study_candles(
             study_id,
             output_index,
-            title,
-            pane,
-            scale,
-            as_bars,
+            style.title,
+            style.pane,
+            style.scale,
+            style.as_bars,
             generation,
             candles,
         )?;

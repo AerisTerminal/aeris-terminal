@@ -1,6 +1,6 @@
 [package]
 name = "gpui-base"
-version = "0.5.2"
+version = "0.13.0"
 edition = "2024"
 autobins = false
 description = "Behavior, interaction, and infrastructure foundations for GPUI applications."
@@ -11,7 +11,7 @@ license-file = "LICENSE-APACHE"
 publish = false
 
 [package.metadata.aeris]
-upstream-revision = "c0946e6acdc9e2f984f317ef7f998ee2c79f1a87"
+upstream-revision = "1bc793c775fe7be41c5c796076630fc7ee3aae85"
 
 [lib]
 doctest = false
@@ -24,6 +24,7 @@ schemars.workspace = true
 serde.workspace = true
 smallvec.workspace = true
 sum-tree.workspace = true
+unicode-bidi.workspace = true
 unicode-segmentation.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

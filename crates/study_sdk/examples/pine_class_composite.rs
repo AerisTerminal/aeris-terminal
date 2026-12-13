@@ -98,9 +98,9 @@ fn calculate_composite(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String
         return Ok(());
     }
 
-    let timestamps = ctx.timestamps().to_vec();
     let last_idx = primary_len - 1;
-    let last_ts = timestamps[last_idx];
+    let first_ts = ctx.timestamps()[0];
+    let last_ts = ctx.timestamps()[last_idx];
     let last_price = primary_close[last_idx].unwrap_or(0.0);
 
     let net_delta = ctx
@@ -123,6 +123,24 @@ fn calculate_composite(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String
 
     ctx.set_bar_color(last_idx, Some(if net_delta >= 0 { bull } else { bear }))?;
     ctx.set_background_color(last_idx, Some(StudyColor::rgba(0x22, 0xc5, 0x5e, 0x18)))?;
+    add_composite_overlays(ctx, bull)?;
+    update_dashboard_scene(ctx, first_ts..=last_ts, last_price, net_delta, bull, bear)?;
+
+    if net_delta > 0 {
+        ctx.emit_alert(StudyAlertEvent {
+            condition_id: "positive_delta".to_string(),
+            message: format!("Positive bar delta: {net_delta}"),
+            bar_timestamp_unix_nanos: last_ts,
+            frequency: StudyAlertFrequency::OncePerBarClose,
+        })?;
+    }
+    Ok(())
+}
+
+fn add_composite_overlays(
+    ctx: &mut StudyExecutionContext<'_>,
+    bull: StudyColor,
+) -> Result<(), String> {
     ctx.add_level(StudyLevelSpec {
         value: StudyDecimal {
             mantissa: 10000,
@@ -137,37 +155,18 @@ fn calculate_composite(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String
         second_output_index: 1,
         color: StudyColor::rgba(0x38, 0xbd, 0xf8, 0x24),
     })?;
-
-    update_dashboard_scene(
-        ctx,
-        timestamps[0],
-        last_ts,
-        last_price,
-        net_delta,
-        bull,
-        bear,
-    )?;
-
-    if net_delta > 0 {
-        ctx.emit_alert(StudyAlertEvent {
-            condition_id: "positive_delta".to_string(),
-            message: format!("Positive bar delta: {net_delta}"),
-            bar_timestamp_unix_nanos: last_ts,
-            frequency: StudyAlertFrequency::OncePerBarClose,
-        })?;
-    }
     Ok(())
 }
 
 fn update_dashboard_scene(
     ctx: &mut StudyExecutionContext<'_>,
-    first_ts: i64,
-    last_ts: i64,
+    span: std::ops::RangeInclusive<i64>,
     last_price: f64,
     net_delta: i64,
     bull: StudyColor,
     bear: StudyColor,
 ) -> Result<(), String> {
+    let (first_ts, last_ts) = span.into_inner();
     ctx.scene_mut().clear();
     let _ = ctx.scene_mut().create_line(StudyLineObject {
         start: StudyPoint::new(first_ts, last_price),

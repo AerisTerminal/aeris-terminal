@@ -57,6 +57,46 @@ fn shared_refusals() -> Vec<(&'static str, PlaceOrder, RejectReason)> {
     ]
 }
 
+fn assert_route_refusals(
+    service: &crate::TradingService,
+    broker_id: &TradingAccountId,
+    outbound: &aeris_trading::venue_outbox::VenueRequestReceiver,
+    before: &crate::TradingSnapshot,
+) {
+    for (case, request, reason) in shared_refusals() {
+        for (route, account_id) in [
+            (
+                "simulated",
+                TradingAccountId::try_new("aeris-sim-1").expect("practice id"),
+            ),
+            ("broker", broker_id.clone()),
+        ] {
+            let request = PlaceOrder {
+                client_order_id: ClientOrderId::try_new(format!("{case}-{route}"))
+                    .expect("client id"),
+                account_id,
+                ..request.clone()
+            };
+            assert_eq!(
+                service
+                    .place_order_caller_priced(request)
+                    .expect_err("refused"),
+                reason.to_string(),
+                "{case} on {route}"
+            );
+            assert_eq!(
+                service.snapshot().expect("no facts"),
+                *before,
+                "{case} on {route}"
+            );
+            assert!(
+                outbound.try_recv().is_err(),
+                "{case} on {route} cannot issue a venue request"
+            );
+        }
+    }
+}
+
 #[test]
 fn simulated_and_broker_routes_refuse_the_same_invalid_instructions_without_facts() {
     let directory = TestDirectory::new("admission-route-parity");
@@ -87,38 +127,7 @@ fn simulated_and_broker_routes_refuse_the_same_invalid_instructions_without_fact
     crate::tests::settle_reconcile(&service, generation, "fixture-demo");
     let before = service.snapshot().expect("before");
     let price = |units| FixedPoint::try_new(units, 2).expect("price");
-    for (case, request, reason) in shared_refusals() {
-        for (route, account_id) in [
-            (
-                "simulated",
-                TradingAccountId::try_new("aeris-sim-1").expect("practice id"),
-            ),
-            ("broker", broker_id.clone()),
-        ] {
-            let request = PlaceOrder {
-                client_order_id: ClientOrderId::try_new(format!("{case}-{route}"))
-                    .expect("client id"),
-                account_id,
-                ..request.clone()
-            };
-            assert_eq!(
-                service
-                    .place_order_caller_priced(request)
-                    .expect_err("refused"),
-                reason.to_string(),
-                "{case} on {route}"
-            );
-            assert_eq!(
-                service.snapshot().expect("no facts"),
-                before,
-                "{case} on {route}"
-            );
-            assert!(
-                outbound.try_recv().is_err(),
-                "{case} on {route} cannot issue a venue request"
-            );
-        }
-    }
+    assert_route_refusals(&service, &broker_id, &outbound, &before);
     let limit = crate::tests::VENUE_CAPABILITIES.client_order_id_limit;
     let mut too_long = market_order(&"b".repeat(limit + 1), OrderSide::Buy, 1, 1_000);
     too_long.account_id = broker_id.clone();
@@ -154,9 +163,7 @@ fn simulated_and_broker_routes_refuse_the_same_invalid_instructions_without_fact
         assert_eq!(service.snapshot().expect("no order fact"), locked);
         assert!(outbound.try_recv().is_err());
     }
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -195,7 +202,5 @@ fn broker_day_entry_keeps_day_in_the_venue_request() {
         panic!("expected broker placement");
     };
     assert_eq!(sent.time_in_force, TimeInForce::Day);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }

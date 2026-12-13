@@ -178,8 +178,7 @@ where
                 return PassEnd::Stopped;
             }
             match self.cache.series_bars(
-                &instrument.symbol,
-                job.period,
+                (&instrument.symbol, job.period),
                 depth,
                 self.clock,
                 self.stop,
@@ -192,17 +191,8 @@ where
                 }
                 Err(_) if self.stopped() => return PassEnd::Stopped,
                 Err(SeriesError::BudgetExhausted) => {
-                    match self.jobs.recv_timeout(SCAN_BUDGET_RETRY) {
-                        Ok(newer) => {
-                            return PassEnd::Superseded(newest_job(self.jobs).unwrap_or(newer));
-                        }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => {
-                            if self.stopped() {
-                                return PassEnd::Stopped;
-                            }
-                            std::thread::sleep(SCAN_BUDGET_RETRY);
-                        }
+                    if let Some(end) = self.wait_for_budget() {
+                        return end;
                     }
                     continue;
                 }
@@ -231,6 +221,22 @@ where
         }
         self.publish(job, progress, true, &mut matches);
         PassEnd::Finished
+    }
+
+    fn wait_for_budget(&self) -> Option<PassEnd> {
+        match self.jobs.recv_timeout(SCAN_BUDGET_RETRY) {
+            Ok(newer) => {
+                return Some(PassEnd::Superseded(newest_job(self.jobs).unwrap_or(newer)));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if self.stopped() {
+                    return Some(PassEnd::Stopped);
+                }
+                std::thread::sleep(SCAN_BUDGET_RETRY);
+            }
+        }
+        None
     }
 
     /// Returns whether the publication reached the coordinator.
@@ -398,8 +404,7 @@ impl ScanBarCache {
     /// The newest `depth` bars of one series, fetching only what the cache cannot answer.
     fn series_bars<F>(
         &mut self,
-        wire_coin: &str,
-        period: BarPeriod,
+        (wire_coin, period): (&str, BarPeriod),
         depth: usize,
         clock: &dyn Clock,
         stop: &Arc<AtomicBool>,
@@ -444,8 +449,19 @@ impl ScanBarCache {
                 fetch,
             )?),
         };
+        self.update_series(&key, refresh, page, now, depth)
+    }
+
+    fn update_series(
+        &mut self,
+        key: &SeriesKey,
+        refresh: Refresh,
+        page: Option<HyperliquidCandlePage>,
+        now: Instant,
+        depth: usize,
+    ) -> Result<Vec<MarketBar>, SeriesError> {
         self.uses = self.uses.saturating_add(1);
-        let previous = self.series.get(&key).map_or(0, CachedSeries::len);
+        let previous = self.series.get(key).map_or(0, CachedSeries::len);
         let series = match (refresh, page) {
             (Refresh::Full, Some(page)) => {
                 let returned = page.bars.len() + usize::from(page.forming.is_some());
@@ -459,16 +475,16 @@ impl ScanBarCache {
                         last_used: self.uses,
                     },
                 );
-                self.series.get_mut(&key)
+                self.series.get_mut(key)
             }
             (Refresh::Tail { .. }, Some(page)) => {
-                if let Some(series) = self.series.get_mut(&key) {
+                if let Some(series) = self.series.get_mut(key) {
                     series.merge_tail(page);
                     series.fetched_at = now;
                 }
-                self.series.get_mut(&key)
+                self.series.get_mut(key)
             }
-            _ => self.series.get_mut(&key),
+            _ => self.series.get_mut(key),
         }
         .ok_or(SeriesError::Unavailable)?;
         series.cap();
@@ -476,7 +492,7 @@ impl ScanBarCache {
         let window = series.window(depth);
         let current = series.len();
         self.total_bars = self.total_bars.saturating_sub(previous) + current;
-        self.evict_beyond_bound(&key);
+        self.evict_beyond_bound(key);
         Ok(window)
     }
 
@@ -757,6 +773,11 @@ mod tests {
         );
 
         let requests = requests.into_inner();
+        assert_windows(&requests);
+        assert_publications(&scans);
+    }
+
+    fn assert_windows(requests: &[Request]) {
         assert_eq!(
             requests
                 .iter()
@@ -764,7 +785,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["AAA", "BBB", "CCC", "DDD"]
         );
-        for (fetched_before, request) in (0_i64..).zip(&requests) {
+        for (fetched_before, request) in (0_i64..).zip(requests) {
             // Each scripted fetch advances the clock, so every window ends at its own now.
             let (start, end) = aeris_hyperliquid_market_adapter::history::history_window(
                 DAY,
@@ -775,7 +796,8 @@ mod tests {
             assert_eq!(request.priority, HyperliquidRequestPriority::Background);
             assert_eq!((request.start_millis, request.end_millis), (start, end));
         }
-
+    }
+    fn assert_publications(scans: &[ProviderMarketScan]) {
         assert_eq!(scans.len(), 2, "one progress publication and one final");
         let progress = &scans[0];
         assert!(!progress.complete);
@@ -790,7 +812,10 @@ mod tests {
         );
         assert_eq!(symbols(progress), ["AAA", "BBB"]);
 
-        let last = &scans[1];
+        assert_final_scan(&scans[1]);
+    }
+
+    fn assert_final_scan(last: &ProviderMarketScan) {
         assert!(last.complete);
         assert_eq!(last.consumer_id, 3);
         assert_eq!(last.provider, "hyperliquid");
@@ -917,12 +942,12 @@ mod tests {
         };
 
         let bars = cache
-            .series_bars("AAA", DAY, 3, &*clock, &stop, &mut fetch)
+            .series_bars(("AAA", DAY), 3, &*clock, &stop, &mut fetch)
             .expect("first fetch");
         assert_eq!(bars.len(), 3);
         clock.advance(Duration::from_secs(59));
         let reused = cache
-            .series_bars("AAA", DAY, 3, &*clock, &stop, &mut fetch)
+            .series_bars(("AAA", DAY), 3, &*clock, &stop, &mut fetch)
             .expect("cached bars");
         assert_eq!(reused, bars, "a series fetched within a minute is reused");
 
@@ -930,7 +955,7 @@ mod tests {
         // of its last closed bar, and the returned bars replace the cached ones from there.
         clock.advance(Duration::from_secs(86_400 - 59));
         let refreshed = cache
-            .series_bars("AAA", DAY, 3, &*clock, &stop, &mut fetch)
+            .series_bars(("AAA", DAY), 3, &*clock, &stop, &mut fetch)
             .expect("tail refresh");
         drop(fetch);
         let now = NOW_MILLIS + DAY_MILLIS;
@@ -964,14 +989,14 @@ mod tests {
             Ok(page(20_000, &[1, 2, 3]))
         };
         cache
-            .series_bars("AAA", DAY, 3, &*clock, &stop, &mut fetch)
+            .series_bars(("AAA", DAY), 3, &*clock, &stop, &mut fetch)
             .expect("shallow");
         cache
-            .series_bars("AAA", DAY, 5, &*clock, &stop, &mut fetch)
+            .series_bars(("AAA", DAY), 5, &*clock, &stop, &mut fetch)
             .expect("deeper refetch");
         // The deeper fetch returned fewer bars than requested: the listing has no more.
         cache
-            .series_bars("AAA", DAY, 5, &*clock, &stop, &mut fetch)
+            .series_bars(("AAA", DAY), 5, &*clock, &stop, &mut fetch)
             .expect("exhausted history is reused");
         drop(fetch);
         assert_eq!(calls, 2);
@@ -991,7 +1016,7 @@ mod tests {
         };
         for coin in ["AAA", "BBB", "AAA", "CCC", "BBB"] {
             cache
-                .series_bars(coin, DAY, 4, &*clock, &stop, &mut fetch)
+                .series_bars((coin, DAY), 4, &*clock, &stop, &mut fetch)
                 .expect("bars");
         }
         drop(fetch);

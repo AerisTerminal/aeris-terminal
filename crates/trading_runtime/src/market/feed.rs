@@ -39,6 +39,14 @@ struct QuoteEntry {
     session: Option<InstrumentSession>,
 }
 
+fn quote_precedes(previous: &TradingQuote, quote: &TradingQuote) -> bool {
+    previous
+        .source_sequence
+        .zip(quote.source_sequence)
+        .is_some_and(|(old, new)| new < old)
+        || previous.source_sequence == quote.source_sequence
+            && quote.received_unix_nanos < previous.received_unix_nanos
+}
 impl QuoteBook {
     pub(crate) fn feed_state(
         &self,
@@ -214,14 +222,11 @@ impl QuoteBook {
         }
         match event {
             MarketFeedEvent::Quote(quote) => {
-                if entry.quote.as_ref().is_some_and(|previous| {
-                    previous
-                        .source_sequence
-                        .zip(quote.source_sequence)
-                        .is_some_and(|(old, new)| new < old)
-                        || previous.source_sequence == quote.source_sequence
-                            && quote.received_unix_nanos < previous.received_unix_nanos
-                }) {
+                if entry
+                    .quote
+                    .as_ref()
+                    .is_some_and(|previous| quote_precedes(previous, &quote))
+                {
                     return Ok(false);
                 }
                 entry.revision = entry
@@ -256,7 +261,7 @@ mod deadline_tests {
 
     #[test]
     fn always_open_deadline_is_next_utc_midnight_at_noon_and_one_second_before() {
-        let id = InstrumentId::try_new("BTC-USDC".to_string()).unwrap();
+        let id = InstrumentId::try_new("BTC-USDC".to_string()).expect("valid instrument id");
         let mut book = QuoteBook::default();
         let midnight = 1_760_313_600_000_000_000_i64; // 2025-10-13T00:00:00Z
         book.entries.insert(

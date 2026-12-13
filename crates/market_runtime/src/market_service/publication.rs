@@ -152,10 +152,28 @@ pub(super) fn order_book_snapshot(
         publication.trade_source_watermark = order_book.last_trade_source_sequence;
     }
     publication.top_of_book_only = top_of_book_only;
+    project_best_prices(order_book, &mut publication);
+    MarketRuntimeEvent::OrderBookSnapshot(MarketOrderBookSnapshot {
+        consumer_id,
+        generation,
+        publication,
+        display_depth: display_depth
+            .filter(|display| {
+                !top_of_book_only && display.provider_generation == provider_generation
+            })
+            .cloned(),
+        order_levels: order_levels_demanded.then(|| Box::new(order_book.order_level_view())),
+    })
+}
+
+fn project_best_prices(
+    order_book: &ProviderOrderBook,
+    publication: &mut aeris_market_data::OrderBookPublication,
+) {
     if let Some(quote) = order_book
         .top_of_book
         .as_ref()
-        .filter(|quote| quote.metadata.session_generation == provider_generation)
+        .filter(|quote| quote.metadata.session_generation == publication.session_generation)
     {
         publication.best_bid = quote.bid;
         publication.best_ask = quote.ask;
@@ -169,7 +187,7 @@ pub(super) fn order_book_snapshot(
         publication.best_ask = publication.asks.first().copied().map(Into::into);
         publication.bbo_source_watermark = publication.source_watermark;
     }
-    if top_of_book_only {
+    if publication.top_of_book_only {
         publication.state = if publication.best_bid.is_some() && publication.best_ask.is_some() {
             aeris_market_data::OrderBookState::Ready
         } else {
@@ -178,17 +196,6 @@ pub(super) fn order_book_snapshot(
             )
         };
     }
-    MarketRuntimeEvent::OrderBookSnapshot(MarketOrderBookSnapshot {
-        consumer_id,
-        generation,
-        publication,
-        display_depth: display_depth
-            .filter(|display| {
-                !top_of_book_only && display.provider_generation == provider_generation
-            })
-            .cloned(),
-        order_levels: order_levels_demanded.then(|| Box::new(order_book.order_level_view())),
-    })
 }
 
 fn demands_order_levels(demand: &crate::engine::ConsumerDemand) -> bool {
@@ -218,6 +225,43 @@ fn trade_suffix_start(
     } else {
         head.partition_point(|trade| trade.ingestion_ordinal <= through_ordinal)
     }
+}
+
+fn tape_operation(
+    recent_trades: &std::collections::VecDeque<crate::RetainedMarketTrade>,
+    cursor: Option<TapeStreamCursor>,
+    cached_reset: &mut Option<Arc<[crate::RetainedMarketTrade]>>,
+) -> Option<MarketTradeTapeOperation> {
+    let suffix_start = cursor.map_or(0, |cursor| {
+        trade_suffix_start(recent_trades, cursor.through_ordinal)
+    });
+    if cursor.is_some() && suffix_start == recent_trades.len() {
+        return None;
+    }
+    Some(match cursor {
+        Some(cursor)
+            if recent_trades
+                .get(suffix_start)
+                .is_some_and(|trade| trade.ingestion_ordinal == cursor.through_ordinal + 1) =>
+        {
+            let appended: Arc<[crate::RetainedMarketTrade]> = recent_trades
+                .range(suffix_start..)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            MarketTradeTapeOperation::Append {
+                from_ordinal: appended[0].ingestion_ordinal,
+                trades: appended,
+            }
+        }
+        _ => {
+            let full = cached_reset
+                .get_or_insert_with(|| recent_trades.iter().cloned().collect::<Vec<_>>().into());
+            MarketTradeTapeOperation::Reset {
+                trades: Arc::clone(full),
+            }
+        }
+    })
 }
 
 /// Queues one incremental tape update for a consumer. The first publication of
@@ -256,35 +300,8 @@ pub(super) fn queue_trade_tape_update(
         cursor = None;
     }
     let recent_trades = &order_book.recent_trades;
-    let suffix_start = cursor.map_or(0, |cursor| {
-        trade_suffix_start(recent_trades, cursor.through_ordinal)
-    });
-    if cursor.is_some() && suffix_start == recent_trades.len() {
+    let Some(operation) = tape_operation(recent_trades, cursor, cached_reset) else {
         return;
-    }
-    let operation = match cursor {
-        Some(cursor)
-            if recent_trades
-                .get(suffix_start)
-                .is_some_and(|trade| trade.ingestion_ordinal == cursor.through_ordinal + 1) =>
-        {
-            let appended: Arc<[crate::RetainedMarketTrade]> = recent_trades
-                .range(suffix_start..)
-                .cloned()
-                .collect::<Vec<_>>()
-                .into();
-            MarketTradeTapeOperation::Append {
-                from_ordinal: appended[0].ingestion_ordinal,
-                trades: appended,
-            }
-        }
-        _ => {
-            let full = cached_reset
-                .get_or_insert_with(|| recent_trades.iter().cloned().collect::<Vec<_>>().into());
-            MarketTradeTapeOperation::Reset {
-                trades: Arc::clone(full),
-            }
-        }
     };
     let through_ordinal = recent_trades
         .back()
@@ -689,7 +706,7 @@ impl Coordinator<'_> {
         let live_only = self
             .series
             .trade(&publication.snapshot.series)
-            .is_some_and(|model| model.live_only);
+            .is_some_and(super::TradeModel::is_live_only);
         let Some(events) = self.events.get_mut(&publication.consumer_id) else {
             return;
         };
@@ -766,6 +783,15 @@ impl Coordinator<'_> {
             let _ = reply.send(Err("market consumer is not owned by client".to_string()));
             return;
         }
+        let batch = self.drain_consumer_events(consumer_budgets);
+        self.signal_pending_consumers();
+        let _ = reply.send(Ok(batch));
+    }
+
+    fn drain_consumer_events(
+        &mut self,
+        consumer_budgets: Vec<(ConsumerId, usize)>,
+    ) -> Vec<(u64, MarketConsumerEvent)> {
         let mut consumer_budgets = consumer_budgets
             .into_iter()
             .filter(|(_, maximum)| *maximum > 0)
@@ -824,8 +850,7 @@ impl Coordinator<'_> {
                 break;
             }
         }
-        self.signal_pending_consumers();
-        let _ = reply.send(Ok(batch));
+        batch
     }
 
     pub(super) fn handle_drain(
@@ -1263,9 +1288,7 @@ impl Coordinator<'_> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn order_book_publication_preserves_canonical_depth_beyond_the_old_ui_cutoff() {
-        const LEVELS: usize = 64;
+    fn book_with_depth<const LEVELS: usize>() -> ProviderOrderBook {
         let instrument = aeris_contracts::InstallProviderInstrument {
             provider: "rithmic".to_string(),
             session_generation: 1,
@@ -1285,7 +1308,7 @@ mod tests {
             metadata: aeris_market_data::EventMetadata {
                 provider_id: instrument.provider.clone(),
                 instrument_id: instrument.instrument_id.clone(),
-                entitlement_id: instrument.entitlement_id.clone(),
+                entitlement_id: instrument.entitlement_id,
                 source_sequence: 1,
                 session_generation: 1,
                 timestamps: aeris_market_data::QualifiedTimestamp {
@@ -1313,7 +1336,13 @@ mod tests {
             order_book.book.install_snapshot(&snapshot),
             Ok(aeris_market_data::OrderBookApplyOutcome::Published)
         ));
+        order_book
+    }
 
+    #[test]
+    fn order_book_publication_preserves_canonical_depth_beyond_the_old_ui_cutoff() {
+        const LEVELS: usize = 64;
+        let order_book = book_with_depth::<LEVELS>();
         let display_depth = crate::MarketDisplayDepth {
             provider_generation: 1,
             display_generation: 3,
@@ -1366,7 +1395,7 @@ mod tests {
             metadata: aeris_market_data::EventMetadata {
                 provider_id: instrument.provider.clone(),
                 instrument_id: instrument.instrument_id.clone(),
-                entitlement_id: instrument.entitlement_id.clone(),
+                entitlement_id: instrument.entitlement_id,
                 source_sequence: 1,
                 session_generation: 4,
                 timestamps: aeris_market_data::QualifiedTimestamp {
@@ -1573,20 +1602,18 @@ mod tests {
         update
     }
 
+    fn accept_buy_run(order_book: &mut ProviderOrderBook, trades: &[(u64, i64)]) {
+        for &(sequence, price) in trades {
+            let trade = tape_trade(&order_book.instrument, 1, sequence, price, 10);
+            assert!(order_book.accept_recent_trade(&trade));
+        }
+    }
+
     #[test]
     fn tape_updates_reset_then_append_within_one_stream() {
-        let instrument = hyperliquid_instrument(1);
-        let mut order_book = ProviderOrderBook::new(instrument.clone(), false);
+        let mut order_book = ProviderOrderBook::new(hyperliquid_instrument(1), false);
         // One three-level buy run above the 90th percentile rides the reset.
-        for (sequence, price) in [(1, 100), (2, 101), (3, 102)] {
-            assert!(order_book.accept_recent_trade(&tape_trade(
-                &instrument,
-                1,
-                sequence,
-                price,
-                10
-            )));
-        }
+        accept_buy_run(&mut order_book, &[(1, 100), (2, 101), (3, 102)]);
         let (consumer_id, generation, mut events) = consumer_events();
         let mut cached_reset = None;
         queue_trade_tape_update(
@@ -1602,26 +1629,9 @@ mod tests {
         );
 
         let reset = queued_tape_update(&mut events);
-        assert_eq!(reset.provider_generation, 1);
-        assert_eq!(reset.rewrite_generation, 0);
-        let MarketTradeTapeOperation::Reset { trades } = &reset.operation else {
-            panic!("a new tape stream starts with a covering reset");
-        };
-        assert_eq!(trades.len(), 3);
-        assert_eq!(reset.sweeps.len(), 1, "ingestion classified the buy run");
-        assert_eq!(reset.sweeps[0].first_ingestion_ordinal, 1);
-        assert_eq!(reset.sweeps[0].last_ingestion_ordinal, 3);
-        assert_eq!(reset.sweeps[0].price_levels, 3);
+        verify_initial_sweep(&reset);
 
-        for (sequence, price) in [(4, 103), (5, 104)] {
-            assert!(order_book.accept_recent_trade(&tape_trade(
-                &instrument,
-                1,
-                sequence,
-                price,
-                10
-            )));
-        }
+        accept_buy_run(&mut order_book, &[(4, 103), (5, 104)]);
         let mut append_cache = None;
         queue_trade_tape_update(
             &mut events,
@@ -1656,6 +1666,19 @@ mod tests {
             &mut None,
         );
         assert!(events.tape_updates.is_empty());
+    }
+
+    fn verify_initial_sweep(reset: &crate::MarketTradeTapeUpdate) {
+        assert_eq!(reset.provider_generation, 1);
+        assert_eq!(reset.rewrite_generation, 0);
+        let MarketTradeTapeOperation::Reset { trades } = &reset.operation else {
+            panic!("a new tape stream starts with a covering reset");
+        };
+        assert_eq!(trades.len(), 3);
+        assert_eq!(reset.sweeps.len(), 1, "ingestion classified the buy run");
+        assert_eq!(reset.sweeps[0].first_ingestion_ordinal, 1);
+        assert_eq!(reset.sweeps[0].last_ingestion_ordinal, 3);
+        assert_eq!(reset.sweeps[0].price_levels, 3);
     }
 
     #[test]

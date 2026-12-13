@@ -233,89 +233,90 @@ pub enum ProfilePhotoStatus {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccountSessionState, ProfilePhoto, ProfilePhotoFormat};
+    use super::{AccountDetail, AccountSessionState, ProfilePhoto, ProfilePhotoFormat};
+
+    const ACCOUNT_DETAILS: [(AccountDetail, &str); 22] = [
+        (AccountDetail::SignedOut, "signed out"),
+        (
+            AccountDetail::RestoringSavedSignIn,
+            "restoring saved sign-in",
+        ),
+        (
+            AccountDetail::SignedInVerifyingSavedSession,
+            "signed in; verifying saved session",
+        ),
+        (AccountDetail::SignedIn, "signed in"),
+        (
+            AccountDetail::SignedInOfflineReconnecting,
+            "signed in offline; reconnecting",
+        ),
+        (
+            AccountDetail::WaitingForBrowserAuthorization,
+            "waiting for browser authorization",
+        ),
+        (AccountDetail::CompletingSignIn, "completing sign-in"),
+        (AccountDetail::SignInCancelled, "sign-in cancelled"),
+        (
+            AccountDetail::SignInTimedOut,
+            "sign-in timed out; retry sign-in",
+        ),
+        (
+            AccountDetail::SignInWorkerCouldNotStart,
+            "sign-in worker could not start; retry sign-in",
+        ),
+        (
+            AccountDetail::AccountStateUnavailable,
+            "account state is unavailable",
+        ),
+        (
+            AccountDetail::CredentialStorageUnavailableSignInAgain,
+            "credential storage is unavailable; sign in again",
+        ),
+        (
+            AccountDetail::CredentialStorageUnavailableRetrySignIn,
+            "credential storage is unavailable; retry sign-in",
+        ),
+        (
+            AccountDetail::SavedSignInExpired,
+            "saved sign-in expired; sign in again",
+        ),
+        (
+            AccountDetail::SignInExpired,
+            "sign-in expired; sign in again",
+        ),
+        (
+            AccountDetail::SavedSignInRetireFailed,
+            "saved sign-in could not be retired; credential storage is unavailable; sign in again",
+        ),
+        (
+            AccountDetail::SignInExpiredRetireFailed,
+            "sign-in expired but saved credentials could not be retired; sign in again",
+        ),
+        (
+            AccountDetail::SignOutCleanupAttention,
+            "signed out; credential cleanup needs attention",
+        ),
+        (
+            AccountDetail::SavedSignInCleanupUnavailable,
+            "saved sign-in cleanup is unavailable; retry sign-in",
+        ),
+        (
+            AccountDetail::RestoreCouldNotStart,
+            "saved sign-in restore could not start; sign in again",
+        ),
+        (
+            AccountDetail::SavedSignInUnverifiedConnection,
+            "saved sign-in could not be verified; check your connection and sign in again",
+        ),
+        (
+            AccountDetail::SavedSignInUnverified,
+            "saved sign-in could not be verified; sign in again",
+        ),
+    ];
+
     #[test]
     fn account_details_keep_their_authored_english() {
-        use super::AccountDetail;
-        let cases: [(AccountDetail, &str); 22] = [
-            (AccountDetail::SignedOut, "signed out"),
-            (
-                AccountDetail::RestoringSavedSignIn,
-                "restoring saved sign-in",
-            ),
-            (
-                AccountDetail::SignedInVerifyingSavedSession,
-                "signed in; verifying saved session",
-            ),
-            (AccountDetail::SignedIn, "signed in"),
-            (
-                AccountDetail::SignedInOfflineReconnecting,
-                "signed in offline; reconnecting",
-            ),
-            (
-                AccountDetail::WaitingForBrowserAuthorization,
-                "waiting for browser authorization",
-            ),
-            (AccountDetail::CompletingSignIn, "completing sign-in"),
-            (AccountDetail::SignInCancelled, "sign-in cancelled"),
-            (
-                AccountDetail::SignInTimedOut,
-                "sign-in timed out; retry sign-in",
-            ),
-            (
-                AccountDetail::SignInWorkerCouldNotStart,
-                "sign-in worker could not start; retry sign-in",
-            ),
-            (
-                AccountDetail::AccountStateUnavailable,
-                "account state is unavailable",
-            ),
-            (
-                AccountDetail::CredentialStorageUnavailableSignInAgain,
-                "credential storage is unavailable; sign in again",
-            ),
-            (
-                AccountDetail::CredentialStorageUnavailableRetrySignIn,
-                "credential storage is unavailable; retry sign-in",
-            ),
-            (
-                AccountDetail::SavedSignInExpired,
-                "saved sign-in expired; sign in again",
-            ),
-            (
-                AccountDetail::SignInExpired,
-                "sign-in expired; sign in again",
-            ),
-            (
-                AccountDetail::SavedSignInRetireFailed,
-                "saved sign-in could not be retired; credential storage is unavailable; sign in again",
-            ),
-            (
-                AccountDetail::SignInExpiredRetireFailed,
-                "sign-in expired but saved credentials could not be retired; sign in again",
-            ),
-            (
-                AccountDetail::SignOutCleanupAttention,
-                "signed out; credential cleanup needs attention",
-            ),
-            (
-                AccountDetail::SavedSignInCleanupUnavailable,
-                "saved sign-in cleanup is unavailable; retry sign-in",
-            ),
-            (
-                AccountDetail::RestoreCouldNotStart,
-                "saved sign-in restore could not start; sign in again",
-            ),
-            (
-                AccountDetail::SavedSignInUnverifiedConnection,
-                "saved sign-in could not be verified; check your connection and sign in again",
-            ),
-            (
-                AccountDetail::SavedSignInUnverified,
-                "saved sign-in could not be verified; sign in again",
-            ),
-        ];
-        for (detail, english) in cases {
+        for (detail, english) in ACCOUNT_DETAILS {
             assert_eq!(detail.english(), english);
         }
         assert_eq!(AccountDetail::None.english(), "");

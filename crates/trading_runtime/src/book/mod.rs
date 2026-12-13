@@ -201,16 +201,19 @@ mod tests {
 
     pub(super) fn order(number: u32, status: OrderStatus) -> Order {
         Order {
-            id: OrderId::try_new(format!("order-{number}")).unwrap(),
-            client_order_id: ClientOrderId::try_new(format!("client-{number}")).unwrap(),
-            account_id: TradingAccountId::try_new(format!("account-{}", number % 3)).unwrap(),
-            instrument_id: InstrumentId::try_new(format!("instrument-{}", number % 5)).unwrap(),
+            id: OrderId::try_new(format!("order-{number}")).expect("valid order id"),
+            client_order_id: ClientOrderId::try_new(format!("client-{number}"))
+                .expect("valid client order id"),
+            account_id: TradingAccountId::try_new(format!("account-{}", number % 3))
+                .expect("valid trading account id"),
+            instrument_id: InstrumentId::try_new(format!("instrument-{}", number % 5))
+                .expect("valid instrument id"),
             side: OrderSide::Buy,
             order_type: OrderType::Limit,
             time_in_force: TimeInForce::GoodTillCancelled,
-            quantity: FixedPoint::try_new(1, 0).unwrap(),
-            filled_quantity: FixedPoint::try_new(0, 0).unwrap(),
-            limit_price: Some(FixedPoint::try_new(10, 0).unwrap()),
+            quantity: FixedPoint::try_new(1, 0).expect("valid fixed point"),
+            filled_quantity: FixedPoint::try_new(0, 0).expect("valid fixed point"),
+            limit_price: Some(FixedPoint::try_new(10, 0).expect("valid fixed point")),
             stop_price: None,
             status,
             submitted_unix_nanos: 1,
@@ -277,7 +280,7 @@ mod tests {
             seed ^= seed >> 7;
             seed ^= seed << 17;
             let number = (seed % 120) as u32;
-            let id = OrderId::try_new(format!("order-{number}")).unwrap();
+            let id = OrderId::try_new(format!("order-{number}")).expect("valid order id");
             match seed % 4 {
                 0 => {
                     book.remove(&id);
@@ -302,12 +305,50 @@ mod tests {
                     if step % 7 == 0 {
                         replacement.instrument_id =
                             InstrumentId::try_new(format!("instrument-{}", (number + 1) % 5))
-                                .unwrap();
+                                .expect("valid instrument id");
                     }
                     book.insert(id, replacement);
                 }
             }
             book.assert_indexes_match_recomputation(&broker_bindings);
+        }
+    }
+
+    fn mutate_order_book(book: &mut OrderBook, step: i64, seed: u64) {
+        let number = (seed % 120) as u32;
+        let id = OrderId::try_new(format!("order-{number}")).expect("valid order id");
+        if step % 13 == 0 {
+            book.remove(&id);
+        } else {
+            let status = match step % 7 {
+                0 => OrderStatus::Inactive,
+                1 => OrderStatus::Filled,
+                _ => OrderStatus::Working,
+            };
+            let mut order = order(number, status);
+            order.side = if step % 2 == 0 {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            order.order_type = match step % 4 {
+                0 => OrderType::Market,
+                1 => OrderType::Stop,
+                2 => OrderType::StopLimit,
+                _ => OrderType::Limit,
+            };
+            order.limit_price = Some(
+                FixedPoint::try_new(90 + i64::try_from(seed % 21).expect("fixture fits i64"), 0)
+                    .expect("valid fixed point"),
+            );
+            order.stop_price = Some(
+                FixedPoint::try_new(90 + i64::try_from(seed % 23).expect("fixture fits i64"), 0)
+                    .expect("valid fixed point"),
+            );
+            if order.order_type == OrderType::StopLimit && step % 3 == 0 {
+                order.triggered_unix_nanos = Some(step);
+            }
+            book.insert(id, order);
         }
     }
 
@@ -319,38 +360,9 @@ mod tests {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            let number = (seed % 120) as u32;
-            let id = OrderId::try_new(format!("order-{number}")).unwrap();
-            if step % 13 == 0 {
-                book.remove(&id);
-            } else {
-                let status = match step % 7 {
-                    0 => OrderStatus::Inactive,
-                    1 => OrderStatus::Filled,
-                    _ => OrderStatus::Working,
-                };
-                let mut order = order(number, status);
-                order.side = if step % 2 == 0 {
-                    OrderSide::Buy
-                } else {
-                    OrderSide::Sell
-                };
-                order.order_type = match step % 4 {
-                    0 => OrderType::Market,
-                    1 => OrderType::Stop,
-                    2 => OrderType::StopLimit,
-                    _ => OrderType::Limit,
-                };
-                order.limit_price =
-                    Some(FixedPoint::try_new(90 + i64::try_from(seed % 21).unwrap(), 0).unwrap());
-                order.stop_price =
-                    Some(FixedPoint::try_new(90 + i64::try_from(seed % 23).unwrap(), 0).unwrap());
-                if order.order_type == OrderType::StopLimit && step % 3 == 0 {
-                    order.triggered_unix_nanos = Some(step);
-                }
-                book.insert(id, order);
-            }
-            let instrument = InstrumentId::try_new(format!("instrument-{}", step % 5)).unwrap();
+            mutate_order_book(&mut book, step, seed);
+            let instrument = InstrumentId::try_new(format!("instrument-{}", step % 5))
+                .expect("valid instrument id");
             let bid = 90 + step % 20;
             let ask = bid + 1;
             let full_scan: BTreeSet<_> = book
@@ -412,7 +424,10 @@ mod tests {
             book.insert(order.id.clone(), order);
         }
         let keys: Vec<_> = (0..1_000)
-            .map(|number| ClientOrderId::try_new(format!("client-{}", 49_000 + number)).unwrap())
+            .map(|number| {
+                ClientOrderId::try_new(format!("client-{}", 49_000 + number))
+                    .expect("valid client order id")
+            })
             .collect();
         let before = Instant::now();
         for key in &keys {

@@ -60,6 +60,7 @@ pub struct StopManagement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GroupValidationError {
     InvalidIdentity,
+    ZeroRevision,
     InvalidMembership,
     InvalidBracketLegs,
 }
@@ -71,8 +72,11 @@ impl OrderGroup {
     /// # Errors
     /// Returns a typed error for missing identity, duplicate or excess members, or malformed bracket roles.
     pub fn validate(&self) -> Result<(), GroupValidationError> {
-        if self.group_id.is_empty() || self.revision == 0 {
+        if self.group_id.is_empty() {
             return Err(GroupValidationError::InvalidIdentity);
+        }
+        if self.revision == 0 {
+            return Err(GroupValidationError::ZeroRevision);
         }
         // A terminal group is a historical fact: migration and startup recovery retain the
         // group, and a bracket's parent, without fabricating replacement orders, so its legs
@@ -87,13 +91,9 @@ impl OrderGroup {
         }
         let mut members = BTreeSet::new();
         if let Some(entry) = &self.entry {
-            members.insert(entry.clone());
+            members.insert(entry);
         }
-        if self
-            .legs
-            .iter()
-            .any(|leg| !members.insert(leg.order_id.clone()))
-        {
+        if self.legs.iter().any(|leg| !members.insert(&leg.order_id)) {
             return Err(GroupValidationError::InvalidMembership);
         }
         if self.kind != GroupKind::Bracket {
@@ -115,6 +115,10 @@ impl OrderGroup {
             }
             return Ok(());
         }
+        self.validate_bracket_legs()
+    }
+
+    fn validate_bracket_legs(&self) -> Result<(), GroupValidationError> {
         if self.template.is_none()
             && self.entry.is_some()
             && let [leg] = self.legs.as_slice()
@@ -188,14 +192,14 @@ mod tests {
     use super::*;
 
     fn id(value: &str) -> OrderId {
-        OrderId::try_new(value.to_string()).unwrap()
+        OrderId::try_new(value.to_string()).expect("valid order id")
     }
 
     fn bracket() -> OrderGroup {
         OrderGroup {
             group_id: "entry-client".into(),
-            account_id: TradingAccountId::try_new("practice").unwrap(),
-            instrument_id: InstrumentId::try_new("BTC-USDC").unwrap(),
+            account_id: TradingAccountId::try_new("practice").expect("valid trading account id"),
+            instrument_id: InstrumentId::try_new("BTC-USDC").expect("valid instrument id"),
             kind: GroupKind::Bracket,
             status: GroupStatus::Pending,
             entry: Some(id("entry")),
@@ -223,6 +227,15 @@ mod tests {
             template: Some(("managed-scale-out".into(), 1)),
             revision: 1,
         }
+    }
+
+    #[test]
+    fn group_identity_and_revision_are_required() {
+        let mut group = bracket();
+        group.revision = 0;
+        assert_eq!(group.validate(), Err(GroupValidationError::ZeroRevision));
+        group.group_id.clear();
+        assert_eq!(group.validate(), Err(GroupValidationError::InvalidIdentity));
     }
 
     #[test]

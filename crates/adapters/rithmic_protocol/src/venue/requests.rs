@@ -6,7 +6,8 @@
 //!
 //! Every outstanding request has a response deadline. One that passes it, or that is
 //! evicted to keep the bookkeeping bounded, is reported to the owner as unanswered and is
-//! never resubmitted; the owner reconciles the account instead.
+//! never resubmitted. Retire the transport before another reply can be attributed
+//! to the wrong account. The owner reconciles on the new session.
 
 use super::{
     reconcile::Reconcile,
@@ -117,6 +118,25 @@ struct PendingCancelAll {
 pub(super) struct Failed {
     pub(super) broker_account: String,
     pub(super) operation: VenueOperation,
+}
+
+/// Some completions carry no identity. Once a slot is lost a late reply could
+/// consume the next account's slot, even if its request hasn't been sent yet.
+fn report_unanswered(
+    failures: impl IntoIterator<Item = Failed>,
+    mut report: impl FnMut(Failed) -> Result<(), SessionEnd>,
+) -> Result<(), SessionEnd> {
+    let mut lost = false;
+    for failure in failures {
+        lost = true;
+        report(failure)?;
+    }
+    if lost {
+        return Err(SessionEnd::Lost(
+            "Rithmic request tracking lost reply correlation".into(),
+        ));
+    }
+    Ok(())
 }
 
 impl Failed {
@@ -612,11 +632,13 @@ impl Session<'_> {
 
     fn report_evicted(&self, evicted: Failed, bound: usize) -> Result<(), SessionEnd> {
         diagnostic!("Aeris broker venue stopped waiting for a Rithmic reply beyond its bound");
-        self.report_failed(
-            evicted,
-            OperationFailure::Unanswered,
-            format!("more than {bound} requests awaited Rithmic's reply"),
-        )
+        report_unanswered([evicted], |failed| {
+            self.report_failed(
+                failed,
+                OperationFailure::Unanswered,
+                format!("more than {bound} requests awaited Rithmic's reply"),
+            )
+        })
     }
 
     /// Reports every outstanding request Rithmic has not answered within its deadline.
@@ -628,7 +650,7 @@ impl Session<'_> {
                 expired.len()
             );
         }
-        for failed in expired {
+        report_unanswered(expired, |failed| {
             self.report_failed(
                 failed,
                 OperationFailure::Unanswered,
@@ -636,9 +658,8 @@ impl Session<'_> {
                     "Rithmic did not answer within {} seconds",
                     COMMAND_TIMEOUT.as_secs()
                 ),
-            )?;
-        }
-        Ok(())
+            )
+        })
     }
 
     fn move_level(&mut self, level: PendingLevel) -> Result<Dispatch, SessionEnd> {
@@ -951,10 +972,23 @@ mod tests {
     }
 
     #[test]
-    fn requests_past_their_deadline_expire_once_and_answered_ones_never_do() {
-        let start = Instant::now();
-        let early = start + COMMAND_TIMEOUT;
-        let late = early + Duration::from_secs(1);
+    fn expired_unkeyed_replies_retire_the_session_before_the_next_account() {
+        let now = Instant::now();
+        let mut pending = Pending::default();
+        pending.sent_cancel_all("first".into(), now);
+        pending.sent_cancel_all("second".into(), now);
+        pending.sent_cancel_all("third".into(), now + COMMAND_TIMEOUT);
+        let mut reported = Vec::new();
+        let end = report_unanswered(pending.expire(now), |failed| {
+            reported.push(failed.broker_account);
+            Ok(())
+        });
+        assert_eq!(reported, ["first", "second"]);
+        assert!(matches!(end, Err(SessionEnd::Lost(_))));
+        assert!(report_unanswered(pending.expire(now), |_| unreachable!()).is_ok());
+    }
+
+    fn pending_with_deadlines(early: Instant, late: Instant) -> (Pending, InstrumentId) {
         let mut pending = Pending::default();
         pending.sent(command_until(Command::Place, "client-1", "client-1", early));
         pending.sent(command_until(
@@ -987,6 +1021,15 @@ mod tests {
             refused_by_handler: false,
         });
 
+        (pending, instrument_id)
+    }
+
+    #[test]
+    fn requests_past_their_deadline_expire_once_and_answered_ones_never_do() {
+        let start = Instant::now();
+        let early = start + COMMAND_TIMEOUT;
+        let late = early + Duration::from_secs(1);
+        let (mut pending, instrument_id) = pending_with_deadlines(early, late);
         assert_eq!(pending.expire(start), Vec::new());
         assert_eq!(
             pending.expire(early),

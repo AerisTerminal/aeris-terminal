@@ -47,24 +47,47 @@ pub struct BinanceHttpClient {
     http: CancellableHttpClient,
 }
 
+/// Bounded time range and clock used to separate forming candles.
+pub(crate) struct CandleRequest {
+    pub period: BarPeriod,
+    pub start_millis: i64,
+    pub end_millis: i64,
+    pub limit: usize,
+    pub now_millis: i64,
+}
+
+/// One trade backfill bound to its subscription and sequence cursor.
+pub struct TradeBackfill<'a> {
+    pub kind: BinanceMarketKind,
+    pub wire_symbol: &'a str,
+    pub instrument_id: &'a str,
+    pub entitlement_id: &'a str,
+    pub session_generation: u64,
+    pub next_sequence: &'a mut u64,
+    pub received_unix_nanos: i64,
+    pub max_pages: usize,
+}
+
 impl BinanceHttpClient {
     /// Fetches a bounded page of historical candles for a Futures or Spot symbol.
     ///
     /// # Errors
     /// Returns an error for unsupported intervals, cancellation, transport failure, or malformed JSON.
-    #[allow(clippy::too_many_arguments)]
-    pub fn fetch_klines(
+    pub(crate) fn fetch_klines(
         &mut self,
         kind: BinanceMarketKind,
         wire_symbol: &str,
-        period: BarPeriod,
-        start_millis: i64,
-        end_millis: i64,
-        limit: usize,
-        now_millis: i64,
+        request: &CandleRequest,
         config: BinanceHttpConfig,
         stop: &Arc<AtomicBool>,
     ) -> CryptoResult<BinanceCandlePage> {
+        let CandleRequest {
+            period,
+            start_millis,
+            end_millis,
+            limit,
+            now_millis,
+        } = *request;
         if stop.load(Ordering::Acquire) {
             return Err(CryptoError::History(
                 "binance history request was cancelled".to_string(),
@@ -84,16 +107,11 @@ impl BinanceHttpClient {
                 let url = format!("{BINANCE_FUTURES_REST_URL}/fapi/v1/klines?{query}");
                 get_with_agent(self.http.agent(), &url, config)?
             }
-            BinanceMarketKind::Spot => {
-                let primary = format!("{BINANCE_SPOT_REST_URL}/api/v3/klines?{query}");
-                if let Ok(bytes) = get_with_agent(self.http.agent(), &primary, config) {
-                    bytes
-                } else {
-                    let fallback =
-                        format!("{BINANCE_SPOT_FALLBACK_REST_URL}/api/v3/klines?{query}");
-                    get_with_agent(self.http.agent(), &fallback, config)?
-                }
-            }
+            BinanceMarketKind::Spot => spot_bytes(
+                self.http.agent(),
+                format_args!("/api/v3/klines?{query}"),
+                config,
+            )?,
         };
         decode_candle_page(&bytes, now_millis)
     }
@@ -124,19 +142,11 @@ impl BinanceHttpClient {
                 );
                 get_with_agent(self.http.agent(), &url, config)?
             }
-            BinanceMarketKind::Spot => {
-                let primary = format!(
-                    "{BINANCE_SPOT_REST_URL}/api/v3/depth?symbol={wire_symbol}&limit={cap}"
-                );
-                if let Ok(bytes) = get_with_agent(self.http.agent(), &primary, config) {
-                    bytes
-                } else {
-                    let fallback = format!(
-                        "{BINANCE_SPOT_FALLBACK_REST_URL}/api/v3/depth?symbol={wire_symbol}&limit={cap}"
-                    );
-                    get_with_agent(self.http.agent(), &fallback, config)?
-                }
-            }
+            BinanceMarketKind::Spot => spot_bytes(
+                self.http.agent(),
+                format_args!("/api/v3/depth?symbol={wire_symbol}&limit={cap}"),
+                config,
+            )?,
         };
         decode_depth_snapshot(&bytes)
     }
@@ -146,20 +156,22 @@ impl BinanceHttpClient {
     ///
     /// # Errors
     /// Returns an error on cancellation, transport failure, or malformed payload.
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch_recent_agg_trades(
         &mut self,
-        kind: BinanceMarketKind,
-        wire_symbol: &str,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        next_sequence: &mut u64,
-        received_unix_nanos: i64,
-        max_pages: usize,
+        request: TradeBackfill<'_>,
         config: BinanceHttpConfig,
         stop: &Arc<AtomicBool>,
     ) -> CryptoResult<Vec<(u64, aeris_market_data::MarketTrade)>> {
+        let TradeBackfill {
+            kind,
+            wire_symbol,
+            instrument_id,
+            entitlement_id,
+            session_generation,
+            next_sequence,
+            received_unix_nanos,
+            max_pages,
+        } = request;
         let pages = max_pages.clamp(1, 5);
         let mut by_id = std::collections::BTreeMap::new();
         let mut next_from_id: Option<u64> = None;
@@ -170,27 +182,7 @@ impl BinanceHttpClient {
                     "binance aggTrades backfill request was cancelled".to_string(),
                 ));
             }
-            let query = match next_from_id {
-                Some(from_id) => format!("symbol={wire_symbol}&fromId={from_id}&limit=1000"),
-                None => format!("symbol={wire_symbol}&limit=1000"),
-            };
-            self.http.set_cancellation(stop);
-            let bytes = match kind {
-                BinanceMarketKind::UsdmPerp => {
-                    let url = format!("{BINANCE_FUTURES_REST_URL}/fapi/v1/aggTrades?{query}");
-                    get_with_agent(self.http.agent(), &url, config)?
-                }
-                BinanceMarketKind::Spot => {
-                    let primary = format!("{BINANCE_SPOT_REST_URL}/api/v3/aggTrades?{query}");
-                    if let Ok(bytes) = get_with_agent(self.http.agent(), &primary, config) {
-                        bytes
-                    } else {
-                        let fallback =
-                            format!("{BINANCE_SPOT_FALLBACK_REST_URL}/api/v3/aggTrades?{query}");
-                        get_with_agent(self.http.agent(), &fallback, config)?
-                    }
-                }
-            };
+            let bytes = self.agg_trade_page(kind, wire_symbol, next_from_id, config, stop)?;
             let decoded = decode_rest_agg_trades(
                 &bytes,
                 instrument_id,
@@ -225,6 +217,46 @@ impl BinanceHttpClient {
         }
         Ok(out)
     }
+
+    fn agg_trade_page(
+        &mut self,
+        kind: BinanceMarketKind,
+        wire_symbol: &str,
+        next_from_id: Option<u64>,
+        config: BinanceHttpConfig,
+        stop: &Arc<AtomicBool>,
+    ) -> CryptoResult<Vec<u8>> {
+        let query = match next_from_id {
+            Some(from_id) => format!("symbol={wire_symbol}&fromId={from_id}&limit=1000"),
+            None => format!("symbol={wire_symbol}&limit=1000"),
+        };
+        self.http.set_cancellation(stop);
+        match kind {
+            BinanceMarketKind::UsdmPerp => {
+                let url = format!("{BINANCE_FUTURES_REST_URL}/fapi/v1/aggTrades?{query}");
+                get_with_agent(self.http.agent(), &url, config)
+            }
+            BinanceMarketKind::Spot => spot_bytes(
+                self.http.agent(),
+                format_args!("/api/v3/aggTrades?{query}"),
+                config,
+            ),
+        }
+    }
+}
+
+fn spot_bytes(
+    agent: &ureq::Agent,
+    path: impl std::fmt::Display,
+    config: BinanceHttpConfig,
+) -> CryptoResult<Vec<u8>> {
+    get_with_agent(agent, &format!("{BINANCE_SPOT_REST_URL}{path}"), config).or_else(|_| {
+        get_with_agent(
+            agent,
+            &format!("{BINANCE_SPOT_FALLBACK_REST_URL}{path}"),
+            config,
+        )
+    })
 }
 
 /// Fetches the combined Binance USDT-M Perpetual + Spot catalog with 24h volume ranking.
@@ -259,34 +291,10 @@ pub fn fetch_catalog(config: BinanceHttpConfig) -> CryptoResult<BinanceCatalog> 
             )
             .map_or_default(|bytes| decode_ticker_volumes(&bytes))
         });
-        let spot_info_task = scope.spawn(|| {
-            get_with_agent(
-                agent,
-                &format!("{BINANCE_SPOT_REST_URL}{spot_query}"),
-                config,
-            )
-            .or_else(|_| {
-                get_with_agent(
-                    agent,
-                    &format!("{BINANCE_SPOT_FALLBACK_REST_URL}{spot_query}"),
-                    config,
-                )
-            })
-        });
+        let spot_info_task = scope.spawn(|| spot_bytes(agent, spot_query, config));
         let spot_volumes_task = scope.spawn(|| {
-            get_with_agent(
-                agent,
-                &format!("{BINANCE_SPOT_REST_URL}/api/v3/ticker/24hr"),
-                config,
-            )
-            .or_else(|_| {
-                get_with_agent(
-                    agent,
-                    &format!("{BINANCE_SPOT_FALLBACK_REST_URL}/api/v3/ticker/24hr"),
-                    config,
-                )
-            })
-            .map_or_default(|bytes| decode_ticker_volumes(&bytes))
+            spot_bytes(agent, "/api/v3/ticker/24hr", config)
+                .map_or_default(|bytes| decode_ticker_volumes(&bytes))
         });
         (
             futures_info_task.join().unwrap_or_else(|_| {
@@ -304,24 +312,14 @@ pub fn fetch_catalog(config: BinanceHttpConfig) -> CryptoResult<BinanceCatalog> 
         )
     });
 
-    match fut_info {
-        Ok(info_bytes) => {
-            match decode_exchange_info(&info_bytes, BinanceMarketKind::UsdmPerp, &fut_vol) {
-                Ok(mut perps) => instruments.append(&mut perps),
-                Err(error) => errors.push(error),
-            }
+    for (result, kind, volumes) in [
+        (fut_info, BinanceMarketKind::UsdmPerp, fut_vol),
+        (spot_info, BinanceMarketKind::Spot, spot_vol),
+    ] {
+        match result.and_then(|bytes| decode_exchange_info(&bytes, kind, &volumes)) {
+            Ok(mut segment) => instruments.append(&mut segment),
+            Err(error) => errors.push(error),
         }
-        Err(error) => errors.push(error),
-    }
-
-    match spot_info {
-        Ok(info_bytes) => {
-            match decode_exchange_info(&info_bytes, BinanceMarketKind::Spot, &spot_vol) {
-                Ok(mut spot) => instruments.append(&mut spot),
-                Err(error) => errors.push(error),
-            }
-        }
-        Err(error) => errors.push(error),
     }
 
     if instruments.is_empty() {

@@ -208,74 +208,13 @@ fn coordinator_turn(
     shutdown: &AtomicBool,
     test_wait: Option<Duration>,
 ) -> bool {
-    coordinator.studies.begin_turn();
-    if coordinator.trading_feed.attached() && !coordinator.trading_feed_snapshot_sent {
-        coordinator.trading_feed_snapshot_sent = true;
-        coordinator.publish_trading_feed_snapshot();
-    }
-    if let Some(releases) = &coordinator.quote_releases {
-        let released = std::mem::take(
-            &mut *releases
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        for id in released {
-            if coordinator.engine.release_data_lease(id) {
-                coordinator.reconcile_order_books();
-                coordinator.mark_alert_demand_changed();
-                coordinator.pending_activity = true;
-            }
-        }
-    }
+    coordinator.begin_turn();
     let drain = drain_coordinator_events(coordinator);
     let now = coordinator.clock.monotonic();
     let due = coordinator.take_due_timers(now);
     let active = coordinator.pending_activity || drain.drained > 0;
     coordinator.pending_activity = false;
-    if active || due.contains(TimerKey::TRADE_TAPE) {
-        coordinator.broadcast_dirty_trade_tapes();
-    }
-    if active || !coordinator.dirty_series.is_empty() {
-        coordinator.publish_lifecycle_live();
-        coordinator.recover_overflowed_series_queues();
-    }
-    if active {
-        coordinator.control_retry = false;
-        flush_provider_demands(coordinator, demand_flushers);
-        coordinator.release_idle();
-    }
-    if due.contains(TimerKey::CONTROL_RETRY) && !active {
-        coordinator.control_retry = false;
-        coordinator.connect_due_providers();
-        flush_provider_demands(coordinator, demand_flushers);
-        coordinator.release_idle();
-    }
-    if due.contains(TimerKey::WATCHDOG | TimerKey::SESSION_TRANSITION) {
-        coordinator.recover_stalled_live_series();
-    }
-    if due.contains(TimerKey::SESSION_TRANSITION) {
-        let keys = coordinator
-            .engine
-            .instrument_subscriptions()
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in &keys {
-            coordinator.publish_trading_session(key);
-        }
-    }
-    if due.contains(TimerKey::HISTORY_RETRY) {
-        coordinator.retry_history();
-    }
-    if due.contains(TimerKey::CATALOG_DEADLINE) {
-        coordinator.expire_catalog_commands();
-    }
-    if due.contains(TimerKey::STUDY_THROTTLE) {
-        coordinator.flush_throttled_studies();
-    }
-    if active || due.contains(TimerKey::CONTROL_RETRY) {
-        coordinator.resolve_trading_routes();
-    }
-    coordinator.publish_failed_provider_controls();
+    coordinator.process_activity(active, due, demand_flushers);
     if active || !coordinator.dirty_series.is_empty() || due.0 != 0 {
         coordinator.refresh_deadlines();
     }
@@ -349,7 +288,7 @@ impl<'a> Coordinator<'a> {
             quotes: Arc::new(Mutex::new(super::quotes::QuoteBook::default())),
             trading_feed: Arc::new(super::trading_feed::TradingFeedOutbox::default()),
             outbox: Arc::new(super::outbox::ConsumerOutbox::default()),
-            trading_feed_snapshot_sent: false,
+            initial_trading_snapshot: InitialTradingSnapshot::Pending,
             trading_interest_revision: 0,
             trading_routes: BTreeMap::new(),
             pending_trading_routes: BTreeMap::new(),
@@ -377,7 +316,7 @@ impl<'a> Coordinator<'a> {
 
 fn configured_studies() -> StudyRuntime {
     StudyRuntime::new(StudyRuntimeConfig {
-        maximum_studies: NonZeroUsize::new(MAXIMUM_STUDIES).unwrap_or(NonZeroUsize::MIN),
+        study_capacity: NonZeroUsize::new(MAXIMUM_STUDIES).unwrap_or(NonZeroUsize::MIN),
         maximum_dependencies_per_study: NonZeroUsize::new(MAXIMUM_STUDY_DEPENDENCIES)
             .unwrap_or(NonZeroUsize::MIN),
         maximum_outputs_per_study: NonZeroUsize::new(MAXIMUM_STUDY_OUTPUTS)
@@ -403,6 +342,103 @@ pub(super) enum OrderBookBroadcastMode {
 struct DrainOutcome {
     drained: usize,
     yielded_early: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum InitialTradingSnapshot {
+    Pending,
+    Sent,
+}
+
+impl Coordinator<'_> {
+    fn begin_turn(&mut self) {
+        self.studies.begin_turn();
+        if self.trading_feed.attached()
+            && self.initial_trading_snapshot == InitialTradingSnapshot::Pending
+        {
+            self.initial_trading_snapshot = InitialTradingSnapshot::Sent;
+            self.publish_trading_feed_snapshot();
+        }
+        if let Some(releases) = &self.quote_releases {
+            let released = std::mem::take(
+                &mut *releases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for id in released {
+                if self.engine.release_data_lease(id) {
+                    self.reconcile_order_books();
+                    self.mark_alert_demand_changed();
+                    self.pending_activity = true;
+                }
+            }
+        }
+    }
+
+    fn process_activity(
+        &mut self,
+        active: bool,
+        due: TimerKey,
+        demand_flushers: &[(&'static str, super::DemandFlushPolicy)],
+    ) {
+        if active || due.contains(TimerKey::TRADE_TAPE) {
+            self.broadcast_dirty_trade_tapes();
+        }
+        if active || !self.dirty_series.is_empty() {
+            self.publish_lifecycle_live();
+            self.recover_overflowed_series_queues();
+        }
+        if active || due.contains(TimerKey::CONTROL_RETRY) {
+            self.control_retry = false;
+            if !active {
+                self.connect_due_providers();
+            }
+            flush_provider_demands(self, demand_flushers);
+            self.release_idle();
+        }
+        if due.contains(TimerKey::WATCHDOG | TimerKey::SESSION_TRANSITION) {
+            self.recover_stalled_live_series();
+        }
+        if due.contains(TimerKey::SESSION_TRANSITION) {
+            let keys = self
+                .engine
+                .instrument_subscriptions()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>();
+            for key in &keys {
+                self.publish_trading_session(key);
+            }
+        }
+        if due.contains(TimerKey::HISTORY_RETRY) {
+            self.retry_history();
+        }
+        if due.contains(TimerKey::CATALOG_DEADLINE) {
+            self.expire_catalog_commands();
+        }
+        if due.contains(TimerKey::STUDY_THROTTLE) {
+            self.flush_throttled_studies();
+        }
+        if active || due.contains(TimerKey::CONTROL_RETRY) {
+            self.resolve_trading_routes();
+        }
+        self.publish_failed_provider_controls();
+    }
+
+    fn dispatch_runtime_event(&mut self, event: ProviderRuntimeEvent) {
+        match event {
+            #[cfg(test)]
+            ProviderRuntimeEvent::Realtime(event) => self.handle_provider_event(event),
+            ProviderRuntimeEvent::BoundRealtime(event) => {
+                self.handle_bound_provider_event(event);
+            }
+            ProviderRuntimeEvent::DisplayDepth(provider, event) => {
+                self.handle_provider_display_depth(provider, event);
+            }
+            ProviderRuntimeEvent::Catalog(provider, event) => {
+                self.handle_provider_catalog(provider, event);
+            }
+        }
+    }
 }
 
 fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> DrainOutcome {
@@ -446,19 +482,7 @@ fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> DrainOutcome {
                 continue;
             }
             drained += 1;
-            match event {
-                #[cfg(test)]
-                ProviderRuntimeEvent::Realtime(event) => coordinator.handle_provider_event(event),
-                ProviderRuntimeEvent::BoundRealtime(event) => {
-                    coordinator.handle_bound_provider_event(event);
-                }
-                ProviderRuntimeEvent::DisplayDepth(provider, event) => {
-                    coordinator.handle_provider_display_depth(provider, event);
-                }
-                ProviderRuntimeEvent::Catalog(provider, event) => {
-                    coordinator.handle_provider_catalog(provider, event);
-                }
-            }
+            coordinator.dispatch_runtime_event(event);
             if let Some(wake) = coordinator.providers.wake
                 && started.elapsed() >= Duration::from_millis(4)
             {
@@ -575,12 +599,12 @@ pub(super) struct Coordinator<'a> {
     quote_releases: Option<Arc<Mutex<Vec<MarketDataLeaseId>>>>,
     pub(super) quotes: Arc<Mutex<super::quotes::QuoteBook>>,
     pub(super) trading_feed: Arc<super::trading_feed::TradingFeedOutbox>,
-    trading_feed_snapshot_sent: bool,
+    initial_trading_snapshot: InitialTradingSnapshot,
     trading_interest_revision: u64,
     /// Durable route identities received from trading, not contract terms.
     trading_routes: BTreeMap<(String, String), aeris_trading::market::MarketRoute>,
     /// One fenced catalog resolution per missing leased route (at most 256).
-    pending_trading_routes: BTreeMap<(String, String), (u64, Option<u64>, bool)>,
+    pending_trading_routes: BTreeMap<(String, String), trading_interest::PendingTradingRoute>,
     next_trading_route_command: u64,
     pub(super) control_retry: bool,
     pub(super) series_effects: super::lifecycle::EffectBuf,
@@ -746,36 +770,30 @@ impl Coordinator<'_> {
         }
     }
 
-    fn refresh_deadlines(&mut self) {
-        let now = self.clock.monotonic();
-        let wall_ms = self.clock.wall_nanos().map(|at| at.div_euclid(1_000_000));
-        let mut deadlines = BTreeMap::<Instant, TimerKey>::new();
-        if let Some(at) = self.history.next_retry_deadline() {
-            deadlines.entry(at).or_default().0 |= TimerKey::HISTORY_RETRY;
-        }
-        if let Some(at) = self.provider_registry.next_retry() {
-            deadlines.entry(at).or_default().0 |= TimerKey::CONTROL_RETRY;
-        }
-        if let Some(at) = self.command_fences.next_deadline() {
-            deadlines.entry(at).or_default().0 |= TimerKey::CATALOG_DEADLINE;
-        }
-        if let Some(at) = self.studies.next_throttle_flush_deadline() {
-            deadlines.entry(at).or_default().0 |= TimerKey::STUDY_THROTTLE;
-        }
+    fn session_deadline(
+        &self,
+        instrument: &str,
+        now: Instant,
+        wall_ms: Option<i64>,
+    ) -> Option<Instant> {
+        let at = wall_ms?;
+        let (transition, _) = self.calendar.next_transition(instrument, at)?;
+        let delay = u64::try_from(transition.checked_sub(at)?).ok()?;
+        Some(now + Duration::from_millis(delay))
+    }
+
+    fn schedule_series_deadlines(
+        &self,
+        deadlines: &mut BTreeMap<Instant, TimerKey>,
+        now: Instant,
+        wall_ms: Option<i64>,
+    ) {
         for (series, live) in self.series.iter() {
             if !live.connected || !live.history_ready() {
                 continue;
             }
-            if let Some(at_ms) = wall_ms
-                && let Some((transition, _)) =
-                    self.calendar.next_transition(&series.instrument_id, at_ms)
-                && let Some(delay_ms) = transition.checked_sub(at_ms)
-                && let Ok(delay_ms) = u64::try_from(delay_ms)
-            {
-                deadlines
-                    .entry(now + Duration::from_millis(delay_ms))
-                    .or_default()
-                    .0 |= TimerKey::SESSION_TRANSITION;
+            if let Some(at) = self.session_deadline(&series.instrument_id, now, wall_ms) {
+                deadlines.entry(at).or_default().0 |= TimerKey::SESSION_TRANSITION;
             }
             if self
                 .engine
@@ -809,19 +827,29 @@ impl Coordinator<'_> {
                 deadlines.entry(last + threshold).or_default().0 |= TimerKey::WATCHDOG;
             }
         }
+    }
+
+    fn refresh_deadlines(&mut self) {
+        let now = self.clock.monotonic();
+        let wall_ms = self.clock.wall_nanos().map(|at| at.div_euclid(1_000_000));
+        let mut deadlines = BTreeMap::<Instant, TimerKey>::new();
+        if let Some(at) = self.history.next_retry_deadline() {
+            deadlines.entry(at).or_default().0 |= TimerKey::HISTORY_RETRY;
+        }
+        if let Some(at) = self.provider_registry.next_retry() {
+            deadlines.entry(at).or_default().0 |= TimerKey::CONTROL_RETRY;
+        }
+        if let Some(at) = self.command_fences.next_deadline() {
+            deadlines.entry(at).or_default().0 |= TimerKey::CATALOG_DEADLINE;
+        }
+        if let Some(at) = self.studies.next_throttle_flush_deadline() {
+            deadlines.entry(at).or_default().0 |= TimerKey::STUDY_THROTTLE;
+        }
+        self.schedule_series_deadlines(&mut deadlines, now, wall_ms);
         if self.trading_feed.attached() {
             for (key, _) in self.engine.instrument_subscriptions() {
-                if let Some(at_ms) = wall_ms
-                    && let Some((transition, _)) = self
-                        .calendar
-                        .next_transition(key.instrument.as_str(), at_ms)
-                    && let Some(delay_ms) = transition.checked_sub(at_ms)
-                    && let Ok(delay_ms) = u64::try_from(delay_ms)
-                {
-                    deadlines
-                        .entry(now + Duration::from_millis(delay_ms))
-                        .or_default()
-                        .0 |= TimerKey::SESSION_TRANSITION;
+                if let Some(at) = self.session_deadline(key.instrument.as_str(), now, wall_ms) {
+                    deadlines.entry(at).or_default().0 |= TimerKey::SESSION_TRANSITION;
                 }
             }
         }
@@ -881,6 +909,57 @@ impl Coordinator<'_> {
         }
     }
 
+    fn install_cached_preview(
+        &mut self,
+        series: &BarSeriesKey,
+        provider_generation: ProviderGeneration,
+        snapshot: super::HistorySnapshot,
+    ) {
+        if !snapshot.bars.is_empty()
+            && self
+                .engine
+                .provider_status(&series.provider_id)
+                .and_then(|status| status.generation)
+                == Some(provider_generation)
+            && self.engine.has_subscription(series)
+            && self.engine.series_snapshot(series).is_none()
+            && let Ok(publications) = self.engine.install_history(
+                provider_generation,
+                series,
+                snapshot.price_scale,
+                snapshot.quantity_scale,
+                snapshot.bars,
+            )
+        {
+            diagnostic!(
+                "Aeris market cached preview installed for {} generation={}",
+                series.instrument_id,
+                provider_generation.0.get()
+            );
+            self.publish_installed_history(&publications);
+        }
+    }
+
+    fn install_historical_trades(
+        &mut self,
+        key: &(String, String),
+        entitlement_id: &str,
+        provider_generation: ProviderGeneration,
+        trades: &[super::MarketTrade],
+    ) {
+        if self
+            .engine
+            .provider_status(&key.0)
+            .and_then(|status| status.generation)
+            == Some(provider_generation)
+            && let Some(order_book) = self.order_books.get_mut(key)
+            && order_book.instrument.entitlement_id == entitlement_id
+            && order_book.prepend_historical_trades(trades)
+        {
+            self.broadcast_dirty_trade_tapes();
+        }
+    }
+
     pub(super) fn handle_command(&mut self, command: Command) {
         match command {
             Command::Request(command, state) => {
@@ -919,29 +998,7 @@ impl Coordinator<'_> {
                 provider_generation,
                 snapshot,
             } => {
-                if !snapshot.bars.is_empty()
-                    && self
-                        .engine
-                        .provider_status(&series.provider_id)
-                        .and_then(|status| status.generation)
-                        == Some(provider_generation)
-                    && self.engine.has_subscription(&series)
-                    && self.engine.series_snapshot(&series).is_none()
-                    && let Ok(publications) = self.engine.install_history(
-                        provider_generation,
-                        &series,
-                        snapshot.price_scale,
-                        snapshot.quantity_scale,
-                        snapshot.bars,
-                    )
-                {
-                    diagnostic!(
-                        "Aeris market cached preview installed for {} generation={}",
-                        series.instrument_id,
-                        provider_generation.0.get()
-                    );
-                    self.publish_installed_history(&publications);
-                }
+                self.install_cached_preview(&series, provider_generation, snapshot);
             }
             Command::HistoricalTradesCompleted {
                 provider_id,
@@ -950,19 +1007,12 @@ impl Coordinator<'_> {
                 provider_generation,
                 trades,
             } => {
-                if self
-                    .engine
-                    .provider_status(&provider_id)
-                    .and_then(|status| status.generation)
-                    == Some(provider_generation)
-                    && let Some(order_book) = self
-                        .order_books
-                        .get_mut(&(provider_id.clone(), instrument_id.clone()))
-                    && order_book.instrument.entitlement_id == entitlement_id
-                    && order_book.prepend_historical_trades(&trades)
-                {
-                    self.broadcast_dirty_trade_tapes();
-                }
+                self.install_historical_trades(
+                    &(provider_id, instrument_id),
+                    &entitlement_id,
+                    provider_generation,
+                    &trades,
+                );
             }
             Command::SelectAndDemand(client_id, request, reply) => {
                 let _ = reply.send(self.begin_selection(client_id, request));
@@ -1032,50 +1082,42 @@ impl Coordinator<'_> {
         }
     }
 
-    pub(super) fn handle_consumer_command(&mut self, command: Command) {
+    fn handle_viewport(
+        &mut self,
+        client_id: ClientId,
+        consumer_id: ConsumerId,
+        generation: GenerationId,
+        viewport: super::Viewport,
+        reply: &Reply<()>,
+    ) {
+        let result = authorize_consumer(&self.engine, client_id, consumer_id).and_then(|()| {
+            match self.engine.set_viewport(consumer_id, generation, viewport) {
+                Ok(()) => self.request_viewport_history(consumer_id, generation, viewport),
+                Err(EngineError::StaleConsumerGeneration { .. }) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            }
+        });
+        let _ = reply.send(result);
+    }
+
+    fn handle_price_alerts(
+        &mut self,
+        client_id: ClientId,
+        consumer_id: ConsumerId,
+        alerts: Vec<crate::MarketPriceAlert>,
+        reply: &Reply<()>,
+    ) {
+        let result = authorize_consumer(&self.engine, client_id, consumer_id)
+            .and_then(|()| self.replace_price_alerts(consumer_id, alerts));
+        if result.is_ok() {
+            self.mark_alert_demand_changed();
+            self.release_idle();
+        }
+        let _ = reply.send(result);
+    }
+
+    fn handle_catalog_command(&mut self, command: Command) {
         match command {
-            Command::Register(identity, reply) => {
-                let _ = reply.send(self.handle_register(identity));
-            }
-            Command::Remove(client_id, consumer_id, reply) => {
-                let _ = reply.send(self.handle_remove(client_id, consumer_id));
-            }
-            Command::Viewport(client_id, consumer_id, generation, viewport, reply) => {
-                let result =
-                    authorize_consumer(&self.engine, client_id, consumer_id).and_then(|()| {
-                        match self.engine.set_viewport(consumer_id, generation, viewport) {
-                            Ok(()) => {
-                                self.request_viewport_history(consumer_id, generation, viewport)
-                            }
-                            Err(EngineError::StaleConsumerGeneration { .. }) => Ok(()),
-                            Err(error) => Err(error.to_string()),
-                        }
-                    });
-                let _ = reply.send(result);
-            }
-            Command::ResourceClass(client_id, consumer_id, resource_class, reply) => {
-                self.handle_resource_class(client_id, consumer_id, resource_class, &reply);
-            }
-            Command::Streams(client_id, consumer_id, generation, streams, reply) => {
-                self.handle_streams(client_id, consumer_id, generation, streams, &reply);
-            }
-            Command::Demand(client_id, consumer_id, generation, series, streams, reply) => {
-                self.handle_demand(
-                    client_id,
-                    &series,
-                    streams,
-                    DemandWaiter {
-                        consumer_id,
-                        generation,
-                        started_at: Instant::now(),
-                    },
-                    &reply,
-                );
-            }
-            Command::RegisterStudy(..)
-            | Command::ReinitializeStudy(..)
-            | Command::RemoveStudy(..)
-            | Command::SetStudyChartContext(..) => self.handle_study_command(command),
             Command::SearchProviderInstruments(client_id, search, reply) => {
                 self.handle_provider_search(client_id, search, &reply);
             }
@@ -1091,14 +1133,46 @@ impl Coordinator<'_> {
             Command::InstallProviderInstrument(instrument, reply) => {
                 let _ = reply.send(self.install_provider_instrument(&instrument));
             }
+            _ => unreachable!("only catalog commands reach catalog dispatch"),
+        }
+    }
+
+    pub(super) fn handle_consumer_command(&mut self, command: Command) {
+        match command {
+            Command::Register(identity, reply) => {
+                let _ = reply.send(self.handle_register(identity));
+            }
+            Command::Remove(client_id, consumer_id, reply) => {
+                let _ = reply.send(self.handle_remove(client_id, consumer_id));
+            }
+            Command::Viewport(client_id, consumer_id, generation, viewport, reply) => {
+                self.handle_viewport(client_id, consumer_id, generation, viewport, &reply);
+            }
+            Command::ResourceClass(client_id, consumer_id, resource_class, reply) => {
+                self.handle_resource_class(client_id, consumer_id, resource_class, &reply);
+            }
+            Command::Streams(client_id, consumer_id, generation, streams, reply) => {
+                self.handle_streams(client_id, consumer_id, generation, streams, &reply);
+            }
+            Command::Demand(client_id, consumer_id, generation, series, streams, reply) => {
+                let waiter = DemandWaiter {
+                    consumer_id,
+                    generation,
+                    started_at: Instant::now(),
+                };
+                self.handle_demand(client_id, &series, streams, waiter, &reply);
+            }
+            Command::RegisterStudy(..)
+            | Command::ReinitializeStudy(..)
+            | Command::RemoveStudy(..)
+            | Command::SetStudyChartContext(..) => self.handle_study_command(command),
+            Command::SearchProviderInstruments(..)
+            | Command::SelectProviderInstrument(..)
+            | Command::ScreenProviderMarkets(..)
+            | Command::ScanProviderMarkets(..)
+            | Command::InstallProviderInstrument(..) => self.handle_catalog_command(command),
             Command::ReplacePriceAlerts(client_id, consumer_id, alerts, reply) => {
-                let result = authorize_consumer(&self.engine, client_id, consumer_id)
-                    .and_then(|()| self.replace_price_alerts(consumer_id, alerts));
-                if result.is_ok() {
-                    self.mark_alert_demand_changed();
-                    self.release_idle();
-                }
-                let _ = reply.send(result);
+                self.handle_price_alerts(client_id, consumer_id, alerts, &reply);
             }
             Command::AcquireQuote(key, reply) => {
                 self.acquire_quote(&key, &reply);
@@ -1186,6 +1260,16 @@ mod tests {
         ClientId(nonzero(value))
     }
 
+    fn coordinator_with_consumer() -> (Coordinator<'static>, ConsumerId) {
+        let mut coordinator = coordinator();
+        let consumer = consumer(1);
+        register(&mut coordinator, consumer);
+        coordinator
+            .events
+            .insert(consumer, ConsumerEvents::default());
+        (coordinator, consumer)
+    }
+
     fn consumer(value: u64) -> ConsumerId {
         ConsumerId(nonzero(value))
     }
@@ -1248,40 +1332,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn trading_feed_quote_lease_without_chart_drives_provider_and_book_demand() {
-        let mut coordinator = coordinator();
-        coordinator.trading_feed.attach();
-        let instrument = hyperliquid_instrument();
-        coordinator.catalog.insert(
-            (
-                instrument.provider.clone(),
-                instrument.instrument_id.clone(),
-            ),
-            instrument.clone(),
-        );
-        let key = super::super::InstrumentStreamKey {
-            provider: instrument.provider.clone(),
-            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id.clone())
-                .expect("valid instrument id"),
-            entitlement: Some(instrument.entitlement_id.clone()),
-        };
-        let lease = coordinator
-            .engine
-            .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
-            .expect("quotes-only lease");
-        assert_eq!(coordinator.engine.subscriptions().len(), 0);
-        let demand = coordinator.provider_demand(&instrument.provider);
-        assert_eq!(demand.instruments.len(), 1);
-        assert!(demand.instruments[0].streams.contains(MarketStream::Quotes));
-        let wire = super::super::providers::hyperliquid::hyperliquid_wire(&demand);
-        assert_eq!(wire.quotes.len(), 1);
-        assert_eq!(wire.candles.len(), 0);
-        coordinator.reconcile_order_books();
-        assert!(coordinator.order_books.contains_key(&(
-            instrument.provider.clone(),
-            instrument.instrument_id.clone()
-        )));
+    fn publish_and_check_leased_quote(
+        coordinator: &mut Coordinator<'_>,
+        instrument: &InstallProviderInstrument,
+        key: &super::super::InstrumentStreamKey,
+    ) {
         let generation = ProviderGeneration(nonzero(2));
         coordinator
             .engine
@@ -1318,8 +1373,8 @@ mod tests {
         let state = coordinator
             .quotes
             .lock()
-            .unwrap()
-            .latest(&key)
+            .expect("unpoisoned test lock")
+            .latest(key)
             .expect("leased quote reaches the read projection");
         assert_eq!(state.quote.bid.units(), 100);
         assert_eq!(state.quote.ask.units(), 101);
@@ -1334,11 +1389,55 @@ mod tests {
             ),
             "leased quote reaches trading after any pending control events"
         );
+    }
+
+    #[test]
+    fn trading_feed_quote_lease_without_chart_drives_provider_and_book_demand() {
+        let mut coordinator = coordinator();
+        coordinator.trading_feed.attach();
+        let instrument = hyperliquid_instrument();
+        coordinator.catalog.insert(
+            (
+                instrument.provider.clone(),
+                instrument.instrument_id.clone(),
+            ),
+            instrument.clone(),
+        );
+        let key = super::super::InstrumentStreamKey {
+            provider: instrument.provider.clone(),
+            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id.clone())
+                .expect("valid instrument id"),
+            entitlement: Some(instrument.entitlement_id.clone()),
+        };
+        let lease = coordinator
+            .engine
+            .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
+            .expect("quotes-only lease");
+        assert_eq!(coordinator.engine.subscriptions().len(), 0);
+        let demand = coordinator.provider_demand(&instrument.provider);
+        assert_eq!(demand.instruments.len(), 1);
+        assert!(demand.instruments[0].streams.contains(MarketStream::Quotes));
+        let wire = super::super::providers::hyperliquid::hyperliquid_wire(&demand);
+        assert_eq!(wire.quotes.len(), 1);
+        assert_eq!(wire.candles.len(), 0);
+        coordinator.reconcile_order_books();
+        assert!(coordinator.order_books.contains_key(&(
+            instrument.provider.clone(),
+            instrument.instrument_id.clone()
+        )));
+        publish_and_check_leased_quote(&mut coordinator, &instrument, &key);
         assert_snapshot_quote_uses_current_provider_generation(&mut coordinator, &instrument);
         assert!(coordinator.engine.release_data_lease(lease));
         coordinator.reconcile_order_books();
         assert!(coordinator.order_books.is_empty());
-        assert!(coordinator.quotes.lock().unwrap().latest(&key).is_none());
+        assert!(
+            coordinator
+                .quotes
+                .lock()
+                .expect("unpoisoned test lock")
+                .latest(&key)
+                .is_none()
+        );
         assert_eq!(
             coordinator
                 .provider_demand(&instrument.provider)
@@ -1385,13 +1484,14 @@ mod tests {
         let instrument = hyperliquid_instrument();
         let key = super::super::InstrumentStreamKey {
             provider: instrument.provider.clone(),
-            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id).unwrap(),
+            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id)
+                .expect("valid instrument id"),
             entitlement: Some(instrument.entitlement_id),
         };
         let lease = coordinator
             .engine
             .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
-            .unwrap();
+            .expect("acquire instrument lease");
         coordinator.publish_provider_feed(
             &key.provider,
             2,
@@ -1434,13 +1534,14 @@ mod tests {
         );
         let key = super::super::InstrumentStreamKey {
             provider: instrument.provider.clone(),
-            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id).unwrap(),
+            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id)
+                .expect("valid instrument id"),
             entitlement: Some(instrument.entitlement_id.clone()),
         };
         let _lease = coordinator
             .engine
             .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
-            .unwrap();
+            .expect("acquire instrument lease");
         for generation in [2, 3] {
             coordinator
                 .engine
@@ -1448,7 +1549,7 @@ mod tests {
                     &instrument.provider,
                     ProviderGeneration(nonzero(generation)),
                 )
-                .unwrap();
+                .expect("begin provider session");
             coordinator.republish_trading_sessions(&instrument.provider);
             match coordinator.trading_feed.receive(Duration::ZERO) {
                 Some(aeris_trading::market::MarketFeedEvent::Session(session)) => {
@@ -1479,14 +1580,14 @@ mod tests {
         let (lease, _) = coordinator
             .engine
             .acquire_data_lease(&series, StreamRequirements::BARS.with(MarketStream::Quotes))
-            .unwrap();
+            .expect("acquire data lease");
         assert_eq!(coordinator.engine.instrument_subscriptions().count(), 0);
         coordinator.reconcile_order_books();
         let generation = ProviderGeneration(nonzero(2));
         coordinator
             .engine
             .begin_provider_session(&instrument.provider, generation)
-            .unwrap();
+            .expect("begin provider session");
         coordinator.provider_quote(
             &instrument.provider,
             2,
@@ -1534,12 +1635,12 @@ mod tests {
     fn trading_feed_catalog_terms_and_lease_session_transition() {
         use aeris_trading::market::MarketFeedEvent;
         let at = chrono::DateTime::parse_from_rfc3339("2026-10-18T23:59:59Z")
-            .unwrap()
+            .expect("chrono::DateTime::parse_from_rfc3339 should succeed")
             .timestamp_nanos_opt()
-            .unwrap();
+            .expect("timestamp nanos opt");
         let clock = Arc::new(super::super::clock::ScriptedClock::new(at));
         let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
+        coordinator.clock = Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock);
         coordinator.trading_feed.attach();
         let mut instrument = instrument();
         instrument.contract_metadata = Some(Box::new(aeris_contracts::ProviderContractMetadata {
@@ -1556,23 +1657,24 @@ mod tests {
         }));
         coordinator
             .install_provider_instrument(&instrument)
-            .unwrap();
+            .expect("install provider instrument");
         assert!(matches!(
             coordinator.trading_feed.receive(Duration::ZERO),
             Some(MarketFeedEvent::Terms(terms))
                 if terms.price_grid == aeris_instruments::PriceGrid::Fixed(
-                    aeris_instruments::InstrumentDecimal::try_new(25, 2).unwrap()
+                    aeris_instruments::InstrumentDecimal::try_new(25, 2).expect("valid instrument decimal")
                 )
         ));
         let key = super::super::InstrumentStreamKey {
             provider: instrument.provider,
-            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id).unwrap(),
+            instrument: aeris_instruments::InstrumentId::try_new(instrument.instrument_id)
+                .expect("valid instrument id"),
             entitlement: Some(instrument.entitlement_id),
         };
         coordinator
             .engine
             .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
-            .unwrap();
+            .expect("acquire instrument lease");
         coordinator.publish_trading_session(&key);
         assert!(matches!(
             coordinator.trading_feed.receive(Duration::ZERO),
@@ -1603,31 +1705,31 @@ mod tests {
         coordinator
             .engine
             .begin_provider_session(&instrument.provider, generation)
-            .unwrap();
+            .expect("begin provider session");
         coordinator
             .engine
             .set_provider_health(&instrument.provider, generation, ProviderHealth::Online)
-            .unwrap();
+            .expect("set provider health");
         coordinator.trading_feed.attach();
         let route = aeris_trading::market::MarketRoute {
             provider_id: instrument.provider.clone(),
             instrument_id: aeris_instruments::InstrumentId::try_new(
                 instrument.instrument_id.clone(),
             )
-            .unwrap(),
+            .expect("valid instrument id"),
             provider_symbol: instrument.provider_symbol.clone(),
             display_symbol: instrument.display_symbol.clone(),
             venue_id: instrument.venue_id.clone(),
             entitlement_id: Some(instrument.entitlement_id.clone()),
-            price_scale: u8::try_from(instrument.price_scale).unwrap(),
-            quantity_scale: u8::try_from(instrument.quantity_scale).unwrap(),
+            price_scale: u8::try_from(instrument.price_scale).expect("fixture fits u8"),
+            quantity_scale: u8::try_from(instrument.quantity_scale).expect("fixture fits u8"),
         };
         coordinator
             .install_trading_interest(&aeris_trading::market::QuoteInterest {
                 revision: 1,
                 routes: vec![route.clone()],
             })
-            .unwrap();
+            .expect("install trading interest");
         assert_eq!(coordinator.engine.subscriptions().len(), 0);
         assert_eq!(coordinator.engine.instrument_subscriptions().count(), 1);
         let mut live = false;
@@ -1659,26 +1761,26 @@ mod tests {
             instrument_id: aeris_instruments::InstrumentId::try_new(
                 instrument.instrument_id.clone(),
             )
-            .unwrap(),
+            .expect("valid instrument id"),
             provider_symbol: instrument.provider_symbol.clone(),
             display_symbol: instrument.display_symbol.clone(),
             venue_id: instrument.venue_id.clone(),
             entitlement_id: Some(instrument.entitlement_id.clone()),
-            price_scale: u8::try_from(instrument.price_scale).unwrap(),
-            quantity_scale: u8::try_from(instrument.quantity_scale).unwrap(),
+            price_scale: u8::try_from(instrument.price_scale).expect("fixture fits u8"),
+            quantity_scale: u8::try_from(instrument.quantity_scale).expect("fixture fits u8"),
         };
         coordinator
             .install_trading_interest(&aeris_trading::market::QuoteInterest {
                 revision: 1,
                 routes: vec![route],
             })
-            .unwrap();
+            .expect("install trading interest");
         // The flush that ran while the route was unresolved found empty wire
         // demand and cleared the session's dirty flag.
         coordinator.session_mut("hyperliquid").demand_dirty = false;
         coordinator
             .install_provider_instrument(&instrument)
-            .unwrap();
+            .expect("install provider instrument");
         assert!(
             coordinator.session("hyperliquid").demand_dirty,
             "a catalog install that unblocks a leased route must re-arm the demand flush"
@@ -1701,19 +1803,21 @@ mod tests {
             instrument_id: aeris_instruments::InstrumentId::try_new(
                 instrument.instrument_id.clone(),
             )
-            .unwrap(),
+            .expect("valid instrument id"),
             provider_symbol: instrument.provider_symbol.clone(),
             display_symbol: instrument.display_symbol.clone(),
             venue_id: instrument.venue_id.clone(),
             entitlement_id: Some(instrument.entitlement_id.clone()),
-            price_scale: u8::try_from(instrument.price_scale).unwrap(),
-            quantity_scale: u8::try_from(instrument.quantity_scale).unwrap(),
+            price_scale: u8::try_from(instrument.price_scale).expect("fixture fits u8"),
+            quantity_scale: u8::try_from(instrument.quantity_scale).expect("fixture fits u8"),
         };
         let interest = aeris_trading::market::QuoteInterest {
             revision: 1,
             routes: vec![route],
         };
-        coordinator.install_trading_interest(&interest).unwrap();
+        coordinator
+            .install_trading_interest(&interest)
+            .expect("install trading interest");
         assert_eq!(coordinator.engine.instrument_subscriptions().count(), 1);
         assert_eq!(
             coordinator
@@ -1729,7 +1833,7 @@ mod tests {
                 revision: 2,
                 routes: vec![],
             })
-            .unwrap();
+            .expect("install trading interest");
         assert_eq!(coordinator.engine.instrument_subscriptions().count(), 0);
         assert_eq!(
             coordinator
@@ -1751,7 +1855,7 @@ mod tests {
             _: &str,
             command: super::super::ProviderCatalogCommand,
         ) -> Result<(), String> {
-            self.0.lock().unwrap().push(command);
+            self.0.lock().expect("unpoisoned test lock").push(command);
             Ok(())
         }
     }
@@ -1778,33 +1882,30 @@ mod tests {
         (coordinator, channel)
     }
 
-    #[test]
-    fn restored_trading_route_resolves_verified_catalog_without_a_chart() {
-        let (mut coordinator, channel) = coordinator_with_trading_catalog();
-        let mut instrument = hyperliquid_instrument();
-        instrument.contract_metadata = Some(Box::new(aeris_contracts::ProviderContractMetadata {
-            currency: Some("USD".into()),
-            point_value: Some(1),
-            point_value_scale: Some(0),
-            ..Default::default()
-        }));
-        let route = super::super::instrument_terms_from_install(&instrument)
-            .unwrap()
-            .route;
+    fn verify_trading_route_search(
+        coordinator: &mut Coordinator<'_>,
+        channel: &RecordingCatalog,
+        instrument: &InstallProviderInstrument,
+        route: &aeris_trading::market::MarketRoute,
+    ) {
         coordinator
             .install_trading_interest(&aeris_trading::market::QuoteInterest {
                 revision: 1,
                 routes: vec![route.clone()],
             })
-            .unwrap();
+            .expect("install trading interest");
         assert_eq!(coordinator.engine.subscriptions().len(), 0);
         assert!(
             coordinator
                 .provider_demand(&instrument.provider)
                 .missing_catalog
         );
-        let super::super::ProviderCatalogCommand::Search(search) =
-            channel.0.lock().unwrap().pop().unwrap()
+        let super::super::ProviderCatalogCommand::Search(search) = channel
+            .0
+            .lock()
+            .expect("unpoisoned test lock")
+            .pop()
+            .expect("pop should be present")
         else {
             panic!("restoring interest must first search the provider catalog");
         };
@@ -1838,14 +1939,37 @@ mod tests {
                 },
             ),
         );
-        let super::super::ProviderCatalogCommand::Select(selection) =
-            channel.0.lock().unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn restored_trading_route_resolves_verified_catalog_without_a_chart() {
+        let (mut coordinator, channel) = coordinator_with_trading_catalog();
+        let mut instrument = hyperliquid_instrument();
+        instrument.contract_metadata = Some(Box::new(aeris_contracts::ProviderContractMetadata {
+            currency: Some("USD".into()),
+            point_value: Some(1),
+            point_value_scale: Some(0),
+            ..Default::default()
+        }));
+        let route = super::super::instrument_terms_from_install(&instrument)
+            .expect("super::super::instrument_terms_from_install should succeed")
+            .route;
+        verify_trading_route_search(&mut coordinator, channel, &instrument, &route);
+        let super::super::ProviderCatalogCommand::Select(selection) = channel
+            .0
+            .lock()
+            .expect("unpoisoned test lock")
+            .pop()
+            .expect("pop should be present")
         else {
             panic!("a verified route must then be selected");
         };
         assert_eq!(
             selection.entitlement_id,
-            route.entitlement_id.clone().unwrap()
+            route
+                .entitlement_id
+                .clone()
+                .expect("clone should be present")
         );
         coordinator.handle_provider_catalog(
             &instrument.provider,
@@ -1896,7 +2020,7 @@ mod tests {
             ..Default::default()
         }));
         let es_route = super::super::instrument_terms_from_install(&es)
-            .unwrap()
+            .expect("super::super::instrument_terms_from_install should succeed")
             .route;
         // Cold start installs trading quote interest for ES before ES is in catalog.
         coordinator
@@ -1904,7 +2028,7 @@ mod tests {
                 revision: 1,
                 routes: vec![es_route],
             })
-            .unwrap();
+            .expect("install trading interest");
         let demand = coordinator.provider_demand(&es.provider);
         assert!(demand.missing_catalog);
         assert!(
@@ -2059,78 +2183,31 @@ mod tests {
     }
 
     fn coordinator() -> Coordinator<'static> {
-        Coordinator {
-            engine: super::super::configured_engine().expect("configured engine"),
-            studies: StudyRuntime::new(StudyRuntimeConfig {
-                maximum_studies: NonZeroUsize::new(MAXIMUM_STUDIES).expect("study bound"),
-                maximum_dependencies_per_study: NonZeroUsize::new(MAXIMUM_STUDY_DEPENDENCIES)
-                    .expect("dependency bound"),
-                maximum_outputs_per_study: NonZeroUsize::new(MAXIMUM_STUDY_OUTPUTS)
-                    .expect("output bound"),
-                maximum_points_per_output: NonZeroUsize::new(MAXIMUM_STUDY_POINTS_PER_OUTPUT)
-                    .expect("output point bound"),
-                maximum_total_output_points: NonZeroUsize::new(MAXIMUM_STUDY_TOTAL_OUTPUT_POINTS)
-                    .expect("total output point bound"),
-                maximum_state_bytes_per_study: NonZeroUsize::new(
-                    MAXIMUM_STUDY_STATE_BYTES_PER_INSTANCE,
-                )
-                .expect("study state bound"),
-                maximum_total_state_bytes: NonZeroUsize::new(MAXIMUM_STUDY_TOTAL_STATE_BYTES)
-                    .expect("total study state bound"),
-            }),
-            providers: ProviderDispatch {
+        for limit in [
+            MAXIMUM_STUDIES,
+            MAXIMUM_STUDY_DEPENDENCIES,
+            MAXIMUM_STUDY_OUTPUTS,
+            MAXIMUM_STUDY_POINTS_PER_OUTPUT,
+            MAXIMUM_STUDY_TOTAL_OUTPUT_POINTS,
+            MAXIMUM_STUDY_STATE_BYTES_PER_INSTANCE,
+            MAXIMUM_STUDY_TOTAL_STATE_BYTES,
+        ] {
+            assert_ne!(limit, 0);
+        }
+        let mut coordinator = Coordinator::new(
+            super::super::configured_engine().expect("configured engine"),
+            ProviderDispatch {
                 wake: None,
                 records: BTreeMap::new(),
                 lanes: Vec::new(),
             },
-            clock: Arc::new(super::super::clock::SystemClock),
-            calendar: super::super::calendar::MarketCalendarService::default(),
-            provider_epochs: ProviderEpochRegistry::default(),
-            provider_registry: {
-                let mut registry = super::super::provider_session::ProviderRegistry::new();
-                for descriptor in super::super::BUILT_IN_PROVIDER_DESCRIPTORS {
-                    registry.register_control(descriptor.id);
-                }
-                registry
-            },
-            attached: BTreeSet::new(),
-            consumer_clients: BTreeMap::new(),
-            consumer_epochs: BTreeMap::new(),
-            consumer_epoch_sequence: EpochSequence::default(),
-            pending: BTreeMap::new(),
-            history: super::super::history::tracker::HistoryTracker::default(),
-            events: BTreeMap::new(),
-            outbox: Arc::new(super::super::outbox::ConsumerOutbox::default()),
-            series: super::super::lifecycle::SeriesLifecycles::default(),
-            dirty_series: BTreeSet::new(),
-            deadlines: BTreeMap::new(),
-            pending_activity: true,
-            quote_releases: None,
-            quotes: Arc::new(Mutex::new(super::super::quotes::QuoteBook::default())),
-            trading_feed: Arc::new(super::super::trading_feed::TradingFeedOutbox::default()),
-            trading_feed_snapshot_sent: false,
-            trading_interest_revision: 0,
-            trading_routes: BTreeMap::new(),
-            pending_trading_routes: BTreeMap::new(),
-            next_trading_route_command: 0,
-            control_retry: false,
-            series_effects: super::super::lifecycle::EffectBuf::default(),
-            order_books: BTreeMap::new(),
-            dirty_order_books: BTreeSet::new(),
-            order_book_broadcast_mode: OrderBookBroadcastMode::Immediate,
-            display_depth: BTreeMap::new(),
-            display_generations: BTreeMap::new(),
-            price_alerts: PriceAlertRegistry::default(),
-            catalog: BTreeMap::new(),
-            provisional_default: None,
-            catalog_sessions: BTreeMap::new(),
-            command_fences: super::super::CommandFences::default(),
-            pending_selections: BTreeMap::new(),
-            selection_epochs: BTreeMap::new(),
-            liquidation_breakdowns: BTreeMap::new(),
-            open_interest_cache: Arc::new(Mutex::new(super::super::OpenInterestCache::default())),
-            recording: super::super::recording::RecordingTap::detached(),
+        );
+        for descriptor in super::super::BUILT_IN_PROVIDER_DESCRIPTORS {
+            coordinator
+                .provider_registry
+                .register_control(descriptor.id);
         }
+        coordinator
     }
 
     fn register(coordinator: &mut Coordinator<'_>, consumer_id: ConsumerId) {
@@ -2271,7 +2348,7 @@ mod tests {
         use super::super::clock::Clock;
         let clock = Arc::new(super::super::clock::ScriptedClock::new(1_000_000_000));
         let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
+        coordinator.clock = Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock);
         let selected = series();
         let generation = ProviderGeneration(nonzero(1));
         let epoch = history_epoch(&mut coordinator, &selected.provider_id, generation);
@@ -2315,7 +2392,7 @@ mod tests {
         use super::super::clock::Clock;
         let clock = Arc::new(super::super::clock::ScriptedClock::new(1_000_000_000));
         let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
+        coordinator.clock = Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock);
         let selected = series();
         let generation = ProviderGeneration(nonzero(1));
         let epoch = history_epoch(&mut coordinator, &selected.provider_id, generation);
@@ -2327,7 +2404,7 @@ mod tests {
                 epoch,
                 super::super::history::tracker::LaneKind::Current,
             )
-            .unwrap()
+            .expect("pending")
             .0;
         assert!(deadline > clock.monotonic());
         clock.advance(Duration::from_millis(250));
@@ -2339,7 +2416,7 @@ mod tests {
                     epoch,
                     super::super::history::tracker::LaneKind::Current
                 )
-                .unwrap()
+                .expect("pending")
                 .0,
             deadline
         );
@@ -2410,7 +2487,7 @@ mod tests {
         use super::super::clock::Clock;
         let clock = Arc::new(super::super::clock::ScriptedClock::new(51));
         let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
+        coordinator.clock = Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock);
         let (controls, receiver) = std::sync::mpsc::sync_channel(1);
         let (session, _display, _history) = hyperliquid_worker_session(controls);
         coordinator.provider_registry.register(
@@ -2422,14 +2499,17 @@ mod tests {
         let first = coordinator
             .provider_registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("coordinator should be present");
         coordinator.begin_reserved_provider_epoch("hyperliquid", first);
         coordinator
             .provider_registry
             .disconnected("hyperliquid", first, clock.monotonic());
         drop(receiver);
-        let due = coordinator.provider_registry.next_retry().unwrap();
+        let due = coordinator
+            .provider_registry
+            .next_retry()
+            .expect("next_retry should be present");
         clock.advance(due.duration_since(clock.monotonic()));
         coordinator.connect_due_providers();
         coordinator.publish_failed_provider_controls();
@@ -2544,7 +2624,7 @@ mod tests {
             &self,
             request: super::super::HistoryRequest,
         ) -> Result<bool, super::super::provider_session::ProviderSessionError> {
-            let mut accepted = self.0.lock().unwrap();
+            let mut accepted = self.0.lock().expect("unpoisoned test lock");
             if accepted.len() == 3 {
                 // A full provider-owned queue is temporary. The next retry can enter.
                 accepted.push(request);
@@ -2561,45 +2641,12 @@ mod tests {
         fn shutdown(&self) {}
     }
 
-    #[test]
-    fn restored_multi_pane_layout_loads_every_pane_after_history_capacity_retry() {
-        use super::super::clock::ScriptedClock;
-        use super::super::history::tracker::LaneKind;
-        use super::super::reconnect::ReconnectPolicy;
-        let clock = Arc::new(ScriptedClock::new(1_800_000_000_000_000_000));
-        let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
-        let accepted = Arc::new(Mutex::new(Vec::new()));
-        coordinator.provider_registry.register(
-            "hyperliquid",
-            Box::new(SaturatedHistory(accepted.clone())),
-            ReconnectPolicy::hyperliquid(),
-            clock.as_ref(),
-        );
-        assert!(coordinator.ensure_provider_connection("hyperliquid"));
-        let provider_generation = coordinator
-            .engine
-            .provider_status("hyperliquid")
-            .unwrap()
-            .generation
-            .unwrap();
-        let keys = restore_saved_panes(&mut coordinator);
-        assert_eq!(keys.len(), 5);
-        assert_eq!(keys[0].instrument_id, keys[3].instrument_id);
-        assert_ne!(keys[0].period, keys[3].period);
-        let epoch = history_epoch(&mut coordinator, "hyperliquid", provider_generation);
-        assert!(
-            coordinator
-                .history
-                .pending(&keys[3], epoch, LaneKind::Current)
-                .is_some(),
-            "the fourth pane retains one bounded history retry"
-        );
-        assert_eq!(accepted.lock().unwrap().len(), 5);
-        clock.advance(super::super::HISTORY_RETRY_DELAY);
-        coordinator.retry_history();
-        let requests = std::mem::take(&mut *accepted.lock().unwrap());
-        assert_eq!(requests.len(), 6);
+    fn complete_saved_pane_history(
+        coordinator: &mut Coordinator<'_>,
+        provider_generation: ProviderGeneration,
+        requests: Vec<super::super::HistoryRequest>,
+        epoch: Epoch<crate::engine::fence::ProviderTag>,
+    ) {
         let requests = requests
             .into_iter()
             .filter(|request| {
@@ -2611,7 +2658,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(requests.len(), 5);
         for request in requests {
-            let period = request.series.period.duration_nanos().unwrap();
+            let period = request
+                .series
+                .period
+                .duration_nanos()
+                .expect("duration_nanos should be present");
             let mut bars = minute_bars(0, 2);
             for (index, bar) in bars.iter_mut().enumerate() {
                 bar.exchange_timestamp_unix_nanos =
@@ -2632,32 +2683,132 @@ mod tests {
                 }),
             );
         }
+    }
+
+    fn assert_saved_panes_live(coordinator: &Coordinator<'_>, keys: &[BarSeriesKey]) {
+        for (index, key) in keys.iter().enumerate() {
+            let owner = consumer(index as u64 + 1);
+            assert_eq!(
+                coordinator
+                    .engine
+                    .series_snapshot(key)
+                    .expect("series_snapshot should be present")
+                    .bars
+                    .len(),
+                2,
+                "saved pane {index} must receive its covering chart"
+            );
+            assert!(
+                matches!(coordinator.events.get(&owner).expect("expected entry").series_state.as_ref(),
+                Some(MarketRuntimeEvent::SeriesState(state))
+                    if state.state == SeriesLoadState::Live),
+                "saved pane {index} must become ready without a terminal unavailable notice: {:?}",
+                coordinator
+                    .events
+                    .get(&owner)
+                    .expect("expected entry")
+                    .series_state
+            );
+        }
+    }
+
+    #[test]
+    fn restored_multi_pane_layout_loads_every_pane_after_history_capacity_retry() {
+        use super::super::clock::ScriptedClock;
+        use super::super::history::tracker::LaneKind;
+        use super::super::reconnect::ReconnectPolicy;
+        let clock = Arc::new(ScriptedClock::new(1_800_000_000_000_000_000));
+        let mut coordinator = coordinator();
+        coordinator.clock = Arc::<ScriptedClock>::clone(&clock);
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        coordinator.provider_registry.register(
+            "hyperliquid",
+            Box::new(SaturatedHistory(Arc::clone(&accepted))),
+            ReconnectPolicy::hyperliquid(),
+            clock.as_ref(),
+        );
+        assert!(coordinator.ensure_provider_connection("hyperliquid"));
+        let provider_generation = coordinator
+            .engine
+            .provider_status("hyperliquid")
+            .expect("provider status")
+            .generation
+            .expect("coordinator should be present");
+        let keys = restore_saved_panes(&mut coordinator);
+        assert_eq!(keys.len(), 5);
+        assert_eq!(keys[0].instrument_id, keys[3].instrument_id);
+        assert_ne!(keys[0].period, keys[3].period);
+        let epoch = history_epoch(&mut coordinator, "hyperliquid", provider_generation);
+        assert!(
+            coordinator
+                .history
+                .pending(&keys[3], epoch, LaneKind::Current)
+                .is_some(),
+            "the fourth pane retains one bounded history retry"
+        );
+        assert_eq!(accepted.lock().expect("unpoisoned test lock").len(), 5);
+        clock.advance(super::super::HISTORY_RETRY_DELAY);
+        coordinator.retry_history();
+        let requests = std::mem::take(&mut *accepted.lock().expect("unpoisoned test lock"));
+        assert_eq!(requests.len(), 6);
+        complete_saved_pane_history(&mut coordinator, provider_generation, requests, epoch);
         coordinator.mark_lifecycle_online(
             "hyperliquid",
             provider_generation.0.get(),
             super::super::LiveModel::ProviderCandles,
         );
-        for (index, key) in keys.iter().enumerate() {
-            let owner = consumer(index as u64 + 1);
-            assert_eq!(
-                coordinator.engine.series_snapshot(key).unwrap().bars.len(),
-                2,
-                "saved pane {index} must receive its covering chart"
-            );
-            assert!(
-                matches!(coordinator.events.get(&owner).unwrap().series_state.as_ref(),
-                Some(MarketRuntimeEvent::SeriesState(state))
-                    if state.state == SeriesLoadState::Live),
-                "saved pane {index} must become ready without a terminal unavailable notice: {:?}",
-                coordinator.events.get(&owner).unwrap().series_state
-            );
-        }
+        assert_saved_panes_live(&coordinator, &keys);
+    }
+
+    fn select_saved_pane(
+        coordinator: &mut Coordinator<'_>,
+        owner: ConsumerId,
+        tab: u64,
+        symbol: &str,
+        interval: aeris_market_data::ChartInterval,
+    ) {
+        use super::super::descriptors::{InstrumentRef, InstrumentRequest, SelectionRequest};
+        coordinator
+            .engine
+            .register_consumer(
+                ConsumerIdentity {
+                    client_id: client(1),
+                    workspace_id: WorkspaceId(nonzero(tab)),
+                    consumer_id: owner,
+                },
+                true,
+            )
+            .expect("register consumer");
+        coordinator.events.insert(owner, ConsumerEvents::default());
+        let mut product = hyperliquid_instrument();
+        product.instrument_id = format!("hyperliquid:perp:{symbol}");
+        product.provider_symbol = symbol.into();
+        product.display_symbol = format!("{symbol}-USDC");
+        coordinator
+            .install_provider_instrument(&product)
+            .expect("install_provider_instrument should succeed");
+        coordinator
+            .begin_selection(
+                client(1),
+                SelectionRequest {
+                    consumer_id: owner.0.get(),
+                    generation: 1,
+                    instrument: InstrumentRequest::Ref(InstrumentRef {
+                        provider_id: product.provider.clone(),
+                        instrument_id: product.instrument_id.clone(),
+                        entitlement_id: product.entitlement_id.clone(),
+                        query: Some(symbol.into()),
+                    }),
+                    interval,
+                    streams: StreamRequirements::BARS,
+                    viewport: None,
+                },
+            )
+            .expect("begin selection");
     }
 
     fn restore_saved_panes(coordinator: &mut Coordinator<'_>) -> Vec<BarSeriesKey> {
-        use super::super::descriptors::{
-            InstrumentRef, InstrumentRequest, SelectionOutcome, SelectionRequest,
-        };
+        use super::super::descriptors::SelectionOutcome;
         let saved = [
             ("SOL", aeris_market_data::ChartInterval::Hour1, 1),
             ("BTC", aeris_market_data::ChartInterval::Minute1, 1),
@@ -2668,45 +2819,11 @@ mod tests {
         let mut keys = Vec::new();
         for (index, (symbol, interval, tab)) in saved.into_iter().enumerate() {
             let owner = consumer(index as u64 + 1);
-            coordinator
-                .engine
-                .register_consumer(
-                    ConsumerIdentity {
-                        client_id: client(1),
-                        workspace_id: WorkspaceId(nonzero(tab)),
-                        consumer_id: owner,
-                    },
-                    true,
-                )
-                .unwrap();
-            coordinator.events.insert(owner, ConsumerEvents::default());
-            let mut product = hyperliquid_instrument();
-            product.instrument_id = format!("hyperliquid:perp:{symbol}");
-            product.provider_symbol = symbol.into();
-            product.display_symbol = format!("{symbol}-USDC");
-            coordinator.install_provider_instrument(&product).unwrap();
-            coordinator
-                .begin_selection(
-                    client(1),
-                    SelectionRequest {
-                        consumer_id: owner.0.get(),
-                        generation: 1,
-                        instrument: InstrumentRequest::Ref(InstrumentRef {
-                            provider_id: product.provider.clone(),
-                            instrument_id: product.instrument_id.clone(),
-                            entitlement_id: product.entitlement_id.clone(),
-                            query: Some(symbol.into()),
-                        }),
-                        interval,
-                        streams: StreamRequirements::BARS,
-                        viewport: None,
-                    },
-                )
-                .unwrap();
+            select_saved_pane(coordinator, owner, tab, symbol, interval);
             let outcomes = &mut coordinator
                 .events
                 .get_mut(&owner)
-                .unwrap()
+                .expect("expected mutable entry")
                 .selection_outcomes;
             assert!(
                 matches!(
@@ -2721,12 +2838,12 @@ mod tests {
                 coordinator
                     .engine
                     .current_demand(owner)
-                    .unwrap()
+                    .expect("current demand")
                     .series
                     .clone()
-                    .unwrap(),
+                    .expect("coordinator should be present"),
             );
-            let events = coordinator.events.get(&owner).unwrap();
+            let events = coordinator.events.get(&owner).expect("expected entry");
             assert!(
                 !events.series_state.as_ref().is_some_and(
                     |event| matches!(event, MarketRuntimeEvent::SeriesState(state)
@@ -3040,17 +3157,17 @@ mod tests {
         live_timestamp: i64,
         detached_snapshot: Arc<crate::engine::SeriesSnapshot>,
     }
-
-    fn detached_rithmic_fixture() -> DetachedRithmicFixture {
-        let mut coordinator = coordinator();
-        let series = series();
-        let provider_generation = ProviderGeneration(nonzero(1));
-        let consumer_id = consumer(1);
+    fn begin_detached_history(
+        coordinator: &mut Coordinator<'_>,
+        series: &BarSeriesKey,
+        provider_generation: ProviderGeneration,
+        consumer_id: ConsumerId,
+    ) {
         coordinator
             .engine
             .begin_provider_session("rithmic", provider_generation)
             .expect("provider session begins");
-        let epoch = history_epoch(&mut coordinator, &series.provider_id, provider_generation);
+        let epoch = history_epoch(coordinator, &series.provider_id, provider_generation);
         coordinator.history.begin(
             series.clone(),
             epoch,
@@ -3058,20 +3175,28 @@ mod tests {
             None,
             coordinator.clock.as_ref(),
         );
-        register(&mut coordinator, consumer_id);
+        register(coordinator, consumer_id);
         coordinator
             .engine
             .set_series_demand_with_streams(
                 consumer_id,
                 generation(1),
-                &series,
+                series,
                 StreamRequirements::BARS,
             )
             .expect("series demand installs");
+    }
+
+    fn detached_rithmic_fixture() -> DetachedRithmicFixture {
+        let mut coordinator = coordinator();
+        let series = series();
+        let provider_generation = ProviderGeneration(nonzero(1));
+        let consumer_id = consumer(1);
+        begin_detached_history(&mut coordinator, &series, provider_generation, consumer_id);
         let bars = minute_bars(0, HISTORY_SERIES_HIGH_WATERMARK);
         coordinator
             .engine
-            .install_history(provider_generation, &series, 2, 0, bars.clone())
+            .install_history(provider_generation, &series, 2, 0, &bars)
             .expect("history fills the per-series high watermark");
         let minute = 60_i64 * 1_000_000_000;
         coordinator
@@ -3156,7 +3281,7 @@ mod tests {
         let current = minute_bars(0, 2);
         coordinator
             .engine
-            .install_history(first_generation, &selected, 2, 0, current.clone())
+            .install_history(first_generation, &selected, 2, 0, current)
             .expect("first generation history installs");
         let first_epoch = history_epoch(&mut coordinator, &selected.provider_id, first_generation);
         coordinator.history.begin(
@@ -3210,6 +3335,25 @@ mod tests {
         assert!(!coordinator.history.is_detached(&selected, first_epoch));
     }
 
+    fn attach_history_receiver(
+        coordinator: &mut Coordinator<'_>,
+    ) -> Receiver<super::super::HistoryRequest> {
+        let (history_tx, history_rx) = std::sync::mpsc::sync_channel(1);
+        let history_tx = Box::leak(Box::new(history_tx));
+        coordinator.providers.records.insert(
+            "rithmic",
+            ProviderDispatchRecord {
+                descriptor: super::super::RITHMIC_DESCRIPTOR,
+                history: history_tx,
+                lifecycle: None,
+                realtime: None,
+                display_depth: None,
+                catalog: None,
+            },
+        );
+        history_rx
+    }
+
     #[test]
     fn failed_covering_recovery_retries_and_rejoins_live_publication() {
         let DetachedRithmicFixture {
@@ -3224,19 +3368,7 @@ mod tests {
             (series.provider_id.clone(), series.instrument_id.clone()),
             installed,
         );
-        let (history_tx, history_rx) = std::sync::mpsc::sync_channel(1);
-        let history_tx = Box::leak(Box::new(history_tx));
-        coordinator.providers.records.insert(
-            "rithmic",
-            ProviderDispatchRecord {
-                descriptor: super::super::RITHMIC_DESCRIPTOR,
-                history: history_tx,
-                lifecycle: None,
-                realtime: None,
-                display_depth: None,
-                catalog: None,
-            },
-        );
+        let history_rx = attach_history_receiver(&mut coordinator);
         finish_history(
             &mut coordinator,
             &series,
@@ -3245,29 +3377,21 @@ mod tests {
             Err("history channel did not finish".into()),
         );
         let epoch = history_epoch(&mut coordinator, &series.provider_id, provider_generation);
-        assert!(
-            coordinator
-                .history
-                .pending(
-                    &series,
-                    epoch,
-                    super::super::history::tracker::LaneKind::Current
-                )
-                .is_some()
+        let (deadline, _, _) = coordinator
+            .history
+            .pending(
+                &series,
+                epoch,
+                super::super::history::tracker::LaneKind::Current,
+            )
+            .expect("a covering retry is pending");
+        let clock = Arc::new(super::super::clock::ScriptedClock::new(1_000_000_000));
+        // The next retry is driven by the injected monotonic clock.
+        clock.advance(
+            deadline.saturating_duration_since(coordinator.clock.monotonic())
+                + Duration::from_secs(1),
         );
-        if let Some((deadline, _, _)) = coordinator.history.pending(
-            &series,
-            epoch,
-            super::super::history::tracker::LaneKind::Current,
-        ) {
-            let clock = Arc::new(super::super::clock::ScriptedClock::new(1_000_000_000));
-            // The next retry is driven by the injected monotonic clock.
-            clock.advance(
-                deadline.saturating_duration_since(coordinator.clock.monotonic())
-                    + Duration::from_secs(1),
-            );
-            coordinator.clock = clock;
-        }
+        coordinator.clock = clock;
         coordinator.retry_history();
         let retried = history_rx
             .try_recv()
@@ -3315,7 +3439,9 @@ mod tests {
         use super::super::clock::Clock;
         let clock = Arc::new(super::super::clock::ScriptedClock::new(1_000_000_000));
         let (mut coordinator, history, events, controls) =
-            scripted_rithmic_coordinator(clock.clone());
+            scripted_rithmic_coordinator(
+                Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock),
+            );
         coordinator
             .install_provider_instrument(&instrument())
             .expect("catalog instrument installs");
@@ -3376,18 +3502,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn failed_current_history_installs_live_only_series_and_reports_unavailable() {
-        use super::super::clock::Clock;
-        let LiveOnlyRithmicFixture {
-            mut coordinator,
-            consumer_id,
-            series,
-            epoch,
-            clock,
-            ..
-        } = live_only_rithmic_fixture();
-        let state = take_series_state(&mut coordinator, consumer_id)
+    fn assert_live_only_notice(coordinator: &mut Coordinator<'_>, consumer_id: ConsumerId) {
+        let state = take_series_state(coordinator, consumer_id)
             .expect("the live-only install broadcasts its status");
         assert_eq!(state.state, SeriesLoadState::Partial);
         assert_eq!(
@@ -3405,6 +3521,20 @@ mod tests {
                 .is_some_and(|events| events.demand_error.is_none()),
             "a live-only fallback is not a demand failure"
         );
+    }
+
+    #[test]
+    fn failed_current_history_installs_live_only_series_and_reports_unavailable() {
+        use super::super::clock::Clock;
+        let LiveOnlyRithmicFixture {
+            mut coordinator,
+            consumer_id,
+            series,
+            epoch,
+            clock,
+            ..
+        } = live_only_rithmic_fixture();
+        assert_live_only_notice(&mut coordinator, consumer_id);
         assert!(
             coordinator.engine.series_snapshot(&series).is_none(),
             "no bars exist until the first live trade"
@@ -3438,7 +3568,7 @@ mod tests {
         assert_eq!(
             coordinator.history.retry_due(clock.monotonic()),
             Some((
-                series.clone(),
+                series,
                 epoch,
                 super::super::history::tracker::LaneKind::Current,
                 None
@@ -3498,6 +3628,44 @@ mod tests {
         assert!(snapshot.forming);
     }
 
+    fn assert_merged_live_bars(coordinator: &Coordinator<'_>, series: &BarSeriesKey) {
+        let snapshot = coordinator
+            .engine
+            .series_snapshot(series)
+            .expect("the recovered covering history merges into the series");
+        assert!(
+            snapshot.forming,
+            "the canonical forming candle survives the merge"
+        );
+        assert_eq!(snapshot.bars.len(), 4);
+        assert!(
+            snapshot
+                .bars
+                .windows(2)
+                .all(|pair| pair[0].exchange_timestamp_unix_nanos
+                    < pair[1].exchange_timestamp_unix_nanos
+                    && pair[0].source_sequence + 1 == pair[1].source_sequence),
+            "merged history stays contiguous and strictly ordered"
+        );
+        assert_eq!(
+            snapshot.bars[2].exchange_timestamp_unix_nanos,
+            120_000_000_000
+        );
+        assert_eq!(
+            snapshot.bars[2].open, 102,
+            "the trade-built bar survives where the provider has no coverage"
+        );
+        assert_eq!(snapshot.bars[3].source_sequence, 4);
+        assert!(
+            !coordinator
+                .series
+                .trade(series)
+                .expect("trade model")
+                .is_live_only(),
+            "the reseeded handoff is no longer live-only"
+        );
+    }
+
     #[test]
     fn covering_history_success_after_live_only_merges_and_clears_the_notice() {
         let LiveOnlyRithmicFixture {
@@ -3529,41 +3697,7 @@ mod tests {
             }),
         );
         coordinator.publish_lifecycle_live();
-        let snapshot = coordinator
-            .engine
-            .series_snapshot(&series)
-            .expect("the recovered covering history merges into the series");
-        assert!(
-            snapshot.forming,
-            "the canonical forming candle survives the merge"
-        );
-        assert_eq!(snapshot.bars.len(), 4);
-        assert!(
-            snapshot
-                .bars
-                .windows(2)
-                .all(|pair| pair[0].exchange_timestamp_unix_nanos
-                    < pair[1].exchange_timestamp_unix_nanos
-                    && pair[0].source_sequence + 1 == pair[1].source_sequence),
-            "merged history stays contiguous and strictly ordered"
-        );
-        assert_eq!(
-            snapshot.bars[2].exchange_timestamp_unix_nanos,
-            120_000_000_000
-        );
-        assert_eq!(
-            snapshot.bars[2].open, 102,
-            "the trade-built bar survives where the provider has no coverage"
-        );
-        assert_eq!(snapshot.bars[3].source_sequence, 4);
-        assert!(
-            !coordinator
-                .series
-                .trade(&series)
-                .expect("trade model")
-                .live_only,
-            "the reseeded handoff is no longer live-only"
-        );
+        assert_merged_live_bars(&coordinator, &series);
         assert!(
             coordinator
                 .history
@@ -3632,7 +3766,7 @@ mod tests {
                 .series
                 .trade(&series)
                 .expect("trade model")
-                .live_only,
+                .is_live_only(),
             "a retired completion must not reseed the live-only handoff"
         );
         assert!(
@@ -3735,6 +3869,41 @@ mod tests {
         assert_eq!(coordinator.history.count(), 0);
     }
 
+    fn assert_detached_trade_buffers(
+        coordinator: &mut Coordinator<'_>,
+        series: &BarSeriesKey,
+        live_timestamp: i64,
+    ) {
+        let coverage_before = coordinator
+            .series
+            .trade(series)
+            .and_then(TradeModel::coverage);
+        coordinator
+            .series
+            .trade_lifecycle_mut(series)
+            .expect("live handoff remains allocated")
+            .accept_trade(&rithmic_trade_for_series(series, 1, live_timestamp))
+            .expect("live handoff keeps ingesting while detached");
+        assert_eq!(
+            coordinator
+                .series
+                .trade(series)
+                .and_then(TradeModel::coverage)
+                .map(|(_, end)| end),
+            coverage_before.map(|(_, end)| end),
+            "a detached seam buffers trades rather than mutating the stale live model"
+        );
+        assert_eq!(
+            coordinator
+                .series
+                .trade(series)
+                .expect("retained trade model")
+                .buffered
+                .len(),
+            1
+        );
+    }
+
     #[test]
     fn historical_detach_suppresses_live_tail_and_current_rejoin_restores_it() {
         let DetachedRithmicFixture {
@@ -3753,34 +3922,7 @@ mod tests {
             !coordinator.series_live_if_ready(&series),
             "a historical canonical window cannot advertise live readiness"
         );
-        let coverage_before = coordinator
-            .series
-            .trade(&series)
-            .and_then(TradeModel::coverage);
-        coordinator
-            .series
-            .trade_lifecycle_mut(&series)
-            .expect("live handoff remains allocated")
-            .accept_trade(&rithmic_trade_for_series(&series, 1, live_timestamp))
-            .expect("live handoff keeps ingesting while detached");
-        assert_eq!(
-            coordinator
-                .series
-                .trade(&series)
-                .and_then(TradeModel::coverage)
-                .map(|(_, end)| end),
-            coverage_before.map(|(_, end)| end),
-            "a detached seam buffers trades rather than mutating the stale live model"
-        );
-        assert_eq!(
-            coordinator
-                .series
-                .trade(&series)
-                .expect("retained trade model")
-                .buffered
-                .len(),
-            1
-        );
+        assert_detached_trade_buffers(&mut coordinator, &series, live_timestamp);
         coordinator.publish_lifecycle_live();
         let after_suppressed_live = coordinator
             .engine
@@ -3822,12 +3964,7 @@ mod tests {
 
     #[test]
     fn provider_state_outbox_is_canonical_and_replaced_by_newer_session_demand() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
 
         let mut selected = instrument();
         selected.session_generation = 2;
@@ -3895,12 +4032,13 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn study_registration_uses_shared_engine_lease_and_removal_releases_runtime_work() {
-        let mut coordinator = coordinator();
-        let owner = consumer(1);
-        register(&mut coordinator, owner);
-        coordinator.events.insert(owner, ConsumerEvents::default());
+    fn registered_bar_study() -> (
+        Coordinator<'static>,
+        ConsumerId,
+        BarSeriesKey,
+        StudyInstanceId,
+    ) {
+        let (mut coordinator, owner) = coordinator_with_consumer();
         let selected = instrument();
         coordinator
             .install_provider_instrument(&selected)
@@ -3924,16 +4062,13 @@ mod tests {
                 study_registration(selected_series.clone()),
             )
             .expect("study registers");
-        assert_eq!(coordinator.studies.owner(study_id), Some(owner));
-        assert_eq!(coordinator.engine.data_lease_count(), 1);
-        assert_eq!(
-            coordinator
-                .engine
-                .subscription_status(&selected_series)
-                .map(|status| (status.consumer_count, status.streams)),
-            Some((0, StreamRequirements::BARS))
-        );
-        assert!(coordinator.series.trade_contains_key(&selected_series));
+        (coordinator, owner, selected_series, study_id)
+    }
+    fn assert_initial_bar_study_output(
+        coordinator: &mut Coordinator<'_>,
+        owner: ConsumerId,
+        study_id: StudyInstanceId,
+    ) {
         assert!(matches!(
             coordinator
                 .events
@@ -3948,6 +4083,22 @@ mod tests {
                     && snapshot.output.title == "Test Study"
                     && snapshot.series.generation() == 1
         ));
+    }
+
+    #[test]
+    fn study_registration_uses_shared_engine_lease_and_removal_releases_runtime_work() {
+        let (mut coordinator, owner, selected_series, study_id) = registered_bar_study();
+        assert_eq!(coordinator.studies.owner(study_id), Some(owner));
+        assert_eq!(coordinator.engine.data_lease_count(), 1);
+        assert_eq!(
+            coordinator
+                .engine
+                .subscription_status(&selected_series)
+                .map(|status| (status.consumer_count, status.streams)),
+            Some((0, StreamRequirements::BARS))
+        );
+        assert!(coordinator.series.trade_contains_key(&selected_series));
+        assert_initial_bar_study_output(&mut coordinator, owner, study_id);
 
         assert_eq!(
             coordinator
@@ -3972,34 +4123,7 @@ mod tests {
 
     #[test]
     fn study_reinitialization_preserves_runtime_identity_and_republishes_output() {
-        let mut coordinator = coordinator();
-        let owner = consumer(1);
-        register(&mut coordinator, owner);
-        coordinator.events.insert(owner, ConsumerEvents::default());
-
-        let selected = instrument();
-        coordinator
-            .install_provider_instrument(&selected)
-            .expect("instrument installs");
-        let selected_series = series();
-        coordinator
-            .engine
-            .install_history(
-                ProviderGeneration(nonzero(selected.session_generation)),
-                &selected_series,
-                2,
-                0,
-                minute_bars(0, 3),
-            )
-            .expect("canonical history installs");
-
-        let study_id = coordinator
-            .handle_register_study(
-                client(1),
-                owner,
-                study_registration(selected_series.clone()),
-            )
-            .expect("study registers");
+        let (mut coordinator, owner, selected_series, study_id) = registered_bar_study();
         assert!(matches!(
             coordinator
                 .events
@@ -4332,20 +4456,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn provider_recovery_fences_and_clears_non_bar_study_views() {
-        let (mut coordinator, selected, input) = ready_non_bar_study_fixture();
-        let live = study_live_market_data(
-            &coordinator.engine,
-            &coordinator.order_books,
-            &coordinator.series,
-            &input,
-        )
-        .expect("online ready series exposes current live market state");
-        assert!(live.quote().is_some());
-        assert!(live.trades().is_some_and(|trades| !trades.is_empty()));
-        assert!(live.depth().is_some());
-
+    fn assert_recovering_study_fenced(coordinator: &mut Coordinator<'_>, input: &StudyMarketInput) {
         for recovery_reason in [
             RecoveryReason::DetachedWindow,
             RecoveryReason::ProviderReconnected,
@@ -4368,12 +4479,29 @@ mod tests {
                     &coordinator.engine,
                     &coordinator.order_books,
                     &coordinator.series,
-                    &input,
+                    input,
                 )
                 .is_none(),
                 "bar-aligned non-bar views must be fenced until this series is history-ready"
             );
         }
+    }
+
+    #[test]
+    fn provider_recovery_fences_and_clears_non_bar_study_views() {
+        let (mut coordinator, selected, input) = ready_non_bar_study_fixture();
+        let live = study_live_market_data(
+            &coordinator.engine,
+            &coordinator.order_books,
+            &coordinator.series,
+            &input,
+        )
+        .expect("online ready series exposes current live market state");
+        assert!(live.quote().is_some());
+        assert!(live.trades().is_some_and(|trades| !trades.is_empty()));
+        assert!(live.depth().is_some());
+
+        assert_recovering_study_fenced(&mut coordinator, &input);
         set_trade_history_ready(&mut coordinator, &input.series);
         assert!(
             study_live_market_data(
@@ -4411,31 +4539,29 @@ mod tests {
         assert_eq!(order_book.book.state(), OrderBookState::Stale);
     }
 
-    #[test]
-    fn rithmic_trade_recovery_is_fenced_before_non_bar_study_execution() {
-        let (mut coordinator, selected, selected_series, study_id) = trade_recovery_study_fixture();
+    fn publish_max_volume_trade(coordinator: &mut Coordinator<'_>, selected_series: &BarSeriesKey) {
         let live = coordinator
             .series
-            .trade(&selected_series)
+            .trade(selected_series)
             .expect("series live handoff exists");
         assert!(live.connected);
         assert!(
             coordinator
                 .series
-                .trade_lifecycle(&selected_series)
+                .trade_lifecycle(selected_series)
                 .is_some_and(SeriesLifecycle::history_ready)
         );
 
         // Start a new forming minute with the maximum representable volume, then
         // publish it so the study's canonical primary timeline includes that row.
         let mut first =
-            rithmic_trade_for_series(&selected_series, 1, 180_i64.saturating_mul(1_000_000_000));
+            rithmic_trade_for_series(selected_series, 1, 180_i64.saturating_mul(1_000_000_000));
         first.quantity = i64::MAX;
         coordinator.accept_lifecycle_trade("rithmic", 1, &first);
         assert!(matches!(
             coordinator
                 .series
-                .trade_lifecycle_mut(&selected_series)
+                .trade_lifecycle_mut(selected_series)
                 .map(|live| live.state()),
             Some(SeriesState::Live {
                 observed_live: true,
@@ -4443,6 +4569,12 @@ mod tests {
             })
         ));
         coordinator.publish_lifecycle_live();
+    }
+
+    #[test]
+    fn rithmic_trade_recovery_is_fenced_before_non_bar_study_execution() {
+        let (mut coordinator, selected, selected_series, study_id) = trade_recovery_study_fixture();
+        publish_max_volume_trade(&mut coordinator, &selected_series);
         let generation_before_failure = coordinator
             .studies
             .output_series(study_id.output(0))
@@ -4505,13 +4637,13 @@ mod tests {
         );
     }
 
-    #[test]
-    fn mtf_non_bar_wave_waits_for_every_market_dependency_to_be_history_ready() {
-        let mut coordinator = coordinator();
-        let owner = consumer(1);
-        register(&mut coordinator, owner);
-        coordinator.events.insert(owner, ConsumerEvents::default());
-
+    fn multi_timeframe_study() -> (
+        Coordinator<'static>,
+        InstallProviderInstrument,
+        BarSeriesKey,
+        StudyInstanceId,
+    ) {
+        let (mut coordinator, owner) = coordinator_with_consumer();
         let selected = instrument();
         coordinator
             .install_provider_instrument(&selected)
@@ -4556,6 +4688,12 @@ mod tests {
             .expect("MTF study registers");
         assert_rithmic_history_ready(&coordinator, &primary);
         assert_rithmic_history_ready(&coordinator, &secondary);
+        (coordinator, selected, primary, study_id)
+    }
+
+    #[test]
+    fn mtf_non_bar_wave_waits_for_every_market_dependency_to_be_history_ready() {
+        let (mut coordinator, selected, primary, study_id) = multi_timeframe_study();
         let generation_before_recovery = coordinator
             .studies
             .output_series(study_id.output(0))
@@ -4657,12 +4795,7 @@ mod tests {
 
     #[test]
     fn newer_provider_session_demand_publishes_retained_older_snapshot_as_partial_baseline() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
 
         let mut selected = instrument();
         selected.session_generation = 2;
@@ -4988,6 +5121,20 @@ mod tests {
         assert_opens_with_forming_bar(&drain_series_publications(&mut coordinator, consumer), 102);
     }
 
+    fn published_presentation(
+        coordinator: &Coordinator<'_>,
+        consumer: ConsumerId,
+    ) -> Option<crate::SeriesPresentationStatus> {
+        coordinator
+            .events
+            .get(&consumer)
+            .and_then(|events| events.series_state.as_ref())
+            .and_then(|event| match event {
+                MarketRuntimeEvent::SeriesState(state) => state.presentation,
+                _ => None,
+            })
+    }
+
     #[test]
     fn scripted_candle_publication_reports_seed_live_and_reconnect_in_order() {
         use super::super::clock::{Clock, ScriptedClock};
@@ -5024,19 +5171,11 @@ mod tests {
                 provider_generation,
                 "BTC",
                 "1m",
-                clock.clone(),
+                Arc::<ScriptedClock>::clone(&clock),
             ),
         );
-        let published = |coordinator: &Coordinator<'_>| {
-            coordinator
-                .events
-                .get(&consumer)
-                .and_then(|events| events.series_state.as_ref())
-                .and_then(|event| match event {
-                    MarketRuntimeEvent::SeriesState(state) => state.presentation,
-                    _ => None,
-                })
-        };
+        let published =
+            |coordinator: &Coordinator<'_>| published_presentation(coordinator, consumer);
         coordinator.broadcast_series_resolution_for(
             &series,
             super::super::SeriesLoadState::Resolving,
@@ -5062,6 +5201,45 @@ mod tests {
         assert_eq!(published(&coordinator), Some(Status::AwaitingData));
     }
 
+    fn install_watchdog_demand(
+        coordinator: &mut Coordinator<'_>,
+        provider_generation: ProviderGeneration,
+    ) -> BarSeriesKey {
+        let installed = contract_hours_watchdog_fixture();
+        let selected = BarSeriesKey {
+            provider_id: installed.provider.clone(),
+            instrument_id: installed.instrument_id.clone(),
+            entitlement_id: installed.entitlement_id.clone(),
+            period: BarPeriod::time(60).expect("minute"),
+            definition_version: 1,
+        };
+        coordinator
+            .engine
+            .begin_provider_session("hyperliquid", provider_generation)
+            .expect("provider begins");
+        coordinator
+            .engine
+            .set_provider_health("hyperliquid", provider_generation, ProviderHealth::Online)
+            .expect("provider online");
+        let consumer = consumer(1);
+        register(coordinator, consumer);
+        coordinator
+            .engine
+            .set_series_demand_with_streams(
+                consumer,
+                generation(1),
+                &selected,
+                StreamRequirements::BARS,
+            )
+            .expect("series demanded");
+        coordinator.catalog.insert(
+            (installed.provider.clone(), installed.instrument_id.clone()),
+            installed.clone(),
+        );
+        coordinator.calendar.resolve(&installed);
+        selected
+    }
+
     #[test]
     fn watchdog_candles_recover_only_while_contract_hours_are_open() {
         use super::super::clock::{Clock, ScriptedClock};
@@ -5078,34 +5256,8 @@ mod tests {
             let clock = Arc::new(ScriptedClock::new(at_nanos));
             let mut coordinator = coordinator();
             coordinator.clock = Arc::clone(&clock) as Arc<dyn Clock>;
-            let installed = contract_hours_watchdog_fixture();
-            let selected = BarSeriesKey {
-                provider_id: installed.provider.clone(),
-                instrument_id: installed.instrument_id.clone(),
-                entitlement_id: installed.entitlement_id.clone(),
-                period: BarPeriod::time(60).expect("minute"),
-                definition_version: 1,
-            };
             let provider_generation = ProviderGeneration(nonzero(1));
-            coordinator
-                .engine
-                .begin_provider_session("hyperliquid", provider_generation)
-                .expect("provider begins");
-            coordinator
-                .engine
-                .set_provider_health("hyperliquid", provider_generation, ProviderHealth::Online)
-                .expect("provider online");
-            let consumer = consumer(1);
-            register(&mut coordinator, consumer);
-            coordinator
-                .engine
-                .set_series_demand_with_streams(
-                    consumer,
-                    generation(1),
-                    &selected,
-                    StreamRequirements::BARS,
-                )
-                .expect("series demanded");
+            let selected = install_watchdog_demand(&mut coordinator, provider_generation);
             let (history_tx, history_rx) = std::sync::mpsc::sync_channel(2);
             coordinator.providers.records.insert(
                 "hyperliquid",
@@ -5118,11 +5270,6 @@ mod tests {
                     catalog: None,
                 },
             );
-            coordinator.catalog.insert(
-                (installed.provider.clone(), installed.instrument_id.clone()),
-                installed.clone(),
-            );
-            coordinator.calendar.resolve(&installed);
             let mut live = SeriesLifecycle::with_clock(
                 selected.clone(),
                 provider_generation,
@@ -5175,15 +5322,11 @@ mod tests {
         installed
     }
 
-    #[test]
-    fn unreferenced_series_evicts_but_background_consumer_history_is_retained() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        let first = hyperliquid_series();
-        let mut second = first.clone();
-        second.instrument_id = "instrument:hyperliquid:ETH".to_string();
-
+    fn background_cached_series(
+        coordinator: &mut Coordinator<'_>,
+        consumer: ConsumerId,
+        first: &BarSeriesKey,
+    ) {
         coordinator
             .engine
             .begin_provider_session("hyperliquid", ProviderGeneration(nonzero(1)))
@@ -5201,7 +5344,7 @@ mod tests {
             .set_series_demand_with_streams(
                 consumer,
                 generation(1),
-                &first,
+                first,
                 StreamRequirements::BARS,
             )
             .expect("first demand installs");
@@ -5209,7 +5352,7 @@ mod tests {
             .engine
             .install_history(
                 ProviderGeneration(nonzero(1)),
-                &first,
+                first,
                 2,
                 0,
                 vec![MarketBar {
@@ -5229,6 +5372,18 @@ mod tests {
             .engine
             .set_resource_class(consumer, ConsumerResourceClass::Background)
             .expect("consumer backgrounds");
+    }
+
+    #[test]
+    fn unreferenced_series_evicts_but_background_consumer_history_is_retained() {
+        let mut coordinator = coordinator();
+        let consumer = consumer(1);
+        register(&mut coordinator, consumer);
+        let first = hyperliquid_series();
+        let mut second = first.clone();
+        second.instrument_id = "instrument:hyperliquid:ETH".to_string();
+
+        background_cached_series(&mut coordinator, consumer, &first);
         assert!(!coordinator.engine.has_subscription(&first));
         let epoch = history_epoch(
             &mut coordinator,
@@ -5245,7 +5400,7 @@ mod tests {
         coordinator
             .history
             .coverage_mut(&first, epoch)
-            .unwrap()
+            .expect("coverage mut")
             .confirmed_empty = Some(HistoryRange {
             start_unix_nanos: 0,
             end_unix_nanos: 60_000_000_000,
@@ -5279,13 +5434,30 @@ mod tests {
         assert!(coordinator.engine.series_snapshot(&first).is_none());
     }
 
+    fn exhaust_backfill_retries(
+        coordinator: &mut Coordinator<'_>,
+        selected: &BarSeriesKey,
+        epoch: Epoch<crate::engine::fence::ProviderTag>,
+        failed: HistoryRange,
+    ) {
+        for _ in 0..=MAXIMUM_HISTORY_RETRIES {
+            coordinator.history.schedule(
+                selected.clone(),
+                epoch,
+                Some(failed),
+                coordinator.clock.as_ref(),
+                false,
+            );
+        }
+    }
+
     #[test]
     fn exhausted_ranged_history_cooldown_holds_every_range_until_it_expires() {
         use super::super::clock::ScriptedClock;
         use super::super::history::tracker::LaneKind;
         let clock = Arc::new(ScriptedClock::new(1_000_000_000));
         let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
+        coordinator.clock = Arc::<ScriptedClock>::clone(&clock);
         let selected = series();
         let generation = ProviderGeneration(nonzero(1));
         coordinator
@@ -5297,16 +5469,7 @@ mod tests {
             end_unix_nanos: 60_000_000_000,
         };
         let epoch = history_epoch(&mut coordinator, &selected.provider_id, generation);
-        for _ in 0..=MAXIMUM_HISTORY_RETRIES {
-            coordinator.history.schedule(
-                selected.clone(),
-                epoch,
-                LaneKind::Backfill,
-                Some(failed),
-                coordinator.clock.as_ref(),
-                false,
-            );
-        }
+        exhaust_backfill_retries(&mut coordinator, &selected, epoch, failed);
 
         let older = HistoryRange {
             start_unix_nanos: -60_000_000_000,
@@ -5360,7 +5523,7 @@ mod tests {
         use super::super::history::tracker::LaneKind;
         let clock = Arc::new(ScriptedClock::new(1_000_000_000));
         let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
+        coordinator.clock = Arc::<ScriptedClock>::clone(&clock);
         let selected = series();
         let generation = ProviderGeneration(nonzero(1));
         coordinator
@@ -5438,7 +5601,6 @@ mod tests {
         coordinator.history.schedule(
             selected.clone(),
             epoch,
-            super::super::history::tracker::LaneKind::Backfill,
             Some(failed),
             coordinator.clock.as_ref(),
             false,
@@ -5853,16 +6015,17 @@ mod tests {
                     reconnect_delay: Duration::from_millis(250),
                 },
             )
-            .unwrap();
+            .expect("register provider");
         let key = crate::engine::InstrumentStreamKey {
             provider: "quotes".into(),
-            instrument: aeris_instruments::InstrumentId::try_new("BTC").unwrap(),
+            instrument: aeris_instruments::InstrumentId::try_new("BTC")
+                .expect("valid instrument id"),
             entitlement: None,
         };
         let lease_id = coordinator
             .engine
             .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
-            .unwrap();
+            .expect("acquire instrument lease");
         let releases = Arc::new(Mutex::new(vec![lease_id]));
         coordinator.quote_releases = Some(Arc::clone(&releases));
         let (_commands, receiver) = std::sync::mpsc::sync_channel(1);
@@ -5875,7 +6038,7 @@ mod tests {
         ));
         assert_eq!(coordinator.engine.instrument_subscriptions().count(), 0);
         assert_eq!(coordinator.engine.data_lease_count(), 0);
-        assert!(releases.lock().unwrap().is_empty());
+        assert!(releases.lock().expect("unpoisoned test lock").is_empty());
     }
 
     #[test]
@@ -5891,7 +6054,9 @@ mod tests {
             controls.try_recv().is_err(),
             "binding does not open transport"
         );
-        events.send(RithmicRealtimeEvent::Connected(1)).unwrap();
+        events
+            .send(RithmicRealtimeEvent::Connected(1))
+            .expect("send test message");
         let Some(ProviderRuntimeEvent::BoundRealtime(connected)) =
             coordinator.providers.take_event(0)
         else {
@@ -5899,7 +6064,9 @@ mod tests {
         };
         assert_eq!(connected.generation, first);
         coordinator.handle_bound_provider_event(connected);
-        events.send(RithmicRealtimeEvent::Connecting(2)).unwrap();
+        events
+            .send(RithmicRealtimeEvent::Connecting(2))
+            .expect("send test message");
         let Some(ProviderRuntimeEvent::BoundRealtime(replaced)) =
             coordinator.providers.take_event(0)
         else {
@@ -5959,7 +6126,7 @@ mod tests {
             RithmicRealtimeEvent::Connecting(1),
             RithmicRealtimeEvent::Connected(1),
         ] {
-            events.send(event).unwrap();
+            events.send(event).expect("send test message");
             let Some(ProviderRuntimeEvent::BoundRealtime(bound)) =
                 coordinator.providers.take_event(0)
             else {
@@ -5983,7 +6150,7 @@ mod tests {
             request.provider_generation,
             None,
             Err("fixture history failure".to_string()),
-            request.ticket.clone(),
+            request.ticket,
         ));
         assert!(
             coordinator
@@ -6203,7 +6370,7 @@ mod tests {
     fn watchdog_quiet_trade_series_with_live_quotes_does_not_recover() {
         let (mut coordinator, history_rx, clock, selected) = quiet_rithmic_trade_series();
         coordinator.order_books.insert(
-            (selected.provider_id.clone(), selected.instrument_id.clone()),
+            (selected.provider_id.clone(), selected.instrument_id),
             ProviderOrderBook::new(instrument(), false),
         );
         clock.advance(super::super::watchdog::OPEN_STALL_THRESHOLD + Duration::from_secs(1));
@@ -6478,6 +6645,55 @@ mod tests {
     fn scripted_watchdog_recovery(provider: &'static str, unknown: bool) {
         scripted_watchdog(provider, unknown, true);
     }
+    fn install_watchdog_provider(
+        coordinator: &mut Coordinator<'_>,
+        provider: &'static str,
+        provider_generation: ProviderGeneration,
+        selected: &BarSeriesKey,
+        installed: &InstallProviderInstrument,
+    ) -> Receiver<super::super::HistoryRequest> {
+        coordinator
+            .engine
+            .begin_provider_session(provider, provider_generation)
+            .expect("session");
+        coordinator
+            .engine
+            .set_provider_health(provider, provider_generation, ProviderHealth::Online)
+            .expect("online");
+        let consumer = consumer(1);
+        register(coordinator, consumer);
+        coordinator
+            .engine
+            .set_series_demand_with_streams(
+                consumer,
+                generation(1),
+                selected,
+                StreamRequirements::BARS,
+            )
+            .expect("demand");
+        let (history_tx, history_rx) = std::sync::mpsc::sync_channel(2);
+        let descriptor = super::super::BUILT_IN_PROVIDER_DESCRIPTORS
+            .iter()
+            .find(|descriptor| descriptor.id == provider)
+            .expect("registered provider");
+        coordinator.providers.records.insert(
+            provider,
+            super::super::ProviderDispatchRecord {
+                descriptor: *descriptor,
+                history: Box::leak(Box::new(history_tx)),
+                lifecycle: None,
+                realtime: None,
+                display_depth: None,
+                catalog: None,
+            },
+        );
+        coordinator.catalog.insert(
+            (installed.provider.clone(), installed.instrument_id.clone()),
+            installed.clone(),
+        );
+        coordinator.calendar.resolve(installed);
+        history_rx
+    }
 
     fn scripted_watchdog(provider: &'static str, unknown: bool, recovers: bool) {
         use super::super::clock::{Clock, ScriptedClock};
@@ -6509,46 +6725,13 @@ mod tests {
             definition_version: 1,
         };
         let provider_generation = ProviderGeneration(nonzero(1));
-        coordinator
-            .engine
-            .begin_provider_session(provider, provider_generation)
-            .expect("session");
-        coordinator
-            .engine
-            .set_provider_health(provider, provider_generation, ProviderHealth::Online)
-            .expect("online");
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .engine
-            .set_series_demand_with_streams(
-                consumer,
-                generation(1),
-                &selected,
-                StreamRequirements::BARS,
-            )
-            .expect("demand");
-        let (history_tx, history_rx) = std::sync::mpsc::sync_channel(2);
-        let descriptor = super::super::BUILT_IN_PROVIDER_DESCRIPTORS
-            .iter()
-            .find(|descriptor| descriptor.id == provider)
-            .expect("registered provider");
-        coordinator.providers.records.insert(
+        let history_rx = install_watchdog_provider(
+            &mut coordinator,
             provider,
-            super::super::ProviderDispatchRecord {
-                descriptor: *descriptor,
-                history: Box::leak(Box::new(history_tx)),
-                lifecycle: None,
-                realtime: None,
-                display_depth: None,
-                catalog: None,
-            },
+            provider_generation,
+            &selected,
+            &installed,
         );
-        coordinator.catalog.insert(
-            (installed.provider.clone(), installed.instrument_id.clone()),
-            installed.clone(),
-        );
-        coordinator.calendar.resolve(&installed);
         install_scripted_watchdog_handoff(
             &mut coordinator,
             provider,
@@ -6640,18 +6823,13 @@ mod tests {
     /// answer used to be reported as a retryable failure, and every heartbeat
     /// and every desktop recovery then logged in to the history plant again
     /// for the same empty window: polling the provider forbids.
-    #[test]
-    fn empty_current_history_is_final_until_live_trade_or_new_generation() {
-        let (mut coordinator, history_receiver) = connected_rithmic_coordinator();
-        let first_generation = ProviderGeneration(nonzero(1));
-        let consumer = consumer(1);
-        let selected = series();
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
-
-        demand_series(&mut coordinator, consumer, 1, &selected);
+    fn assert_empty_covering_history(
+        coordinator: &mut Coordinator<'_>,
+        history_receiver: &Receiver<super::super::HistoryRequest>,
+        first_generation: ProviderGeneration,
+        consumer: ConsumerId,
+        selected: &BarSeriesKey,
+    ) {
         let request = history_receiver
             .try_recv()
             .expect("the first demand requests covering history");
@@ -6666,44 +6844,79 @@ mod tests {
         );
 
         let epoch = request.ticket.provider;
-        assert!(coordinator.history.inflight(&selected, epoch).is_none());
+        assert!(coordinator.history.inflight(selected, epoch).is_none());
         assert!(
             coordinator
                 .history
                 .pending(
-                    &selected,
+                    selected,
                     epoch,
                     super::super::history::tracker::LaneKind::Current
                 )
                 .is_none()
         );
-        assert!(coordinator.engine.series_snapshot(&selected).is_none());
+        assert!(coordinator.engine.series_snapshot(selected).is_none());
         let events = coordinator.events.get(&consumer).expect("consumer outbox");
         assert!(
             events.demand_error.is_none(),
             "an empty provider answer is not a retryable failure"
         );
-        let state = take_series_state(&mut coordinator, consumer).expect("series state");
+        let state = take_series_state(coordinator, consumer).expect("series state");
         assert_eq!(state.state, SeriesLoadState::Empty);
         assert_eq!(state.generation, generation(1));
         assert!(
-            coordinator.engine.has_subscription(&selected),
+            coordinator.engine.has_subscription(selected),
             "the live subscription stays up while history is empty"
         );
+    }
 
+    fn assert_repeated_demand_stays_empty(
+        coordinator: &mut Coordinator<'_>,
+        history_receiver: &Receiver<super::super::HistoryRequest>,
+        consumer: ConsumerId,
+        selected: &BarSeriesKey,
+    ) {
         coordinator.handle_provider_event(crate::rithmic_realtime::into_wire_provider_event(
             RithmicRealtimeEvent::Heartbeat(1, None),
         ));
         coordinator.retry_history();
-        demand_series(&mut coordinator, consumer, 2, &selected);
+        demand_series(coordinator, consumer, 2, selected);
         assert_no_history_request(
-            &history_receiver,
+            history_receiver,
             "heartbeats, retry ticks and an identical demand do not re-request",
         );
-        let state = take_series_state(&mut coordinator, consumer).expect("re-stated state");
+        let state = take_series_state(coordinator, consumer).expect("re-stated state");
         assert_eq!(state.state, SeriesLoadState::Empty);
         assert_eq!(state.generation, generation(2));
-        assert!(!coordinator.pending.contains_key(&selected));
+        assert!(!coordinator.pending.contains_key(selected));
+    }
+
+    #[test]
+    fn empty_current_history_is_final_until_live_trade_or_new_generation() {
+        let (mut coordinator, history_receiver) = connected_rithmic_coordinator();
+        let first_generation = ProviderGeneration(nonzero(1));
+        let consumer = consumer(1);
+        let selected = series();
+        register(&mut coordinator, consumer);
+        coordinator
+            .events
+            .insert(consumer, ConsumerEvents::default());
+
+        demand_series(&mut coordinator, consumer, 1, &selected);
+        assert_empty_covering_history(
+            &mut coordinator,
+            &history_receiver,
+            first_generation,
+            consumer,
+            &selected,
+        );
+
+        assert_repeated_demand_stays_empty(
+            &mut coordinator,
+            &history_receiver,
+            consumer,
+            &selected,
+        );
 
         send_fixture_trade(&mut coordinator, &selected, 1, 30_000_000_000);
         assert_no_history_request(
@@ -6759,7 +6972,7 @@ mod tests {
 
         let clock = Arc::new(ScriptedClock::new(1_000_000_000));
         let (mut coordinator, history_receiver) = connected_rithmic_coordinator();
-        coordinator.clock = clock.clone() as Arc<dyn Clock>;
+        coordinator.clock = clock as Arc<dyn Clock>;
         let selected = series();
         let provider_generation = ProviderGeneration(nonzero(1));
         let consumer_id = consumer(1);
@@ -6944,6 +7157,24 @@ mod tests {
         ));
     }
 
+    fn assert_backfill_idle(
+        coordinator: &Coordinator<'_>,
+        selected: &BarSeriesKey,
+        epoch: Epoch<crate::engine::fence::ProviderTag>,
+    ) {
+        assert!(
+            coordinator
+                .history
+                .pending(
+                    selected,
+                    epoch,
+                    super::super::history::tracker::LaneKind::Backfill
+                )
+                .is_none()
+        );
+        assert!(coordinator.history.inflight(selected, epoch).is_none());
+    }
+
     #[test]
     fn exhausted_backwards_history_suppresses_further_older_requests_without_error() {
         let mut coordinator = coordinator();
@@ -6982,25 +7213,10 @@ mod tests {
             coordinator
                 .history
                 .coverage(&selected, ticket.provider)
-                .unwrap()
+                .expect("coverage")
                 .backwards_exhausted
         );
-        assert!(
-            coordinator
-                .history
-                .pending(
-                    &selected,
-                    ticket.provider,
-                    super::super::history::tracker::LaneKind::Backfill
-                )
-                .is_none()
-        );
-        assert!(
-            coordinator
-                .history
-                .inflight(&selected, ticket.provider)
-                .is_none()
-        );
+        assert_backfill_idle(&coordinator, &selected, ticket.provider);
         let farther_left = HistoryRange {
             start_unix_nanos: 0,
             end_unix_nanos: first_timestamp - 60_000_000_000,
@@ -7010,22 +7226,7 @@ mod tests {
                 .enqueue_history_request(&selected, generation, Some(farther_left))
                 .is_ok()
         );
-        assert!(
-            coordinator
-                .history
-                .inflight(&selected, ticket.provider)
-                .is_none()
-        );
-        assert!(
-            coordinator
-                .history
-                .pending(
-                    &selected,
-                    ticket.provider,
-                    super::super::history::tracker::LaneKind::Backfill
-                )
-                .is_none()
-        );
+        assert_backfill_idle(&coordinator, &selected, ticket.provider);
         assert!(coordinator.events.is_empty());
     }
 
@@ -7165,14 +7366,23 @@ mod tests {
     /// A provider that repeats the retained first bar for an older range has no older
     /// history. Taking that page as progress would ask for the same range again in a
     /// loop that spends the provider's request budget.
+    fn take_demand_error_scope(
+        coordinator: &mut Coordinator<'_>,
+        consumer_id: ConsumerId,
+    ) -> Option<crate::MarketDemandErrorScope> {
+        match coordinator
+            .events
+            .get_mut(&consumer_id)
+            .and_then(|events| events.demand_error.take())
+        {
+            Some(MarketRuntimeEvent::DemandError(error)) => Some(error.scope),
+            _ => None,
+        }
+    }
+
     #[test]
     fn an_older_page_repeating_the_first_bar_is_the_start_of_history() {
-        let mut coordinator = coordinator();
-        let consumer_id = consumer(1);
-        register(&mut coordinator, consumer_id);
-        coordinator
-            .events
-            .insert(consumer_id, ConsumerEvents::default());
+        let (mut coordinator, consumer_id) = coordinator_with_consumer();
         let selected = series();
         let provider_generation = ProviderGeneration(nonzero(1));
         coordinator
@@ -7194,14 +7404,8 @@ mod tests {
             start_unix_nanos: 0,
             end_unix_nanos: first_timestamp,
         };
-        let take_scope = |coordinator: &mut Coordinator<'_>| match coordinator
-            .events
-            .get_mut(&consumer_id)
-            .and_then(|events| events.demand_error.take())
-        {
-            Some(MarketRuntimeEvent::DemandError(error)) => Some(error.scope),
-            _ => None,
-        };
+        let take_scope =
+            |coordinator: &mut Coordinator<'_>| take_demand_error_scope(coordinator, consumer_id);
 
         let mut repeated = empty_history_snapshot(first_timestamp);
         repeated.bars = vec![repeated_first];
@@ -7313,7 +7517,7 @@ mod tests {
                 .expect("quote demand installs");
         }
         coordinator.reconcile_order_books();
-        let identity = (selected.provider.clone(), selected.instrument_id.clone());
+        let identity = (selected.provider.clone(), selected.instrument_id);
         let top_of_book_only = |coordinator: &Coordinator<'_>| {
             coordinator
                 .order_books
@@ -7385,8 +7589,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reopened_order_book_shows_the_new_display_session_instead_of_the_frozen_one() {
+    fn chart_with_depth_panel() -> (
+        Coordinator<'static>,
+        InstallProviderInstrument,
+        ConsumerId,
+        StreamRequirements,
+    ) {
         let mut coordinator = coordinator();
         let selected = hyperliquid_instrument();
         coordinator
@@ -7419,7 +7627,13 @@ mod tests {
             )
             .expect("order book demand installs");
         coordinator.reconcile_order_books();
-        let identity = (selected.provider.clone(), selected.instrument_id.clone());
+        (coordinator, selected, order_book_panel, quotes)
+    }
+
+    #[test]
+    fn reopened_order_book_shows_the_new_display_session_instead_of_the_frozen_one() {
+        let (mut coordinator, selected, order_book_panel, quotes) = chart_with_depth_panel();
+        let identity = (selected.provider, selected.instrument_id);
         let shown = |coordinator: &Coordinator<'_>| {
             coordinator
                 .display_depth
@@ -7496,19 +7710,17 @@ mod tests {
         register(&mut coordinator, first);
         register(&mut coordinator, second);
 
-        coordinator
-            .engine
-            .set_series_demand_with_streams(first, generation(7), &series, StreamRequirements::BARS)
-            .expect("bars-only first demand installs");
-        coordinator
-            .engine
-            .set_series_demand_with_streams(
-                second,
-                generation(7),
-                &series,
-                StreamRequirements::BARS,
-            )
-            .expect("bars-only second demand installs");
+        for id in [first, second] {
+            coordinator
+                .engine
+                .set_series_demand_with_streams(
+                    id,
+                    generation(7),
+                    &series,
+                    StreamRequirements::BARS,
+                )
+                .expect("bars-only demand installs");
+        }
         coordinator.reconcile_order_books();
         assert!(coordinator.order_books.is_empty());
 
@@ -7610,28 +7822,49 @@ mod tests {
         );
     }
 
-    #[test]
-    fn foreground_restore_recreates_rithmic_live_demand_across_idle_stop_overlap() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        let selected = series();
-        let selected_instrument = instrument();
-        register(&mut coordinator, consumer);
+    fn set_resource_class(
+        coordinator: &mut Coordinator<'_>,
+        consumer: ConsumerId,
+        class: ConsumerResourceClass,
+    ) {
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        coordinator.handle_resource_class(client(1), consumer, class, &reply);
+        result
+            .recv()
+            .expect("resource class reply arrives")
+            .expect("resource class transition succeeds");
+    }
+
+    fn install_foreground_bars(
+        coordinator: &mut Coordinator<'_>,
+        consumer: ConsumerId,
+        selected: &BarSeriesKey,
+        selected_instrument: &InstallProviderInstrument,
+    ) {
+        register(coordinator, consumer);
         coordinator
             .events
             .insert(consumer, ConsumerEvents::default());
         coordinator
-            .install_provider_instrument(&selected_instrument)
-            .expect("Rithmic instrument installs");
+            .install_provider_instrument(selected_instrument)
+            .expect("instrument installs");
         coordinator
             .engine
             .set_series_demand_with_streams(
                 consumer,
                 generation(1),
-                &selected,
+                selected,
                 StreamRequirements::BARS,
             )
-            .expect("foreground Rithmic demand installs");
+            .expect("foreground demand installs");
+    }
+
+    #[test]
+    fn foreground_restore_recreates_rithmic_live_demand_across_idle_stop_overlap() {
+        let mut coordinator = coordinator();
+        let consumer = consumer(1);
+        let selected = series();
+        install_foreground_bars(&mut coordinator, consumer, &selected, &instrument());
         coordinator
             .engine
             .install_history(
@@ -7647,33 +7880,21 @@ mod tests {
             .expect("initial Rithmic live handoff exists");
         assert!(coordinator.series.trade_contains_key(&selected));
 
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Background,
-            &reply,
         );
-        result
-            .recv()
-            .expect("background reply arrives")
-            .expect("consumer backgrounds");
         assert!(!coordinator.engine.has_subscription(&selected));
         assert!(coordinator.series.trades_are_empty());
 
         let provider_generation = ProviderGeneration(nonzero(1));
         coordinator.session_mut("rithmic").stop_pending = Some(provider_generation);
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Foreground,
-            &reply,
         );
-        result
-            .recv()
-            .expect("foreground reply arrives")
-            .expect("consumer returns to foreground");
         assert!(coordinator.engine.has_subscription(&selected));
         let live = coordinator
             .series
@@ -7714,7 +7935,7 @@ mod tests {
         other.instrument_id = "instrument:hyperliquid:BTC".into();
         coordinator.order_books.insert(
             (other.provider.clone(), other.instrument_id.clone()),
-            ProviderOrderBook::new(other.clone(), false),
+            ProviderOrderBook::new(other, false),
         );
         assert!(coordinator.has_provider_live_demand("hyperliquid"));
         assert!(!coordinator.has_provider_live_demand("rithmic"));
@@ -7730,22 +7951,7 @@ mod tests {
         let mut coordinator = coordinator();
         let consumer = consumer(1);
         let selected = series();
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
-        coordinator
-            .install_provider_instrument(&instrument())
-            .expect("Rithmic instrument installs");
-        coordinator
-            .engine
-            .set_series_demand_with_streams(
-                consumer,
-                generation(1),
-                &selected,
-                StreamRequirements::BARS,
-            )
-            .expect("foreground Rithmic demand installs");
+        install_foreground_bars(&mut coordinator, consumer, &selected, &instrument());
         coordinator
             .engine
             .install_history(
@@ -7757,33 +7963,21 @@ mod tests {
             )
             .expect("generation-one cache installs");
 
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Background,
-            &reply,
         );
-        result
-            .recv()
-            .expect("background reply arrives")
-            .expect("consumer backgrounds");
         coordinator
             .engine
             .begin_provider_session("rithmic", ProviderGeneration(nonzero(2)))
             .expect("provider advances while workspace is backgrounded");
 
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Foreground,
-            &reply,
         );
-        result
-            .recv()
-            .expect("foreground reply arrives")
-            .expect("consumer resumes from retained stale cache");
 
         let live = coordinator
             .series
@@ -7811,28 +8005,16 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn foreground_restore_recreates_candle_live_demand_across_idle_stop_overlap() {
+    fn foreground_candle_fixture() -> (Coordinator<'static>, ConsumerId, BarSeriesKey) {
         let mut coordinator = coordinator();
         let consumer = consumer(1);
         let selected = hyperliquid_series();
-        let selected_instrument = hyperliquid_instrument();
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
-        coordinator
-            .install_provider_instrument(&selected_instrument)
-            .expect("Hyperliquid instrument installs");
-        coordinator
-            .engine
-            .set_series_demand_with_streams(
-                consumer,
-                generation(1),
-                &selected,
-                StreamRequirements::BARS,
-            )
-            .expect("foreground Hyperliquid demand installs");
+        install_foreground_bars(
+            &mut coordinator,
+            consumer,
+            &selected,
+            &hyperliquid_instrument(),
+        );
         coordinator
             .engine
             .install_history(
@@ -7847,34 +8029,28 @@ mod tests {
             .ensure_realtime(&selected)
             .expect("initial Hyperliquid live handoff exists");
         assert!(coordinator.series.candle_contains_key(&selected));
+        (coordinator, consumer, selected)
+    }
 
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+    #[test]
+    fn foreground_restore_recreates_candle_live_demand_across_idle_stop_overlap() {
+        let (mut coordinator, consumer, selected) = foreground_candle_fixture();
+
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Background,
-            &reply,
         );
-        result
-            .recv()
-            .expect("background reply arrives")
-            .expect("consumer backgrounds");
         assert!(!coordinator.engine.has_subscription(&selected));
         assert!(coordinator.series.candles_are_empty());
 
         let provider_generation = ProviderGeneration(nonzero(1));
         coordinator.session_mut("hyperliquid").stop_pending = Some(provider_generation);
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Foreground,
-            &reply,
         );
-        result
-            .recv()
-            .expect("foreground reply arrives")
-            .expect("consumer returns to foreground");
         assert!(coordinator.engine.has_subscription(&selected));
         let live = coordinator
             .series
@@ -7919,52 +8095,19 @@ mod tests {
     #[test]
     fn foreground_restore_without_cache_waits_for_new_session_history_after_idle_stop() {
         let mut coordinator = coordinator();
-        let (history_sender, history_receiver) = std::sync::mpsc::sync_channel(1);
-        let history_sender = Box::leak(Box::new(history_sender));
-        coordinator.providers.records.insert(
-            "rithmic",
-            super::super::ProviderDispatchRecord {
-                descriptor: super::super::RITHMIC_DESCRIPTOR,
-                history: history_sender,
-                lifecycle: None,
-                realtime: None,
-                display_depth: None,
-                catalog: None,
-            },
-        );
+        let history_receiver = attach_history_receiver(&mut coordinator);
         let consumer = consumer(1);
         let selected = series();
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
-        coordinator
-            .install_provider_instrument(&instrument())
-            .expect("Rithmic instrument installs");
-        coordinator
-            .engine
-            .set_series_demand_with_streams(
-                consumer,
-                generation(1),
-                &selected,
-                StreamRequirements::BARS,
-            )
-            .expect("foreground Rithmic demand installs");
+        install_foreground_bars(&mut coordinator, consumer, &selected, &instrument());
         coordinator
             .ensure_realtime(&selected)
             .expect("initial Rithmic handoff exists");
 
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Background,
-            &reply,
         );
-        result
-            .recv()
-            .expect("background reply arrives")
-            .expect("consumer backgrounds");
         let first_generation = ProviderGeneration(nonzero(1));
         coordinator
             .engine
@@ -7972,15 +8115,10 @@ mod tests {
             .expect("completed idle stop ends the first provider session");
         assert!(coordinator.engine.series_snapshot(&selected).is_none());
 
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
+        set_resource_class(
+            &mut coordinator,
             consumer,
             ConsumerResourceClass::Foreground,
-            &reply,
-        );
-        result.recv().expect("foreground reply arrives").expect(
-            "foreground resume waits for the worker instead of failing unavailable history",
         );
         assert!(coordinator.engine.has_subscription(&selected));
         let live = coordinator
@@ -8028,6 +8166,35 @@ mod tests {
         })
     }
 
+    fn queue_client_poll_events(
+        coordinator: &mut Coordinator<'_>,
+        first: ConsumerId,
+        second: ConsumerId,
+        foreign: ConsumerId,
+    ) {
+        for value in 1..=(REALTIME_DRAIN_BUDGET + 44) {
+            let value = u64::try_from(value).expect("event index fits in u64");
+            coordinator
+                .events
+                .get_mut(&first)
+                .expect("first outbox")
+                .series
+                .push_back(queued_state(first, value));
+        }
+        coordinator
+            .events
+            .get_mut(&second)
+            .expect("second outbox")
+            .series
+            .push_back(queued_state(second, 1));
+        coordinator
+            .events
+            .get_mut(&foreign)
+            .expect("foreign outbox")
+            .series
+            .push_back(queued_state(foreign, 1));
+    }
+
     #[test]
     fn client_poll_batch_is_bounded_fair_and_scoped_to_its_owner() {
         let mut coordinator = coordinator();
@@ -8052,27 +8219,7 @@ mod tests {
                 .events
                 .insert(consumer_id, ConsumerEvents::default());
         }
-        for value in 1..=(REALTIME_DRAIN_BUDGET + 44) {
-            let value = u64::try_from(value).expect("event index fits in u64");
-            coordinator
-                .events
-                .get_mut(&first)
-                .expect("first outbox")
-                .series
-                .push_back(queued_state(first, value));
-        }
-        coordinator
-            .events
-            .get_mut(&second)
-            .expect("second outbox")
-            .series
-            .push_back(queued_state(second, 1));
-        coordinator
-            .events
-            .get_mut(&foreign)
-            .expect("foreign outbox")
-            .series
-            .push_back(queued_state(foreign, 1));
+        queue_client_poll_events(&mut coordinator, first, second, foreign);
 
         let (reply, result) = std::sync::mpsc::sync_channel(1);
         coordinator.handle_drain_client(
@@ -8179,12 +8326,7 @@ mod tests {
 
     #[test]
     fn catalog_search_callbacks_are_fenced_before_the_consumer_outbox() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         coordinator.command_fences.record(
             consumer,
             "rithmic".into(),
@@ -8244,12 +8386,7 @@ mod tests {
 
     #[test]
     fn each_providers_search_answer_reaches_one_consumer_without_replacing_another() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         for (provider, generation) in [("rithmic", 7), ("hyperliquid", 7), ("rithmic", 8)] {
             coordinator.command_fences.record(
                 consumer,
@@ -8295,7 +8432,7 @@ mod tests {
     fn unanswered_catalog_search_times_out_to_its_consumer_once() {
         let clock = Arc::new(super::super::clock::ScriptedClock::new(1_000_000_000));
         let mut coordinator = coordinator();
-        coordinator.clock = clock.clone();
+        coordinator.clock = Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock);
         let consumer = consumer(1);
         register(&mut coordinator, consumer);
         coordinator
@@ -8356,12 +8493,7 @@ mod tests {
 
     #[test]
     fn market_screen_callbacks_are_fenced_to_the_latest_generation() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         coordinator.command_fences.record(
             consumer,
             "hyperliquid".into(),
@@ -8418,12 +8550,7 @@ mod tests {
 
     #[test]
     fn overflowed_catalog_rejects_pending_market_screens() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         coordinator.command_fences.record(
             consumer,
             "hyperliquid".into(),
@@ -8475,12 +8602,7 @@ mod tests {
 
     #[test]
     fn market_scan_progress_is_fenced_until_its_pass_completes() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         coordinator.command_fences.record(
             consumer,
             "hyperliquid".into(),
@@ -8539,12 +8661,7 @@ mod tests {
 
     #[test]
     fn market_scan_rejections_end_only_the_current_scan() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         coordinator.command_fences.record(
             consumer,
             "hyperliquid".into(),
@@ -8575,12 +8692,7 @@ mod tests {
 
     #[test]
     fn overflowed_catalog_rejects_pending_market_scans() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         coordinator.command_fences.record(
             consumer,
             "hyperliquid".into(),
@@ -8673,12 +8785,7 @@ mod tests {
 
     #[test]
     fn startup_and_user_searches_have_independent_fences() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
+        let (mut coordinator, consumer) = coordinator_with_consumer();
         coordinator.command_fences.record(
             consumer,
             "hyperliquid".into(),
@@ -8742,6 +8849,48 @@ mod tests {
         );
     }
 
+    fn complete_catalog_search(
+        coordinator: &mut Coordinator<'_>,
+        owner: ConsumerId,
+        provider: &str,
+        dispatched: &Receiver<super::super::ProviderCatalogCommand>,
+    ) {
+        let search = crate::SearchProviderInstruments {
+            consumer_id: owner.0.get(),
+            search_generation: 7,
+            startup_resolve: false,
+            provider: provider.into(),
+            query: "EURUSD".into(),
+            maximum_results: 16,
+            categories: crate::InstrumentSearchCategories::ALL,
+            exchange: None,
+        };
+        let (reply, accepted) = std::sync::mpsc::sync_channel(1);
+        coordinator.handle_provider_search(client(1), search, &reply);
+        accepted
+            .recv()
+            .expect("recv should succeed")
+            .expect("accepted.recv should succeed");
+        assert!(matches!(dispatched.try_recv().expect("queued message"),
+                super::super::ProviderCatalogCommand::Search(search)
+                    if search.search_generation == 7));
+        coordinator.handle_catalog_search(crate::ProviderInstrumentSearchResult {
+            consumer_id: owner.0.get(),
+            provider: provider.into(),
+            provider_generation: 1,
+            search_generation: 7,
+            instruments: Vec::new(),
+        });
+        assert!(matches!(
+            coordinator
+                .events
+                .get_mut(&owner)
+                .expect("expected mutable entry")
+                .pop(),
+            Some(MarketRuntimeEvent::ProviderInstrumentSearchResult(_))
+        ));
+    }
+
     #[test]
     fn catalog_search_result_selection_preserves_search_identity() {
         use super::super::descriptors::{InstrumentRequest, SelectionRequest};
@@ -8771,33 +8920,7 @@ mod tests {
                     catalog: Some(&catalog),
                 },
             );
-            let search = crate::SearchProviderInstruments {
-                consumer_id: owner.0.get(),
-                search_generation: 7,
-                startup_resolve: false,
-                provider: descriptor.id.into(),
-                query: "EURUSD".into(),
-                maximum_results: 16,
-                categories: crate::InstrumentSearchCategories::ALL,
-                exchange: None,
-            };
-            let (reply, accepted) = std::sync::mpsc::sync_channel(1);
-            coordinator.handle_provider_search(client(1), search, &reply);
-            accepted.recv().unwrap().unwrap();
-            assert!(matches!(dispatched.try_recv().unwrap(),
-                super::super::ProviderCatalogCommand::Search(search)
-                    if search.search_generation == 7));
-            coordinator.handle_catalog_search(crate::ProviderInstrumentSearchResult {
-                consumer_id: owner.0.get(),
-                provider: descriptor.id.into(),
-                provider_generation: 1,
-                search_generation: 7,
-                instruments: Vec::new(),
-            });
-            assert!(matches!(
-                coordinator.events.get_mut(&owner).unwrap().pop(),
-                Some(MarketRuntimeEvent::ProviderInstrumentSearchResult(_))
-            ));
+            complete_catalog_search(&mut coordinator, owner, descriptor.id, &dispatched);
             let request = SelectionRequest {
                 consumer_id: owner.0.get(),
                 generation: 9,
@@ -8812,9 +8935,11 @@ mod tests {
                 streams: StreamRequirements::BARS,
                 viewport: None,
             };
-            coordinator.begin_selection(client(1), request).unwrap();
+            coordinator
+                .begin_selection(client(1), request)
+                .expect("begin selection");
             assert!(
-                matches!(dispatched.try_recv().unwrap(),
+                matches!(dispatched.try_recv().expect("queued message"),
                 super::super::ProviderCatalogCommand::Select(selection)
                     if selection.search_generation == 7 && selection.selection_generation == 9),
                 "{} must select against the search that produced the result",
@@ -8842,9 +8967,61 @@ mod tests {
         resolved
     }
 
+    fn request_default_twice(
+        coordinator: &mut Coordinator<'_>,
+        owner: ConsumerId,
+        dispatched: &Receiver<super::super::ProviderCatalogCommand>,
+    ) -> InstallProviderInstrument {
+        use super::super::descriptors::{InstrumentRequest, SelectionRequest};
+        let request = SelectionRequest {
+            consumer_id: owner.0.get(),
+            generation: 9,
+            instrument: InstrumentRequest::Default,
+            interval: aeris_market_data::ChartInterval::Minute1,
+            streams: StreamRequirements::BARS,
+            viewport: None,
+        };
+        coordinator
+            .begin_selection(client(1), request.clone())
+            .expect("default request");
+        assert!(matches!(
+            dispatched.try_recv().expect("catalog resolution dispatched"),
+            super::super::ProviderCatalogCommand::Select(selection)
+                if selection.startup_resolve
+                    && selection.selection_generation == 9
+                    && selection.symbol == "BTC"
+        ));
+        assert!(matches!(
+            coordinator
+                .events
+                .get_mut(&owner)
+                .expect("expected mutable entry")
+                .selection_outcomes
+                .pop_front(),
+            Some(MarketRuntimeEvent::SelectionOutcome(
+                super::super::SelectionOutcome::Selected { .. }
+            ))
+        ));
+        let resolved = resolved_default_terms();
+        coordinator
+            .begin_selection(
+                client(1),
+                SelectionRequest {
+                    generation: 10,
+                    ..request
+                },
+            )
+            .expect("newer default selection");
+        assert!(matches!(
+            dispatched.try_recv().expect("new terms resolution"),
+            super::super::ProviderCatalogCommand::Select(selection)
+                if selection.selection_generation == 10
+        ));
+        resolved
+    }
+
     #[test]
     fn fresh_default_requests_verified_contract_terms_before_selection() {
-        use super::super::descriptors::{InstrumentRequest, SelectionRequest};
         let mut coordinator = coordinator();
         let owner = consumer(1);
         register(&mut coordinator, owner);
@@ -8870,50 +9047,7 @@ mod tests {
                 catalog: Some(&catalog),
             },
         );
-        let request = SelectionRequest {
-            consumer_id: owner.0.get(),
-            generation: 9,
-            instrument: InstrumentRequest::Default,
-            interval: aeris_market_data::ChartInterval::Minute1,
-            streams: StreamRequirements::BARS,
-            viewport: None,
-        };
-        coordinator
-            .begin_selection(client(1), request.clone())
-            .expect("default request");
-        assert!(matches!(
-            dispatched.try_recv().expect("catalog resolution dispatched"),
-            super::super::ProviderCatalogCommand::Select(selection)
-                if selection.startup_resolve
-                    && selection.selection_generation == 9
-                    && selection.symbol == "BTC"
-        ));
-        assert!(matches!(
-            coordinator
-                .events
-                .get_mut(&owner)
-                .unwrap()
-                .selection_outcomes
-                .pop_front(),
-            Some(MarketRuntimeEvent::SelectionOutcome(
-                super::super::SelectionOutcome::Selected { .. }
-            ))
-        ));
-        let resolved = resolved_default_terms();
-        coordinator
-            .begin_selection(
-                client(1),
-                SelectionRequest {
-                    generation: 10,
-                    ..request
-                },
-            )
-            .expect("newer default selection");
-        assert!(matches!(
-            dispatched.try_recv().expect("new terms resolution"),
-            super::super::ProviderCatalogCommand::Select(selection)
-                if selection.selection_generation == 10
-        ));
+        let resolved = request_default_twice(&mut coordinator, owner, &dispatched);
         coordinator.handle_catalog_selection(owner.0.get(), 9, resolved.clone());
         let provisional = coordinator
             .catalog
@@ -8938,7 +9072,7 @@ mod tests {
             coordinator
                 .events
                 .get_mut(&owner)
-                .unwrap()
+                .expect("expected mutable entry")
                 .startup_catalog_selection,
             Some(MarketRuntimeEvent::ProviderInstrumentSelection(_))
         ));
@@ -8981,13 +9115,18 @@ mod tests {
         };
         coordinator.handle_bound_provider_event(connected(retired));
         assert!(
-            coordinator.events.get_mut(&owner).unwrap().pop().is_none(),
+            coordinator
+                .events
+                .get_mut(&owner)
+                .expect("expected mutable entry")
+                .pop()
+                .is_none(),
             "retired Connected must not publish CatalogReady"
         );
         assert_eq!(coordinator.provider_epochs.stale_counts().0, 1);
         coordinator.handle_bound_provider_event(connected(current));
         assert!(matches!(
-            coordinator.events.get_mut(&owner).unwrap().pop(),
+            coordinator.events.get_mut(&owner).expect("expected mutable entry").pop(),
             Some(MarketRuntimeEvent::CatalogReady { provider }) if provider == "hyperliquid"
         ));
     }
@@ -9027,26 +9166,19 @@ mod tests {
 
     #[test]
     fn startup_and_user_selections_reach_the_consumer_independently() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
-        coordinator.command_fences.record_operation(
+        let (mut coordinator, consumer) = coordinator_with_consumer();
+        coordinator.command_fences.record_selection(
             consumer,
             "rithmic".into(),
             super::super::CommandKind::StartupResolve,
             17,
-            true,
             coordinator.clock.monotonic(),
         );
-        coordinator.command_fences.record_operation(
+        coordinator.command_fences.record_selection(
             consumer,
             "rithmic".into(),
             super::super::CommandKind::Select,
             3,
-            true,
             coordinator.clock.monotonic(),
         );
 
@@ -9082,18 +9214,12 @@ mod tests {
 
     #[test]
     fn catalog_selection_callbacks_are_fenced_before_installation() {
-        let mut coordinator = coordinator();
-        let consumer = consumer(1);
-        register(&mut coordinator, consumer);
-        coordinator
-            .events
-            .insert(consumer, ConsumerEvents::default());
-        coordinator.command_fences.record_operation(
+        let (mut coordinator, consumer) = coordinator_with_consumer();
+        coordinator.command_fences.record_selection(
             consumer,
             "rithmic".into(),
             super::super::CommandKind::Select,
             12,
-            true,
             coordinator.clock.monotonic(),
         );
 
@@ -9154,12 +9280,11 @@ mod tests {
                 .engine
                 .begin_provider_session(&resolved.provider, ProviderGeneration(nonzero(2)))
                 .expect("provider session");
-            coordinator.command_fences.record_operation(
+            coordinator.command_fences.record_selection(
                 consumer,
                 resolved.provider.clone(),
                 super::super::CommandKind::Select,
                 12,
-                true,
                 coordinator.clock.monotonic(),
             );
             let mut resolution = resolved.clone();
@@ -9265,24 +9390,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resource_class_transitions_reset_trade_tape_stream_continuity() {
-        let mut coordinator = coordinator();
-        let (history_sender, _history_receiver) = std::sync::mpsc::sync_channel(8);
-        coordinator.providers.records.insert(
-            "rithmic",
-            super::super::ProviderDispatchRecord {
-                descriptor: super::super::RITHMIC_DESCRIPTOR,
-                history: Box::leak(Box::new(history_sender)),
-                lifecycle: None,
-                realtime: None,
-                display_depth: None,
-                catalog: None,
-            },
-        );
-        let owner = consumer(1);
-        let peer = consumer(2);
-        let inst = instrument();
+    fn install_trade_tape_consumers(
+        coordinator: &mut Coordinator<'_>,
+        owner: ConsumerId,
+        peer: ConsumerId,
+        inst: &InstallProviderInstrument,
+    ) {
         let selected = series();
         coordinator.attached.insert(client(1));
         for id in [owner, peer] {
@@ -9299,7 +9412,7 @@ mod tests {
             .begin_provider_session("rithmic", ProviderGeneration(nonzero(1)))
             .expect("provider session");
         coordinator
-            .install_provider_instrument(&inst)
+            .install_provider_instrument(inst)
             .expect("instrument installs");
         for id in [owner, peer] {
             coordinator
@@ -9313,34 +9426,45 @@ mod tests {
                 .expect("series and trade demand installs");
         }
         coordinator.reconcile_order_books();
+    }
 
+    fn push_tape_trade(
+        coordinator: &mut Coordinator<'_>,
+        inst: &InstallProviderInstrument,
+        seq: u64,
+    ) {
         let key = (inst.provider.clone(), inst.instrument_id.clone());
-        let push_trade = |coordinator: &mut Coordinator<'_>, seq: u64| {
-            let book = coordinator.order_books.get_mut(&key).expect("order book");
-            let ts = 1_700_000_000_000_000_000_i64 + i64::try_from(seq).unwrap() * 1_000_000_000;
-            let trade = aeris_market_data::MarketTrade {
-                metadata: aeris_market_data::EventMetadata {
-                    provider_id: inst.provider.clone(),
-                    instrument_id: inst.instrument_id.clone(),
-                    entitlement_id: inst.entitlement_id.clone(),
-                    source_sequence: seq,
-                    session_generation: 1,
-                    timestamps: aeris_market_data::QualifiedTimestamp {
-                        exchange_unix_nanos: Some(ts),
-                        provider_unix_nanos: Some(ts),
-                        received_unix_nanos: ts,
-                    },
+        let book = coordinator.order_books.get_mut(&key).expect("order book");
+        let ts = 1_700_000_000_000_000_000_i64
+            + i64::try_from(seq).expect("fixture fits i64") * 1_000_000_000;
+        let trade = aeris_market_data::MarketTrade {
+            metadata: aeris_market_data::EventMetadata {
+                provider_id: inst.provider.clone(),
+                instrument_id: inst.instrument_id.clone(),
+                entitlement_id: inst.entitlement_id.clone(),
+                source_sequence: seq,
+                session_generation: 1,
+                timestamps: aeris_market_data::QualifiedTimestamp {
+                    exchange_unix_nanos: Some(ts),
+                    provider_unix_nanos: Some(ts),
+                    received_unix_nanos: ts,
                 },
-                trade_id: format!("t-{seq}"),
-                price: 10_000,
-                quantity: 1,
-                aggressor: aeris_market_data::AggressorSide::Buy,
-            };
-            assert!(book.accept_recent_trade(&trade));
+            },
+            trade_id: format!("t-{seq}"),
+            price: 10_000,
+            quantity: 1,
+            aggressor: aeris_market_data::AggressorSide::Buy,
         };
+        assert!(book.accept_recent_trade(&trade));
+    }
 
+    fn assert_initial_tape_delivery(
+        coordinator: &mut Coordinator<'_>,
+        owner: ConsumerId,
+        inst: &InstallProviderInstrument,
+    ) {
         // Initial foreground publish starts with a covering Reset, then Appends.
-        push_trade(&mut coordinator, 1);
+        push_tape_trade(coordinator, inst, 1);
         coordinator.publish_trade_tape_to_consumer(owner);
         let first = coordinator
             .events
@@ -9355,7 +9479,7 @@ mod tests {
                 if matches!(update.operation, crate::MarketTradeTapeOperation::Reset { ref trades } if trades.len() == 1)
         ));
 
-        push_trade(&mut coordinator, 2);
+        push_tape_trade(coordinator, inst, 2);
         coordinator.publish_trade_tape_to_consumer(owner);
         assert!(matches!(
             coordinator
@@ -9367,38 +9491,9 @@ mod tests {
             Some(MarketRuntimeEvent::TradeTapeUpdate(update))
                 if matches!(update.operation, crate::MarketTradeTapeOperation::Append { from_ordinal: 2, ref trades } if trades.len() == 1)
         ));
+    }
 
-        // Queue one more trade while visible, then hide to Background: queued tape updates
-        // must be purged so nothing leaks while hidden and cursor must reset.
-        push_trade(&mut coordinator, 3);
-        coordinator.publish_trade_tape_to_consumer(owner);
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
-            owner,
-            ConsumerResourceClass::Background,
-            &reply,
-        );
-        result.recv().expect("reply").expect("background succeeds");
-        assert!(
-            coordinator
-                .events
-                .get(&owner)
-                .expect("events")
-                .tape_updates
-                .is_empty(),
-            "hiding a pane must purge queued incremental tape updates"
-        );
-
-        // Return to Foreground: must send a covering Reset (not a gapped Append).
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
-            owner,
-            ConsumerResourceClass::Foreground,
-            &reply,
-        );
-        result.recv().expect("reply").expect("foreground succeeds");
+    fn assert_restored_tape(coordinator: &mut Coordinator<'_>, owner: ConsumerId) {
         let mut drained = Vec::new();
         while let Some(event) = coordinator
             .events
@@ -9418,11 +9513,50 @@ mod tests {
                     .all(|u| matches!(u.operation, crate::MarketTradeTapeOperation::Reset { .. })),
             "restoring Foreground must emit a covering Reset, never a gapped Append: {drained:?}"
         );
+    }
 
+    #[test]
+    fn resource_class_transitions_reset_trade_tape_stream_continuity() {
+        let mut coordinator = coordinator();
+        let (history_sender, _history_receiver) = std::sync::mpsc::sync_channel(8);
+        coordinator.providers.records.insert(
+            "rithmic",
+            super::super::ProviderDispatchRecord {
+                descriptor: super::super::RITHMIC_DESCRIPTOR,
+                history: Box::leak(Box::new(history_sender)),
+                lifecycle: None,
+                realtime: None,
+                display_depth: None,
+                catalog: None,
+            },
+        );
+        let owner = consumer(1);
+        let peer = consumer(2);
+        let inst = instrument();
+        install_trade_tape_consumers(&mut coordinator, owner, peer, &inst);
+        assert_initial_tape_delivery(&mut coordinator, owner, &inst);
+        // Queue one more trade while visible, then hide to Background: queued tape updates
+        // must be purged so nothing leaks while hidden and cursor must reset.
+        push_tape_trade(&mut coordinator, &inst, 3);
+        coordinator.publish_trade_tape_to_consumer(owner);
+        set_resource_class(&mut coordinator, owner, ConsumerResourceClass::Background);
+        assert!(
+            coordinator
+                .events
+                .get(&owner)
+                .expect("events")
+                .tape_updates
+                .is_empty(),
+            "hiding a pane must purge queued incremental tape updates"
+        );
+
+        // Return to Foreground: must send a covering Reset (not a gapped Append).
+        set_resource_class(&mut coordinator, owner, ConsumerResourceClass::Foreground);
+        assert_restored_tape(&mut coordinator, owner);
         // Now simulate a rapid Background->Foreground toggle that coalesced into just
         // Foreground after the pane's mailbox purged an in-flight Append: Foreground
         // must still emit a covering Reset.
-        push_trade(&mut coordinator, 4);
+        push_tape_trade(&mut coordinator, &inst, 4);
         coordinator.publish_trade_tape_to_consumer(owner);
         let _ = coordinator
             .events
@@ -9430,17 +9564,7 @@ mod tests {
             .expect("events")
             .tape_updates
             .pop_front();
-        let (reply, result) = std::sync::mpsc::sync_channel(1);
-        coordinator.handle_resource_class(
-            client(1),
-            owner,
-            ConsumerResourceClass::Foreground,
-            &reply,
-        );
-        result
-            .recv()
-            .expect("reply")
-            .expect("coalesced foreground succeeds");
+        set_resource_class(&mut coordinator, owner, ConsumerResourceClass::Foreground);
         let mut recovered = Vec::new();
         while let Some(event) = coordinator
             .events

@@ -3,7 +3,9 @@
 
 use std::{cmp::Reverse, collections::BTreeMap};
 
-use aeris_market_data::{DepthLevel, DepthSnapshot, EventMetadata, QuoteLevel, TopOfBookQuote};
+use aeris_market_data::{
+    DepthLevel, DepthSnapshot, EventMetadata, QualifiedTimestamp, QuoteLevel, TopOfBookQuote,
+};
 
 use crate::error::{CryptoError, CryptoResult};
 
@@ -12,6 +14,35 @@ pub const DEFAULT_MAX_BOOK_LEVELS: usize = 1_000;
 
 /// Hard upper bound matching `market_runtime`'s canonical `OrderBook` capacity.
 pub const MAXIMUM_BOOK_LEVELS: usize = 4_096;
+
+/// Identity shared by quote and depth projections of one local book event.
+#[derive(Clone, Copy)]
+pub struct BookEvent<'a> {
+    pub instrument_id: &'a str,
+    pub entitlement_id: &'a str,
+    pub session_generation: u64,
+    pub source_sequence: u64,
+    pub received_unix_nanos: i64,
+}
+
+impl BookEvent<'_> {
+    /// The local book feeds use exchange time for both source clocks.
+    #[must_use]
+    pub fn metadata(self, provider_id: &str, exchange_nanos: i64) -> EventMetadata {
+        EventMetadata {
+            provider_id: provider_id.to_owned(),
+            instrument_id: self.instrument_id.to_owned(),
+            entitlement_id: self.entitlement_id.to_owned(),
+            source_sequence: self.source_sequence,
+            session_generation: self.session_generation,
+            timestamps: QualifiedTimestamp {
+                exchange_unix_nanos: Some(exchange_nanos),
+                provider_unix_nanos: Some(exchange_nanos),
+                received_unix_nanos: self.received_unix_nanos,
+            },
+        }
+    }
+}
 
 /// One parsed price-level update (`quantity == 0` deletes the price level).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -418,6 +449,26 @@ mod tests {
                 received_unix_nanos: 1_000_000,
             },
         }
+    }
+
+    #[test]
+    fn local_book_metadata_preserves_distinct_session_sequence_and_clocks() {
+        let metadata = super::BookEvent {
+            instrument_id: "spot:ETH",
+            entitlement_id: "public",
+            session_generation: 7,
+            source_sequence: 231,
+            received_unix_nanos: 9_123_456,
+        }
+        .metadata("venue", 8_000_000);
+        assert_eq!(metadata.provider_id, "venue");
+        assert_eq!(metadata.instrument_id, "spot:ETH");
+        assert_eq!(metadata.entitlement_id, "public");
+        assert_eq!(metadata.session_generation, 7);
+        assert_eq!(metadata.source_sequence, 231);
+        assert_eq!(metadata.timestamps.exchange_unix_nanos, Some(8_000_000));
+        assert_eq!(metadata.timestamps.provider_unix_nanos, Some(8_000_000));
+        assert_eq!(metadata.timestamps.received_unix_nanos, 9_123_456);
     }
 
     #[test]

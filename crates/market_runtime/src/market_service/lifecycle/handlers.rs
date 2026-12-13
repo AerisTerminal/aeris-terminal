@@ -7,6 +7,53 @@ use crate::market_service::{
 use aeris_observability::diagnostic;
 
 impl Coordinator<'_> {
+    fn reset_provider_series(
+        &mut self,
+        provider: &str,
+        generation: ProviderGeneration,
+        model: LiveModel,
+    ) {
+        self.quotes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_provider(provider);
+        if model == LiveModel::ProviderCandles {
+            self.clear_provider_display_depth(provider);
+            if self
+                .providers
+                .descriptor(provider)
+                .is_some_and(|descriptor| {
+                    descriptor.capabilities.candle_demand_policy
+                        == crate::market_service::CandleDemandPolicy::ReconcileAfterSelection
+                })
+            {
+                self.session_mut(provider).demand_dirty = true;
+            }
+        }
+        self.invalidate_provider_live_market(provider, generation);
+        self.history.cancel_provider(provider);
+        let series = self
+            .series
+            .keys()
+            .filter(|series| series.provider_id == provider)
+            .cloned()
+            .collect::<Vec<_>>();
+        for selected in &series {
+            if let Some(live) = self.series.trade_lifecycle_mut(selected) {
+                live.reset_trade(generation);
+            } else if let Some(live) = self.series.candle_mut(selected) {
+                live.reset(generation);
+            }
+            self.broadcast_series_recovery_for(
+                selected,
+                "Provider live session changed; covering history is reloading",
+            );
+        }
+        for selected in series {
+            self.request_series_history_recovery(&selected, generation);
+        }
+    }
+
     pub(in crate::market_service) fn begin_lifecycle_session(
         &mut self,
         provider: &str,
@@ -32,45 +79,7 @@ impl Coordinator<'_> {
             return;
         }
         if current.is_some_and(|current| generation > current) {
-            self.quotes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear_provider(provider);
-            if model == LiveModel::ProviderCandles {
-                self.clear_provider_display_depth(provider);
-                if self
-                    .providers
-                    .descriptor(provider)
-                    .is_some_and(|descriptor| {
-                        descriptor.capabilities.candle_demand_policy
-                            == crate::market_service::CandleDemandPolicy::ReconcileAfterSelection
-                    })
-                {
-                    self.session_mut(provider).demand_dirty = true;
-                }
-            }
-            self.invalidate_provider_live_market(provider, generation);
-            self.history.cancel_provider(provider);
-            let series = self
-                .series
-                .keys()
-                .filter(|series| series.provider_id == provider)
-                .cloned()
-                .collect::<Vec<_>>();
-            for selected in &series {
-                if let Some(live) = self.series.trade_lifecycle_mut(selected) {
-                    live.reset_trade(generation);
-                } else if let Some(live) = self.series.candle_mut(selected) {
-                    live.reset(generation);
-                }
-                self.broadcast_series_recovery_for(
-                    selected,
-                    "Provider live session changed; covering history is reloading",
-                );
-            }
-            for selected in series {
-                self.request_series_history_recovery(&selected, generation);
-            }
+            self.reset_provider_series(provider, generation, model);
         }
         if self
             .engine
@@ -78,6 +87,33 @@ impl Coordinator<'_> {
             .is_ok()
         {
             self.broadcast_provider_for(provider, None);
+        }
+    }
+
+    fn retry_missing_trade_history(
+        &mut self,
+        missing_trades: Vec<BarSeriesKey>,
+        generation: ProviderGeneration,
+    ) {
+        for series in missing_trades {
+            if let Some(epoch) = self
+                .provider_epochs
+                .current(&series.provider_id, generation.0.get())
+            {
+                if self.history.inflight(&series, epoch).is_none() {
+                    // The provider session is now confirmed online: clear any
+                    // transient retry backoff from a pre-online DNS/connect race
+                    // so all charts recover together without staggered timers.
+                    self.history.clear_retry(
+                        &series,
+                        epoch,
+                        super::super::history::tracker::LaneKind::Current,
+                    );
+                    self.request_series_history_recovery(&series, generation);
+                }
+            } else {
+                self.request_series_history_recovery(&series, generation);
+            }
         }
     }
 
@@ -142,26 +178,7 @@ impl Coordinator<'_> {
                 self.transition_candle_series(&series, SeriesInput::Online(epoch));
             }
         }
-        for series in missing_trades {
-            if let Some(epoch) = self
-                .provider_epochs
-                .current(&series.provider_id, generation.0.get())
-            {
-                if self.history.inflight(&series, epoch).is_none() {
-                    // The provider session is now confirmed online: clear any
-                    // transient retry backoff from a pre-online DNS/connect race
-                    // so all charts recover together without staggered timers.
-                    self.history.clear_retry(
-                        &series,
-                        epoch,
-                        super::super::history::tracker::LaneKind::Current,
-                    );
-                    self.request_series_history_recovery(&series, generation);
-                }
-            } else {
-                self.request_series_history_recovery(&series, generation);
-            }
-        }
+        self.retry_missing_trade_history(missing_trades, generation);
     }
 
     pub(in crate::market_service) fn mark_lifecycle_recovering(
@@ -332,6 +349,20 @@ impl Coordinator<'_> {
         }
     }
 
+    fn recover_trade_identity(&mut self, provider: &str, generation: ProviderGeneration) {
+        self.mark_lifecycle_recovering(
+            provider,
+            generation.0.get(),
+            LiveModel::TradeBuilt,
+            "Trade-built live session identity requires recovery",
+        );
+        for (series, live) in self.series.trade_lifecycle_iter_mut() {
+            if series.provider_id == provider {
+                live.recover_trade(RecoveryReason::ProviderReconnected);
+            }
+        }
+    }
+
     /// Classify aggregation failures before exposing point-in-time trade data
     /// to bar-aligned studies; one failing cadence must not retire its siblings.
     pub(in crate::market_service) fn accept_lifecycle_trade(
@@ -354,22 +385,12 @@ impl Coordinator<'_> {
         if trade.metadata.provider_id != provider
             || trade.metadata.session_generation != generation.0.get()
         {
-            self.mark_lifecycle_recovering(
-                provider,
-                generation.0.get(),
-                LiveModel::TradeBuilt,
-                "Trade-built live session identity requires recovery",
-            );
-            for (series, live) in self.series.trade_lifecycle_iter_mut() {
-                if series.provider_id == provider {
-                    live.recover_trade(RecoveryReason::ProviderReconnected);
-                }
-            }
+            self.recover_trade_identity(provider, generation);
             return;
         }
         self.evaluate_price_alert_trade(trade);
-        let instrument_id = trade.metadata.instrument_id.clone();
-        let entitlement_id = trade.metadata.entitlement_id.clone();
+        let instrument_id = &trade.metadata.instrument_id;
+        let entitlement_id = &trade.metadata.entitlement_id;
         let observed_unix_nanos = trade
             .metadata
             .timestamps
@@ -401,11 +422,11 @@ impl Coordinator<'_> {
             .get_mut(&(provider.to_string(), instrument_id.clone()))
             .is_some_and(|order_book| order_book.accept_recent_trade(trade));
         if trade_changed {
-            self.broadcast_order_book(provider, &instrument_id);
+            self.broadcast_order_book(provider, instrument_id);
             self.publish_non_bar_study_change(
                 provider,
-                &instrument_id,
-                &entitlement_id,
+                instrument_id,
+                entitlement_id,
                 MarketStream::Trades,
                 observed_unix_nanos,
             );

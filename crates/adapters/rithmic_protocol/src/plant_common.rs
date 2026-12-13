@@ -5,8 +5,8 @@ use core::fmt;
 /// Borrowed provider routing identity sent on every account-scoped request.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct RithmicAccountKey<'a> {
-    pub fcm_id: &'a str,
-    pub ib_id: &'a str,
+    pub fcm: &'a str,
+    pub ib: &'a str,
     pub account_id: &'a str,
 }
 
@@ -14,8 +14,8 @@ impl fmt::Debug for RithmicAccountKey<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("RithmicAccountKey")
-            .field("fcm_id", &self.fcm_id)
-            .field("ib_id", &self.ib_id)
+            .field("fcm_id", &self.fcm)
+            .field("ib_id", &self.ib)
             .field("account_id", &"[REDACTED]")
             .finish()
     }
@@ -198,8 +198,8 @@ pub(crate) mod wire {
     }
 
     pub(crate) fn validate_account(account: RithmicAccountKey<'_>) -> Result<(), ProtocolError> {
-        validate_string("fcm_id", account.fcm_id)?;
-        validate_string("ib_id", account.ib_id)?;
+        validate_string("fcm_id", account.fcm)?;
+        validate_string("ib_id", account.ib)?;
         validate_string("account_id", account.account_id)
     }
 

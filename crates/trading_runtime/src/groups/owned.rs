@@ -23,6 +23,51 @@ use crate::{
 };
 use aeris_trading::{OrderEventReason, RejectReason};
 
+struct OwnedEvent {
+    kind: OrderEventKind,
+    reason: OrderEventReason,
+    event_unix_nanos: i64,
+    detail: String,
+    provenance: aeris_trading::TradingProvenance,
+}
+
+impl OwnedEvent {
+    fn build(
+        self,
+        order: &Order,
+        sequence: u64,
+    ) -> Result<OrderEvent, aeris_trading::TradingValidationError> {
+        let event = OrderEvent {
+            id: OrderEventId::try_new(format!("sim-event-{sequence}"))?,
+            order_id: order.id.clone(),
+            sequence,
+            kind: self.kind,
+            reason: Some(self.reason),
+            event_unix_nanos: self.event_unix_nanos,
+            detail: Some(self.detail),
+            note: None,
+            provenance: self.provenance,
+        };
+        event.validate()?;
+        Ok(event)
+    }
+    fn modification(
+        order: &Order,
+        sequence: u64,
+        now: i64,
+        reason: OrderEventReason,
+        detail: &str,
+    ) -> Result<OrderEvent, aeris_trading::TradingValidationError> {
+        Self {
+            kind: OrderEventKind::Modified,
+            reason,
+            event_unix_nanos: now,
+            detail: detail.to_owned(),
+            provenance: order.provenance.clone(),
+        }
+        .build(order, sequence)
+    }
+}
 /// A group leg's planned activation: reprice and resize the held order, then activate it.
 struct LegActivation {
     order: Order,
@@ -99,7 +144,7 @@ impl TradingCore {
                 status: GroupStatus::Pending,
                 entry: Some(entry.id.clone()),
                 legs: Vec::new(),
-                management: Default::default(),
+                management: super::model::StopManagement::default(),
                 template: None,
                 revision: 0,
             });
@@ -118,7 +163,7 @@ impl TradingCore {
         sequence: u64,
     ) -> Result<OrderStep, RejectReason> {
         let mut step = OrderStep::new(sequence + 1);
-        if self.state.orders.open_orders().count() >= MAXIMUM_OPEN_ORDERS {
+        if self.state.orders.open_count() >= MAXIMUM_OPEN_ORDERS {
             return Err(RejectReason::CapacityExceeded);
         }
         if group.legs.is_empty()
@@ -235,6 +280,33 @@ impl TradingCore {
         })
     }
 
+    fn bracket_to_retire(&self) -> Result<Option<String>, &'static str> {
+        let mut total = 0;
+        let mut live = 0;
+        for group in self
+            .state
+            .order_groups
+            .values()
+            .filter(|g| g.kind == GroupKind::Bracket)
+        {
+            total += 1;
+            if matches!(group.status, GroupStatus::Pending | GroupStatus::Active) {
+                live += 1;
+            }
+        }
+        if live >= MAXIMUM_MANAGED_BRACKETS {
+            return Err("active managed bracket limit reached");
+        }
+        // Retained terminal groups stay bounded the way terminal legacy brackets did: the
+        // oldest one leaves when the total reaches the cap.
+        if total >= MAXIMUM_MANAGED_BRACKETS {
+            self.retired_owned_group()
+                .map(Some)
+                .ok_or("active managed bracket limit reached")
+        } else {
+            Ok(None)
+        }
+    }
     /// Places a simulated bracket under group authority: the entry, its held legs and the
     /// pending group are one order step, so a failed commit leaves none of them behind.
     pub(super) fn place_owned_bracket(
@@ -243,34 +315,10 @@ impl TradingCore {
         template: &BracketStrategyTemplate,
     ) -> Result<PlacementOutcome, String> {
         let group_id = entry_command.client_order_id.as_str().to_string();
-        if let Some(group) = self.state.order_groups.get(&group_id).cloned() {
-            return Ok(PlacementOutcome::Managed(
-                self.managed_bracket_view(&group)?,
-            ));
+        if let Some(group) = self.state.order_groups.get(&group_id) {
+            return Ok(PlacementOutcome::Managed(self.managed_bracket_view(group)?));
         }
-        let bracket_groups = self
-            .state
-            .order_groups
-            .values()
-            .filter(|group| group.kind == GroupKind::Bracket)
-            .collect::<Vec<_>>();
-        let live = bracket_groups
-            .iter()
-            .filter(|group| matches!(group.status, GroupStatus::Pending | GroupStatus::Active))
-            .count();
-        if live >= MAXIMUM_MANAGED_BRACKETS {
-            return Err("active managed bracket limit reached".to_string());
-        }
-        // Retained terminal groups stay bounded the way terminal legacy brackets did: the
-        // oldest one leaves when the total reaches the cap.
-        let retired = if bracket_groups.len() >= MAXIMUM_MANAGED_BRACKETS {
-            Some(
-                self.retired_owned_group()
-                    .ok_or_else(|| "active managed bracket limit reached".to_string())?,
-            )
-        } else {
-            None
-        };
+        let retired = self.bracket_to_retire()?;
         let instrument = self
             .state
             .instruments
@@ -285,7 +333,7 @@ impl TradingCore {
         let leg_count = 1 + target_quantities.len();
         // Held legs are real orders and share the open-order capacity bound; the entry's own
         // admission runs afterwards with its usual checks.
-        if self.state.orders.open_orders().count() + 1 + leg_count > MAXIMUM_OPEN_ORDERS {
+        if self.state.orders.open_count() + 1 + leg_count > MAXIMUM_OPEN_ORDERS {
             return Err(RejectReason::CapacityExceeded.to_string());
         }
         let sequence = self.state.next_sequence;
@@ -299,36 +347,23 @@ impl TradingCore {
             &entry,
             template,
             &target_quantities,
-            base,
-            tick_units,
+            base.zip(tick_units),
             sequence + 1,
         )?;
         let mut inserted = Vec::with_capacity(1 + leg_count);
-        inserted.push((entry.clone(), entry_event));
+        let group = Self::bracket_group(
+            &group_id,
+            template,
+            &entry,
+            GroupStatus::Pending,
+            prepared.legs,
+        )?;
+        inserted.push((entry, entry_event));
         inserted.extend(prepared.orders);
-        let group = OrderGroup {
-            group_id: group_id.clone(),
-            account_id: entry.account_id.clone(),
-            instrument_id: entry.instrument_id.clone(),
-            kind: GroupKind::Bracket,
-            status: GroupStatus::Pending,
-            entry: Some(entry.id.clone()),
-            legs: prepared.legs,
-            management: super::model::StopManagement {
-                trailing: template.trailing_stop,
-                break_even: template.break_even,
-                entry_price: None,
-            },
-            template: Some((template.template_id.clone(), template.revision)),
-            revision: 1,
-        };
-        group
-            .validate()
-            .map_err(|error| format!("invalid order group: {error:?}"))?;
         let mut step = OrderStep::new(prepared.next_sequence);
         step.deleted_groups.extend(retired);
         step.inserted = inserted;
-        step.groups.push(group.clone());
+        step.groups.push(group);
         self.commit_order_step(step, Vec::new())?;
         Ok(PlacementOutcome::Managed(
             self.managed_bracket_view(
@@ -357,6 +392,47 @@ impl TradingCore {
         Ok(())
     }
 
+    fn cancelled_bracket_step(
+        &self,
+        bracket: &BracketView,
+        entry: &Order,
+    ) -> Result<OrderStep, crate::OrderCommandError> {
+        let mut step = OrderStep::new(self.state.next_sequence);
+        step.groups.push(Self::bracket_group(
+            &bracket.bracket_id,
+            &bracket.template,
+            entry,
+            GroupStatus::Cancelled,
+            Vec::new(),
+        )?);
+        Ok(step)
+    }
+    fn restored_leg_step(
+        &self,
+        entry: &Order,
+        bracket: &BracketView,
+        pricing: (FixedPoint, i64),
+        target_quantities: &[(usize, FixedPoint)],
+    ) -> Result<OrderStep, crate::OrderCommandError> {
+        let prepared = self.prepare_owned_legs(
+            entry,
+            &bracket.template,
+            target_quantities,
+            Some(pricing),
+            self.state.next_sequence,
+        )?;
+        let group = Self::bracket_group(
+            &bracket.bracket_id,
+            &bracket.template,
+            entry,
+            GroupStatus::Pending,
+            prepared.legs,
+        )?;
+        let mut step = OrderStep::new(prepared.next_sequence);
+        step.inserted = prepared.orders;
+        step.groups.push(group);
+        Ok(step)
+    }
     fn convert_awaiting_bracket(&mut self, bracket: &BracketView) -> Result<(), String> {
         if self.state.order_groups.contains_key(&bracket.bracket_id) {
             // Converted by an earlier start whose table drop did not commit.
@@ -365,24 +441,25 @@ impl TradingCore {
         let entry = self
             .order_by_client_id(&bracket.entry_client_order_id)?
             .clone();
+        let cancelled = || {
+            self.cancelled_bracket_step(bracket, &entry)
+                .map_err(|error| error.to_string())
+        };
         if !entry.status.is_open() {
-            let group = Self::converted_group(bracket, &entry, GroupStatus::Cancelled, Vec::new())?;
-            let mut step = OrderStep::new(self.state.next_sequence);
-            step.groups.push(group);
+            let step = cancelled()?;
             return self.commit_order_step(step, Vec::new());
         }
         let instrument = self
             .state
             .instruments
             .get(&entry.instrument_id)
-            .cloned()
             .ok_or_else(|| "awaiting bracket entry instrument is not registered".to_string())?;
         let priced = match entry.limit_price.or(entry.stop_price) {
-            Some(base) => instrument_tick_units(&instrument, base).and_then(|tick_units| {
+            Some(base) => instrument_tick_units(instrument, base).and_then(|tick_units| {
                 allocated_target_quantities(
                     entry.quantity,
                     &bracket.template.targets,
-                    order_increment_units(&instrument),
+                    order_increment_units(instrument),
                 )
                 .map(|quantities| (base, tick_units, quantities))
             }),
@@ -390,26 +467,13 @@ impl TradingCore {
         };
         let (step, notice) = match priced {
             Ok((base, tick_units, target_quantities)) => {
-                let prepared = self.prepare_owned_legs(
-                    &entry,
-                    &bracket.template,
-                    &target_quantities,
-                    Some(base),
-                    Some(tick_units),
-                    self.state.next_sequence,
-                )?;
-                let group =
-                    Self::converted_group(bracket, &entry, GroupStatus::Pending, prepared.legs)?;
-                let mut step = OrderStep::new(prepared.next_sequence);
-                step.inserted = prepared.orders;
-                step.groups.push(group);
+                let step = self
+                    .restored_leg_step(&entry, bracket, (base, tick_units), &target_quantities)
+                    .map_err(|e| e.to_string())?;
                 (step, None)
             }
             Err(reason) => {
-                let group =
-                    Self::converted_group(bracket, &entry, GroupStatus::Cancelled, Vec::new())?;
-                let mut step = OrderStep::new(self.state.next_sequence);
-                step.groups.push(group);
+                let step = cancelled()?;
                 let notice = RecoveryNotice {
                     kind: RecoveryNoticeKind::UnpriceableBracket,
                     subject: bracket.bracket_id.clone(),
@@ -429,14 +493,15 @@ impl TradingCore {
     }
 
     /// The group a converted legacy bracket becomes, keeping its identity and template.
-    fn converted_group(
-        bracket: &BracketView,
+    fn bracket_group(
+        id: &str,
+        template: &BracketStrategyTemplate,
         entry: &Order,
         status: GroupStatus,
         legs: Vec<GroupLeg>,
     ) -> Result<OrderGroup, String> {
         let group = OrderGroup {
-            group_id: bracket.bracket_id.clone(),
+            group_id: id.to_owned(),
             account_id: entry.account_id.clone(),
             instrument_id: entry.instrument_id.clone(),
             kind: GroupKind::Bracket,
@@ -444,14 +509,11 @@ impl TradingCore {
             entry: Some(entry.id.clone()),
             legs,
             management: super::model::StopManagement {
-                trailing: bracket.template.trailing_stop,
-                break_even: bracket.template.break_even,
+                trailing: template.trailing_stop,
+                break_even: template.break_even,
                 entry_price: None,
             },
-            template: Some((
-                bracket.template.template_id.clone(),
-                bracket.template.revision,
-            )),
+            template: Some((template.template_id.clone(), template.revision)),
             revision: 1,
         };
         group
@@ -460,6 +522,28 @@ impl TradingCore {
         Ok(group)
     }
 
+    fn assign_remaining_share(legs: &mut [GroupLeg]) -> Result<(), &'static str> {
+        // The allocator drops targets whose share rounds to zero; the last kept leg takes the
+        // dropped shares so the bracket still covers the whole position, matching what the
+        // allocator's remainder rule would arm at activation.
+        let allocated_share = legs
+            .iter()
+            .filter_map(|leg| leg.allocation_percent)
+            .map(u32::from)
+            .sum::<u32>();
+        if allocated_share < 100
+            && let Some(last) = legs
+                .iter_mut()
+                .rev()
+                .find(|leg| matches!(leg.role, LegRole::TakeProfit { .. }))
+        {
+            let adjusted =
+                u32::from(last.allocation_percent.unwrap_or(0)) + (100 - allocated_share);
+            last.allocation_percent =
+                Some(u8::try_from(adjusted).map_err(|_| "bracket target allocation overflowed")?);
+        }
+        Ok(())
+    }
     /// Builds the held stop and target legs of a pending bracket, priced from the entry's
     /// resting price when it has one and keeping each leg's tick offset for activation.
     fn prepare_owned_legs(
@@ -467,17 +551,13 @@ impl TradingCore {
         entry: &Order,
         template: &BracketStrategyTemplate,
         target_quantities: &[(usize, FixedPoint)],
-        base: Option<FixedPoint>,
-        tick_units: Option<i64>,
+        pricing: Option<(FixedPoint, i64)>,
         mut next: u64,
     ) -> Result<OwnedLegs, String> {
-        let leg_price = |offset_ticks: u32, direction: i64| -> Result<Option<FixedPoint>, String> {
-            match (base, tick_units) {
-                (Some(base), Some(tick_units)) => {
-                    shifted_price(base, offset_ticks, direction, tick_units).map(Some)
-                }
-                _ => Ok(None),
-            }
+        let leg_price = |offset_ticks, direction| {
+            pricing
+                .map(|(base, tick_units)| shifted_price(base, offset_ticks, direction, tick_units))
+                .transpose()
         };
         let mut legs = Vec::with_capacity(1 + target_quantities.len());
         let mut orders = Vec::with_capacity(1 + target_quantities.len());
@@ -502,15 +582,13 @@ impl TradingCore {
         orders.push((stop, stop_event));
         for (leg_index, (index, quantity)) in target_quantities.iter().enumerate() {
             let target = template.targets[*index];
+            let index = u32::try_from(*index).map_err(|_| "bracket target index overflowed")?;
+            let client_order_id =
+                managed_child_client_order_id(&entry.client_order_id, "target", index)?;
             let (order, event) = self.prepare_inactive_leg(
                 entry,
                 HeldLeg {
-                    client_order_id: managed_child_client_order_id(
-                        &entry.client_order_id,
-                        "target",
-                        u32::try_from(*index)
-                            .map_err(|_| "bracket target index overflowed".to_string())?,
-                    )?,
+                    client_order_id,
                     order_type: OrderType::Limit,
                     price: leg_price(target.offset_ticks, entry.side.sign())?,
                     quantity: *quantity,
@@ -534,27 +612,7 @@ impl TradingCore {
             });
             orders.push((order, event));
         }
-        // The allocator drops targets whose share rounds to zero; the last kept leg takes the
-        // dropped shares so the bracket still covers the whole position, matching what the
-        // allocator's remainder rule would arm at activation.
-        let allocated_share = legs
-            .iter()
-            .filter_map(|leg| leg.allocation_percent)
-            .map(u32::from)
-            .sum::<u32>();
-        if allocated_share < 100
-            && let Some(last) = legs
-                .iter_mut()
-                .rev()
-                .find(|leg| matches!(leg.role, LegRole::TakeProfit { .. }))
-        {
-            let adjusted =
-                u32::from(last.allocation_percent.unwrap_or(0)) + (100 - allocated_share);
-            last.allocation_percent = Some(
-                u8::try_from(adjusted)
-                    .map_err(|_| "bracket target allocation overflowed".to_string())?,
-            );
-        }
+        Self::assign_remaining_share(&mut legs)?;
         Ok(OwnedLegs {
             legs,
             orders,
@@ -741,6 +799,70 @@ impl TradingCore {
         }
     }
 
+    fn activate_leg(
+        &mut self,
+        order: Order,
+        price: FixedPoint,
+        quantity: FixedPoint,
+        entry_fill: &Fill,
+    ) -> Result<LegActivation, crate::OrderCommandError> {
+        let repriced = Order {
+            limit_price: (order.order_type == OrderType::Limit).then_some(price),
+            stop_price: (order.order_type == OrderType::Stop).then_some(price),
+            quantity,
+            ..order
+        };
+        let activated =
+            lifecycle::activate(repriced, self.command_now).map_err(|error| error.to_string())?;
+        activated.validate().map_err(|error| error.to_string())?;
+        let sequence = self.state.next_sequence;
+        let event = OrderEvent {
+            id: OrderEventId::try_new(format!("sim-event-{sequence}"))
+                .map_err(|error| error.to_string())?,
+            order_id: activated.id.clone(),
+            sequence,
+            kind: OrderEventKind::Activated,
+            reason: Some(OrderEventReason::LocalManaged),
+            event_unix_nanos: entry_fill.execution_unix_nanos,
+            detail: Some("activated at the entry fill".to_string()),
+            note: None,
+            provenance: activated.provenance.clone(),
+        };
+        event.validate().map_err(|error| error.to_string())?;
+        self.state.next_sequence = sequence + 1;
+        Ok(LegActivation {
+            order: activated,
+            event,
+        })
+    }
+    fn activation_quantities(
+        group: &OrderGroup,
+        opened: FixedPoint,
+        instrument: &TradingInstrument,
+    ) -> Result<Vec<(usize, FixedPoint)>, crate::OrderCommandError> {
+        let targets = group
+            .legs
+            .iter()
+            .filter(|leg| matches!(leg.role, LegRole::TakeProfit { .. }))
+            .map(|leg| BracketTarget {
+                offset_ticks: leg.offset_ticks.unwrap_or(1),
+                quantity_percent: leg.allocation_percent.unwrap_or(100),
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            Ok(Vec::new())
+        } else {
+            allocated_target_quantities(opened, &targets, order_increment_units(instrument))
+                .map_err(Into::into)
+        }
+    }
+    fn group_leg_order(&self, leg: &GroupLeg) -> Result<Order, &'static str> {
+        self.state
+            .orders
+            .get(&leg.order_id)
+            .cloned()
+            .ok_or("order group leg disappeared")
+    }
     /// The group and leg transitions for an entry fill: legs repriced from the fill price at
     /// their kept offsets, sized to the opened exposure and activated. Zero opened exposure
     /// completes the group and cancels its legs; any leg that cannot be priced fails the whole
@@ -761,12 +883,7 @@ impl TradingCore {
         if opened.units() == 0 {
             updated_group.status = GroupStatus::Completed;
             for leg in &group.legs {
-                let order = self
-                    .state
-                    .orders
-                    .get(&leg.order_id)
-                    .cloned()
-                    .ok_or_else(|| "order group leg disappeared".to_string())?;
+                let order = self.group_leg_order(leg)?;
                 if order.status.is_open() {
                     self.cancel_owned_leg(&order, "cancelled with its bracket".to_string())?;
                 }
@@ -776,29 +893,12 @@ impl TradingCore {
         updated_group.status = GroupStatus::Active;
         updated_group.management.entry_price = Some(entry_fill.price);
         let tick_units = instrument_tick_units(instrument, entry_fill.price)?;
-        let targets = group
-            .legs
-            .iter()
-            .filter(|leg| matches!(leg.role, LegRole::TakeProfit { .. }))
-            .map(|leg| BracketTarget {
-                offset_ticks: leg.offset_ticks.unwrap_or(1),
-                quantity_percent: leg.allocation_percent.unwrap_or(100),
-            })
-            .collect::<Vec<_>>();
-        let target_quantities = if targets.is_empty() {
-            Vec::new()
-        } else {
-            allocated_target_quantities(opened, &targets, order_increment_units(instrument))?
-        };
+        let target_quantities =
+            Self::activation_quantities(group, opened, instrument).map_err(|e| e.to_string())?;
         let mut activations = Vec::with_capacity(group.legs.len());
         let mut rounded_out = Vec::new();
         for leg in &group.legs {
-            let order = self
-                .state
-                .orders
-                .get(&leg.order_id)
-                .cloned()
-                .ok_or_else(|| "order group leg disappeared".to_string())?;
+            let order = self.group_leg_order(leg)?;
             let offset = leg
                 .offset_ticks
                 .ok_or_else(|| "order group leg offset is missing".to_string())?;
@@ -827,34 +927,10 @@ impl TradingCore {
             } else {
                 shifted_price(entry_fill.price, offset, direction, tick_units)?
             };
-            let repriced = Order {
-                limit_price: (order.order_type == OrderType::Limit).then_some(price),
-                stop_price: (order.order_type == OrderType::Stop).then_some(price),
-                quantity,
-                ..order
-            };
-            let activated = lifecycle::activate(repriced, self.command_now)
-                .map_err(|error| error.to_string())?;
-            activated.validate().map_err(|error| error.to_string())?;
-            let sequence = self.state.next_sequence;
-            let event = OrderEvent {
-                id: OrderEventId::try_new(format!("sim-event-{sequence}"))
-                    .map_err(|error| error.to_string())?,
-                order_id: activated.id.clone(),
-                sequence,
-                kind: OrderEventKind::Activated,
-                reason: Some(OrderEventReason::LocalManaged),
-                event_unix_nanos: entry_fill.execution_unix_nanos,
-                detail: Some("activated at the entry fill".to_string()),
-                note: None,
-                provenance: activated.provenance.clone(),
-            };
-            event.validate().map_err(|error| error.to_string())?;
-            self.state.next_sequence = sequence + 1;
-            activations.push(LegActivation {
-                order: activated,
-                event,
-            });
+            activations.push(
+                self.activate_leg(order, price, quantity, entry_fill)
+                    .map_err(|e| e.to_string())?,
+            );
         }
         for order in rounded_out {
             if order.status.is_open() {
@@ -890,15 +966,18 @@ impl TradingCore {
         }
         self.push_owned_event(
             entry_order,
-            OrderEventKind::Rejected,
-            Some(OrderEventReason::ProtectionNotPlaced),
-            observation.provenance.observed_unix_nanos,
-            format!(
-                "{} bracket protection was not placed: {reason}",
-                BracketView::MANAGEMENT_LABEL
-            ),
-            observation.provenance.clone(),
-        )?;
+            OwnedEvent {
+                kind: OrderEventKind::Rejected,
+                reason: OrderEventReason::ProtectionNotPlaced,
+                event_unix_nanos: observation.provenance.observed_unix_nanos,
+                detail: format!(
+                    "{} bracket protection was not placed: {reason}",
+                    BracketView::MANAGEMENT_LABEL
+                ),
+                provenance: observation.provenance.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
         self.bump_revision()
     }
 
@@ -987,26 +1066,10 @@ impl TradingCore {
     fn push_owned_event(
         &mut self,
         order: &Order,
-        kind: OrderEventKind,
-        reason: Option<OrderEventReason>,
-        event_unix_nanos: i64,
-        detail: String,
-        provenance: aeris_trading::TradingProvenance,
-    ) -> Result<(), String> {
+        event: OwnedEvent,
+    ) -> Result<(), aeris_trading::TradingValidationError> {
         let sequence = self.state.next_sequence;
-        let event = OrderEvent {
-            id: OrderEventId::try_new(format!("sim-event-{sequence}"))
-                .map_err(|error| error.to_string())?,
-            order_id: order.id.clone(),
-            sequence,
-            kind,
-            reason,
-            event_unix_nanos,
-            detail: Some(detail),
-            note: None,
-            provenance,
-        };
-        event.validate().map_err(|error| error.to_string())?;
+        let event = event.build(order, sequence)?;
         self.state.next_sequence = sequence + 1;
         self.state.order_events.push_back(event);
         Ok(())
@@ -1022,12 +1085,15 @@ impl TradingCore {
         .map_err(|error| error.to_string())?;
         self.push_owned_event(
             &cancelled,
-            OrderEventKind::Cancelled,
-            Some(reason),
-            self.command_now,
-            detail,
-            cancelled.provenance.clone(),
-        )?;
+            OwnedEvent {
+                kind: OrderEventKind::Cancelled,
+                reason,
+                event_unix_nanos: self.command_now,
+                detail,
+                provenance: cancelled.provenance.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
         self.state.orders.insert(cancelled.id.clone(), cancelled);
         Ok(())
     }
@@ -1084,15 +1150,8 @@ impl TradingCore {
         Ok((moved >= tick_units.unsigned_abs()).then_some(next_stop))
     }
 
-    /// Moves an active group bracket's stop with its trailing and break-even rules, writing a
-    /// `Modified{Management}` event only when the stop moves at least one tick.
-    pub(crate) fn update_owned_stops(
-        &mut self,
-        observation: &SimulatedMarketObservation,
-        instrument: &TradingInstrument,
-    ) -> Result<(), String> {
-        let active = self
-            .state
+    fn managed_brackets_for(&self, observation: &SimulatedMarketObservation) -> Vec<OrderGroup> {
+        self.state
             .order_groups
             .values()
             .filter(|group| {
@@ -1103,8 +1162,16 @@ impl TradingCore {
                         || group.management.break_even.is_some())
             })
             .cloned()
-            .collect::<Vec<_>>();
-        for group in active {
+            .collect::<Vec<_>>()
+    }
+    /// Moves an active group bracket's stop with its trailing and break-even rules, writing a
+    /// `Modified{Management}` event only when the stop moves at least one tick.
+    pub(crate) fn update_owned_stops(
+        &mut self,
+        observation: &SimulatedMarketObservation,
+        instrument: &TradingInstrument,
+    ) -> Result<(), String> {
+        for group in self.managed_brackets_for(observation) {
             let Some(entry_id) = group.entry.clone() else {
                 continue;
             };
@@ -1137,7 +1204,7 @@ impl TradingCore {
             };
             let repriced = Order {
                 stop_price: Some(next_stop),
-                ..stop.clone()
+                ..stop
             };
             let (repriced, reason) = lifecycle::modify_with_cause(
                 repriced,
@@ -1148,12 +1215,15 @@ impl TradingCore {
             repriced.validate().map_err(|error| error.to_string())?;
             self.push_owned_event(
                 &repriced,
-                OrderEventKind::Modified,
-                Some(reason),
-                observation.provenance.observed_unix_nanos,
-                format!("{} stop management", BracketView::MANAGEMENT_LABEL),
-                observation.provenance.clone(),
-            )?;
+                OwnedEvent {
+                    kind: OrderEventKind::Modified,
+                    reason,
+                    event_unix_nanos: observation.provenance.observed_unix_nanos,
+                    detail: format!("{} stop management", BracketView::MANAGEMENT_LABEL),
+                    provenance: observation.provenance.clone(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
             self.state.orders.insert(repriced.id.clone(), repriced);
             self.bump_revision()?;
         }
@@ -1170,6 +1240,56 @@ impl TradingCore {
             .ok_or_else(|| "the order is not a planned leg of a pending bracket".to_string())
     }
 
+    fn pending_leg(&self, order: &Order) -> Option<(OrderGroup, usize)> {
+        self.state.order_groups.values().find_map(|group| {
+            (group.kind == GroupKind::Bracket && group.status == GroupStatus::Pending)
+                .then(|| {
+                    group
+                        .legs
+                        .iter()
+                        .position(|leg| leg.order_id == order.id)
+                        .map(|index| (group.clone(), index))
+                })
+                .flatten()
+        })
+    }
+    fn planned_leg(
+        group: &OrderGroup,
+        entry: &Order,
+        order: &Order,
+        role: LegRole,
+        price: FixedPoint,
+    ) -> PlannedLeg {
+        PlannedLeg {
+            revision: order.revision,
+            detachable: group.template.is_none(),
+            bracket_id: group.group_id.clone(),
+            entry_client_order_id: entry.client_order_id.clone(),
+            account_id: entry.account_id.clone(),
+            instrument_id: entry.instrument_id.clone(),
+            client_order_id: order.client_order_id.clone(),
+            role: match role {
+                LegRole::StopLoss => ProtectionRole::StopLoss,
+                LegRole::TakeProfit { .. } => ProtectionRole::TakeProfit,
+            },
+            side: order.side,
+            order_type: order.order_type,
+            price,
+            quantity: order.quantity,
+        }
+    }
+    fn pending_entry(&self, group: &OrderGroup) -> Result<Order, &'static str> {
+        let entry = self
+            .state
+            .orders
+            .get(group.entry.as_ref().ok_or("order group entry is missing")?)
+            .cloned()
+            .ok_or("order group entry order disappeared")?;
+        if !entry.status.is_open() {
+            return Err("the bracket's entry is no longer working");
+        }
+        Ok(entry)
+    }
     /// Moves a held leg of a pending bracket, keeping the move as the leg's new tick offset
     /// from the entry. Returns `None` when the order is not a group leg.
     pub(super) fn move_owned_leg(
@@ -1187,28 +1307,10 @@ impl TradingCore {
         if order.revision != command.expected_revision {
             return Err("the pending exit changed before the edit was confirmed".to_string());
         }
-        let Some((group, leg_index)) = self.state.order_groups.values().find_map(|group| {
-            (group.kind == GroupKind::Bracket && group.status == GroupStatus::Pending)
-                .then(|| {
-                    group
-                        .legs
-                        .iter()
-                        .position(|leg| leg.order_id == order.id)
-                        .map(|index| (group.clone(), index))
-                })
-                .flatten()
-        }) else {
+        let Some((group, leg_index)) = self.pending_leg(&order) else {
             return Ok(None);
         };
-        let entry = self
-            .state
-            .orders
-            .get(group.entry.as_ref().ok_or("order group entry is missing")?)
-            .cloned()
-            .ok_or_else(|| "order group entry order disappeared".to_string())?;
-        if !entry.status.is_open() {
-            return Err("the bracket's entry is no longer working".to_string());
-        }
+        let entry = self.pending_entry(&group)?;
         let instrument = self
             .state
             .instruments
@@ -1221,7 +1323,7 @@ impl TradingCore {
         let moved = Order {
             limit_price: (order.order_type == OrderType::Limit).then_some(command.price),
             stop_price: (order.order_type == OrderType::Stop).then_some(command.price),
-            ..order.clone()
+            ..order
         };
         let (moved, reason) =
             lifecycle::reprice_held(moved, ModificationCause::LegMoved, self.command_now)
@@ -1237,40 +1339,20 @@ impl TradingCore {
             .validate()
             .map_err(|error| format!("invalid order group: {error:?}"))?;
         let sequence = self.state.next_sequence;
-        let event = OrderEvent {
-            id: OrderEventId::try_new(format!("sim-event-{sequence}"))
-                .map_err(|error| error.to_string())?,
-            order_id: moved.id.clone(),
+        let event = OwnedEvent::modification(
+            &moved,
             sequence,
-            kind: OrderEventKind::Modified,
-            reason: Some(reason),
-            event_unix_nanos: self.command_now,
-            detail: Some("moved by local command".to_string()),
-            note: None,
-            provenance: moved.provenance.clone(),
-        };
-        event.validate().map_err(|error| error.to_string())?;
+            self.command_now,
+            reason,
+            "moved by local command",
+        )
+        .map_err(|e| e.to_string())?;
         let mut step = OrderStep::new(sequence + 1);
-        step.updated.push((moved.clone(), event));
-        step.groups.push(group.clone());
+        let leg = Self::planned_leg(&group, &entry, &moved, role, command.price);
+        step.updated.push((moved, event));
+        step.groups.push(group);
         self.commit_order_step(step, Vec::new())?;
-        Ok(Some(PlannedLeg {
-            revision: moved.revision,
-            detachable: group.template.is_none(),
-            bracket_id: group.group_id.clone(),
-            entry_client_order_id: entry.client_order_id.clone(),
-            account_id: entry.account_id.clone(),
-            instrument_id: entry.instrument_id.clone(),
-            client_order_id: moved.client_order_id.clone(),
-            role: match role {
-                LegRole::StopLoss => ProtectionRole::StopLoss,
-                LegRole::TakeProfit { .. } => ProtectionRole::TakeProfit,
-            },
-            side: moved.side,
-            order_type: moved.order_type,
-            price: command.price,
-            quantity: moved.quantity,
-        }))
+        Ok(Some(leg))
     }
 
     /// The tick offset a pending-leg move requests, checked against the entry's resting
@@ -1387,19 +1469,14 @@ impl TradingCore {
             .map_err(|error| error.to_string())?;
             repriced.validate().map_err(|error| error.to_string())?;
             let sequence = step.next_sequence;
-            let event = OrderEvent {
-                id: OrderEventId::try_new(format!("sim-event-{sequence}"))
-                    .map_err(|error| error.to_string())?,
-                order_id: repriced.id.clone(),
+            let event = OwnedEvent::modification(
+                &repriced,
                 sequence,
-                kind: OrderEventKind::Modified,
-                reason: Some(reason),
-                event_unix_nanos: self.command_now,
-                detail: Some("repriced with the bracket entry".to_string()),
-                note: None,
-                provenance: repriced.provenance.clone(),
-            };
-            event.validate().map_err(|error| error.to_string())?;
+                self.command_now,
+                reason,
+                "repriced with the bracket entry",
+            )
+            .map_err(|e| e.to_string())?;
             step.next_sequence += 1;
             step.updated.push((repriced, event));
         }

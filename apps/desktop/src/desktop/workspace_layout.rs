@@ -12,11 +12,33 @@ pub(super) fn workspace_pane_grid(
     theme: &AerisTheme,
     cx: &App,
 ) -> AnyElement {
+    let grid = PaneGrid {
+        terminal,
+        workspace,
+        toaster,
+        theme,
+        cx,
+    };
     if let Some(pane_id) = workspace.maximized_pane {
-        return workspace_pane_element(terminal, workspace, pane_id, edges, toaster, theme, cx);
+        return grid.pane(pane_id, edges);
     }
-    let layout = workspace.layout.layout();
-    workspace_layout_element(terminal, workspace, &layout, edges, toaster, theme, cx)
+    grid.layout(&workspace.layout.layout(), edges).element
+}
+
+struct PaneGrid<'a> {
+    terminal: &'a Entity<TerminalApp>,
+    workspace: &'a WorkspaceTab,
+    toaster: &'a Toaster,
+    theme: &'a AerisTheme,
+    cx: &'a App,
+}
+
+// Carry the adjacent leaf IDs up the render traversal so a split never needs
+// separate allocations and walks of both subtrees to identify its handle.
+struct RenderedLayout {
+    first: u64,
+    last: u64,
+    element: AnyElement,
 }
 
 /// Toasts that belong to the workspace rather than one chart, such as fills, stack on the pane
@@ -103,57 +125,62 @@ pub(super) fn workspace_maximize_transition(
     })
 }
 
-pub(super) fn workspace_layout_element(
-    terminal: &Entity<TerminalApp>,
-    workspace: &WorkspaceTab,
-    layout: &ChartWorkspaceLayout,
-    edges: PanelEdges,
-    toaster: &Toaster,
-    theme: &AerisTheme,
-    cx: &App,
-) -> AnyElement {
-    if let ChartWorkspaceLayout::Cell { id } = layout {
-        return workspace_pane_element(terminal, workspace, *id, edges, toaster, theme, cx);
+impl PaneGrid<'_> {
+    fn layout(&self, layout: &ChartWorkspaceLayout, edges: PanelEdges) -> RenderedLayout {
+        match layout {
+            ChartWorkspaceLayout::Cell { id } => RenderedLayout {
+                first: *id,
+                last: *id,
+                element: self.pane(*id, edges),
+            },
+            ChartWorkspaceLayout::Split {
+                direction,
+                ratio,
+                a,
+                b,
+            } => {
+                let (first_edges, second_edges) = split_edges(*direction, edges);
+                let first = self.layout(a, first_edges);
+                let second = self.layout(b, second_edges);
+                let drag = WorkspaceSplitDrag {
+                    workspace_id: self.workspace.id,
+                    left_pane_id: first.last,
+                    right_pane_id: second.first,
+                    direction: *direction,
+                };
+                RenderedLayout {
+                    first: first.first,
+                    last: second.last,
+                    element: split_group(
+                        self.terminal,
+                        drag,
+                        ratio.to_f32().unwrap_or(0.5).clamp(0.05, 0.95),
+                        first.element,
+                        second.element,
+                    ),
+                }
+            }
+        }
     }
+}
 
-    let ChartWorkspaceLayout::Split {
-        direction,
-        ratio,
-        a: first,
-        b: second,
-    } = layout
-    else {
-        return div().into_any_element();
-    };
-    let first_ids = first.leaf_ids();
-    let second_ids = second.leaf_ids();
-    let left_pane_id = *first_ids.last().unwrap_or(&0);
-    let right_pane_id = *second_ids.first().unwrap_or(&0);
-    let direction = *direction;
-    let (first_edges, second_edges) = split_edges(direction, edges);
-    let first_element =
-        workspace_layout_element(terminal, workspace, first, first_edges, toaster, theme, cx);
-    let second_element = workspace_layout_element(
-        terminal,
-        workspace,
-        second,
-        second_edges,
-        toaster,
-        theme,
-        cx,
-    );
-    let workspace_id = workspace.id;
-    let split_id = format!("workspace_split_{workspace_id}_{left_pane_id}_{right_pane_id}");
-    let drag = WorkspaceSplitDrag {
+fn split_group(
+    terminal: &Entity<TerminalApp>,
+    drag: WorkspaceSplitDrag,
+    ratio: f32,
+    first_element: AnyElement,
+    second_element: AnyElement,
+) -> AnyElement {
+    let WorkspaceSplitDrag {
         workspace_id,
         left_pane_id,
         right_pane_id,
         direction,
-    };
+    } = drag;
+    let split_id = format!("workspace_split_{workspace_id}_{left_pane_id}_{right_pane_id}");
     let drag_terminal = terminal.clone();
-    let handle_drag = drag.clone();
+    let handle_drag = drag;
     let handle_id = format!("{split_id}_handle");
-    let ratio = ratio.to_f32().unwrap_or(0.5).clamp(0.05, 0.95);
     let first = div()
         .flex_none()
         .min_w_0()
@@ -185,15 +212,9 @@ pub(super) fn workspace_layout_element(
             {
                 return;
             }
-            let Some(ratio) = workspace_split_ratio(
-                drag.direction,
-                f32::from(event.event.position.x),
-                f32::from(event.event.position.y),
-                f32::from(event.bounds.left()),
-                f32::from(event.bounds.top()),
-                f32::from(event.bounds.size.width),
-                f32::from(event.bounds.size.height),
-            ) else {
+            let Some(ratio) =
+                workspace_split_ratio(drag.direction, event.event.position, event.bounds)
+            else {
                 return;
             };
             drag_terminal.update(cx, |terminal, terminal_cx| {
@@ -275,22 +296,18 @@ pub(super) fn workspace_split_handle(
 
 pub(super) fn workspace_split_ratio(
     direction: ChartSplitDirection,
-    pointer_x: f32,
-    pointer_y: f32,
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
+    pointer: gpui::Point<Pixels>,
+    bounds: gpui::Bounds<Pixels>,
 ) -> Option<f64> {
-    let ratio = match direction {
-        ChartSplitDirection::Horizontal if width.is_finite() && width > 0.0 => {
-            (pointer_x - left) / width
-        }
-        ChartSplitDirection::Vertical if height.is_finite() && height > 0.0 => {
-            (pointer_y - top) / height
-        }
-        _ => return None,
+    let (position, origin, extent) = match direction {
+        ChartSplitDirection::Horizontal => (pointer.x, bounds.left(), bounds.size.width),
+        ChartSplitDirection::Vertical => (pointer.y, bounds.top(), bounds.size.height),
     };
+    let extent = f32::from(extent);
+    if !extent.is_finite() || extent <= 0.0 {
+        return None;
+    }
+    let ratio = (f32::from(position) - f32::from(origin)) / extent;
     ratio
         .is_finite()
         .then(|| f64::from(ratio.clamp(0.05, 0.95)))
@@ -317,47 +334,63 @@ fn pane_settings_dialog(
     }
 }
 
-pub(super) fn workspace_pane_element(
+impl PaneGrid<'_> {
+    fn pane(&self, pane_id: u64, edges: PanelEdges) -> AnyElement {
+        let Self {
+            terminal,
+            workspace,
+            toaster,
+            theme,
+            cx,
+        } = *self;
+        let Some(pane) = workspace.panes.iter().find(|pane| pane.id == pane_id) else {
+            return div().into_any_element();
+        };
+        let surface = pane.surface.read(cx);
+        let chart = surface.chart.as_ref().map(|chart| chart.read(cx));
+        let toasts = toast_stack(&ToastLayer {
+            host: terminal,
+            toaster,
+            stack: ToastStack::of(&pane.surface),
+            price_axis_width: chart.map_or(0.0, AerisChartView::price_axis_width),
+            plot_width: chart.map(AerisChartView::plot_width),
+            theme,
+            now: Instant::now(),
+        });
+        let content = market_workspace(MarketWorkspaceState {
+            pane_id,
+            chart: surface.chart.as_ref(),
+            notice: pane_chart_notice(surface, cx),
+            toasts,
+            theme,
+        });
+        let indicator_settings_dialog = pane_settings_dialog(&pane.surface, surface, theme, cx);
+        let quantity_menu =
+            super::order_quantity::order_quantity_menu_layer(&pane.surface, surface, theme);
+        let workspace_id = workspace.id;
+        // With several panes on screen, the one the user is working in carries the focus edge.
+        let focused = workspace.maximized_pane.is_none()
+            && workspace.panes.len() > 1
+            && workspace
+                .panes
+                .get(workspace.active_pane)
+                .is_some_and(|active| active.id == pane_id);
+        pane_frame(terminal, workspace_id, pane_id, theme)
+            .child(content)
+            .when(focused, |pane| pane.child(panel_focus_border(theme, edges)))
+            .children(panel_corners(theme, edges))
+            .children(quantity_menu)
+            .children(indicator_settings_dialog)
+            .into_any_element()
+    }
+}
+
+fn pane_frame(
     terminal: &Entity<TerminalApp>,
-    workspace: &WorkspaceTab,
+    workspace_id: u64,
     pane_id: u64,
-    edges: PanelEdges,
-    toaster: &Toaster,
     theme: &AerisTheme,
-    cx: &App,
-) -> AnyElement {
-    let Some(pane) = workspace.panes.iter().find(|pane| pane.id == pane_id) else {
-        return div().into_any_element();
-    };
-    let surface = pane.surface.read(cx);
-    let chart = surface.chart.as_ref().map(|chart| chart.read(cx));
-    let toasts = toast_stack(&ToastLayer {
-        host: terminal,
-        toaster,
-        stack: ToastStack::of(&pane.surface),
-        price_axis_width: chart.map_or(0.0, AerisChartView::price_axis_width),
-        plot_width: chart.map(AerisChartView::plot_width),
-        theme,
-        now: Instant::now(),
-    });
-    let content = market_workspace(MarketWorkspaceState {
-        pane_id,
-        chart: surface.chart.as_ref(),
-        notice: pane_chart_notice(surface, cx),
-        toasts,
-        theme,
-    });
-    let indicator_settings_dialog = pane_settings_dialog(&pane.surface, surface, theme, cx);
-    let quantity_menu =
-        super::order_quantity::order_quantity_menu_layer(&pane.surface, surface, theme);
-    let workspace_id = workspace.id;
-    // With several panes on screen, the one the user is working in carries the focus edge.
-    let focused = workspace.maximized_pane.is_none()
-        && workspace.panes.len() > 1
-        && workspace
-            .panes
-            .get(workspace.active_pane)
-            .is_some_and(|active| active.id == pane_id);
+) -> gpui::Stateful<Div> {
     let select_terminal = terminal.clone();
     let context_terminal = terminal.clone();
     let maximize_terminal = terminal.clone();
@@ -422,12 +455,6 @@ pub(super) fn workspace_pane_element(
             });
             cx.stop_propagation();
         })
-        .child(content)
-        .when(focused, |pane| pane.child(panel_focus_border(theme, edges)))
-        .children(panel_corners(theme, edges))
-        .children(quantity_menu)
-        .children(indicator_settings_dialog)
-        .into_any_element()
 }
 
 pub(super) struct WorkspaceMarketArea<'a> {
@@ -443,37 +470,173 @@ pub(super) struct WorkspaceMarketArea<'a> {
     pub(super) theme: &'a AerisTheme,
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn workspace_market_area(
-    area: WorkspaceMarketArea<'_>,
+    mut area: WorkspaceMarketArea<'_>,
     cx: &mut Context<TerminalApp>,
 ) -> impl IntoElement + use<> {
+    let center_edges =
+        PanelEdges::INNER.with(PanelEdges::LEFT, area.expanded_drawing_toolbar.is_some());
+    let study_editor_right = area.right_editor(center_edges, cx);
     let WorkspaceMarketArea {
         terminal,
-        trading_store,
-        workspace,
         active_surface,
-        expanded_drawing_toolbar,
         study_editor,
-        watchlist,
-        toaster,
         unread_notifications,
         theme,
+        ..
     } = area;
-    let drawing_toolbar_collapsed = expanded_drawing_toolbar.is_none();
-    let center_edges = PanelEdges::INNER.with(PanelEdges::LEFT, !drawing_toolbar_collapsed);
-    let grid = workspace_pane_grid(terminal, workspace, center_edges, toaster, theme, cx);
     let surface = active_surface.read(cx);
-    let store = trading_store.read(cx);
-    let drawing_state = surface.drawing_toolbar_state(cx);
-    let drawing_scroll = surface.scrolls.drawing.clone();
-    let chrome_focus = surface.chrome_focus.clone();
-    // Shared, not copied: this runs on every window frame.
-    let order_book_frame = surface.order_book.read(cx).shared_frame();
-    let replay_ticket = surface.bar_replay_ticket(cx);
-    let side_panels = surface.chrome.side_panels();
-    let side_panel = side_panels.any().then(|| {
-        workspace_side_panel(WorkspaceSidePanelState {
+    let panel_sidebar = super::terminal_chrome::panel_sidebar(
+        terminal,
+        active_surface,
+        super::terminal_chrome::PanelSidebarState::of(
+            surface,
+            study_editor.is_some(),
+            unread_notifications,
+        ),
+        theme,
+    );
+    let study_editor_maximized = study_editor
+        .is_some_and(|editor| editor.dock == StudyEditorDock::Right && editor.maximized);
+    let expanded_drawing_toolbar = area.expanded_drawing_toolbar.take();
+    let editor_width_drag_terminal = terminal.clone();
+    div()
+        .relative()
+        .flex()
+        .size_full()
+        .gap(px(PANEL_GAP))
+        .overflow_hidden()
+        .track_focus(&surface.chrome_focus)
+        .on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
+            let right = f32::from(event.bounds.right())
+                - super::terminal_chrome::PANEL_SIDEBAR_WIDTH
+                - PANEL_GAP;
+            let width = right - f32::from(event.event.position.x);
+            editor_width_drag_terminal.update(cx, |terminal, terminal_cx| {
+                terminal.set_study_editor_width(width, terminal_cx);
+            });
+        })
+        .when(!study_editor_maximized, |el| {
+            el.child(area.center(center_edges, cx))
+                .children(area.side_panel(cx))
+        })
+        .children(study_editor_right)
+        .child(panel_sidebar)
+        .when_some(expanded_drawing_toolbar, |market, sidebar| {
+            market.child(drawing_toolbar(
+                terminal,
+                active_surface,
+                surface.drawing_toolbar_state(cx),
+                sidebar,
+                &surface.scrolls.drawing,
+                theme,
+            ))
+        })
+}
+
+impl WorkspaceMarketArea<'_> {
+    fn center(&self, edges: PanelEdges, cx: &App) -> Div {
+        let grid = workspace_pane_grid(
+            self.terminal,
+            self.workspace,
+            edges,
+            self.toaster,
+            self.theme,
+            cx,
+        );
+        let editor = self
+            .study_editor
+            .filter(|editor| editor.dock == StudyEditorDock::Bottom)
+            .map(|editor| {
+                study_editor_docked_panel(
+                    self.terminal,
+                    editor,
+                    &self.active_surface.read(cx).study_editor_symbol_timeframe(),
+                    self.theme,
+                    cx,
+                )
+            });
+        let below = [
+            docked_replay_panel(self.active_surface, self.theme, cx),
+            editor,
+        ];
+        workspace_center_column(grid, below, edges, self.terminal, self.theme)
+    }
+
+    fn right_editor(&self, center_edges: PanelEdges, cx: &App) -> Option<Div> {
+        let editor = self
+            .study_editor
+            .filter(|editor| editor.dock == StudyEditorDock::Right)?;
+        let terminal = self.terminal;
+        let active_surface = self.active_surface;
+        let theme = self.theme;
+        let mut container = div().relative().h_full().flex().flex_col();
+        container = if editor.maximized {
+            container
+                .flex_1()
+                .min_w_0()
+                .when(center_edges.has(PanelEdges::LEFT), |el| {
+                    el.ml(px(chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP))
+                })
+        } else {
+            container
+                .flex_none()
+                .border_l(super::native_ui::theme::platform_border_width(theme))
+                .border_color(gpui_color(theme.colors.border_primary))
+        };
+        let edges = if editor.maximized {
+            center_edges
+        } else {
+            PanelEdges::INNER
+        };
+        let editor_toasts = editor.maximized.then(|| {
+            toast_stack(&ToastLayer {
+                host: terminal,
+                toaster: self.toaster,
+                stack: ToastStack::of(active_surface),
+                price_axis_width: 0.0,
+                plot_width: None,
+                theme,
+                now: Instant::now(),
+            })
+        });
+        Some(
+            container
+                .child(study_editor_docked_panel(
+                    terminal,
+                    editor,
+                    &active_surface.read(cx).study_editor_symbol_timeframe(),
+                    theme,
+                    cx,
+                ))
+                .children(editor_toasts.flatten())
+                .children(panel_corners(theme, edges)),
+        )
+    }
+}
+
+impl WorkspaceMarketArea<'_> {
+    fn side_panel(self, cx: &App) -> Option<impl IntoElement + use<>> {
+        let Self {
+            terminal,
+            workspace,
+            active_surface,
+            trading_store,
+            watchlist,
+            theme,
+            ..
+        } = self;
+        let surface = active_surface.read(cx);
+        let side_panels = surface.chrome.side_panels();
+        if !side_panels.any() {
+            return None;
+        }
+        let store = trading_store.read(cx);
+        let book = surface.order_book.read(cx);
+        // Shared, not copied: this runs on every window frame.
+        let order_book_frame = book.shared_frame();
+        let replay_ticket = surface.bar_replay_ticket(cx);
+        Some(workspace_side_panel(WorkspaceSidePanelState {
             app: active_surface.clone(),
             terminal: terminal.clone(),
             workspace_id: workspace.id,
@@ -484,9 +647,9 @@ pub(super) fn workspace_market_area(
                 app: active_surface,
                 order_book: &surface.order_book,
                 column_menu_open: surface.chrome.order_book_column_menu_open(),
-                columns: surface.order_book.read(cx).columns(),
-                highlights: surface.order_book.read(cx).highlights(),
-                refresh_cadence: surface.order_book.read(cx).refresh_cadence(),
+                columns: book.columns(),
+                highlights: book.highlights(),
+                refresh_cadence: book.refresh_cadence(),
                 theme,
             },
             order_entry: TradingOrderControlsState {
@@ -516,105 +679,8 @@ pub(super) fn workspace_market_area(
             },
             watchlist,
             theme,
-        })
-    });
-    let panel_sidebar = super::terminal_chrome::panel_sidebar(
-        terminal,
-        active_surface,
-        super::terminal_chrome::PanelSidebarState::of(
-            surface,
-            study_editor.is_some(),
-            unread_notifications,
-        ),
-        theme,
-    );
-    let symbol_timeframe = surface.study_editor_symbol_timeframe();
-    let study_editor_bottom = study_editor
-        .filter(|editor| editor.dock == StudyEditorDock::Bottom)
-        .map(|editor| study_editor_docked_panel(terminal, editor, &symbol_timeframe, theme, cx));
-    let study_editor_maximized = study_editor
-        .is_some_and(|editor| editor.dock == StudyEditorDock::Right && editor.maximized);
-    let study_editor_right = study_editor
-        .filter(|editor| editor.dock == StudyEditorDock::Right)
-        .map(|editor| {
-            let mut container = div().relative().h_full().flex().flex_col();
-            container = if editor.maximized {
-                container
-                    .flex_1()
-                    .min_w_0()
-                    .when(center_edges.has(PanelEdges::LEFT), |el| {
-                        el.ml(px(chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP))
-                    })
-            } else {
-                container
-                    .flex_none()
-                    .border_l(super::native_ui::theme::platform_border_width(theme))
-                    .border_color(gpui_color(theme.colors.border_primary))
-            };
-            let edges = if editor.maximized {
-                center_edges
-            } else {
-                PanelEdges::INNER
-            };
-            let editor_toasts = editor.maximized.then(|| {
-                toast_stack(&ToastLayer {
-                    host: terminal,
-                    toaster,
-                    stack: ToastStack::of(active_surface),
-                    price_axis_width: 0.0,
-                    plot_width: None,
-                    theme,
-                    now: Instant::now(),
-                })
-            });
-            container
-                .child(study_editor_docked_panel(
-                    terminal,
-                    editor,
-                    &symbol_timeframe,
-                    theme,
-                    cx,
-                ))
-                .children(editor_toasts.flatten())
-                .children(panel_corners(theme, edges))
-        });
-    let below = [
-        docked_replay_panel(active_surface, theme, cx),
-        study_editor_bottom,
-    ];
-    let center = workspace_center_column(grid, below, center_edges, terminal, theme);
-    let editor_width_drag_terminal = terminal.clone();
-    div()
-        .relative()
-        .flex()
-        .size_full()
-        .gap(px(PANEL_GAP))
-        .overflow_hidden()
-        .track_focus(&chrome_focus)
-        .on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
-            let right = f32::from(event.bounds.right())
-                - super::terminal_chrome::PANEL_SIDEBAR_WIDTH
-                - PANEL_GAP;
-            let width = right - f32::from(event.event.position.x);
-            editor_width_drag_terminal.update(cx, |terminal, terminal_cx| {
-                terminal.set_study_editor_width(width, terminal_cx);
-            });
-        })
-        .when(!study_editor_maximized, |el| {
-            el.child(center).children(side_panel)
-        })
-        .children(study_editor_right)
-        .child(panel_sidebar)
-        .when_some(expanded_drawing_toolbar, |market, sidebar| {
-            market.child(drawing_toolbar(
-                terminal,
-                active_surface,
-                drawing_state,
-                sidebar,
-                &drawing_scroll,
-                theme,
-            ))
-        })
+        }))
+    }
 }
 
 /// The price alert dialog of whichever pane of the workspace has one open. It is a window-level
@@ -644,7 +710,8 @@ pub(super) fn workspace_cloud_toolchain_dialog(
     workspace.panes.iter().find_map(|pane| {
         let surface = pane.surface.read(cx);
         surface
-            .cloud_toolchain_prompt
+            .scripts
+            .toolchain_prompt
             .as_ref()
             .map(|prompt| cloud_toolchain_dialog_layer(&pane.surface, prompt, theme))
     })
@@ -824,26 +891,7 @@ impl TerminalApp {
                     pane_cx.notify();
                 });
             } else if let Some(host) = toast_host(self.tabs.active()) {
-                let (severity, tone, title) = trading_result_notice_style(result.is_error);
-                self.notices.toaster_mut().post_notice(
-                    host,
-                    notification_center::UserNotice {
-                        key: notification_center::NoticeKey {
-                            scope: id.value(),
-                            kind: "trading_result",
-                        },
-                        severity,
-                        tone,
-                        source: notification_center::NoticeSource::Trading(id),
-                        title,
-                        detail: result.message,
-                        action: None,
-                        lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(
-                            6,
-                        )),
-                    },
-                    Instant::now(),
-                );
+                self.post_trading_feedback(host, Some(id), result);
                 cx.notify();
             }
         }
@@ -851,26 +899,37 @@ impl TerminalApp {
             return;
         };
         while let Some(result) = self.lifecycle.trading_feedback().take_unscoped_notice() {
-            let (severity, tone, title) = trading_result_notice_style(result.is_error);
-            self.notices.toaster_mut().post_notice(
-                host,
-                notification_center::UserNotice {
-                    key: notification_center::NoticeKey {
-                        scope: result.revision,
-                        kind: "trading_notice",
-                    },
-                    severity,
-                    tone,
-                    source: notification_center::NoticeSource::Workspace,
-                    title,
-                    detail: result.message,
-                    action: None,
-                    lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(6)),
-                },
-                Instant::now(),
-            );
+            self.post_trading_feedback(host, None, result);
             cx.notify();
         }
+    }
+
+    fn post_trading_feedback(
+        &mut self,
+        host: ToastStack,
+        request: Option<aeris_desktop::trading::RequestId>,
+        result: aeris_desktop::trading::TradingCommandFeedback,
+    ) {
+        use notification_center::NoticeSource;
+        let (scope, kind, source) = match request {
+            Some(id) => (id.value(), "trading_result", NoticeSource::Trading(id)),
+            None => (result.revision, "trading_notice", NoticeSource::Workspace),
+        };
+        let (severity, tone, title) = trading_result_notice_style(result.is_error);
+        self.notices.toaster_mut().post_notice(
+            host,
+            notification_center::UserNotice {
+                key: notification_center::NoticeKey { scope, kind },
+                severity,
+                tone,
+                source,
+                title,
+                detail: result.message,
+                action: None,
+                lifetime: notification_center::NoticeLifetime::Timed(Duration::from_secs(6)),
+            },
+            Instant::now(),
+        );
     }
 
     pub(super) fn refresh_trading_pane_for_selection(
@@ -962,15 +1021,10 @@ pub(super) fn trading_projection_current(state: &WorkspaceSurface) -> bool {
     state.trading_pnl.applied_selection.as_ref() == Some(&pane_trading_selection(state))
 }
 
-pub(super) fn apply_trading_snapshot(
+fn select_available_account(
     state: &mut WorkspaceSurface,
-    store_entity: &Entity<trading_store::TradingStore>,
-    state_cx: &mut Context<WorkspaceSurface>,
+    snapshot: &aeris_trading_runtime::WorkingSet,
 ) {
-    let store = store_entity.read(state_cx);
-    let Some(snapshot) = store.current() else {
-        return;
-    };
     let selectable = |account: &aeris_trading::TradingAccount| {
         account.environment == aeris_trading::AccountEnvironment::Simulated
             || snapshot.connected_broker_accounts.contains(&account.id)
@@ -998,6 +1052,46 @@ pub(super) fn apply_trading_snapshot(
             .or_else(|| snapshot.accounts.first())
             .map(|account| account.id.clone());
     }
+}
+
+fn project_ticket_draft(
+    state: &WorkspaceSurface,
+    chart_snapshot: &mut Option<ChartTradingSnapshot>,
+    state_cx: &App,
+) -> Option<String> {
+    let draft = state.ticket_limit_draft_order()?;
+    let id = draft.id.as_str().to_string();
+    let target = chart_snapshot.get_or_insert_with(|| {
+        let instrument = state
+            .product
+            .as_ref()
+            .and_then(|product| crate::desktop::chart_instrument_metadata(product, "USD"))
+            .unwrap_or_default();
+        ChartTradingSnapshot {
+            instrument,
+            ..ChartTradingSnapshot::default()
+        }
+    });
+    target.orders.extend(
+        state
+            .ticket_limit_draft_protection(&draft, state_cx)
+            .into_iter()
+            .flatten(),
+    );
+    target.orders.push(draft);
+    Some(id)
+}
+
+pub(super) fn apply_trading_snapshot(
+    state: &mut WorkspaceSurface,
+    store_entity: &Entity<trading_store::TradingStore>,
+    state_cx: &mut Context<WorkspaceSurface>,
+) {
+    let store = store_entity.read(state_cx);
+    let Some(snapshot) = store.current() else {
+        return;
+    };
+    select_available_account(state, snapshot);
     let selected_account_id = state.trading_pnl.order_entry.selected_account_id.clone();
     let instrument = state.product.as_ref().and_then(|product| {
         aeris_instruments::InstrumentId::try_new(product.instrument_id.clone()).ok()
@@ -1019,30 +1113,7 @@ pub(super) fn apply_trading_snapshot(
                 })
         })
         .map(|snapshot| apply_chart_trading_visibility(snapshot, state.chart_trading_visibility));
-    let draft_order = state.ticket_limit_draft_order();
-    let draggable_draft_id = draft_order
-        .as_ref()
-        .map(|draft| draft.id.as_str().to_string());
-    if let Some(draft) = draft_order {
-        let target = chart_snapshot.get_or_insert_with(|| {
-            let instrument = state
-                .product
-                .as_ref()
-                .and_then(|product| crate::desktop::chart_instrument_metadata(product, "USD"))
-                .unwrap_or_default();
-            ChartTradingSnapshot {
-                instrument,
-                ..ChartTradingSnapshot::default()
-            }
-        });
-        target.orders.extend(
-            state
-                .ticket_limit_draft_protection(&draft, state_cx)
-                .into_iter()
-                .flatten(),
-        );
-        target.orders.push(draft);
-    }
+    let draggable_draft_id = project_ticket_draft(state, &mut chart_snapshot, state_cx);
     let host_overlay =
         crate::desktop::chart_session_plan_overlay(snapshot, selected_account_id.as_ref());
     let session_plan_levels = crate::desktop::chart_session_plan_levels(

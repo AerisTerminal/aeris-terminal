@@ -532,40 +532,14 @@ fn run_with_market(
     )?;
     evidence.check("feed_attached", true, json!({}))?;
 
-    let trading = start_trading(root.path())?;
-    let mut guard = TradingGuard(Some(trading));
-    scenario(
-        &mut guard,
-        market_service,
-        root,
-        options,
-        evidence,
-        &recorder,
-        &target,
-    )
+    scenario(market_service, root, options, evidence, &recorder, &target)
 }
 
-fn scenario(
-    guard: &mut TradingGuard,
+fn verify_feed(
     market_service: &MarketService,
-    root: &DataRoot,
-    options: &Options,
+    trading: &TradingService,
     evidence: &mut Evidence,
-    recorder: &QuoteRecorder,
-    target: &FeedTarget,
-) -> ProbeResult<()> {
-    let trading = guard
-        .0
-        .as_ref()
-        .ok_or_else(|| ProbeError::Invariant("trading service is not running".to_string()))?
-        .clone();
-    aeris_probes::feed::wire_trading_feed(market_service, &trading, target)?;
-    let btc_route = ticket_route(BTC_ID, "BTC")?;
-    let sol_route = ticket_route(SOL_ID, "SOL")?;
-    let btc = btc_route.instrument_id.clone();
-    let sol = sol_route.instrument_id.clone();
-    market(trading.set_ticket_interest(vec![btc_route.clone(), sol_route]))?;
-
+) -> ProbeResult<u64> {
     // The public session starts on demand: the trading quote interest is what starts
     // Hyperliquid, so the readiness wait happens only after interest is published.
     let generation = wait_for(
@@ -590,7 +564,7 @@ fn scenario(
     // Verified terms for both instruments register from the live feed (or recover from
     // the store on a rerun against an existing validation root).
     let registered = wait_for("verified instrument terms", Duration::from_secs(45), || {
-        let snapshot = working_set(&trading)?;
+        let snapshot = working_set(trading)?;
         let ready = [BTC_ID, SOL_ID].iter().all(|instrument| {
             snapshot
                 .instruments
@@ -606,6 +580,27 @@ fn scenario(
         }))
     })?;
     evidence.check("terms_registered", true, json!({"instruments": registered}))?;
+    Ok(generation)
+}
+
+fn scenario(
+    market_service: &MarketService,
+    root: &DataRoot,
+    options: &Options,
+    evidence: &mut Evidence,
+    recorder: &QuoteRecorder,
+    target: &FeedTarget,
+) -> ProbeResult<()> {
+    let trading = start_trading(root.path())?;
+    let mut guard = TradingGuard(Some(trading.clone()));
+    aeris_probes::feed::wire_trading_feed(market_service, &trading, target)?;
+    let btc_route = ticket_route(BTC_ID, "BTC")?;
+    let sol_route = ticket_route(SOL_ID, "SOL")?;
+    let btc = btc_route.instrument_id.clone();
+    let sol = sol_route.instrument_id.clone();
+    market(trading.set_ticket_interest(vec![btc_route.clone(), sol_route]))?;
+
+    let generation = verify_feed(market_service, &trading, evidence)?;
     let account = practice_account(&trading, evidence)?;
     apply_fee_schedule(&trading, root, &account, evidence, options.no_fees)?;
 
@@ -633,11 +628,11 @@ fn scenario(
     probe.ioc_not_marketable()?;
     probe.day_expiry()?;
     probe.stale_rejection(market_service)?;
-    probe.restart_round_trip(market_service, guard, target)?;
+    probe.restart_round_trip(market_service, &mut guard, target)?;
     probe.flatten_all()?;
     probe.ledger_identity()?;
     probe.export()?;
-    probe.finish(guard)
+    probe.finish(&mut guard)
 }
 
 fn no_quote_rejection(
@@ -746,7 +741,7 @@ impl Probe<'_> {
                 ..self.btc_order("m512-market-buy", quote.provider_generation)?
             },
         )?;
-        let order_id = order.id.clone();
+        let order_id = order.id;
         let fill = wait_for("market buy fill", QUOTE_WAIT, || {
             Ok(self
                 .current()?
@@ -1218,6 +1213,36 @@ impl Probe<'_> {
         Ok(i128::from(fee.units()))
     }
 
+    fn is_fee(entry: &LedgerEntry) -> bool {
+        matches!(
+            entry.kind,
+            LedgerEntryKind::Commission | LedgerEntryKind::ExchangeFee
+        )
+    }
+
+    fn fee_mismatch(
+        &self,
+        fills: &[&Fill],
+        entries: &[&LedgerEntry],
+    ) -> ProbeResult<Option<serde_json::Value>> {
+        for fill in fills {
+            let fee_recorded: i128 = entries
+                .iter()
+                .filter(|entry| entry.fill_id.as_ref() == Some(&fill.id) && Self::is_fee(entry))
+                .map(|entry| i128::from(entry.amount.units()))
+                .sum();
+            let expected = self.expected_fee(fill)?;
+            if fee_recorded != -expected {
+                return Ok(Some(json!({
+                    "fill_id": fill.id.as_str(),
+                    "recorded_units": fee_recorded.to_string(),
+                    "expected_units": (-expected).to_string(),
+                })));
+            }
+        }
+        Ok(None)
+    }
+
     /// The account balance is exactly the sum of its ledger entries, and every fill's
     /// fee entries replicate the runtime's per-contract computation.
     fn ledger_identity(&mut self) -> ProbeResult<()> {
@@ -1227,12 +1252,6 @@ impl Probe<'_> {
             .iter()
             .filter(|entry| entry.account_id == self.account.id)
             .collect::<Vec<_>>();
-        let is_fee = |entry: &LedgerEntry| {
-            matches!(
-                entry.kind,
-                LedgerEntryKind::Commission | LedgerEntryKind::ExchangeFee
-            )
-        };
         let scale_consistent = entries
             .iter()
             .all(|entry| entry.amount.scale() == self.account.currency_scale);
@@ -1252,12 +1271,12 @@ impl Probe<'_> {
             .sum();
         let fees: i128 = entries
             .iter()
-            .filter(|entry| is_fee(entry))
+            .filter(|entry| Self::is_fee(entry))
             .map(|entry| i128::from(entry.amount.units()))
             .sum();
         let fees_negative = entries
             .iter()
-            .filter(|entry| is_fee(entry))
+            .filter(|entry| Self::is_fee(entry))
             .all(|entry| entry.amount.units() <= 0);
         let balance = snapshot
             .account_pnl
@@ -1269,23 +1288,7 @@ impl Probe<'_> {
             .iter()
             .filter(|fill| fill.account_id == self.account.id)
             .collect::<Vec<_>>();
-        let mut fee_mismatch = None;
-        for fill in &fills {
-            let fee_recorded: i128 = entries
-                .iter()
-                .filter(|entry| entry.fill_id.as_ref() == Some(&fill.id) && is_fee(entry))
-                .map(|entry| i128::from(entry.amount.units()))
-                .sum();
-            let expected = self.expected_fee(fill)?;
-            if fee_recorded != -expected {
-                fee_mismatch = Some(json!({
-                    "fill_id": fill.id.as_str(),
-                    "recorded_units": fee_recorded.to_string(),
-                    "expected_units": (-expected).to_string(),
-                }));
-                break;
-            }
-        }
+        let fee_mismatch = self.fee_mismatch(&fills, &entries)?;
         self.evidence.check(
             "ledger_identity",
             scale_consistent
@@ -1303,6 +1306,46 @@ impl Probe<'_> {
                 "fee_mismatch": fee_mismatch,
             }),
         )
+    }
+
+    fn fills_match(rows: &[serde_json::Value], snapshot: &WorkingSet) -> bool {
+        rows.len() == snapshot.fills.len()
+            && rows.iter().all(|row| {
+                snapshot.fills.iter().any(|fill| {
+                    row["id"].as_str() == Some(fill.id.as_str())
+                        && row["order_id"].as_str() == Some(fill.order_id.as_str())
+                        && row["account_id"].as_str() == Some(fill.account_id.as_str())
+                        && row["instrument_id"].as_str() == Some(fill.instrument_id.as_str())
+                        && row["side"].as_str() == Some(fill.side.as_str())
+                        && row["price"]["units"].as_i64() == Some(fill.price.units())
+                        && row["price"]["scale"].as_u64() == Some(u64::from(fill.price.scale()))
+                        && row["quantity"]["units"].as_i64() == Some(fill.quantity.units())
+                        && row["quantity"]["scale"].as_u64()
+                            == Some(u64::from(fill.quantity.scale()))
+                        && row["execution_unix_nanos"].as_i64() == Some(fill.execution_unix_nanos)
+                        && row["provenance"]["observed_unix_nanos"].as_i64()
+                            == Some(fill.provenance.observed_unix_nanos)
+                })
+            })
+    }
+
+    fn csv_matches(csv: &str, rows: &[serde_json::Value]) -> bool {
+        csv.lines().skip(1).count() == rows.len()
+            && csv.lines().skip(1).zip(rows).all(|(line, row)| {
+                line == format!(
+                    "{},{},{},{},{},{},{},{},{},{}",
+                    row["id"].as_str().unwrap_or_default(),
+                    row["order_id"].as_str().unwrap_or_default(),
+                    row["account_id"].as_str().unwrap_or_default(),
+                    row["instrument_id"].as_str().unwrap_or_default(),
+                    row["side"].as_str().unwrap_or_default(),
+                    row["price"]["units"],
+                    row["price"]["scale"],
+                    row["quantity"]["units"],
+                    row["quantity"]["scale"],
+                    row["execution_unix_nanos"]
+                )
+            })
     }
 
     /// Durable replacement into the validation root, with exact fill and CSV parity.
@@ -1332,48 +1375,13 @@ impl Probe<'_> {
             .and_then(|body| serde_json::from_slice::<Vec<serde_json::Value>>(&body).ok());
         let csv = std::fs::read_to_string(directory.join("executions.csv")).ok();
         let snapshot = self.current()?;
-        let fill_parity = executions.as_ref().is_some_and(|rows| {
-            rows.len() == snapshot.fills.len()
-                && rows.iter().all(|row| {
-                    snapshot.fills.iter().any(|fill| {
-                        row["id"].as_str() == Some(fill.id.as_str())
-                            && row["order_id"].as_str() == Some(fill.order_id.as_str())
-                            && row["account_id"].as_str() == Some(fill.account_id.as_str())
-                            && row["instrument_id"].as_str() == Some(fill.instrument_id.as_str())
-                            && row["side"].as_str() == Some(fill.side.as_str())
-                            && row["price"]["units"].as_i64() == Some(fill.price.units())
-                            && row["price"]["scale"].as_u64() == Some(u64::from(fill.price.scale()))
-                            && row["quantity"]["units"].as_i64() == Some(fill.quantity.units())
-                            && row["quantity"]["scale"].as_u64()
-                                == Some(u64::from(fill.quantity.scale()))
-                            && row["execution_unix_nanos"].as_i64()
-                                == Some(fill.execution_unix_nanos)
-                            && row["provenance"]["observed_unix_nanos"].as_i64()
-                                == Some(fill.provenance.observed_unix_nanos)
-                    })
-                })
-        });
+        let fill_parity = executions
+            .as_ref()
+            .is_some_and(|rows| Self::fills_match(rows, &snapshot));
         let csv_parity = csv
             .as_ref()
             .zip(executions.as_ref())
-            .is_some_and(|(csv, rows)| {
-                csv.lines().skip(1).count() == rows.len()
-                    && csv.lines().skip(1).zip(rows).all(|(line, row)| {
-                        line == format!(
-                            "{},{},{},{},{},{},{},{},{},{}",
-                            row["id"].as_str().unwrap_or_default(),
-                            row["order_id"].as_str().unwrap_or_default(),
-                            row["account_id"].as_str().unwrap_or_default(),
-                            row["instrument_id"].as_str().unwrap_or_default(),
-                            row["side"].as_str().unwrap_or_default(),
-                            row["price"]["units"],
-                            row["price"]["scale"],
-                            row["quantity"]["units"],
-                            row["quantity"]["scale"],
-                            row["execution_unix_nanos"]
-                        )
-                    })
-            });
+            .is_some_and(|(csv, rows)| Self::csv_matches(csv, rows));
         let staged_files = std::fs::read_dir(&directory)?
             .filter_map(Result::ok)
             .filter(|entry| {

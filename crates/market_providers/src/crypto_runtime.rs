@@ -14,7 +14,8 @@ use std::{
 
 use aeris_contracts::{InstallProviderInstrument, ProviderContractMetadata};
 use aeris_crypto_common::{
-    CryptoError, CryptoResult, LiquidationLedger, NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
+    CryptoError, CryptoResult, LiquidationLedger, NORMALIZED_PRICE_SCALE,
+    NORMALIZED_QUANTITY_SCALE, book::BookEvent,
 };
 use aeris_market_data::{BarPeriod, DepthSnapshot, MarketBar, MarketTrade, TopOfBookQuote};
 use aeris_market_runtime::engine::{
@@ -57,6 +58,23 @@ pub(crate) struct CryptoInstrumentDemand {
     pub entitlement_id: String,
     pub price_scale: u8,
     pub quantity_scale: u8,
+}
+
+impl CryptoInstrumentDemand {
+    pub(crate) fn book_event(
+        &self,
+        session_generation: u64,
+        source_sequence: u64,
+        received_unix_nanos: i64,
+    ) -> BookEvent<'_> {
+        BookEvent {
+            instrument_id: &self.instrument_id,
+            entitlement_id: &self.entitlement_id,
+            session_generation,
+            source_sequence,
+            received_unix_nanos,
+        }
+    }
 }
 
 /// One demanded candle feed with its native provider interval string.
@@ -192,6 +210,20 @@ impl CryptoEventSender {
     }
 }
 
+fn instrument_demand(
+    instrument: &InstallProviderInstrument,
+    instrument_id: &str,
+    entitlement_id: &str,
+) -> Option<CryptoInstrumentDemand> {
+    Some(CryptoInstrumentDemand {
+        provider_symbol: instrument.provider_symbol.clone(),
+        instrument_id: instrument_id.to_owned(),
+        entitlement_id: entitlement_id.to_owned(),
+        price_scale: u8::try_from(instrument.price_scale).ok()?,
+        quantity_scale: u8::try_from(instrument.quantity_scale).ok()?,
+    })
+}
+
 /// Projects a [`ProviderDemand`] into a [`CryptoDemand`] using the provider's interval mapper.
 pub(crate) fn crypto_demand_from_provider(
     demand: &ProviderDemand,
@@ -204,18 +236,10 @@ pub(crate) fn crypto_demand_from_provider(
     let mut books = BTreeSet::new();
 
     for (series, streams, instrument) in &demand.candle_series {
-        let (Ok(price_scale), Ok(quantity_scale)) = (
-            u8::try_from(instrument.price_scale),
-            u8::try_from(instrument.quantity_scale),
-        ) else {
+        let Some(mapping) =
+            instrument_demand(instrument, &series.instrument_id, &series.entitlement_id)
+        else {
             continue;
-        };
-        let mapping = CryptoInstrumentDemand {
-            provider_symbol: instrument.provider_symbol.clone(),
-            instrument_id: series.instrument_id.clone(),
-            entitlement_id: series.entitlement_id.clone(),
-            price_scale,
-            quantity_scale,
         };
         if streams.contains(MarketStream::Bars) {
             if let Ok(interval) = interval_for_period(series.period) {
@@ -240,18 +264,12 @@ pub(crate) fn crypto_demand_from_provider(
 
     for requested in &demand.instruments {
         let instrument = &requested.instrument;
-        let (Ok(price_scale), Ok(quantity_scale)) = (
-            u8::try_from(instrument.price_scale),
-            u8::try_from(instrument.quantity_scale),
+        let Some(mapping) = instrument_demand(
+            instrument,
+            &instrument.instrument_id,
+            &instrument.entitlement_id,
         ) else {
             continue;
-        };
-        let mapping = CryptoInstrumentDemand {
-            provider_symbol: instrument.provider_symbol.clone(),
-            instrument_id: instrument.instrument_id.clone(),
-            entitlement_id: instrument.entitlement_id.clone(),
-            price_scale,
-            quantity_scale,
         };
         if requested.streams.contains(MarketStream::Trades)
             || (bars_from_trades && requested.streams.contains(MarketStream::Bars))
@@ -405,67 +423,32 @@ impl HistorySource for CryptoHistorySource {
                 aeris_coinbase_market_adapter::candles::coinbase_interval_for_period(target).is_ok()
             }
         };
-        if native_ok {
-            return match self {
-                Self::Aggregated(agg) => {
-                    let snap = crate::aggregated_crypto::fetch_aggregated_history(
-                        &agg.catalog,
-                        &mut agg.binance,
-                        &mut agg.bybit,
-                        &mut agg.okx,
-                        &mut agg.coinbase,
-                        &mut agg.hyperliquid,
-                        request,
-                        &instrument,
-                        provider_gen,
-                    )
-                    .map_err(CryptoError::into_message)?;
-                    crate::aggregated_crypto::record_forming_seed(
-                        &agg.forming_seeds,
-                        request,
-                        &instrument,
-                        &snap,
-                    );
-                    Ok(snap)
-                }
-                _ => self.fetch_direct(request, &instrument, provider_gen),
+        let snapshot = if native_ok {
+            self.fetch_direct(request, &instrument, provider_gen)?
+        } else {
+            let native_secs = match self {
+                Self::Binance(_) | Self::Aggregated(_) => crate::binance::BINANCE_NATIVE_SECONDS,
+                Self::Bybit(_) | Self::Okx(_) => crate::bybit::BYBIT_NATIVE_SECONDS,
+                Self::Coinbase(_) => crate::coinbase::COINBASE_NATIVE_SECONDS,
             };
-        }
-        let native_secs = match self {
-            Self::Binance(_) | Self::Aggregated(_) => crate::binance::BINANCE_NATIVE_SECONDS,
-            Self::Bybit(_) | Self::Okx(_) => crate::bybit::BYBIT_NATIVE_SECONDS,
-            Self::Coinbase(_) => crate::coinbase::COINBASE_NATIVE_SECONDS,
+            let Some((base_period, ratio)) =
+                crate::resample::select_base_period(target, native_secs)
+            else {
+                return Err("Provider history is unavailable for this interval".to_string());
+            };
+            let base_req = crate::resample::derive_base_request(request, base_period, ratio);
+            let base_snap = self.fetch_direct(&base_req, &instrument, provider_gen)?;
+            crate::resample::resample_snapshot(target, base_snap)?
         };
-        let Some((base_period, ratio)) = crate::resample::select_base_period(target, native_secs)
-        else {
-            return Err("Provider history is unavailable for this interval".to_string());
-        };
-        let base_req = crate::resample::derive_base_request(request, base_period, ratio);
         if let Self::Aggregated(agg) = self {
-            let base_snap = crate::aggregated_crypto::fetch_aggregated_history(
-                &agg.catalog,
-                &mut agg.binance,
-                &mut agg.bybit,
-                &mut agg.okx,
-                &mut agg.coinbase,
-                &mut agg.hyperliquid,
-                &base_req,
-                &instrument,
-                provider_gen,
-            )
-            .map_err(CryptoError::into_message)?;
-            let resampled = crate::resample::resample_snapshot(target, base_snap)?;
             crate::aggregated_crypto::record_forming_seed(
                 &agg.forming_seeds,
                 request,
                 &instrument,
-                &resampled,
+                &snapshot,
             );
-            Ok(resampled)
-        } else {
-            let base_snap = self.fetch_direct(&base_req, &instrument, provider_gen)?;
-            crate::resample::resample_snapshot(target, base_snap)
         }
+        Ok(snapshot)
     }
 }
 
@@ -513,23 +496,31 @@ impl CryptoHistorySource {
                 &request.stop,
             )
             .map_err(CryptoError::into_message),
-            Self::Aggregated(_) => {
-                unreachable!("aggregated history handled in HistorySource::fetch")
-            }
+            Self::Aggregated(agg) => crate::aggregated_crypto::fetch_aggregated_history(
+                agg,
+                request,
+                instrument,
+                provider_gen,
+            )
+            .map_err(CryptoError::into_message),
         }
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CryptoWorkerConfig {
+    pub catalog_worker_name: &'static str,
+    pub realtime_worker_name: &'static str,
+    pub recovering_detail: &'static str,
+    pub interval_for_period: fn(BarPeriod) -> CryptoResult<&'static str>,
+}
+
 /// Builds a [`ProviderRuntimeSpec`] for a public crypto provider.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn crypto_provider_spec<FCat, FRt>(
     descriptor: ProviderDescriptor,
     history: CryptoHistorySource,
     realtime_enabled: bool,
-    catalog_worker_name: &'static str,
-    realtime_worker_name: &'static str,
-    recovering_detail: &'static str,
-    interval_for_period: fn(BarPeriod) -> CryptoResult<&'static str>,
+    config: CryptoWorkerConfig,
     run_catalog: FCat,
     run_realtime: FRt,
 ) -> ProviderRuntimeSpec
@@ -555,16 +546,7 @@ where
         Some(Box::new(history)),
         realtime_enabled,
         Box::new(move |spec, handle| {
-            start_crypto_provider_record(
-                spec,
-                handle,
-                catalog_worker_name,
-                realtime_worker_name,
-                recovering_detail,
-                interval_for_period,
-                run_catalog,
-                run_realtime,
-            )
+            start_crypto_provider_record(spec, handle, config, run_catalog, run_realtime)
         }),
     )
 }
@@ -573,14 +555,10 @@ where
 ///
 /// # Errors
 /// Returns an error if either worker thread fails to spawn.
-#[allow(clippy::too_many_arguments)]
 fn start_crypto_provider_record<FCat, FRt>(
     spec: ProviderRuntimeSpec,
     handle: &ProviderStartHandle<'_>,
-    catalog_worker_name: &'static str,
-    realtime_worker_name: &'static str,
-    recovering_detail: &'static str,
-    interval_for_period: fn(BarPeriod) -> CryptoResult<&'static str>,
+    config: CryptoWorkerConfig,
     run_catalog: FCat,
     run_realtime: FRt,
 ) -> Result<ProviderRuntimeRecord, String>
@@ -605,7 +583,6 @@ where
     let descriptor = spec.descriptor;
     let mut started = handle.start_history_runtime(spec)?;
     let wake = handle.wake();
-    let active_workers = handle.active_workers();
     let (catalog_events_tx, catalog_events) = mpsc::sync_channel(COMMAND_CAPACITY);
     let catalog_events_tx = CatalogPublisher::new(catalog_events_tx, descriptor.id, wake.clone());
     let (catalog_controls, catalog_controls_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
@@ -615,77 +592,42 @@ where
     let ws_generation = Arc::new(AtomicU64::new(1));
 
     if enabled {
-        let cat_cancel = Arc::clone(&started.cancellation);
-        let cat_lifecycle = Arc::clone(&started.lifecycle);
-        let cat_activity = Arc::clone(&active_workers);
         let cat_gen = Arc::clone(&ws_generation);
-        let cat_worker = thread::Builder::new()
-            .name(catalog_worker_name.to_string())
-            .spawn(move || {
-                let _guard = ActiveWorkerGuard::register(catalog_worker_name, cat_activity);
+        spawn_crypto_worker(
+            &mut started,
+            handle,
+            config.catalog_worker_name,
+            "Provider catalog runtime stopped unexpectedly",
+            move |cat_cancel| {
                 run_catalog(
                     &catalog_controls_rx,
                     &catalog_events_tx,
                     &cat_gen,
-                    &cat_cancel,
+                    cat_cancel,
                 );
-                if !cat_cancel.load(Ordering::Acquire) {
-                    cat_lifecycle
-                        .mark_terminal_failure("Provider catalog runtime stopped unexpectedly");
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        started.workers.push(cat_worker);
-
-        let rt_cancel = Arc::clone(&started.cancellation);
-        let rt_lifecycle = Arc::clone(&started.lifecycle);
-        let rt_activity = Arc::clone(&active_workers);
-        let rt_wake = wake.clone();
-        let rt_worker = thread::Builder::new()
-            .name(realtime_worker_name.to_string())
-            .spawn(move || {
-                let _guard = ActiveWorkerGuard::register(realtime_worker_name, rt_activity);
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        spawn_crypto_worker(
+            &mut started,
+            handle,
+            config.realtime_worker_name,
+            "Provider runtime stopped unexpectedly",
+            move |rt_cancel| {
                 run_realtime(
                     &realtime_controls_rx,
                     &realtime_events_tx,
-                    &rt_cancel,
+                    rt_cancel,
                     &ws_generation,
-                    &rt_wake,
+                    &wake,
                 );
-                if !rt_cancel.load(Ordering::Acquire) {
-                    rt_lifecycle.mark_terminal_failure("Provider runtime stopped unexpectedly");
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        started.workers.push(rt_worker);
-    }
-
-    let provider_id = descriptor.id;
-    let bars_from_trades =
-        descriptor.capabilities.live_model == aeris_market_runtime::plugin::LiveModel::TradeBuilt;
-    let realtime = enabled.then(|| {
-        ProviderRealtimeChannels::new(
-            move |history| {
-                Box::new(CryptoSession {
-                    controls: realtime_controls.clone(),
-                    history: history.clone(),
-                    interval_for_period,
-                    bars_from_trades,
-                })
-            },
-            move || {
-                let bound = realtime_events.try_recv().ok()?;
-                let epoch = bound.epoch;
-                let wire = into_wire_provider_event(provider_id, recovering_detail, bound.value);
-                (wire.generation == epoch.get().get()).then_some(ProviderEvent::bound(
-                    wire.provider,
-                    epoch,
-                    wire.generation,
-                    wire.kind,
-                ))
             },
         )
-    });
+        .map_err(|error| error.to_string())?;
+    }
+
+    let realtime =
+        enabled.then(|| realtime_channels(descriptor, config, realtime_controls, realtime_events));
 
     Ok(ProviderRuntimeRecord {
         descriptor,
@@ -704,6 +646,66 @@ where
         },
         workers: started.workers,
     })
+}
+
+fn spawn_crypto_worker(
+    started: &mut aeris_market_runtime::plugin::StartedProviderRuntime,
+    handle: &ProviderStartHandle<'_>,
+    name: &'static str,
+    failure: &'static str,
+    run: impl FnOnce(&Arc<AtomicBool>) + Send + 'static,
+) -> std::io::Result<()> {
+    let cancellation = Arc::clone(&started.cancellation);
+    let lifecycle = Arc::clone(&started.lifecycle);
+    let activity = handle.active_workers();
+    let worker = thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _guard = ActiveWorkerGuard::register(name, activity);
+            run(&cancellation);
+            if !cancellation.load(Ordering::Acquire) {
+                lifecycle.mark_terminal_failure(failure);
+            }
+        })?;
+    started.workers.push(worker);
+    Ok(())
+}
+
+fn realtime_channels(
+    descriptor: ProviderDescriptor,
+    config: CryptoWorkerConfig,
+    realtime_controls: SyncSender<CryptoRealtimeControl>,
+    realtime_events: Receiver<Fenced<ProviderTag, CryptoRealtimeEvent>>,
+) -> ProviderRealtimeChannels {
+    let CryptoWorkerConfig {
+        interval_for_period,
+        recovering_detail,
+        ..
+    } = config;
+    let provider_id = descriptor.id;
+    let bars_from_trades =
+        descriptor.capabilities.live_model == aeris_market_runtime::plugin::LiveModel::TradeBuilt;
+    ProviderRealtimeChannels::new(
+        move |history| {
+            Box::new(CryptoSession {
+                controls: realtime_controls.clone(),
+                history: history.clone(),
+                interval_for_period,
+                bars_from_trades,
+            })
+        },
+        move || {
+            let bound = realtime_events.try_recv().ok()?;
+            let epoch = bound.epoch;
+            let wire = into_wire_provider_event(provider_id, recovering_detail, bound.value);
+            (wire.generation == epoch.get().get()).then_some(ProviderEvent::bound(
+                wire.provider,
+                epoch,
+                wire.generation,
+                wire.kind,
+            ))
+        },
+    )
 }
 
 fn dispatch_crypto_catalog(
@@ -899,37 +901,177 @@ pub(crate) fn crypto_contract_metadata(
     }
 }
 
-/// Builds an [`InstallProviderInstrument`] for a selected crypto instrument.
-#[allow(clippy::too_many_arguments)]
-#[must_use]
-pub(crate) fn build_install_instrument(
-    provider: &str,
-    entitlement_id: &str,
-    session_generation: u64,
-    selection_generation: u64,
-    instrument_id: String,
-    provider_symbol: String,
-    display_symbol: String,
-    venue_id: String,
-    quantity_decimals: u8,
-    tick_size_fixed: i64,
-    is_spot: bool,
-    quote_asset: &str,
-) -> InstallProviderInstrument {
-    let terms = crypto_contract_metadata(is_spot, quote_asset, quantity_decimals);
-    InstallProviderInstrument {
-        provider: provider.to_string(),
-        session_generation: session_generation.max(1),
-        selection_generation: selection_generation.max(1),
-        instrument_id,
-        provider_symbol,
-        display_symbol,
-        venue_id,
-        price_scale: NORMALIZED_PRICE_SCALE,
-        quantity_scale: NORMALIZED_QUANTITY_SCALE,
-        entitlement_id: entitlement_id.to_string(),
-        price_increment: Some(tick_size_fixed.max(1)),
-        contract_metadata: Some(Box::new(terms)),
+pub(crate) struct CryptoInstrument<'a> {
+    pub instrument_id: String,
+    pub provider_symbol: String,
+    pub display_symbol: String,
+    pub venue_id: String,
+    pub quantity_decimals: u8,
+    pub tick_size_fixed: i64,
+    pub is_spot: bool,
+    pub quote_asset: &'a str,
+}
+
+impl CryptoInstrument<'_> {
+    /// Builds an [`InstallProviderInstrument`] for a selected crypto instrument.
+    #[must_use]
+    pub(crate) fn install(
+        self,
+        provider: &str,
+        entitlement_id: &str,
+        session_generation: u64,
+        selection_generation: u64,
+    ) -> InstallProviderInstrument {
+        let Self {
+            instrument_id,
+            provider_symbol,
+            display_symbol,
+            venue_id,
+            quantity_decimals,
+            tick_size_fixed,
+            is_spot,
+            quote_asset,
+        } = self;
+        let terms = crypto_contract_metadata(is_spot, quote_asset, quantity_decimals);
+        InstallProviderInstrument {
+            provider: provider.to_string(),
+            session_generation: session_generation.max(1),
+            selection_generation: selection_generation.max(1),
+            instrument_id,
+            provider_symbol,
+            display_symbol,
+            venue_id,
+            price_scale: NORMALIZED_PRICE_SCALE,
+            quantity_scale: NORMALIZED_QUANTITY_SCALE,
+            entitlement_id: entitlement_id.to_string(),
+            price_increment: Some(tick_size_fixed.max(1)),
+            contract_metadata: Some(Box::new(terms)),
+        }
+    }
+}
+
+pub(crate) struct CatalogWorker<'a> {
+    pub controls: &'a Receiver<CryptoCatalogControl>,
+    pub events: &'a CatalogPublisher<CryptoCatalogEvent>,
+    pub ws_generation: &'a AtomicU64,
+    pub stop: &'a Arc<AtomicBool>,
+    pub provider: &'static str,
+}
+
+impl CatalogWorker<'_> {
+    pub(crate) fn run<C>(
+        &self,
+        fetch: impl Fn(bool) -> CryptoResult<Arc<C>>,
+        search: impl Fn(&C, &SearchProviderInstruments, u64) -> ProviderInstrumentSearchResult,
+        select: impl Fn(&C, &SelectProviderInstrument, u64) -> Option<InstallProviderInstrument>,
+    ) {
+        let mut catalog = None;
+        let mut selection_generation = 0_u64;
+        let mut next_refresh = Instant::now();
+        while !self.stop.load(Ordering::Acquire) {
+            let wait = if catalog.is_some() {
+                next_refresh
+                    .saturating_duration_since(Instant::now())
+                    .min(CATALOG_POLL_INTERVAL)
+            } else {
+                CATALOG_POLL_INTERVAL
+            };
+            match self.controls.recv_timeout(wait) {
+                Ok(command) => {
+                    if catalog.is_none() {
+                        catalog = fetch(false).ok();
+                        next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
+                    }
+                    let Some(current) = catalog.as_deref() else {
+                        if self.reject(&command) {
+                            return;
+                        }
+                        continue;
+                    };
+                    let event = match &command {
+                        CryptoCatalogControl::Search(request) => {
+                            CryptoCatalogEvent::SearchCompleted(search(
+                                current,
+                                request,
+                                self.ws_generation.load(Ordering::Acquire).max(1),
+                            ))
+                        }
+                        CryptoCatalogControl::Select(request) => {
+                            let next = selection_generation.saturating_add(1);
+                            let Some(instrument) = select(current, request, next) else {
+                                if self.reject(&command) {
+                                    return;
+                                }
+                                continue;
+                            };
+                            selection_generation = next;
+                            CryptoCatalogEvent::SelectionResolved {
+                                consumer_id: request.consumer_id,
+                                command_generation: request.selection_generation,
+                                instrument,
+                            }
+                        }
+                    };
+                    if publish_catalog_event(self.events, event, self.stop) {
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+            if catalog.is_some()
+                && Instant::now() >= next_refresh
+                && self.refresh(&mut catalog, &mut next_refresh, &fetch)
+            {
+                return;
+            }
+        }
+    }
+
+    fn refresh<C>(
+        &self,
+        catalog: &mut Option<Arc<C>>,
+        next_refresh: &mut Instant,
+        fetch: &impl Fn(bool) -> CryptoResult<Arc<C>>,
+    ) -> bool {
+        let refreshed = fetch(true);
+        *next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
+        match refreshed {
+            Ok(loaded) => {
+                *catalog = Some(loaded);
+                false
+            }
+            Err(error) => publish_catalog_event(
+                self.events,
+                CryptoCatalogEvent::RefreshFailed {
+                    detail: error.into_message(),
+                },
+                self.stop,
+            ),
+        }
+    }
+
+    pub(crate) fn reject(&self, command: &CryptoCatalogControl) -> bool {
+        let (consumer, generation, reason) = match command {
+            CryptoCatalogControl::Search(search) => (
+                search.consumer_id,
+                search.search_generation,
+                ProviderCatalogRejectionReason::SearchRejected,
+            ),
+            CryptoCatalogControl::Select(select) => (
+                select.consumer_id,
+                select.selection_generation,
+                ProviderCatalogRejectionReason::InstrumentUnavailable,
+            ),
+        };
+        reject_catalog(
+            self.events,
+            consumer,
+            self.provider,
+            generation,
+            reason,
+            self.stop,
+        )
     }
 }
 
@@ -946,15 +1088,18 @@ pub(crate) fn publish_catalog_event(
 }
 
 /// Publishes one rejected catalog search/selection result.
-pub(crate) fn reject_catalog(
+fn reject_catalog(
     events: &CatalogPublisher<CryptoCatalogEvent>,
     consumer_id: u64,
     provider: &str,
     command_generation: u64,
     reason: ProviderCatalogRejectionReason,
-    selection: bool,
     stop: &Arc<AtomicBool>,
 ) -> bool {
+    let selection = matches!(
+        reason,
+        ProviderCatalogRejectionReason::InstrumentUnavailable
+    );
     publish_catalog_event(
         events,
         CryptoCatalogEvent::Rejected {
@@ -1165,13 +1310,26 @@ impl CryptoTradeBatcher {
 /// Bounded per-session candle queue that absorbs brief channel pressure and coalesces
 /// repeated updates for the same `(symbol, interval, open_timestamp)` before falling back
 /// to overflow recovery.
-pub(crate) struct CryptoCandleBatcher {
+pub(crate) struct CryptoCandleBatcher<'a> {
+    sink: ProviderEventSink,
+    events: &'a CryptoEventSender,
+    wake: &'a ProviderCoordinatorWake,
+    generation: u64,
     pending: VecDeque<(String, String, MarketBar)>,
 }
 
-impl CryptoCandleBatcher {
-    pub(crate) fn new() -> Self {
+impl<'a> CryptoCandleBatcher<'a> {
+    pub(crate) fn new(
+        sink: ProviderEventSink,
+        events: &'a CryptoEventSender,
+        wake: &'a ProviderCoordinatorWake,
+        generation: u64,
+    ) -> Self {
         Self {
+            sink,
+            events,
+            wake,
+            generation,
             pending: VecDeque::with_capacity(64),
         }
     }
@@ -1180,15 +1338,8 @@ impl CryptoCandleBatcher {
         self.pending.clear();
     }
 
-    pub(crate) fn push(
-        &mut self,
-        candle: (String, String, MarketBar),
-        sink: ProviderEventSink,
-        events: &CryptoEventSender,
-        wake: &ProviderCoordinatorWake,
-        generation: u64,
-    ) {
-        if wake.overflowed(events.provider, generation) {
+    pub(crate) fn push(&mut self, candle: (String, String, MarketBar)) {
+        if self.wake.overflowed(self.events.provider, self.generation) {
             self.pending.clear();
             return;
         }
@@ -1202,16 +1353,11 @@ impl CryptoCandleBatcher {
         } else {
             self.pending.push_back((symbol, interval, bar));
         }
-        self.flush(sink, events, wake, generation);
+        self.flush();
     }
 
-    pub(crate) fn flush(
-        &mut self,
-        sink: ProviderEventSink,
-        events: &CryptoEventSender,
-        wake: &ProviderCoordinatorWake,
-        generation: u64,
-    ) {
+    pub(crate) fn flush(&mut self) {
+        let (sink, events, wake, generation) = (self.sink, self.events, self.wake, self.generation);
         if wake.overflowed(events.provider, generation) {
             self.pending.clear();
             return;
@@ -1278,6 +1424,159 @@ pub(crate) fn now_unix_nanos() -> i64 {
     i64::try_from(nanos).unwrap_or(i64::MAX).max(1)
 }
 
+/// One direct exchange connection. A replacement sink starts with empty batches
+/// and a fresh sequence while retaining the worker's current demand.
+pub(crate) struct DirectFeed<'a> {
+    pub sink: ProviderEventSink,
+    pub events: &'a CryptoEventSender,
+    pub wake: &'a ProviderCoordinatorWake,
+    pub stop: &'a Arc<AtomicBool>,
+    pub generation: u64,
+    pub seq: u64,
+    pub trades: CryptoTradeBatcher,
+    pub candles: CryptoCandleBatcher<'a>,
+}
+
+pub(crate) enum SocketStatus {
+    Active,
+    Idle,
+    Failed,
+}
+
+pub(crate) trait DirectSockets {
+    fn reconcile(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus;
+    fn poll(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus;
+    fn close(&mut self);
+}
+
+pub(crate) enum DirectExit {
+    Terminate,
+    Idle,
+    Reconnect(ProviderEventSink),
+    Failed,
+}
+
+impl<'a> DirectFeed<'a> {
+    pub fn new(
+        sink: ProviderEventSink,
+        events: &'a CryptoEventSender,
+        wake: &'a ProviderCoordinatorWake,
+        stop: &'a Arc<AtomicBool>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            sink,
+            events,
+            wake,
+            stop,
+            generation,
+            seq: 0,
+            trades: CryptoTradeBatcher::new(),
+            candles: CryptoCandleBatcher::new(sink, events, wake, generation),
+        }
+    }
+
+    fn lifecycle(&self, event: CryptoRealtimeEvent) -> bool {
+        emit_lifecycle(self.sink, self.events, event, self.wake, self.stop)
+    }
+
+    pub fn emit(&self, event: CryptoRealtimeEvent) {
+        emit_data(self.sink, self.events, event, self.wake);
+    }
+
+    pub fn drive(
+        &mut self,
+        controls: &Receiver<CryptoRealtimeControl>,
+        demand: &mut CryptoDemand,
+        mut sockets: impl DirectSockets,
+    ) -> DirectExit {
+        let exit = self.poll_session(controls, demand, &mut sockets);
+        self.trades.clear();
+        self.candles.clear();
+        sockets.close();
+        exit
+    }
+
+    fn poll_session(
+        &mut self,
+        controls: &Receiver<CryptoRealtimeControl>,
+        demand: &mut CryptoDemand,
+        sockets: &mut impl DirectSockets,
+    ) -> DirectExit {
+        let mut dirty = true;
+        let mut connected = false;
+        while !self.stop.load(Ordering::Acquire) {
+            while let Ok(control) = controls.try_recv() {
+                match control {
+                    CryptoRealtimeControl::Connect(next) => return DirectExit::Reconnect(next),
+                    CryptoRealtimeControl::Stop => return DirectExit::Idle,
+                    CryptoRealtimeControl::Subscribe(next) => {
+                        *demand = next;
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                match sockets.reconcile(demand, self) {
+                    SocketStatus::Failed => return DirectExit::Failed,
+                    SocketStatus::Active if !connected => {
+                        if !self.lifecycle(CryptoRealtimeEvent::Connected(self.generation)) {
+                            return DirectExit::Terminate;
+                        }
+                        connected = true;
+                    }
+                    SocketStatus::Idle | SocketStatus::Active => {}
+                }
+                dirty = false;
+            }
+            let idle = match sockets.poll(demand, self) {
+                SocketStatus::Failed => return DirectExit::Failed,
+                SocketStatus::Active => false,
+                SocketStatus::Idle => true,
+            };
+            self.trades
+                .flush_due(self.sink, self.events, self.wake, self.generation);
+            self.candles.flush();
+            if idle {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        DirectExit::Terminate
+    }
+}
+
+pub(crate) fn run_direct(
+    controls: &Receiver<CryptoRealtimeControl>,
+    events: &CryptoEventSender,
+    stop: &Arc<AtomicBool>,
+    ws_generation: &AtomicU64,
+    wake: &ProviderCoordinatorWake,
+    mut session: impl FnMut(&mut DirectFeed<'_>, &mut CryptoDemand) -> DirectExit,
+) {
+    let mut demand = CryptoDemand::default();
+    let mut reconnect = None;
+    while let Some(sink) = next_session_sink(controls, stop, &mut demand, &mut reconnect) {
+        let generation = sink.epoch.get().get();
+        ws_generation.store(generation, Ordering::Release);
+        let mut feed = DirectFeed::new(sink, events, wake, stop, generation);
+        if !feed.lifecycle(CryptoRealtimeEvent::Connecting(generation)) {
+            return;
+        }
+        match session(&mut feed, &mut demand) {
+            DirectExit::Terminate => return,
+            DirectExit::Idle => {}
+            DirectExit::Reconnect(next) => reconnect = Some(next),
+            DirectExit::Failed => {
+                if !feed.lifecycle(CryptoRealtimeEvent::Recovering(generation))
+                    || !feed.lifecycle(CryptoRealtimeEvent::Disconnected(generation))
+                {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1332,6 +1631,76 @@ mod tests {
             &wake,
         );
         assert!(received.try_recv().is_ok());
+    }
+
+    struct RetiringSockets<'a>(&'a mut bool);
+
+    impl DirectSockets for RetiringSockets<'_> {
+        fn reconcile(&mut self, _: &CryptoDemand, _: &mut DirectFeed<'_>) -> SocketStatus {
+            panic!("queued replacement must precede subscription")
+        }
+
+        fn poll(&mut self, _: &CryptoDemand, _: &mut DirectFeed<'_>) -> SocketStatus {
+            panic!("retired sockets must never be polled")
+        }
+
+        fn close(&mut self) {
+            *self.0 = true;
+        }
+    }
+
+    #[test]
+    fn direct_reconnect_retires_batches_before_next_session_and_keeps_demand() {
+        let mut epochs =
+            aeris_market_runtime::engine::fence::EpochSequence::<ProviderTag>::default();
+        let first = ProviderEventSink {
+            epoch: epochs.next(),
+        };
+        let next = ProviderEventSink {
+            epoch: epochs.next(),
+        };
+        let (send, controls) = mpsc::sync_channel(2);
+        send.try_send(CryptoRealtimeControl::Connect(first))
+            .expect("first session");
+        send.try_send(CryptoRealtimeControl::Connect(next))
+            .expect("replacement");
+        drop(send);
+        let (tx, rx) = mpsc::sync_channel(4);
+        let events = CryptoEventSender::new(tx, "binance");
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut closed = false;
+        let mut resumed = false;
+        run_direct(
+            &controls,
+            &events,
+            &stop,
+            &AtomicU64::new(0),
+            &ProviderCoordinatorWake::for_tests(),
+            |feed, demand| {
+                if feed.sink.epoch == first.epoch {
+                    demand.trades.push(CryptoInstrumentDemand::default());
+                    feed.seq = 42;
+                    feed.trades.pending.push_back(make_test_trade(42));
+                    let exit = feed.drive(&controls, demand, RetiringSockets(&mut closed));
+                    assert!(feed.trades.is_empty());
+                    return exit;
+                }
+                assert!(closed);
+                assert_eq!(feed.sink.epoch, next.epoch);
+                assert_eq!(feed.seq, 0);
+                assert!(feed.trades.is_empty());
+                assert_eq!(demand.trades.len(), 1);
+                resumed = true;
+                DirectExit::Terminate
+            },
+        );
+        assert!(resumed);
+        for sink in [first, next] {
+            let event = rx.try_recv().expect("connecting");
+            assert_eq!(event.epoch, sink.epoch);
+            assert!(matches!(event.value, CryptoRealtimeEvent::Connecting(_)));
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1418,9 +1787,20 @@ mod tests {
         assert!(wake.overflowed("bybit", 5));
     }
 
-    #[test]
-    fn fixed_tick_crypto_providers_produce_valid_practice_trading_terms() {
-        let cases = [
+    type TradingTermsCase = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        u8,
+        i64,
+        bool,
+        InstrumentClass,
+    );
+
+    fn trading_terms_cases() -> [TradingTermsCase; 5] {
+        [
             (
                 "crypto_agg",
                 "instrument:crypto_agg:BTCUSDT.P",
@@ -1476,8 +1856,11 @@ mod tests {
                 false,
                 InstrumentClass::CryptoPerpetual,
             ),
-        ];
+        ]
+    }
 
+    #[test]
+    fn fixed_tick_crypto_providers_produce_valid_practice_trading_terms() {
         for (
             provider,
             instrument_id,
@@ -1488,22 +1871,19 @@ mod tests {
             tick_size_fixed,
             is_spot,
             expected_class,
-        ) in cases
+        ) in trading_terms_cases()
         {
-            let install = build_install_instrument(
-                provider,
-                "public",
-                1,
-                1,
-                instrument_id.to_string(),
-                provider_symbol.to_string(),
-                display_symbol.to_string(),
-                venue_id.to_string(),
-                qty_decimals,
+            let install = CryptoInstrument {
+                instrument_id: instrument_id.to_string(),
+                provider_symbol: provider_symbol.to_string(),
+                display_symbol: display_symbol.to_string(),
+                venue_id: venue_id.to_string(),
+                quantity_decimals: qty_decimals,
                 tick_size_fixed,
                 is_spot,
-                "USDT",
-            );
+                quote_asset: "USDT",
+            }
+            .install(provider, "public", 1, 1);
             let terms = instrument_terms_from_install(&install).unwrap_or_else(|err| {
                 panic!("{provider} ({display_symbol}) must produce valid trading terms: {err}")
             });
@@ -1528,9 +1908,14 @@ mod tests {
                 source_sequence: seq,
                 session_generation: 3,
                 timestamps: aeris_market_data::QualifiedTimestamp {
-                    exchange_unix_nanos: Some(1_000_000_000 + i64::try_from(seq).unwrap()),
-                    provider_unix_nanos: Some(1_000_000_000 + i64::try_from(seq).unwrap()),
-                    received_unix_nanos: 1_000_000_000 + i64::try_from(seq).unwrap(),
+                    exchange_unix_nanos: Some(
+                        1_000_000_000 + i64::try_from(seq).expect("fixture fits i64"),
+                    ),
+                    provider_unix_nanos: Some(
+                        1_000_000_000 + i64::try_from(seq).expect("fixture fits i64"),
+                    ),
+                    received_unix_nanos: 1_000_000_000
+                        + i64::try_from(seq).expect("fixture fits i64"),
                 },
             },
             trade_id: format!("bin:{seq}"),
@@ -1599,11 +1984,11 @@ mod tests {
         };
         let mut batcher = CryptoTradeBatcher::new();
         // Fill the 1-slot channel with the first batch of 128 trades.
-        for seq in 1..=u64::try_from(TRADE_BATCH_SIZE).unwrap() {
+        for seq in 1..=u64::try_from(TRADE_BATCH_SIZE).expect("fixture fits u64") {
             batcher.push(make_test_trade(seq), sink, &events, &wake, 3);
         }
         // Up to MAXIMUM_PENDING_TRADES buffered without overflow.
-        for seq in 1..=u64::try_from(MAXIMUM_PENDING_TRADES).unwrap() {
+        for seq in 1..=u64::try_from(MAXIMUM_PENDING_TRADES).expect("fixture fits u64") {
             batcher.push(make_test_trade(1_000 + seq), sink, &events, &wake, 3);
         }
         assert!(!wake.overflowed("crypto_agg", 3));
@@ -1611,6 +1996,111 @@ mod tests {
         batcher.push(make_test_trade(999_999), sink, &events, &wake, 3);
         assert!(wake.overflowed("crypto_agg", 3));
         assert!(batcher.is_empty());
+    }
+
+    #[test]
+    fn catalog_rejections_preserve_command_identity_and_retry_initial_load() {
+        let (tx, controls) = mpsc::sync_channel(2);
+        tx.send(CryptoCatalogControl::Search(SearchProviderInstruments {
+            consumer_id: 11,
+            search_generation: 17,
+            ..Default::default()
+        }))
+        .expect("search");
+        tx.send(CryptoCatalogControl::Select(SelectProviderInstrument {
+            consumer_id: 12,
+            selection_generation: 18,
+            ..Default::default()
+        }))
+        .expect("selection");
+        drop(tx);
+        let (sender, events) = mpsc::sync_channel(2);
+        let attempts = std::cell::Cell::new(0);
+        CatalogWorker {
+            controls: &controls,
+            events: &CatalogPublisher::new(sender, "binance", ProviderCoordinatorWake::for_tests()),
+            ws_generation: &AtomicU64::new(1),
+            stop: &Arc::new(AtomicBool::new(false)),
+            provider: "binance",
+        }
+        .run(
+            |refresh| {
+                assert!(!refresh);
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    Err(CryptoError::Transport("offline".into()))
+                } else {
+                    Ok(Arc::new(()))
+                }
+            },
+            |(), _, _| panic!("failed load must reject search"),
+            |(), _, generation| {
+                assert_eq!(generation, 1);
+                None
+            },
+        );
+        assert_eq!(attempts.get(), 2);
+        assert_catalog_rejection(
+            &events,
+            11,
+            17,
+            ProviderCatalogRejectionReason::SearchRejected,
+            false,
+        );
+        assert_catalog_rejection(
+            &events,
+            12,
+            18,
+            ProviderCatalogRejectionReason::InstrumentUnavailable,
+            true,
+        );
+    }
+
+    #[track_caller]
+    fn assert_catalog_rejection(
+        events: &Receiver<CryptoCatalogEvent>,
+        consumer: u64,
+        generation: u64,
+        reason: ProviderCatalogRejectionReason,
+        is_selection: bool,
+    ) {
+        let CryptoCatalogEvent::Rejected {
+            rejection,
+            selection,
+        } = events.try_recv().expect("rejection")
+        else {
+            panic!("expected catalog rejection");
+        };
+        assert_eq!(rejection.provider, "binance");
+        assert_eq!(rejection.consumer_id, consumer);
+        assert_eq!(rejection.command_generation, generation);
+        assert_eq!(rejection.reason, reason);
+        assert_eq!(selection, is_selection);
+    }
+
+    #[test]
+    fn failed_catalog_refresh_keeps_last_good_snapshot_and_schedules_retry() {
+        let (_, controls) = mpsc::sync_channel(1);
+        let (sender, events) = mpsc::sync_channel(1);
+        let worker = CatalogWorker {
+            controls: &controls,
+            events: &CatalogPublisher::new(sender, "binance", ProviderCoordinatorWake::for_tests()),
+            ws_generation: &AtomicU64::new(1),
+            stop: &Arc::new(AtomicBool::new(false)),
+            provider: "binance",
+        };
+        let mut catalog = Some(Arc::new(42));
+        let before = Instant::now();
+        let mut deadline = before;
+        assert!(!worker.refresh(&mut catalog, &mut deadline, &|refresh| {
+            assert!(refresh);
+            Err(CryptoError::Transport("offline".into()))
+        }));
+        assert_eq!(catalog.as_deref(), Some(&42));
+        assert!(deadline >= before + CATALOG_REFRESH_INTERVAL);
+        assert!(
+            matches!(events.try_recv(),Ok(CryptoCatalogEvent::RefreshFailed {detail}) if detail.contains("offline"))
+        );
     }
 
     #[test]
@@ -1629,7 +2119,7 @@ mod tests {
             CryptoRealtimeEvent::Heartbeat(9, None),
             &wake,
         );
-        let mut batcher = CryptoCandleBatcher::new();
+        let mut batcher = CryptoCandleBatcher::new(sink, &events, &wake, 9);
         for close in 100..=1_000_i64 {
             let bar = MarketBar {
                 source_sequence: 1,
@@ -1641,13 +2131,7 @@ mod tests {
                 close,
                 volume: close - 99,
             };
-            batcher.push(
-                ("BTC-USDT-PERP".to_string(), "1m".to_string(), bar),
-                sink,
-                &events,
-                &wake,
-                9,
-            );
+            batcher.push(("BTC-USDT-PERP".to_string(), "1m".to_string(), bar));
         }
         assert!(
             !wake.overflowed("crypto_agg", 9),
@@ -1655,7 +2139,7 @@ mod tests {
         );
         // Drain heartbeat, flush candle batcher, and verify the latest coalesced bar arrives.
         let _ = received.try_recv().expect("heartbeat");
-        batcher.flush(sink, &events, &wake, 9);
+        batcher.flush();
         let msg = received.try_recv().expect("coalesced candle").value;
         match msg {
             CryptoRealtimeEvent::Candle(generation, sym, iv, bar) => {

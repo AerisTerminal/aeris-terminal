@@ -107,7 +107,7 @@ fn desktop(executable: &Path, arguments: &[OsString]) -> io::Result<u8> {
             // A rejected candidate reports no registered provider.
             provider_count: usize::from(accepted),
             workspace_restored: true,
-            validation_mode: false,
+            validation_mode: aeris_release_lifecycle::ReadinessRoot::Production,
             instance_lock: true,
             log_path: installed.events.display().to_string(),
             vault_namespace: PRODUCTION_VAULT_NAMESPACE.to_string(),

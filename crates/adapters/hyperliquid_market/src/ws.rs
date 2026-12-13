@@ -205,32 +205,11 @@ pub fn parse_ws_frame(text: &str) -> Result<WsClientEvent, String> {
                 .map_or_else(String::new, |data| data.get().to_string()),
         }),
         "candle" => {
-            // Live candle updates arrive as a single `Candle` object per
-            // frame on the observed feed (the documented snapshot shape is
-            // `Candle[]`; both decode). Each record carries the coin in `s`
-            // and the interval in `i` (not `coin`/`interval`).
             let data = require_data(frame.data)?;
-            let rows = routing_candle_rows(&data)?;
-            let first = rows
-                .first()
-                .ok_or_else(|| "hyperliquid candle payload is empty".to_string())?;
-            let coin = record_coin(first)?;
-            let interval = first
-                .get("i")
-                .or_else(|| first.get("interval"))
-                .and_then(|value| value.as_str())
-                .unwrap_or_default();
-            // Every record in one frame belongs to the same market; a
-            // mixed frame fails closed rather than misrouting candles.
-            if rows
-                .iter()
-                .any(|row| record_coin(row).ok() != Some(coin.clone()))
-            {
-                return Err("hyperliquid candle frame mixes markets".to_string());
-            }
+            let (coin, interval) = candle_route(&data)?;
             Ok(WsClientEvent::Candle {
                 coin,
-                interval: interval.to_string(),
+                interval,
                 candles: data,
             })
         }
@@ -238,24 +217,8 @@ pub fn parse_ws_frame(text: &str) -> Result<WsClientEvent, String> {
             // The documented payload is a bare `WsTrade[]` array; the coin
             // comes from the records themselves.
             let data = require_data(frame.data)?;
-            let rows = routing_rows(&data)?;
-            let first = rows
-                .first()
-                .ok_or_else(|| "hyperliquid trades payload is empty".to_string())?;
-            let coin = first
-                .get("coin")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| "hyperliquid frame coin is missing".to_string())?;
-            if rows
-                .iter()
-                .any(|row| row.get("coin").and_then(|value| value.as_str()) != Some(coin))
-            {
-                return Err("hyperliquid trades frame mixes markets".to_string());
-            }
-            Ok(WsClientEvent::Trades {
-                coin: coin.to_string(),
-                trades: data,
-            })
+            let coin = trade_coin(&data)?;
+            Ok(WsClientEvent::Trades { coin, trades: data })
         }
         "l2Book" => {
             let data = require_data(frame.data)?;
@@ -282,16 +245,34 @@ pub fn parse_ws_frame(text: &str) -> Result<WsClientEvent, String> {
     }
 }
 
+fn trade_coin(data: &serde_json::value::RawValue) -> Result<String, String> {
+    let rows = routing_rows(data)?;
+    let first = rows
+        .first()
+        .ok_or_else(|| "hyperliquid trades payload is empty".to_string())?;
+    let coin = first
+        .get("coin")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "hyperliquid frame coin is missing".to_string())?;
+    if rows
+        .iter()
+        .any(|row| row.get("coin").and_then(|value| value.as_str()) != Some(coin))
+    {
+        return Err("hyperliquid trades frame mixes markets".to_string());
+    }
+    Ok(coin.to_owned())
+}
+
 fn require_data(
     data: Option<Box<serde_json::value::RawValue>>,
-) -> Result<Box<serde_json::value::RawValue>, String> {
-    data.ok_or_else(|| "hyperliquid frame data is missing".to_string())
+) -> Result<Box<serde_json::value::RawValue>, &'static str> {
+    data.ok_or("hyperliquid frame data is missing")
 }
 
 /// Reads routing JSON for coin/interval extraction only. Strings survive
 /// this parse exactly; decimals are never read here.
-fn routing_value(data: &serde_json::value::RawValue) -> Result<serde_json::Value, String> {
-    serde_json::from_str(data.get()).map_err(|_| "hyperliquid frame is malformed".to_string())
+fn routing_value(data: &serde_json::value::RawValue) -> Result<serde_json::Value, &'static str> {
+    serde_json::from_str(data.get()).map_err(|_| "hyperliquid frame is malformed")
 }
 
 fn routing_rows(data: &serde_json::value::RawValue) -> Result<Vec<serde_json::Value>, String> {
@@ -321,17 +302,51 @@ fn routing_coin(data: &serde_json::value::RawValue) -> Result<String, String> {
         .ok_or_else(|| "hyperliquid frame coin is missing".to_string())
 }
 
-fn record_coin(row: &serde_json::Value) -> Result<String, String> {
+fn candle_route(data: &serde_json::value::RawValue) -> Result<(String, String), String> {
+    // Live candle updates arrive as a single `Candle` object per
+    // frame on the observed feed (the documented snapshot shape is
+    // `Candle[]`; both decode). Each record carries the coin in `s`
+    // and the interval in `i` (not `coin`/`interval`).
+    let rows = routing_candle_rows(data)?;
+    let first = rows
+        .first()
+        .ok_or_else(|| "hyperliquid candle payload is empty".to_string())?;
+    let coin = record_coin(first)?;
+    let interval = first
+        .get("i")
+        .or_else(|| first.get("interval"))
+        .and_then(|value| value.as_str())
+        .unwrap_or_default();
+    // Every record in one frame belongs to the same market; a
+    // mixed frame fails closed rather than misrouting candles.
+    if rows.iter().any(|row| record_coin(row).ok() != Some(coin)) {
+        return Err("hyperliquid candle frame mixes markets".to_string());
+    }
+    Ok((coin.to_owned(), interval.to_owned()))
+}
+
+fn record_coin(row: &serde_json::Value) -> Result<&str, &'static str> {
     row.get("s")
         .or_else(|| row.get("coin"))
         .and_then(|value| value.as_str())
-        .map(str::to_string)
-        .ok_or_else(|| "hyperliquid frame coin is missing".to_string())
+        .ok_or("hyperliquid frame coin is missing")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn subscribe_live_books(socket: &mut aeris_platform_runtime::MarketSocket) {
+        socket
+            .send_text(
+                &crate::build_aggregated_l2_subscription("BTC", 4, None)
+                    .expect("subscription encodes"),
+            )
+            .expect("book subscription sends");
+        socket
+            .send_text(&crate::build_bbo_subscription("BTC").expect("subscription encodes"))
+            .expect("BBO subscription sends");
+    }
 
     #[test]
     fn subscription_frames_carry_exact_wire_shapes() {
@@ -434,8 +449,7 @@ mod tests {
                 let batch = crate::trades::decode_trades_batch(
                     &trades,
                     &coin,
-                    "hyperliquid:perp:BTC",
-                    "hyperliquid:public",
+                    crate::BTC_PERP,
                     3,
                     1_700_000_000_100_000_000,
                     1,
@@ -535,15 +549,7 @@ mod tests {
         let (mut socket, _) =
             MarketSocket::connect(crate::HYPERLIQUID_WS_URL, Duration::from_secs(10), &stop)
                 .expect("live Hyperliquid socket connects");
-        socket
-            .send_text(
-                &crate::build_aggregated_l2_subscription("BTC", 4, None)
-                    .expect("subscription encodes"),
-            )
-            .expect("book subscription sends");
-        socket
-            .send_text(&crate::build_bbo_subscription("BTC").expect("subscription encodes"))
-            .expect("BBO subscription sends");
+        subscribe_live_books(&mut socket);
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut books = 0;
         let mut quotes = 0;
@@ -557,8 +563,7 @@ mod tests {
                             let decoded = crate::decode_book_snapshot(
                                 &book,
                                 &coin,
-                                "hyperliquid:perp:BTC",
-                                "hyperliquid:public",
+                                crate::BTC_PERP,
                                 1,
                                 sequence,
                                 1,
@@ -577,16 +582,8 @@ mod tests {
                             books += 1;
                         }
                         crate::WsClientEvent::Bbo { coin, bbo } => {
-                            crate::decode_bbo_quote(
-                                &bbo,
-                                &coin,
-                                "hyperliquid:perp:BTC",
-                                "hyperliquid:public",
-                                1,
-                                sequence,
-                                1,
-                            )
-                            .expect("valid live quote");
+                            crate::decode_bbo_quote(&bbo, &coin, crate::BTC_PERP, 1, sequence, 1)
+                                .expect("valid live quote");
                             quotes += 1;
                         }
                         _ => {}

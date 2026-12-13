@@ -307,24 +307,26 @@ pub(crate) mod providers {
             try_send_catalog_control(controls, control, provider)
         }
 
+        fn wire_instrument(
+            installed: &aeris_contracts::InstallProviderInstrument,
+        ) -> Option<HyperliquidInstrumentDemand> {
+            Some(HyperliquidInstrumentDemand {
+                wire_coin: installed.provider_symbol.clone(),
+                instrument_id: installed.instrument_id.clone(),
+                entitlement_id: installed.entitlement_id.clone(),
+                price_scale: u8::try_from(installed.price_scale).ok()?,
+                quantity_scale: u8::try_from(installed.quantity_scale).ok()?,
+            })
+        }
+
         pub(crate) fn hyperliquid_wire(demand: &ProviderDemand) -> HyperliquidDemand {
             let mut trades = BTreeSet::new();
             let mut quotes = BTreeSet::new();
             let mut depths = BTreeSet::new();
             let mut candles = BTreeSet::new();
             for requested in &demand.instruments {
-                let (Ok(price_scale), Ok(quantity_scale)) = (
-                    u8::try_from(requested.instrument.price_scale),
-                    u8::try_from(requested.instrument.quantity_scale),
-                ) else {
+                let Some(instrument) = wire_instrument(&requested.instrument) else {
                     continue;
-                };
-                let instrument = HyperliquidInstrumentDemand {
-                    wire_coin: requested.instrument.provider_symbol.clone(),
-                    instrument_id: requested.instrument.instrument_id.clone(),
-                    entitlement_id: requested.instrument.entitlement_id.clone(),
-                    price_scale,
-                    quantity_scale,
                 };
                 if requested.streams.contains(MarketStream::Trades) {
                     trades.insert(instrument.clone());
@@ -337,10 +339,7 @@ pub(crate) mod providers {
                 }
             }
             for (series, streams, installed) in &demand.candle_series {
-                let (Ok(price_scale), Ok(quantity_scale)) = (
-                    u8::try_from(installed.price_scale),
-                    u8::try_from(installed.quantity_scale),
-                ) else {
+                let Some(instrument) = wire_instrument(installed) else {
                     continue;
                 };
                 let Some(interval) = HYPERLIQUID_DESCRIPTOR
@@ -349,13 +348,6 @@ pub(crate) mod providers {
                     .and_then(|resolve| resolve(series.period).ok())
                 else {
                     continue;
-                };
-                let instrument = HyperliquidInstrumentDemand {
-                    wire_coin: installed.provider_symbol.clone(),
-                    instrument_id: installed.instrument_id.clone(),
-                    entitlement_id: installed.entitlement_id.clone(),
-                    price_scale,
-                    quantity_scale,
                 };
                 if streams.contains(MarketStream::Bars) {
                     candles.insert(HyperliquidCandleDemand {

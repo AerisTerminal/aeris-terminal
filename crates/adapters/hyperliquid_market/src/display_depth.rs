@@ -185,9 +185,8 @@ pub fn run(
                 display_generation,
                 &mut demand,
                 controls,
-                events,
                 stop,
-                wake,
+                &DisplayOutput { events, wake },
             ) {
                 SessionExit::Closed => return,
                 SessionExit::Parked => {
@@ -219,27 +218,37 @@ fn drain_idle_controls(
     }
 }
 
+struct DisplayOutput<'a> {
+    events: &'a SyncSender<HyperliquidDisplayDepthEvent>,
+    wake: &'a (dyn Fn() + Send + Sync),
+}
+
+impl SessionState {
+    fn new() -> Self {
+        let started = Instant::now();
+        Self {
+            pending: BTreeMap::new(),
+            last_published: None,
+            pending_ping: None,
+            active: BTreeMap::new(),
+            instruments: BTreeMap::new(),
+            next_sequence: 1,
+            decode_failures: 0,
+            last_inbound: started,
+            last_ping: started.checked_sub(PING_INTERVAL).unwrap_or(started),
+        }
+    }
+}
+
 fn run_session(
     socket: &mut MarketSocket,
     display_generation: u64,
     demand: &mut HyperliquidDisplayDepthDemand,
     controls: &Receiver<HyperliquidDisplayDepthControl>,
-    events: &SyncSender<HyperliquidDisplayDepthEvent>,
     stop: &Arc<AtomicBool>,
-    wake: &(dyn Fn() + Send + Sync),
+    output: &DisplayOutput<'_>,
 ) -> SessionExit {
-    let started = Instant::now();
-    let mut state = SessionState {
-        pending: BTreeMap::new(),
-        last_published: None,
-        pending_ping: None,
-        active: BTreeMap::new(),
-        instruments: BTreeMap::new(),
-        next_sequence: 1,
-        decode_failures: 0,
-        last_inbound: started,
-        last_ping: started.checked_sub(PING_INTERVAL).unwrap_or(started),
-    };
+    let mut state = SessionState::new();
     if reconcile_subscriptions(socket, demand, &mut state).is_err() {
         return SessionExit::Reconnect;
     }
@@ -256,7 +265,14 @@ fn run_session(
         if changed && reconcile_subscriptions(socket, demand, &mut state).is_err() {
             return SessionExit::Reconnect;
         }
-        if flush_pending(&mut state.pending, &mut state.last_published, events, wake).is_err() {
+        if flush_pending(
+            &mut state.pending,
+            &mut state.last_published,
+            output.events,
+            output.wake,
+        )
+        .is_err()
+        {
             return SessionExit::Closed;
         }
         let now = Instant::now();
@@ -366,8 +382,10 @@ fn handle_frame(text: &str, display_generation: u64, state: &mut SessionState) -
             let decoded = decode_book_snapshot(
                 &book,
                 &coin,
-                &mapping.instrument.instrument_id,
-                &mapping.instrument.entitlement_id,
+                crate::MarketIdentity {
+                    instrument_id: &mapping.instrument.instrument_id,
+                    entitlement_id: &mapping.instrument.entitlement_id,
+                },
                 mapping.provider_generation,
                 sequence,
                 unix_nanos_now(),

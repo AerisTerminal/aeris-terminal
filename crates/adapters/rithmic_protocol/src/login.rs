@@ -544,7 +544,7 @@ fn accept_on_repository_plant(
             let document = connection.show_agreement(summary).map_err(|error| {
                 ProviderAuthError::Rejected(agreement_check_error(error, credentials))
             })?;
-            if document.requires_usage_capacity && usage_capacity.is_none() {
+            if document.requires_usage_capacity() && usage_capacity.is_none() {
                 return Err(ProviderAuthError::InvalidFields(
                     "Choose Non-Professional or Professional market data status before accepting",
                 ));
@@ -572,7 +572,7 @@ fn submit_agreement_acceptance(
 ) -> Result<(), RithmicSessionError> {
     match connection.accept_agreement(&document.id, usage_capacity) {
         Ok(()) => {
-            if document.is_self_certification
+            if document.is_self_certification()
                 && let Some(capacity) = usage_capacity
                 && let Err(error) =
                     connection.set_market_data_self_cert_status(&document.id, capacity)
@@ -584,7 +584,7 @@ fn submit_agreement_acceptance(
             Ok(())
         }
         Err(RithmicSessionError::RequestRejected)
-            if document.is_self_certification && usage_capacity.is_some() =>
+            if document.is_self_certification() && usage_capacity.is_some() =>
         {
             if let Some(capacity) = usage_capacity {
                 connection.set_market_data_self_cert_status(&document.id, capacity)
@@ -721,17 +721,22 @@ mod tests {
             assert_eq!(key, RITHMIC_LOGIN_VAULT_KEY);
             self.0
                 .lock()
-                .unwrap()
+                .expect("unpoisoned test lock")
                 .insert(key.to_string(), bytes.to_vec());
             Ok(())
         }
         fn load(&self, key: &str) -> Result<Option<Vec<u8>>, ()> {
             assert_eq!(key, RITHMIC_LOGIN_VAULT_KEY);
-            Ok(self.0.lock().unwrap().get(key).cloned())
+            Ok(self
+                .0
+                .lock()
+                .expect("unpoisoned test lock")
+                .get(key)
+                .cloned())
         }
         fn delete(&self, key: &str) -> Result<(), ()> {
             assert_eq!(key, RITHMIC_LOGIN_VAULT_KEY);
-            self.0.lock().unwrap().remove(key);
+            self.0.lock().expect("unpoisoned test lock").remove(key);
             Ok(())
         }
     }
@@ -742,7 +747,7 @@ mod tests {
         vault
             .0
             .lock()
-            .unwrap()
+            .expect("unpoisoned test lock")
             .insert("other-provider".into(), b"untouched".to_vec());
         let fields = [
             LoginFieldValue {
@@ -762,23 +767,35 @@ mod tests {
                 value: "fixture-password",
             },
         ];
-        sign_in_with_vault(&fields, &vault, |_| Ok(())).unwrap();
-        assert_eq!(vault.0.lock().unwrap().len(), 2);
+        sign_in_with_vault(&fields, &vault, |_| Ok(())).expect("sign_in_with_vault should succeed");
+        assert_eq!(vault.0.lock().expect("unpoisoned test lock").len(), 2);
         assert_eq!(
-            vault.0.lock().unwrap().get("other-provider").unwrap(),
+            vault
+                .0
+                .lock()
+                .expect("unpoisoned test lock")
+                .get("other-provider")
+                .expect("expected entry"),
             b"untouched"
         );
-        let summary = saved_with_vault(&vault).unwrap().unwrap();
+        let summary = saved_with_vault(&vault)
+            .expect("saved_with_vault should succeed")
+            .expect("saved_with_vault should be present");
         assert_eq!(summary.server_id, chicago().host());
         assert_eq!(summary.server_label, chicago().label());
         assert_eq!(summary.system_name, "Rithmic Paper Trading");
         let summary_text = format!("{summary:?}");
         assert!(!summary_text.contains("fixture-user"));
         assert!(!summary_text.contains("fixture-password"));
-        forget_with_vault(&vault).unwrap();
-        assert_eq!(vault.0.lock().unwrap().len(), 1);
+        forget_with_vault(&vault).expect("forget_with_vault should succeed");
+        assert_eq!(vault.0.lock().expect("unpoisoned test lock").len(), 1);
         assert_eq!(
-            vault.0.lock().unwrap().get("other-provider").unwrap(),
+            vault
+                .0
+                .lock()
+                .expect("unpoisoned test lock")
+                .get("other-provider")
+                .expect("expected entry"),
             b"untouched"
         );
         assert_eq!(saved_with_vault(&vault), Ok(None));
@@ -849,7 +866,9 @@ mod tests {
         let vault = MemoryVault::default();
         save_signed_in_login(&vault, login("Rithmic 01", "kept", "kept"), |_| Ok(()))
             .expect("earlier login saves");
-        let earlier = vault.load(RITHMIC_LOGIN_VAULT_KEY).unwrap();
+        let earlier = vault
+            .load(RITHMIC_LOGIN_VAULT_KEY)
+            .expect("load test fixture");
         for (refusal, expected) in [
             (
                 RithmicSessionError::LoginRejected,
@@ -881,7 +900,12 @@ mod tests {
                 .map_err(String::from),
                 Err(expected.to_string())
             );
-            assert_eq!(vault.load(RITHMIC_LOGIN_VAULT_KEY).unwrap(), earlier);
+            assert_eq!(
+                vault
+                    .load(RITHMIC_LOGIN_VAULT_KEY)
+                    .expect("load test fixture"),
+                earlier
+            );
         }
     }
 
@@ -904,7 +928,7 @@ mod tests {
         let vault = MemoryVault::default();
         vault
             .store(RITHMIC_LOGIN_VAULT_KEY, &[1, 0, 1, 0, 1, b'u', b'p'])
-            .unwrap();
+            .expect("store");
         assert_eq!(
             load_summary(&vault).map_err(String::from),
             Err("Saved Rithmic login is unreadable; save it again".to_string())

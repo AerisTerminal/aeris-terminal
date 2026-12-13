@@ -522,27 +522,7 @@ impl WorkspaceSurface {
             .iter()
             .filter_map(|order| replay_chart_order(order, session.orders(), position_id.clone()))
             .collect();
-        let positions = session
-            .position()
-            .zip(position_id)
-            .and_then(|(position, id)| {
-                Some(ChartTradingPosition {
-                    id,
-                    account_id: None,
-                    pane_index: 0,
-                    price_scale: ChartTradingPriceScale::Right,
-                    side: if position.net_quantity.units() > 0 {
-                        ChartPositionSide::Long
-                    } else {
-                        ChartPositionSide::Short
-                    },
-                    average_price: chart_price(Some(position.average_entry_price))?,
-                    quantity: chart_quantity(position.net_quantity)?,
-                    display_pnl: chart_price(Some(position.unrealized_pnl)),
-                    currency: Some(session.currency().to_string()),
-                    annotations: Vec::new(),
-                })
-            })
+        let positions = replay_chart_position(session, position_id)
             .into_iter()
             .collect();
         let executions = session
@@ -660,6 +640,29 @@ fn replay_order_id(intent: &ChartTradingIntent) -> Result<u64, ChartIntentReject
         .as_ref()
         .and_then(|id| id.as_str().strip_prefix(ORDER_ID_PREFIX)?.parse().ok())
         .ok_or(ChartIntentRejection::NotOnChart)
+}
+
+fn replay_chart_position(
+    session: &BarReplayTrading,
+    position_id: Option<ChartPositionId>,
+) -> Option<ChartTradingPosition> {
+    let position = session.position()?;
+    Some(ChartTradingPosition {
+        id: position_id?,
+        account_id: None,
+        pane_index: 0,
+        price_scale: ChartTradingPriceScale::Right,
+        side: if position.net_quantity.units() > 0 {
+            ChartPositionSide::Long
+        } else {
+            ChartPositionSide::Short
+        },
+        average_price: chart_price(Some(position.average_entry_price))?,
+        quantity: chart_quantity(position.net_quantity)?,
+        display_pnl: chart_price(Some(position.unrealized_pnl)),
+        currency: Some(session.currency().to_string()),
+        annotations: Vec::new(),
+    })
 }
 
 fn replay_position_id(session: &BarReplayTrading) -> Option<ChartPositionId> {

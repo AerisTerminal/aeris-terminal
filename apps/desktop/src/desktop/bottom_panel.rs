@@ -127,8 +127,6 @@ pub(super) struct TradeHistory {
     pending_accounts: Vec<aeris_trading::TradingAccountId>,
     has_more: bool,
     pages: usize,
-    initialized: bool,
-    loading: bool,
     request_token: u64,
     error: Option<String>,
     /// Totals per currency of the accounts that pass the current account filter.
@@ -146,8 +144,6 @@ impl TradeHistory {
         self.pending_accounts.clear();
         self.has_more = false;
         self.pages = 0;
-        self.initialized = false;
-        self.loading = false;
         self.error = None;
     }
 
@@ -155,9 +151,9 @@ impl TradeHistory {
         &mut self,
         filter: &TradeHistoryAccountFilter,
     ) -> Option<(u64, Vec<aeris_trading_runtime::TradeHistoryQuery>)> {
-        if self.loading
+        if self.loading()
             || self.pages >= MAX_LOADED_HISTORY_PAGES
-            || (self.initialized && !self.has_more)
+            || (self.pages > 0 && !self.has_more)
         {
             return None;
         }
@@ -170,7 +166,6 @@ impl TradeHistory {
         if accounts.is_empty() {
             return None;
         }
-        self.loading = true;
         self.error = None;
         let queries = accounts
             .iter()
@@ -190,78 +185,99 @@ impl TradeHistory {
         result: Result<Vec<aeris_trading_runtime::TradeHistoryPage>, String>,
         filter: &TradeHistoryAccountFilter,
     ) -> bool {
-        if request_token != self.request_token || !self.loading {
+        if request_token != self.request_token || !self.loading() {
             return false;
         }
-        self.loading = false;
         match result {
             Err(error) => self.error = Some(error),
             Ok(pages) => {
-                self.initialized = true;
-                self.pages += 1;
-                let mut candidates = pages
-                    .iter()
-                    .flat_map(|page| page.trades.iter().cloned())
-                    .collect::<Vec<_>>();
-                candidates.sort_by(|left, right| trade_exit_key(right).cmp(&trade_exit_key(left)));
-                candidates.truncate(aeris_trading_runtime::MAXIMUM_HISTORY_PAGE);
-                let mut older_instruments = (*self.older_instruments).clone();
-                for instrument in pages.iter().flat_map(|page| &page.instruments) {
-                    older_instruments.insert(
-                        instrument.instrument_id.clone(),
-                        InstrumentLabel::of(instrument),
-                    );
-                }
-                self.older_instruments = Arc::new(older_instruments);
-                for (account, page) in self.pending_accounts.iter().zip(pages) {
-                    if let Some(last) = candidates
-                        .iter()
-                        .rev()
-                        .find(|trip| trip.account_id == *account)
-                        && let Some(exit_fill_id) = &last.exit_fill_id
-                    {
-                        self.cursors.insert(
-                            account.clone(),
-                            aeris_trading_runtime::TradeHistoryCursor {
-                                exit_unix_nanos: last.exit.map_or(0, |exit| exit.last_unix_nanos),
-                                exit_fill_id: exit_fill_id.clone(),
-                            },
-                        );
-                    }
-                    let consumed = candidates
-                        .iter()
-                        .filter(|trip| trip.account_id == *account)
-                        .count();
-                    if consumed == page.trades.len() && page.next.is_none() {
-                        self.exhausted.insert(account.clone());
-                    }
-                }
-                self.has_more = self
-                    .pending_accounts
-                    .iter()
-                    .any(|account| !self.exhausted.contains(account));
-                let mut ids: BTreeSet<_> = self
-                    .older_trades
-                    .iter()
-                    .filter_map(|trip| trip.exit_fill_id.clone())
-                    .collect();
-                let mut trades = self.older_trades.to_vec();
-                for trade in candidates {
-                    if trade
-                        .exit_fill_id
-                        .as_ref()
-                        .is_some_and(|id| ids.insert(id.clone()))
-                    {
-                        trades.push(trade);
-                    }
-                }
-                trades.sort_by(|left, right| trade_exit_key(right).cmp(&trade_exit_key(left)));
-                self.older_trades = trades.into();
+                self.merge_pages(&pages);
                 self.refresh_older_rows(filter);
             }
         }
         self.pending_accounts.clear();
         true
+    }
+
+    fn loading(&self) -> bool {
+        !self.pending_accounts.is_empty()
+    }
+
+    fn merge_pages(&mut self, pages: &[aeris_trading_runtime::TradeHistoryPage]) {
+        self.pages += 1;
+        let mut candidates = pages
+            .iter()
+            .flat_map(|page| &page.trades)
+            .collect::<Vec<_>>();
+        candidates.sort_by(|left, right| trade_exit_key(right).cmp(&trade_exit_key(left)));
+        candidates.truncate(aeris_trading_runtime::MAXIMUM_HISTORY_PAGE);
+        let older_instruments = Arc::make_mut(&mut self.older_instruments);
+        for instrument in pages.iter().flat_map(|page| &page.instruments) {
+            older_instruments.insert(
+                instrument.instrument_id.clone(),
+                InstrumentLabel::of(instrument),
+            );
+        }
+        self.advance_cursors(pages, &candidates);
+        let mut ids: BTreeSet<_> = self
+            .older_trades
+            .iter()
+            .filter_map(|trip| trip.exit_fill_id.as_ref())
+            .collect();
+        let mut trades = self.older_trades.to_vec();
+        for trade in candidates {
+            if trade.exit_fill_id.as_ref().is_some_and(|id| ids.insert(id)) {
+                trades.push(trade.clone());
+            }
+        }
+        trades.sort_by(|left, right| trade_exit_key(right).cmp(&trade_exit_key(left)));
+        self.older_trades = trades.into();
+    }
+
+    fn advance_cursors(
+        &mut self,
+        pages: &[aeris_trading_runtime::TradeHistoryPage],
+        candidates: &[&aeris_trading_runtime::TradeRoundTrip],
+    ) {
+        let mut consumed_by_account = BTreeMap::new();
+        for &trade in candidates {
+            let entry = consumed_by_account
+                .entry(&trade.account_id)
+                .or_insert((0usize, trade));
+            entry.0 += 1;
+            entry.1 = trade;
+        }
+        for (account, page) in self.pending_accounts.iter().zip(pages) {
+            let consumed = consumed_by_account.get(account);
+            if let Some((_, last)) = consumed
+                && let Some(exit_fill_id) = &last.exit_fill_id
+            {
+                self.cursors.insert(
+                    account.clone(),
+                    aeris_trading_runtime::TradeHistoryCursor {
+                        exit_unix_nanos: last.exit.map_or(0, |exit| exit.last_unix_nanos),
+                        exit_fill_id: exit_fill_id.clone(),
+                    },
+                );
+            }
+            let consumed = consumed.map_or(0, |(count, _)| *count);
+            if consumed == page.trades.len() && page.next.is_none() {
+                self.exhausted.insert(account.clone());
+            }
+        }
+        self.has_more = self
+            .pending_accounts
+            .iter()
+            .any(|account| !self.exhausted.contains(account));
+    }
+
+    fn row(&self, index: usize) -> Option<&aeris_trading_runtime::TradeRoundTrip> {
+        if index < self.rows.len() {
+            self.round_trips.get(*self.rows.get(index)?)
+        } else {
+            self.older_trades
+                .get(*self.older_rows.get(index - self.rows.len())?)
+        }
     }
 
     fn refresh_older_rows(&mut self, filter: &TradeHistoryAccountFilter) {
@@ -380,6 +396,12 @@ struct OpenPositions {
     rows: Arc<[usize]>,
 }
 
+#[derive(Default)]
+pub(super) struct ReportState {
+    pub(super) dialog: Option<trading_report::ReportDialog>,
+    pub(super) running: bool,
+}
+
 /// Viewer state of the bottom panel. It owns presentation only, never trading state.
 pub(super) struct BottomPanelState {
     pub(super) open: bool,
@@ -392,10 +414,7 @@ pub(super) struct BottomPanelState {
     positions: OpenPositions,
     scroll: UniformListScrollHandle,
     positions_scroll: UniformListScrollHandle,
-    /// The open trading report dialog.
-    pub(super) report: Option<trading_report::ReportDialog>,
-    /// A report is being generated on a background thread.
-    pub(super) report_running: bool,
+    pub(super) report: ReportState,
 }
 
 impl Default for BottomPanelState {
@@ -410,8 +429,7 @@ impl Default for BottomPanelState {
             positions: OpenPositions::default(),
             scroll: UniformListScrollHandle::new(),
             positions_scroll: UniformListScrollHandle::new(),
-            report: None,
-            report_running: false,
+            report: ReportState::default(),
         }
     }
 }
@@ -1115,7 +1133,7 @@ fn trading_report_button(
         .button_size(ButtonSize::Sm)
         .label(tr!(trading::REPORT_BUTTON))
         .aria_label(tr!(trading::CREATE_REPORT))
-        .disabled(state.report_running)
+        .disabled(state.report.running)
         .on_click(move |_, window, cx| {
             open_terminal.update(cx, |terminal, terminal_cx| {
                 terminal.open_trading_report_dialog(window, terminal_cx);
@@ -1342,7 +1360,7 @@ fn trade_history_list(
             .justify_center()
             .text_sm()
             .text_color(gpui_color(colors.text_secondary))
-            .child(if state.history.loading {
+            .child(if state.history.loading() {
                 tr!(trading::LOADING_OLDER_TRADES)
             } else {
                 message
@@ -1359,36 +1377,20 @@ fn trade_history_list(
             let chart = chart.as_ref().map(|chart| chart.read(cx));
             range
                 .filter_map(|index| {
-                    if index < history.rows.len() {
-                        let trip = history.round_trips.get(*history.rows.get(index)?)?;
-                        Some(
-                            trade_history_row(
-                                index,
-                                trip,
-                                &history,
+                    let trip = history.row(index)?;
+                    Some(
+                        trade_history_row(
+                            index,
+                            trip,
+                            TradeRowContext {
+                                history: &history,
                                 chart,
                                 show_account,
-                                &list_theme,
-                            )
-                            .into_any_element(),
+                                theme: &list_theme,
+                            },
                         )
-                    } else {
-                        let older_index = index - history.rows.len();
-                        let trip = history
-                            .older_trades
-                            .get(*history.older_rows.get(older_index)?)?;
-                        Some(
-                            trade_history_row(
-                                index,
-                                trip,
-                                &history,
-                                chart,
-                                show_account,
-                                &list_theme,
-                            )
-                            .into_any_element(),
-                        )
-                    }
+                        .into_any_element(),
+                    )
                 })
                 .collect::<Vec<_>>()
         },
@@ -1406,11 +1408,11 @@ fn history_page_controls(
     let capped = history.pages >= MAX_LOADED_HISTORY_PAGES && history.has_more;
     let message = if capped {
         tr!(trading::HISTORY_CAPPED)
-    } else if history.loading {
+    } else if history.loading() {
         tr!(trading::LOADING_OLDER_TRADES)
     } else if history.error.is_some() {
         tr!(trading::HISTORY_UNAVAILABLE)
-    } else if history.initialized && !history.has_more {
+    } else if history.pages > 0 && !history.has_more {
         tr!(trading::END_OF_HISTORY)
     } else {
         tr!(trading::LOAD_OLDER_TRADES)
@@ -1427,7 +1429,7 @@ fn history_page_controls(
         .text_color(gpui_color(theme.colors.text_secondary))
         .child(message)
         .when(
-            !history.loading && (history.error.is_some() || (!capped && history.has_more)),
+            !history.loading() && (history.error.is_some() || (!capped && history.has_more)),
             |row| {
                 row.child(
                     Button::new("history_load_older", theme)
@@ -1466,25 +1468,32 @@ fn table_body(
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+struct TradeRowContext<'a> {
+    history: &'a TradeHistory,
+    chart: Option<&'a AerisChartView>,
+    show_account: bool,
+    theme: &'a AerisTheme,
+}
+
 fn trade_history_row(
     index: usize,
     trip: &aeris_trading_runtime::TradeRoundTrip,
-    history: &TradeHistory,
-    chart: Option<&AerisChartView>,
-    show_account: bool,
-    theme: &AerisTheme,
+    context: TradeRowContext<'_>,
 ) -> Stateful<Div> {
-    let colors = theme.colors;
+    let TradeRowContext {
+        history,
+        chart,
+        show_account,
+        theme,
+    } = context;
     let opened = trip
         .entry
         .map(|entry| trade_history_time(chart, entry.first_unix_nanos));
     let closed = trip
         .exit
         .map(|exit| trade_history_time(chart, exit.last_unix_nanos));
-    let (side, side_color) = match trip.side {
-        aeris_trading::OrderSide::Buy => (tr!(trading::SIDE_LONG), colors.text_positive),
-        aeris_trading::OrderSide::Sell => (tr!(trading::SIDE_SHORT), colors.text_negative),
-    };
+    let side = trade_side_cell(trip.side, theme);
     // A trade that opened before the retained history still reports the size it closed.
     let quantity = trip
         .entry
@@ -1499,16 +1508,10 @@ fn trade_history_row(
     let currency = history.account_currency(trip.account_id.as_str());
     table_row_frame(theme)
         .id(("trade_history_row", index))
-        .child(text_cell(
-            TRADE_HISTORY_TIME_WIDTH,
-            trade_history_text(opened),
-            theme,
-        ))
-        .child(text_cell(
-            TRADE_HISTORY_TIME_WIDTH,
-            trade_history_text(closed),
-            theme,
-        ))
+        .children(
+            [opened, closed]
+                .map(|time| text_cell(TRADE_HISTORY_TIME_WIDTH, trade_history_text(time), theme)),
+        )
         .when(show_account, |row| {
             row.child(text_cell(
                 TRADE_HISTORY_ACCOUNT_WIDTH,
@@ -1521,7 +1524,7 @@ fn trade_history_row(
             history.symbol(&trip.instrument_id),
             theme,
         ))
-        .child(text_cell(TRADE_HISTORY_SIDE_WIDTH, side, theme).text_color(gpui_color(side_color)))
+        .child(side)
         .child(numeric_cell(
             TRADE_HISTORY_QUANTITY_WIDTH,
             trade_history_text(quantity),
@@ -1637,10 +1640,12 @@ fn position_list(
                         index,
                         position,
                         &terminal,
-                        &history,
-                        chart,
-                        show_account,
-                        &list_theme,
+                        TradeRowContext {
+                            history: &history,
+                            chart,
+                            show_account,
+                            theme: &list_theme,
+                        },
                     ))
                 })
                 .collect::<Vec<_>>()
@@ -1653,20 +1658,27 @@ fn position_list(
 /// One open position. A broker position's open P&L is the broker's own value and shows only
 /// while the venue reaches the account; closing it is asynchronous, so the row stays until the
 /// broker reports the position closed.
+fn trade_side_cell(side: aeris_trading::OrderSide, theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    let (side, side_color) = match side {
+        aeris_trading::OrderSide::Buy => (tr!(trading::SIDE_LONG), colors.text_positive),
+        aeris_trading::OrderSide::Sell => (tr!(trading::SIDE_SHORT), colors.text_negative),
+    };
+    text_cell(TRADE_HISTORY_SIDE_WIDTH, side, theme).text_color(gpui_color(side_color))
+}
+
 fn position_row(
     index: usize,
     position: &OpenPosition,
     terminal: &Entity<TerminalApp>,
-    history: &TradeHistory,
-    chart: Option<&AerisChartView>,
-    show_account: bool,
-    theme: &AerisTheme,
+    context: TradeRowContext<'_>,
 ) -> Stateful<Div> {
-    let colors = theme.colors;
-    let (side, side_color) = match position.side {
-        aeris_trading::OrderSide::Buy => (tr!(trading::SIDE_LONG), colors.text_positive),
-        aeris_trading::OrderSide::Sell => (tr!(trading::SIDE_SHORT), colors.text_negative),
-    };
+    let TradeRowContext {
+        history,
+        chart,
+        show_account,
+        theme,
+    } = context;
     let price = |value: Option<aeris_trading::FixedPoint>| {
         trade_history_text(value.map(|value| history.price(&position.instrument_id, value)))
     };
@@ -1692,7 +1704,7 @@ fn position_row(
             history.symbol(&position.instrument_id),
             theme,
         ))
-        .child(text_cell(TRADE_HISTORY_SIDE_WIDTH, side, theme).text_color(gpui_color(side_color)))
+        .child(trade_side_cell(position.side, theme))
         .child(numeric_cell(
             TRADE_HISTORY_QUANTITY_WIDTH,
             trade_history_decimal(position.quantity),
@@ -1906,9 +1918,57 @@ fn last_cell(cell: Div) -> Div {
 mod tests {
     use super::*;
 
+    fn load_history_page(history: &mut TradeHistory, page_index: usize) {
+        use aeris_trading_runtime::{MAXIMUM_HISTORY_PAGE, TradeHistoryCursor, TradeHistoryPage};
+        let filter = TradeHistoryAccountFilter::All;
+        let (request_token, queries) = history.request_page(&filter).expect("next page");
+        assert_eq!(queries.len(), 1);
+        let query = &queries[0];
+        assert_eq!(query.account_id.as_str(), "a");
+        assert_eq!(query.limit, Some(MAXIMUM_HISTORY_PAGE));
+        assert_eq!(
+            query.after,
+            (page_index > 0).then(|| TradeHistoryCursor {
+                exit_unix_nanos: i64::try_from(10_001 - page_index * 500).expect("cursor"),
+                exit_fill_id: aeris_trading::FillId::try_new(format!(
+                    "exit-{}",
+                    10_001 - page_index * 500
+                ))
+                .expect("id"),
+            })
+        );
+        let start = 10_000 - page_index * 500;
+        let mut trades: Vec<_> = (start - 499..=start)
+            .rev()
+            .map(|n| historical_trip("a", n))
+            .collect();
+        if page_index == 1 {
+            trades[0] = historical_trip("a", 10_000);
+        }
+        assert_eq!(trades.len(), 500);
+        assert!(
+            history.receive_page(
+                request_token,
+                Ok(vec![TradeHistoryPage {
+                    trades,
+                    instruments: Vec::new(),
+                    next: Some(TradeHistoryCursor {
+                        exit_unix_nanos: i64::try_from(start - 499).expect("cursor"),
+                        exit_fill_id: aeris_trading::FillId::try_new(format!(
+                            "exit-{}",
+                            start - 499
+                        ))
+                        .expect("id"),
+                    }),
+                }]),
+                &filter
+            )
+        );
+    }
+
     #[test]
     fn trade_history_model_appends_trades_without_live_head_duplicates_and_stops_at_bound() {
-        use aeris_trading_runtime::{MAXIMUM_HISTORY_PAGE, TradeHistoryCursor, TradeHistoryPage};
+        use aeris_trading_runtime::TradeHistoryPage;
         let mut history = TradeHistory {
             accounts: vec![trading_account(
                 "a",
@@ -1922,47 +1982,7 @@ mod tests {
         history.round_trips = vec![live].into();
         let filter = TradeHistoryAccountFilter::All;
         for page_index in 0..MAX_LOADED_HISTORY_PAGES {
-            let (request_token, queries) = history.request_page(&filter).expect("next page");
-            assert_eq!(queries.len(), 1);
-            let query = &queries[0];
-            assert_eq!(query.account_id.as_str(), "a");
-            assert_eq!(query.limit, Some(MAXIMUM_HISTORY_PAGE));
-            assert_eq!(
-                query.after,
-                (page_index > 0).then(|| TradeHistoryCursor {
-                    exit_unix_nanos: i64::try_from(10_001 - page_index * 500).expect("cursor"),
-                    exit_fill_id: aeris_trading::FillId::try_new(format!(
-                        "exit-{}",
-                        10_001 - page_index * 500
-                    ))
-                    .expect("id"),
-                })
-            );
-            let start = 10_000 - page_index * 500;
-            let mut trades: Vec<_> = (start - 499..=start)
-                .rev()
-                .map(|n| historical_trip("a", n))
-                .collect();
-            if page_index == 1 {
-                trades[0] = historical_trip("a", 10_000);
-            }
-            assert_eq!(trades.len(), 500);
-            assert!(history.receive_page(
-                request_token,
-                Ok(vec![TradeHistoryPage {
-                        trades,
-                        instruments: Vec::new(),
-                        next: Some(TradeHistoryCursor {
-                            exit_unix_nanos: i64::try_from(start - 499).expect("cursor"),
-                            exit_fill_id: aeris_trading::FillId::try_new(format!(
-                                "exit-{}",
-                                start - 499
-                            ))
-                            .expect("id"),
-                        }),
-                    }]),
-                &filter
-            ));
+            load_history_page(&mut history, page_index);
         }
         assert_eq!(history.pages, MAX_LOADED_HISTORY_PAGES);
         assert_eq!(
@@ -2006,7 +2026,7 @@ mod tests {
 
     #[test]
     fn historical_trade_pages_merge_accounts_and_reject_retired_account_completions() {
-        use aeris_trading_runtime::{TradeHistoryCursor, TradeHistoryPage};
+        use aeris_trading_runtime::TradeHistoryPage;
         let mut history = TradeHistory {
             accounts: vec![
                 trading_account("a", aeris_trading::AccountEnvironment::Simulated),
@@ -2056,6 +2076,11 @@ mod tests {
         ));
         assert_eq!(history.older_rows.len(), 1);
         assert_eq!(history.older_trades[0].account_id.as_str(), "b");
+        check_merged_cursor(&mut history);
+    }
+    fn check_merged_cursor(history: &mut TradeHistory) {
+        use aeris_trading_runtime::{TradeHistoryCursor, TradeHistoryPage};
+        let all = TradeHistoryAccountFilter::All;
         history.reset_pages();
         let (token, queries) = history.request_page(&all).expect("both accounts");
         assert_eq!(queries.len(), 2);
@@ -2462,7 +2487,7 @@ mod tests {
         let mut panel = BottomPanelState::default();
         let first = marked_snapshot(100);
         assert!(panel.apply_snapshot(&first));
-        let frozen_history = panel.history.round_trips.clone();
+        let frozen_history = Arc::clone(&panel.history.round_trips);
         assert!(
             !panel.apply_snapshot(&first),
             "unchanged mark does not redraw"
@@ -2487,15 +2512,14 @@ mod tests {
         let mut panel = BottomPanelState::default();
         let view = marked_snapshot(100);
         assert!(panel.apply_snapshot(&view));
-        let old_rows = panel.history.round_trips.clone();
+        let old_rows = Arc::clone(&panel.history.round_trips);
         assert!(!panel.apply_snapshot(&view));
         panel.invalidate_trading_revision();
         assert!(panel.apply_snapshot(&view));
         assert!(!Arc::ptr_eq(&old_rows, &panel.history.round_trips));
     }
 
-    #[test]
-    fn trading_projection_baseline_panel_rows_and_connected_broker() {
+    fn connected_broker_snapshot() -> aeris_trading_runtime::TradingSnapshot {
         let mut snapshot = marked_snapshot(-1_250);
         let (broker, broker_trip) = broker_position("broker", "broker:demo:ESZ6", 50);
         snapshot.accounts.push(trading_account(
@@ -2511,7 +2535,11 @@ mod tests {
         snapshot
             .connected_broker_accounts
             .insert(aeris_trading::TradingAccountId::try_new("broker").expect("broker"));
-
+        snapshot
+    }
+    #[test]
+    fn trading_projection_baseline_panel_rows_and_connected_broker() {
+        let snapshot = connected_broker_snapshot();
         let mut panel = BottomPanelState::default();
         assert!(panel.apply_snapshot(&snapshot));
         assert_eq!(panel.positions.rows.len(), 2);

@@ -48,7 +48,7 @@ impl EmbeddedReplaySource {
             embedded_instrument()?,
             ReplayProvenance::EmbeddedFixture,
             embedded_bar_definition(),
-            embedded_bars(request.bar_count),
+            self.into_iter().take(request.bar_count).collect(),
         )
     }
 
@@ -68,7 +68,7 @@ impl EmbeddedReplaySource {
         if bar_count > MAX_EMBEDDED_REPLAY_BARS {
             return Ok(None);
         }
-        let Some(bar) = embedded_bars(bar_count).pop() else {
+        let Some(bar) = self.into_iter().nth(bar_count - 1) else {
             return Ok(None);
         };
         let item = try_provenanced_market_bar(bar, embedded_event_provenance(&bar))?;
@@ -108,15 +108,41 @@ fn embedded_bar_definition() -> BarDefinition {
     }
 }
 
-fn embedded_bars(count: usize) -> Vec<MarketBar> {
-    let mut bars = Vec::with_capacity(count);
-    let mut previous_close = 18_400_i64;
-    let mut entropy = 0x6a09_e667_f3bc_c909_u64;
+/// Bounded deterministic bars shared by snapshot and delta generation.
+pub struct EmbeddedBars {
+    indices: std::ops::Range<usize>,
+    previous_close: i64,
+    entropy: u64,
+}
 
-    for index in 0..count {
-        entropy = entropy
+impl IntoIterator for EmbeddedReplaySource {
+    type Item = MarketBar;
+    type IntoIter = EmbeddedBars;
+
+    fn into_iter(self) -> EmbeddedBars {
+        EmbeddedBars {
+            indices: 0..MAX_EMBEDDED_REPLAY_BARS,
+            previous_close: 18_400,
+            entropy: 0x6a09_e667_f3bc_c909,
+        }
+    }
+}
+
+impl Iterator for EmbeddedBars {
+    type Item = MarketBar;
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.indices.size_hint()
+    }
+
+    fn next(&mut self) -> Option<MarketBar> {
+        let index = self.indices.next()?;
+        let previous_close = self.previous_close;
+        self.entropy = self
+            .entropy
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
+        let entropy = self.entropy;
         let movement = i64::try_from((entropy >> 32) % 121).expect("movement is bounded") - 60;
         let upper_wick = 20 + i64::try_from((entropy >> 16) % 45).expect("upper wick is bounded");
         let lower_wick = 20 + i64::try_from(entropy % 45).expect("lower wick is bounded");
@@ -125,7 +151,8 @@ fn embedded_bars(count: usize) -> Vec<MarketBar> {
         let source_sequence = u64::try_from(index).expect("replay bound fits u64") + 1;
         let volume = 10_000 + i64::try_from((entropy >> 8) % 90_000).expect("volume is bounded");
 
-        bars.push(MarketBar {
+        self.previous_close = close;
+        Some(MarketBar {
             source_sequence,
             exchange_timestamp_seconds: EMBEDDED_REPLAY_START_SECONDS
                 + index_i64 * EMBEDDED_REPLAY_INTERVAL_SECONDS,
@@ -137,9 +164,6 @@ fn embedded_bars(count: usize) -> Vec<MarketBar> {
             low: previous_close.min(close) - lower_wick,
             close,
             volume,
-        });
-        previous_close = close;
+        })
     }
-
-    bars
 }

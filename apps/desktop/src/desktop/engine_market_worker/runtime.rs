@@ -54,6 +54,44 @@ pub(super) fn run_workers(
     result.and(detach_result)
 }
 
+fn attach_additions(
+    market: &MarketService,
+    client_id: u64,
+    endpoints: &mut Vec<EndpointRecord>,
+    additions: &mut Option<mpsc::Receiver<EndpointRecord>>,
+) -> bool {
+    let mut added = false;
+    if let Some(receiver) = additions.as_ref() {
+        loop {
+            match receiver.try_recv() {
+                Ok(mut record) => match initialize_record(market, client_id, &mut record) {
+                    Ok(()) => {
+                        endpoints.push(record);
+                        added = true;
+                    }
+                    Err(error) => {
+                        report_failure(
+                            &record.endpoint.messages,
+                            record
+                                .role
+                                .demands_series()
+                                .then_some(record.endpoint.active_generation),
+                            error,
+                        );
+                        retire_endpoint(market, client_id, &mut record.endpoint);
+                    }
+                },
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *additions = None;
+                    break;
+                }
+            }
+        }
+    }
+    added
+}
+
 fn run_attached_workers(
     market: &MarketService,
     client_id: u64,
@@ -74,34 +112,7 @@ fn run_attached_workers(
     let mut ticket_routes = Vec::<MarketRoute>::new();
     let mut ticket_interest_dirty = true;
     while additions.is_some() || endpoints.iter().any(|record| record.endpoint.active) {
-        if let Some(receiver) = additions.as_ref() {
-            loop {
-                match receiver.try_recv() {
-                    Ok(mut record) => match initialize_record(market, client_id, &mut record) {
-                        Ok(()) => {
-                            endpoints.push(record);
-                            ticket_interest_dirty = true;
-                        }
-                        Err(error) => {
-                            report_failure(
-                                &record.endpoint.messages,
-                                record
-                                    .role
-                                    .demands_series()
-                                    .then_some(record.endpoint.active_generation),
-                                error,
-                            );
-                            retire_endpoint(market, client_id, &mut record.endpoint);
-                        }
-                    },
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        additions = None;
-                        break;
-                    }
-                }
-            }
-        }
+        ticket_interest_dirty |= attach_additions(market, client_id, endpoints, &mut additions);
         for record in endpoints.iter_mut().filter(|record| record.endpoint.active) {
             let (commands, disconnected) = drain_command_batch(&record.endpoint.commands);
             for command in commands {
@@ -127,7 +138,7 @@ fn run_attached_workers(
             ticket_interest_dirty = false;
         }
         let session_tick_due = Instant::now() >= next_session_status_at;
-        publish_session_statuses(market, endpoints, session_tick_due, clock);
+        publish_session_statuses(endpoints, session_tick_due, clock);
         if session_tick_due {
             next_session_status_at = Instant::now() + Duration::from_secs(60);
         }
@@ -230,12 +241,7 @@ fn update_ticket_interest(
 
 /// Sends each chart its market session status when its product changed since the last
 /// send, and on every `tick_due` so phase boundaries are crossed.
-fn publish_session_statuses(
-    market: &MarketService,
-    endpoints: &mut [EndpointRecord],
-    tick_due: bool,
-    clock: &dyn Clock,
-) {
+fn publish_session_statuses(endpoints: &mut [EndpointRecord], tick_due: bool, clock: &dyn Clock) {
     let mut now = None;
     for record in endpoints
         .iter_mut()
@@ -250,7 +256,7 @@ fn publish_session_statuses(
             continue;
         }
         let now = *now.get_or_insert_with(|| clock.wall_unix_nanos());
-        let status = market.market_session_status(&record.product, now);
+        let status = MarketService::market_session_status(&record.product, now);
         match record
             .endpoint
             .messages
@@ -390,80 +396,9 @@ fn initialize_record(
     }
 }
 
-/// Applies one event drained directly from the runtime-owned consumer outbox.
-fn apply_received_event(
-    market: &MarketService,
-    client_id: u64,
-    (consumer_id, event): (u64, aeris_market_runtime::MarketConsumerEvent),
-    endpoints: &mut [EndpointRecord],
-    clock: &dyn Clock,
-) -> Result<bool, String> {
-    let consumer_epoch = event.epoch;
-    let event = event.value;
-    if consumer_id == 0 {
-        let MarketRuntimeEvent::Fault(fault) = event else {
-            return Err("engine pushed an unrouted market message".to_string());
-        };
-        report_runtime_failure(endpoints, &fault.redacted_detail);
-        return Ok(false);
-    }
-    let Some(record) = endpoints
-        .iter_mut()
-        .find(|record| record.endpoint.active && record.endpoint.consumer_id == consumer_id)
-    else {
-        return Ok(false);
-    };
-    if let MarketRuntimeEvent::SelectionOutcome(outcome) = event {
-        adopt_selection_outcome(market, client_id, record, outcome)?;
-        return Ok(true);
-    }
-    let generation = record
-        .role
-        .demands_series()
-        .then_some(record.endpoint.active_generation);
-    if is_catalog_event(&event) {
-        return Ok(deliver_provider_catalog_event(
-            record,
-            aeris_market_runtime::MarketConsumerEvent {
-                epoch: consumer_epoch,
-                value: event,
-            },
-        ));
-    }
-    let endpoint = &mut record.endpoint;
-    // A catalog consumer owns no series, so any other event is not addressed to its presentation.
-    if record.role == EndpointRole::Catalog {
-        return Ok(false);
-    }
-    if let MarketRuntimeEvent::ProviderState(state) = &event
-        && (record.selection.is_initial_pending() || state.provider != record.product.provider)
-    {
-        // A pane still awaiting initial selection has not bound `self.product` yet,
-        // and another provider's state belongs to a pending switch. Buffer it so
-        // `adopt_selection_outcome` delivers the sticky state right after adoption.
-        record
-            .selection
-            .buffer_provider_state(aeris_market_runtime::MarketConsumerEvent {
-                epoch: consumer_epoch,
-                value: event,
-            });
-        return Ok(false);
-    }
-    let event = aeris_market_runtime::MarketConsumerEvent {
-        epoch: consumer_epoch,
-        value: event,
-    };
-    if complete_pending_recovery(
-        &event,
-        record.descriptor.as_ref(),
-        endpoint,
-        clock.wall_unix_nanos(),
-    )? {
-        return Ok(false);
-    }
-    let event = event.value;
-    if is_series_status(&event)
-        || is_bar_publication(&event)
+fn is_pane_publication(event: &MarketRuntimeEvent) -> bool {
+    is_series_status(event)
+        || is_bar_publication(event)
         || matches!(event, MarketRuntimeEvent::OrderBookSnapshot(_))
         || matches!(
             event,
@@ -477,19 +412,71 @@ fn apply_received_event(
                 | MarketRuntimeEvent::PriceAlertTriggered(_)
                 | MarketRuntimeEvent::ProviderState(_)
         )
+}
+
+/// Applies one event drained directly from the runtime-owned consumer outbox.
+fn apply_received_event(
+    market: &MarketService,
+    client_id: u64,
+    (consumer_id, event): (u64, aeris_market_runtime::MarketConsumerEvent),
+    endpoints: &mut [EndpointRecord],
+    clock: &dyn Clock,
+) -> Result<bool, String> {
+    if consumer_id == 0 {
+        let MarketRuntimeEvent::Fault(fault) = event.value else {
+            return Err("engine pushed an unrouted market message".to_string());
+        };
+        report_runtime_failure(endpoints, &fault.redacted_detail);
+        return Ok(false);
+    }
+    let Some(record) = endpoints
+        .iter_mut()
+        .find(|record| record.endpoint.active && record.endpoint.consumer_id == consumer_id)
+    else {
+        return Ok(false);
+    };
+    if let MarketRuntimeEvent::SelectionOutcome(outcome) = event.value {
+        adopt_selection_outcome(market, client_id, record, outcome)?;
+        return Ok(true);
+    }
+    let generation = record
+        .role
+        .demands_series()
+        .then_some(record.endpoint.active_generation);
+    if is_catalog_event(&event.value) {
+        return Ok(deliver_provider_catalog_event(record, event));
+    }
+    let endpoint = &mut record.endpoint;
+    // A catalog consumer owns no series, so any other event is not addressed to its presentation.
+    if record.role == EndpointRole::Catalog {
+        return Ok(false);
+    }
+    if let MarketRuntimeEvent::ProviderState(state) = &event.value
+        && (record.selection.is_initial_pending() || state.provider != record.product.provider)
     {
+        // A pane still awaiting initial selection has not bound `self.product` yet,
+        // and another provider's state belongs to a pending switch. Replay it after binding.
+        record.selection.buffer_provider_state(event);
+        return Ok(false);
+    }
+    if complete_pending_recovery(
+        &event,
+        record.descriptor.as_ref(),
+        endpoint,
+        clock.wall_unix_nanos(),
+    )? {
+        return Ok(false);
+    }
+    if is_pane_publication(&event.value) {
         deliver_fenced_pane_event(
             endpoint,
             &record.product.provider,
-            aeris_market_runtime::MarketConsumerEvent {
-                epoch: consumer_epoch,
-                value: event,
-            },
+            event,
             clock.wall_unix_nanos(),
         )?;
         return Ok(false);
     }
-    let failure = match event {
+    let failure = match event.value {
         MarketRuntimeEvent::Fault(fault) => fault.redacted_detail,
         _ => "engine returned an unexpected pushed market event".into(),
     };
@@ -884,10 +871,29 @@ fn selection_terms_match(
         && series.key.period == series.cadence
 }
 
+fn report_startup_failure(
+    record: &EndpointRecord,
+    generation: u64,
+    error: &aeris_market_runtime::SelectionError,
+) {
+    diagnostic!(
+        "Aeris pane_startup pane_id={} consumer_id={} generation={} stage=selection_failed error={error:?}",
+        record.workspace_id,
+        record.endpoint.consumer_id,
+        generation
+    );
+    report_failure(
+        &record.endpoint.messages,
+        Some(generation),
+        "Market history could not start. Try again.".to_string(),
+    );
+}
+
 pub(super) fn apply_selection_outcome(
     record: &mut EndpointRecord,
     outcome: aeris_market_runtime::SelectionOutcome,
 ) -> Result<(bool, Option<aeris_market_runtime::MarketConsumerEvent>), String> {
+    use aeris_desktop::market_worker::LocalCommandOutcome;
     match outcome {
         aeris_market_runtime::SelectionOutcome::Selected {
             generation,
@@ -898,76 +904,48 @@ pub(super) fn apply_selection_outcome(
             if !selection_matches_request(record, generation.0.get()) {
                 return Ok((false, None));
             }
-            match record.selection.finish_failed() {
-                None => {
-                    if matches!(
-                        record.initial_instrument,
-                        aeris_market_runtime::InstrumentRequest::Default
-                    ) && matches!(
-                        error,
-                        aeris_market_runtime::SelectionError::InstrumentUnavailable
-                    ) {
-                        record
-                            .endpoint
-                            .messages
-                            .send(PaneProjectionEvent::LocalCommandOutcome(
-                                aeris_desktop::market_worker::LocalCommandOutcome::DefaultUnavailable {
-                                    generation: generation.0.get(),
-                                },
-                            ))
-                            .map_err(|send| send.to_string())?;
-                        return Ok((false, None));
+            let reply = match record.selection.finish_failed() {
+                None if matches!(
+                    record.initial_instrument,
+                    aeris_market_runtime::InstrumentRequest::Default
+                ) && matches!(
+                    error,
+                    aeris_market_runtime::SelectionError::InstrumentUnavailable
+                ) =>
+                {
+                    LocalCommandOutcome::DefaultUnavailable {
+                        generation: generation.0.get(),
                     }
-                    diagnostic!(
-                        "Aeris pane_startup pane_id={} consumer_id={} generation={} stage=selection_failed error={error:?}",
-                        record.workspace_id,
-                        record.endpoint.consumer_id,
-                        generation.0.get()
-                    );
-                    report_failure(
-                        &record.endpoint.messages,
-                        Some(generation.0.get()),
-                        "Market history could not start. Try again.".to_string(),
-                    );
+                }
+                None => {
+                    report_startup_failure(record, generation.0.get(), &error);
+                    return Ok((false, None));
                 }
                 Some((sequence, super::ReplacementOrigin::Catalog { browser_generation })) => {
-                    record
-                        .endpoint
-                        .messages
-                        .send(PaneProjectionEvent::LocalCommandOutcome(
-                            aeris_desktop::market_worker::LocalCommandOutcome::CatalogSwitch {
-                                sequence,
-                                browser_generation,
-                                result: Err(format!("{error:?}")),
-                            },
-                        ))
-                        .map_err(|send| send.to_string())?;
+                    LocalCommandOutcome::CatalogSwitch {
+                        sequence,
+                        browser_generation,
+                        result: Err(format!("{error:?}")),
+                    }
                 }
                 Some((sequence, super::ReplacementOrigin::Direct)) => {
-                    record
-                        .endpoint
-                        .messages
-                        .send(PaneProjectionEvent::LocalCommandOutcome(
-                            aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
-                                sequence,
-                                succeeded: false,
-                            },
-                        ))
-                        .map_err(|send| send.to_string())?;
+                    LocalCommandOutcome::EngineSelection {
+                        sequence,
+                        succeeded: false,
+                    }
                 }
                 Some((sequence, super::ReplacementOrigin::Default)) => {
-                    record
-                        .endpoint
-                        .messages
-                        .send(PaneProjectionEvent::LocalCommandOutcome(
-                            aeris_desktop::market_worker::LocalCommandOutcome::DefaultSwitch {
-                                sequence,
-                                result: Err(format!("{error:?}")),
-                            },
-                        ))
-                        .map_err(|send| send.to_string())?;
+                    LocalCommandOutcome::DefaultSwitch {
+                        sequence,
+                        result: Err(format!("{error:?}")),
+                    }
                 }
-            }
+            };
+            record
+                .endpoint
+                .messages
+                .send(PaneProjectionEvent::LocalCommandOutcome(reply))
+                .map_err(|send| send.to_string())?;
             Ok((false, None))
         }
     }
@@ -1115,8 +1093,7 @@ mod tests {
     #[test]
     fn alert_publication_keeps_consumer_fence_and_rejects_wrong_identity() {
         let (mut pane, record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             super::super::fixture_public_crypto(),
             41,
             aeris_market_data::ChartInterval::Minute1,
@@ -1171,8 +1148,7 @@ mod tests {
     #[test]
     fn failed_runtime_series_keeps_its_consumer_fence_in_the_pane_mailbox() {
         let (mut pane, record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             super::super::fixture_public_crypto(),
             41,
             aeris_market_data::ChartInterval::Minute1,
@@ -1212,8 +1188,7 @@ mod tests {
     #[test]
     fn demand_error_keeps_its_consumer_fence_and_drops_retired_generations() {
         let (mut pane, record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             super::super::fixture_public_crypto(),
             41,
             aeris_market_data::ChartInterval::Minute1,
@@ -1250,18 +1225,22 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn initial_and_replacement_selections_accept_one_exact_reply_each() {
-        let product = super::super::fixture_public_crypto();
-        let (_pane, mut record) = super::super::worker_endpoint(
-            1,
-            2,
-            product.clone(),
+    fn initial_endpoint(
+        product: aeris_contracts::InstallProviderInstrument,
+    ) -> (super::super::WorkspaceMarketPane, EndpointRecord) {
+        super::super::worker_endpoint(
+            (1, 2),
+            product,
             41,
             aeris_market_data::ChartInterval::Minute1,
             None,
             7,
-        );
+        )
+    }
+    #[test]
+    fn initial_and_replacement_selections_accept_one_exact_reply_each() {
+        let product = super::super::fixture_public_crypto();
+        let (_pane, mut record) = initial_endpoint(product);
         assert!(selection_matches_request(&record, 7));
         record.selection = super::super::SelectionState::Settled;
         assert!(!selection_matches_request(&record, 7));
@@ -1277,44 +1256,39 @@ mod tests {
         assert!(!selection_matches_request(&record, 9));
     }
 
-    #[test]
-    fn selection_outcomes_publish_one_initial_and_one_replacement_reply() {
+    fn selected_outcome(
+        product: &aeris_contracts::InstallProviderInstrument,
+        generation: u64,
+        interval: aeris_market_data::ChartInterval,
+    ) -> aeris_market_runtime::SelectionOutcome {
         use aeris_market_runtime::{
             InstrumentDescriptor, MarketGenerationId, ResolvedSeries, SelectionOutcome,
         };
         use std::num::NonZeroU64;
-
-        let product = super::super::fixture_public_crypto();
-        let (mut pane, mut record) = super::super::worker_endpoint(
-            1,
-            2,
-            product.clone(),
-            41,
-            aeris_market_data::ChartInterval::Minute1,
-            None,
-            7,
-        );
         let presentation =
             super::super::provider_presentation(&product.provider).expect("fixture provider");
-        let outcome = |generation, interval| SelectionOutcome::Selected {
+        SelectionOutcome::Selected {
             generation: MarketGenerationId(NonZeroU64::new(generation).expect("generation")),
             descriptor: Box::new(
-                InstrumentDescriptor::from_install(&product, presentation, true)
+                InstrumentDescriptor::from_install(product, presentation, true)
                     .expect("fixture descriptor"),
             ),
-            series: ResolvedSeries::resolve(&product, interval, presentation)
+            series: ResolvedSeries::resolve(product, interval, presentation)
                 .expect("fixture series"),
-        };
-        apply_selection_outcome(
-            &mut record,
-            outcome(7, aeris_market_data::ChartInterval::Minute1),
-        )
-        .expect("initial outcome");
-        apply_selection_outcome(
-            &mut record,
-            outcome(7, aeris_market_data::ChartInterval::Minute1),
-        )
-        .expect("duplicate initial outcome");
+        }
+    }
+    #[test]
+    fn selection_outcomes_publish_one_initial_and_one_replacement_reply() {
+        use aeris_market_data::ChartInterval;
+        let product = super::super::fixture_public_crypto();
+        let (mut pane, mut record) = initial_endpoint(product.clone());
+        for _ in 0..2 {
+            apply_selection_outcome(
+                &mut record,
+                selected_outcome(&product, 7, ChartInterval::Minute1),
+            )
+            .expect("initial outcome");
+        }
         assert!(matches!(
             pane.worker.drain_messages().0.as_slice(),
             [
@@ -1338,16 +1312,13 @@ mod tests {
             aeris_market_data::ChartInterval::Hour1,
             super::super::ReplacementOrigin::Direct,
         );
-        apply_selection_outcome(
-            &mut record,
-            outcome(8, aeris_market_data::ChartInterval::Hour1),
-        )
-        .expect("replacement outcome");
-        apply_selection_outcome(
-            &mut record,
-            outcome(8, aeris_market_data::ChartInterval::Hour1),
-        )
-        .expect("duplicate replacement outcome");
+        for _ in 0..2 {
+            apply_selection_outcome(
+                &mut record,
+                selected_outcome(&product, 8, ChartInterval::Hour1),
+            )
+            .expect("replacement outcome");
+        }
         assert!(matches!(
             pane.worker.drain_messages().0.as_slice(),
             [
@@ -1378,8 +1349,7 @@ mod tests {
         let presentation =
             super::super::provider_presentation(&product.provider).expect("fixture provider");
         let (mut pane, mut record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             product.clone(),
             41,
             aeris_market_data::ChartInterval::Minute1,
@@ -1445,8 +1415,7 @@ mod tests {
             InstrumentRequest, MarketGenerationId, SelectionError, SelectionOutcome,
         };
         let (mut pane, mut record) = super::super::worker_endpoint(
-            1,
-            1,
+            (1, 1),
             aeris_contracts::InstallProviderInstrument::default(),
             1,
             aeris_market_data::ChartInterval::Minute1,
@@ -1513,14 +1482,12 @@ mod tests {
 
     #[test]
     fn market_session_publications_follow_each_desktop_clock() {
-        let market = aeris_market_providers::start_market_service().expect("market runtime");
         let product = super::super::fixture_futures_contract("ES");
         let first_time = 1_781_568_000_000_000_000;
         let second_time = first_time + 5 * 24 * 60 * 60 * 1_000_000_000;
         let clock = ManualClock::new(first_time);
         let (mut pane, record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             product.clone(),
             3,
             super::super::ChartInterval::Minute1,
@@ -1528,7 +1495,7 @@ mod tests {
             1,
         );
         let mut records = vec![record];
-        publish_session_statuses(&market, &mut records, true, &clock);
+        publish_session_statuses(&mut records, true, &clock);
         let (messages, disconnected) = pane.worker.drain_messages();
         assert!(!disconnected);
         let first = messages.into_iter().next().expect("first session status");
@@ -1540,10 +1507,13 @@ mod tests {
             panic!("expected first session status");
         };
         assert_eq!(first_generation, 1);
-        assert_eq!(first, market.market_session_status(&product, first_time));
+        assert_eq!(
+            first,
+            MarketService::market_session_status(&product, first_time)
+        );
 
         clock.set_wall_unix_nanos(second_time);
-        publish_session_statuses(&market, &mut records, true, &clock);
+        publish_session_statuses(&mut records, true, &clock);
         let (messages, disconnected) = pane.worker.drain_messages();
         assert!(!disconnected);
         let second = messages.into_iter().next().expect("second session status");
@@ -1555,7 +1525,10 @@ mod tests {
             panic!("expected second session status");
         };
         assert_eq!(second_generation, 1);
-        assert_eq!(second, market.market_session_status(&product, second_time));
+        assert_eq!(
+            second,
+            MarketService::market_session_status(&product, second_time)
+        );
         assert_ne!(
             first, second,
             "different sessions must follow the injected clock"
@@ -1564,11 +1537,9 @@ mod tests {
 
     #[test]
     fn market_session_status_retries_after_mailbox_backpressure() {
-        let market = aeris_market_providers::start_market_service().expect("market runtime");
         let clock = ManualClock::new(1_781_568_000_000_000_000);
         let (_pane, mut record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             super::super::fixture_futures_contract("ES"),
             3,
             super::super::ChartInterval::Minute1,
@@ -1588,11 +1559,11 @@ mod tests {
                 })
                 .expect("fill bounded control reserve");
         }
-        publish_session_statuses(&market, &mut records, false, &clock);
+        publish_session_statuses(&mut records, false, &clock);
         assert_eq!(records[0].session_status_sent, None);
         assert_eq!(receiver.drain().0.len(), 9);
 
-        publish_session_statuses(&market, &mut records, false, &clock);
+        publish_session_statuses(&mut records, false, &clock);
         assert!(matches!(
             receiver.drain().0.as_slice(),
             [PaneProjectionEvent::SessionStatus {
@@ -1601,20 +1572,45 @@ mod tests {
             }]
         ));
         assert!(records[0].session_status_sent.is_some());
-        publish_session_statuses(&market, &mut records, false, &clock);
+        publish_session_statuses(&mut records, false, &clock);
         assert!(
             receiver.drain().0.is_empty(),
             "do not repeat an acknowledged status"
         );
     }
 
+    fn fill_selection_reserve(record: &EndpointRecord) {
+        for _ in 0..8 {
+            record
+                .endpoint
+                .messages
+                .send(PaneProjectionEvent::LocalFailure {
+                    scope: aeris_desktop::market_worker::LocalFailureScope::Selection(1),
+                    message: String::new(),
+                })
+                .expect("fill bounded control reserve");
+        }
+    }
+
+    fn catalog_selection(
+        terms: aeris_contracts::InstallProviderInstrument,
+    ) -> aeris_market_runtime::MarketConsumerEvent {
+        Fenced {
+            epoch: EpochSequence::<ConsumerTag>::default().next(),
+            value: MarketRuntimeEvent::ProviderInstrumentSelection(
+                aeris_market_runtime::MarketProviderInstrumentSelection {
+                    consumer_id: MarketConsumerId(NonZeroU64::MIN),
+                    command_generation: 2,
+                    instrument: terms,
+                },
+            ),
+        }
+    }
     #[test]
     fn catalog_terms_status_uses_the_retrying_session_route_after_the_catalog_reply() {
-        let market = aeris_market_providers::start_market_service().expect("market runtime");
         let clock = ManualClock::new(1_781_568_000_000_000_000);
         let (_pane, mut record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             super::super::fixture_futures_contract("ES"),
             3,
             super::super::ChartInterval::Minute1,
@@ -1624,32 +1620,14 @@ mod tests {
         let (messages, receiver) = super::super::market_projection_channel(NonZeroUsize::MIN);
         record.endpoint.messages = messages;
         let mut records = vec![record];
-        publish_session_statuses(&market, &mut records, false, &clock);
+        publish_session_statuses(&mut records, false, &clock);
         assert_eq!(receiver.drain().0.len(), 1);
-        for _ in 0..8 {
-            records[0]
-                .endpoint
-                .messages
-                .send(PaneProjectionEvent::LocalFailure {
-                    scope: aeris_desktop::market_worker::LocalFailureScope::Selection(1),
-                    message: String::new(),
-                })
-                .expect("fill bounded control reserve");
-        }
+        fill_selection_reserve(&records[0]);
         let mut terms = super::super::fixture_futures_contract("ES");
         terms.session_generation = 2;
         assert!(deliver_provider_catalog_event(
             &mut records[0],
-            Fenced {
-                epoch: EpochSequence::<ConsumerTag>::default().next(),
-                value: MarketRuntimeEvent::ProviderInstrumentSelection(
-                    aeris_market_runtime::MarketProviderInstrumentSelection {
-                        consumer_id: MarketConsumerId(NonZeroU64::MIN),
-                        command_generation: 2,
-                        instrument: terms.clone(),
-                    },
-                ),
-            },
+            catalog_selection(terms.clone())
         ));
         assert_eq!(records[0].session_status_sent, None);
         assert_eq!(
@@ -1660,7 +1638,7 @@ mod tests {
             Some(&terms),
             "verified terms update the worker's bound descriptor"
         );
-        publish_session_statuses(&market, &mut records, false, &clock);
+        publish_session_statuses(&mut records, false, &clock);
         assert_eq!(
             records[0].session_status_sent, None,
             "backpressure must not acknowledge the new terms"
@@ -1679,7 +1657,7 @@ mod tests {
                 }
             ))
         ));
-        publish_session_statuses(&market, &mut records, false, &clock);
+        publish_session_statuses(&mut records, false, &clock);
         let (messages, _) = receiver.drain();
         assert!(matches!(
             messages.as_slice(),
@@ -1698,8 +1676,7 @@ mod tests {
         let clock = ManualClock::new(1_781_568_000_000_000_000);
         let product = super::super::fixture_futures_contract("ES");
         let (_pane, mut record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             product.clone(),
             3,
             super::super::ChartInterval::Minute1,
@@ -1746,19 +1723,10 @@ mod tests {
 
     #[test]
     fn a_pending_selections_provider_state_waits_for_its_adoption() {
-        use aeris_market_runtime::{InstrumentDescriptor, ResolvedSeries, SelectionOutcome};
-
+        use aeris_market_data::ChartInterval;
         let market = aeris_market_providers::start_market_service().expect("market runtime");
         let clock = ManualClock::new(1_781_568_000_000_000_000);
-        let (mut pane, mut record) = super::super::worker_endpoint(
-            1,
-            2,
-            super::super::fixture_public_crypto(),
-            41,
-            aeris_market_data::ChartInterval::Minute1,
-            None,
-            7,
-        );
+        let (mut pane, mut record) = initial_endpoint(super::super::fixture_public_crypto());
         record.selection = super::super::SelectionState::Settled;
         let selected = super::super::fixture_futures_contract("MNQ");
         record.selection.start_replacement(
@@ -1769,44 +1737,25 @@ mod tests {
         let mut records = vec![record];
         let mut epochs = EpochSequence::<ConsumerTag>::default();
         let epoch = epochs.next();
-        let provider_state = (
-            41,
-            Fenced {
-                epoch,
-                value: MarketRuntimeEvent::ProviderState(super::super::ProviderState {
-                    provider: selected.provider.clone(),
-                    state: super::super::ProviderConnectionState::Online,
-                    generation: 1,
-                    detail: None,
-                    transport_rtt_nanos: None,
-                }),
+        let event = |value| (41, Fenced { epoch, value });
+        let provider_state = event(MarketRuntimeEvent::ProviderState(
+            super::super::ProviderState {
+                provider: selected.provider.clone(),
+                state: super::super::ProviderConnectionState::Online,
+                generation: 1,
+                detail: None,
+                transport_rtt_nanos: None,
             },
-        );
+        ));
         apply_received_event(&market, 1, provider_state, &mut records, &clock)
             .expect("another provider's state does not stop the worker");
         assert!(pane.worker.drain_messages().0.is_empty());
 
-        let presentation =
-            super::super::provider_presentation(&selected.provider).expect("fixture provider");
-        let outcome = (
-            41,
-            Fenced {
-                epoch,
-                value: MarketRuntimeEvent::SelectionOutcome(SelectionOutcome::Selected {
-                    generation: MarketGenerationId(NonZeroU64::new(8).expect("generation")),
-                    descriptor: Box::new(
-                        InstrumentDescriptor::from_install(&selected, presentation, true)
-                            .expect("fixture descriptor"),
-                    ),
-                    series: ResolvedSeries::resolve(
-                        &selected,
-                        aeris_market_data::ChartInterval::Minute1,
-                        presentation,
-                    )
-                    .expect("fixture series"),
-                }),
-            },
-        );
+        let outcome = event(MarketRuntimeEvent::SelectionOutcome(selected_outcome(
+            &selected,
+            8,
+            ChartInterval::Minute1,
+        )));
         apply_received_event(&market, 1, outcome, &mut records, &clock).expect("adopted");
         let (messages, _) = pane.worker.drain_messages();
         assert!(messages.iter().any(|message| matches!(
@@ -1844,8 +1793,7 @@ mod tests {
     fn a_rejected_pane_event_fails_only_that_pane() {
         let product = super::super::fixture_futures_contract("ES");
         let (mut first, first_record) = super::super::worker_endpoint(
-            1,
-            2,
+            (1, 2),
             product.clone(),
             3,
             super::super::ChartInterval::Minute1,
@@ -1853,8 +1801,7 @@ mod tests {
             1,
         );
         let (mut second, second_record) = super::super::worker_endpoint(
-            1,
-            4,
+            (1, 4),
             product,
             5,
             super::super::ChartInterval::Minute1,

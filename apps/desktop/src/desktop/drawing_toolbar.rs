@@ -822,7 +822,7 @@ struct DrawingToolSlot {
     entry: DrawingToolEntry,
     selected: bool,
     menu_open: bool,
-    enabled: bool,
+    availability: DrawingToolbarAvailability,
 }
 
 /// What the expanded sidebar shows besides the active chart's drawing state.
@@ -833,6 +833,19 @@ pub(super) struct DrawingSidebar<'a> {
     pub(super) drawings: chart_chrome::ChromeVisibility,
 }
 
+impl DrawingToolMenu {
+    fn slots(&self, state: DrawingToolbarState) -> impl Iterator<Item = DrawingToolSlot> + '_ {
+        let armed = self.armed_choice(state.active_tool);
+        (0..DRAWING_TOOL_GROUP_COUNT).map(move |group| DrawingToolSlot {
+            group,
+            entry: self.shown(group, armed),
+            selected: DRAWING_TOOL_GROUPS[group].entry(armed).is_some(),
+            menu_open: self.open == Some(group),
+            availability: state.availability,
+        })
+    }
+}
+
 pub(super) fn drawing_toolbar(
     terminal: &Entity<TerminalApp>,
     app: &Entity<WorkspaceSurface>,
@@ -841,18 +854,10 @@ pub(super) fn drawing_toolbar(
     scroll: &ScrollHandle,
     theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
-    let menu = sidebar.menu;
     let colors = theme.colors;
-    let armed = menu.armed_choice(state.active_tool);
-    let enabled = state.availability == DrawingToolbarAvailability::Available;
-    let tools = (0..DRAWING_TOOL_GROUP_COUNT)
-        .map(|group| DrawingToolSlot {
-            group,
-            entry: menu.shown(group, armed),
-            selected: DRAWING_TOOL_GROUPS[group].entry(armed).is_some(),
-            menu_open: menu.open == Some(group),
-            enabled,
-        })
+    let tools = sidebar
+        .menu
+        .slots(state)
         .map(|slot| drawing_tool_slot(terminal, slot, theme));
     div()
         .absolute()
@@ -942,7 +947,7 @@ fn drawing_tool_slot(
             theme,
             slot.selected,
         )
-        .disabled(!slot.enabled)
+        .disabled(slot.availability != DrawingToolbarAvailability::Available)
         .on_click(move |_, _, cx| {
             arm.update(cx, |terminal, terminal_cx| {
                 terminal.select_drawing_tool_on_active_workspace(entry.choice, terminal_cx);
@@ -998,7 +1003,7 @@ fn drawing_tool_group_arrow(
                 .placement(TooltipPlacement::Right),
         )
         .selected(slot.menu_open)
-        .disabled(!slot.enabled)
+        .disabled(slot.availability != DrawingToolbarAvailability::Available)
         .on_press(move |_, _, cx| {
             toggle.update(cx, |terminal, terminal_cx| {
                 terminal.toggle_drawing_tool_menu(index, terminal_cx);
@@ -1015,17 +1020,17 @@ pub(super) fn drawing_tool_menu_layer(
     menu: &DrawingToolMenu,
     favorites: &chart_chrome::DrawingFavorites,
     active_tool: Option<ChartDrawingKind>,
-    viewport: gpui::Size<Pixels>,
-    rem_size: Pixels,
+    window: &Window,
     theme: &AerisTheme,
 ) -> Option<AnyElement> {
     let index = menu.open?;
     let trigger = menu.slot_bounds[index]?;
     let group = &DRAWING_TOOL_GROUPS[index];
     let armed = menu.armed_choice(active_tool);
+    let viewport = window.viewport_size();
     let panel_size = size(
         px(DRAWING_TOOL_MENU_WIDTH),
-        drawing_tool_menu_height(group, rem_size, theme),
+        drawing_tool_menu_height(group, window.rem_size(), theme),
     );
     let origin = drawing_tool_menu_origin(trigger, panel_size, viewport);
     let mut panel = MenuPanel::new(
@@ -1068,32 +1073,34 @@ pub(super) fn drawing_tool_menu_layer(
         trigger.center(),
         Bounds::new(origin, panel_size),
     ));
+    Some(drawing_menu_scrim(terminal, panel))
+}
+
+fn drawing_menu_scrim(terminal: &Entity<TerminalApp>, panel: MenuPanel) -> AnyElement {
     let dismiss = terminal.clone();
     let dismiss_right = terminal.clone();
-    Some(
-        div()
-            .id("drawing_tool_menu_scrim")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .occlude()
-            .on_click(move |_, _, cx| {
-                dismiss.update(cx, |terminal, terminal_cx| {
-                    terminal.close_drawing_tool_menu(terminal_cx);
-                });
-                cx.stop_propagation();
-            })
-            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-                dismiss_right.update(cx, |terminal, terminal_cx| {
-                    terminal.close_drawing_tool_menu(terminal_cx);
-                });
-                cx.stop_propagation();
-            })
-            .child(panel)
-            .into_any_element(),
-    )
+    div()
+        .id("drawing_tool_menu_scrim")
+        .absolute()
+        .top_0()
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .occlude()
+        .on_click(move |_, _, cx| {
+            dismiss.update(cx, |terminal, terminal_cx| {
+                terminal.close_drawing_tool_menu(terminal_cx);
+            });
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+            dismiss_right.update(cx, |terminal, terminal_cx| {
+                terminal.close_drawing_tool_menu(terminal_cx);
+            });
+            cx.stop_propagation();
+        })
+        .child(panel)
+        .into_any_element()
 }
 
 const FLOATING_TOOLBAR_PADDING_X: f32 = 4.0;
@@ -1459,42 +1466,42 @@ fn drawing_toolbar_actions(
         .border_t_1()
         .border_color(gpui_color(theme.colors.border_primary))
         .child(drawing_action_control(
-            DrawingActionSpec::new(
-                "drawing_delete_selected",
-                drawing::DELETE_SELECTED_CHART_OBJECT,
-                HugeIcon::Trash,
-                24.0,
-                false,
-                state.selection != DrawingToolbarSelection::None,
-                WorkspaceSurface::remove_selected_chart_object,
-            ),
+            DrawingActionSpec {
+                id: "drawing_delete_selected",
+                tooltip: drawing::DELETE_SELECTED_CHART_OBJECT,
+                icon: HugeIcon::Trash,
+                icon_size: 24.0,
+                selected: false,
+                enabled: state.selection != DrawingToolbarSelection::None,
+                action: WorkspaceSurface::remove_selected_chart_object,
+            },
             app.clone(),
             theme,
         ))
         .child(drawing_action_control(
-            DrawingActionSpec::new(
-                "drawing_lock_selected",
-                drawing::LOCK_OR_UNLOCK_SELECTED_DRAWING,
-                HugeIcon::Lock,
-                20.0,
-                state.selected_locked,
-                state.selection == DrawingToolbarSelection::Drawing,
-                WorkspaceSurface::toggle_selected_drawing_lock,
-            ),
+            DrawingActionSpec {
+                id: "drawing_lock_selected",
+                tooltip: drawing::LOCK_OR_UNLOCK_SELECTED_DRAWING,
+                icon: HugeIcon::Lock,
+                icon_size: 20.0,
+                selected: state.selected_locked,
+                enabled: state.selection == DrawingToolbarSelection::Drawing,
+                action: WorkspaceSurface::toggle_selected_drawing_lock,
+            },
             app.clone(),
             theme,
         ))
         .child(drawings_visibility_toggle(terminal, drawings, theme))
         .child(drawing_action_control(
-            DrawingActionSpec::new(
-                "drawing_clear_all",
-                drawing::CLEAR_ALL_DRAWINGS,
-                HugeIcon::EraserIcon,
-                24.0,
-                false,
-                state.drawing_count > 0,
-                WorkspaceSurface::clear_drawings,
-            ),
+            DrawingActionSpec {
+                id: "drawing_clear_all",
+                tooltip: drawing::CLEAR_ALL_DRAWINGS,
+                icon: HugeIcon::EraserIcon,
+                icon_size: 24.0,
+                selected: false,
+                enabled: state.drawing_count > 0,
+                action: WorkspaceSurface::clear_drawings,
+            },
             app.clone(),
             theme,
         ))
@@ -1509,28 +1516,6 @@ struct DrawingActionSpec {
     selected: bool,
     enabled: bool,
     action: fn(&mut WorkspaceSurface, &mut Context<WorkspaceSurface>),
-}
-
-impl DrawingActionSpec {
-    const fn new(
-        id: &'static str,
-        tooltip: Text,
-        icon: HugeIcon,
-        icon_size: f32,
-        selected: bool,
-        enabled: bool,
-        action: fn(&mut WorkspaceSurface, &mut Context<WorkspaceSurface>),
-    ) -> Self {
-        Self {
-            id,
-            tooltip,
-            icon,
-            icon_size,
-            selected,
-            enabled,
-            action,
-        }
-    }
 }
 
 fn drawing_action_control(

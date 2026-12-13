@@ -142,7 +142,7 @@ impl WorkspaceSurface {
             }
         };
         let restore = match self.recording_replay.replay.take() {
-            Some(previous) => previous.restore.clone(),
+            Some(previous) => previous.restore,
             None => self
                 .product
                 .clone()
@@ -159,7 +159,7 @@ impl WorkspaceSurface {
         });
         self.select_installed_instrument(&instrument, cx);
         // The replay belongs to this pane; the tab's symbol sync never relays it.
-        self.pending_linked_instrument = None;
+        self.sync_outbox.instrument = None;
         self.start_recording_replay_refresh(cx);
         cx.notify();
     }
@@ -575,7 +575,7 @@ fn seek_bar(
 ) -> impl IntoElement {
     // The press handler needs the bar's window bounds, which only layout knows.
     let bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
-    let record = bounds.clone();
+    let record = Rc::clone(&bounds);
     let seek = surface.clone();
     let span = ReplaySpan::of(status);
     let filled = SEEK_BAR_WIDTH * f32::from(span.progress_permille()) / f32::from(PERMILLE);

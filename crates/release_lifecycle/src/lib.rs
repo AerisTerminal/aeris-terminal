@@ -49,7 +49,7 @@ pub use protocol::{
 };
 pub use readiness::{
     PRODUCTION_VAULT_NAMESPACE, READINESS_REPORT_SCHEMA_VERSION, ReadinessRejection,
-    ReadinessReport, ServiceReadiness, ServiceStarted, VALIDATION_VAULT_NAMESPACE,
+    ReadinessReport, ReadinessRoot, ServiceReadiness, ServiceStarted, VALIDATION_VAULT_NAMESPACE,
 };
 pub use release_config::{ReleaseConfig, release_config};
 pub use release_delivery::{

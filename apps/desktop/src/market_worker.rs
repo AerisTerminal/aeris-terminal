@@ -1458,11 +1458,20 @@ mod tests {
         reason: ProviderCatalogRejectionReason,
         selection: bool,
     ) -> PaneProjectionEvent {
+        provider_catalog_rejection("rithmic", command_generation, reason, selection)
+    }
+
+    fn provider_catalog_rejection(
+        provider: &str,
+        command_generation: u64,
+        reason: ProviderCatalogRejectionReason,
+        selection: bool,
+    ) -> PaneProjectionEvent {
         PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection::event(
             FixtureMarketEvents::default().catalog(MarketRuntimeEvent::ProviderCatalogRejected {
                 rejection: ProviderCatalogRejected {
                     consumer_id: 1,
-                    provider: "rithmic".to_string(),
+                    provider: provider.to_string(),
                     provider_generation: Some(1),
                     command_generation,
                     reason,
@@ -1476,26 +1485,16 @@ mod tests {
     fn fenced_runtime_entries_share_fifo_with_metadata_and_control_reserve() {
         use aeris_market_runtime::fence::{ConsumerTag, EpochSequence, Fenced};
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let mut worker = FixtureMarketWorker::try_new().expect("fixture worker validates");
+        let mut worker = FixtureMarketWorker::default();
         sender
             .send(snapshot_message(&mut worker, 2))
             .expect("publication fills the ordinary slot");
         sender
-            .send(PaneProjectionEvent::RuntimeProjection(
-                crate::market_worker::RuntimeProjection::event(
-                    FixtureMarketEvents::default().catalog(
-                        MarketRuntimeEvent::ProviderCatalogRejected {
-                            rejection: ProviderCatalogRejected {
-                                consumer_id: 1,
-                                provider: "fixture".into(),
-                                provider_generation: Some(1),
-                                command_generation: 3,
-                                reason: ProviderCatalogRejectionReason::SubscriptionRejected,
-                            },
-                            selection: false,
-                        },
-                    ),
-                ),
+            .send(provider_catalog_rejection(
+                "fixture",
+                3,
+                ProviderCatalogRejectionReason::SubscriptionRejected,
+                false,
             ))
             .expect("metadata-free coordinator control uses the same reserve");
         let mut epochs = EpochSequence::<ConsumerTag>::default();
@@ -1713,8 +1712,7 @@ mod tests {
                 1,
                 generation,
                 operation,
-                bar,
-                true,
+                crate::test_support::FixtureBar::Forming(bar),
             ),
             received_unix_nanos: Some(0),
             recovery_request_id: None,
@@ -1747,7 +1745,7 @@ mod tests {
 
     #[test]
     fn recovery_projection_uses_snapshot_evidence_without_retaining_a_second_bar_set() {
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         let bootstrap = fixture.publish_snapshot(3).expect("fixture snapshot");
         let evidence = MarketPublicationGeneration::from_snapshot(&bootstrap.snapshot);
         assert_eq!(bootstrap.generation, evidence);
@@ -1951,7 +1949,7 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = mpsc::sync_channel(1);
         let mut worker =
             MarketDataWorker::from_channels(command_tx, message_rx, shutdown_rx, None, None);
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         message_tx
             .send(snapshot_message(&mut fixture, 2))
             .expect("foreground publication queues");
@@ -1995,7 +1993,7 @@ mod tests {
     #[test]
     fn idempotent_foreground_assignment_preserves_initial_covering_snapshot() {
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         sender
             .send(snapshot_message(&mut fixture, 2))
             .expect("initial snapshot queues");
@@ -2062,7 +2060,7 @@ mod tests {
         const OUTBOX_EVENTS: u64 = 10_000;
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(256).expect("capacity is nonzero"));
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         let snapshot = snapshot_message(&mut fixture, 2);
         let mut outbox = (1..=OUTBOX_EVENTS).collect::<VecDeque<_>>();
         let mut next_applied = 1;
@@ -2084,7 +2082,7 @@ mod tests {
                             &fixture_series(),
                             1,
                             generation,
-                            publication.snapshot.bars.clone(),
+                            Arc::clone(&publication.snapshot.bars),
                         ),
                         received_unix_nanos: Some(0),
                         recovery_request_id: None,
@@ -2114,38 +2112,61 @@ mod tests {
         assert!(overflow_count > 0, "bounded queue must report backpressure");
     }
 
+    fn tape_message(operation: MarketTradeTapeOperation) -> PaneProjectionEvent {
+        PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection::event(
+            FixtureMarketEvents::default().trade_tape(MarketTradeTapeUpdate {
+                consumer_id: MarketConsumerId(NonZeroU64::MIN),
+                generation: MarketGenerationId(NonZeroU64::MIN),
+                provider_id: "fixture".into(),
+                instrument_id: "fixture:BTC".into(),
+                entitlement_id: "fixture".into(),
+                provider_generation: 1,
+                revision: 1,
+                source_watermark: 1,
+                rewrite_generation: 0,
+                price_scale: 2,
+                quantity_scale: 3,
+                sweeps: Arc::from([]),
+                operation,
+            }),
+        ))
+    }
+
+    fn assert_tape_controls(messages: &[PaneProjectionEvent]) {
+        assert!(matches!(
+            messages,
+            [
+                PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
+                    event: aeris_market_runtime::fence::Fenced {
+                        value: MarketRuntimeEvent::SeriesState(_),
+                        ..
+                    },
+                    ..
+                }),
+                PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
+                    event: aeris_market_runtime::fence::Fenced {
+                        value: MarketRuntimeEvent::ProviderCatalogRejected { .. },
+                        ..
+                    },
+                    ..
+                })
+            ]
+        ));
+    }
+
     #[test]
     fn fenced_runtime_events_share_publication_capacity_without_suppressing_controls() {
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let tape = |operation| {
-            PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection::event(
-                FixtureMarketEvents::default().trade_tape(MarketTradeTapeUpdate {
-                    consumer_id: MarketConsumerId(NonZeroU64::MIN),
-                    generation: MarketGenerationId(NonZeroU64::MIN),
-                    provider_id: "fixture".into(),
-                    instrument_id: "fixture:BTC".into(),
-                    entitlement_id: "fixture".into(),
-                    provider_generation: 1,
-                    revision: 1,
-                    source_watermark: 1,
-                    rewrite_generation: 0,
-                    price_scale: 2,
-                    quantity_scale: 3,
-                    sweeps: Arc::from([]),
-                    operation,
-                }),
-            ))
-        };
         assert!(
             sender
-                .send(tape(MarketTradeTapeOperation::Reset {
+                .send(tape_message(MarketTradeTapeOperation::Reset {
                     trades: Arc::from([]),
                 }))
                 .is_ok()
         );
         // An append continues the queued reset rather than replacing it, so it needs capacity.
         assert_eq!(
-            sender.send(tape(MarketTradeTapeOperation::Append {
+            sender.send(tape_message(MarketTradeTapeOperation::Append {
                 from_ordinal: 1,
                 trades: Arc::from([]),
             })),
@@ -2178,27 +2199,9 @@ mod tests {
             )]
         ));
         let (remaining, _) = receiver.drain();
-        assert!(matches!(
-            remaining.as_slice(),
-            [
-                PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
-                    event: aeris_market_runtime::fence::Fenced {
-                        value: MarketRuntimeEvent::SeriesState(_),
-                        ..
-                    },
-                    ..
-                }),
-                PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
-                    event: aeris_market_runtime::fence::Fenced {
-                        value: MarketRuntimeEvent::ProviderCatalogRejected { .. },
-                        ..
-                    },
-                    ..
-                })
-            ]
-        ));
+        assert_tape_controls(&remaining);
         let append = || {
-            tape(MarketTradeTapeOperation::Append {
+            tape_message(MarketTradeTapeOperation::Append {
                 from_ordinal: 1,
                 trades: Arc::from([]),
             })
@@ -2306,10 +2309,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn local_command_outcomes_keep_request_fences_and_fifo() {
-        let (sender, receiver) = market_projection_channel(NonZeroUsize::new(2).expect("capacity"));
-        let study_id = StudyInstanceId::try_from_u64(3).expect("study identity");
+    fn command_outcomes(study_id: StudyInstanceId) -> [LocalCommandOutcome; 8] {
         let alert = LocalCommandOutcome::PriceAlertSync {
             sequence: 5,
             succeeded: false,
@@ -2344,7 +2344,7 @@ mod tests {
             sequence: 19,
             succeeded: false,
         };
-        for outcome in [
+        [
             alert,
             registration,
             reinitialization,
@@ -2353,7 +2353,14 @@ mod tests {
             selected,
             catalog,
             engine,
-        ] {
+        ]
+    }
+
+    #[test]
+    fn local_command_outcomes_keep_request_fences_and_fifo() {
+        let (sender, receiver) = market_projection_channel(NonZeroUsize::new(2).expect("capacity"));
+        let study_id = StudyInstanceId::try_from_u64(3).expect("study identity");
+        for outcome in command_outcomes(study_id) {
             sender
                 .send(PaneProjectionEvent::LocalCommandOutcome(outcome))
                 .expect("local outcome enters bounded control reserve");
@@ -2523,7 +2530,7 @@ mod tests {
         receiver.set_wake(Arc::new(move || {
             wake_counter.fetch_add(1, Ordering::AcqRel);
         }));
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         let bootstrap = fixture.publish_snapshot(2).expect("snapshot publishes");
         let source = bootstrap
             .snapshot
@@ -2572,7 +2579,7 @@ mod tests {
     fn queued_append_is_delivered_before_its_same_candle_revision() {
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(8).expect("capacity is nonzero"));
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         let bootstrap = fixture.publish_snapshot(2).expect("snapshot publishes");
         let source = bootstrap
             .snapshot
@@ -2618,7 +2625,7 @@ mod tests {
     fn live_tails_for_distinct_bars_are_all_delivered() {
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(8).expect("capacity is nonzero"));
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         let bootstrap = fixture.publish_snapshot(2).expect("snapshot publishes");
         let source = bootstrap
             .snapshot
@@ -2652,11 +2659,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn full_market_mailbox_returns_backpressure_without_mutating_queued_bars() {
-        let capacity = NonZeroUsize::new(4).expect("capacity is nonzero");
-        let (sender, receiver) = market_projection_channel(capacity);
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+    fn covering_snapshot_with_tail() -> (PaneProjectionEvent, aeris_market_data::MarketBar) {
+        let mut fixture = FixtureMarketWorker::default();
         let bootstrap = fixture.publish_snapshot(2).expect("snapshot publishes");
         let source = bootstrap
             .snapshot
@@ -2664,30 +2668,35 @@ mod tests {
             .last()
             .cloned()
             .expect("tail exists");
-        let first_sequence = source.value().source_sequence;
-        sender
-            .send(PaneProjectionEvent::RuntimeProjection(
-                crate::market_worker::RuntimeProjection {
-                    event: FixtureMarketEvents::default().snapshot(
-                        &fixture_series(),
-                        1,
-                        bootstrap.generation.publication_generation(),
-                        bootstrap
-                            .snapshot
-                            .bars()
-                            .iter()
-                            .map(|item| *item.value())
-                            .collect::<Vec<_>>(),
-                    ),
-                    received_unix_nanos: Some(0),
-                    recovery_request_id: None,
-                    selection_generation: None,
-                },
-            ))
-            .expect("covering snapshot sends");
+        let event = FixtureMarketEvents::default().snapshot(
+            &fixture_series(),
+            1,
+            bootstrap.generation.publication_generation(),
+            bootstrap
+                .snapshot
+                .bars()
+                .iter()
+                .map(|item| *item.value())
+                .collect::<Vec<_>>(),
+        );
+        (
+            PaneProjectionEvent::RuntimeProjection(super::RuntimeProjection::series(
+                event, 0, None,
+            )),
+            *source.value(),
+        )
+    }
+
+    #[test]
+    fn full_market_mailbox_returns_backpressure_without_mutating_queued_bars() {
+        let capacity = NonZeroUsize::new(4).expect("capacity is nonzero");
+        let (sender, receiver) = market_projection_channel(capacity);
+        let (snapshot, source) = covering_snapshot_with_tail();
+        let first_sequence = source.source_sequence;
+        sender.send(snapshot).expect("covering snapshot sends");
 
         for offset in 1_u64..=4 {
-            let mut bar = *source.value();
+            let mut bar = source;
             bar.source_sequence = first_sequence.saturating_add(offset);
             bar.exchange_timestamp_seconds = bar
                 .exchange_timestamp_seconds
@@ -2784,7 +2793,7 @@ mod tests {
     fn app_scoped_failures_keep_fifo_order_with_market_publications() {
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(2).expect("capacity is nonzero"));
-        let mut worker = FixtureMarketWorker::try_new().expect("fixture worker validates");
+        let mut worker = FixtureMarketWorker::default();
         let snapshot = snapshot_message(&mut worker, 2);
         let PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
             event,
@@ -2844,7 +2853,7 @@ mod tests {
     #[test]
     fn terminal_control_preserves_a_queued_covering_snapshot() {
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let mut worker = FixtureMarketWorker::try_new().expect("fixture worker validates");
+        let mut worker = FixtureMarketWorker::default();
         assert!(sender.send(snapshot_message(&mut worker, 2)).is_ok());
         assert!(
             sender
@@ -2893,7 +2902,7 @@ mod tests {
                 ))
                 .is_ok()
         );
-        let mut worker = FixtureMarketWorker::try_new().expect("fixture worker validates");
+        let mut worker = FixtureMarketWorker::default();
         let snapshot = snapshot_message(&mut worker, 2);
         assert_eq!(
             sender.send(snapshot),
@@ -2914,7 +2923,7 @@ mod tests {
     #[test]
     fn queued_covering_snapshot_is_unchanged_when_next_update_is_backpressured() {
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let mut worker = FixtureMarketWorker::try_new().expect("fixture worker validates");
+        let mut worker = FixtureMarketWorker::default();
         let snapshot = snapshot_message(&mut worker, 2);
         let PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
             event,
@@ -2949,7 +2958,7 @@ mod tests {
     #[test]
     fn control_messages_remain_fifo_while_market_publication_is_backpressured() {
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let mut worker = FixtureMarketWorker::try_new().expect("fixture worker validates");
+        let mut worker = FixtureMarketWorker::default();
         sender
             .send(PaneProjectionEvent::LocalCommandOutcome(
                 super::LocalCommandOutcome::EngineSelection {
@@ -3049,37 +3058,33 @@ mod tests {
         ));
     }
 
+    fn recovery_snapshot(
+        fixture: &mut FixtureMarketWorker,
+        request_id: u64,
+    ) -> PaneProjectionEvent {
+        let PaneProjectionEvent::RuntimeProjection(mut projection) = snapshot_message(fixture, 2)
+        else {
+            unreachable!("fixture publishes a snapshot");
+        };
+        assert!(projection.received_unix_nanos.is_some());
+        projection.recovery_request_id = Some(request_id);
+        PaneProjectionEvent::RuntimeProjection(projection)
+    }
+
     #[test]
     fn successful_recovery_and_newer_stream_update_preserve_fifo_order() {
         let (covered_sender, covered_receiver) =
             market_projection_channel(NonZeroUsize::new(2).expect("capacity is nonzero"));
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture worker validates");
+        let mut fixture = FixtureMarketWorker::default();
         let bootstrap = fixture.publish_snapshot(2).expect("snapshot publishes");
         let mut bar = *bootstrap.snapshot.bars().last().expect("last bar").value();
         let next_publication_generation = bootstrap.generation.publication_generation() + 2;
         bar.source_sequence += 1;
         bar.exchange_timestamp_seconds += 60;
         bar.exchange_timestamp_unix_nanos = bar.exchange_timestamp_seconds * 1_000_000_000;
-        let PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
-            event,
-            received_unix_nanos: Some(received_unix_nanos),
-            ..
-        }) = snapshot_message(&mut fixture, 2)
-        else {
-            unreachable!("fixture publishes a snapshot");
-        };
-        assert!(
-            covered_sender
-                .send(PaneProjectionEvent::RuntimeProjection(
-                    crate::market_worker::RuntimeProjection {
-                        event,
-                        received_unix_nanos: Some(received_unix_nanos),
-                        recovery_request_id: Some(8),
-                        selection_generation: None
-                    }
-                ))
-                .is_ok()
-        );
+        covered_sender
+            .send(recovery_snapshot(&mut fixture, 8))
+            .expect("recovery enters queue");
         assert!(
             covered_sender
                 .send(update_message(
@@ -3105,27 +3110,10 @@ mod tests {
         ));
 
         let (stale_sender, stale_receiver) = market_projection_channel(NonZeroUsize::MIN);
-        let mut stale_fixture = FixtureMarketWorker::try_new().expect("fixture worker validates");
-        let PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
-            event,
-            received_unix_nanos: Some(received_unix_nanos),
-            ..
-        }) = snapshot_message(&mut stale_fixture, 2)
-        else {
-            unreachable!("fixture publishes a snapshot");
-        };
-        assert!(
-            stale_sender
-                .send(PaneProjectionEvent::RuntimeProjection(
-                    crate::market_worker::RuntimeProjection {
-                        event,
-                        received_unix_nanos: Some(received_unix_nanos),
-                        recovery_request_id: Some(9),
-                        selection_generation: None
-                    }
-                ))
-                .is_ok()
-        );
+        let mut stale_fixture = FixtureMarketWorker::default();
+        stale_sender
+            .send(recovery_snapshot(&mut stale_fixture, 9))
+            .expect("recovery enters queue");
         assert!(
             stale_sender
                 .send(status_message(
@@ -3253,7 +3241,7 @@ mod tests {
     fn mailbox_does_not_filter_publication_generations() {
         let (sender, receiver) =
             market_projection_channel(NonZeroUsize::new(2).expect("capacity is nonzero"));
-        let mut fixture = FixtureMarketWorker::try_new().expect("fixture validates");
+        let mut fixture = FixtureMarketWorker::default();
         let snapshot = snapshot_message(&mut fixture, 2);
         let PaneProjectionEvent::RuntimeProjection(crate::market_worker::RuntimeProjection {
             event,
@@ -3271,7 +3259,7 @@ mod tests {
                     &fixture_series(),
                     1,
                     generation,
-                    publication.snapshot.bars.clone(),
+                    Arc::clone(&publication.snapshot.bars),
                 ),
                 received_unix_nanos: Some(0),
                 recovery_request_id: None,

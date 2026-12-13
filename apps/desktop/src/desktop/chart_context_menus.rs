@@ -143,6 +143,28 @@ pub(super) fn clamp_chart_flyout_origin(
     )
 }
 
+fn chart_menu_scrim(
+    id: &'static str,
+    terminal: &Entity<TerminalApp>,
+    close: fn(&mut TerminalApp, &mut Context<TerminalApp>),
+) -> Stateful<Div> {
+    let dismiss = terminal.clone();
+    let dismiss_right = terminal.clone();
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_click(move |_, _, cx| {
+            dismiss.update(cx, close);
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+            dismiss_right.update(cx, close);
+            cx.stop_propagation();
+        })
+}
+
 pub(super) fn chart_context_menu_layer(
     terminal: &Entity<TerminalApp>,
     menu: &ChartContextMenu,
@@ -160,32 +182,15 @@ pub(super) fn chart_context_menu_layer(
         ),
     );
     let animation_origin = PopupAnimationOrigin::from_trigger(menu.position, popup_bounds);
-    let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
-    let mut layer = div()
-        .id("chart_context_menu_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, _, cx| {
-            dismiss.update(cx, |terminal, terminal_cx| {
-                terminal.close_chart_context_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            dismiss_right.update(cx, |terminal, terminal_cx| {
-                terminal.close_chart_context_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .child(
-            chart_context_menu_panel(terminal, menu, state, origin, scale, theme)
-                .animate_from(animation_origin),
-        );
+    let mut layer = chart_menu_scrim(
+        "chart_context_menu_scrim",
+        terminal,
+        TerminalApp::close_chart_context_menu,
+    )
+    .child(
+        chart_context_menu_panel(terminal, menu, state, origin, scale, theme)
+            .animate_from(animation_origin),
+    );
     if menu.capture_flyout_open {
         let flyout_origin = clamp_chart_capture_flyout_origin(origin, viewport);
         let flyout_bounds = Bounds::new(
@@ -247,7 +252,30 @@ pub(super) fn chart_context_menu_panel(
     panel
 }
 
+fn split_menu_item(direction: ChartSplitDirection, enabled: bool) -> ChartContextMenuItem {
+    let (id, icon, label) = match direction {
+        ChartSplitDirection::Horizontal => (
+            "chart_context_split_horizontal",
+            HugeIcon::SplitSideBySide,
+            tr!(chart_menu::SPLIT_SIDE_BY_SIDE),
+        ),
+        ChartSplitDirection::Vertical => (
+            "chart_context_split_vertical",
+            HugeIcon::SplitStacked,
+            tr!(chart_menu::SPLIT_TOP_AND_BOTTOM),
+        ),
+    };
+    ChartContextMenuItem {
+        id,
+        icon,
+        label,
+        enabled,
+        action: ChartContextAction::Split(direction),
+    }
+}
+
 pub(super) fn chart_context_menu_items(state: ChartContextMenuState) -> [ChartContextMenuItem; 10] {
+    let split = state.enabled(ChartContextMenuState::SPLIT);
     [
         ChartContextMenuItem {
             id: "chart_context_reset_view",
@@ -291,20 +319,8 @@ pub(super) fn chart_context_menu_items(state: ChartContextMenuState) -> [ChartCo
             enabled: state.enabled(ChartContextMenuState::INDICATORS),
             action: ChartContextAction::ClearIndicators,
         },
-        ChartContextMenuItem {
-            id: "chart_context_split_horizontal",
-            icon: HugeIcon::SplitSideBySide,
-            label: tr!(chart_menu::SPLIT_SIDE_BY_SIDE),
-            enabled: state.enabled(ChartContextMenuState::SPLIT),
-            action: ChartContextAction::Split(ChartSplitDirection::Horizontal),
-        },
-        ChartContextMenuItem {
-            id: "chart_context_split_vertical",
-            icon: HugeIcon::SplitStacked,
-            label: tr!(chart_menu::SPLIT_TOP_AND_BOTTOM),
-            enabled: state.enabled(ChartContextMenuState::SPLIT),
-            action: ChartContextAction::Split(ChartSplitDirection::Vertical),
-        },
+        split_menu_item(ChartSplitDirection::Horizontal, split),
+        split_menu_item(ChartSplitDirection::Vertical, split),
         ChartContextMenuItem {
             id: "chart_context_close_pane",
             icon: HugeIcon::CloseBold,
@@ -342,6 +358,28 @@ pub(super) fn chart_capture_menu_items(state: ChartContextMenuState) -> [ChartCo
     ]
 }
 
+fn copy_success_icon(
+    generation: u64,
+    icon_size: Pixels,
+    theme: &AerisTheme,
+) -> impl IntoElement + use<> {
+    div()
+        .size(icon_size)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            header_icon(HugeIcon::CopySuccess)
+                .with_size(icon_size)
+                .color(gpui_color(theme.colors.accent)),
+        )
+        .with_animation(
+            ("chart_copy_success", generation),
+            Animation::new(CHART_COPY_SUCCESS_ANIMATION_DURATION).with_easing(ease_out_quint()),
+            |icon, delta| icon.opacity(delta).mt(px((1.0 - delta) * 2.0)),
+        )
+}
+
 pub(super) fn chart_context_menu_item(
     terminal: &Entity<TerminalApp>,
     item: ChartContextMenuItem,
@@ -356,46 +394,15 @@ pub(super) fn chart_context_menu_item(
         .copy_feedback
         .filter(|feedback| feedback.action == item.action)
         .map(|feedback| feedback.generation);
-    let icon_color = gpui_color(if copy_feedback_generation.is_some() {
-        theme.colors.accent
-    } else {
-        MenuRow::leading_icon_color(theme, destructive, item.enabled)
-    });
-    let ChartContextMenuItem {
-        id,
-        icon,
-        label,
-        enabled,
-        action,
-    } = item;
-    let row_label = if copy_feedback_generation.is_some() {
-        tr!(chart_menu::COPIED)
-    } else {
-        label
-    };
+    let action = item.action;
+    let enabled = item.enabled;
+    let row_label = copy_feedback_generation.map_or(item.label, |_| tr!(chart_menu::COPIED));
     let opens_capture_menu = action == ChartContextAction::CaptureMenu;
-    let row = MenuRow::dense(id, row_label, theme).scale(scale);
+    let row = MenuRow::dense(item.id, row_label, theme).scale(scale);
     let row = if let Some(generation) = copy_feedback_generation {
-        row.leading(
-            div()
-                .size(icon_size)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    header_icon(HugeIcon::CopySuccess)
-                        .with_size(icon_size)
-                        .color(icon_color),
-                )
-                .with_animation(
-                    ("chart_copy_success", generation),
-                    Animation::new(CHART_COPY_SUCCESS_ANIMATION_DURATION)
-                        .with_easing(ease_out_quint()),
-                    |icon, delta| icon.opacity(delta).mt(px((1.0 - delta) * 2.0)),
-                ),
-        )
+        row.leading(copy_success_icon(generation, icon_size, theme))
     } else {
-        row.leading_icon(header_icon(icon).with_size(icon_size))
+        row.leading_icon(header_icon(item.icon).with_size(icon_size))
     };
     let mut row = row
         .disabled(!enabled)
@@ -407,6 +414,7 @@ pub(super) fn chart_context_menu_item(
         row = row.trailing(copy_price_chip(price, enabled, scale, theme));
     }
     if opens_capture_menu {
+        let icon_color = gpui_color(MenuRow::leading_icon_color(theme, destructive, enabled));
         row = row.trailing(
             header_icon(HugeIcon::ArrowRight)
                 .with_size(icon_size)
@@ -485,32 +493,15 @@ pub(super) fn price_axis_menu_layer(
         ),
     );
     let root_animation_origin = PopupAnimationOrigin::from_trigger(menu.position, root_bounds);
-    let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
-    let mut layer = div()
-        .id("price_axis_menu_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, _, cx| {
-            dismiss.update(cx, |terminal, terminal_cx| {
-                terminal.close_chart_context_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            dismiss_right.update(cx, |terminal, terminal_cx| {
-                terminal.close_chart_context_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .child(
-            price_axis_menu_panel(terminal, menu, state, origin, scale, theme)
-                .animate_from(root_animation_origin),
-        );
+    let mut layer = chart_menu_scrim(
+        "price_axis_menu_scrim",
+        terminal,
+        TerminalApp::close_chart_context_menu,
+    )
+    .child(
+        price_axis_menu_panel(terminal, menu, state, origin, scale, theme)
+            .animate_from(root_animation_origin),
+    );
     if menu.flyout != PriceAxisMenuFlyout::None {
         let flyout_origin = clamp_price_axis_flyout_origin(origin, viewport, menu.flyout);
         let (rows, row) = menu.flyout.geometry();
@@ -531,7 +522,7 @@ pub(super) fn price_axis_menu_layer(
         let flyout_animation_origin =
             PopupAnimationOrigin::from_trigger(point(parent_x, parent_y), flyout_bounds);
         layer = layer.child(
-            price_axis_flyout_panel(terminal, menu, state, flyout_origin, viewport, scale, theme)
+            price_axis_flyout_panel(terminal, menu, state, flyout_origin, viewport, theme)
                 .animate_from(flyout_animation_origin),
         );
     }
@@ -561,9 +552,9 @@ pub(super) fn price_axis_flyout_panel(
     state: PriceAxisMenuState,
     origin: gpui::Point<Pixels>,
     viewport: gpui::Size<Pixels>,
-    scale: MenuScale,
     theme: &AerisTheme,
 ) -> MenuPanel {
+    let scale = MenuScale::BASE;
     // Keyed by flyout so switching flyouts replays the entry motion.
     let mut panel = MenuPanel::new(
         ("price_axis_flyout", menu.flyout as usize),
@@ -637,28 +628,21 @@ pub(super) fn price_axis_flyout_rows(
                 PriceAxisMenuAction::ToggleIndicatorPriceLines,
             ),
         ],
-        PriceAxisMenuFlyout::ScaleMode => vec![
+        PriceAxisMenuFlyout::ScaleMode => [
+            (0, tr!(chart_menu::SCALE_NORMAL)),
+            (1, tr!(chart_menu::SCALE_LOGARITHMIC)),
+            (2, tr!(chart_menu::SCALE_PERCENTAGE)),
+            (3, tr!(chart_menu::SCALE_INDEXED)),
+        ]
+        .into_iter()
+        .map(|(mode, label)| {
             PriceAxisMenuRow::toggle(
-                tr!(chart_menu::SCALE_NORMAL),
-                state.mode == 0,
-                PriceAxisMenuAction::SetMode(0),
-            ),
-            PriceAxisMenuRow::toggle(
-                tr!(chart_menu::SCALE_LOGARITHMIC),
-                state.mode == 1,
-                PriceAxisMenuAction::SetMode(1),
-            ),
-            PriceAxisMenuRow::toggle(
-                tr!(chart_menu::SCALE_PERCENTAGE),
-                state.mode == 2,
-                PriceAxisMenuAction::SetMode(2),
-            ),
-            PriceAxisMenuRow::toggle(
-                tr!(chart_menu::SCALE_INDEXED),
-                state.mode == 3,
-                PriceAxisMenuAction::SetMode(3),
-            ),
-        ],
+                label,
+                state.mode == mode,
+                PriceAxisMenuAction::SetMode(mode),
+            )
+        })
+        .collect(),
         PriceAxisMenuFlyout::YAxis => vec![
             PriceAxisMenuRow::toggle(
                 tr!(chart_menu::AXIS_RIGHT),
@@ -912,8 +896,6 @@ pub(super) fn chart_settings_menu_layer(
     );
     let bounds = Bounds::new(origin, panel_size);
     let animation_origin = PopupAnimationOrigin::from_trigger(menu.position, bounds);
-    let dismiss = terminal.clone();
-    let dismiss_right = terminal.clone();
     let move_terminal = terminal.clone();
     let ui = SettingsUi {
         terminal,
@@ -928,37 +910,22 @@ pub(super) fn chart_settings_menu_layer(
         ChartSettingsSection::Legend => chart_legend_settings(ui, view.snapshot),
         ChartSettingsSection::Trading => chart_trading_settings(ui, view.snapshot),
     };
-    div()
-        .id("chart_settings_menu_scrim")
-        .absolute()
-        .top_0()
-        .left_0()
-        .right_0()
-        .bottom_0()
-        .occlude()
-        .on_click(move |_, _, cx| {
-            dismiss.update(cx, |terminal, terminal_cx| {
-                terminal.close_chart_settings_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            dismiss_right.update(cx, |terminal, terminal_cx| {
-                terminal.close_chart_settings_menu(terminal_cx);
-            });
-            cx.stop_propagation();
-        })
-        .on_drag_move::<ChartSettingsMoveDrag>(move |event, _, cx| {
-            move_terminal.update(cx, |terminal, terminal_cx| {
-                terminal.move_chart_settings(event.event.position, terminal_cx);
-            });
-        })
-        .child(animate_popup_from_origin(
-            chart_settings_panel(terminal, menu, bounds, scale, content, view, theme),
-            "chart_settings_menu_enter",
-            animation_origin,
-        ))
-        .into_any_element()
+    chart_menu_scrim(
+        "chart_settings_menu_scrim",
+        terminal,
+        TerminalApp::close_chart_settings_menu,
+    )
+    .on_drag_move::<ChartSettingsMoveDrag>(move |event, _, cx| {
+        move_terminal.update(cx, |terminal, terminal_cx| {
+            terminal.move_chart_settings(event.event.position, terminal_cx);
+        });
+    })
+    .child(animate_popup_from_origin(
+        chart_settings_panel(ui, bounds, scale, content, view),
+        "chart_settings_menu_enter",
+        animation_origin,
+    ))
+    .into_any_element()
 }
 
 #[derive(Clone, Copy)]
@@ -981,14 +948,18 @@ pub(super) struct ChartSettingsTemplateView<'a> {
 }
 
 fn chart_settings_panel(
-    terminal: &Entity<TerminalApp>,
-    menu: &ChartContextMenu,
+    ui: SettingsUi<'_>,
     bounds: Bounds<Pixels>,
     scale: MenuScale,
     content: AnyElement,
     view: ChartSettingsView<'_>,
-    theme: &AerisTheme,
 ) -> Stateful<Div> {
+    let SettingsUi {
+        theme,
+        terminal,
+        menu,
+        ..
+    } = ui;
     let colors = theme.colors;
     let dismiss_overlays = terminal.clone();
     let radius = px(f32::from(RadiusToken::Xl.logical_pixels()));
@@ -1338,6 +1309,35 @@ fn chart_settings_template_control(
         )
 }
 
+fn saved_templates_row(
+    terminal: &Entity<TerminalApp>,
+    state: ChartSettingsTemplateView<'_>,
+    theme: &AerisTheme,
+) -> MenuRow {
+    let flyout_open = state.overlay == ChartSettingsTemplateOverlay::TemplatesFlyout;
+    let hover = terminal.clone();
+    let open_flyout = terminal.clone();
+    MenuRow::compact("chart_template_saved", tr!(chart_menu::TEMPLATES), theme)
+        .highlighted(flyout_open)
+        .trailing(
+            header_icon(HugeIcon::ArrowRight)
+                .with_size(px(16.0))
+                .color(gpui_color(theme.colors.text_secondary)),
+        )
+        .on_hover(move |hovered, _, cx| {
+            if *hovered {
+                hover.update(cx, |terminal, terminal_cx| {
+                    terminal.set_chart_settings_templates_flyout(true, terminal_cx);
+                });
+            }
+        })
+        .on_click(move |_, _, cx| {
+            open_flyout.update(cx, |terminal, terminal_cx| {
+                terminal.set_chart_settings_templates_flyout(true, terminal_cx);
+            });
+        })
+}
+
 fn chart_settings_template_menu(
     terminal: &Entity<TerminalApp>,
     menu: &ChartContextMenu,
@@ -1395,28 +1395,6 @@ fn chart_settings_template_menu(
             }
         })
     });
-    let flyout_open = state.overlay == ChartSettingsTemplateOverlay::TemplatesFlyout;
-    let hover = terminal.clone();
-    let open_flyout = terminal.clone();
-    let templates_row = MenuRow::compact("chart_template_saved", tr!(chart_menu::TEMPLATES), theme)
-        .highlighted(flyout_open)
-        .trailing(
-            header_icon(HugeIcon::ArrowRight)
-                .with_size(px(16.0))
-                .color(gpui_color(theme.colors.text_secondary)),
-        )
-        .on_hover(move |hovered, _, cx| {
-            if *hovered {
-                hover.update(cx, |terminal, terminal_cx| {
-                    terminal.set_chart_settings_templates_flyout(true, terminal_cx);
-                });
-            }
-        })
-        .on_click(move |_, _, cx| {
-            open_flyout.update(cx, |terminal, terminal_cx| {
-                terminal.set_chart_settings_templates_flyout(true, terminal_cx);
-            });
-        });
     MenuPanel::new(
         "chart_settings_template_menu",
         MenuPlacement::Anchored {
@@ -1429,7 +1407,7 @@ fn chart_settings_template_menu(
     .animate_from(PopupAnimationOrigin::BOTTOM_LEFT)
     .children(actions)
     .separator()
-    .child(templates_row)
+    .child(saved_templates_row(terminal, state, theme))
 }
 
 /// Width of the template menu and of its saved-templates flyout.
@@ -1624,7 +1602,15 @@ struct ColorCell<'a> {
 }
 
 /// A single-choice setting: the options, which is selected, and the action each applies.
-type Choices<'a> = &'a [(&'static str, bool, ChartSettingsAction)];
+type SettingChoice = (&'static str, bool, ChartSettingsAction);
+type Choices<'a> = &'a [SettingChoice];
+
+fn setting_choice<T: PartialEq>(
+    current: T,
+    action: fn(T) -> ChartSettingsAction,
+) -> impl Fn(&'static str, T) -> SettingChoice {
+    move |label, value| (label, current == value, action(value))
+}
 
 /// Identity and text of a single-choice row. `id` keeps rows that share a label (two "Style"
 /// rows on one page) distinct.
@@ -1783,58 +1769,53 @@ fn effective_candle_colors(
     }
 }
 
+fn footprint_display_row(ui: SettingsUi<'_>, current: FootprintDisplayMode) -> AnyElement {
+    let mode = setting_choice(current, ChartSettingsAction::FootprintMode);
+    settings_select_row(
+        ui,
+        ChoiceRow::new("footprint_display", tr!(chart_menu::DISPLAY)),
+        &[
+            mode(
+                tr!(chart_menu::FOOTPRINT_VOLUME_PROFILE),
+                FootprintDisplayMode::VolumeProfile,
+            ),
+            mode(
+                tr!(chart_menu::FOOTPRINT_BID_ASK_PROFILE),
+                FootprintDisplayMode::BidAskProfile,
+            ),
+            mode(
+                tr!(chart_menu::FOOTPRINT_DELTA_PROFILE),
+                FootprintDisplayMode::DeltaProfile,
+            ),
+            mode(
+                tr!(chart_menu::FOOTPRINT_DELTA_VOLUME),
+                FootprintDisplayMode::DeltaVolumeSplit,
+            ),
+            mode(
+                tr!(chart_menu::FOOTPRINT_BID_ASK_BOX),
+                FootprintDisplayMode::BidAskBox,
+            ),
+            mode(
+                tr!(chart_menu::FOOTPRINT_VOLUME_BOX),
+                FootprintDisplayMode::VolumeBox,
+            ),
+        ],
+    )
+}
+
 fn footprint_group(
     ui: SettingsUi<'_>,
     title: &'static str,
     settings: OrderFlowSettings,
 ) -> AnyElement {
-    let mode = |label, mode| {
-        (
-            label,
-            settings.display_mode == mode,
-            ChartSettingsAction::FootprintMode(mode),
-        )
-    };
-    let rows = |label, ticks| {
-        (
-            label,
-            settings.ticks_per_row == ticks,
-            ChartSettingsAction::FootprintTicksPerRow(ticks),
-        )
-    };
+    let rows = setting_choice(
+        settings.ticks_per_row,
+        ChartSettingsAction::FootprintTicksPerRow,
+    );
     settings_group(
         title,
         [
-            settings_select_row(
-                ui,
-                ChoiceRow::new("footprint_display", tr!(chart_menu::DISPLAY)),
-                &[
-                    mode(
-                        tr!(chart_menu::FOOTPRINT_VOLUME_PROFILE),
-                        FootprintDisplayMode::VolumeProfile,
-                    ),
-                    mode(
-                        tr!(chart_menu::FOOTPRINT_BID_ASK_PROFILE),
-                        FootprintDisplayMode::BidAskProfile,
-                    ),
-                    mode(
-                        tr!(chart_menu::FOOTPRINT_DELTA_PROFILE),
-                        FootprintDisplayMode::DeltaProfile,
-                    ),
-                    mode(
-                        tr!(chart_menu::FOOTPRINT_DELTA_VOLUME),
-                        FootprintDisplayMode::DeltaVolumeSplit,
-                    ),
-                    mode(
-                        tr!(chart_menu::FOOTPRINT_BID_ASK_BOX),
-                        FootprintDisplayMode::BidAskBox,
-                    ),
-                    mode(
-                        tr!(chart_menu::FOOTPRINT_VOLUME_BOX),
-                        FootprintDisplayMode::VolumeBox,
-                    ),
-                ],
-            ),
+            footprint_display_row(ui, settings.display_mode),
             settings_select_row(
                 ui,
                 ChoiceRow::new("footprint_row_size", tr!(chart_menu::ROW_SIZE))
@@ -1854,21 +1835,21 @@ fn footprint_group(
                 ui,
                 tr!(chart_menu::FOOTPRINT_NAKED_POCS),
                 None,
-                settings.footprint_extensions.show_naked_pocs,
+                settings.footprint_extensions[FootprintExtension::NakedPocs],
                 ChartSettingsAction::ToggleFootprintNakedPocs,
             ),
             settings_switch_row(
                 ui,
                 tr!(chart_menu::FOOTPRINT_STACKED_ZONES),
                 None,
-                settings.footprint_extensions.show_stacked_imbalance_zones,
+                settings.footprint_extensions[FootprintExtension::StackedImbalanceZones],
                 ChartSettingsAction::ToggleFootprintStackedImbalanceZones,
             ),
             settings_switch_row(
                 ui,
                 tr!(chart_menu::FOOTPRINT_UNFINISHED_AUCTIONS),
                 None,
-                settings.footprint_extensions.show_unfinished_auctions,
+                settings.footprint_extensions[FootprintExtension::UnfinishedAuctions],
                 ChartSettingsAction::ToggleFootprintUnfinishedAuctions,
             ),
             settings_switch_row(
@@ -1893,34 +1874,16 @@ fn footprint_group(
 /// The TPO chart type's settings: how prints draw, the minutes each letter covers, the value
 /// area and the initial balance. Every choice is inside the range the chart accepts.
 fn tpo_group(ui: SettingsUi<'_>, title: &'static str, settings: TpoSettings) -> AnyElement {
-    let cells = |label, cells| {
-        (
-            label,
-            settings.cells == cells,
-            ChartSettingsAction::TpoCells(cells),
-        )
-    };
-    let period = |label, minutes| {
-        (
-            label,
-            settings.period_minutes == minutes,
-            ChartSettingsAction::TpoPeriod(minutes),
-        )
-    };
-    let value_area = |label, percent| {
-        (
-            label,
-            settings.value_area_percent == percent,
-            ChartSettingsAction::TpoValueArea(percent),
-        )
-    };
-    let initial_balance = |label, periods| {
-        (
-            label,
-            settings.initial_balance_periods == periods,
-            ChartSettingsAction::TpoInitialBalance(periods),
-        )
-    };
+    let cells = setting_choice(settings.cells, ChartSettingsAction::TpoCells);
+    let period = setting_choice(settings.period_minutes, ChartSettingsAction::TpoPeriod);
+    let value_area = setting_choice(
+        settings.value_area_percent,
+        ChartSettingsAction::TpoValueArea,
+    );
+    let initial_balance = setting_choice(
+        settings.initial_balance_periods,
+        ChartSettingsAction::TpoInitialBalance,
+    );
     settings_group(
         title,
         [
@@ -2116,13 +2079,7 @@ fn baseline_group(
 }
 
 fn line_width_row(ui: SettingsUi<'_>, appearance: &ChartAppearanceSettings) -> AnyElement {
-    let width = |label, width| {
-        (
-            label,
-            appearance.line_width == width,
-            ChartSettingsAction::LineWidth(width),
-        )
-    };
+    let width = setting_choice(appearance.line_width, ChartSettingsAction::LineWidth);
     settings_select_row(
         ui,
         ChoiceRow::new("line_width", tr!(chart_menu::WIDTH)),
@@ -2131,13 +2088,7 @@ fn line_width_row(ui: SettingsUi<'_>, appearance: &ChartAppearanceSettings) -> A
 }
 
 fn line_style_row(ui: SettingsUi<'_>, appearance: &ChartAppearanceSettings) -> AnyElement {
-    let style = |label, style| {
-        (
-            label,
-            appearance.line_style == style,
-            ChartSettingsAction::LineStyle(style),
-        )
-    };
+    let style = setting_choice(appearance.line_style, ChartSettingsAction::LineStyle);
     settings_select_row(
         ui,
         ChoiceRow::new("line_style", tr!(chart_menu::STYLE)),
@@ -2234,13 +2185,7 @@ fn canvas_grid_group(ui: SettingsUi<'_>, snapshot: &ChartSettingsSnapshot) -> An
     let appearance = &snapshot.appearance;
     let visible = appearance.grid_visible;
     let color = effective_appearance_color(&appearance.grid_color, &snapshot.theme_defaults.grid);
-    let style = |label, style| {
-        (
-            label,
-            appearance.grid_style == style,
-            ChartSettingsAction::GridStyle(style),
-        )
-    };
+    let style = setting_choice(appearance.grid_style, ChartSettingsAction::GridStyle);
     settings_group(
         tr!(chart_menu::GRID_LINES),
         [
@@ -2290,27 +2235,15 @@ fn canvas_crosshair_group(ui: SettingsUi<'_>, snapshot: &ChartSettingsSnapshot) 
         &appearance.crosshair_color,
         &snapshot.theme_defaults.crosshair,
     );
-    let mode = |label, mode| {
-        (
-            label,
-            snapshot.crosshair_mode == mode,
-            ChartSettingsAction::CrosshairMode(mode),
-        )
-    };
-    let width = |label, width| {
-        (
-            label,
-            appearance.crosshair_width == width,
-            ChartSettingsAction::CrosshairWidth(width),
-        )
-    };
-    let style = |label, style| {
-        (
-            label,
-            appearance.crosshair_style == style,
-            ChartSettingsAction::CrosshairStyle(style),
-        )
-    };
+    let mode = setting_choice(snapshot.crosshair_mode, ChartSettingsAction::CrosshairMode);
+    let width = setting_choice(
+        appearance.crosshair_width,
+        ChartSettingsAction::CrosshairWidth,
+    );
+    let style = setting_choice(
+        appearance.crosshair_style,
+        ChartSettingsAction::CrosshairStyle,
+    );
     settings_group(
         tr!(chart_menu::CROSSHAIR),
         [
@@ -2410,7 +2343,7 @@ fn chart_trading_settings(ui: SettingsUi<'_>, snapshot: &ChartSettingsSnapshot) 
                     enabled: visibility.show_order_management_lines,
                     action: ChartSettingsAction::ToggleOrderManagementLines,
                     option: tr!(chart_menu::EXTEND_LINES_LEFT),
-                    option_checked: visibility.extend_order_lines_left,
+                    option_checked: visibility.extends_left(),
                     option_action: ChartSettingsAction::ToggleExtendOrderLinesLeft,
                 },
             )],
@@ -2868,31 +2801,7 @@ fn settings_select(ui: SettingsUi<'_>, row: ChoiceRow, choices: Choices<'_>) -> 
                 terminal.toggle_chart_settings_select(id, terminal_cx);
             });
         });
-    let panel = open.then(|| {
-        MenuPanel::new(
-            SharedString::from(format!("{id}_menu")),
-            MenuPlacement::Anchored {
-                side: MenuSide::Below,
-                align: MenuAlign::Stretch,
-            },
-            theme,
-        )
-        .animate_from(PopupAnimationOrigin::TOP_LEFT)
-        .children(choices.iter().copied().enumerate().map(
-            |(index, (choice, selected, action))| {
-                let choose = ui.terminal.clone();
-                let menu = ui.menu.clone();
-                MenuRow::compact((id, index), choice, theme)
-                    .when_some(settings_choice_glyph(action, theme), MenuRow::leading)
-                    .checked(selected)
-                    .on_click(move |_, _, cx| {
-                        choose.update(cx, |terminal, terminal_cx| {
-                            terminal.choose_chart_settings_option(&menu, action, terminal_cx);
-                        });
-                    })
-            },
-        ))
-    });
+    let panel = open.then(|| settings_choice_panel(ui, id, choices));
     div()
         .w(design_rems(SETTINGS_CONTROL_WIDTH))
         .flex_none()
@@ -2902,6 +2811,33 @@ fn settings_select(ui: SettingsUi<'_>, row: ChoiceRow, choices: Choices<'_>) -> 
                 .full_width()
                 .menu(panel),
         )
+}
+
+fn settings_choice_panel(ui: SettingsUi<'_>, id: &'static str, choices: Choices<'_>) -> MenuPanel {
+    let theme = ui.theme;
+    MenuPanel::new(
+        SharedString::from(format!("{id}_menu")),
+        MenuPlacement::Anchored {
+            side: MenuSide::Below,
+            align: MenuAlign::Stretch,
+        },
+        theme,
+    )
+    .animate_from(PopupAnimationOrigin::TOP_LEFT)
+    .children(choices.iter().copied().enumerate().map(
+        |(index, (choice, selected, action))| {
+            let choose = ui.terminal.clone();
+            let menu = ui.menu.clone();
+            MenuRow::compact((id, index), choice, theme)
+                .when_some(settings_choice_glyph(action, theme), MenuRow::leading)
+                .checked(selected)
+                .on_click(move |_, _, cx| {
+                    choose.update(cx, |terminal, terminal_cx| {
+                        terminal.choose_chart_settings_option(&menu, action, terminal_cx);
+                    });
+                })
+        },
+    ))
 }
 
 fn settings_select_row(ui: SettingsUi<'_>, row: ChoiceRow, choices: Choices<'_>) -> AnyElement {

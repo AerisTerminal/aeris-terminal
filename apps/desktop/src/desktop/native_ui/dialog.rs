@@ -328,35 +328,66 @@ fn footer(leading: Option<AnyElement>, actions: Vec<AnyElement>, theme: &AerisTh
         .child(div().flex().flex_none().gap_2().children(actions))
 }
 
+fn movable_panel(
+    panel: gpui::Stateful<Div>,
+    dialog: ElementId,
+    movable: DialogMovable,
+) -> AnyElement {
+    let on_move = movable.on_move;
+    let panel = panel.on_drag_move::<DialogMoveDrag>(move |event, window, cx| {
+        if event.drag(cx).0 == dialog {
+            on_move(
+                DialogMove::Drag {
+                    pointer: event.event.position,
+                    panel: event.bounds.size,
+                    viewport: window.viewport_size(),
+                },
+                cx,
+            );
+        }
+    });
+    // Deferred so the panel paints above every pane and toolbar it is moved over.
+    match movable.origin {
+        Some(origin) => {
+            deferred(anchored().position(origin).snap_to_window().child(panel)).into_any_element()
+        }
+        None => deferred(panel).into_any_element(),
+    }
+}
+
+fn dialog_body(layout: DialogBody, children: Vec<AnyElement>) -> gpui::Stateful<Div> {
+    div()
+        .id("dialog_body")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .map(|body| match layout {
+            DialogBody::Form => body.gap_3().p_4(),
+            DialogBody::List => body.gap_px().p_2(),
+        })
+        .children(children)
+}
+
 impl RenderOnce for Dialog {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let theme = self.theme;
-        let dismiss = self.on_dismiss.clone();
+        let dismiss = Rc::clone(&self.on_dismiss);
         let grab = self
             .movable
             .as_ref()
-            .map(|movable| (self.id.clone(), movable.on_move.clone()));
+            .map(|movable| (self.id.clone(), Rc::clone(&movable.on_move)));
         let header = self.header.map(|header| match header {
             DialogHeader::Title { title, subtitle } => {
-                title_header(title, subtitle, &theme, self.on_dismiss.clone(), grab)
+                title_header(title, subtitle, &theme, Rc::clone(&self.on_dismiss), grab)
                     .into_any_element()
             }
             DialogHeader::Custom(header) => custom_header(header, &theme).into_any_element(),
         });
         let has_footer = self.footer_leading.is_some() || !self.actions.is_empty();
         let footer = has_footer.then(|| footer(self.footer_leading, self.actions, &theme));
-        let body = div()
-            .id("dialog_body")
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .map(|body| match self.body {
-                DialogBody::Form => body.gap_3().p_4(),
-                DialogBody::List => body.gap_px().p_2(),
-            })
-            .children(self.children);
+        let body = dialog_body(self.body, self.children);
         let movable = self.movable;
         let radius = px(f32::from(RadiusToken::Xl.logical_pixels()));
         let panel = primary_overlay_surface(div().id("dialog_panel"), &theme, radius)
@@ -397,26 +428,7 @@ impl RenderOnce for Dialog {
                 })
                 .child(panel);
         };
-        let dialog = self.id;
-        let on_move = movable.on_move;
-        let panel = panel.on_drag_move::<DialogMoveDrag>(move |event, window, cx| {
-            if event.drag(cx).0 == dialog {
-                on_move(
-                    DialogMove::Drag {
-                        pointer: event.event.position,
-                        panel: event.bounds.size,
-                        viewport: window.viewport_size(),
-                    },
-                    cx,
-                );
-            }
-        });
-        // Deferred so the panel paints above every pane and toolbar it is moved over.
-        let panel = match movable.origin {
-            Some(origin) => deferred(anchored().position(origin).snap_to_window().child(panel))
-                .into_any_element(),
-            None => deferred(panel).into_any_element(),
-        };
+        let panel = movable_panel(panel, self.id, movable);
         scrim
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(panel)
@@ -502,7 +514,7 @@ impl ParentElement for ConfirmationDialog {
 impl RenderOnce for ConfirmationDialog {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let theme = self.theme;
-        let dismiss = self.on_cancel.clone();
+        let dismiss = Rc::clone(&self.on_cancel);
         let cancel = self.on_cancel;
         let confirm = self.on_confirm;
         Dialog::new(self.id, DialogSize::Sm, &theme, move |window, cx| {

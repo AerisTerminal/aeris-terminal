@@ -32,5 +32,5 @@ pub use identity::{
 };
 pub use liquidations::decode_ws_liquidations;
 pub use meta::OkxCatalog;
-pub use trades::decode_trades;
+pub use trades::{TradeInstrument, decode_trades};
 pub use ws::{OkxWsEvent, build_ping, build_subscribe, build_unsubscribe, parse_ws_frame};

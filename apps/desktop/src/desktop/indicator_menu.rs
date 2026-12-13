@@ -109,23 +109,60 @@ fn entry_source_badge(
 }
 
 fn indicator_menu_row(
-    app: &Entity<WorkspaceSurface>,
-    terminal: &Entity<TerminalApp>,
+    menu: &IndicatorMenu<'_>,
     index: usize,
     entry: &IndicatorMenuEntry,
-    user_scripts: &[aeris_study_sdk::project::StudyProjectManifest],
-    state: (bool, bool),
-    theme: &AerisTheme,
+    favorite: bool,
 ) -> AnyElement {
-    let (highlighted, favorite) = state;
-    let colors = theme.colors;
+    let app = menu.app;
+    let theme = menu.theme;
+    let highlighted = menu.state.keyboard_active && menu.state.keyboard_selection == index;
+    let trailing = indicator_controls(menu, index, entry, favorite);
     let row_app = app.clone();
     let add_app = app.clone();
+    let row_entry = entry.clone();
+    let add_entry = entry.clone();
+    let trailing = trailing.child(
+        compact_menu_add_button(("add_indicator", index), theme).on_click(move |_, window, cx| {
+            if add_app.update(cx, |app, cx| {
+                app.add_indicator_menu_entry(add_entry.clone(), cx)
+            }) {
+                add_app.update(cx, |app, app_cx| {
+                    app.close_chrome_overlay(window, app_cx);
+                });
+            }
+        }),
+    );
+
+    MenuRow::search_result(("indicator_dialog_row", index), entry.label(), theme)
+        .highlighted(highlighted)
+        .on_click(move |_, window, cx| {
+            if row_app.update(cx, |app, cx| {
+                app.add_indicator_menu_entry(row_entry.clone(), cx)
+            }) {
+                row_app.update(cx, |app, app_cx| {
+                    app.close_chrome_overlay(window, app_cx);
+                });
+            }
+        })
+        .trailing(trailing)
+        .into_any_element()
+}
+
+fn indicator_controls(
+    menu: &IndicatorMenu<'_>,
+    index: usize,
+    entry: &IndicatorMenuEntry,
+    favorite: bool,
+) -> Div {
+    let app = menu.app;
+    let terminal = menu.state.templates.terminal;
+    let theme = menu.theme;
+    let user_scripts = &menu.surface.scripts.local;
+    let colors = theme.colors;
     let star_app = app.clone();
     let edit_app = app.clone();
     let edit_terminal = terminal.clone();
-    let row_entry = entry.clone();
-    let add_entry = entry.clone();
     let script_id_for_edit = match entry {
         IndicatorMenuEntry::UserScript { identifier, .. } => Some(identifier.clone()),
         IndicatorMenuEntry::Indicator(_) => None,
@@ -181,31 +218,7 @@ fn indicator_menu_row(
         );
     }
 
-    trailing = trailing.child(
-        compact_menu_add_button(("add_indicator", index), theme).on_click(move |_, window, cx| {
-            if add_app.update(cx, |app, cx| {
-                app.add_indicator_menu_entry(add_entry.clone(), cx)
-            }) {
-                add_app.update(cx, |app, app_cx| {
-                    app.close_chrome_overlay(window, app_cx);
-                });
-            }
-        }),
-    );
-
-    MenuRow::search_result(("indicator_dialog_row", index), entry.label(), theme)
-        .highlighted(highlighted)
-        .on_click(move |_, window, cx| {
-            if row_app.update(cx, |app, cx| {
-                app.add_indicator_menu_entry(row_entry.clone(), cx)
-            }) {
-                row_app.update(cx, |app, app_cx| {
-                    app.close_chrome_overlay(window, app_cx);
-                });
-            }
-        })
-        .trailing(trailing)
-        .into_any_element()
+    trailing
 }
 
 /// A saved template under "My templates": the row replaces the chart's indicators with the
@@ -414,8 +427,7 @@ fn cloud_catalog_info_strip(
 
 fn cloud_script_action_button(
     app: &Entity<WorkspaceSurface>,
-    id_prefix: &'static str,
-    index: usize,
+    (id_prefix, index): (&'static str, usize),
     summary: &aeris_account_runtime::CloudScriptSummary,
     installed_version: Option<u32>,
     installing_id: Option<&str>,
@@ -528,8 +540,7 @@ fn cloud_script_tags(
 
 fn cloud_script_row(
     app: &Entity<WorkspaceSurface>,
-    id_prefix: &'static str,
-    index: usize,
+    id: (&'static str, usize),
     summary: &aeris_account_runtime::CloudScriptSummary,
     installed_version: Option<u32>,
     installing_id: Option<&str>,
@@ -538,17 +549,10 @@ fn cloud_script_row(
     let any_installing = installing_id.is_some();
     let click_app = app.clone();
     let click_summary = summary.clone();
-    let action_btn = cloud_script_action_button(
-        app,
-        id_prefix,
-        index,
-        summary,
-        installed_version,
-        installing_id,
-        theme,
-    );
+    let action_btn =
+        cloud_script_action_button(app, id, summary, installed_version, installing_id, theme);
 
-    MenuRow::search_result((id_prefix, index), summary.name.clone(), theme)
+    MenuRow::search_result(id, summary.name.clone(), theme)
         .on_click(move |_, _, cx| {
             if !any_installing {
                 click_app.update(cx, |surface, surface_cx| {
@@ -703,30 +707,354 @@ pub(super) fn cloud_toolchain_dialog_layer(
     .into_any_element()
 }
 
-#[allow(clippy::too_many_lines)]
+struct IndicatorMenu<'a> {
+    app: &'a Entity<WorkspaceSurface>,
+    surface: &'a WorkspaceSurface,
+    theme: &'a AerisTheme,
+    state: IndicatorDialogState<'a>,
+    entries: Vec<IndicatorMenuEntry>,
+    templates: Vec<(usize, &'a WorkspaceIndicatorTemplateState)>,
+    query_key: String,
+}
+
+const SIDEBAR_WIDTH: f32 = 204.0;
+
+impl IndicatorMenu<'_> {
+    fn list(&self) -> Div {
+        let mut list = chrome_menu_scroll_body();
+        let searching = !self.query_key.is_empty();
+        let section = self.state.section;
+        let colors = self.theme.colors;
+        let favorites = self.surface.chart_chrome.indicator_favorites;
+        let mut previous_group = None;
+        for (index, entry) in self.entries.iter().enumerate() {
+            let group = entry.group(favorites);
+            let favorite = group == IndicatorMenuGroup::Favorites;
+            if searching {
+                if previous_group != Some(group) {
+                    let heading = match group {
+                        IndicatorMenuGroup::Favorites => tr!(chart_menu::FAVORITES),
+                        IndicatorMenuGroup::UserScripts => tr!(chart_menu::MY_SCRIPTS),
+                        IndicatorMenuGroup::Indicators => tr!(chart_menu::INDICATORS),
+                    };
+                    list = list.child(chrome_menu_group_heading(heading, &colors));
+                }
+            } else if !match section {
+                IndicatorMenuSection::Favorites => favorite,
+                IndicatorMenuSection::MyScripts => {
+                    matches!(entry, IndicatorMenuEntry::UserScript { .. })
+                }
+                IndicatorMenuSection::Technicals => {
+                    matches!(entry, IndicatorMenuEntry::Indicator(_))
+                }
+                IndicatorMenuSection::Community | IndicatorMenuSection::MyTemplates => false,
+            } {
+                continue;
+            }
+            previous_group = Some(group);
+            list = list.child(indicator_menu_row(self, index, entry, favorite));
+        }
+        let mut any = previous_group.is_some();
+        if searching && !self.templates.is_empty() {
+            list = list.child(chrome_menu_group_heading(
+                tr!(chart_menu::MY_TEMPLATES),
+                &colors,
+            ));
+        }
+        for &(index, template) in &self.templates {
+            if searching
+                || section == IndicatorMenuSection::MyTemplates
+                || (section == IndicatorMenuSection::Favorites && template.favorite)
+            {
+                any = true;
+                list = list.child(indicator_template_row(
+                    self.app,
+                    self.state.templates,
+                    index,
+                    template,
+                    self.theme,
+                ));
+            }
+        }
+        if searching || section == IndicatorMenuSection::Community {
+            return self.community(list, any);
+        }
+        if any { list } else { self.empty(list) }
+    }
+
+    fn empty(&self, mut list: Div) -> Div {
+        let colors = self.theme.colors;
+        let theme = self.theme;
+        let app = self.app;
+        let state = &self.state;
+        match state.section {
+            IndicatorMenuSection::Favorites => {
+                list = list.child(chrome_menu_empty(
+                    "No favorites yet",
+                    "Click the star on any indicator, script, or template to pin it here.",
+                    &colors,
+                ));
+            }
+            IndicatorMenuSection::MyScripts => {
+                let empty_app = app.clone();
+                let empty_terminal = state.templates.terminal.clone();
+                list = list
+                    .child(chrome_menu_empty(
+                        "No custom scripts yet",
+                        "Write Aeris Script indicators in Rust inside the Study Editor.",
+                        &colors,
+                    ))
+                    .child(
+                        div().flex().justify_center().pb_4().child(
+                            Button::new("indicator_empty_open_editor", theme)
+                                .variant(ButtonVariant::Accent)
+                                .button_size(ButtonSize::Default)
+                                .icon(header_icon(HugeIcon::CodeSquare))
+                                .label(tr!(aeris_localization::panels::STUDY_EDITOR))
+                                .on_click(move |_, window, cx| {
+                                    open_study_editor_action(
+                                        &empty_app,
+                                        &empty_terminal,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        ),
+                    );
+            }
+            IndicatorMenuSection::MyTemplates => {
+                list = list.child(chrome_menu_empty(
+                    "No saved templates",
+                    "Save a chart's indicator stack as a template to reuse it here.",
+                    &colors,
+                ));
+            }
+            IndicatorMenuSection::Technicals | IndicatorMenuSection::Community => {
+                list = list.child(chrome_menu_empty(
+                    tr!(chart_menu::NO_MATCHING_INDICATORS),
+                    tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
+                    &colors,
+                ));
+            }
+        }
+        list
+    }
+
+    fn community(&self, mut list: Div, has_local_results: bool) -> Div {
+        let surface = self.surface;
+        let app = self.app;
+        let theme = self.theme;
+        let colors = theme.colors;
+        let is_searching = !self.query_key.is_empty();
+        let query_key = &self.query_key;
+        let mut community_scripts = surface
+            .scripts
+            .community
+            .iter()
+            .filter(|s| !is_searching || cloud_script_matches_query(s, query_key))
+            .peekable();
+        let cloud_loading = surface.scripts.loading;
+        let cloud_error = surface.scripts.error.as_deref();
+        let prefix = if is_searching {
+            if community_scripts.peek().is_none() {
+                if !has_local_results {
+                    list = list.child(chrome_menu_empty(
+                        tr!(chart_menu::NO_MATCHING_INDICATORS),
+                        tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
+                        &colors,
+                    ));
+                }
+                return list;
+            }
+            list = list.child(chrome_menu_group_heading("COMMUNITY", &colors));
+            "search_community_script"
+        } else {
+            list = list.child(cloud_catalog_info_strip(app, cloud_loading, theme));
+            if let Some(error) = cloud_error {
+                list = list.child(chrome_menu_empty(
+                    "Could not load Community scripts",
+                    error,
+                    &colors,
+                ));
+                return list;
+            } else if cloud_loading && community_scripts.peek().is_none() {
+                list = list.child(chrome_menu_empty(
+                    "Loading Community scripts...",
+                    "Fetching the latest open-source scripts published by Aeris users.",
+                    &colors,
+                ));
+                return list;
+            } else if community_scripts.peek().is_none() {
+                list = list.child(chrome_menu_empty(
+                    "No Community scripts published yet",
+                    "Publish your first public indicator from the Study Editor to share it here.",
+                    &colors,
+                ));
+                return list;
+            }
+            "community_script"
+        };
+        self.cloud_rows(list, prefix, community_scripts)
+    }
+
+    fn cloud_rows<'a>(
+        &self,
+        mut list: Div,
+        prefix: &'static str,
+        community_scripts: impl Iterator<Item = &'a aeris_account_runtime::CloudScriptSummary>,
+    ) -> Div {
+        let app = self.app;
+        let theme = self.theme;
+        let surface = self.surface;
+        let installing_id = surface.scripts.installing.as_deref();
+        let user_scripts = surface.scripts.local.as_slice();
+        let installed_cloud_versions: std::collections::HashMap<&str, u32> = user_scripts
+            .iter()
+            .filter_map(|m| {
+                m.cloud
+                    .as_ref()
+                    .map(|c| (c.cloud_id.as_str(), c.installed_version))
+            })
+            .collect();
+        for (index, summary) in community_scripts.enumerate() {
+            let installed_ver = installed_cloud_versions
+                .get(summary.script_id.as_str())
+                .copied();
+            list = list.child(cloud_script_row(
+                app,
+                (prefix, index),
+                summary,
+                installed_ver,
+                installing_id,
+                theme,
+            ));
+        }
+        list
+    }
+
+    fn navigation_item(&self, section: IndicatorMenuSection) -> AnyElement {
+        let (id, label, icon, count) = match section {
+            IndicatorMenuSection::Community => (
+                "ind_nav_community",
+                "Community",
+                HugeIcon::Download,
+                Some(self.surface.scripts.community.len()),
+            ),
+            IndicatorMenuSection::Favorites => {
+                let favorites = self.surface.chart_chrome.indicator_favorites;
+                let entries = &self.entries;
+                let templates = &self.templates;
+                let fav_count = entries
+                    .iter()
+                    .filter(|e| e.group(favorites) == IndicatorMenuGroup::Favorites)
+                    .count()
+                    + templates.iter().filter(|(_, t)| t.favorite).count();
+                (
+                    "ind_nav_favorites",
+                    tr!(chart_menu::FAVORITES),
+                    HugeIcon::Star,
+                    Some(fav_count),
+                )
+            }
+            IndicatorMenuSection::MyScripts => {
+                let entries = &self.entries;
+                let scripts_count = entries
+                    .iter()
+                    .filter(|e| matches!(e, IndicatorMenuEntry::UserScript { .. }))
+                    .count();
+                (
+                    "ind_nav_my_scripts",
+                    tr!(chart_menu::MY_SCRIPTS),
+                    HugeIcon::CodeSquare,
+                    Some(scripts_count),
+                )
+            }
+            IndicatorMenuSection::MyTemplates => (
+                "ind_nav_my_templates",
+                tr!(chart_menu::MY_TEMPLATES),
+                HugeIcon::Template,
+                Some(self.templates.len()),
+            ),
+            IndicatorMenuSection::Technicals => {
+                ("ind_nav_technicals", "Technicals", HugeIcon::Chart, None)
+            }
+        };
+        sidebar_nav_item(
+            SidebarNavItem {
+                id,
+                label,
+                icon,
+                count,
+                section,
+                active: self.query_key.is_empty() && self.state.section == section,
+            },
+            self.app,
+            self.theme,
+        )
+    }
+
+    fn sidebar(&self) -> Div {
+        let app = self.app;
+        let theme = self.theme;
+        let colors = theme.colors;
+        let state = &self.state;
+        let body_height = state.extent.list_height;
+        let editor_app = app.clone();
+        let editor_terminal = state.templates.terminal.clone();
+        div()
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .h(px(body_height))
+            .px_2p5()
+            .py_3()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .border_r_1()
+            .border_color(gpui_color(colors.border_divider))
+            .child(chrome_menu_group_heading("CLOUD", &colors))
+            .child(self.navigation_item(IndicatorMenuSection::Community))
+            .child(
+                div()
+                    .pt_3()
+                    .child(chrome_menu_group_heading("PERSONAL", &colors)),
+            )
+            .child(self.navigation_item(IndicatorMenuSection::Favorites))
+            .child(self.navigation_item(IndicatorMenuSection::MyScripts))
+            .child(self.navigation_item(IndicatorMenuSection::MyTemplates))
+            .child(
+                div()
+                    .pt_3()
+                    .child(chrome_menu_group_heading("BUILT-IN", &colors)),
+            )
+            .child(self.navigation_item(IndicatorMenuSection::Technicals))
+            .child(div().flex_1())
+            .child(
+                div().pt_2().child(
+                    Button::new("open_study_editor", theme)
+                        .variant(ButtonVariant::Secondary)
+                        .button_size(ButtonSize::Default)
+                        .w_full()
+                        .icon(header_icon(HugeIcon::CodeSquare))
+                        .label(tr!(aeris_localization::panels::STUDY_EDITOR))
+                        .on_click(move |_, window, cx| {
+                            open_study_editor_action(&editor_app, &editor_terminal, window, cx);
+                        }),
+                ),
+            )
+    }
+}
+
 pub(super) fn indicator_dialog_content(
     app: &Entity<WorkspaceSurface>,
     state: IndicatorDialogState<'_>,
     theme: &AerisTheme,
     cx: &App,
 ) -> impl IntoElement + use<> {
-    const SIDEBAR_WIDTH: f32 = 204.0;
-
     let colors = theme.colors;
     let surface = app.read(cx);
     let entries = surface.indicator_menu_entries(cx);
-    let user_scripts = surface.cached_user_scripts.as_slice();
-    let installed_cloud_versions: std::collections::HashMap<&str, u32> = user_scripts
-        .iter()
-        .filter_map(|m| {
-            m.cloud
-                .as_ref()
-                .map(|c| (c.cloud_id.as_str(), c.installed_version))
-        })
-        .collect();
-    let favorites = surface.chart_chrome.indicator_favorites;
     let query_key = chart_chrome::indicator_search_key(&state.input.read(cx).value());
-    let is_searching = !query_key.is_empty();
     let saved = if surface.chart.is_some() {
         state.templates.saved
     } else {
@@ -738,268 +1066,17 @@ pub(super) fn indicator_dialog_content(
             chart_chrome::indicator_search_key(&template.name).contains(&query_key)
         })
         .collect::<Vec<_>>();
-    let community_scripts = surface
-        .cached_community_scripts
-        .iter()
-        .filter(|s| !is_searching || cloud_script_matches_query(s, &query_key))
-        .collect::<Vec<_>>();
-    let installing_id = surface.installing_cloud_script_id.as_deref();
-    let cloud_loading = surface.community_scripts_loading;
-    let cloud_error = surface.community_scripts_error.as_deref();
-
-    let fav_count = entries
-        .iter()
-        .filter(|e| e.group(favorites) == IndicatorMenuGroup::Favorites)
-        .count()
-        + templates.iter().filter(|(_, t)| t.favorite).count();
-    let scripts_count = entries
-        .iter()
-        .filter(|e| matches!(e, IndicatorMenuEntry::UserScript { .. }))
-        .count();
-    let templates_count = templates.len();
-    let community_count = surface.cached_community_scripts.len();
-
-    let highlighted = state.keyboard_active.then_some(state.keyboard_selection);
-    let mut list = chrome_menu_scroll_body();
-
-    if is_searching {
-        if entries.is_empty() && templates.is_empty() && community_scripts.is_empty() {
-            list = list.child(chrome_menu_empty(
-                tr!(chart_menu::NO_MATCHING_INDICATORS),
-                tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
-                &colors,
-            ));
-        } else {
-            let mut previous_group = None;
-            for (index, entry) in entries.iter().enumerate() {
-                let group = entry.group(favorites);
-                if previous_group != Some(group) {
-                    let heading = match group {
-                        IndicatorMenuGroup::Favorites => tr!(chart_menu::FAVORITES),
-                        IndicatorMenuGroup::UserScripts => tr!(chart_menu::MY_SCRIPTS),
-                        IndicatorMenuGroup::Indicators => tr!(chart_menu::INDICATORS),
-                    };
-                    list = list.child(chrome_menu_group_heading(heading, &colors));
-                    previous_group = Some(group);
-                }
-                list = list.child(indicator_menu_row(
-                    app,
-                    state.templates.terminal,
-                    index,
-                    entry,
-                    user_scripts,
-                    (
-                        highlighted == Some(index),
-                        group == IndicatorMenuGroup::Favorites,
-                    ),
-                    theme,
-                ));
-            }
-            if !templates.is_empty() {
-                list = list.child(chrome_menu_group_heading(
-                    tr!(chart_menu::MY_TEMPLATES),
-                    &colors,
-                ));
-                for (index, template) in templates {
-                    list = list.child(indicator_template_row(
-                        app,
-                        state.templates,
-                        index,
-                        template,
-                        theme,
-                    ));
-                }
-            }
-            if !community_scripts.is_empty() {
-                list = list.child(chrome_menu_group_heading("COMMUNITY", &colors));
-                for (index, summary) in community_scripts.iter().enumerate() {
-                    let installed_ver = installed_cloud_versions
-                        .get(summary.script_id.as_str())
-                        .copied();
-                    list = list.child(cloud_script_row(
-                        app,
-                        "search_community_script",
-                        index,
-                        summary,
-                        installed_ver,
-                        installing_id,
-                        theme,
-                    ));
-                }
-            }
-        }
-    } else {
-        match state.section {
-            IndicatorMenuSection::Favorites => {
-                let fav_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.group(favorites) == IndicatorMenuGroup::Favorites)
-                    .collect();
-                let fav_templates: Vec<(usize, &WorkspaceIndicatorTemplateState)> =
-                    templates.into_iter().filter(|(_, t)| t.favorite).collect();
-                if fav_entries.is_empty() && fav_templates.is_empty() {
-                    list = list.child(chrome_menu_empty(
-                        "No favorites yet",
-                        "Click the star on any indicator, script, or template to pin it here.",
-                        &colors,
-                    ));
-                } else {
-                    for (index, entry) in fav_entries {
-                        list = list.child(indicator_menu_row(
-                            app,
-                            state.templates.terminal,
-                            index,
-                            entry,
-                            user_scripts,
-                            (highlighted == Some(index), true),
-                            theme,
-                        ));
-                    }
-                    for (index, template) in fav_templates {
-                        list = list.child(indicator_template_row(
-                            app,
-                            state.templates,
-                            index,
-                            template,
-                            theme,
-                        ));
-                    }
-                }
-            }
-            IndicatorMenuSection::MyScripts => {
-                let script_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| matches!(e, IndicatorMenuEntry::UserScript { .. }))
-                    .collect();
-                if script_entries.is_empty() {
-                    let empty_app = app.clone();
-                    let empty_terminal = state.templates.terminal.clone();
-                    list = list
-                        .child(chrome_menu_empty(
-                            "No custom scripts yet",
-                            "Write Aeris Script indicators in Rust inside the Study Editor.",
-                            &colors,
-                        ))
-                        .child(
-                            div().flex().justify_center().pb_4().child(
-                                Button::new("indicator_empty_open_editor", theme)
-                                    .variant(ButtonVariant::Accent)
-                                    .button_size(ButtonSize::Default)
-                                    .icon(header_icon(HugeIcon::CodeSquare))
-                                    .label(tr!(aeris_localization::panels::STUDY_EDITOR))
-                                    .on_click(move |_, window, cx| {
-                                        open_study_editor_action(
-                                            &empty_app,
-                                            &empty_terminal,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                            ),
-                        );
-                } else {
-                    for (index, entry) in script_entries {
-                        let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
-                        list = list.child(indicator_menu_row(
-                            app,
-                            state.templates.terminal,
-                            index,
-                            entry,
-                            user_scripts,
-                            (highlighted == Some(index), is_fav),
-                            theme,
-                        ));
-                    }
-                }
-            }
-            IndicatorMenuSection::MyTemplates => {
-                if templates.is_empty() {
-                    list = list.child(chrome_menu_empty(
-                        "No saved templates",
-                        "Save a chart's indicator stack as a template to reuse it here.",
-                        &colors,
-                    ));
-                } else {
-                    for (index, template) in templates {
-                        list = list.child(indicator_template_row(
-                            app,
-                            state.templates,
-                            index,
-                            template,
-                            theme,
-                        ));
-                    }
-                }
-            }
-            IndicatorMenuSection::Technicals => {
-                let tech_entries: Vec<(usize, &IndicatorMenuEntry)> = entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| matches!(e, IndicatorMenuEntry::Indicator(_)))
-                    .collect();
-                if tech_entries.is_empty() {
-                    list = list.child(chrome_menu_empty(
-                        tr!(chart_menu::NO_MATCHING_INDICATORS),
-                        tr!(chart_menu::NO_MATCHING_INDICATORS_HINT),
-                        &colors,
-                    ));
-                } else {
-                    for (index, entry) in tech_entries {
-                        let is_fav = entry.group(favorites) == IndicatorMenuGroup::Favorites;
-                        list = list.child(indicator_menu_row(
-                            app,
-                            state.templates.terminal,
-                            index,
-                            entry,
-                            user_scripts,
-                            (highlighted == Some(index), is_fav),
-                            theme,
-                        ));
-                    }
-                }
-            }
-            IndicatorMenuSection::Community => {
-                list = list.child(cloud_catalog_info_strip(app, cloud_loading, theme));
-                if let Some(error) = cloud_error {
-                    list = list.child(chrome_menu_empty(
-                        "Could not load Community scripts",
-                        error,
-                        &colors,
-                    ));
-                } else if cloud_loading && community_scripts.is_empty() {
-                    list = list.child(chrome_menu_empty(
-                        "Loading Community scripts...",
-                        "Fetching the latest open-source scripts published by Aeris users.",
-                        &colors,
-                    ));
-                } else if community_scripts.is_empty() {
-                    list = list.child(chrome_menu_empty(
-                        "No Community scripts published yet",
-                        "Publish your first public indicator from the Study Editor to share it here.",
-                        &colors,
-                    ));
-                } else {
-                    for (index, summary) in community_scripts.iter().enumerate() {
-                        let installed_ver = installed_cloud_versions
-                            .get(summary.script_id.as_str())
-                            .copied();
-                        list = list.child(cloud_script_row(
-                            app,
-                            "community_script",
-                            index,
-                            summary,
-                            installed_ver,
-                            installing_id,
-                            theme,
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
+    let menu = IndicatorMenu {
+        app,
+        surface,
+        theme,
+        state,
+        entries,
+        templates,
+        query_key,
+    };
+    let state = &menu.state;
+    let list = menu.list();
     let show_sidebar = state.extent.width >= 520.0;
     let list_width = if show_sidebar {
         (state.extent.width - SIDEBAR_WIDTH).max(200.0)
@@ -1011,107 +1088,6 @@ pub(super) fn indicator_dialog_content(
         width: list_width,
         list_height: body_height,
     };
-
-    let editor_app = app.clone();
-    let editor_terminal = state.templates.terminal.clone();
-
-    let sidebar = div()
-        .flex_none()
-        .w(px(SIDEBAR_WIDTH))
-        .h(px(body_height))
-        .px_2p5()
-        .py_3()
-        .flex()
-        .flex_col()
-        .gap_0p5()
-        .border_r_1()
-        .border_color(gpui_color(colors.border_divider))
-        .child(chrome_menu_group_heading("CLOUD", &colors))
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_community",
-                label: "Community",
-                icon: HugeIcon::Download,
-                count: Some(community_count),
-                section: IndicatorMenuSection::Community,
-                active: !is_searching && state.section == IndicatorMenuSection::Community,
-            },
-            app,
-            theme,
-        ))
-        .child(
-            div()
-                .pt_3()
-                .child(chrome_menu_group_heading("PERSONAL", &colors)),
-        )
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_favorites",
-                label: tr!(chart_menu::FAVORITES),
-                icon: HugeIcon::Star,
-                count: Some(fav_count),
-                section: IndicatorMenuSection::Favorites,
-                active: !is_searching && state.section == IndicatorMenuSection::Favorites,
-            },
-            app,
-            theme,
-        ))
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_my_scripts",
-                label: tr!(chart_menu::MY_SCRIPTS),
-                icon: HugeIcon::CodeSquare,
-                count: Some(scripts_count),
-                section: IndicatorMenuSection::MyScripts,
-                active: !is_searching && state.section == IndicatorMenuSection::MyScripts,
-            },
-            app,
-            theme,
-        ))
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_my_templates",
-                label: tr!(chart_menu::MY_TEMPLATES),
-                icon: HugeIcon::Template,
-                count: Some(templates_count),
-                section: IndicatorMenuSection::MyTemplates,
-                active: !is_searching && state.section == IndicatorMenuSection::MyTemplates,
-            },
-            app,
-            theme,
-        ))
-        .child(
-            div()
-                .pt_3()
-                .child(chrome_menu_group_heading("BUILT-IN", &colors)),
-        )
-        .child(sidebar_nav_item(
-            SidebarNavItem {
-                id: "ind_nav_technicals",
-                label: "Technicals",
-                icon: HugeIcon::Chart,
-                count: None,
-                section: IndicatorMenuSection::Technicals,
-                active: !is_searching && state.section == IndicatorMenuSection::Technicals,
-            },
-            app,
-            theme,
-        ))
-        .child(div().flex_1())
-        .child(
-            div().pt_2().child(
-                Button::new("open_study_editor", theme)
-                    .variant(ButtonVariant::Secondary)
-                    .button_size(ButtonSize::Default)
-                    .w_full()
-                    .icon(header_icon(HugeIcon::CodeSquare))
-                    .label(tr!(aeris_localization::panels::STUDY_EDITOR))
-                    .on_click(move |_, window, cx| {
-                        open_study_editor_action(&editor_app, &editor_terminal, window, cx);
-                    }),
-            ),
-        );
-
     let right_pane = div()
         .flex_1()
         .min_w_0()
@@ -1133,7 +1109,7 @@ pub(super) fn indicator_dialog_content(
                 .min_h_0()
                 .flex()
                 .flex_row()
-                .when(show_sidebar, |el| el.child(sidebar))
+                .when(show_sidebar, |el| el.child(menu.sidebar()))
                 .child(right_pane),
         )
 }

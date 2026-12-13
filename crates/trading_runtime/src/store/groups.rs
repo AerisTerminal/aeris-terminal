@@ -42,6 +42,11 @@ pub(super) fn upsert_order_group(
             }
         }
     }
+    write_group_row(connection, group).map_err(database_error)?;
+    replace_group_legs(connection, group).map_err(database_error)
+}
+
+fn write_group_row(connection: &Connection, group: &OrderGroup) -> rusqlite::Result<()> {
     let (kind, status) = (
         match group.kind {
             GroupKind::Bracket => "bracket",
@@ -63,9 +68,8 @@ pub(super) fn upsert_order_group(
             "scale": price.scale(),
         })),
     });
-    connection
-        .execute(
-            "INSERT INTO order_groups(group_id,account_id,instrument_id,kind,status,
+    connection.execute(
+        "INSERT INTO order_groups(group_id,account_id,instrument_id,kind,status,
                 entry_order_id,management_json,template_id,template_revision,revision)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
              ON CONFLICT(group_id) DO UPDATE SET status=excluded.status,
@@ -74,45 +78,44 @@ pub(super) fn upsert_order_group(
                 template_id=excluded.template_id,
                 template_revision=excluded.template_revision,
                 revision=excluded.revision",
-            params![
-                group.group_id,
-                group.account_id.as_str(),
-                group.instrument_id.as_str(),
-                kind,
-                status,
-                group.entry.as_ref().map(aeris_trading::OrderId::as_str),
-                management.to_string(),
-                group.template.as_ref().map(|(id, _)| id.as_str()),
-                group.template.as_ref().map(|(_, revision)| revision),
-                group.revision,
-            ],
-        )
-        .map_err(database_error)?;
-    connection
-        .execute(
-            "DELETE FROM order_group_legs WHERE group_id=?1",
-            [&group.group_id],
-        )
-        .map_err(database_error)?;
+        params![
+            group.group_id,
+            group.account_id.as_str(),
+            group.instrument_id.as_str(),
+            kind,
+            status,
+            group.entry.as_ref().map(aeris_trading::OrderId::as_str),
+            management.to_string(),
+            group.template.as_ref().map(|(id, _)| id.as_str()),
+            group.template.as_ref().map(|(_, revision)| revision),
+            group.revision,
+        ],
+    )?;
+    Ok(())
+}
+
+fn replace_group_legs(connection: &Connection, group: &OrderGroup) -> rusqlite::Result<()> {
+    connection.execute(
+        "DELETE FROM order_group_legs WHERE group_id=?1",
+        [&group.group_id],
+    )?;
     for leg in &group.legs {
         let (role, index) = match leg.role {
             LegRole::StopLoss => ("stop_loss", None),
             LegRole::TakeProfit { index } => ("take_profit", Some(index)),
         };
-        connection
-            .execute(
-                "INSERT INTO order_group_legs(group_id,order_id,role,target_index,
+        connection.execute(
+            "INSERT INTO order_group_legs(group_id,order_id,role,target_index,
                     offset_ticks,allocation_percent) VALUES (?1,?2,?3,?4,?5,?6)",
-                params![
-                    group.group_id,
-                    leg.order_id.as_str(),
-                    role,
-                    index,
-                    leg.offset_ticks,
-                    leg.allocation_percent,
-                ],
-            )
-            .map_err(database_error)?;
+            params![
+                group.group_id,
+                leg.order_id.as_str(),
+                role,
+                index,
+                leg.offset_ticks,
+                leg.allocation_percent,
+            ],
+        )?;
     }
     Ok(())
 }
@@ -236,22 +239,7 @@ impl TradingStore {
                  FROM order_groups ORDER BY group_id",
             )
             .map_err(database_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, Option<String>>(7)?,
-                    row.get::<_, Option<u32>>(8)?,
-                    row.get::<_, u32>(9)?,
-                ))
-            })
-            .map_err(database_error)?;
+        let mut rows = statement.query([]).map_err(database_error)?;
         let mut leg_statement = self
             .connection
             .prepare(
@@ -260,39 +248,10 @@ impl TradingStore {
                  ORDER BY role, target_index, order_id",
             )
             .map_err(database_error)?;
-        for row in rows {
-            let (
-                group_id,
-                account_id,
-                instrument_id,
-                kind,
-                status,
-                entry_order_id,
-                management,
-                template_id,
-                template_revision,
-                revision,
-            ) = row.map_err(database_error)?;
-            let management: StopManagement = serde_json::from_str::<ManagementJson>(&management)
-                .map_err(|error| {
-                    format!("stored order group management could not be decoded: {error}")
-                })?
-                .decode()?;
-            let kind = match kind.as_str() {
-                "bracket" => GroupKind::Bracket,
-                "oco" => GroupKind::Oco,
-                "protection" => GroupKind::Protection,
-                _ => return Err("stored order group kind is invalid".to_string()),
-            };
-            let status = match status.as_str() {
-                "pending" => GroupStatus::Pending,
-                "active" => GroupStatus::Active,
-                "completed" => GroupStatus::Completed,
-                "cancelled" => GroupStatus::Cancelled,
-                _ => return Err("stored order group status is invalid".to_string()),
-            };
+        while let Some(row) = rows.next().map_err(database_error)? {
+            let stored = StoredGroupRow::decode(row)?;
             let legs = leg_statement
-                .query_map([&group_id], |row| {
+                .query_map([&stored.group_id], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
@@ -304,21 +263,7 @@ impl TradingStore {
                 .map_err(database_error)?
                 .map(|row| decode_group_leg(row.map_err(database_error)?))
                 .collect::<Result<Vec<_>, String>>()?;
-            let group = build_order_group(
-                StoredGroupRow {
-                    group_id,
-                    account_id,
-                    instrument_id,
-                    kind,
-                    status,
-                    entry_order_id,
-                    management,
-                    template_id,
-                    template_revision,
-                    revision,
-                },
-                legs,
-            )?;
+            let group = build_order_group(stored, legs)?;
             groups.insert(group.group_id.clone(), group);
         }
         Ok(groups)
@@ -355,6 +300,51 @@ struct StoredGroupRow {
     template_id: Option<String>,
     template_revision: Option<u32>,
     revision: u32,
+}
+
+impl StoredGroupRow {
+    fn decode(row: &rusqlite::Row<'_>) -> Result<Self, String> {
+        let group_id = row.get::<_, String>(0).map_err(database_error)?;
+        let account_id = row.get::<_, String>(1).map_err(database_error)?;
+        let instrument_id = row.get::<_, String>(2).map_err(database_error)?;
+        let kind = row.get::<_, String>(3).map_err(database_error)?;
+        let status = row.get::<_, String>(4).map_err(database_error)?;
+        let entry_order_id = row.get::<_, Option<String>>(5).map_err(database_error)?;
+        let management = row.get::<_, String>(6).map_err(database_error)?;
+        let template_id = row.get::<_, Option<String>>(7).map_err(database_error)?;
+        let template_revision = row.get::<_, Option<u32>>(8).map_err(database_error)?;
+        let revision = row.get::<_, u32>(9).map_err(database_error)?;
+        let management: StopManagement = serde_json::from_str::<ManagementJson>(&management)
+            .map_err(|error| {
+                format!("stored order group management could not be decoded: {error}")
+            })?
+            .decode()?;
+        let kind = match kind.as_str() {
+            "bracket" => GroupKind::Bracket,
+            "oco" => GroupKind::Oco,
+            "protection" => GroupKind::Protection,
+            _ => return Err("stored order group kind is invalid".to_string()),
+        };
+        let status = match status.as_str() {
+            "pending" => GroupStatus::Pending,
+            "active" => GroupStatus::Active,
+            "completed" => GroupStatus::Completed,
+            "cancelled" => GroupStatus::Cancelled,
+            _ => return Err("stored order group status is invalid".to_string()),
+        };
+        Ok(Self {
+            group_id,
+            account_id,
+            instrument_id,
+            kind,
+            status,
+            entry_order_id,
+            management,
+            template_id,
+            template_revision,
+            revision,
+        })
+    }
 }
 
 /// Rebuilds one stored group from its decoded row and legs, validating it before it enters
@@ -430,35 +420,19 @@ impl TradingStore {
                  FROM strategy_templates ORDER BY template_id",
             )
             .map_err(database_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, u32>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, u32>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<u32>>(5)?,
-                    row.get::<_, Option<u32>>(6)?,
-                    row.get::<_, Option<u32>>(7)?,
-                    row.get::<_, Option<i32>>(8)?,
-                    row.get::<_, i64>(9)?,
-                ))
-            })
-            .map_err(database_error)?;
-        for row in rows {
-            let (
-                template_id,
-                revision,
-                name,
-                stop_offset_ticks,
-                targets,
-                trailing_activation_ticks,
-                trailing_distance_ticks,
-                break_even_activation_ticks,
-                break_even_offset_ticks,
-                enabled,
-            ) = row.map_err(database_error)?;
+        let mut rows = statement.query([]).map_err(database_error)?;
+        while let Some(row) = rows.next().map_err(database_error)? {
+            let template_id = row.get::<_, String>(0).map_err(database_error)?;
+            let revision = row.get::<_, u32>(1).map_err(database_error)?;
+            let name = row.get::<_, String>(2).map_err(database_error)?;
+            let stop_offset_ticks = row.get::<_, u32>(3).map_err(database_error)?;
+            let targets = row.get::<_, String>(4).map_err(database_error)?;
+            let trailing_activation_ticks = row.get::<_, Option<u32>>(5).map_err(database_error)?;
+            let trailing_distance_ticks = row.get::<_, Option<u32>>(6).map_err(database_error)?;
+            let break_even_activation_ticks =
+                row.get::<_, Option<u32>>(7).map_err(database_error)?;
+            let break_even_offset_ticks = row.get::<_, Option<i32>>(8).map_err(database_error)?;
+            let enabled = row.get::<_, i64>(9).map_err(database_error)?;
             let targets = serde_json::from_str::<Vec<BracketTarget>>(&targets)
                 .map_err(|error| format!("strategy targets could not be decoded: {error}"))?;
             let trailing_stop = match (trailing_activation_ticks, trailing_distance_ticks) {
@@ -538,31 +512,16 @@ impl TradingStore {
                  FROM managed_brackets WHERE status = 'awaiting_entry' ORDER BY bracket_id",
             )
             .map_err(database_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, Option<i64>>(6)?,
-                    row.get::<_, Option<u8>>(7)?,
-                ))
-            })
-            .map_err(database_error)?;
-        for row in rows {
-            let (
-                bracket_id,
-                template,
-                entry_client_order_id,
-                stop_client_order_id,
-                target_client_order_ids,
-                status,
-                entry_price_units,
-                entry_price_scale,
-            ) = row.map_err(database_error)?;
+        let mut rows = statement.query([]).map_err(database_error)?;
+        while let Some(row) = rows.next().map_err(database_error)? {
+            let bracket_id = row.get::<_, String>(0).map_err(database_error)?;
+            let template = row.get::<_, String>(1).map_err(database_error)?;
+            let entry_client_order_id = row.get::<_, String>(2).map_err(database_error)?;
+            let stop_client_order_id = row.get::<_, Option<String>>(3).map_err(database_error)?;
+            let target_client_order_ids = row.get::<_, String>(4).map_err(database_error)?;
+            let status = row.get::<_, String>(5).map_err(database_error)?;
+            let entry_price_units = row.get::<_, Option<i64>>(6).map_err(database_error)?;
+            let entry_price_scale = row.get::<_, Option<u8>>(7).map_err(database_error)?;
             let target_client_order_ids =
                 serde_json::from_str::<Vec<String>>(&target_client_order_ids)
                     .map_err(|error| {
@@ -584,7 +543,7 @@ impl TradingStore {
                 return Err("stored managed bracket entry price is incomplete".to_string());
             }
             let bracket = BracketView {
-                bracket_id: bracket_id.clone(),
+                bracket_id,
                 template,
                 entry_client_order_id: ClientOrderId::try_new(entry_client_order_id)
                     .map_err(|error| error.to_string())?,
@@ -613,9 +572,8 @@ mod group_step_tests {
     use aeris_instruments::InstrumentId;
     use aeris_trading::{OrderId, TradingAccountId};
 
-    #[test]
-    fn group_step_rolls_back_on_last_leg_and_retries_without_orphan_members() {
-        let connection = Connection::open_in_memory().unwrap();
+    fn store_failing_on_last_leg() -> TradingStore {
+        let connection = Connection::open_in_memory().expect("open test database");
         super::super::create_schema_at(&connection, 23);
         connection
             .execute_batch(
@@ -636,28 +594,33 @@ mod group_step_tests {
              CREATE TRIGGER fail_last_leg BEFORE INSERT ON order_group_legs
              WHEN NEW.order_id='target' BEGIN SELECT RAISE(ABORT,'last leg failure'); END;",
             )
-            .unwrap();
-        let mut store = TradingStore {
+            .expect("execute test SQL batch");
+        TradingStore {
             connection,
             retention: TradingRetention::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn group_step_rolls_back_on_last_leg_and_retries_without_orphan_members() {
+        let mut store = store_failing_on_last_leg();
         let mut step = OrderStep::new(1);
         step.groups.push(OrderGroup {
             group_id: "entry-client".into(),
-            account_id: TradingAccountId::try_new("sim").unwrap(),
-            instrument_id: InstrumentId::try_new("BTC-USDC").unwrap(),
+            account_id: TradingAccountId::try_new("sim").expect("valid trading account id"),
+            instrument_id: InstrumentId::try_new("BTC-USDC").expect("valid instrument id"),
             kind: GroupKind::Bracket,
             status: GroupStatus::Pending,
-            entry: Some(OrderId::try_new("entry").unwrap()),
+            entry: Some(OrderId::try_new("entry").expect("valid order id")),
             legs: vec![
                 GroupLeg {
-                    order_id: OrderId::try_new("stop").unwrap(),
+                    order_id: OrderId::try_new("stop").expect("valid order id"),
                     role: LegRole::StopLoss,
                     offset_ticks: Some(8),
                     allocation_percent: None,
                 },
                 GroupLeg {
-                    order_id: OrderId::try_new("target").unwrap(),
+                    order_id: OrderId::try_new("target").expect("valid order id"),
                     role: LegRole::TakeProfit { index: 0 },
                     offset_ticks: Some(8),
                     allocation_percent: Some(100),
@@ -667,7 +630,7 @@ mod group_step_tests {
             template: Some(("managed-bracket".into(), 1)),
             revision: 1,
         });
-        let before = store.revision().unwrap();
+        let before = store.revision().expect("revision should succeed");
         assert!(store.commit_order_step(&step).is_err());
         for table in ["order_groups", "order_group_legs"] {
             assert_eq!(
@@ -675,17 +638,19 @@ mod group_step_tests {
                     .connection
                     .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row
                         .get::<_, i64>(0))
-                    .unwrap(),
+                    .expect("query test row"),
                 0,
                 "{table} must roll back"
             );
         }
-        assert_eq!(store.revision().unwrap(), before);
+        assert_eq!(store.revision().expect("revision should succeed"), before);
         store
             .connection
             .execute_batch("DROP TRIGGER fail_last_leg")
-            .unwrap();
-        store.commit_order_step(&step).unwrap();
+            .expect("execute test SQL batch");
+        store
+            .commit_order_step(&step)
+            .expect("commit_order_step should succeed");
         assert_eq!(
             store
                 .connection
@@ -694,14 +659,14 @@ mod group_step_tests {
                     [],
                     |row| row.get::<_, i64>(0)
                 )
-                .unwrap(),
+                .expect("query test row"),
             2
         );
     }
 
     #[test]
     fn group_step_rejects_a_member_from_another_account() {
-        let connection = Connection::open_in_memory().unwrap();
+        let connection = Connection::open_in_memory().expect("open test database");
         super::super::create_schema_at(&connection, 23);
         connection
             .execute_batch(
@@ -721,7 +686,7 @@ mod group_step_tests {
                     ('target','target-client','other','BTC-USDC','sell','limit','gtc',
                      1,0,0,0,'inactive',1,'{}');",
             )
-            .unwrap();
+            .expect("execute test SQL batch");
         let mut store = TradingStore {
             connection,
             retention: TradingRetention::default(),
@@ -729,20 +694,20 @@ mod group_step_tests {
         let mut step = OrderStep::new(1);
         step.groups.push(OrderGroup {
             group_id: "cross-account".into(),
-            account_id: TradingAccountId::try_new("sim").unwrap(),
-            instrument_id: InstrumentId::try_new("BTC-USDC").unwrap(),
+            account_id: TradingAccountId::try_new("sim").expect("valid trading account id"),
+            instrument_id: InstrumentId::try_new("BTC-USDC").expect("valid instrument id"),
             kind: GroupKind::Bracket,
             status: GroupStatus::Pending,
-            entry: Some(OrderId::try_new("entry").unwrap()),
+            entry: Some(OrderId::try_new("entry").expect("valid order id")),
             legs: vec![
                 GroupLeg {
-                    order_id: OrderId::try_new("stop").unwrap(),
+                    order_id: OrderId::try_new("stop").expect("valid order id"),
                     role: LegRole::StopLoss,
                     offset_ticks: Some(8),
                     allocation_percent: None,
                 },
                 GroupLeg {
-                    order_id: OrderId::try_new("target").unwrap(),
+                    order_id: OrderId::try_new("target").expect("valid order id"),
                     role: LegRole::TakeProfit { index: 0 },
                     offset_ticks: Some(8),
                     allocation_percent: Some(100),
@@ -758,7 +723,7 @@ mod group_step_tests {
                 .connection
                 .query_row("SELECT count(*) FROM order_groups", [], |row| row
                     .get::<_, i64>(0))
-                .unwrap(),
+                .expect("query test row"),
             0
         );
     }

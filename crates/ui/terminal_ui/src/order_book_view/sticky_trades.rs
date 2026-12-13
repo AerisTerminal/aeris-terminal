@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -36,7 +37,7 @@ pub(super) struct StickyInsideTrades {
     sells: BTreeMap<i64, StickySideEntry>,
     buys: BTreeMap<i64, StickySideEntry>,
     /// Merged read-ready projection passed into grouped row lookups.
-    projected: BTreeMap<i64, AggressorTradeVolumes>,
+    projected: Arc<BTreeMap<i64, AggressorTradeVolumes>>,
     last_traded_price: Option<i64>,
 }
 
@@ -44,7 +45,7 @@ impl StickyInsideTrades {
     pub(super) fn clear(&mut self) {
         self.sells.clear();
         self.buys.clear();
-        self.projected.clear();
+        self.projected = Arc::default();
     }
 
     pub(super) fn reset_for_instrument(&mut self) {
@@ -52,7 +53,7 @@ impl StickyInsideTrades {
         self.prev_cumulative.clear();
         self.sells.clear();
         self.buys.clear();
-        self.projected.clear();
+        self.projected = Arc::default();
         self.last_traded_price = None;
     }
 
@@ -60,7 +61,7 @@ impl StickyInsideTrades {
         self.last_traded_price
     }
 
-    pub(super) const fn volumes(&self) -> &BTreeMap<i64, AggressorTradeVolumes> {
+    pub(super) const fn volumes(&self) -> &Arc<BTreeMap<i64, AggressorTradeVolumes>> {
         &self.projected
     }
 
@@ -145,16 +146,23 @@ impl StickyInsideTrades {
     }
 
     fn rebuild_projection(&mut self) {
-        self.projected.clear();
+        // A still-visible list owns the preceding projection. Rebuild into an
+        // empty map instead of copying its nodes just to clear them.
+        let mut map = BTreeMap::<i64, AggressorTradeVolumes>::new();
         for (&price, entry) in &self.sells {
             if entry.quantity > 0 {
-                self.projected.entry(price).or_default().sell = entry.quantity;
+                map.entry(price).or_default().sell = entry.quantity;
             }
         }
         for (&price, entry) in &self.buys {
             if entry.quantity > 0 {
-                self.projected.entry(price).or_default().buy = entry.quantity;
+                map.entry(price).or_default().buy = entry.quantity;
             }
+        }
+        if let Some(projection) = Arc::get_mut(&mut self.projected) {
+            *projection = map;
+        } else {
+            self.projected = Arc::new(map);
         }
     }
 }
@@ -286,6 +294,23 @@ impl SizeChangeCueTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rendered_rows_keep_their_snapshot_across_updates_and_reset() {
+        let mut sticky = StickyInsideTrades::default();
+        let mut cumulative = BTreeMap::from([(100, AggressorTradeVolumes { sell: 5, buy: 0 })]);
+        let now = Instant::now();
+        sticky.update(&cumulative, Some(100), None, now);
+        let first = Arc::clone(sticky.volumes());
+        assert!(Arc::ptr_eq(&first, sticky.volumes()));
+        cumulative.get_mut(&100).expect("inside bid").sell = 9;
+        sticky.update(&cumulative, Some(100), None, now);
+        assert_eq!(first[&100].sell, 5);
+        assert_eq!(sticky.volumes()[&100].sell, 9);
+        sticky.clear();
+        assert!(sticky.volumes().is_empty());
+        assert_eq!(first[&100].sell, 5);
+    }
 
     #[test]
     fn sticky_inside_trades_accumulate_at_touch_and_reset_on_revisit_or_linger() {

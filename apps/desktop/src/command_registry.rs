@@ -545,9 +545,7 @@ const fn same_text(left: &str, right: &str) -> bool {
 /// Chords with the Windows or Command key belong to the system, so none holds it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShortcutChord {
-    control: bool,
-    alt: bool,
-    shift: bool,
+    modifiers: Modifiers,
     key: ShortcutKey,
 }
 
@@ -562,9 +560,13 @@ impl ShortcutChord {
     pub const fn named(name: &'static str) -> Self {
         match ShortcutKey::new(name) {
             Some(key) => Self {
-                control: false,
-                alt: false,
-                shift: false,
+                modifiers: Modifiers {
+                    control: false,
+                    alt: false,
+                    shift: false,
+                    platform: false,
+                    function: false,
+                },
                 key,
             },
             None => panic!("shortcut keys are short lowercase ASCII key names"),
@@ -574,20 +576,32 @@ impl ShortcutChord {
     #[must_use]
     pub const fn ctrl(self) -> Self {
         Self {
-            control: true,
+            modifiers: Modifiers {
+                control: true,
+                ..self.modifiers
+            },
             ..self
         }
     }
 
     #[must_use]
     pub const fn alt(self) -> Self {
-        Self { alt: true, ..self }
+        Self {
+            modifiers: Modifiers {
+                alt: true,
+                ..self.modifiers
+            },
+            ..self
+        }
     }
 
     #[must_use]
     pub const fn shift(self) -> Self {
         Self {
-            shift: true,
+            modifiers: Modifiers {
+                shift: true,
+                ..self.modifiers
+            },
             ..self
         }
     }
@@ -608,9 +622,10 @@ impl ShortcutChord {
         }
         let key = ShortcutKey::new(&keystroke.key).ok_or(ShortcutRefusal::Unsupported)?;
         Ok(Self {
-            control: keystroke.modifiers.control,
-            alt: keystroke.modifiers.alt,
-            shift: keystroke.modifiers.shift,
+            modifiers: Modifiers {
+                function: false,
+                ..keystroke.modifiers
+            },
             key,
         })
     }
@@ -642,21 +657,24 @@ impl ShortcutChord {
         }
         let key = ShortcutKey::new(rest)?;
         Some(Self {
-            control,
-            alt,
-            shift,
+            modifiers: Modifiers {
+                control,
+                alt,
+                shift,
+                ..Modifiers::default()
+            },
             key,
         })
     }
 
     /// The chord as GPUI key bindings and saved overrides write it: `ctrl-alt-shift-<key>`.
     #[must_use]
-    pub fn source(&self) -> String {
+    pub fn source(self) -> String {
         let mut source = String::new();
         for (held, modifier) in [
-            (self.control, "ctrl-"),
-            (self.alt, "alt-"),
-            (self.shift, "shift-"),
+            (self.modifiers.control, "ctrl-"),
+            (self.modifiers.alt, "alt-"),
+            (self.modifiers.shift, "shift-"),
         ] {
             if held {
                 source.push_str(modifier);
@@ -669,11 +687,11 @@ impl ShortcutChord {
     /// The keys as people write them, for keycaps: Ctrl+Shift+PageUp is `Ctrl`, `Shift`,
     /// `Page Up`.
     #[must_use]
-    pub fn keys(&self) -> Vec<String> {
+    pub fn keys(self) -> Vec<String> {
         [
-            (self.control, "Ctrl"),
-            (self.alt, "Alt"),
-            (self.shift, "Shift"),
+            (self.modifiers.control, "Ctrl"),
+            (self.modifiers.alt, "Alt"),
+            (self.modifiers.shift, "Shift"),
         ]
         .into_iter()
         .filter(|&(held, _)| held)
@@ -684,22 +702,14 @@ impl ShortcutChord {
 
     /// The shortcut written for people, such as `Ctrl+Shift+K`.
     #[must_use]
-    pub fn label(&self) -> String {
+    pub fn label(self) -> String {
         self.keys().join("+")
     }
 
     /// Whether `keystroke` presses exactly this chord.
     #[must_use]
-    pub fn matches(&self, keystroke: &Keystroke) -> bool {
-        keystroke.key == self.key.name()
-            && keystroke.modifiers
-                == Modifiers {
-                    control: self.control,
-                    alt: self.alt,
-                    shift: self.shift,
-                    platform: false,
-                    function: false,
-                }
+    pub fn matches(self, keystroke: &Keystroke) -> bool {
+        keystroke.key == self.key.name() && keystroke.modifiers == self.modifiers
     }
 
     /// Without Ctrl or Alt a window-wide binding would take the key away from typing; only
@@ -711,23 +721,28 @@ impl ShortcutChord {
             .strip_prefix('f')
             .and_then(|number| number.parse::<u8>().ok())
             .is_some_and(|number| (1..=24).contains(&number));
-        !(self.control || self.alt || function_key)
+        !(self.modifiers.control || self.modifiers.alt || function_key)
     }
 
     /// The chord in two bytes, its key code and its modifiers, for a [`ShortcutOverrides`]
     /// slot. It is never [`DEFAULT_SLOT`] or [`UNBOUND_SLOT`]: every key code is at least `!`.
     fn code(self) -> u16 {
-        let modifiers =
-            u8::from(self.control) | u8::from(self.alt) << 1 | u8::from(self.shift) << 2;
+        let modifiers = u8::from(self.modifiers.control)
+            | u8::from(self.modifiers.alt) << 1
+            | u8::from(self.modifiers.shift) << 2;
         u16::from_le_bytes([self.key.0, modifiers])
     }
 
     const fn from_code(code: u16) -> Self {
         let [key, modifiers] = code.to_le_bytes();
         Self {
-            control: modifiers & 1 != 0,
-            alt: modifiers & 2 != 0,
-            shift: modifiers & 4 != 0,
+            modifiers: Modifiers {
+                control: modifiers & 1 != 0,
+                alt: modifiers & 2 != 0,
+                shift: modifiers & 4 != 0,
+                platform: false,
+                function: false,
+            },
             key: ShortcutKey(key),
         }
     }
@@ -973,7 +988,7 @@ impl ShortcutOverrides {
 
     /// The saved form: one entry per changed command, in registry order.
     #[must_use]
-    pub fn to_workspace(&self) -> Vec<WorkspaceShortcutOverrideState> {
+    pub fn workspace_overrides(&self) -> Vec<WorkspaceShortcutOverrideState> {
         CommandId::ALL
             .into_iter()
             .filter_map(|id| {
@@ -1555,6 +1570,21 @@ mod tests {
         assert_eq!(CommandId::from_persisted_id("retired_command"), None);
     }
 
+    fn refusal(
+        commands: &[CommandSpec],
+        workspace: &[WorkspaceShortcutSpec],
+        chart_keys: &[Keystroke],
+    ) -> ShortcutRefusal {
+        validate_chords(
+            commands,
+            &ShortcutOverrides::default(),
+            workspace,
+            chart_keys,
+        )
+        .expect_err("conflict")
+        .refusal
+    }
+
     #[test]
     fn chord_validation_rejects_duplicates_system_keys_and_chart_keys() {
         const CTRL_B: &[ShortcutChord] = &[ctrl("b")];
@@ -1570,13 +1600,6 @@ mod tests {
         let sell = CommandSpec {
             chords: CTRL_B,
             ..*command(CommandId::SellMarket)
-        };
-        let refusal = |commands: &[CommandSpec],
-                       workspace: &[WorkspaceShortcutSpec],
-                       chart_keys: &[Keystroke]| {
-            validate_chords(commands, &none, workspace, chart_keys)
-                .expect_err("conflict")
-                .refusal
         };
         let conflict = validate_chords(&[*buy, sell], &none, &[], &[]).expect_err("duplicate");
         assert_eq!(
@@ -1733,6 +1756,7 @@ mod tests {
         assert_eq!(
             none.chords(CommandId::KillSwitch)
                 .first()
+                .copied()
                 .map(ShortcutChord::label)
                 .as_deref(),
             Some("Ctrl+Shift+K")
@@ -1749,21 +1773,22 @@ mod tests {
         );
     }
 
+    fn labels(rows: &[ShortcutRow]) -> Vec<(&'static str, String)> {
+        rows.iter()
+            .map(|row| {
+                let keys = row
+                    .triggers
+                    .iter()
+                    .map(|trigger| trigger.keys().join("+"))
+                    .collect::<Vec<_>>();
+                (tr!(row.title), keys.join(" or "))
+            })
+            .collect::<Vec<_>>()
+    }
+
     #[test]
     fn shortcut_sections_list_every_shortcut_once_trading_first() {
         let sections = shortcut_sections(&ShortcutOverrides::default());
-        let labels = |rows: &[ShortcutRow]| {
-            rows.iter()
-                .map(|row| {
-                    let keys = row
-                        .triggers
-                        .iter()
-                        .map(|trigger| trigger.keys().join("+"))
-                        .collect::<Vec<_>>();
-                    (tr!(row.title), keys.join(" or "))
-                })
-                .collect::<Vec<_>>()
-        };
         let (group, trading) = &sections[0];
         assert_eq!(*group, CommandGroup::Trading);
         assert_eq!(
@@ -1821,7 +1846,10 @@ mod tests {
             "Buy market",
             "the short title is its own text, not a slice of the translated title"
         );
+    }
 
+    #[test]
+    fn rebound_shortcut_marks_the_trading_row_customized() {
         let rebound = ShortcutOverrides::default()
             .bind(CommandId::BuyMarket, ctrl("b").shift(), &[])
             .expect("free chord");
@@ -1835,7 +1863,7 @@ mod tests {
     }
 
     #[test]
-    fn overrides_bind_unbind_and_reset_only_what_fits_beside_the_other_shortcuts() {
+    fn binding_checks_reserved_chords_and_accepts_function_keys() {
         let chart_keys = [Keystroke::parse("ctrl-z").expect("chart key")];
         let none = ShortcutOverrides::default();
         let bind =
@@ -1881,7 +1909,14 @@ mod tests {
             function_key.chords(CommandId::ToggleOneClickTrading),
             [ShortcutChord::named("f8")]
         );
+    }
 
+    #[test]
+    fn overrides_bind_unbind_and_reset_only_what_fits_beside_the_other_shortcuts() {
+        let chart_keys = [Keystroke::parse("ctrl-z").expect("chart key")];
+        let none = ShortcutOverrides::default();
+        let bind =
+            |overrides: &ShortcutOverrides, id, chord| overrides.bind(id, chord, &chart_keys);
         let moved = bind(&none, CommandId::BuyMarket, ctrl("b").shift()).expect("free chord");
         assert_eq!(moved.chords(CommandId::BuyMarket), [ctrl("b").shift()]);
         let swapped = bind(&moved, CommandId::SellMarket, ctrl("b")).expect("Ctrl+B is free now");
@@ -1926,7 +1961,7 @@ mod tests {
             .bind(CommandId::BuyMarket, ctrl("b").shift(), &chart_keys)
             .expect("free chord")
             .unbind(CommandId::KillSwitch);
-        let saved_form = overrides.to_workspace();
+        let saved_form = overrides.workspace_overrides();
         assert_eq!(
             saved_form,
             [
@@ -1962,7 +1997,7 @@ mod tests {
             &chart_keys,
         );
         assert_eq!(
-            restored.to_workspace(),
+            restored.workspace_overrides(),
             [saved("cancel_all", "ctrl-alt-c")],
             "unknown and palette-only commands, unreadable chords, repeats and chords that \
              clash with the chart, another command or typing are skipped"

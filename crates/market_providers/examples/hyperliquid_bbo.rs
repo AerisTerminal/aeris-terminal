@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn run(market: &MarketService, symbol: &str, seconds: u64) -> Result<(), String> {
+fn search(market: &MarketService, symbol: &str) -> Result<(), String> {
     market.attach(1)?;
     market.register_consumer(1, 1, 1)?;
     market.search_provider_instruments(
@@ -25,6 +25,10 @@ fn run(market: &MarketService, symbol: &str, seconds: u64) -> Result<(), String>
             exchange: None,
         },
     )?;
+    Ok(())
+}
+fn run(market: &MarketService, symbol: &str, seconds: u64) -> Result<(), String> {
+    search(market, symbol)?;
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut selected = false;
     let mut lease = None;
@@ -74,29 +78,8 @@ fn run(market: &MarketService, symbol: &str, seconds: u64) -> Result<(), String>
                 _ => {}
             }
         }
-        if let Some(state) = lease
-            .as_ref()
-            .and_then(aeris_market_runtime::QuoteSubscription::latest)
-        {
-            let quote = state.quote;
-            if quote.bid.units() <= 0
-                || quote.ask.units() <= quote.bid.units()
-                || quote.bid.scale() != quote.ask.scale()
-            {
-                return Err("invalid live best bid or offer".into());
-            }
-            let touch = (quote.bid.units(), quote.ask.units());
-            if seen != Some(touch) {
-                println!(
-                    "BBO bid={} ask={} scale={} source_sequence={:?}",
-                    touch.0,
-                    touch.1,
-                    quote.bid.scale(),
-                    quote.source_sequence
-                );
-                seen = Some(touch);
-                count += 1;
-            }
+        if let Some(lease) = lease.as_ref() {
+            record_touch(lease, &mut seen, &mut count)?;
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -106,6 +89,35 @@ fn run(market: &MarketService, symbol: &str, seconds: u64) -> Result<(), String>
         return Err(format!("expected five live BBO updates, received {count}"));
     }
     println!("BBO updates={count} chart_series=0");
+    Ok(())
+}
+
+fn record_touch(
+    lease: &aeris_market_runtime::QuoteSubscription,
+    seen: &mut Option<(i64, i64)>,
+    count: &mut usize,
+) -> Result<(), String> {
+    if let Some(state) = lease.latest() {
+        let quote = state.quote;
+        if quote.bid.units() <= 0
+            || quote.ask.units() <= quote.bid.units()
+            || quote.bid.scale() != quote.ask.scale()
+        {
+            return Err("invalid live best bid or offer".into());
+        }
+        let touch = (quote.bid.units(), quote.ask.units());
+        if *seen != Some(touch) {
+            println!(
+                "BBO bid={} ask={} scale={} source_sequence={:?}",
+                touch.0,
+                touch.1,
+                quote.bid.scale(),
+                quote.source_sequence
+            );
+            *seen = Some(touch);
+            *count += 1;
+        }
+    }
     Ok(())
 }
 

@@ -461,18 +461,7 @@ impl MboBookAssembler {
         }
         // Levels without a sequence contribute orders but no baseline evidence;
         // every level that carries one must agree.
-        if let Some(sequence) = level.sequence_number {
-            if self
-                .snapshot_sequence
-                .is_some_and(|snapshot| snapshot != sequence)
-            {
-                return Err((
-                    ProviderInvalidationReason::SequenceGap,
-                    RetryDisposition::Transient,
-                ));
-            }
-            self.snapshot_sequence = Some(sequence);
-        }
+        self.snapshot_sequence = self.snapshot_baseline(level.sequence_number)?;
         if self.updates_before_snapshot.is_none() {
             self.updates_before_snapshot = Some(self.pending_updates.len());
         }
@@ -510,6 +499,20 @@ impl MboBookAssembler {
         Ok(MboBookOutcome::Pending)
     }
 
+    /// Sequenced levels and the completion must describe the same image.
+    fn snapshot_baseline(
+        &self,
+        incoming: Option<u64>,
+    ) -> Result<Option<u64>, (ProviderInvalidationReason, RetryDisposition)> {
+        match (self.snapshot_sequence, incoming) {
+            (Some(previous), Some(next)) if previous != next => Err((
+                ProviderInvalidationReason::SequenceGap,
+                RetryDisposition::Transient,
+            )),
+            (previous, next) => Ok(previous.or(next)),
+        }
+    }
+
     fn finish_snapshot(
         &mut self,
         completion_sequence: Option<u64>,
@@ -519,16 +522,7 @@ impl MboBookAssembler {
         if self.ready || self.disabled {
             return Ok(MboBookOutcome::IgnoredStale);
         }
-        let baseline = match (self.snapshot_sequence, completion_sequence) {
-            (Some(snapshot), Some(completion)) if snapshot != completion => {
-                return Err((
-                    ProviderInvalidationReason::SequenceGap,
-                    RetryDisposition::Transient,
-                ));
-            }
-            (Some(snapshot), _) => Some(snapshot),
-            (None, completion) => completion,
-        };
+        let baseline = self.snapshot_baseline(completion_sequence)?;
         let updates_before_snapshot = self
             .updates_before_snapshot
             .take()
@@ -849,7 +843,7 @@ impl CanonicalSessionState {
 
     fn install_books(&mut self, instrument: &RithmicProviderInstrument) {
         let instrument_id = &instrument.descriptor.instrument_id;
-        if instrument.order_book {
+        if instrument.subscription.order_book() {
             self.price_books
                 .insert(instrument_id.clone(), PriceLevelBook::default());
         }
@@ -883,55 +877,8 @@ impl CanonicalSessionState {
             DecodedMarketMessage::OrderBook(update) => {
                 self.convert_price_levels(&update, source_ordinal, received_unix_nanos)
             }
-            DecodedMarketMessage::DepthByOrderSnapshot(DepthByOrderSnapshotMessage::Level(
-                level,
-            )) => {
-                let Some(instrument) = self.instrument(&level.identity).cloned() else {
-                    return Ok(None);
-                };
-                self.advance_order_levels(
-                    &instrument,
-                    source_ordinal,
-                    received_unix_nanos,
-                    |book, price_scale, quantity_scale| {
-                        book.accept_snapshot_level(level, price_scale, quantity_scale)
-                    },
-                )
-            }
-            DecodedMarketMessage::DepthByOrderSnapshot(
-                DepthByOrderSnapshotMessage::LevelRejected {
-                    identity,
-                    rejection,
-                },
-            ) => self.reject_order_level_snapshot(identity.as_ref(), rejection),
-            DecodedMarketMessage::DepthByOrderSnapshot(DepthByOrderSnapshotMessage::Complete {
-                outcome,
-                identity,
-                sequence_number,
-            }) => {
-                let instrument = if let Some(identity) = identity.as_ref() {
-                    let Some(instrument) = self.instrument(identity).cloned() else {
-                        return Ok(None);
-                    };
-                    instrument
-                } else if let Some(instrument) = self.anonymous_completion_owner() {
-                    instrument
-                } else {
-                    return Ok(None);
-                };
-                self.advance_order_levels(
-                    &instrument,
-                    source_ordinal,
-                    received_unix_nanos,
-                    |book, price_scale, quantity_scale| {
-                        book.complete_snapshot(
-                            outcome,
-                            sequence_number,
-                            price_scale,
-                            quantity_scale,
-                        )
-                    },
-                )
+            DecodedMarketMessage::DepthByOrderSnapshot(snapshot) => {
+                self.convert_order_snapshot(snapshot, source_ordinal, received_unix_nanos)
             }
             DecodedMarketMessage::DepthByOrder(update) => {
                 let Some(instrument) = self.instrument(&update.identity).cloned() else {
@@ -974,6 +921,65 @@ impl CanonicalSessionState {
                     }
                 }
                 Ok(first)
+            }
+        }
+    }
+
+    fn convert_order_snapshot(
+        &mut self,
+        message: DepthByOrderSnapshotMessage,
+        source_ordinal: u64,
+        received_unix_nanos: i64,
+    ) -> Result<Option<MarketEvent>, (ProviderInvalidationReason, RetryDisposition)> {
+        match message {
+            DepthByOrderSnapshotMessage::Level(level) => {
+                let Some(instrument) = self.instrument(&level.identity).cloned() else {
+                    return Ok(None);
+                };
+                self.advance_order_levels(
+                    &instrument,
+                    source_ordinal,
+                    received_unix_nanos,
+                    |book, price_scale, quantity_scale| {
+                        book.accept_snapshot_level(level, price_scale, quantity_scale)
+                    },
+                )
+            }
+            DepthByOrderSnapshotMessage::LevelRejected {
+                identity,
+                rejection,
+            } => {
+                self.reject_order_level_snapshot(identity.as_ref(), rejection);
+                Ok(None)
+            }
+            DepthByOrderSnapshotMessage::Complete {
+                outcome,
+                identity,
+                sequence_number,
+            } => {
+                let instrument = if let Some(identity) = identity.as_ref() {
+                    let Some(instrument) = self.instrument(identity).cloned() else {
+                        return Ok(None);
+                    };
+                    instrument
+                } else if let Some(instrument) = self.anonymous_completion_owner() {
+                    instrument
+                } else {
+                    return Ok(None);
+                };
+                self.advance_order_levels(
+                    &instrument,
+                    source_ordinal,
+                    received_unix_nanos,
+                    |book, price_scale, quantity_scale| {
+                        book.complete_snapshot(
+                            outcome,
+                            sequence_number,
+                            price_scale,
+                            quantity_scale,
+                        )
+                    },
+                )
             }
         }
     }
@@ -1086,13 +1092,13 @@ impl CanonicalSessionState {
         &mut self,
         identity: Option<&MarketIdentity>,
         rejection: DepthByOrderSnapshotRejection,
-    ) -> Result<Option<MarketEvent>, (ProviderInvalidationReason, RetryDisposition)> {
+    ) {
         if let Some(identity) = identity {
             let Some(instrument_id) = self
                 .instrument(identity)
                 .map(|instrument| instrument.descriptor.instrument_id.clone())
             else {
-                return Ok(None);
+                return;
             };
             if let Some(assembler) = self.mbo_books.get_mut(&instrument_id) {
                 assembler.reject_snapshot_level(rejection);
@@ -1103,7 +1109,6 @@ impl CanonicalSessionState {
                 assembler.reject_snapshot_level(rejection);
             }
         }
-        Ok(None)
     }
 
     /// Runs one order-level step on the instrument's book and publishes what
@@ -1740,22 +1745,9 @@ mod tests {
     #[test]
     fn mbo_snapshot_atomically_replays_interleaved_live_updates() {
         let mut assembler = MboBookAssembler::new(identity());
-        let live = crate::DepthByOrderUpdate {
-            identity: identity(),
-            sequence_number: Some(41),
-            mutations: vec![DepthByOrderMutation {
-                kind: DepthByOrderMutationKind::Change,
-                side: DepthByOrderSide::Bid,
-                price: 5_100.0,
-                previous_price: Some(5_100.0),
-                size: 5,
-                priority: 13,
-                exchange_order_id: "bid-1".to_string(),
-            }],
-            timestamp: Some(timestamp()),
-            source_timestamp: None,
-            jop_timestamp: None,
-        };
+        let mut live = bid_update(Some(41), DepthByOrderMutationKind::Change, "bid-1");
+        live.mutations[0].size = 5;
+        live.mutations[0].priority = 13;
         assert!(matches!(
             assembler
                 .accept_update(live, 2, 2)
@@ -1765,24 +1757,7 @@ mod tests {
         assert!(!assembler.ready());
 
         for level in [
-            DepthByOrderSnapshotLevel {
-                identity: identity(),
-                sequence_number: Some(40),
-                side: DepthByOrderSide::Bid,
-                price: 5_100.0,
-                orders: vec![
-                    crate::DepthByOrderSnapshotOrder {
-                        size: 2,
-                        priority: 11,
-                        exchange_order_id: "bid-1".to_string(),
-                    },
-                    crate::DepthByOrderSnapshotOrder {
-                        size: 3,
-                        priority: 12,
-                        exchange_order_id: "bid-2".to_string(),
-                    },
-                ],
-            },
+            bid_level(Some(40)),
             DepthByOrderSnapshotLevel {
                 identity: identity(),
                 sequence_number: Some(40),
@@ -2038,6 +2013,29 @@ mod tests {
 
     /// Rithmic Test answers a snapshot request with levels and a completion
     /// that carry no sequence, followed by sequenced live updates.
+    fn assert_stale_after_live_baseline(assembler: &mut MboBookAssembler) {
+        assert!(matches!(
+            assembler
+                .finish_initial_image(&DecodedDepthByOrderEndEvent {
+                    identities: vec![identity()],
+                    sequence_number: Some(650),
+                    timestamp: Some(timestamp()),
+                })
+                .expect("a marker at or below the live baseline is stale"),
+            MboBookOutcome::IgnoredStale
+        ));
+        assert!(matches!(
+            assembler
+                .accept_update(
+                    bid_update(Some(700), DepthByOrderMutationKind::Change, "bid-1"),
+                    2,
+                    2
+                )
+                .expect("a replayed sequence is stale"),
+            MboBookOutcome::IgnoredStale
+        ));
+    }
+
     #[test]
     fn unsequenced_snapshot_installs_and_checks_continuity_from_the_first_live_sequence() {
         let mut assembler = MboBookAssembler::new(identity());
@@ -2073,26 +2071,7 @@ mod tests {
             ]
         );
 
-        assert!(matches!(
-            assembler
-                .finish_initial_image(&DecodedDepthByOrderEndEvent {
-                    identities: vec![identity()],
-                    sequence_number: Some(650),
-                    timestamp: Some(timestamp()),
-                })
-                .expect("a marker at or below the live baseline is stale"),
-            MboBookOutcome::IgnoredStale
-        ));
-        assert!(matches!(
-            assembler
-                .accept_update(
-                    bid_update(Some(700), DepthByOrderMutationKind::Change, "bid-1"),
-                    2,
-                    2
-                )
-                .expect("a replayed sequence is stale"),
-            MboBookOutcome::IgnoredStale
-        ));
+        assert_stale_after_live_baseline(&mut assembler);
         let (_, _, changes) = published_update(
             assembler
                 .accept_update(

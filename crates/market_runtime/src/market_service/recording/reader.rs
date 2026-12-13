@@ -322,16 +322,39 @@ fn period_of(at: i64, period_seconds: i64) -> Option<(i64, i64, u64)> {
     ))
 }
 
-/// Builds fixed-period bars from the recorded trades in `window`, bucketed
-/// like the coordinator's trade-built bars (whole periods from the Unix epoch
-/// on the history clock). Work is bounded by the trades in the window.
-pub(super) fn trade_history(session: &RecordedSession, window: &HistoryWindow) -> TradeHistory {
-    let Some(period_nanos) = window.period_seconds.checked_mul(NANOS_PER_SECOND) else {
-        return TradeHistory::default();
-    };
-    if window.period_seconds <= 0 || window.maximum_bars == 0 {
-        return TradeHistory::default();
+fn aggregate_recorded_trade(
+    bars: &mut VecDeque<(MarketBar, u32)>,
+    trade: &MarketTrade,
+    period: (i64, i64, u64),
+) {
+    let (open_seconds, open, sequence) = period;
+    match bars.back_mut() {
+        Some((bar, trades)) if bar.exchange_timestamp_unix_nanos == open => {
+            bar.high = bar.high.max(trade.price);
+            bar.low = bar.low.min(trade.price);
+            bar.close = trade.price;
+            bar.volume = bar.volume.saturating_add(trade.quantity);
+            *trades = trades.saturating_add(1);
+        }
+        _ => {
+            bars.push_back((
+                MarketBar {
+                    source_sequence: sequence,
+                    exchange_timestamp_seconds: open_seconds,
+                    exchange_timestamp_unix_nanos: open,
+                    open: trade.price,
+                    high: trade.price,
+                    low: trade.price,
+                    close: trade.price,
+                    volume: trade.quantity,
+                },
+                1,
+            ));
+        }
     }
+}
+
+fn history_bounds(window: &HistoryWindow, period_nanos: i64) -> (i64, i64) {
     let span = i64::try_from(window.maximum_bars)
         .unwrap_or(i64::MAX)
         .saturating_add(1)
@@ -345,6 +368,20 @@ pub(super) fn trade_history(session: &RecordedSession, window: &HistoryWindow) -
     };
     // The oldest bar starts at its period's open, so it holds every trade of it.
     let first_open = from.div_euclid(period_nanos).saturating_mul(period_nanos);
+    (first_open, until)
+}
+
+/// Builds fixed-period bars from the recorded trades in `window`, bucketed
+/// like the coordinator's trade-built bars (whole periods from the Unix epoch
+/// on the history clock). Work is bounded by the trades in the window.
+pub(super) fn trade_history(session: &RecordedSession, window: &HistoryWindow) -> TradeHistory {
+    let Some(period_nanos) = window.period_seconds.checked_mul(NANOS_PER_SECOND) else {
+        return TradeHistory::default();
+    };
+    if window.period_seconds <= 0 || window.maximum_bars == 0 {
+        return TradeHistory::default();
+    }
+    let (first_open, until) = history_bounds(window, period_nanos);
     let mut history = TradeHistory {
         backwards_exhausted: first_open <= session.start_unix_nanos,
         ..TradeHistory::default()
@@ -373,40 +410,19 @@ pub(super) fn trade_history(session: &RecordedSession, window: &HistoryWindow) -
             continue;
         };
         if open < first_open
+            || bars
+                .back()
+                .is_some_and(|(bar, _)| bar.exchange_timestamp_unix_nanos > open)
             || window
                 .range
                 .is_some_and(|(_, end)| at > until || open >= end)
         {
             continue;
         }
-        match bars.back_mut() {
-            Some((bar, trades)) if bar.exchange_timestamp_unix_nanos == open => {
-                bar.high = bar.high.max(trade.price);
-                bar.low = bar.low.min(trade.price);
-                bar.close = trade.price;
-                bar.volume = bar.volume.saturating_add(trade.quantity);
-                *trades = trades.saturating_add(1);
-            }
-            Some((bar, _)) if bar.exchange_timestamp_unix_nanos > open => continue,
-            _ => {
-                bars.push_back((
-                    MarketBar {
-                        source_sequence: sequence,
-                        exchange_timestamp_seconds: open_seconds,
-                        exchange_timestamp_unix_nanos: open,
-                        open: trade.price,
-                        high: trade.price,
-                        low: trade.price,
-                        close: trade.price,
-                        volume: trade.quantity,
-                    },
-                    1,
-                ));
-                if bars.len() > retained {
-                    bars.pop_front();
-                    history.backwards_exhausted = false;
-                }
-            }
+        aggregate_recorded_trade(&mut bars, &trade, (open_seconds, open, sequence));
+        if bars.len() > retained {
+            bars.pop_front();
+            history.backwards_exhausted = false;
         }
         if window.range.is_none() {
             history.handoff_boundary_unix_nanos = Some(
@@ -671,6 +687,19 @@ mod tests {
         );
     }
 
+    fn assert_current_minute(history: &TradeHistory) {
+        assert_eq!(history.bars.len(), 1);
+        let bar = &history.bars[0];
+        assert_eq!(bar.exchange_timestamp_unix_nanos, MINUTE);
+        assert_eq!((bar.open, bar.high, bar.low, bar.close), (10, 14, 9, 9));
+        assert_eq!(bar.volume, 6);
+        let (forming, count) = history.forming.expect("the minute at the clock forms");
+        assert_eq!(forming.exchange_timestamp_unix_nanos, MINUTE + 60 * SECOND);
+        assert_eq!((forming.open, forming.close, count), (20, 22, 2));
+        assert_eq!(history.handoff_boundary_unix_nanos, Some(at(101)));
+        assert!(history.backwards_exhausted);
+    }
+
     #[test]
     fn trade_history_holds_only_the_trades_received_up_to_the_clock() {
         let directory = TemporaryDirectory::new("reader-history");
@@ -700,16 +729,7 @@ mod tests {
         };
 
         let history = current(100, at(101));
-        assert_eq!(history.bars.len(), 1);
-        let bar = &history.bars[0];
-        assert_eq!(bar.exchange_timestamp_unix_nanos, MINUTE);
-        assert_eq!((bar.open, bar.high, bar.low, bar.close), (10, 14, 9, 9));
-        assert_eq!(bar.volume, 6);
-        let (forming, count) = history.forming.expect("the minute at the clock forms");
-        assert_eq!(forming.exchange_timestamp_unix_nanos, MINUTE + 60 * SECOND);
-        assert_eq!((forming.open, forming.close, count), (20, 22, 2));
-        assert_eq!(history.handoff_boundary_unix_nanos, Some(at(101)));
-        assert!(history.backwards_exhausted);
+        assert_current_minute(&history);
 
         let before = current(100, at(100));
         assert_eq!(

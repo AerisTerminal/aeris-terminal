@@ -33,7 +33,7 @@ pub use alerts::{
     StudyAlertFrequency,
 };
 pub use context::{
-    StudyChartContext, StudyExecutionMeta, StudyMtfConfirmation, StudyMtfGapPolicy,
+    StudyBarMeta, StudyChartContext, StudyExecutionMeta, StudyMtfConfirmation, StudyMtfGapPolicy,
     StudyRequestContext, StudyThemePalette, StudyUpdateReason, StudyViewportGeometry,
     align_higher_timeframe_bar, intrabar_range,
 };
@@ -50,9 +50,9 @@ pub use output::{
     MAXIMUM_STUDY_CANDLES, MAXIMUM_STUDY_FILLS, MAXIMUM_STUDY_LEVELS, STUDY_UPDATE_MODE_SETTING_ID,
     StudyCandleBar, StudyDefinition, StudyDependency, StudyExecutionContext, StudyExecutionInputs,
     StudyFillSpec, StudyInputSeries, StudyInvalidationPolicy, StudyLevelSpec, StudyLineStyle,
-    StudyOutputBuffer, StudyOutputPresentation, StudyOutputSeries, StudyOutputSpec,
-    StudyPaneTarget, StudyPlotKind, StudyPointStyle, StudyRuntimeConfig, StudyScaleTarget,
-    StudyStyleOverlay, StudyThresholdRegion, StudyUpdateCadence,
+    StudyOutputBuffer, StudyOutputPresentation, StudyOutputSample, StudyOutputSeries,
+    StudyOutputSpec, StudyPaneTarget, StudyPlotKind, StudyPointStyle, StudyRuntimeConfig,
+    StudyScaleTarget, StudyStyleOverlay, StudyThresholdRegion, StudyUpdateCadence,
 };
 use output::{ResolvedStudyInput, StudyOutputTimeline};
 pub use scene::{
@@ -124,6 +124,12 @@ struct StudyNode {
 }
 
 impl StudyNode {
+    fn reset_execution_timing(&mut self) {
+        self.last_live_bar_marker = None;
+        self.last_live_exec_at = None;
+        self.deferred_throttle_range = None;
+        self.deferred_throttle_due_at = None;
+    }
     fn total_state_bytes(&self) -> usize {
         self.state_bytes
             .saturating_add(self.intrabar_state_bytes)
@@ -164,10 +170,20 @@ pub(crate) struct StudySubtreeCheckpoint {
     state_bytes: usize,
 }
 
+struct StudyWavePlan {
+    study_id: StudyInstanceId,
+    timeline: StudyOutputTimeline,
+    dirty: StudyDirtyRange,
+    meta: StudyExecutionMeta,
+    forming_bar_timestamp_unix_nanos: Option<i64>,
+    total_points: usize,
+    next_generation: u64,
+}
+
 struct NativeStudyCalculation<'a> {
     study_id: StudyInstanceId,
     settings: &'a StudySettings,
-    program: NativeStudyProgram,
+    program: &'a NativeStudyProgram,
     output_count: usize,
     inputs: &'a [ResolvedStudyInput],
     live_inputs: &'a [Option<StudyLiveMarketData<'a>>],
@@ -186,16 +202,17 @@ struct CalculatedStudyOutputs {
     preparation_work_rows: usize,
 }
 
+type MarketReadiness<'a> = dyn FnMut(&StudyMarketInput) -> bool + 'a;
+
+type PreparedStudyState = (
+    Option<NativeStudyState>,
+    usize,
+    Option<NativeStudyState>,
+    usize,
+);
+
 struct PreparedStudyStates {
-    states: BTreeMap<
-        StudyInstanceId,
-        (
-            Option<NativeStudyState>,
-            usize,
-            Option<NativeStudyState>,
-            usize,
-        ),
-    >,
+    states: BTreeMap<StudyInstanceId, PreparedStudyState>,
     total_bytes: usize,
 }
 
@@ -370,32 +387,21 @@ impl StudyRuntime {
         {
             return None;
         }
-        let series = self.outputs.get(&StudyOutputId {
-            study_id,
-            output_index: 0,
-        });
-        let bar_colors = series.map_or_else(Vec::new, |series| {
-            overlay
-                .bar_colors
-                .iter()
-                .filter_map(|(&index, &color)| {
-                    series
-                        .timestamp_unix_nanos(index)
-                        .map(|timestamp| (timestamp, color))
-                })
-                .collect()
-        });
-        let background_colors = series.map_or_else(Vec::new, |series| {
-            overlay
-                .background_colors
-                .iter()
-                .filter_map(|(&index, &color)| {
-                    series
-                        .timestamp_unix_nanos(index)
-                        .map(|timestamp| (timestamp, color))
-                })
-                .collect()
-        });
+        let series = self.outputs.get(&study_id.output(0));
+        let resolve_colors = |colors: &BTreeMap<usize, StudyColor>| {
+            series.map_or_else(Vec::new, |series| {
+                colors
+                    .iter()
+                    .filter_map(|(&index, &color)| {
+                        series
+                            .timestamp_unix_nanos(index)
+                            .map(|timestamp| (timestamp, color))
+                    })
+                    .collect()
+            })
+        };
+        let bar_colors = resolve_colors(&overlay.bar_colors);
+        let background_colors = resolve_colors(&overlay.background_colors);
         let fill_bottom_colors = (0..overlay.fills.len())
             .map(|fill_idx| overlay.fill_bottom_colors.get(&fill_idx).copied())
             .collect();
@@ -567,20 +573,13 @@ impl StudyRuntime {
             &registration.program,
             &registration.settings,
         )?;
-        let (fresh_root_state, fresh_root_bytes, fresh_root_intrabar, fresh_root_intrabar_bytes) =
-            fresh_states
-                .remove(&study_id)
-                .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
-        let (
-            root_state,
-            root_state_bytes,
-            root_pending_forming,
-            root_intrabar_state,
-            root_intrabar_state_bytes,
-            replacement_state_bytes,
-        ) = if is_input_only_reinit {
+        let mut replacement_state_bytes = fresh_total_bytes;
+        let (_, fresh_root_bytes, _, fresh_root_intrabar_bytes) = fresh_states
+            .get(&study_id)
+            .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+        if is_input_only_reinit {
             let preserved_total = current.total_state_bytes();
-            let fresh_root_total = fresh_root_bytes.saturating_add(fresh_root_intrabar_bytes);
+            let fresh_root_total = fresh_root_bytes.saturating_add(*fresh_root_intrabar_bytes);
             let total_bytes = fresh_total_bytes
                 .checked_sub(fresh_root_total)
                 .and_then(|bytes| bytes.checked_add(preserved_total))
@@ -591,43 +590,18 @@ impl StudyRuntime {
                     requested: total_bytes,
                 });
             }
-            (
-                current.state.clone(),
-                current.state_bytes,
-                current.pending_forming_state.clone(),
-                current.intrabar_state.clone(),
-                current.intrabar_state_bytes,
-                total_bytes,
-            )
-        } else {
-            (
-                fresh_root_state,
-                fresh_root_bytes,
-                None,
-                fresh_root_intrabar,
-                fresh_root_intrabar_bytes,
-                fresh_total_bytes,
-            )
-        };
-        self.studies.insert(
-            study_id,
-            StudyNode {
-                owner: Some(owner),
-                definition: registration.definition,
-                settings: registration.settings,
-                program: Some(registration.program),
-                state: root_state,
-                state_bytes: root_state_bytes,
-                pending_forming_state: root_pending_forming,
-                intrabar_state: root_intrabar_state,
-                intrabar_state_bytes: root_intrabar_state_bytes,
-                last_live_bar_marker: None,
-                last_live_exec_at: None,
-                deferred_throttle_range: None,
-                deferred_throttle_due_at: None,
-                pending_input_update: is_input_only_reinit,
-            },
-        );
+            replacement_state_bytes = total_bytes;
+            fresh_states.remove(&study_id);
+        }
+        let root = self
+            .studies
+            .get_mut(&study_id)
+            .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+        root.definition = registration.definition;
+        root.settings = registration.settings;
+        root.program = Some(registration.program);
+        root.pending_input_update = is_input_only_reinit;
+        root.reset_execution_timing();
         for (affected_id, (state, state_bytes, intrabar_state, intrabar_state_bytes)) in
             fresh_states
         {
@@ -637,10 +611,7 @@ impl StudyRuntime {
                 node.pending_forming_state = None;
                 node.intrabar_state = intrabar_state;
                 node.intrabar_state_bytes = intrabar_state_bytes;
-                node.last_live_bar_marker = None;
-                node.last_live_exec_at = None;
-                node.deferred_throttle_range = None;
-                node.deferred_throttle_due_at = None;
+                node.reset_execution_timing();
             }
         }
         self.state_bytes = replacement_state_bytes;
@@ -736,9 +707,9 @@ impl StudyRuntime {
             .checked_add(intrabar_state_bytes)
             .ok_or(StudyRuntimeError::RangeOverflow)?;
         let next_state_bytes = self.validate_state_memory_bytes(combined_bytes, 0)?;
-        if self.studies.len() == self.config.maximum_studies.get() {
+        if self.studies.len() == self.config.study_capacity.get() {
             return Err(StudyRuntimeError::StudyLimitExceeded {
-                maximum: self.config.maximum_studies.get(),
+                maximum: self.config.study_capacity.get(),
             });
         }
 
@@ -1197,7 +1168,6 @@ impl StudyRuntime {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
     fn execute_ready_range_with_live_mode<'a, F>(
         &mut self,
         engine: &MarketEngine,
@@ -1210,36 +1180,75 @@ impl StudyRuntime {
         F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
     {
         self.ensure_execution_available(study_id)?;
-        let (owner, definition, settings, program, previous_state_bytes, pending_input_update) = {
-            let node = self
-                .studies
-                .get(&study_id)
-                .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
-            (
-                node.owner,
-                node.definition.clone(),
-                node.settings.clone(),
-                node.program
-                    .clone()
-                    .ok_or(StudyRuntimeError::StudyNotExecutable(study_id))?,
-                node.total_state_bytes(),
-                node.pending_input_update,
-            )
-        };
+        let node = self
+            .studies
+            .get(&study_id)
+            .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+        let program = node
+            .program
+            .as_ref()
+            .ok_or(StudyRuntimeError::StudyNotExecutable(study_id))?;
         let Some(inputs) =
-            self.resolve_inputs(engine, &definition, program.optional_secondary_inputs)
+            self.resolve_inputs(engine, &node.definition, program.optional_secondary_inputs)
         else {
             return Ok(false);
         };
-        let Some(live_inputs) =
-            Self::resolve_live_inputs(&definition, program.optional_secondary_inputs, live_market)
+        let Some(live_inputs) = Self::resolve_live_inputs(
+            &node.definition,
+            program.optional_secondary_inputs,
+            live_market,
+        ) else {
+            return Ok(false);
+        };
+        let Some(plan) =
+            self.plan_wave(study_id, node, &inputs, requested_dirty, viewport_update)?
         else {
             return Ok(false);
         };
+        let chart_context = node
+            .owner
+            .and_then(|id| self.chart_contexts.get(&id).copied())
+            .unwrap_or_default();
+        let mut candidates = self.prepare_candidate_states(
+            study_id,
+            program,
+            &node.settings,
+            plan.meta.is_historical && !node.pending_input_update,
+            plan.timeline.timestamp(plan.dirty.start),
+        )?;
+        let calculated = self.calculate_outputs(
+            &NativeStudyCalculation {
+                study_id,
+                settings: &node.settings,
+                program,
+                output_count: node.definition.outputs.len(),
+                inputs: &inputs,
+                live_inputs: &live_inputs,
+                timeline: &plan.timeline,
+                dirty: plan.dirty,
+                meta: plan.meta,
+                chart_context,
+            },
+            &mut candidates.0,
+            &mut candidates.2,
+        )?;
+        self.commit_candidate_states(&plan, candidates)?;
+        self.commit_wave_artifacts(&plan, calculated);
+        Ok(true)
+    }
+
+    fn plan_wave(
+        &self,
+        study_id: StudyInstanceId,
+        node: &StudyNode,
+        inputs: &[ResolvedStudyInput],
+        requested_dirty: Option<StudyDirtyRange>,
+        viewport_update: bool,
+    ) -> Result<Option<StudyWavePlan>, StudyRuntimeError> {
         let timeline =
             primary_timeline(inputs.first().ok_or(StudyRuntimeError::MissingDependency)?);
         if timeline.len() == 0 {
-            return Ok(false);
+            return Ok(None);
         }
         if timeline.len() > self.config.maximum_points_per_output.get() {
             return Err(StudyRuntimeError::OutputPointLimitExceeded {
@@ -1247,53 +1256,27 @@ impl StudyRuntime {
                 requested: timeline.len(),
             });
         }
-        let output_count = definition.outputs.len();
+        let output_count = node.definition.outputs.len();
         let total_points =
             self.output_points_after_replacement(study_id, timeline.len(), output_count)?;
         let next_generation = self
             .next_output_generation
             .checked_add(1)
             .ok_or(StudyRuntimeError::OutputGenerationExhausted)?;
-        let generation = self.next_output_generation;
         let previous_len = self
             .outputs
-            .get(&StudyOutputId {
-                study_id,
-                output_index: 0,
-            })
+            .get(&study_id.output(0))
             .map_or(0, StudyOutputSeries::len);
-        let is_viewport_wave = viewport_update
-            && requested_dirty.is_none()
-            && !pending_input_update
-            && previous_len == timeline.len();
-        let dirty = if is_viewport_wave {
-            StudyDirtyRange {
-                start: timeline.len(),
-                end_exclusive: Some(timeline.len()),
-            }
-        } else if let Some(requested) = requested_dirty {
-            let Some(clamped) = clamp_dirty_range(requested, timeline.len()) else {
-                return Ok(false);
-            };
-            clamped
-        } else {
-            StudyDirtyRange {
-                start: 0,
-                end_exclusive: Some(timeline.len()),
-            }
-        };
-        let covering_execution =
-            dirty.start == 0 && dirty.end_exclusive == Some(timeline.len()) && !is_viewport_wave;
-        let preserve_state = !covering_execution || pending_input_update;
-        let meta = self.build_execution_meta(
-            study_id,
-            &inputs,
+        let Some((dirty, meta)) = Self::build_execution_meta(
+            inputs,
             &timeline,
-            dirty,
-            covering_execution,
-            pending_input_update,
-            is_viewport_wave,
-        );
+            previous_len,
+            requested_dirty,
+            node.pending_input_update,
+            viewport_update,
+        ) else {
+            return Ok(None);
+        };
         let forming_bar_timestamp_unix_nanos = match inputs.first() {
             Some(ResolvedStudyInput::Market(market)) if market.forming() => {
                 let bars = market.bars();
@@ -1304,58 +1287,111 @@ impl StudyRuntime {
             }
             _ => None,
         };
-        let chart_context = owner
-            .and_then(|id| self.chart_contexts.get(&id).copied())
-            .unwrap_or_default();
-        let (mut candidate_state, promoted_confirmed_state, mut candidate_intrabar_state) = self
-            .prepare_candidate_states(
-                study_id,
-                &program,
-                &settings,
-                !preserve_state,
-                timeline.timestamp(dirty.start),
-            )?;
-        let calculated = self.calculate_outputs(
-            &NativeStudyCalculation {
-                study_id,
-                settings: &settings,
-                program,
-                output_count,
-                inputs: &inputs,
-                live_inputs: &live_inputs,
-                timeline: &timeline,
-                dirty,
-                meta,
-                chart_context,
+        Ok(Some(StudyWavePlan {
+            study_id,
+            timeline,
+            dirty,
+            meta,
+            forming_bar_timestamp_unix_nanos,
+            total_points,
+            next_generation,
+        }))
+    }
+
+    fn build_execution_meta(
+        inputs: &[ResolvedStudyInput],
+        timeline: &StudyOutputTimeline,
+        previous_len: usize,
+        requested_dirty: Option<StudyDirtyRange>,
+        pending_input_update: bool,
+        viewport_update: bool,
+    ) -> Option<(StudyDirtyRange, StudyExecutionMeta)> {
+        let is_viewport_wave = viewport_update
+            && requested_dirty.is_none()
+            && !pending_input_update
+            && previous_len == timeline.len();
+        let dirty = if is_viewport_wave {
+            StudyDirtyRange {
+                start: timeline.len(),
+                end_exclusive: Some(timeline.len()),
+            }
+        } else if let Some(requested) = requested_dirty {
+            clamp_dirty_range(requested, timeline.len())?
+        } else {
+            StudyDirtyRange {
+                start: 0,
+                end_exclusive: Some(timeline.len()),
+            }
+        };
+        let covering_execution =
+            dirty.start == 0 && dirty.end_exclusive == Some(timeline.len()) && !is_viewport_wave;
+        let (is_confirmed_bar, bar_period) = match inputs.first() {
+            Some(ResolvedStudyInput::Market(market)) => {
+                (!market.forming(), Some(market.series().period))
+            }
+            _ => (true, None),
+        };
+        let is_new_bar = timeline.len() > previous_len;
+        let (update_reason, dirty_from) = if pending_input_update {
+            (StudyUpdateReason::Input, 0)
+        } else if is_viewport_wave {
+            (StudyUpdateReason::Viewport, timeline.len())
+        } else if covering_execution {
+            (StudyUpdateReason::Full, 0)
+        } else if is_new_bar || is_confirmed_bar {
+            (StudyUpdateReason::BarClose, dirty.start)
+        } else {
+            (StudyUpdateReason::Tick, dirty.start)
+        };
+        let evaluation_time_unix_nanos = timeline
+            .timestamp(timeline.len().saturating_sub(1))
+            .unwrap_or(0);
+        Some((
+            dirty,
+            StudyExecutionMeta {
+                is_historical: covering_execution,
+                bar: StudyBarMeta {
+                    is_new_bar,
+                    is_confirmed_bar,
+                    bar_count: timeline.len(),
+                    bar_period,
+                },
+                evaluation_time_unix_nanos,
+                update_reason,
+                dirty_from,
             },
-            &mut candidate_state,
-            &mut candidate_intrabar_state,
-        )?;
+        ))
+    }
+
+    fn commit_candidate_states(
+        &mut self,
+        plan: &StudyWavePlan,
+        candidates: CandidateStudyStates,
+    ) -> Result<(), StudyRuntimeError> {
+        let study_id = plan.study_id;
+        let node = self
+            .studies
+            .get(&study_id)
+            .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+        let previous_state_bytes = node.total_state_bytes();
+        let (candidate_state, promoted_confirmed_state, candidate_intrabar_state) = candidates;
         let candidate_state_bytes = Self::reported_state_bytes(candidate_state.as_ref())?;
         let candidate_intrabar_bytes =
             Self::reported_state_bytes(candidate_intrabar_state.as_ref())?;
         let (next_confirmed_state, next_confirmed_bytes, next_pending_forming) =
-            if covering_execution || meta.is_confirmed_bar {
+            if plan.meta.is_historical || plan.meta.is_confirmed_bar {
                 (candidate_state, candidate_state_bytes, None)
-            } else if is_viewport_wave {
-                let node = self
-                    .studies
-                    .get(&study_id)
-                    .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
+            } else if plan.meta.update_reason == StudyUpdateReason::Viewport {
                 (
                     node.state.clone(),
                     node.state_bytes,
                     node.pending_forming_state.clone(),
                 )
-            } else if let Some(forming_ts) = forming_bar_timestamp_unix_nanos {
+            } else if let Some(forming_ts) = plan.forming_bar_timestamp_unix_nanos {
                 let (confirmed_state, confirmed_bytes) =
                     if let Some((promoted, bytes)) = promoted_confirmed_state {
                         (Some(promoted), bytes)
                     } else {
-                        let node = self
-                            .studies
-                            .get(&study_id)
-                            .ok_or(StudyRuntimeError::UnknownStudy(study_id))?;
                         (node.state.clone(), node.state_bytes)
                     };
                 let pending =
@@ -1379,76 +1415,17 @@ impl StudyRuntime {
             live.pending_forming_state = next_pending_forming;
             live.intrabar_state = candidate_intrabar_state;
             live.intrabar_state_bytes = candidate_intrabar_bytes;
-            live.last_live_bar_marker = timeline
-                .timestamp(timeline.len().saturating_sub(1))
-                .map(|ts| (timeline.len(), ts));
+            live.last_live_bar_marker = plan
+                .timeline
+                .timestamp(plan.timeline.len().saturating_sub(1))
+                .map(|ts| (plan.timeline.len(), ts));
             live.last_live_exec_at = Some(std::time::Instant::now());
             live.deferred_throttle_range = None;
             live.deferred_throttle_due_at = None;
             live.pending_input_update = false;
         }
         self.state_bytes = next_state_bytes;
-        self.commit_wave_artifacts(
-            study_id,
-            &timeline,
-            calculated,
-            generation,
-            total_points,
-            forming_bar_timestamp_unix_nanos,
-        );
-        self.next_output_generation = next_generation;
-        Ok(true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn build_execution_meta(
-        &self,
-        study_id: StudyInstanceId,
-        inputs: &[ResolvedStudyInput],
-        timeline: &StudyOutputTimeline,
-        dirty: StudyDirtyRange,
-        covering_execution: bool,
-        pending_input_update: bool,
-        is_viewport_wave: bool,
-    ) -> StudyExecutionMeta {
-        let previous_len = self
-            .outputs
-            .get(&StudyOutputId {
-                study_id,
-                output_index: 0,
-            })
-            .map_or(0, StudyOutputSeries::len);
-        let (is_confirmed_bar, bar_period) = match inputs.first() {
-            Some(ResolvedStudyInput::Market(market)) => {
-                (!market.forming(), Some(market.series().period))
-            }
-            _ => (true, None),
-        };
-        let is_new_bar = timeline.len() > previous_len;
-        let (update_reason, dirty_from) = if pending_input_update {
-            (StudyUpdateReason::Input, 0)
-        } else if is_viewport_wave {
-            (StudyUpdateReason::Viewport, timeline.len())
-        } else if covering_execution {
-            (StudyUpdateReason::Full, 0)
-        } else if is_new_bar || is_confirmed_bar {
-            (StudyUpdateReason::BarClose, dirty.start)
-        } else {
-            (StudyUpdateReason::Tick, dirty.start)
-        };
-        let evaluation_time_unix_nanos = timeline
-            .timestamp(timeline.len().saturating_sub(1))
-            .unwrap_or(0);
-        StudyExecutionMeta {
-            is_historical: covering_execution,
-            is_new_bar,
-            is_confirmed_bar,
-            evaluation_time_unix_nanos,
-            bar_count: timeline.len(),
-            bar_period,
-            update_reason,
-            dirty_from,
-        }
+        Ok(())
     }
 
     fn prepare_candidate_states(
@@ -1514,21 +1491,15 @@ impl StudyRuntime {
         ))
     }
 
-    fn commit_wave_artifacts(
-        &mut self,
-        study_id: StudyInstanceId,
-        timeline: &StudyOutputTimeline,
-        calculated: CalculatedStudyOutputs,
-        generation: u64,
-        total_points: usize,
-        forming_bar_timestamp_unix_nanos: Option<i64>,
-    ) {
+    fn commit_wave_artifacts(&mut self, plan: &StudyWavePlan, calculated: CalculatedStudyOutputs) {
+        let study_id = plan.study_id;
+        let forming_bar_timestamp_unix_nanos = plan.forming_bar_timestamp_unix_nanos;
         self.commit_outputs(
             study_id,
-            timeline,
+            &plan.timeline,
             calculated.outputs,
-            generation,
-            total_points,
+            self.next_output_generation,
+            plan.total_points,
         );
         self.style_overlays
             .insert(study_id, calculated.style_overlay);
@@ -1560,6 +1531,7 @@ impl StudyRuntime {
         {
             self.last_output_preparation_work_rows = calculated.preparation_work_rows;
         }
+        self.next_output_generation = plan.next_generation;
     }
 
     fn output_points_after_replacement(
@@ -1729,6 +1701,28 @@ impl StudyRuntime {
         })
     }
 
+    fn prepare_scene(
+        &self,
+        calculation: &NativeStudyCalculation<'_>,
+    ) -> (StudyStyleOverlay, StudySceneState) {
+        let mut style_overlay = self
+            .style_overlays
+            .get(&calculation.study_id)
+            .cloned()
+            .unwrap_or_default();
+        style_overlay.prepare_for_dirty(calculation.timeline.len(), calculation.dirty);
+        let covering = calculation.dirty.start == 0
+            && calculation.dirty.end_exclusive == Some(calculation.timeline.len());
+        let scene = if covering {
+            StudySceneState::default()
+        } else {
+            self.scenes
+                .get(&calculation.study_id)
+                .cloned()
+                .unwrap_or_default()
+        };
+        (style_overlay, scene)
+    }
     fn calculate_outputs(
         &self,
         calculation: &NativeStudyCalculation<'_>,
@@ -1757,22 +1751,7 @@ impl StudyRuntime {
             .into_iter()
             .map(|(output, _)| output)
             .collect::<Vec<_>>();
-        let mut style_overlay = self
-            .style_overlays
-            .get(&calculation.study_id)
-            .cloned()
-            .unwrap_or_default();
-        style_overlay.prepare_for_dirty(calculation.timeline.len(), calculation.dirty);
-        let covering = calculation.dirty.start == 0
-            && calculation.dirty.end_exclusive == Some(calculation.timeline.len());
-        let scene = if covering {
-            StudySceneState::default()
-        } else {
-            self.scenes
-                .get(&calculation.study_id)
-                .cloned()
-                .unwrap_or_default()
-        };
+        let (style_overlay, scene) = self.prepare_scene(calculation);
         let executor = self
             .executor
             .get_or_init(execution::Executor::start)
@@ -1787,8 +1766,7 @@ impl StudyRuntime {
                 outputs,
                 style_overlay,
                 scene,
-                state.take(),
-                intrabar_state.take(),
+                (state.take(), intrabar_state.take()),
             )
             .map_err(|detail| StudyRuntimeError::ExecutionRejected {
                 study_id: calculation.study_id,
@@ -2051,7 +2029,7 @@ impl StudyRuntime {
         engine: &MarketEngine,
         now: std::time::Instant,
         live_market: &mut F,
-        market_ready: Option<&mut dyn FnMut(&StudyMarketInput) -> bool>,
+        market_ready: Option<&mut MarketReadiness<'_>>,
     ) -> Result<StudyExecutionBatch, StudyRuntimeError>
     where
         F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
@@ -2121,7 +2099,7 @@ impl StudyRuntime {
         engine: &MarketEngine,
         mut pending: BTreeMap<StudyInstanceId, StudyDirtyRange>,
         live_market: &mut F,
-        mut market_ready: Option<&mut dyn FnMut(&StudyMarketInput) -> bool>,
+        mut market_ready: Option<&mut MarketReadiness<'_>>,
     ) -> Result<StudyExecutionBatch, StudyRuntimeError>
     where
         F: FnMut(&StudyMarketInput) -> Option<StudyLiveMarketData<'a>>,
@@ -2168,7 +2146,7 @@ impl StudyRuntime {
     fn study_market_ancestry_ready(
         &self,
         study_id: StudyInstanceId,
-        readiness: &mut dyn FnMut(&StudyMarketInput) -> bool,
+        readiness: &mut MarketReadiness<'_>,
     ) -> Result<bool, StudyRuntimeError> {
         let mut pending = vec![study_id];
         let mut visited = BTreeSet::new();
@@ -2375,10 +2353,7 @@ impl StudyRuntime {
             .get(&source_study)
             .ok_or(StudyRuntimeError::UnknownStudy(source_study))?;
         for output_index in 0..source_node.definition.outputs.len() {
-            let output_id = StudyOutputId {
-                study_id: source_study,
-                output_index,
-            };
+            let output_id = source_study.output(output_index);
             let Some(source_output) = self.outputs.get(&output_id) else {
                 continue;
             };
@@ -2389,12 +2364,10 @@ impl StudyRuntime {
             else {
                 continue;
             };
-            let dependents = self
-                .output_dependents
-                .get(&output_id)
-                .cloned()
-                .unwrap_or_default();
-            for dependent in dependents {
+            let Some(dependents) = self.output_dependents.get(&output_id) else {
+                continue;
+            };
+            for &dependent in dependents {
                 let node = self
                     .studies
                     .get(&dependent)
@@ -2644,6 +2617,48 @@ impl StudyRuntime {
         Some(live_inputs)
     }
 
+    fn acquire_and_release_leases(
+        engine: &mut MarketEngine,
+        acquire: Vec<(BarSeriesKey, StreamRequirements)>,
+        mut reusable: Vec<(BarSeriesKey, StudyMarketLease)>,
+        planned: &mut BTreeMap<BarSeriesKey, StudyMarketLease>,
+        changes: &mut Vec<StudyMarketLeaseChange>,
+    ) -> Result<(), StudyRuntimeError> {
+        for (series, streams) in acquire {
+            let lease_id = if let Some((old_series, old_lease)) = reusable.pop() {
+                engine.update_data_lease(old_lease.lease_id, &series, streams)?;
+                changes.push(StudyMarketLeaseChange {
+                    lease_id: old_lease.lease_id,
+                    series: old_series,
+                    streams: old_lease.streams,
+                    kind: StudyMarketLeaseChangeKind::Released,
+                });
+                old_lease.lease_id
+            } else {
+                engine.acquire_data_lease(&series, streams)?.0
+            };
+            changes.push(StudyMarketLeaseChange {
+                lease_id,
+                series: series.clone(),
+                streams,
+                kind: StudyMarketLeaseChangeKind::Acquired,
+            });
+            planned.insert(series, StudyMarketLease { lease_id, streams });
+        }
+
+        for (series, lease) in reusable {
+            if engine.release_data_lease(lease.lease_id) {
+                changes.push(StudyMarketLeaseChange {
+                    lease_id: lease.lease_id,
+                    series,
+                    streams: lease.streams,
+                    kind: StudyMarketLeaseChangeKind::Released,
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Reconciles all study market dependencies into `MarketEngine` data leases.
     ///
     /// One lease is held per distinct canonical series regardless of how many
@@ -2663,13 +2678,6 @@ impl StudyRuntime {
         engine: &mut MarketEngine,
     ) -> Result<Vec<StudyMarketLeaseChange>, StudyRuntimeError> {
         let desired = self.market_requirements();
-        for (series, streams) in &desired {
-            series
-                .validate()
-                .map_err(|_| StudyRuntimeError::InvalidMarketSeries)?;
-            engine.verify_provider_stream_requirements(&series.provider_id, *streams)?;
-        }
-
         let mut planned = BTreeMap::new();
         let mut changes = Vec::new();
         let mut reusable = Vec::new();
@@ -2677,14 +2685,18 @@ impl StudyRuntime {
         let mut updates = Vec::new();
 
         for (series, streams) in &desired {
-            let Some(existing) = self.market_leases.get(series).copied() else {
+            series
+                .validate()
+                .map_err(|_| StudyRuntimeError::InvalidMarketSeries)?;
+            engine.verify_provider_stream_requirements(&series.provider_id, *streams)?;
+            let Some(existing) = self
+                .market_leases
+                .get(series)
+                .filter(|lease| engine.data_lease(lease.lease_id).is_some())
+            else {
                 acquire.push((series.clone(), *streams));
                 continue;
             };
-            if engine.data_lease(existing.lease_id).is_none() {
-                acquire.push((series.clone(), *streams));
-                continue;
-            }
             if existing.streams != *streams {
                 updates.push((series.clone(), existing.lease_id, *streams));
             }
@@ -2719,50 +2731,7 @@ impl StudyRuntime {
             });
         }
 
-        for (series, streams) in acquire {
-            if let Some((old_series, old_lease)) = reusable.pop() {
-                engine.update_data_lease(old_lease.lease_id, &series, streams)?;
-                changes.push(StudyMarketLeaseChange {
-                    lease_id: old_lease.lease_id,
-                    series: old_series,
-                    streams: old_lease.streams,
-                    kind: StudyMarketLeaseChangeKind::Released,
-                });
-                changes.push(StudyMarketLeaseChange {
-                    lease_id: old_lease.lease_id,
-                    series: series.clone(),
-                    streams,
-                    kind: StudyMarketLeaseChangeKind::Acquired,
-                });
-                planned.insert(
-                    series,
-                    StudyMarketLease {
-                        lease_id: old_lease.lease_id,
-                        streams,
-                    },
-                );
-                continue;
-            }
-            let (lease_id, _) = engine.acquire_data_lease(&series, streams)?;
-            changes.push(StudyMarketLeaseChange {
-                lease_id,
-                series: series.clone(),
-                streams,
-                kind: StudyMarketLeaseChangeKind::Acquired,
-            });
-            planned.insert(series, StudyMarketLease { lease_id, streams });
-        }
-
-        for (series, lease) in reusable {
-            if engine.release_data_lease(lease.lease_id) {
-                changes.push(StudyMarketLeaseChange {
-                    lease_id: lease.lease_id,
-                    series,
-                    streams: lease.streams,
-                    kind: StudyMarketLeaseChangeKind::Released,
-                });
-            }
-        }
+        Self::acquire_and_release_leases(engine, acquire, reusable, &mut planned, &mut changes)?;
 
         self.market_leases = planned;
         Ok(changes)

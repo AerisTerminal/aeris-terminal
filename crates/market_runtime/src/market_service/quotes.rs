@@ -116,7 +116,8 @@ mod tests {
 
     #[test]
     fn quotes_latest_validates_touch_replaces_and_retires_on_epoch() {
-        let instrument = InstrumentId::try_new("instrument:hyperliquid:BTC").unwrap();
+        let instrument =
+            InstrumentId::try_new("instrument:hyperliquid:BTC").expect("valid instrument id");
         let key = InstrumentStreamKey {
             provider: "hyperliquid".into(),
             instrument: instrument.clone(),
@@ -162,12 +163,18 @@ mod tests {
             .expect("valid quote");
         assert_eq!(state.quote.received_unix_nanos, 7);
         assert_eq!(book.latest(&key), Some(state));
-        wire.ask.as_mut().unwrap().price = 100;
+        wire.ask.as_mut().expect("as_mut should be present").price = 100;
         assert!(
             book.update(key.clone(), &route, &wire, 8, SessionPhase::AlwaysOpen)
                 .is_none()
         );
-        assert_eq!(book.latest(&key).unwrap().quote.received_unix_nanos, 7);
+        assert_eq!(
+            book.latest(&key)
+                .expect("latest should be present")
+                .quote
+                .received_unix_nanos,
+            7
+        );
         book.clear_provider("hyperliquid");
         assert!(book.latest(&key).is_none());
     }

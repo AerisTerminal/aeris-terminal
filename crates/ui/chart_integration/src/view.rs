@@ -1,11 +1,11 @@
 //! GPUI entity hosting one authoritative Aeris Charts chart engine and renderer.
 
-use crate::bridge::{ChartBridgeMetrics, ChartDataBridge};
+use crate::bridge::{ChartBridgeMetrics, ChartDataBridge, MergedChartData};
 use crate::engine_bridge::{
-    ProductPriceBars, ProductSeries, apply_merged_chart_data, apply_product_series_kind,
-    apply_product_series_style, chart_data_queue_capacity, install_product_price_series,
-    install_product_series, install_replay, price_display_precision, replay_display_precision,
-    replay_legend_title, replay_price_divisor, replay_quantity_divisor, sync_chart_language,
+    ProductPriceBars, ProductSeries, ReplayDivisors, apply_merged_chart_data,
+    apply_product_series_kind, apply_product_series_style, chart_data_queue_capacity,
+    install_product_price_series, install_product_series, install_replay, price_display_precision,
+    replay_display_precision, replay_legend_title, sync_chart_language,
 };
 use crate::feed::ReplayRecoveryCommand;
 #[cfg(any(test, feature = "test-support"))]
@@ -58,7 +58,7 @@ use aeris_charts_render::draw_list::{LineStyle, Prim};
 use aeris_charts_render_gpui::backend::measure_text;
 use aeris_charts_render_gpui::input::{GpuiChartInput, install_text_metrics};
 use aeris_charts_render_gpui::{
-    AerisViewport, GpuiChartRenderer, GpuiFrameMetrics, PreparedAerisFrame,
+    GpuiChartRenderer, GpuiFrameMetrics, PreparedAerisFrame, backend::PrepaintedChart,
 };
 use aeris_design_system::{
     AerisTheme, ThemeColor, TypographyRole, platform_date_label, platform_font_family,
@@ -89,6 +89,12 @@ fn gpui_theme_color(color: ThemeColor) -> Rgba {
         b: color.blue(),
         a: color.alpha(),
     }
+}
+impl FrameDirty {
+    const ALL: Self = Self {
+        frame: true,
+        axis: true,
+    };
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -410,16 +416,32 @@ pub enum FootprintDisplayMode {
     VolumeBox,
 }
 
-/// Rightward extensions drawn behind footprint clusters (naked POCs, stacked imbalance zones,
-/// and unfinished auctions).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FootprintExtensions {
-    /// Extend untested completed footprint bar POCs rightward until price revisits them.
-    pub show_naked_pocs: bool,
-    /// Extend stacked bid/ask imbalance runs rightward as translucent S/R zones until tested.
-    pub show_stacked_imbalance_zones: bool,
+/// Independently selectable footprint annotations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FootprintExtension {
+    /// Extend untested completed footprint bar POCs until price revisits them.
+    NakedPocs,
+    /// Extend stacked bid/ask imbalance runs as support and resistance zones.
+    StackedImbalanceZones,
     /// Mark and extend unfinished auctions at bar extremes until revisited.
-    pub show_unfinished_auctions: bool,
+    UnfinishedAuctions,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FootprintExtensions([bool; 3]);
+
+impl std::ops::Index<FootprintExtension> for FootprintExtensions {
+    type Output = bool;
+
+    fn index(&self, extension: FootprintExtension) -> &bool {
+        &self.0[extension as usize]
+    }
+}
+
+impl std::ops::IndexMut<FootprintExtension> for FootprintExtensions {
+    fn index_mut(&mut self, extension: FootprintExtension) -> &mut bool {
+        &mut self.0[extension as usize]
+    }
 }
 
 /// Durable footprint presentation settings. Market data and aggregation remain runtime-owned.
@@ -558,6 +580,15 @@ pub enum ChartSettingsRequest {
     Drawing(DrawingId),
 }
 
+/// Instrument and price grid for one generation of the footprint tape.
+#[derive(Clone, Copy, Debug)]
+pub struct OrderFlowStream<'a> {
+    pub identity: &'a str,
+    pub provider_generation: u64,
+    pub aggregation: OrderFlowAggregation,
+    pub tick_size: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OrderFlowAggregation {
     TimeMicros(u64),
@@ -619,7 +650,7 @@ pub type ChartSeriesColors = FinancialSeriesColors;
 /// Which parts of the chart legend show. Presentation only: hiding a legend never hides the
 /// series or indicator it describes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // Independent legend toggles.
+#[allow(clippy::struct_excessive_bools, reason = "Independent legend toggles.")]
 pub struct ChartLegendOptions {
     /// The symbol row.
     pub symbol: bool,
@@ -831,6 +862,12 @@ struct VolumeIndicator {
     settings: VolumeSettings,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ViewportFit {
+    Pending,
+    Applied,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct FrameDirty {
     frame: bool,
@@ -866,8 +903,7 @@ pub struct AerisChartView {
     renderer: GpuiChartRenderer,
     data_bridge: Option<ChartDataBridge>,
     displayed_provenance: DisplayedProvenance,
-    price_divisor: f64,
-    quantity_divisor: f64,
+    divisors: ReplayDivisors,
     /// Product volume weights and OHLC bars, always allocated and never drawn: the volume
     /// indicator, volume profile and data-bound drawings read them.
     product_series: ProductSeries,
@@ -895,7 +931,7 @@ pub struct AerisChartView {
     built_for: (f32, f32, f32),
     layout_dirty: bool,
     dirty: FrameDirty,
-    fitted: bool,
+    viewport_fit: ViewportFit,
     /// Host-selected presentation per external study, kept for outputs installed later.
     study_styles: std::collections::BTreeMap<u64, studies::StudyStyle>,
     study_update_badges: std::collections::BTreeMap<u64, studies::ChartStudyUpdateBadge>,
@@ -911,7 +947,8 @@ pub struct AerisChartView {
     /// GPUI event translation; every interaction decision lives in the Aeris Charts controller.
     input: GpuiChartInput,
     /// The single scheduled wake for deferred engine input work (trading-tooltip dwell).
-    input_wake: Option<Task<()>>,
+    input_wake: Option<(u64, Task<()>)>,
+    activation: Option<gpui::Subscription>,
     focus_handle: Option<FocusHandle>,
     pointer_interaction: PointerInteractionState,
     action_menu_origin: gpui::Point<Pixels>,
@@ -958,19 +995,39 @@ pub struct AerisChartView {
     /// Monotonic revision of stable user-authored chart presentation state.
     /// Market-data updates, hover, cursor and transient gestures never touch it.
     user_state_revision: u64,
+    clock: ChartClock,
+    #[cfg(feature = "diagnostics")]
+    diagnostics: ChartDiagnostics,
+}
+#[derive(Default)]
+struct ChartClock {
     /// The pending one-second self-wake. Held so only one is ever in flight.
-    clock_tick: Option<Task<()>>,
+    tick: Option<Task<()>>,
     /// Monotonic presentation-clock revision. It advances once per scheduled clock wake and is
     /// intentionally separate from durable user state so a ticking header never dirties storage.
-    clock_revision: u64,
-    #[cfg(feature = "diagnostics")]
+    revision: u64,
+    #[cfg(feature = "test-support")]
+    fixed: Option<u64>,
+}
+
+#[cfg(feature = "diagnostics")]
+struct ChartDiagnostics {
     last_snapshot_installation_nanos: Option<u64>,
-    #[cfg(feature = "diagnostics")]
     live_evidence_enabled: bool,
-    #[cfg(feature = "diagnostics")]
     live_evidence_rebuilds: u16,
-    #[cfg(feature = "diagnostics")]
     live_evidence_mouse_downs: u8,
+}
+
+#[cfg(feature = "diagnostics")]
+impl ChartDiagnostics {
+    fn new() -> Self {
+        Self {
+            last_snapshot_installation_nanos: None,
+            live_evidence_enabled: std::env::var_os("AERIS_LIVE_EVIDENCE").is_some(),
+            live_evidence_rebuilds: 0,
+            live_evidence_mouse_downs: 0,
+        }
+    }
 }
 
 impl AerisChartView {
@@ -1001,7 +1058,7 @@ impl AerisChartView {
     /// Creates an empty Aeris Charts-owned surface without inventing market data.
     #[must_use]
     pub fn empty() -> Self {
-        Self::empty_with_theme(AerisTheme::dark())
+        Self::empty_with_theme(&AerisTheme::dark())
     }
 
     /// Creates an empty chart using Aeris Charts' canonical theme tokens.
@@ -1011,23 +1068,28 @@ impl AerisChartView {
     /// Panics when the platform font options derived from `platform.css` stop
     /// parsing.
     #[must_use]
-    pub fn empty_with_theme(theme: AerisTheme) -> Self {
+    pub fn empty_with_theme(theme: &AerisTheme) -> Self {
         let mut engine = ChartEngine::new(1024.0, 640.0, 1.0);
         engine.set_theme(chart_theme(theme.mode));
-        register_drawing_stamps(&mut engine, &theme);
+        register_drawing_stamps(&mut engine, theme);
         apply_platform_chrome_contract(&mut engine, TimeAxisLabels::INTRADAY);
         apply_platform_interaction(&mut engine);
         let product_series = install_product_series(&mut engine);
         sync_chart_language(&mut engine, product_series.volume);
-        let mut chart = Self {
+        let mut chart = Self::from_engine(engine, product_series, theme);
+        chart.sync_painted_appearance();
+        chart
+    }
+
+    fn from_engine(engine: ChartEngine, product_series: ProductSeries, theme: &AerisTheme) -> Self {
+        Self {
             engine,
-            platform: theme,
-            palette: PlatformPalette::for_platform(&theme),
+            platform: *theme,
+            palette: PlatformPalette::for_platform(theme),
             renderer: GpuiChartRenderer::new(),
             data_bridge: None,
             displayed_provenance: DisplayedProvenance::empty(),
-            price_divisor: 1.0,
-            quantity_divisor: 1.0,
+            divisors: ReplayDivisors::UNIT,
             product_series,
             volume: None,
             retired_volumes: std::collections::VecDeque::new(),
@@ -1041,11 +1103,8 @@ impl AerisChartView {
             planned_frame: None,
             built_for: (0.0, 0.0, 0.0),
             layout_dirty: true,
-            dirty: FrameDirty {
-                frame: true,
-                axis: true,
-            },
-            fitted: false,
+            dirty: FrameDirty::ALL,
+            viewport_fit: ViewportFit::Pending,
             study_styles: std::collections::BTreeMap::new(),
             study_update_badges: std::collections::BTreeMap::new(),
             legend_bar: std::cell::Cell::new(None),
@@ -1056,6 +1115,7 @@ impl AerisChartView {
             viewport_bounds: Bounds::default(),
             input: GpuiChartInput::default(),
             input_wake: None,
+            activation: None,
             focus_handle: None,
             pointer_interaction: PointerInteractionState::Active,
             action_menu_origin: gpui::Point::default(),
@@ -1080,19 +1140,10 @@ impl AerisChartView {
             active_draft_order_drag: None,
             hovering_draft_order: false,
             user_state_revision: 0,
-            clock_tick: None,
-            clock_revision: 0,
+            clock: ChartClock::default(),
             #[cfg(feature = "diagnostics")]
-            last_snapshot_installation_nanos: None,
-            #[cfg(feature = "diagnostics")]
-            live_evidence_enabled: std::env::var_os("AERIS_LIVE_EVIDENCE").is_some(),
-            #[cfg(feature = "diagnostics")]
-            live_evidence_rebuilds: 0,
-            #[cfg(feature = "diagnostics")]
-            live_evidence_mouse_downs: 0,
-        };
-        chart.sync_painted_appearance();
-        chart
+            diagnostics: ChartDiagnostics::new(),
+        }
     }
 
     /// Creates a chart from the bounded embedded replay using Aeris Charts' own styling.
@@ -1110,13 +1161,20 @@ impl AerisChartView {
         Self::with_replay(&replay)
     }
 
+    /// Most recent submission, unavailable while a new frame is being prepared.
+    #[cfg(feature = "diagnostics")]
+    #[must_use]
+    pub fn last_frame_metrics(&self) -> Option<GpuiFrameMetrics> {
+        self.planned_frame.map(|(metrics, _)| metrics)
+    }
+
     /// Creates a chart from one validated application replay snapshot.
     ///
     /// A snapshot that cannot establish resumable sequence state installs
     /// without a live bridge instead of panicking the UI thread.
     #[must_use]
     pub fn with_replay(replay: &ReplaySnapshot) -> Self {
-        Self::with_replay_and_theme(replay, AerisTheme::dark())
+        Self::with_replay_and_theme(replay, &AerisTheme::dark())
     }
 
     /// Creates a replay-backed chart using Aeris Charts' canonical theme tokens.
@@ -1126,97 +1184,33 @@ impl AerisChartView {
     /// Panics when the platform font options derived from `platform.css` stop
     /// parsing.
     #[must_use]
-    pub fn with_replay_and_theme(replay: &ReplaySnapshot, theme: AerisTheme) -> Self {
+    pub fn with_replay_and_theme(replay: &ReplaySnapshot, theme: &AerisTheme) -> Self {
         let mut engine = ChartEngine::new(1024.0, 640.0, 1.0);
         engine.set_theme(chart_theme(theme.mode));
-        register_drawing_stamps(&mut engine, &theme);
+        register_drawing_stamps(&mut engine, theme);
         apply_replay_contract(&mut engine, replay);
         apply_platform_interaction(&mut engine);
         apply_replay_time_scale_defaults(&mut engine, replay);
         let product_series = install_product_series(&mut engine);
         sync_chart_language(&mut engine, product_series.volume);
-        let mut product_bars = ProductPriceBars::default();
+        let mut chart = Self::from_engine(engine, product_series, theme);
         install_replay(
-            &mut engine,
+            &mut chart.engine,
             product_series,
             replay,
             ChartType::Candles,
-            &mut product_bars,
+            &mut chart.product_bars,
         );
-        let data_bridge = ChartDataBridge::try_new(chart_data_queue_capacity(), replay).ok();
-        debug_assert!(data_bridge.is_some());
-        let mut chart = Self {
-            engine,
-            platform: theme,
-            palette: PlatformPalette::for_platform(&theme),
-            renderer: GpuiChartRenderer::new(),
-            data_bridge,
-            displayed_provenance: DisplayedProvenance::from_snapshot(replay),
-            price_divisor: replay_price_divisor(replay),
-            quantity_divisor: replay_quantity_divisor(replay),
-            product_series,
-            volume: None,
-            retired_volumes: std::collections::VecDeque::new(),
-            asset_legend_title: replay_legend_title(replay, None),
-            provider_display_name: None,
-            asset_symbol: replay.instrument().symbol.clone(),
-            asset_loading: LegendPresence::Absent,
-            legend_panes: Vec::new(),
-            frame: ChartFrame::default(),
-            axis_prims: Vec::new(),
-            planned_frame: None,
-            built_for: (0.0, 0.0, 0.0),
-            layout_dirty: true,
-            dirty: FrameDirty {
-                frame: true,
-                axis: true,
-            },
-            fitted: false,
-            study_styles: std::collections::BTreeMap::new(),
-            study_update_badges: std::collections::BTreeMap::new(),
-            legend_bar: std::cell::Cell::new(None),
-            study_default_colors: std::collections::BTreeMap::new(),
-            pane_heights: pane_heights::PaneHeights::default(),
-            volume_profile: None,
-            session_profiles: session_profiles::SessionProfiles::default(),
-            viewport_bounds: Bounds::default(),
-            input: GpuiChartInput::default(),
-            input_wake: None,
-            focus_handle: None,
-            pointer_interaction: PointerInteractionState::Active,
-            action_menu_origin: gpui::Point::default(),
-            instrument_price_precision: replay_display_precision(replay),
-            instrument_price_increment: replay.instrument().price_increment,
-            instrument_price_scale: replay.instrument().precision.price_scale(),
-            price_precision_override: None,
-            chart_type: ChartType::Candles,
-            appearance_intent: None,
-            axis_appearance: ChartAxisAppearance::default(),
-            order_flow_settings: OrderFlowSettings::default(),
-            order_flow_state: None,
-            product_bars,
-            bar_interval_seconds: fixed_bar_interval_seconds(replay),
-            legend_options: ChartLegendOptions::default(),
-            active_legend_item: None,
-            legend_accessory: None,
-            legend_symbol_mark: None,
-            session_plan_levels: Vec::new(),
-            session_plan_price_line_ids: Vec::new(),
-            draggable_draft_order_id: None,
-            active_draft_order_drag: None,
-            hovering_draft_order: false,
-            user_state_revision: 0,
-            clock_tick: None,
-            clock_revision: 0,
-            #[cfg(feature = "diagnostics")]
-            last_snapshot_installation_nanos: None,
-            #[cfg(feature = "diagnostics")]
-            live_evidence_enabled: std::env::var_os("AERIS_LIVE_EVIDENCE").is_some(),
-            #[cfg(feature = "diagnostics")]
-            live_evidence_rebuilds: 0,
-            #[cfg(feature = "diagnostics")]
-            live_evidence_mouse_downs: 0,
-        };
+        chart.data_bridge = ChartDataBridge::try_new(chart_data_queue_capacity(), replay).ok();
+        debug_assert!(chart.data_bridge.is_some());
+        chart.displayed_provenance = DisplayedProvenance::from_snapshot(replay);
+        chart.divisors = ReplayDivisors::from_snapshot(replay);
+        chart.asset_legend_title = replay_legend_title(replay, None);
+        chart.asset_symbol.clone_from(&replay.instrument().symbol);
+        chart.instrument_price_precision = replay_display_precision(replay);
+        chart.instrument_price_increment = replay.instrument().price_increment;
+        chart.instrument_price_scale = replay.instrument().precision.price_scale();
+        chart.bar_interval_seconds = fixed_bar_interval_seconds(replay);
         chart.sync_painted_appearance();
         chart.apply_selected_price_format();
         chart
@@ -1263,18 +1257,17 @@ impl AerisChartView {
         self.asset_legend_title =
             replay_legend_title(replay, self.provider_display_name.as_deref());
         self.asset_symbol.clone_from(&replay.instrument().symbol);
-        self.price_divisor = replay_price_divisor(replay);
-        self.quantity_divisor = replay_quantity_divisor(replay);
+        self.divisors = ReplayDivisors::from_snapshot(replay);
         self.instrument_price_precision = replay_display_precision(replay);
         self.instrument_price_increment = replay.instrument().price_increment;
         self.instrument_price_scale = replay.instrument().precision.price_scale();
         self.bar_interval_seconds = fixed_bar_interval_seconds(replay);
         self.apply_selected_price_format();
         self.invalidate_series_layout();
-        self.fitted = false;
+        self.viewport_fit = ViewportFit::Pending;
         #[cfg(feature = "diagnostics")]
         {
-            self.last_snapshot_installation_nanos = Some(
+            self.diagnostics.last_snapshot_installation_nanos = Some(
                 u64::try_from(snapshot_install_started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             );
         }
@@ -1285,7 +1278,7 @@ impl AerisChartView {
     pub fn reset_view(&mut self) {
         self.engine.reset_view();
         self.invalidate_series_layout();
-        self.fitted = true;
+        self.viewport_fit = ViewportFit::Applied;
     }
 
     /// Places host content under the symbol legend row of the main pane, or removes it.
@@ -1306,11 +1299,11 @@ impl AerisChartView {
     ///
     /// Panics when the platform font options derived from `platform.css` stop
     /// parsing.
-    pub fn set_theme(&mut self, theme: AerisTheme) {
+    pub fn set_theme(&mut self, theme: &AerisTheme) {
         let time_labels = TimeAxisLabels::of(&self.engine);
         let prev_canvas = self.canvas_overlay_theme();
-        self.platform = theme;
-        self.palette = PlatformPalette::for_platform(&theme);
+        self.platform = *theme;
+        self.palette = PlatformPalette::for_platform(theme);
         let next_canvas = self.canvas_overlay_theme();
         if prev_canvas.mode != next_canvas.mode {
             // Re-registering issues fresh raster keys, so it happens only on a real change.
@@ -1432,14 +1425,14 @@ impl AerisChartView {
         };
         ChartThemePalette {
             is_dark: overlay.mode == aeris_design_system::ThemeMode::Dark,
-            bg_rgba: theme_color_rgba_u32(bg_color),
-            surface_rgba: theme_color_rgba_u32(c.surface_secondary.over(bg_color)),
-            fg_rgba: theme_color_rgba_u32(c.text_default),
-            muted_fg_rgba: theme_color_rgba_u32(c.text_secondary.over(bg_color)),
-            grid_rgba: theme_color_rgba_u32(c.border_primary.over(bg_color)),
-            bull_rgba: theme_color_rgba_u32(c.positive),
-            bear_rgba: theme_color_rgba_u32(c.negative),
-            accent_rgba: theme_color_rgba_u32(c.accent),
+            bg_rgba: bg_color.rgba_u32(),
+            surface_rgba: c.surface_secondary.over(bg_color).rgba_u32(),
+            fg_rgba: c.text_default.rgba_u32(),
+            muted_fg_rgba: c.text_secondary.over(bg_color).rgba_u32(),
+            grid_rgba: c.border_primary.over(bg_color).rgba_u32(),
+            bull_rgba: c.positive.rgba_u32(),
+            bear_rgba: c.negative.rgba_u32(),
+            accent_rgba: c.accent.rgba_u32(),
         }
     }
 
@@ -1460,13 +1453,13 @@ impl AerisChartView {
             self.engine
                 .set_visible_logical_range(logical_start, logical_end);
             self.invalidate_series_layout();
-            self.fitted = true;
+            self.viewport_fit = ViewportFit::Applied;
             return true;
         }
         self.engine
             .set_visible_time_range(start_seconds, end_seconds);
         self.invalidate_series_layout();
-        self.fitted = true;
+        self.viewport_fit = ViewportFit::Applied;
         true
     }
 
@@ -1578,7 +1571,7 @@ impl AerisChartView {
     /// Takes the most recent foreground duration for installing one queued snapshot.
     #[cfg(feature = "diagnostics")]
     pub fn take_snapshot_installation_nanos(&mut self) -> Option<u64> {
-        self.last_snapshot_installation_nanos.take()
+        self.diagnostics.last_snapshot_installation_nanos.take()
     }
 
     /// Returns the CSS viewport dimensions observed by the most recent native canvas prepaint.
@@ -1698,8 +1691,7 @@ impl AerisChartView {
         self.asset_legend_title =
             replay_legend_title(replay, self.provider_display_name.as_deref());
         self.asset_symbol.clone_from(&replay.instrument().symbol);
-        self.price_divisor = replay_price_divisor(replay);
-        self.quantity_divisor = replay_quantity_divisor(replay);
+        self.divisors = ReplayDivisors::from_snapshot(replay);
         self.instrument_price_precision = replay_display_precision(replay);
         self.instrument_price_increment = replay.instrument().price_increment;
         self.instrument_price_scale = replay.instrument().precision.price_scale();
@@ -1742,80 +1734,7 @@ impl AerisChartView {
             return SeriesMutation::None;
         };
         match bridge.drain_merged() {
-            Ok(Some(update)) if update.mutates_series() => {
-                #[cfg(feature = "diagnostics")]
-                let snapshot_install_started = update.snapshot().map(|_| Instant::now());
-                let previous_timestamp = self
-                    .displayed_provenance
-                    .latest()
-                    .map(|provenance| provenance.exchange_timestamp_unix_nanos);
-                let mutation = if update.snapshot().is_some() {
-                    SeriesMutation::Snapshot
-                } else if update.accepted_deltas().iter().any(|item| {
-                    previous_timestamp.is_none_or(|previous| {
-                        item.provenance().exchange_timestamp_unix_nanos > previous
-                    })
-                }) {
-                    SeriesMutation::Append
-                } else {
-                    SeriesMutation::TailReplace
-                };
-                if let Some(snapshot) = update.snapshot() {
-                    self.displayed_provenance.replace_snapshot(snapshot);
-                    self.asset_legend_title =
-                        replay_legend_title(snapshot, self.provider_display_name.as_deref());
-                    self.asset_symbol.clone_from(&snapshot.instrument().symbol);
-                    self.instrument_price_precision = replay_display_precision(snapshot);
-                    self.instrument_price_increment = snapshot.instrument().price_increment;
-                    self.instrument_price_scale = snapshot.instrument().precision.price_scale();
-                }
-                let previous_precision = self.instrument_price_precision;
-                if self.instrument_price_increment.is_none() {
-                    self.instrument_price_precision =
-                        self.instrument_price_precision.max(price_display_precision(
-                            update.accepted_deltas().iter().flat_map(|item| {
-                                let bar = item.value();
-                                [bar.open, bar.high, bar.low, bar.close]
-                            }),
-                            self.instrument_price_scale,
-                        ));
-                }
-                self.displayed_provenance.extend(update.accepted_deltas());
-                apply_merged_chart_data(
-                    &mut self.engine,
-                    self.product_series,
-                    &mut self.price_divisor,
-                    &mut self.quantity_divisor,
-                    self.chart_type,
-                    &mut self.product_bars,
-                    &update,
-                );
-                if let Some(snapshot) = update.snapshot() {
-                    apply_replay_contract(&mut self.engine, snapshot);
-                }
-                if mutation == SeriesMutation::Snapshot {
-                    self.sync_brushable_interaction();
-                    self.apply_price_series_kind();
-                } else if mutation == SeriesMutation::Append {
-                    self.refresh_session_profiles_after_append();
-                }
-                if mutation == SeriesMutation::Snapshot
-                    || previous_precision != self.instrument_price_precision
-                {
-                    self.apply_selected_price_format();
-                }
-                if mutation == SeriesMutation::TailReplace {
-                    self.invalidate_series_frame();
-                } else {
-                    self.invalidate_series_layout();
-                }
-                #[cfg(feature = "diagnostics")]
-                if let Some(started) = snapshot_install_started {
-                    self.last_snapshot_installation_nanos =
-                        Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
-                }
-                mutation
-            }
+            Ok(Some(update)) if update.mutates_series() => self.apply_merged_update(&update),
             Ok(_) => SeriesMutation::None,
             Err(error) => {
                 bridge.mark_stream_invalid();
@@ -1823,6 +1742,83 @@ impl AerisChartView {
                 SeriesMutation::None
             }
         }
+    }
+
+    fn classify_update(&self, update: &MergedChartData) -> SeriesMutation {
+        let previous_timestamp = self
+            .displayed_provenance
+            .latest()
+            .map(|provenance| provenance.exchange_timestamp_unix_nanos);
+        if update.snapshot().is_some() {
+            SeriesMutation::Snapshot
+        } else if update.accepted_deltas().iter().any(|item| {
+            previous_timestamp
+                .is_none_or(|previous| item.provenance().exchange_timestamp_unix_nanos > previous)
+        }) {
+            SeriesMutation::Append
+        } else {
+            SeriesMutation::TailReplace
+        }
+    }
+
+    fn apply_merged_update(&mut self, update: &MergedChartData) -> SeriesMutation {
+        #[cfg(feature = "diagnostics")]
+        let snapshot_install_started = update.snapshot().map(|_| Instant::now());
+        let mutation = self.classify_update(update);
+        if let Some(snapshot) = update.snapshot() {
+            self.displayed_provenance.replace_snapshot(snapshot);
+            self.asset_legend_title =
+                replay_legend_title(snapshot, self.provider_display_name.as_deref());
+            self.asset_symbol.clone_from(&snapshot.instrument().symbol);
+            self.instrument_price_precision = replay_display_precision(snapshot);
+            self.instrument_price_increment = snapshot.instrument().price_increment;
+            self.instrument_price_scale = snapshot.instrument().precision.price_scale();
+        }
+        let previous_precision = self.instrument_price_precision;
+        if self.instrument_price_increment.is_none() {
+            self.instrument_price_precision =
+                self.instrument_price_precision.max(price_display_precision(
+                    update.accepted_deltas().iter().flat_map(|item| {
+                        let bar = item.value();
+                        [bar.open, bar.high, bar.low, bar.close]
+                    }),
+                    self.instrument_price_scale,
+                ));
+        }
+        self.displayed_provenance.extend(update.accepted_deltas());
+        apply_merged_chart_data(
+            &mut self.engine,
+            self.product_series,
+            &mut self.divisors,
+            self.chart_type,
+            &mut self.product_bars,
+            update,
+        );
+        if let Some(snapshot) = update.snapshot() {
+            apply_replay_contract(&mut self.engine, snapshot);
+        }
+        if mutation == SeriesMutation::Snapshot {
+            self.sync_brushable_interaction();
+            self.apply_price_series_kind();
+        } else if mutation == SeriesMutation::Append {
+            self.refresh_session_profiles_after_append();
+        }
+        if mutation == SeriesMutation::Snapshot
+            || previous_precision != self.instrument_price_precision
+        {
+            self.apply_selected_price_format();
+        }
+        if mutation == SeriesMutation::TailReplace {
+            self.invalidate_series_frame();
+        } else {
+            self.invalidate_series_layout();
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(started) = snapshot_install_started {
+            self.diagnostics.last_snapshot_installation_nanos =
+                Some(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        mutation
     }
 
     fn invalidate_series_frame(&mut self) {
@@ -1835,10 +1831,7 @@ impl AerisChartView {
         }
         self.axis_prims.clear();
         self.planned_frame = None;
-        self.dirty = FrameDirty {
-            frame: true,
-            axis: true,
-        };
+        self.dirty = FrameDirty::ALL;
     }
 
     /// Wakes the surface once a second so the countdown to the next bar moves on
@@ -1851,7 +1844,7 @@ impl AerisChartView {
     /// aligned to the second boundary being counted down to, and the engine only
     /// rebuilds when that second actually changes.
     fn schedule_clock_tick(&mut self, cx: &mut Context<Self>) {
-        if self.clock_tick.is_some() {
+        if self.clock.tick.is_some() {
             return;
         }
         let delay = SystemTime::now()
@@ -1862,17 +1855,31 @@ impl AerisChartView {
                     .checked_sub(Duration::from_nanos(u64::from(since_epoch.subsec_nanos())))
             })
             .unwrap_or(CHART_CLOCK_INTERVAL);
-        self.clock_tick = Some(cx.spawn(async move |chart, cx| {
+        self.clock.tick = Some(cx.spawn(async move |chart, cx| {
             cx.background_executor().timer(delay).await;
             let _ = chart.update(cx, |chart, chart_cx| {
-                chart.clock_tick = None;
-                chart.clock_revision = chart.clock_revision.wrapping_add(1);
+                chart.clock.tick = None;
+                chart.clock.revision = chart.clock.revision.wrapping_add(1);
                 chart_cx.notify();
             });
         }));
     }
 
+    /// Freeze the countdown during deterministic pixel comparisons.
+    #[cfg(feature = "test-support")]
+    pub fn freeze_clock(&mut self, unix_seconds: u64) {
+        self.clock.fixed = Some(unix_seconds);
+        self.clock.tick = None;
+    }
+
     fn pin_host_clock(&mut self) {
+        #[cfg(feature = "test-support")]
+        if let Some(seconds) = self.clock.fixed {
+            self.engine.set_now_seconds(
+                self.clamped_countdown_now_seconds(Duration::from_secs(seconds).as_secs_f64()),
+            );
+            return;
+        }
         let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
             return;
         };
@@ -2201,7 +2208,7 @@ impl AerisChartView {
         self.reconfigure_order_flow();
         self.apply_price_series_kind_transition(previous);
         // An unfitted chart opens the footprint zoom on its first layout instead.
-        if chart_type == ChartType::Footprint && self.fitted {
+        if chart_type == ChartType::Footprint && self.viewport_fit == ViewportFit::Applied {
             self.engine.fit_footprint_viewport();
         }
         self.mark_user_state_changed();
@@ -2535,7 +2542,7 @@ impl AerisChartView {
     /// Revision of the one-second presentation clock, separate from durable user state.
     #[must_use]
     pub const fn clock_revision(&self) -> u64 {
-        self.clock_revision
+        self.clock.revision
     }
 
     /// Monotonic revision of durable user-authored presentation state, including every committed
@@ -2721,20 +2728,19 @@ impl AerisChartView {
 
     fn rebuild(
         &mut self,
-        width: f32,
-        height: f32,
-        scale_factor: f32,
+        dimensions: (f32, f32, f32),
         mutation: SeriesMutation,
         window: &Window,
+        reduced_motion: bool,
     ) -> bool {
         #[cfg(not(feature = "diagnostics"))]
         let _ = mutation;
         install_text_metrics(&mut self.engine, window);
-        self.input.prepare_frame(&mut self.engine);
+        self.input
+            .prepare_frame_with_motion(&mut self.engine, reduced_motion);
         #[cfg(feature = "diagnostics")]
         let rebuild_started = Instant::now();
         self.pin_host_clock();
-        let dimensions = (width, height, scale_factor);
         let dimensions_changed = self.built_for != dimensions;
         if dimensions_changed {
             self.built_for = dimensions;
@@ -2743,38 +2749,23 @@ impl AerisChartView {
         let layout = self.engine.options.get().layout.clone();
         let typography = platform_typography();
         let font_size = layout.font_size.to_f32().unwrap_or(12.0);
-        let measure = |text: &str, bold: bool| {
-            let weight = if bold {
-                typography.weight(TypographyRole::Emphasis)
-            } else {
-                typography.weight(TypographyRole::Normal)
-            };
-            f64::from(
-                measure_text(window, text, &layout.font_family, font_size, weight, false).width,
-            )
+        let family = layout.font_family.as_str();
+        let measure_at = |size| {
+            move |text: &str, bold: bool| {
+                let weight = if bold {
+                    typography.weight(TypographyRole::Emphasis)
+                } else {
+                    typography.weight(TypographyRole::Normal)
+                };
+                f64::from(measure_text(window, text, family, size, weight, false).width)
+            }
         };
+        let measure = measure_at(font_size);
         let countdown_font_size = self.engine.countdown_font_size().to_f32().unwrap_or(10.0);
-        let countdown_measure = |text: &str, bold: bool| {
-            let weight = if bold {
-                typography.weight(TypographyRole::Emphasis)
-            } else {
-                typography.weight(TypographyRole::Normal)
-            };
-            f64::from(
-                measure_text(
-                    window,
-                    text,
-                    &layout.font_family,
-                    countdown_font_size,
-                    weight,
-                    false,
-                )
-                .width,
-            )
-        };
+        let countdown_measure = measure_at(countdown_font_size);
 
         self.sync_pane_heights();
-        let fit_content = !self.fitted;
+        let fit_content = self.viewport_fit == ViewportFit::Pending;
         let force_layout = self.layout_dirty;
         let mut preparation = self.prepare_frame(
             dimensions,
@@ -2797,82 +2788,126 @@ impl AerisChartView {
         }
         if preparation.layout_recomputed {
             self.layout_dirty = false;
-            self.fitted = true;
+            self.viewport_fit = ViewportFit::Applied;
         }
-        #[cfg(feature = "diagnostics")]
-        let layout_recomputed = preparation.layout_recomputed;
         let legend_layout_changed = self.sync_legend_pane_layout();
         #[cfg(feature = "diagnostics")]
-        {
-            let elapsed = rebuild_started.elapsed();
-            if self.live_evidence_enabled && self.live_evidence_rebuilds < 256 {
-                self.live_evidence_rebuilds = self.live_evidence_rebuilds.saturating_add(1);
-                diagnostic!(
-                    "AERIS_CHART_REBUILD {{\"micros\":{},\"layout\":{},\"data\":\"{}\"}}",
-                    elapsed.as_micros(),
-                    layout_recomputed,
-                    mutation.label()
-                );
-            }
-            if elapsed.as_millis() >= 4 {
-                diagnostic!(
-                    "chart rebuild: {} ms (layout={})",
-                    elapsed.as_millis(),
-                    layout_recomputed
-                );
-            }
-        }
+        self.record_rebuild(rebuild_started, preparation.layout_recomputed, mutation);
         legend_layout_changed
     }
 
-    fn paint(&mut self, bounds: Bounds<gpui::Pixels>, window: &mut Window, cx: &mut App) {
-        #[cfg(feature = "diagnostics")]
-        let paint_started = Instant::now();
-        let viewport = AerisViewport::from_bounds(
-            bounds.origin.x.into(),
-            bounds.origin.y.into(),
-            bounds.size.width.into(),
-            bounds.size.height.into(),
-        );
-        let prepared = PreparedAerisFrame::from_engine(&self.frame, &self.engine)
-            .with_axis(&self.axis_prims, &[]);
-        let scale_factor = window.scale_factor();
-        // Another view's change repaints the whole window; this chart's frame is unchanged
-        // then, so the renderer replays the plan it already lowered.
-        let painted = match self.planned_frame {
-            Some((metrics, planned_scale)) if planned_scale.to_bits() == scale_factor.to_bits() => {
-                let metrics = GpuiFrameMetrics {
-                    plan_nanos: 0,
-                    ..metrics
-                };
-                self.renderer.paint_planned_frame(
-                    &prepared,
-                    viewport,
-                    scale_factor,
-                    window,
-                    cx,
-                    metrics,
-                )
-            }
-            _ => self
-                .renderer
-                .paint_frame(&prepared, viewport, scale_factor, window, cx),
-        };
-        match painted {
-            Ok(metrics) => self.planned_frame = Some((metrics, scale_factor)),
-            Err(error) => {
-                self.planned_frame = None;
-                diagnostic!("Aeris Charts frame skipped: {error}");
-            }
+    #[cfg(feature = "diagnostics")]
+    fn record_rebuild(
+        &mut self,
+        rebuild_started: Instant,
+        layout_recomputed: bool,
+        mutation: SeriesMutation,
+    ) {
+        let elapsed = rebuild_started.elapsed();
+        if self.diagnostics.live_evidence_enabled && self.diagnostics.live_evidence_rebuilds < 256 {
+            self.diagnostics.live_evidence_rebuilds =
+                self.diagnostics.live_evidence_rebuilds.saturating_add(1);
+            diagnostic!(
+                "AERIS_CHART_REBUILD {{\"micros\":{},\"layout\":{},\"data\":\"{}\"}}",
+                elapsed.as_micros(),
+                layout_recomputed,
+                mutation.label()
+            );
         }
-        #[cfg(feature = "diagnostics")]
-        {
-            let elapsed = paint_started.elapsed();
-            if elapsed.as_millis() >= 4 {
-                diagnostic!("chart paint: {} ms", elapsed.as_millis());
-            }
+        if elapsed.as_millis() >= 4 {
+            diagnostic!(
+                "chart rebuild: {} ms (layout={})",
+                elapsed.as_millis(),
+                layout_recomputed
+            );
         }
     }
+
+    fn prepaint(
+        &mut self,
+        bounds: Bounds<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<PrepaintedChart> {
+        let prepared = PreparedAerisFrame::from_engine(&self.frame, &self.engine)
+            .with_axis(&self.axis_prims, &[]);
+        prepaint_chart(
+            &mut self.renderer,
+            &mut self.planned_frame,
+            &prepared,
+            bounds,
+            window,
+            cx,
+        )
+    }
+}
+
+// The renderer lends its plan to the canvas until paint. Taking the cache marker
+// here also makes an interrupted prepaint rebuild safely on the next pass.
+pub(crate) fn prepaint_chart(
+    renderer: &mut GpuiChartRenderer,
+    planned: &mut Option<(GpuiFrameMetrics, f32)>,
+    prepared: &PreparedAerisFrame<'_>,
+    bounds: Bounds<gpui::Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<PrepaintedChart> {
+    let scale = window.scale_factor();
+    let result = match planned.take() {
+        Some((metrics, prior)) if prior.to_bits() == scale.to_bits() => renderer
+            .prepaint_planned_frame(
+                prepared,
+                bounds,
+                window,
+                cx,
+                GpuiFrameMetrics {
+                    plan_nanos: 0,
+                    ..metrics
+                },
+            ),
+        _ => renderer.prepaint_frame(prepared, bounds, window, cx),
+    };
+    match result {
+        Ok(frame) => Some(frame),
+        Err(error) => {
+            diagnostic!("Aeris Charts frame skipped: {error}");
+            None
+        }
+    }
+}
+
+pub(crate) fn submit_chart(
+    renderer: &mut GpuiChartRenderer,
+    frame: PrepaintedChart,
+    window: &mut Window,
+    cx: &mut App,
+) -> (GpuiFrameMetrics, f32) {
+    let metrics = renderer.paint_prepainted(frame, window, cx);
+    if metrics.image_paint_failures != 0
+        || metrics.glyph_paint_failures != 0
+        || metrics.image_release_failures != 0
+    {
+        diagnostic!(
+            "Chart submission failures: images={}, glyphs={}, releases={}",
+            metrics.image_paint_failures,
+            metrics.glyph_paint_failures,
+            metrics.image_release_failures
+        );
+    }
+    #[cfg(feature = "diagnostics")]
+    if metrics.paint_nanos >= 4_000_000 {
+        diagnostic!(
+            "Chart paint: {} us (prepaint {} us), geometry painted={}, replayed={}, text hits={}, misses={}, upload bytes={}",
+            metrics.paint_nanos / 1000,
+            metrics.prepaint_nanos / 1000,
+            metrics.geometry_paints,
+            metrics.geometry_replays,
+            metrics.text_cache_hits,
+            metrics.text_cache_misses,
+            metrics.image_upload_bytes
+        );
+    }
+    (metrics, window.scale_factor())
 }
 
 fn format_utc_offset(offset_seconds: i32) -> String {
@@ -2897,16 +2932,81 @@ impl Default for AerisChartView {
     }
 }
 
-impl Render for AerisChartView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl AerisChartView {
+    fn prepare_render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> SeriesMutation {
         // A display-language switch refreshes the window, so the next render follows it.
         sync_chart_language(&mut self.engine, self.product_series.volume);
-        self.schedule_clock_tick(cx);
+        self.activation.get_or_insert_with(|| {
+            cx.observe_window_activation(window, |chart, window, cx| {
+                if chart.window_activation_changed(window.is_window_active()) {
+                    chart.after_input(cx);
+                }
+            })
+        });
+        #[cfg(feature = "test-support")]
+        let ticking = self.clock.fixed.is_none();
+        #[cfg(not(feature = "test-support"))]
+        let ticking = true;
+        if ticking {
+            self.schedule_clock_tick(cx);
+        }
         // Kinetic coasts, held keyboard pans, and animated scrolls advance once per frame.
         if self.engine.input_animating() {
             window.request_animation_frame();
         }
-        let mutation = self.apply_pending_data();
+        self.apply_pending_data()
+    }
+
+    fn render_legends(&self, entity: &Entity<Self>) -> Vec<gpui::AnyElement> {
+        let canvas_theme = self.canvas_overlay_theme();
+        chart_legend_layers(
+            entity,
+            &self.legend_presentation(),
+            &self.legend_panes,
+            self.active_legend_item,
+            &canvas_theme,
+            LegendHostContent {
+                loading: self.asset_loading.is_present(),
+                accessory: self.legend_accessory.as_ref(),
+                symbol_mark: self
+                    .legend_symbol_mark
+                    .as_ref()
+                    .filter(|_| self.legend_options.symbol_logo),
+            },
+        )
+    }
+
+    fn prepaint_surface(
+        &mut self,
+        bounds: Bounds<gpui::Pixels>,
+        mutation: SeriesMutation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PrepaintedChart> {
+        let width = bounds.size.width.into();
+        let height = bounds.size.height.into();
+        let scale_factor = window.scale_factor();
+        self.viewport_bounds = bounds;
+        self.input.set_canvas_bounds(bounds);
+        if self.rebuild(
+            (width, height, scale_factor),
+            mutation,
+            window,
+            cx.reduce_motion(),
+        ) {
+            cx.notify();
+        }
+        self.emit_input_events(cx);
+        // The frame's input tick can arm a new deadline (the text caret
+        // blink does); without a wake for it the caret never toggles.
+        self.schedule_input_wake(cx);
+        self.prepaint(bounds, window, cx)
+    }
+}
+
+impl Render for AerisChartView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mutation = self.prepare_render(window, cx);
         let entity: Entity<Self> = cx.entity();
         let prepaint_entity = entity.clone();
         let hover_entity = entity.clone();
@@ -2914,22 +3014,7 @@ impl Render for AerisChartView {
             .focus_handle
             .get_or_insert_with(|| cx.focus_handle())
             .clone();
-        let canvas_theme = self.canvas_overlay_theme();
-        let legends = chart_legend_layers(
-            &entity,
-            &self.legend_presentation(),
-            &self.legend_panes,
-            self.active_legend_item,
-            &canvas_theme,
-            self.asset_loading.is_present(),
-            LegendHostContent {
-                accessory: self.legend_accessory.as_ref(),
-                symbol_mark: self
-                    .legend_symbol_mark
-                    .as_ref()
-                    .filter(|_| self.legend_options.symbol_logo),
-            },
-        );
+        let legends = self.render_legends(&entity);
 
         div()
             .id(("aeris_chart_surface", cx.entity_id()))
@@ -2960,28 +3045,17 @@ impl Render for AerisChartView {
             .child(
                 canvas(
                     move |bounds: Bounds<gpui::Pixels>, window, cx| {
-                        let width = bounds.size.width.into();
-                        let height = bounds.size.height.into();
-                        let scale_factor = window.scale_factor();
                         prepaint_entity.update(cx, |chart, chart_cx| {
-                            chart.viewport_bounds = bounds;
-                            chart.input.set_canvas_bounds(bounds);
-                            if chart.rebuild(width, height, scale_factor, mutation, window) {
-                                chart_cx.notify();
-                            }
-                            chart.emit_input_events(chart_cx);
-                            // The frame's input tick can arm a new deadline (the text caret
-                            // blink does); without a wake for it the caret never toggles.
-                            if chart.input_wake.is_none() {
-                                chart.schedule_input_wake(chart_cx);
-                            }
-                        });
-                        bounds
+                            chart.prepaint_surface(bounds, mutation, window, chart_cx)
+                        })
                     },
-                    move |_bounds: Bounds<gpui::Pixels>, prepainted, window, cx| {
-                        entity.update(cx, |chart, cx| {
-                            chart.paint(prepainted, window, cx);
-                        });
+                    move |_, prepainted, window, cx| {
+                        if let Some(frame) = prepainted {
+                            entity.update(cx, |chart, cx| {
+                                chart.planned_frame =
+                                    Some(submit_chart(&mut chart.renderer, frame, window, cx));
+                            });
+                        }
                     },
                 )
                 .size_full(),
@@ -3034,8 +3108,8 @@ pub use session_profiles::{
 };
 mod studies;
 pub use studies::{
-    ChartStudyUpdateBadge, ChartStudyValueFormat, DEFAULT_STUDY_LINE_WIDTH,
-    MAXIMUM_STUDY_LINE_WIDTH,
+    ChartStudyCandleStyle, ChartStudyOutputId, ChartStudyUpdateBadge, ChartStudyValueFormat,
+    DEFAULT_STUDY_LINE_WIDTH, MAXIMUM_STUDY_LINE_WIDTH,
 };
 
 /// Active main-pane pixel geometry and Y-scale parameters for `super::viewport::*` studies.
@@ -3063,13 +3137,4 @@ pub struct ChartThemePalette {
     pub bull_rgba: u32,
     pub bear_rgba: u32,
     pub accent_rgba: u32,
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn theme_color_rgba_u32(color: ThemeColor) -> u32 {
-    let r = (color.red().clamp(0.0, 1.0) * 255.0).round() as u8;
-    let g = (color.green().clamp(0.0, 1.0) * 255.0).round() as u8;
-    let b = (color.blue().clamp(0.0, 1.0) * 255.0).round() as u8;
-    let a = (color.alpha().clamp(0.0, 1.0) * 255.0).round() as u8;
-    u32::from_be_bytes([r, g, b, a])
 }

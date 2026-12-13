@@ -25,7 +25,7 @@ use aeris_study_sdk::toolchain::{
 };
 use aeris_study_sdk::wasm_runtime::{
     CompiledWasmStudy, MAX_WASM_SECONDARY_SERIES, WasmSecondaryRequestSpec, WasmStudyRuntimeSpec,
-    WasmStudyTelemetry, WasmStudyTelemetrySink,
+    WasmStudyTelemetry, WasmStudyTelemetrySink, WasmWave,
 };
 use aeris_study_sdk::{
     BarSeriesKey, MarketStream, NativeStudyRegistration, STUDY_UPDATE_MODE_SETTING_ID,
@@ -361,41 +361,10 @@ pub(crate) struct ParsedSecondaryRequest {
     pub(crate) gaps: StudyMtfGapPolicy,
 }
 
+pub(crate) use aeris_study_sdk::wasm_runtime::StudyCapabilities;
+
 /// Complete declarative presentation metadata parsed from a user study's header comments
 /// and Pine-style `indicator!(...)` / `strategy!(...)` / `library!(...)` header macros.
-/// Bitset of optional market-stream and rendering capabilities declared or used by a study.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StudyCapabilities(u8);
-
-impl StudyCapabilities {
-    pub(crate) const ORDER_FLOW: u8 = 1 << 0;
-    pub(crate) const FOOTPRINT: u8 = 1 << 1;
-    pub(crate) const QUOTES_DEPTH: u8 = 1 << 2;
-    pub(crate) const OPEN_INTEREST: u8 = 1 << 3;
-    pub(crate) const LIQUIDATIONS: u8 = 1 << 4;
-    pub(crate) const VIEWPORT: u8 = 1 << 5;
-    pub(crate) const PER_POINT_COLORS: u8 = 1 << 6;
-
-    #[must_use]
-    pub(crate) const fn has(self, flag: u8) -> bool {
-        self.0 & flag != 0
-    }
-
-    pub(crate) fn set(&mut self, flag: u8) {
-        self.0 |= flag;
-    }
-
-    pub(crate) fn set_if(&mut self, flag: u8, enabled: bool) {
-        if enabled {
-            self.set(flag);
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn requires_trades(self) -> bool {
-        self.has(Self::ORDER_FLOW | Self::FOOTPRINT | Self::LIQUIDATIONS)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ParsedStudySpec {
@@ -512,42 +481,26 @@ fn parse_hex_study_color(raw: &str) -> Option<StudyColor> {
     }
 }
 
-fn split_top_level_args(body: &str) -> Vec<&str> {
-    let bytes = body.as_bytes();
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut idx = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-
-    while idx < bytes.len() {
-        // Line comment `// ...`
-        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'/' {
+/// End offset of a literal or comment starting here. Lifetimes remain code.
+fn non_code_end(bytes: &[u8], mut idx: usize) -> Option<usize> {
+    match bytes[idx] {
+        b'/' if bytes.get(idx + 1) == Some(&b'/') => {
             idx += 2;
             while idx < bytes.len() && bytes[idx] != b'\n' {
                 idx += 1;
             }
-            continue;
+            Some(idx)
         }
-        // Block comment `/* ... */`
-        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
+        b'/' if bytes.get(idx + 1) == Some(&b'*') => {
             idx += 2;
             while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
                 idx += 1;
             }
-            idx = (idx + 2).min(bytes.len());
-            continue;
+            Some((idx + 2).min(bytes.len()))
         }
-        // Raw string literal `r"..."` or `r#"..."#`
-        if bytes[idx] == b'r'
-            && let Some(end_idx) = scan_raw_string_end(bytes, idx)
-        {
-            idx = end_idx;
-            continue;
-        }
-        // Normal string literal `"..."`
-        if bytes[idx] == b'"' {
+        b'r' => scan_raw_string_end(bytes, idx),
+        b'\'' => scan_char_literal_end(bytes, idx),
+        b'"' => {
             idx += 1;
             while idx < bytes.len() {
                 if bytes[idx] == b'\\' {
@@ -559,13 +512,24 @@ fn split_top_level_args(body: &str) -> Vec<&str> {
                     idx += 1;
                 }
             }
-            continue;
+            Some(idx)
         }
-        // Char literal `'c'` or `'\''` (avoid mistaking lifetimes like `'a` for char literals)
-        if bytes[idx] == b'\''
-            && let Some(end_idx) = scan_char_literal_end(bytes, idx)
-        {
-            idx = end_idx;
+        _ => None,
+    }
+}
+
+fn split_top_level_args(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut idx = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+
+    while idx < bytes.len() {
+        if let Some(end) = non_code_end(bytes, idx) {
+            idx = end;
             continue;
         }
         match bytes[idx] {
@@ -710,62 +674,15 @@ struct ParsedHeaderMacro {
     diagnostics: Vec<StudyDiagnostic>,
 }
 
-#[allow(clippy::too_many_lines)]
-fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
-    // Limit scan to the first 120 lines while preserving exact byte offsets into `source`
-    // for accurate line:column diagnostics and without stripping `//` inside string literals.
-    let scan_end = source
-        .match_indices('\n')
-        .nth(119)
-        .map_or(source.len(), |(idx, _)| idx + 1);
-    let window = &source[..scan_end];
+fn header_start(window: &str) -> Option<(usize, StudyScriptKind, usize)> {
     let bytes = window.as_bytes();
 
     let mut idx = 0usize;
-    let mut found: Option<(usize, StudyScriptKind, usize)> = None;
     while idx < bytes.len() {
-        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'/' {
-            idx += 2;
-            while idx < bytes.len() && bytes[idx] != b'\n' {
-                idx += 1;
-            }
+        if let Some(end) = non_code_end(bytes, idx) {
+            idx = end;
             continue;
         }
-        if idx + 1 < bytes.len() && bytes[idx] == b'/' && bytes[idx + 1] == b'*' {
-            idx += 2;
-            while idx + 1 < bytes.len() && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
-                idx += 1;
-            }
-            idx = (idx + 2).min(bytes.len());
-            continue;
-        }
-        if bytes[idx] == b'r'
-            && let Some(end_idx) = scan_raw_string_end(bytes, idx)
-        {
-            idx = end_idx;
-            continue;
-        }
-        if bytes[idx] == b'"' {
-            idx += 1;
-            while idx < bytes.len() {
-                if bytes[idx] == b'\\' {
-                    idx = (idx + 2).min(bytes.len());
-                } else if bytes[idx] == b'"' {
-                    idx += 1;
-                    break;
-                } else {
-                    idx += 1;
-                }
-            }
-            continue;
-        }
-        if bytes[idx] == b'\''
-            && let Some(end_idx) = scan_char_literal_end(bytes, idx)
-        {
-            idx = end_idx;
-            continue;
-        }
-        let rest = &window[idx..];
         let prev_is_ident =
             idx > 0 && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
         if !prev_is_ident {
@@ -774,67 +691,22 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                 ("strategy!(", StudyScriptKind::Strategy),
                 ("library!(", StudyScriptKind::Library),
             ] {
-                if rest.starts_with(needle) {
-                    found = Some((idx, kind, needle.len()));
-                    break;
+                if bytes[idx..].starts_with(needle.as_bytes()) {
+                    return Some((idx, kind, needle.len()));
                 }
-            }
-            if found.is_some() {
-                break;
             }
         }
         idx += 1;
     }
+    None
+}
 
-    let (start_pos, kind, needle_len) = found?;
-    let body_start = start_pos + needle_len;
-    let after_open = &window[body_start..];
-    let after_bytes = after_open.as_bytes();
+fn header_end(after_bytes: &[u8]) -> Option<usize> {
     let mut depth = 1usize;
-    let mut end_rel = None;
-    let mut cur = 0usize;
+    let mut cur = 0;
     while cur < after_bytes.len() {
-        if cur + 1 < after_bytes.len() && after_bytes[cur] == b'/' && after_bytes[cur + 1] == b'/' {
-            cur += 2;
-            while cur < after_bytes.len() && after_bytes[cur] != b'\n' {
-                cur += 1;
-            }
-            continue;
-        }
-        if cur + 1 < after_bytes.len() && after_bytes[cur] == b'/' && after_bytes[cur + 1] == b'*' {
-            cur += 2;
-            while cur + 1 < after_bytes.len()
-                && !(after_bytes[cur] == b'*' && after_bytes[cur + 1] == b'/')
-            {
-                cur += 1;
-            }
-            cur = (cur + 2).min(after_bytes.len());
-            continue;
-        }
-        if after_bytes[cur] == b'r'
-            && let Some(end_idx) = scan_raw_string_end(after_bytes, cur)
-        {
-            cur = end_idx;
-            continue;
-        }
-        if after_bytes[cur] == b'"' {
-            cur += 1;
-            while cur < after_bytes.len() {
-                if after_bytes[cur] == b'\\' {
-                    cur = (cur + 2).min(after_bytes.len());
-                } else if after_bytes[cur] == b'"' {
-                    cur += 1;
-                    break;
-                } else {
-                    cur += 1;
-                }
-            }
-            continue;
-        }
-        if after_bytes[cur] == b'\''
-            && let Some(end_idx) = scan_char_literal_end(after_bytes, cur)
-        {
-            cur = end_idx;
+        if let Some(end) = non_code_end(after_bytes, cur) {
+            cur = end;
             continue;
         }
         match after_bytes[cur] {
@@ -842,26 +714,51 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
             b')' => {
                 depth -= 1;
                 if depth == 0 {
-                    end_rel = Some(cur);
-                    break;
+                    return Some(cur);
                 }
             }
             _ => {}
         }
         cur += 1;
     }
+    None
+}
 
-    let mut out = ParsedHeaderMacro {
-        kind,
-        declared_title: None,
-        short_title: None,
-        pane: None,
-        value_format: None,
-        default_timeframe: None,
-        update_cadence: None,
-        strategy_config: StrategyConfig::default(),
-        diagnostics: Vec::new(),
-    };
+#[derive(Default)]
+struct HeaderPane {
+    overlay: Option<bool>,
+    group: u8,
+}
+
+impl ParsedHeaderMacro {
+    fn new(kind: StudyScriptKind) -> Self {
+        Self {
+            kind,
+            declared_title: None,
+            short_title: None,
+            pane: None,
+            value_format: None,
+            default_timeframe: None,
+            update_cadence: None,
+            strategy_config: StrategyConfig::default(),
+            diagnostics: Vec::new(),
+        }
+    }
+}
+
+fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
+    // Limit scan to the first 120 lines while preserving exact byte offsets into `source`
+    // for accurate line:column diagnostics and without stripping `//` inside string literals.
+    let scan_end = source
+        .match_indices('\n')
+        .nth(119)
+        .map_or(source.len(), |(idx, _)| idx + 1);
+    let window = &source[..scan_end];
+    let (start_pos, kind, needle_len) = header_start(window)?;
+    let body_start = start_pos + needle_len;
+    let after_open = &window[body_start..];
+    let end_rel = header_end(after_open.as_bytes());
+    let mut out = ParsedHeaderMacro::new(kind);
     let Some(end_pos) = end_rel else {
         let (line, column) = byte_offset_to_line_col(source, start_pos);
         out.diagnostics.push(StudyDiagnostic {
@@ -874,8 +771,7 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
         return Some(out);
     };
     let body = &after_open[..end_pos];
-    let mut overlay_flag: Option<bool> = None;
-    let mut dedicated_group: u8 = 0;
+    let mut pane = HeaderPane::default();
 
     for (arg_idx, arg) in split_top_level_args(body).into_iter().enumerate() {
         let arg_offset = (arg.as_ptr() as usize).saturating_sub(source.as_ptr() as usize);
@@ -887,174 +783,256 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
             let val_raw = v.trim();
             let unquoted = unquote_string_literal(val_raw);
             let val_str = unquoted.as_deref().unwrap_or(val_raw);
-            match key.as_str() {
-                "title" | "name" => {
-                    if val_str.is_empty() {
-                        out.diagnostics.push(StudyDiagnostic {
-                            severity: StudyDiagnosticSeverity::Error,
-                            line,
-                            column,
-                            code: Some("AERIS_HEADER_VALUE".to_string()),
-                            message: format!("header attribute `{key}` requires a non-empty string"),
-                        });
-                    } else {
-                        out.declared_title = Some(val_str.to_string());
-                    }
+            apply_header_attribute(&mut out, &mut pane, &key, val_str, line, column);
+        } else if arg_idx == 0
+            && let Some(title) = unquote_string_literal(arg)
+            && !title.is_empty()
+        {
+            out.declared_title = Some(title);
+        } else {
+            out.diagnostics.push(StudyDiagnostic {
+                severity: StudyDiagnosticSeverity::Error,
+                line,
+                column,
+                code: Some("AERIS_HEADER_SYNTAX".to_string()),
+                message: format!("unexpected header argument `{arg}`"),
+            });
+        }
+    }
+
+    if let Some(overlay) = pane.overlay {
+        out.pane = Some(if overlay {
+            StudyPaneTarget::Price
+        } else {
+            StudyPaneTarget::Dedicated { group: pane.group }
+        });
+    }
+    Some(out)
+}
+
+fn apply_header_attribute(
+    out: &mut ParsedHeaderMacro,
+    pane: &mut HeaderPane,
+    key: &str,
+    val_str: &str,
+    line: u32,
+    column: u32,
+) {
+    match key {
+        "title" | "name" => {
+            if val_str.is_empty() {
+                out.diagnostics.push(StudyDiagnostic {
+                    severity: StudyDiagnosticSeverity::Error,
+                    line,
+                    column,
+                    code: Some("AERIS_HEADER_VALUE".to_string()),
+                    message: format!("header attribute `{key}` requires a non-empty string"),
+                });
+            } else {
+                out.declared_title = Some(val_str.to_string());
+            }
+        }
+        "shorttitle" | "short_title" => {
+            if !val_str.is_empty() {
+                out.short_title = Some(val_str.to_string());
+            }
+        }
+        "overlay" => match val_str.parse::<bool>() {
+            Ok(b) => pane.overlay = Some(b),
+            Err(_) => out.diagnostics.push(StudyDiagnostic {
+                severity: StudyDiagnosticSeverity::Error,
+                line,
+                column,
+                code: Some("AERIS_HEADER_VALUE".to_string()),
+                message: format!("invalid `overlay` value `{val_str}`; expected `true` or `false`"),
+            }),
+        },
+        "pane_group" => match val_str.parse::<u8>() {
+            Ok(g) => pane.group = g,
+            Err(_) => out.diagnostics.push(StudyDiagnostic {
+                severity: StudyDiagnosticSeverity::Error,
+                line,
+                column,
+                code: Some("AERIS_HEADER_VALUE".to_string()),
+                message: format!("invalid `pane_group` value `{val_str}`; expected 0..=255"),
+            }),
+        },
+        "format" | "precision" => apply_header_format(out, key, val_str, line, column),
+        "timeframe" | "calc_on_every_tick" | "calc_mode" => {
+            apply_header_timing(out, key, val_str, line, column);
+        }
+        _ => apply_strategy_attribute(out, key, val_str, line, column),
+    }
+}
+
+fn apply_header_format(
+    out: &mut ParsedHeaderMacro,
+    key: &str,
+    val_str: &str,
+    line: u32,
+    column: u32,
+) {
+    match key {
+        "format" => {
+            out.value_format = Some(match val_str.to_ascii_lowercase().as_str() {
+                "usd" | "usd_compact" | "currency" | "dollar" | "notional" => {
+                    aeris_chart_integration::ChartStudyValueFormat::UsdCompact
                 }
-                "shorttitle" | "short_title" => {
-                    if !val_str.is_empty() {
-                        out.short_title = Some(val_str.to_string());
-                    }
-                }
-                "overlay" => match val_str.parse::<bool>() {
-                    Ok(b) => overlay_flag = Some(b),
-                    Err(_) => out.diagnostics.push(StudyDiagnostic {
-                        severity: StudyDiagnosticSeverity::Error,
-                        line,
-                        column,
-                        code: Some("AERIS_HEADER_VALUE".to_string()),
-                        message: format!("invalid `overlay` value `{val_str}`; expected `true` or `false`"),
-                    }),
-                },
-                "pane_group" => match val_str.parse::<u8>() {
-                    Ok(g) => dedicated_group = g,
-                    Err(_) => out.diagnostics.push(StudyDiagnostic {
-                        severity: StudyDiagnosticSeverity::Error,
-                        line,
-                        column,
-                        code: Some("AERIS_HEADER_VALUE".to_string()),
-                        message: format!("invalid `pane_group` value `{val_str}`; expected 0..=255"),
-                    }),
-                },
-                "format" => {
-                    out.value_format = Some(match val_str.to_ascii_lowercase().as_str() {
-                        "usd" | "usd_compact" | "currency" | "dollar" | "notional" => {
-                            aeris_chart_integration::ChartStudyValueFormat::UsdCompact
-                        }
-                        "volume" | "vol" => aeris_chart_integration::ChartStudyValueFormat::Volume,
-                        "percent" | "pct" => {
-                            aeris_chart_integration::ChartStudyValueFormat::Percent
-                        }
-                        "default" | "price" => {
-                            aeris_chart_integration::ChartStudyValueFormat::Default
-                        }
-                        other => {
-                            out.diagnostics.push(StudyDiagnostic {
+                "volume" | "vol" => aeris_chart_integration::ChartStudyValueFormat::Volume,
+                "percent" | "pct" => aeris_chart_integration::ChartStudyValueFormat::Percent,
+                "default" | "price" => aeris_chart_integration::ChartStudyValueFormat::Default,
+                other => {
+                    out.diagnostics.push(StudyDiagnostic {
                                 severity: StudyDiagnosticSeverity::Warning,
                                 line,
                                 column,
                                 code: Some("AERIS_HEADER_VALUE".to_string()),
                                 message: format!("unknown `format` value `{other}`; expected `default`, `usd`, `volume`, or `percent`"),
                             });
-                            aeris_chart_integration::ChartStudyValueFormat::Default
-                        }
-                    });
+                    aeris_chart_integration::ChartStudyValueFormat::Default
                 }
-                "precision" => {
-                    if let Ok(p) = val_str.parse::<u8>()
-                        && out.value_format.is_none()
-                    {
-                        out.value_format = Some(
-                            aeris_chart_integration::ChartStudyValueFormat::FixedDecimals(
-                                p.min(10),
-                            ),
-                        );
-                    }
-                }
-                "timeframe" => {
-                    if !val_str.is_empty() && !val_str.eq_ignore_ascii_case("current") {
-                        if let Some(tf) = StudyTimeframe::parse_label(val_str) {
-                            out.default_timeframe = Some(tf);
-                        } else {
-                            out.diagnostics.push(StudyDiagnostic {
-                                severity: StudyDiagnosticSeverity::Error,
-                                line,
-                                column,
-                                code: Some("AERIS_HEADER_VALUE".to_string()),
-                                message: format!("invalid `timeframe` value `{val_str}`"),
-                            });
-                        }
-                    }
-                }
-                "calc_on_every_tick" => match val_str.parse::<bool>() {
-                    Ok(b) => {
-                        out.update_cadence = Some(if b {
-                            StudyUpdateCadence::EveryTick
-                        } else {
-                            StudyUpdateCadence::OnBarClose
-                        });
-                    }
-                    Err(_) => out.diagnostics.push(StudyDiagnostic {
+            });
+        }
+        _ => {
+            if let Ok(p) = val_str.parse::<u8>()
+                && out.value_format.is_none()
+            {
+                out.value_format =
+                    Some(aeris_chart_integration::ChartStudyValueFormat::FixedDecimals(p.min(10)));
+            }
+        }
+    }
+}
+
+fn apply_header_timing(
+    out: &mut ParsedHeaderMacro,
+    key: &str,
+    val_str: &str,
+    line: u32,
+    column: u32,
+) {
+    match key {
+        "timeframe" => {
+            if !val_str.is_empty() && !val_str.eq_ignore_ascii_case("current") {
+                if let Some(tf) = StudyTimeframe::parse_label(val_str) {
+                    out.default_timeframe = Some(tf);
+                } else {
+                    out.diagnostics.push(StudyDiagnostic {
                         severity: StudyDiagnosticSeverity::Error,
                         line,
                         column,
                         code: Some("AERIS_HEADER_VALUE".to_string()),
-                        message: format!("invalid `calc_on_every_tick` value `{val_str}`; expected `true` or `false`"),
-                    }),
-                },
-                "calc_mode" => {
-                    out.update_cadence = Some(match val_str.to_ascii_lowercase().as_str() {
-                        "bar_close" | "on_bar_close" | "close" => StudyUpdateCadence::OnBarClose,
-                        "250ms" => StudyUpdateCadence::ThrottledMs(250),
-                        "1s" | "1000ms" => StudyUpdateCadence::ThrottledMs(1000),
-                        "every_tick" | "tick" => StudyUpdateCadence::EveryTick,
-                        other => {
-                            out.diagnostics.push(StudyDiagnostic {
+                        message: format!("invalid `timeframe` value `{val_str}`"),
+                    });
+                }
+            }
+        }
+        "calc_on_every_tick" => match val_str.parse::<bool>() {
+            Ok(b) => {
+                out.update_cadence = Some(if b {
+                    StudyUpdateCadence::EveryTick
+                } else {
+                    StudyUpdateCadence::OnBarClose
+                });
+            }
+            Err(_) => out.diagnostics.push(StudyDiagnostic {
+                severity: StudyDiagnosticSeverity::Error,
+                line,
+                column,
+                code: Some("AERIS_HEADER_VALUE".to_string()),
+                message: format!(
+                    "invalid `calc_on_every_tick` value `{val_str}`; expected `true` or `false`"
+                ),
+            }),
+        },
+        _ => {
+            out.update_cadence = Some(match val_str.to_ascii_lowercase().as_str() {
+                "bar_close" | "on_bar_close" | "close" => StudyUpdateCadence::OnBarClose,
+                "250ms" => StudyUpdateCadence::ThrottledMs(250),
+                "1s" | "1000ms" => StudyUpdateCadence::ThrottledMs(1000),
+                "every_tick" | "tick" => StudyUpdateCadence::EveryTick,
+                other => {
+                    out.diagnostics.push(StudyDiagnostic {
                                 severity: StudyDiagnosticSeverity::Warning,
                                 line,
                                 column,
                                 code: Some("AERIS_HEADER_VALUE".to_string()),
                                 message: format!("unknown `calc_mode` `{other}`; expected `every_tick`, `bar_close`, `250ms`, or `1s`"),
                             });
-                            StudyUpdateCadence::EveryTick
-                        }
-                    });
+                    StudyUpdateCadence::EveryTick
                 }
-                "initial_capital" => {
-                    if let Ok(cap) = val_str.parse::<f64>()
-                        && cap.is_finite()
-                        && cap > 0.0
-                    {
-                        out.strategy_config.initial_capital = cap;
-                    } else {
-                        out.diagnostics.push(StudyDiagnostic {
-                            severity: StudyDiagnosticSeverity::Error,
-                            line,
-                            column,
-                            code: Some("AERIS_HEADER_VALUE".to_string()),
-                            message: format!("`initial_capital` must be a positive finite number, got `{val_str}`"),
-                        });
-                    }
-                }
-                "commission_bps" => {
-                    if let Ok(bps) = val_str.parse::<f64>()
-                        && bps.is_finite()
-                        && bps >= 0.0
-                    {
-                        out.strategy_config.commission_bps = bps;
-                    }
-                }
-                "slippage_ticks" => {
-                    if let Ok(ticks) = val_str.parse::<f64>()
-                        && ticks.is_finite()
-                        && ticks >= 0.0
-                    {
-                        out.strategy_config.slippage_ticks = ticks;
-                    }
-                }
-                "default_qty" => {
-                    if let Ok(qty) = val_str.parse::<f64>()
-                        && qty.is_finite()
-                        && qty > 0.0
-                    {
-                        out.strategy_config.default_qty = qty;
-                    }
-                }
-                "pyramiding" => {
-                    if let Ok(pyr) = val_str.parse::<u16>() {
-                        out.strategy_config.pyramiding = pyr;
-                    }
-                }
+            });
+        }
+    }
+}
+
+fn apply_strategy_attribute(
+    out: &mut ParsedHeaderMacro,
+    key: &str,
+    val_str: &str,
+    line: u32,
+    column: u32,
+) {
+    match key {
+        "initial_capital" => {
+            if let Ok(cap) = val_str.parse::<f64>()
+                && cap.is_finite()
+                && cap > 0.0
+            {
+                out.strategy_config.initial_capital = cap;
+            } else {
+                out.diagnostics.push(StudyDiagnostic {
+                    severity: StudyDiagnosticSeverity::Error,
+                    line,
+                    column,
+                    code: Some("AERIS_HEADER_VALUE".to_string()),
+                    message: format!(
+                        "`initial_capital` must be a positive finite number, got `{val_str}`"
+                    ),
+                });
+            }
+        }
+        "commission_bps" => {
+            if let Ok(bps) = val_str.parse::<f64>()
+                && bps.is_finite()
+                && bps >= 0.0
+            {
+                out.strategy_config.commission_bps = bps;
+            }
+        }
+        "slippage_ticks" => {
+            if let Ok(ticks) = val_str.parse::<f64>()
+                && ticks.is_finite()
+                && ticks >= 0.0
+            {
+                out.strategy_config.slippage_ticks = ticks;
+            }
+        }
+        "default_qty" => {
+            if let Ok(qty) = val_str.parse::<f64>()
+                && qty.is_finite()
+                && qty > 0.0
+            {
+                out.strategy_config.default_qty = qty;
+            }
+        }
+        "pyramiding" => {
+            if let Ok(pyr) = val_str.parse::<u16>() {
+                out.strategy_config.pyramiding = pyr;
+            }
+        }
+        _ => apply_order_settings(out, key, val_str, line, column),
+    }
+}
+
+fn apply_order_settings(
+    out: &mut ParsedHeaderMacro,
+    key: &str,
+    val_str: &str,
+    line: u32,
+    column: u32,
+) {
+    match key {
                 "process_orders_on_close" => match val_str.parse::<bool>() {
                     Ok(b) => out.strategy_config.process_orders_on_close = b,
                     Err(_) => out.diagnostics.push(StudyDiagnostic {
@@ -1110,32 +1088,6 @@ fn parse_header_macro_call(source: &str) -> Option<ParsedHeaderMacro> {
                     });
                 }
             }
-        } else if arg_idx == 0
-            && let Some(title) = unquote_string_literal(arg)
-            && !title.is_empty()
-        {
-            out.declared_title = Some(title);
-        } else {
-            out.diagnostics.push(StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line,
-                column,
-                code: Some("AERIS_HEADER_SYNTAX".to_string()),
-                message: format!("unexpected header argument `{arg}`"),
-            });
-        }
-    }
-
-    if let Some(overlay) = overlay_flag {
-        out.pane = Some(if overlay {
-            StudyPaneTarget::Price
-        } else {
-            StudyPaneTarget::Dedicated {
-                group: dedicated_group,
-            }
-        });
-    }
-    Some(out)
 }
 
 /// Parses declarative presentation directives from the header comments and `indicator!`/`strategy!`/`library!`
@@ -1148,47 +1100,39 @@ pub(crate) fn parse_study_source_spec(source: &str, default_title: &str) -> Pars
 /// Parses declarative presentation directives and collects any malformed header macro or
 /// `@directive` diagnostics.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub(crate) fn parse_study_source_spec_with_diagnostics(
     source: &str,
     default_title: &str,
 ) -> (ParsedStudySpec, Vec<StudyDiagnostic>) {
-    let script_version = parse_script_version(source);
-    let header_macro = parse_header_macro_call(source);
-    let mut diagnostics = header_macro
-        .as_ref()
-        .map_or_default(|m| m.diagnostics.clone());
-    let mut kind = header_macro
-        .as_ref()
-        .map_or(StudyScriptKind::Indicator, |m| m.kind);
-    let mut declared_title = header_macro.as_ref().and_then(|m| m.declared_title.clone());
-    let short_title = header_macro.as_ref().and_then(|m| m.short_title.clone());
-    let mut pane = header_macro
-        .as_ref()
-        .and_then(|m| m.pane)
-        .unwrap_or(StudyPaneTarget::Price);
+    let header = parse_header_macro_call(source)
+        .unwrap_or_else(|| ParsedHeaderMacro::new(StudyScriptKind::Indicator));
+    let mut spec = ParsedStudySpec {
+        script_version: parse_script_version(source),
+        kind: header.kind,
+        declared_title: header.declared_title,
+        short_title: header.short_title,
+        pane: header.pane.unwrap_or(StudyPaneTarget::Price),
+        line_width: 0,
+        value_format: header
+            .value_format
+            .unwrap_or(aeris_chart_integration::ChartStudyValueFormat::Default),
+        default_timeframe: header.default_timeframe,
+        update_cadence: header
+            .update_cadence
+            .unwrap_or(StudyUpdateCadence::EveryTick),
+        strategy_config: header.strategy_config,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        fills: Vec::new(),
+        levels: Vec::new(),
+        secondary_requests: Vec::new(),
+        ltf_requests: Vec::new(),
+        sessions: Vec::new(),
+        timezone_override: None,
+        capabilities: StudyCapabilities::default(),
+    };
+    let mut diagnostics = header.diagnostics;
     let mut default_plot = StudyPlotKind::Line;
-    let mut line_width: u32 = 0;
-    let mut value_format = header_macro
-        .as_ref()
-        .and_then(|m| m.value_format)
-        .unwrap_or(aeris_chart_integration::ChartStudyValueFormat::Default);
-    let default_timeframe = header_macro.as_ref().and_then(|m| m.default_timeframe);
-    let mut update_cadence = header_macro
-        .as_ref()
-        .and_then(|m| m.update_cadence)
-        .unwrap_or(StudyUpdateCadence::EveryTick);
-    let strategy_config = header_macro.as_ref().map_or_default(|m| m.strategy_config);
-    let mut inputs = Vec::new();
-    let mut outputs = Vec::new();
-    let mut fills = Vec::new();
-    let mut levels = Vec::new();
-    let mut secondary_requests = Vec::new();
-    let mut ltf_requests = Vec::new();
-    let mut sessions = Vec::new();
-    let mut timezone_override: Option<String> = None;
-    let mut capabilities = StudyCapabilities::default();
-
     for (line_idx, raw_line) in source.lines().take(96).enumerate() {
         let line_no = u32::try_from(line_idx + 1).unwrap_or(u32::MAX);
         let trimmed = raw_line.trim();
@@ -1196,13 +1140,72 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
             continue;
         };
         let content = comment.trim();
-        let lower = content.to_ascii_lowercase();
-        if let Some(value) = lower.strip_prefix("@pane:") {
-            match value.trim() {
-                "separate" | "dedicated" | "subpane" | "oscillator" => {
-                    pane = StudyPaneTarget::Dedicated { group: 0 };
+        if let Some((key, value)) = content.split_once(':') {
+            spec.apply_directive(
+                &key.to_ascii_lowercase(),
+                value,
+                line_no,
+                &mut default_plot,
+                &mut diagnostics,
+            );
+        }
+    }
+    spec.finish_directives(source, default_title, default_plot);
+    (spec, diagnostics)
+}
+
+impl ParsedStudySpec {
+    fn apply_directive(
+        &mut self,
+        key: &str,
+        value: &str,
+        line_no: u32,
+        default_plot: &mut StudyPlotKind,
+        diagnostics: &mut Vec<StudyDiagnostic>,
+    ) {
+        let body = value.trim();
+        match key {
+            "@input" if self.inputs.len() < 32 => self.add_input(body, line_no, diagnostics),
+            "@output" if self.outputs.len() < 32 => self.add_output(body, *default_plot),
+            "@fill" if self.fills.len() < 16 => self.add_fill(body),
+            "@level" if self.levels.len() < 16 => self.add_level(body),
+            "@request_tf" if self.secondary_requests.len() < MAX_WASM_SECONDARY_SERIES => {
+                self.request_timeframe(body);
+            }
+            "@request_symbol" if self.secondary_requests.len() < MAX_WASM_SECONDARY_SERIES => {
+                self.request_symbol(body);
+            }
+            "@request_ltf" if self.ltf_requests.len() < 4 => self.request_lower_timeframe(body),
+            "@session" if self.sessions.len() < 8 => {
+                if let Some(session) = StudySession::parse_label(body) {
+                    self.sessions.push(session);
                 }
-                "price" | "overlay" => pane = StudyPaneTarget::Price,
+            }
+            "@timezone" if !body.is_empty() => self.timezone_override = Some(body.to_owned()),
+            "@title" if !body.is_empty() && self.declared_title.is_none() => {
+                self.declared_title = Some(body.to_owned());
+            }
+            "@plot" => *default_plot = parse_plot_kind(&value.to_ascii_lowercase()),
+            "@require" => {
+                self.require_capabilities(&body.to_ascii_lowercase(), line_no, diagnostics);
+            }
+            _ => self.apply_presentation(key, &body.to_ascii_lowercase(), line_no, diagnostics),
+        }
+    }
+
+    fn apply_presentation(
+        &mut self,
+        key: &str,
+        value: &str,
+        line_no: u32,
+        diagnostics: &mut Vec<StudyDiagnostic>,
+    ) {
+        match key {
+            "@pane" => match value.trim() {
+                "separate" | "dedicated" | "subpane" | "oscillator" => {
+                    self.pane = StudyPaneTarget::Dedicated { group: 0 };
+                }
+                "price" | "overlay" => self.pane = StudyPaneTarget::Price,
                 other => diagnostics.push(StudyDiagnostic {
                     severity: StudyDiagnosticSeverity::Warning,
                     line: line_no,
@@ -1210,150 +1213,103 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
                     code: Some("AERIS_DIRECTIVE_VALUE".to_string()),
                     message: format!("unknown `@pane:` value `{other}`"),
                 }),
+            },
+            "@overlay" => {
+                if value.trim() == "false" {
+                    self.pane = StudyPaneTarget::Dedicated { group: 0 };
+                } else if value.trim() == "true" {
+                    self.pane = StudyPaneTarget::Price;
+                } else {
+                    diagnostics.push(StudyDiagnostic {
+                        severity: StudyDiagnosticSeverity::Warning,
+                        line: line_no,
+                        column: 1,
+                        code: Some("AERIS_DIRECTIVE_VALUE".to_string()),
+                        message: format!(
+                            "invalid `@overlay:` value `{}`; expected `true` or `false`",
+                            value.trim()
+                        ),
+                    });
+                }
             }
-        } else if let Some(value) = lower.strip_prefix("@overlay:") {
-            if value.trim() == "false" {
-                pane = StudyPaneTarget::Dedicated { group: 0 };
-            } else if value.trim() == "true" {
-                pane = StudyPaneTarget::Price;
-            } else {
-                diagnostics.push(StudyDiagnostic {
+            "@kind" => self.kind = script_kind_from_str(value),
+            "@width" => {
+                if let Ok(w) = value.trim().parse::<u32>() {
+                    self.line_width = w.clamp(1, 4);
+                }
+            }
+            "@calc" => {
+                self.update_cadence = match value.trim() {
+                    "bar_close" | "on_bar_close" | "close" => StudyUpdateCadence::OnBarClose,
+                    "250ms" => StudyUpdateCadence::ThrottledMs(250),
+                    "1s" | "1000ms" => StudyUpdateCadence::ThrottledMs(1000),
+                    _ => StudyUpdateCadence::EveryTick,
+                };
+            }
+            "@format" => {
+                self.value_format = match value {
+                    "usd" | "usd_compact" | "currency" | "dollar" | "notional" => {
+                        aeris_chart_integration::ChartStudyValueFormat::UsdCompact
+                    }
+                    "volume" | "vol" => aeris_chart_integration::ChartStudyValueFormat::Volume,
+                    "percent" | "pct" => aeris_chart_integration::ChartStudyValueFormat::Percent,
+                    _ => aeris_chart_integration::ChartStudyValueFormat::Default,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    fn require_capabilities(
+        &mut self,
+        val: &str,
+        line_no: u32,
+        diagnostics: &mut Vec<StudyDiagnostic>,
+    ) {
+        for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            match token {
+                "order_flow" | "orderflow" | "trades" => {
+                    self.capabilities.set(StudyCapabilities::ORDER_FLOW);
+                }
+                "footprint" | "footprints" => self.capabilities.set(StudyCapabilities::FOOTPRINT),
+                "quotes" | "depth" | "book" => {
+                    self.capabilities.set(StudyCapabilities::QUOTES_DEPTH);
+                }
+                "open_interest" | "openinterest" | "oi" => {
+                    self.capabilities.set(StudyCapabilities::OPEN_INTEREST);
+                }
+                "liquidations" | "liquidation" | "liq" => {
+                    self.capabilities.set(StudyCapabilities::LIQUIDATIONS);
+                }
+                other => diagnostics.push(StudyDiagnostic {
                     severity: StudyDiagnosticSeverity::Warning,
                     line: line_no,
                     column: 1,
                     code: Some("AERIS_DIRECTIVE_VALUE".to_string()),
-                    message: format!(
-                        "invalid `@overlay:` value `{}`; expected `true` or `false`",
-                        value.trim()
-                    ),
-                });
+                    message: format!("unknown `@require:` capability `{other}`"),
+                }),
             }
-        } else if let Some(value) = lower.strip_prefix("@kind:") {
-            kind = script_kind_from_str(value.trim());
-        } else if lower.starts_with("@title:") {
-            let val = content[7..].trim();
-            if !val.is_empty() && declared_title.is_none() {
-                declared_title = Some(val.to_string());
-            }
-        } else if let Some(value) = lower.strip_prefix("@plot:") {
-            default_plot = parse_plot_kind(value);
-        } else if let Some(value) = lower.strip_prefix("@width:") {
-            if let Ok(w) = value.trim().parse::<u32>() {
-                line_width = w.clamp(1, 4);
-            }
-        } else if let Some(value) = lower.strip_prefix("@calc:") {
-            update_cadence = match value.trim() {
-                "bar_close" | "on_bar_close" | "close" => StudyUpdateCadence::OnBarClose,
-                "250ms" => StudyUpdateCadence::ThrottledMs(250),
-                "1s" | "1000ms" => StudyUpdateCadence::ThrottledMs(1000),
-                _ => StudyUpdateCadence::EveryTick,
-            };
-        } else if lower.starts_with("@input:") && inputs.len() < 32 {
-            // Format: // @input: <id> | <int|float|bool|color|choice|source|string|timeframe|session> | <default> | <label> [| key=val ...]
-            let body = content[7..].trim();
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            if parts.len() >= 3 && !parts[0].is_empty() {
-                let id = parts[0];
-                let input_kind = parts[1].to_ascii_lowercase();
-                let default_raw = parts[2];
-                let mut label = id;
-                let mut min_raw: Option<&str> = None;
-                let mut max_raw: Option<&str> = None;
-                let mut step_raw: Option<&str> = None;
-                let mut options_raw: Option<&str> = None;
-                let mut group_raw: Option<&str> = None;
-                let mut tooltip_raw: Option<&str> = None;
-                let mut allow_study_output = false;
+        }
+    }
 
-                for (idx, part) in parts.iter().enumerate().skip(3) {
-                    if let Some((k, v)) = part.split_once('=') {
-                        let key = k.trim().to_ascii_lowercase();
-                        let val = v.trim();
-                        match key.as_str() {
-                            "min" => min_raw = Some(val),
-                            "max" => max_raw = Some(val),
-                            "step" => step_raw = Some(val),
-                            "options" | "choices" => options_raw = Some(val),
-                            "group" => group_raw = Some(val),
-                            "tooltip" | "desc" | "description" => tooltip_raw = Some(val),
-                            "allow_study_output" | "study_output" => {
-                                allow_study_output = val.eq_ignore_ascii_case("true");
-                            }
-                            _ => {}
-                        }
-                    } else if part.eq_ignore_ascii_case("allow_study_output") {
-                        allow_study_output = true;
-                    } else if idx == 3 && !part.is_empty() {
-                        label = part;
-                    }
+    fn add_input(&mut self, body: &str, line_no: u32, diagnostics: &mut Vec<StudyDiagnostic>) {
+        let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+        if parts.len() >= 3 && !parts[0].is_empty() {
+            let id = parts[0];
+            let input_kind = parts[1].to_ascii_lowercase();
+            let default_raw = parts[2];
+            let options = InputOptions::parse(id, &parts);
+            if let Some(mut b) = options.builder(id, &input_kind, default_raw) {
+                b = b.label(options.label);
+                if let Some(group) = options.group.filter(|g| !g.is_empty()) {
+                    b = b.group(group);
                 }
-
-                let mut builder = match input_kind.as_str() {
-                    "int" | "integer" => default_raw.parse::<i64>().ok().map(|val| {
-                        StudySettingBuilder::integer(id, val).integer_bounds(
-                            min_raw.and_then(|s| s.parse::<i64>().ok()),
-                            max_raw.and_then(|s| s.parse::<i64>().ok()),
-                            step_raw.and_then(|s| s.parse::<i64>().ok()),
-                        )
-                    }),
-                    "float" | "decimal" | "f64" => parse_decimal_literal(default_raw).map(|dec| {
-                        StudySettingBuilder::decimal(id, dec).decimal_bounds(
-                            min_raw.and_then(parse_decimal_literal),
-                            max_raw.and_then(parse_decimal_literal),
-                            step_raw.and_then(parse_decimal_literal),
-                        )
-                    }),
-                    "bool" | "boolean" => default_raw
-                        .parse::<bool>()
-                        .ok()
-                        .map(|b| StudySettingBuilder::boolean(id, b)),
-                    "color" => parse_hex_study_color(default_raw)
-                        .map(|c| StudySettingBuilder::color(id, c)),
-                    "choice" | "select" | "options" => {
-                        let opts: Vec<StudySettingChoiceOption> = options_raw.map_or_else(
-                            || {
-                                vec![StudySettingChoiceOption {
-                                    identifier: default_raw.to_string(),
-                                    label: default_raw.to_string(),
-                                }]
-                            },
-                            |raw| {
-                                raw.split(',')
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(|s| StudySettingChoiceOption {
-                                        identifier: s.to_string(),
-                                        label: s.to_string(),
-                                    })
-                                    .collect()
-                            },
-                        );
-                        if opts.is_empty() {
-                            None
-                        } else {
-                            Some(StudySettingBuilder::choice(id, default_raw, opts))
-                        }
-                    }
-                    "source" | "src" => parse_study_source_literal(default_raw)
-                        .map(|src| StudySettingBuilder::source(id, src, allow_study_output)),
-                    "string" | "text" | "str" => Some(StudySettingBuilder::text(id, default_raw)),
-                    "timeframe" | "tf" => StudyTimeframe::parse_label(default_raw)
-                        .map(|tf| StudySettingBuilder::timeframe(id, tf, true)),
-                    "session" => StudySession::parse_label(default_raw)
-                        .map(|sess| StudySettingBuilder::session(id, sess)),
-                    _ => None,
-                };
-                if let Some(mut b) = builder.take() {
-                    b = b.label(label);
-                    if let Some(group) = group_raw.filter(|g| !g.is_empty()) {
-                        b = b.group(group);
-                    }
-                    if let Some(tooltip) = tooltip_raw.filter(|t| !t.is_empty()) {
-                        b = b.description(tooltip);
-                    }
-                    let built = b.build();
-                    if let Err(err) = StudySettings::defaults(std::slice::from_ref(&built)) {
-                        diagnostics.push(StudyDiagnostic {
+                if let Some(tooltip) = options.tooltip.filter(|t| !t.is_empty()) {
+                    b = b.description(tooltip);
+                }
+                let built = b.build();
+                if let Err(err) = StudySettings::defaults(std::slice::from_ref(&built)) {
+                    diagnostics.push(StudyDiagnostic {
                             severity: StudyDiagnosticSeverity::Error,
                             line: line_no,
                             column: 1,
@@ -1362,369 +1318,422 @@ pub(crate) fn parse_study_source_spec_with_diagnostics(
                                 "invalid default `{default_raw}` for `@input: {id}` ({err}; check min/max/step or options)"
                             ),
                         });
-                    }
-                    inputs.push(built);
                 }
-            }
-        } else if lower.starts_with("@output:") && outputs.len() < 32 {
-            let body = content[8..].trim();
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            if let Some(id) = parts.first().filter(|s| !s.is_empty()) {
-                let title = parts
-                    .get(1)
-                    .filter(|s| !s.is_empty())
-                    .copied()
-                    .unwrap_or(id);
-                let plot = parts
-                    .get(2)
-                    .map_or(default_plot, |raw| parse_plot_kind(raw));
-                let mut color = parts
-                    .get(3)
-                    .filter(|raw| parse_hex_study_color(raw).is_some())
-                    .map(|raw| (*raw).to_string());
-                let mut out_width = None;
-                let mut presentation = StudyOutputPresentation::default();
-                for part in parts.iter().skip(3) {
-                    if let Some((k, v)) = part.split_once('=') {
-                        let key = k.trim().to_ascii_lowercase();
-                        let val = v.trim();
-                        match key.as_str() {
-                            "color" => {
-                                if parse_hex_study_color(val).is_some() {
-                                    color = Some(val.to_string());
-                                }
-                            }
-                            "linewidth" | "width" => {
-                                if let Ok(w) = val.parse::<u32>() {
-                                    let clamped = w.clamp(1, 6);
-                                    out_width = Some(clamped);
-                                    presentation.line_width =
-                                        Some(u8::try_from(clamped).unwrap_or(2));
-                                }
-                            }
-                            "linestyle" | "style" => {
-                                presentation.line_style = Some(parse_line_style(val));
-                            }
-                            "offset" => {
-                                if let Ok(off) = val.parse::<i32>() {
-                                    presentation.bar_offset = off.clamp(-500, 500);
-                                }
-                            }
-                            "histbase" => {
-                                if let Ok(hb) = val.parse::<f64>()
-                                    && hb.is_finite()
-                                {
-                                    presentation.histbase = Some(hb);
-                                }
-                            }
-                            "precision" => {
-                                if let Ok(p) = val.parse::<u8>() {
-                                    presentation.precision = Some(p.min(10));
-                                }
-                            }
-                            "priceline" => {
-                                if let Ok(b) = val.parse::<bool>() {
-                                    presentation.price_line_visible = Some(b);
-                                }
-                            }
-                            "lastvalue" => {
-                                if let Ok(b) = val.parse::<bool>() {
-                                    presentation.last_value_visible = Some(b);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                outputs.push(ParsedStudyOutputSpec {
-                    identifier: (*id).to_string(),
-                    title: title.to_string(),
-                    plot,
-                    color,
-                    line_width: out_width,
-                    presentation,
-                });
-            }
-        } else if lower.starts_with("@fill:") && fills.len() < 16 {
-            let body = content[6..].trim();
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            if parts.len() >= 2 {
-                let pair: Vec<&str> = parts[0].split(',').map(str::trim).collect();
-                if pair.len() == 2
-                    && let (Ok(first), Ok(second), Some(color)) = (
-                        pair[0].parse::<usize>(),
-                        pair[1].parse::<usize>(),
-                        parse_hex_study_color(parts[1]),
-                    )
-                {
-                    let mut bottom_color = None;
-                    for extra in parts.iter().skip(2) {
-                        if let Some(raw_bottom) = extra
-                            .split_once('=')
-                            .filter(|(k, _)| k.trim().eq_ignore_ascii_case("bottom"))
-                            .map(|(_, v)| v.trim())
-                        {
-                            bottom_color = parse_hex_study_color(raw_bottom);
-                        } else if bottom_color.is_none() {
-                            bottom_color = parse_hex_study_color(extra);
-                        }
-                    }
-                    fills.push((
-                        StudyFillSpec {
-                            first_output_index: first,
-                            second_output_index: second,
-                            color,
-                        },
-                        bottom_color,
-                    ));
-                }
-            }
-        } else if lower.starts_with("@level:") && levels.len() < 16 {
-            // Format: // @level: <price> | <title> | <solid|dashed|dotted> | <#RRGGBBAA>
-            let body = content[7..].trim();
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            if let Some(value) = parts.first().and_then(|s| parse_decimal_literal(s)) {
-                let title = parts
-                    .get(1)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (*s).to_string());
-                let style = parts
-                    .get(2)
-                    .map_or(StudyLineStyle::Dashed, |s| parse_line_style(s));
-                let color = parts
-                    .get(3)
-                    .and_then(|s| parse_hex_study_color(s))
-                    .unwrap_or(StudyColor {
-                        r: 148,
-                        g: 163,
-                        b: 184,
-                        a: 180,
-                    });
-                levels.push(StudyLevelSpec {
-                    value,
-                    color,
-                    style,
-                    title,
-                });
-            }
-        } else if lower.starts_with("@request_tf:")
-            && secondary_requests.len() < MAX_WASM_SECONDARY_SERIES
-        {
-            // Format: // @request_tf: <alias> | <timeframe> [| confirmed|forming] [| carry|gaps]
-            let body = content[12..].trim();
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            if parts.len() >= 2
-                && !parts[0].is_empty()
-                && let Some(tf) = StudyTimeframe::parse_label(parts[1])
-            {
-                let confirmation = parts.get(2).map(|s| s.to_ascii_lowercase()).map_or(
-                    StudyMtfConfirmation::ConfirmedOnly,
-                    |s| {
-                        if s == "forming" || s == "latest" {
-                            StudyMtfConfirmation::LatestIncludingForming
-                        } else {
-                            StudyMtfConfirmation::ConfirmedOnly
-                        }
-                    },
-                );
-                let gaps = parts.get(3).map(|s| s.to_ascii_lowercase()).map_or(
-                    StudyMtfGapPolicy::CarryForward,
-                    |s| {
-                        if s == "gaps" || s == "gaps_on" {
-                            StudyMtfGapPolicy::Gaps
-                        } else {
-                            StudyMtfGapPolicy::CarryForward
-                        }
-                    },
-                );
-                secondary_requests.push(ParsedSecondaryRequest {
-                    alias: parts[0].to_string(),
-                    symbol: None,
-                    timeframe: tf,
-                    confirmation,
-                    gaps,
-                });
-            }
-        } else if lower.starts_with("@request_symbol:")
-            && secondary_requests.len() < MAX_WASM_SECONDARY_SERIES
-        {
-            // Format: // @request_symbol: <alias> | <symbol> [| <timeframe>]
-            let body = content[16..].trim();
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
-                let tf = parts
-                    .get(2)
-                    .and_then(|s| StudyTimeframe::parse_label(s))
-                    .unwrap_or(StudyTimeframe::CurrentChart);
-                secondary_requests.push(ParsedSecondaryRequest {
-                    alias: parts[0].to_string(),
-                    symbol: Some(parts[1].to_string()),
-                    timeframe: tf,
-                    confirmation: StudyMtfConfirmation::ConfirmedOnly,
-                    gaps: StudyMtfGapPolicy::CarryForward,
-                });
-            }
-        } else if lower.starts_with("@request_ltf:") && ltf_requests.len() < 4 {
-            let body = content[13..].trim();
-            let parts: Vec<&str> = body.split('|').map(str::trim).collect();
-            if parts.len() >= 2
-                && !parts[0].is_empty()
-                && let Some(tf) = StudyTimeframe::parse_label(parts[1])
-            {
-                ltf_requests.push(ParsedSecondaryRequest {
-                    alias: parts[0].to_string(),
-                    symbol: None,
-                    timeframe: tf,
-                    confirmation: StudyMtfConfirmation::ConfirmedOnly,
-                    gaps: StudyMtfGapPolicy::CarryForward,
-                });
-            }
-        } else if lower.starts_with("@session:") && sessions.len() < 8 {
-            let body = content[9..].trim();
-            if let Some(sess) = StudySession::parse_label(body) {
-                sessions.push(sess);
-            }
-        } else if lower.starts_with("@timezone:") {
-            let tz = content[10..].trim();
-            if !tz.is_empty() {
-                timezone_override = Some(tz.to_string());
-            }
-        } else if let Some(val) = lower.strip_prefix("@format:") {
-            value_format = match val.trim() {
-                "usd" | "usd_compact" | "currency" | "dollar" | "notional" => {
-                    aeris_chart_integration::ChartStudyValueFormat::UsdCompact
-                }
-                "volume" | "vol" => aeris_chart_integration::ChartStudyValueFormat::Volume,
-                "percent" | "pct" => aeris_chart_integration::ChartStudyValueFormat::Percent,
-                _ => aeris_chart_integration::ChartStudyValueFormat::Default,
-            };
-        } else if let Some(val) = lower.strip_prefix("@require:") {
-            for token in val.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                match token {
-                    "order_flow" | "orderflow" | "trades" => {
-                        capabilities.set(StudyCapabilities::ORDER_FLOW);
-                    }
-                    "footprint" | "footprints" => capabilities.set(StudyCapabilities::FOOTPRINT),
-                    "quotes" | "depth" | "book" => {
-                        capabilities.set(StudyCapabilities::QUOTES_DEPTH);
-                    }
-                    "open_interest" | "openinterest" | "oi" => {
-                        capabilities.set(StudyCapabilities::OPEN_INTEREST);
-                    }
-                    "liquidations" | "liquidation" | "liq" => {
-                        capabilities.set(StudyCapabilities::LIQUIDATIONS);
-                    }
-                    other => diagnostics.push(StudyDiagnostic {
-                        severity: StudyDiagnosticSeverity::Warning,
-                        line: line_no,
-                        column: 1,
-                        code: Some("AERIS_DIRECTIVE_VALUE".to_string()),
-                        message: format!("unknown `@require:` capability `{other}`"),
-                    }),
-                }
+                self.inputs.push(built);
             }
         }
     }
 
-    if outputs.is_empty() {
-        outputs.push(ParsedStudyOutputSpec {
-            identifier: "value".to_string(),
-            title: declared_title
-                .clone()
-                .unwrap_or_else(|| default_title.to_string()),
-            plot: default_plot,
-            color: None,
-            line_width: None,
-            presentation: StudyOutputPresentation::default(),
-        });
+    fn add_output(&mut self, body: &str, default_plot: StudyPlotKind) {
+        let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+        if let Some(id) = parts.first().filter(|s| !s.is_empty()) {
+            let title = parts
+                .get(1)
+                .filter(|s| !s.is_empty())
+                .copied()
+                .unwrap_or(id);
+            let plot = parts
+                .get(2)
+                .map_or(default_plot, |raw| parse_plot_kind(raw));
+            let mut output = ParsedStudyOutputSpec {
+                identifier: (*id).to_owned(),
+                title: title.to_owned(),
+                plot,
+                color: parts
+                    .get(3)
+                    .filter(|raw| parse_hex_study_color(raw).is_some())
+                    .map(|raw| (*raw).to_owned()),
+                line_width: None,
+                presentation: StudyOutputPresentation::default(),
+            };
+            for part in parts.iter().skip(3) {
+                if let Some((key, value)) = part.split_once('=') {
+                    output.apply_option(&key.trim().to_ascii_lowercase(), value.trim());
+                }
+            }
+            self.outputs.push(output);
+        }
     }
-    let output_count = outputs.len();
-    fills.retain(|(f, _)| {
-        f.first_output_index < output_count
-            && f.second_output_index < output_count
-            && f.first_output_index != f.second_output_index
-    });
 
-    if !inputs
-        .iter()
-        .any(|s| s.identifier == STUDY_UPDATE_MODE_SETTING_ID)
-    {
-        inputs.push(
-            StudySettingBuilder::choice(
-                STUDY_UPDATE_MODE_SETTING_ID,
-                "default",
-                vec![
-                    StudySettingChoiceOption {
-                        identifier: "default".to_string(),
-                        label: "Script default".to_string(),
+    fn add_fill(&mut self, body: &str) {
+        let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+        if parts.len() >= 2 {
+            let pair: Vec<&str> = parts[0].split(',').map(str::trim).collect();
+            if pair.len() == 2
+                && let (Ok(first), Ok(second), Some(color)) = (
+                    pair[0].parse::<usize>(),
+                    pair[1].parse::<usize>(),
+                    parse_hex_study_color(parts[1]),
+                )
+            {
+                let mut bottom_color = None;
+                for extra in parts.iter().skip(2) {
+                    if let Some(raw_bottom) = extra
+                        .split_once('=')
+                        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("bottom"))
+                        .map(|(_, v)| v.trim())
+                    {
+                        bottom_color = parse_hex_study_color(raw_bottom);
+                    } else if bottom_color.is_none() {
+                        bottom_color = parse_hex_study_color(extra);
+                    }
+                }
+                self.fills.push((
+                    StudyFillSpec {
+                        first_output_index: first,
+                        second_output_index: second,
+                        color,
                     },
-                    StudySettingChoiceOption {
-                        identifier: "every_tick".to_string(),
-                        label: "Every tick".to_string(),
-                    },
-                    StudySettingChoiceOption {
-                        identifier: "bar_close".to_string(),
-                        label: "On bar close".to_string(),
-                    },
-                    StudySettingChoiceOption {
-                        identifier: "250ms".to_string(),
-                        label: "Throttled (250ms)".to_string(),
-                    },
-                    StudySettingChoiceOption {
-                        identifier: "1s".to_string(),
-                        label: "Throttled (1s)".to_string(),
-                    },
-                ],
-            )
-            .label("Update mode")
-            .group("Calculation")
-            .description("Overrides how often this study recalculates on live market ticks")
-            .build(),
+                    bottom_color,
+                ));
+            }
+        }
+    }
+
+    fn add_level(&mut self, body: &str) {
+        let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+        if let Some(value) = parts.first().and_then(|s| parse_decimal_literal(s)) {
+            let title = parts
+                .get(1)
+                .filter(|s| !s.is_empty())
+                .map(|s| (*s).to_string());
+            let style = parts
+                .get(2)
+                .map_or(StudyLineStyle::Dashed, |s| parse_line_style(s));
+            let color = parts
+                .get(3)
+                .and_then(|s| parse_hex_study_color(s))
+                .unwrap_or(StudyColor {
+                    r: 148,
+                    g: 163,
+                    b: 184,
+                    a: 180,
+                });
+            self.levels.push(StudyLevelSpec {
+                value,
+                color,
+                style,
+                title,
+            });
+        }
+    }
+
+    fn request_timeframe(&mut self, body: &str) {
+        let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+        if parts.len() >= 2
+            && !parts[0].is_empty()
+            && let Some(tf) = StudyTimeframe::parse_label(parts[1])
+        {
+            let confirmation = parts.get(2).map(|s| s.to_ascii_lowercase()).map_or(
+                StudyMtfConfirmation::ConfirmedOnly,
+                |s| {
+                    if s == "forming" || s == "latest" {
+                        StudyMtfConfirmation::LatestIncludingForming
+                    } else {
+                        StudyMtfConfirmation::ConfirmedOnly
+                    }
+                },
+            );
+            let gaps = parts.get(3).map(|s| s.to_ascii_lowercase()).map_or(
+                StudyMtfGapPolicy::CarryForward,
+                |s| {
+                    if s == "gaps" || s == "gaps_on" {
+                        StudyMtfGapPolicy::Gaps
+                    } else {
+                        StudyMtfGapPolicy::CarryForward
+                    }
+                },
+            );
+            self.secondary_requests.push(ParsedSecondaryRequest {
+                alias: parts[0].to_string(),
+                symbol: None,
+                timeframe: tf,
+                confirmation,
+                gaps,
+            });
+        }
+    }
+
+    fn request_symbol(&mut self, body: &str) {
+        let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+        if parts.len() >= 2 && !parts[0].is_empty() && !parts[1].is_empty() {
+            let tf = parts
+                .get(2)
+                .and_then(|s| StudyTimeframe::parse_label(s))
+                .unwrap_or(StudyTimeframe::CurrentChart);
+            self.secondary_requests.push(ParsedSecondaryRequest {
+                alias: parts[0].to_string(),
+                symbol: Some(parts[1].to_string()),
+                timeframe: tf,
+                confirmation: StudyMtfConfirmation::ConfirmedOnly,
+                gaps: StudyMtfGapPolicy::CarryForward,
+            });
+        }
+    }
+
+    fn request_lower_timeframe(&mut self, body: &str) {
+        let parts: Vec<&str> = body.split('|').map(str::trim).collect();
+        if parts.len() >= 2
+            && !parts[0].is_empty()
+            && let Some(tf) = StudyTimeframe::parse_label(parts[1])
+        {
+            self.ltf_requests.push(ParsedSecondaryRequest {
+                alias: parts[0].to_string(),
+                symbol: None,
+                timeframe: tf,
+                confirmation: StudyMtfConfirmation::ConfirmedOnly,
+                gaps: StudyMtfGapPolicy::CarryForward,
+            });
+        }
+    }
+
+    fn finish_directives(
+        &mut self,
+        source: &str,
+        default_title: &str,
+        default_plot: StudyPlotKind,
+    ) {
+        if self.outputs.is_empty() {
+            self.outputs.push(ParsedStudyOutputSpec {
+                identifier: "value".to_string(),
+                title: self
+                    .declared_title
+                    .clone()
+                    .unwrap_or_else(|| default_title.to_string()),
+                plot: default_plot,
+                color: None,
+                line_width: None,
+                presentation: StudyOutputPresentation::default(),
+            });
+        }
+        let output_count = self.outputs.len();
+        self.fills.retain(|(f, _)| {
+            f.first_output_index < output_count
+                && f.second_output_index < output_count
+                && f.first_output_index != f.second_output_index
+        });
+
+        if !self
+            .inputs
+            .iter()
+            .any(|s| s.identifier == STUDY_UPDATE_MODE_SETTING_ID)
+        {
+            self.inputs.push(update_mode_setting());
+        }
+        self.capabilities.set_if(
+            StudyCapabilities::PER_POINT_COLORS,
+            source.lines().any(|line| {
+                let code = line.split("//").next().unwrap_or("");
+                code.contains("set_plot_color") || code.contains("plot_color(")
+            }),
+        );
+        self.capabilities.set_if(
+            StudyCapabilities::VIEWPORT,
+            source.lines().any(|line| {
+                let code = line.split("//").next().unwrap_or("");
+                code.contains("visible_range")
+                    || code.contains("theme::")
+                    || code.contains("contrast_text(")
+                    || code.contains("viewport::")
+            }),
         );
     }
+}
 
-    capabilities.set_if(
-        StudyCapabilities::PER_POINT_COLORS,
-        source.lines().any(|line| {
-            let code = line.split("//").next().unwrap_or("");
-            code.contains("set_plot_color") || code.contains("plot_color(")
-        }),
-    );
-    capabilities.set_if(
-        StudyCapabilities::VIEWPORT,
-        source.lines().any(|line| {
-            let code = line.split("//").next().unwrap_or("");
-            code.contains("visible_range")
-                || code.contains("theme::")
-                || code.contains("contrast_text(")
-                || code.contains("viewport::")
-        }),
-    );
-
-    (
-        ParsedStudySpec {
-            script_version,
-            kind,
-            declared_title,
-            short_title,
-            pane,
-            line_width,
-            value_format,
-            default_timeframe,
-            update_cadence,
-            strategy_config,
-            inputs,
-            outputs,
-            fills,
-            levels,
-            secondary_requests,
-            ltf_requests,
-            sessions,
-            timezone_override,
-            capabilities,
-        },
-        diagnostics,
+fn update_mode_setting() -> StudySettingSpec {
+    StudySettingBuilder::choice(
+        STUDY_UPDATE_MODE_SETTING_ID,
+        "default",
+        vec![
+            StudySettingChoiceOption {
+                identifier: "default".to_string(),
+                label: "Script default".to_string(),
+            },
+            StudySettingChoiceOption {
+                identifier: "every_tick".to_string(),
+                label: "Every tick".to_string(),
+            },
+            StudySettingChoiceOption {
+                identifier: "bar_close".to_string(),
+                label: "On bar close".to_string(),
+            },
+            StudySettingChoiceOption {
+                identifier: "250ms".to_string(),
+                label: "Throttled (250ms)".to_string(),
+            },
+            StudySettingChoiceOption {
+                identifier: "1s".to_string(),
+                label: "Throttled (1s)".to_string(),
+            },
+        ],
     )
+    .label("Update mode")
+    .group("Calculation")
+    .description("Overrides how often this study recalculates on live market ticks")
+    .build()
+}
+
+impl ParsedStudyOutputSpec {
+    fn apply_option(&mut self, key: &str, val: &str) {
+        let presentation = &mut self.presentation;
+        match key {
+            "color" => {
+                if parse_hex_study_color(val).is_some() {
+                    self.color = Some(val.to_string());
+                }
+            }
+            "linewidth" | "width" => {
+                if let Ok(w) = val.parse::<u32>() {
+                    let clamped = w.clamp(1, 6);
+                    self.line_width = Some(clamped);
+                    presentation.line_width = Some(u8::try_from(clamped).unwrap_or(2));
+                }
+            }
+            "linestyle" | "style" => {
+                presentation.line_style = Some(parse_line_style(val));
+            }
+            "offset" => {
+                if let Ok(off) = val.parse::<i32>() {
+                    presentation.bar_offset = off.clamp(-500, 500);
+                }
+            }
+            "histbase" => {
+                if let Ok(hb) = val.parse::<f64>()
+                    && hb.is_finite()
+                {
+                    presentation.histbase = Some(hb);
+                }
+            }
+            "precision" => {
+                if let Ok(p) = val.parse::<u8>() {
+                    presentation.precision = Some(p.min(10));
+                }
+            }
+            "priceline" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    presentation.price_line_visible = Some(b);
+                }
+            }
+            "lastvalue" => {
+                if let Ok(b) = val.parse::<bool>() {
+                    presentation.last_value_visible = Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+struct InputOptions<'a> {
+    label: &'a str,
+    min: Option<&'a str>,
+    max: Option<&'a str>,
+    step: Option<&'a str>,
+    choices: Option<&'a str>,
+    group: Option<&'a str>,
+    tooltip: Option<&'a str>,
+    allow_study_output: bool,
+}
+
+impl<'a> InputOptions<'a> {
+    fn parse(id: &'a str, parts: &[&'a str]) -> Self {
+        let mut options = Self {
+            label: id,
+            min: None,
+            max: None,
+            step: None,
+            choices: None,
+            group: None,
+            tooltip: None,
+            allow_study_output: false,
+        };
+        for (idx, part) in parts.iter().enumerate().skip(3) {
+            if let Some((k, v)) = part.split_once('=') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                match key.as_str() {
+                    "min" => options.min = Some(val),
+                    "max" => options.max = Some(val),
+                    "step" => options.step = Some(val),
+                    "options" | "choices" => options.choices = Some(val),
+                    "group" => options.group = Some(val),
+                    "tooltip" | "desc" | "description" => options.tooltip = Some(val),
+                    "allow_study_output" | "study_output" => {
+                        options.allow_study_output = val.eq_ignore_ascii_case("true");
+                    }
+                    _ => {}
+                }
+            } else if part.eq_ignore_ascii_case("allow_study_output") {
+                options.allow_study_output = true;
+            } else if idx == 3 && !part.is_empty() {
+                options.label = part;
+            }
+        }
+        options
+    }
+
+    fn builder(&self, id: &str, kind: &str, default_raw: &str) -> Option<StudySettingBuilder> {
+        match kind {
+            "int" | "integer" => default_raw.parse::<i64>().ok().map(|val| {
+                StudySettingBuilder::integer(id, val).integer_bounds(
+                    self.min.and_then(|s| s.parse::<i64>().ok()),
+                    self.max.and_then(|s| s.parse::<i64>().ok()),
+                    self.step.and_then(|s| s.parse::<i64>().ok()),
+                )
+            }),
+            "float" | "decimal" | "f64" => parse_decimal_literal(default_raw).map(|dec| {
+                StudySettingBuilder::decimal(id, dec).decimal_bounds(
+                    self.min.and_then(parse_decimal_literal),
+                    self.max.and_then(parse_decimal_literal),
+                    self.step.and_then(parse_decimal_literal),
+                )
+            }),
+            "bool" | "boolean" => default_raw
+                .parse::<bool>()
+                .ok()
+                .map(|b| StudySettingBuilder::boolean(id, b)),
+            "color" => {
+                parse_hex_study_color(default_raw).map(|c| StudySettingBuilder::color(id, c))
+            }
+            "choice" | "select" | "options" => {
+                let opts = self.choice_options(default_raw);
+                if opts.is_empty() {
+                    None
+                } else {
+                    Some(StudySettingBuilder::choice(id, default_raw, opts))
+                }
+            }
+            "source" | "src" => parse_study_source_literal(default_raw)
+                .map(|src| StudySettingBuilder::source(id, src, self.allow_study_output)),
+            "string" | "text" | "str" => Some(StudySettingBuilder::text(id, default_raw)),
+            "timeframe" | "tf" => StudyTimeframe::parse_label(default_raw)
+                .map(|tf| StudySettingBuilder::timeframe(id, tf, true)),
+            "session" => StudySession::parse_label(default_raw)
+                .map(|sess| StudySettingBuilder::session(id, sess)),
+            _ => None,
+        }
+    }
+
+    fn choice_options(&self, default_raw: &str) -> Vec<StudySettingChoiceOption> {
+        self.choices.map_or_else(
+            || {
+                vec![StudySettingChoiceOption {
+                    identifier: default_raw.to_string(),
+                    label: default_raw.to_string(),
+                }]
+            },
+            |raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| StudySettingChoiceOption {
+                        identifier: s.to_string(),
+                        label: s.to_string(),
+                    })
+                    .collect()
+            },
+        )
+    }
 }
 
 /// Builds a `NativeStudyRegistration` from persisted chart settings and an already-loaded
@@ -1758,7 +1767,6 @@ pub(crate) fn build_wasm_study_registration_from_state(
 /// Builds a `NativeStudyRegistration` for a compiled sandboxed WASM study with an optional
 /// bounded telemetry sink so the Study Editor Console displays live fuel, timing, and `log_*` output.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub(crate) fn build_wasm_study_registration_with_telemetry(
     identifier: &str,
     series: &BarSeriesKey,
@@ -1767,6 +1775,54 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
     compiled: CompiledWasmStudy,
     telemetry_sink: Option<WasmStudyTelemetrySink>,
 ) -> NativeStudyRegistration {
+    let (builder, secondary_specs, ltf_count) = study_market_inputs(identifier, series, spec);
+    let (builder, output_presentations) = study_presentation(builder, spec);
+    let definition = builder.build();
+    let settings = StudySettings::with_overrides(&definition.settings, overrides)
+        .or_else(|_| StudySettings::defaults(&definition.settings))
+        .unwrap_or_default();
+    let update_cadence = match settings.get(STUDY_UPDATE_MODE_SETTING_ID) {
+        Some(StudySettingValue::Choice(mode)) => match mode.as_str() {
+            "every_tick" => StudyUpdateCadence::EveryTick,
+            "bar_close" => StudyUpdateCadence::OnBarClose,
+            "250ms" => StudyUpdateCadence::ThrottledMs(250),
+            "1s" => StudyUpdateCadence::ThrottledMs(1000),
+            _ => spec.update_cadence,
+        },
+        _ => spec.update_cadence,
+    };
+    let param_identifiers: Vec<String> = spec.inputs.iter().map(|s| s.identifier.clone()).collect();
+    let program_digest = Some(compiled.program_digest());
+    NativeStudyRegistration {
+        settings,
+        definition,
+        program: compiled.into_native_program_with_runtime_spec(WasmStudyRuntimeSpec {
+            output_count: spec.outputs.len(),
+            param_identifiers,
+            secondary_specs,
+            ltf_count,
+            source_dep_indices: Vec::new(),
+            sessions: spec.sessions.clone(),
+            timezone_override: spec.timezone_override.clone(),
+            capabilities: spec.capabilities,
+            program_digest,
+            update_cadence,
+            optional_secondary_inputs: true,
+            fills: spec.fills.clone(),
+            levels: spec.levels.clone(),
+            output_presentations,
+            strategy_config: spec.strategy_config,
+            limits: StudySandboxLimits::default(),
+            telemetry_sink,
+        }),
+    }
+}
+
+fn study_market_inputs(
+    identifier: &str,
+    series: &BarSeriesKey,
+    spec: &ParsedStudySpec,
+) -> (StudyDefinitionBuilder, Vec<WasmSecondaryRequestSpec>, usize) {
     let mut primary_streams = StreamRequirements::BARS;
     if spec.capabilities.requires_trades() {
         primary_streams = primary_streams.with(MarketStream::Trades);
@@ -1781,18 +1837,17 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
         .invalidation(StudyInvalidationPolicy::FromFirstChanged);
 
     let mut secondary_specs = Vec::new();
-    let effective_secondaries: Vec<ParsedSecondaryRequest> = if spec.secondary_requests.is_empty() {
-        spec.default_timeframe.map_or_default(|tf| {
-            vec![ParsedSecondaryRequest {
-                alias: "_script_tf".to_string(),
-                symbol: None,
-                timeframe: tf,
-                confirmation: StudyMtfConfirmation::ConfirmedOnly,
-                gaps: StudyMtfGapPolicy::CarryForward,
-            }]
-        })
+    let fallback = spec.default_timeframe.map(|tf| ParsedSecondaryRequest {
+        alias: "_script_tf".to_string(),
+        symbol: None,
+        timeframe: tf,
+        confirmation: StudyMtfConfirmation::ConfirmedOnly,
+        gaps: StudyMtfGapPolicy::CarryForward,
+    });
+    let effective_secondaries = if spec.secondary_requests.is_empty() {
+        fallback.as_slice()
     } else {
-        spec.secondary_requests.clone()
+        &spec.secondary_requests
     };
     for req in effective_secondaries.iter().take(MAX_WASM_SECONDARY_SERIES) {
         let mut sec_series = series.clone();
@@ -1819,8 +1874,16 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
         builder = builder.market(ltf_series, StreamRequirements::BARS);
         ltf_count += 1;
     }
+    (builder, secondary_specs, ltf_count)
+}
 
-    let source_dep_indices = Vec::new();
+fn study_presentation(
+    mut builder: StudyDefinitionBuilder,
+    spec: &ParsedStudySpec,
+) -> (
+    StudyDefinitionBuilder,
+    Vec<(usize, StudyOutputPresentation)>,
+) {
     for input in &spec.inputs {
         builder = builder.setting(input.clone());
     }
@@ -1855,57 +1918,16 @@ pub(crate) fn build_wasm_study_registration_with_telemetry(
             output_presentations.push((idx, out.presentation));
         }
     }
-
-    let definition = builder.build();
-    let settings = StudySettings::with_overrides(&definition.settings, overrides)
-        .or_else(|_| StudySettings::defaults(&definition.settings))
-        .unwrap_or_default();
-    let update_cadence = match settings.get(STUDY_UPDATE_MODE_SETTING_ID) {
-        Some(StudySettingValue::Choice(mode)) => match mode.as_str() {
-            "every_tick" => StudyUpdateCadence::EveryTick,
-            "bar_close" => StudyUpdateCadence::OnBarClose,
-            "250ms" => StudyUpdateCadence::ThrottledMs(250),
-            "1s" => StudyUpdateCadence::ThrottledMs(1000),
-            _ => spec.update_cadence,
-        },
-        _ => spec.update_cadence,
-    };
-    let param_identifiers: Vec<String> = spec.inputs.iter().map(|s| s.identifier.clone()).collect();
-    let program_digest = Some(compiled.program_digest());
-    NativeStudyRegistration {
-        settings,
-        definition,
-        program: compiled.into_native_program_with_runtime_spec(WasmStudyRuntimeSpec {
-            output_count: spec.outputs.len(),
-            param_identifiers,
-            secondary_specs,
-            ltf_count,
-            source_dep_indices,
-            sessions: spec.sessions.clone(),
-            timezone_override: spec.timezone_override.clone(),
-            include_order_flow: spec.capabilities.has(StudyCapabilities::ORDER_FLOW),
-            include_footprint: spec.capabilities.has(StudyCapabilities::FOOTPRINT),
-            include_quotes_depth: spec.capabilities.has(StudyCapabilities::QUOTES_DEPTH),
-            include_open_interest: spec.capabilities.has(StudyCapabilities::OPEN_INTEREST),
-            include_liquidations: spec.capabilities.has(StudyCapabilities::LIQUIDATIONS),
-            uses_viewport: spec.capabilities.has(StudyCapabilities::VIEWPORT),
-            program_digest,
-            update_cadence,
-            optional_secondary_inputs: true,
-            fills: spec.fills.clone(),
-            levels: spec.levels.clone(),
-            output_presentations,
-            strategy_config: spec.strategy_config,
-            limits: StudySandboxLimits::default(),
-            telemetry_sink,
-        }),
-    }
+    (builder, output_presentations)
 }
 
 /// Computes the canonical lowercase SHA-256 hex digest of an arbitrary byte slice.
 #[must_use]
 pub(crate) fn bytes_sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    digest_hex(&Sha256::digest(bytes))
+}
+
+fn digest_hex(digest: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for byte in digest {
         use std::fmt::Write;
@@ -1920,55 +1942,55 @@ pub(crate) fn source_sha256_hex(source: &str) -> String {
     bytes_sha256_hex(source.as_bytes())
 }
 
+const FORBIDDEN_PATTERNS: [(&str, &str, &str); 8] = [
+    (
+        "unsafe",
+        "AERIS_NO_UNSAFE",
+        "`unsafe` blocks are prohibited in sandboxed user studies",
+    ),
+    (
+        "std::fs",
+        "AERIS_NO_FS",
+        "filesystem access (`std::fs`) is denied in sandboxed studies",
+    ),
+    (
+        "std::net",
+        "AERIS_NO_NET",
+        "network access (`std::net`) is denied in sandboxed studies",
+    ),
+    (
+        "std::process",
+        "AERIS_NO_PROC",
+        "subprocess access (`std::process`) is denied in sandboxed studies",
+    ),
+    (
+        "std::env",
+        "AERIS_NO_ENV",
+        "environment access (`std::env`) is denied in sandboxed studies",
+    ),
+    (
+        "SystemTime",
+        "AERIS_NO_WALL_CLOCK",
+        "use `ctx.meta().evaluation_time_unix_nanos` instead of `SystemTime`",
+    ),
+    (
+        "include_bytes!",
+        "AERIS_NO_INCLUDE",
+        "`include_bytes!` is denied in sandboxed studies",
+    ),
+    (
+        "include_str!",
+        "AERIS_NO_INCLUDE",
+        "`include_str!` is denied in sandboxed studies",
+    ),
+];
+
 /// Static pre-compile sandbox-policy check producing exact `line:column` diagnostics.
 ///
 /// Rejects ambient OS access (`unsafe`, filesystem, network, subprocess, environment,
 /// wall-clock system time, compile-time file inclusion) before invoking any toolchain.
 #[must_use]
 pub(crate) fn validate_study_source_static(source: &str) -> Vec<StudyDiagnostic> {
-    const FORBIDDEN_PATTERNS: [(&str, &str, &str); 8] = [
-        (
-            "unsafe",
-            "AERIS_NO_UNSAFE",
-            "`unsafe` blocks are prohibited in sandboxed user studies",
-        ),
-        (
-            "std::fs",
-            "AERIS_NO_FS",
-            "filesystem access (`std::fs`) is denied in sandboxed studies",
-        ),
-        (
-            "std::net",
-            "AERIS_NO_NET",
-            "network access (`std::net`) is denied in sandboxed studies",
-        ),
-        (
-            "std::process",
-            "AERIS_NO_PROC",
-            "subprocess access (`std::process`) is denied in sandboxed studies",
-        ),
-        (
-            "std::env",
-            "AERIS_NO_ENV",
-            "environment access (`std::env`) is denied in sandboxed studies",
-        ),
-        (
-            "SystemTime",
-            "AERIS_NO_WALL_CLOCK",
-            "use `ctx.meta().evaluation_time_unix_nanos` instead of `SystemTime`",
-        ),
-        (
-            "include_bytes!",
-            "AERIS_NO_INCLUDE",
-            "`include_bytes!` is denied in sandboxed studies",
-        ),
-        (
-            "include_str!",
-            "AERIS_NO_INCLUDE",
-            "`include_str!` is denied in sandboxed studies",
-        ),
-    ];
-
     let mut diagnostics = Vec::new();
     let script_version = parse_script_version(source);
     if script_version == 0 || script_version > CURRENT_AERIS_SCRIPT_VERSION {
@@ -2271,6 +2293,7 @@ impl StudyProjectStore {
     }
 
     /// Loads one project's manifest from disk without scanning the entire library.
+    #[cfg(test)]
     pub(crate) fn load_project_manifest(&self, identifier: &str) -> Option<StudyProjectManifest> {
         let dir = self.project_dir(identifier).ok()?;
         load_one_manifest(&dir).ok()
@@ -2306,6 +2329,20 @@ impl StudyProjectStore {
         Ok(project)
     }
 
+    fn cloud_capabilities(
+        bundle: &aeris_account_runtime::CloudScriptBundle,
+    ) -> BTreeSet<StudyProjectCapability> {
+        let mut capabilities: BTreeSet<StudyProjectCapability> = bundle
+            .capabilities
+            .iter()
+            .filter_map(|raw| capability_from_str(raw))
+            .collect();
+        if capabilities.is_empty() {
+            capabilities.insert(StudyProjectCapability::MarketBars);
+        }
+        capabilities
+    }
+
     /// Saves a cloud script bundle under `target_identifier` (defaulting to
     /// `community.<script_id>`), preserving favorites and updating cloud metadata. With a
     /// locally compiled `artifact` it installs or upgrades the runnable study; without one it
@@ -2327,14 +2364,6 @@ impl StudyProjectStore {
             .then(|| load_one_project(&dir).ok())
             .flatten();
 
-        let mut capabilities: BTreeSet<StudyProjectCapability> = bundle
-            .capabilities
-            .iter()
-            .filter_map(|raw| capability_from_str(raw))
-            .collect();
-        if capabilities.is_empty() {
-            capabilities.insert(StudyProjectCapability::MarketBars);
-        }
         let parsed = parse_study_source_spec(&bundle.source, &bundle.name);
         let implementation_revision = existing.as_ref().map_or(bundle.version.max(1), |prev| {
             prev.manifest
@@ -2353,7 +2382,7 @@ impl StudyProjectStore {
             favorite: existing.as_ref().is_some_and(|prev| prev.manifest.favorite),
             sdk_compatibility_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
             implementation_revision,
-            capabilities,
+            capabilities: Self::cloud_capabilities(bundle),
             last_good_source_sha256: artifact.map(|a| a.source_sha256.clone()),
             last_good_artifact_sha256: artifact.map(|a| a.artifact_sha256.clone()),
             cloud: Some(CloudStudyOrigin {
@@ -2792,7 +2821,6 @@ pub(crate) fn install_wasm_sandbox_target() -> Result<StudyDevPackStatus, String
 /// Installs the minimal local Rust + `wasm32-unknown-unknown` Development Pack via the official
 /// `rustup` bootstrapper (`--profile minimal`, skipping docs/clippy/rustfmt for fastest setup and
 /// requiring no Visual Studio C++ Build Tools on Windows because WASM links via bundled `rust-lld`).
-#[allow(clippy::too_many_lines)]
 pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
     let rustup = resolve_toolchain_binary("rustup");
     if hidden_command(&rustup)
@@ -2828,6 +2856,16 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
         };
     }
 
+    bootstrap_rustup().map_err(|error| error.to_string())?;
+    let status = probe_study_dev_pack_fresh();
+    if matches!(status, StudyDevPackStatus::Ready { .. }) {
+        Ok(status)
+    } else {
+        Err("Rust installer completed, but `rustc` with `wasm32-unknown-unknown` was not detected yet. Try Re-check Rust toolchain.".to_string())
+    }
+}
+
+fn bootstrap_rustup() -> std::io::Result<()> {
     #[cfg(windows)]
     {
         let nonce = BUILD_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -2845,14 +2883,16 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
                 "https://win.rustup.rs/x86_64",
             ])
             .output()
-            .map_err(|err| format!("failed to download rustup-init.exe: {err}"))?;
+            .map_err(|err| {
+                std::io::Error::other(format!("failed to download rustup-init.exe: {err}"))
+            })?;
         if !dl.status.success() || !init_exe.is_file() {
-            let _ = fs::remove_file(&init_exe).ok();
+            drop(fs::remove_file(&init_exe));
             let stderr = String::from_utf8_lossy(&dl.stderr);
-            return Err(format!(
+            return Err(std::io::Error::other(format!(
                 "failed to download official rustup installer: {}",
                 stderr.trim()
-            ));
+            )));
         }
         let install = hidden_command(&init_exe)
             .args([
@@ -2866,16 +2906,11 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
             ])
             .output();
         let _ = fs::remove_file(&init_exe).ok();
-        let install = install.map_err(|err| format!("failed to launch rustup-init.exe: {err}"))?;
-        if !install.status.success() {
-            let stderr = String::from_utf8_lossy(&install.stderr);
-            return Err(format!(
-                "rustup minimal installation failed: {}",
-                stderr.trim()
-            ));
-        }
+        let install = install.map_err(|err| {
+            std::io::Error::other(format!("failed to launch rustup-init.exe: {err}"))
+        })?;
+        check_bootstrap_output(&install)
     }
-
     #[cfg(not(windows))]
     {
         let script = format!(
@@ -2884,21 +2919,21 @@ pub(crate) fn install_rust_dev_pack() -> Result<StudyDevPackStatus, String> {
         let install = hidden_command("sh")
             .args(["-c", &script])
             .output()
-            .map_err(|err| format!("failed to launch rustup bootstrapper: {err}"))?;
-        if !install.status.success() {
-            let stderr = String::from_utf8_lossy(&install.stderr);
-            return Err(format!(
-                "rustup minimal installation failed: {}",
-                stderr.trim()
-            ));
-        }
+            .map_err(|err| {
+                std::io::Error::other(format!("failed to launch rustup bootstrapper: {err}"))
+            })?;
+        check_bootstrap_output(&install)
     }
+}
 
-    let status = probe_study_dev_pack_fresh();
-    if matches!(status, StudyDevPackStatus::Ready { .. }) {
-        Ok(status)
+fn check_bootstrap_output(install: &std::process::Output) -> std::io::Result<()> {
+    if install.status.success() {
+        Ok(())
     } else {
-        Err("Rust installer completed, but `rustc` with `wasm32-unknown-unknown` was not detected yet. Try Re-check Rust toolchain.".to_string())
+        Err(std::io::Error::other(format!(
+            "rustup minimal installation failed: {}",
+            String::from_utf8_lossy(&install.stderr).trim()
+        )))
     }
 }
 
@@ -3085,6 +3120,10 @@ pub(crate) fn format_study_source(source: &str) -> String {
             return formatted;
         }
     }
+    normalize_study_indentation(source)
+}
+
+fn normalize_study_indentation(source: &str) -> String {
     let mut depth: usize = 0;
     let mut out = String::with_capacity(source.len());
     let mut prev_blank = false;
@@ -3166,7 +3205,6 @@ pub(crate) fn compile_study_source_to_wasm_superseding(
     compile_study_source_to_wasm_impl(source, store, true)
 }
 
-#[allow(clippy::too_many_lines)]
 fn compile_study_source_to_wasm_impl(
     source: &str,
     store: Option<&StudyProjectStore>,
@@ -3177,194 +3215,261 @@ fn compile_study_source_to_wasm_impl(
         return Err(static_diags);
     }
 
-    let toolchain_identity = match probe_study_dev_pack() {
-        StudyDevPackStatus::Ready { rustc_version, .. } => rustc_version,
+    let toolchain_identity = study_toolchain_identity()?;
+    let inputs = StudyBuildInputs::resolve(source, store)?;
+    let cache_key = inputs.cache_key(&toolchain_identity);
+    let user_source_sha = source_sha256_hex(source);
+    if let Some(artifact) =
+        store.and_then(|project_store| cached_study(project_store, &cache_key, &user_source_sha))
+    {
+        return Ok(artifact);
+    }
+    let wasm_bytes = inputs.compile(supersede_active_ui_build)?;
+    let compiled = CompiledWasmStudy::from_bytes(&wasm_bytes, StudySandboxLimits::default())
+        .map_err(|err| build_error("AERIS_SANDBOX_REJECTED", err.to_string()))?;
+    if let Some(project_store) = store {
+        cache_study(project_store, cache_key, &wasm_bytes);
+    }
+    Ok(CompiledStudyArtifact {
+        artifact_sha256: bytes_sha256_hex(&wasm_bytes),
+        source_sha256: user_source_sha,
+        toolchain_identity,
+        wasm_bytes,
+        compiled,
+    })
+}
+
+fn build_error(code: &str, message: String) -> Vec<StudyDiagnostic> {
+    vec![StudyDiagnostic {
+        severity: StudyDiagnosticSeverity::Error,
+        line: 1,
+        column: 1,
+        code: Some(code.to_owned()),
+        message,
+    }]
+}
+
+fn study_toolchain_identity() -> Result<String, Vec<StudyDiagnostic>> {
+    match probe_study_dev_pack() {
+        StudyDevPackStatus::Ready { rustc_version, .. } => Ok(rustc_version),
         StudyDevPackStatus::MissingSandboxTarget {
             required_target, ..
-        } => {
-            return Err(vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_DEV_PACK_TARGET".to_string()),
-                message: format!(
-                    "Missing WebAssembly target `{required_target}`. Install with: rustup target add {required_target}"
-                ),
-            }]);
-        }
-        StudyDevPackStatus::Unavailable => {
-            return Err(vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_DEV_PACK_MISSING".to_string()),
-                message: format!(
-                    "Rust compiler (`rustc` >= {}.{}) not found. Install Rust 1.85+ and `{STUDY_SANDBOX_TARGET_TRIPLE}` to build user studies.",
-                    RUSTC_MINIMUM_VERSION.0, RUSTC_MINIMUM_VERSION.1
-                ),
-            }]);
-        }
-    };
-
-    let mut lib_sources: Vec<(String, String, String)> = Vec::new();
-    let mut lib_decls = String::new();
-    for lib_id in parse_library_imports(source) {
-        let Some(project_store) = store else {
-            return Err(vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_LIB_UNAVAILABLE".to_string()),
-                message: format!(
-                    "library import `@use: {lib_id}` requires an active project store"
-                ),
-            }]);
-        };
-        let lib_src = match project_store.load_project_source(&lib_id) {
-            Ok(s) => s,
-            Err(err) => {
-                return Err(vec![StudyDiagnostic {
-                    severity: StudyDiagnosticSeverity::Error,
-                    line: 1,
-                    column: 1,
-                    code: Some("AERIS_LIB_NOT_FOUND".to_string()),
-                    message: err,
-                }]);
-            }
-        };
-        let lib_diags = validate_study_source_static(&lib_src);
-        if !lib_diags.is_empty() {
-            return Err(lib_diags);
-        }
-        let mod_name = sanitize_library_module_name(&lib_id);
-        let _ = std::fmt::Write::write_fmt(
-            &mut lib_decls,
-            format_args!("#[forbid(unsafe_code)]\n#[allow(unused)]\npub mod {mod_name};\n"),
-        )
-        .ok();
-        lib_sources.push((lib_id, mod_name, lib_src));
+        } => Err(build_error(
+            "AERIS_DEV_PACK_TARGET",
+            format!(
+                "Missing WebAssembly target `{required_target}`. Install with: rustup target add {required_target}"
+            ),
+        )),
+        StudyDevPackStatus::Unavailable => Err(build_error(
+            "AERIS_DEV_PACK_MISSING",
+            format!(
+                "Rust compiler (`rustc` >= {}.{}) not found. Install Rust 1.85+ and `{STUDY_SANDBOX_TARGET_TRIPLE}` to build user studies.",
+                RUSTC_MINIMUM_VERSION.0, RUSTC_MINIMUM_VERSION.1
+            ),
+        )),
     }
+}
 
-    let harness_src = if source_uses_run_entrypoint(source) {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_RUN_ENTRYPOINT}")
-    } else if source_uses_incremental_entrypoint(source) {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_INCREMENTAL_ENTRYPOINT}")
-    } else if source_uses_multi_output_entrypoint(source) {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_MULTI_ENTRYPOINT}")
+fn cached_study(
+    project_store: &StudyProjectStore,
+    cache_key: &StudyArtifactCacheKey,
+    source_sha: &str,
+) -> Option<CompiledStudyArtifact> {
+    let cache_dir = project_store.root.join(ARTIFACT_CACHE_DIR_NAME);
+    let slug = cache_key.cache_slug();
+    let receipt_path = cache_dir.join(format!("{slug}.json"));
+    let cached_wasm_path = cache_dir.join(format!("{slug}.wasm"));
+    if let (Ok(receipt_raw), Ok(wasm_bytes)) = (
+        fs::read_to_string(&receipt_path),
+        fs::read(&cached_wasm_path),
+    ) && let Ok(stored) = serde_json::from_str::<StoredCacheKey>(&receipt_raw)
+        && stored.source_sha256 == cache_key.source_sha256
+        && stored.toolchain_identity == cache_key.toolchain_identity
+        && (StudyArtifactCacheKey {
+            policy_version: stored.policy_version,
+            sdk_compatibility_epoch: stored.sdk_compatibility_epoch,
+            sandbox_abi_version: stored.sandbox_abi_version,
+            toolchain_identity: stored.toolchain_identity,
+            target_triple: stored.target_triple,
+            source_sha256: stored.source_sha256,
+            lockfile_sha256: stored.lockfile_sha256,
+        })
+        .is_compatible_with_host(&cache_key.toolchain_identity)
+        && let Ok(compiled) =
+            CompiledWasmStudy::from_bytes(&wasm_bytes, StudySandboxLimits::default())
+    {
+        Some(CompiledStudyArtifact {
+            artifact_sha256: bytes_sha256_hex(&wasm_bytes),
+            source_sha256: source_sha.to_owned(),
+            toolchain_identity: cache_key.toolchain_identity.clone(),
+            wasm_bytes,
+            compiled,
+        })
     } else {
-        format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_SINGLE_ENTRYPOINT}")
-    };
+        None
+    }
+}
 
-    // Content-addressed cache key covering toolchain, harness/prelude, libraries, and user source.
-    let mut cache_hasher = Sha256::new();
-    cache_hasher.update(harness_src.as_bytes());
-    cache_hasher.update(b"\0");
-    for (lib_id, _, lib_src) in &lib_sources {
-        cache_hasher.update(lib_id.as_bytes());
-        cache_hasher.update(b"=");
-        cache_hasher.update(lib_src.as_bytes());
-        cache_hasher.update(b"\0");
-    }
-    cache_hasher.update(source.as_bytes());
-    let mut effective_input_sha = String::with_capacity(64);
-    for byte in cache_hasher.finalize() {
-        use std::fmt::Write;
-        let _ = write!(&mut effective_input_sha, "{byte:02x}").ok();
-    }
-    let user_source_sha = source_sha256_hex(source);
-    let cache_key = StudyArtifactCacheKey::for_host(
-        &toolchain_identity,
-        &effective_input_sha,
-        &effective_input_sha,
-    );
-    if let Some(project_store) = store {
-        let cache_dir = project_store.root.join(ARTIFACT_CACHE_DIR_NAME);
+fn cache_study(
+    project_store: &StudyProjectStore,
+    cache_key: StudyArtifactCacheKey,
+    wasm_bytes: &[u8],
+) {
+    let cache_dir = project_store.root.join(ARTIFACT_CACHE_DIR_NAME);
+    if fs::create_dir_all(&cache_dir).is_ok() {
         let slug = cache_key.cache_slug();
-        let receipt_path = cache_dir.join(format!("{slug}.json"));
-        let cached_wasm_path = cache_dir.join(format!("{slug}.wasm"));
-        if let (Ok(receipt_raw), Ok(wasm_bytes)) = (
-            fs::read_to_string(&receipt_path),
-            fs::read(&cached_wasm_path),
-        ) && let Ok(stored) = serde_json::from_str::<StoredCacheKey>(&receipt_raw)
-            && stored.source_sha256 == effective_input_sha
-            && stored.toolchain_identity == toolchain_identity
-            && (StudyArtifactCacheKey {
-                policy_version: stored.policy_version,
-                sdk_compatibility_epoch: stored.sdk_compatibility_epoch,
-                sandbox_abi_version: stored.sandbox_abi_version,
-                toolchain_identity: stored.toolchain_identity,
-                target_triple: stored.target_triple,
-                source_sha256: stored.source_sha256,
-                lockfile_sha256: stored.lockfile_sha256,
-            })
-            .is_compatible_with_host(&toolchain_identity)
-            && let Ok(compiled) =
-                CompiledWasmStudy::from_bytes(&wasm_bytes, StudySandboxLimits::default())
-        {
-            return Ok(CompiledStudyArtifact {
-                artifact_sha256: bytes_sha256_hex(&wasm_bytes),
-                source_sha256: user_source_sha,
-                toolchain_identity,
-                wasm_bytes,
-                compiled,
+        let stored = StoredCacheKey {
+            policy_version: STUDY_TOOLCHAIN_POLICY_VERSION,
+            sdk_compatibility_epoch: cache_key.sdk_compatibility_epoch,
+            sandbox_abi_version: STUDY_SANDBOX_ABI_VERSION,
+            toolchain_identity: cache_key.toolchain_identity,
+            target_triple: cache_key.target_triple,
+            source_sha256: cache_key.source_sha256,
+            lockfile_sha256: cache_key.lockfile_sha256,
+        };
+        let _ = atomic_write(&cache_dir.join(format!("{slug}.wasm")), wasm_bytes).ok();
+        if let Ok(json) = serde_json::to_string_pretty(&stored) {
+            let _ = atomic_write(&cache_dir.join(format!("{slug}.json")), json.as_bytes()).ok();
+        }
+    }
+}
+
+struct StudyLibrary {
+    id: String,
+    module: String,
+    source: String,
+}
+
+struct StudyBuildInputs<'a> {
+    source: &'a str,
+    libraries: Vec<StudyLibrary>,
+    harness: String,
+}
+
+impl<'a> StudyBuildInputs<'a> {
+    fn resolve(
+        source: &'a str,
+        store: Option<&StudyProjectStore>,
+    ) -> Result<Self, Vec<StudyDiagnostic>> {
+        let mut libraries = Vec::new();
+        let mut lib_decls = String::new();
+        for lib_id in parse_library_imports(source) {
+            let project_store = store.ok_or_else(|| {
+                build_error(
+                    "AERIS_LIB_UNAVAILABLE",
+                    format!("library import `@use: {lib_id}` requires an active project store"),
+                )
+            })?;
+            let lib_src = project_store
+                .load_project_source(&lib_id)
+                .map_err(|err| build_error("AERIS_LIB_NOT_FOUND", err))?;
+            let lib_diags = validate_study_source_static(&lib_src);
+            if !lib_diags.is_empty() {
+                return Err(lib_diags);
+            }
+            let mod_name = sanitize_library_module_name(&lib_id);
+            lib_decls.push_str("#[forbid(unsafe_code)]\n#[allow(unused)]\npub mod ");
+            lib_decls.push_str(&mod_name);
+            lib_decls.push_str(";\n");
+            libraries.push(StudyLibrary {
+                id: lib_id,
+                module: mod_name,
+                source: lib_src,
             });
         }
+        let harness_src = if source_uses_run_entrypoint(source) {
+            format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_RUN_ENTRYPOINT}")
+        } else if source_uses_incremental_entrypoint(source) {
+            format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_INCREMENTAL_ENTRYPOINT}")
+        } else if source_uses_multi_output_entrypoint(source) {
+            format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_MULTI_ENTRYPOINT}")
+        } else {
+            format!("{lib_decls}{WASM_HOST_API_PRELUDE}{WASM_SINGLE_ENTRYPOINT}")
+        };
+        Ok(Self {
+            source,
+            libraries,
+            harness: harness_src,
+        })
     }
 
-    let nonce = BUILD_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
-    let build_dir =
-        std::env::temp_dir().join(format!("aeris_study_wasm_{}_{nonce}", std::process::id()));
-    let cleanup = |dir: &Path| {
-        let _ = fs::remove_dir_all(dir).ok();
-    };
-    if let Err(err) = fs::create_dir_all(&build_dir) {
-        return Err(vec![StudyDiagnostic {
-            severity: StudyDiagnosticSeverity::Error,
-            line: 1,
-            column: 1,
-            code: Some("AERIS_BUILD_IO".to_string()),
-            message: format!("failed to create temporary build directory: {err}"),
-        }]);
-    }
-
-    let harness_path = build_dir.join("harness.rs");
-    let user_path = build_dir.join("user_study.rs");
-    let out_wasm_path = build_dir.join("study.wasm");
-
-    let write_scratch = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
-        use std::io::Write;
-        fs::File::create(path)?.write_all(bytes)
-    };
-
-    for (lib_id, mod_name, lib_src) in &lib_sources {
-        let lib_file = build_dir.join(format!("{mod_name}.rs"));
-        if let Err(err) = write_scratch(&lib_file, lib_src.as_bytes()) {
-            cleanup(&build_dir);
-            return Err(vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_BUILD_IO".to_string()),
-                message: format!("failed to stage library `{lib_id}`: {err}"),
-            }]);
+    fn cache_key(&self, toolchain_identity: &str) -> StudyArtifactCacheKey {
+        // Content-addressed cache key covering toolchain, harness/prelude, libraries, and user source.
+        let mut cache_hasher = Sha256::new();
+        cache_hasher.update(self.harness.as_bytes());
+        cache_hasher.update(b"\0");
+        for library in &self.libraries {
+            cache_hasher.update(library.id.as_bytes());
+            cache_hasher.update(b"=");
+            cache_hasher.update(library.source.as_bytes());
+            cache_hasher.update(b"\0");
         }
+        cache_hasher.update(self.source.as_bytes());
+        let digest = digest_hex(&cache_hasher.finalize());
+        StudyArtifactCacheKey::for_host(toolchain_identity, &digest, &digest)
     }
 
-    if let Err(err) = write_scratch(&harness_path, harness_src.as_bytes())
-        .and_then(|()| write_scratch(&user_path, source.as_bytes()))
-    {
-        cleanup(&build_dir);
-        return Err(vec![StudyDiagnostic {
-            severity: StudyDiagnosticSeverity::Error,
-            line: 1,
-            column: 1,
-            code: Some("AERIS_BUILD_IO".to_string()),
-            message: format!("failed to stage study source for compilation: {err}"),
-        }]);
+    fn compile(&self, supersede_active_ui_build: bool) -> Result<Vec<u8>, Vec<StudyDiagnostic>> {
+        let nonce = BUILD_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let build_dir =
+            std::env::temp_dir().join(format!("aeris_study_wasm_{}_{nonce}", std::process::id()));
+        fs::create_dir(&build_dir).map_err(|err| {
+            build_error(
+                "AERIS_BUILD_IO",
+                format!("failed to create temporary build directory: {err}"),
+            )
+        })?;
+        let result = self.compile_in(&build_dir, nonce, supersede_active_ui_build);
+        drop(fs::remove_dir_all(&build_dir));
+        result
     }
 
-    // Supersede-cancel any prior in-flight `rustc` process before spawning the new build.
-    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    fn compile_in(
+        &self,
+        build_dir: &Path,
+        nonce: u64,
+        supersede_active_ui_build: bool,
+    ) -> Result<Vec<u8>, Vec<StudyDiagnostic>> {
+        let harness_path = build_dir.join("harness.rs");
+        let user_path = build_dir.join("user_study.rs");
+        let out_wasm_path = build_dir.join("study.wasm");
+        for library in &self.libraries {
+            let path = build_dir.join(format!("{}.rs", library.module));
+            write_study_scratch(&path, &library.source).map_err(|err| {
+                build_error(
+                    "AERIS_BUILD_IO",
+                    format!("failed to stage library `{}`: {err}", library.id),
+                )
+            })?;
+        }
+        write_study_scratch(&harness_path, &self.harness)
+            .and_then(|()| write_study_scratch(&user_path, self.source))
+            .map_err(|err| {
+                build_error(
+                    "AERIS_BUILD_IO",
+                    format!("failed to stage study source for compilation: {err}"),
+                )
+            })?;
+        let child = spawn_study_compiler(&out_wasm_path, &harness_path)?;
+        supervise_study_compiler(child, nonce, supersede_active_ui_build)?;
+        fs::read(out_wasm_path).map_err(|err| {
+            build_error(
+                "AERIS_BUILD_IO",
+                format!("failed to read compiled wasm artifact: {err}"),
+            )
+        })
+    }
+}
+
+fn write_study_scratch(path: &Path, source: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    fs::File::create(path)?.write_all(source.as_bytes())
+}
+
+fn spawn_study_compiler(
+    out_wasm_path: &Path,
+    harness_path: &Path,
+) -> Result<std::process::Child, Vec<StudyDiagnostic>> {
     let rustc = resolve_rustc_binary_for_edition_2024()
         .map_or_else(|| resolve_toolchain_binary("rustc"), |(p, _)| p);
     let mut cmd = hidden_command(&rustc);
@@ -3383,24 +3488,24 @@ fn compile_study_source_to_wasm_impl(
         "--error-format=json",
     ])
     .arg("-o")
-    .arg(&out_wasm_path)
-    .arg(&harness_path)
+    .arg(out_wasm_path)
+    .arg(harness_path)
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::piped());
+    cmd.spawn().map_err(|err| {
+        build_error(
+            "AERIS_RUSTC_SPAWN",
+            format!("failed to invoke rustc: {err}"),
+        )
+    })
+}
 
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            cleanup(&build_dir);
-            return Err(vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_RUSTC_SPAWN".to_string()),
-                message: format!("failed to invoke rustc: {err}"),
-            }]);
-        }
-    };
+fn supervise_study_compiler(
+    mut child: std::process::Child,
+    nonce: u64,
+    supersede_active_ui_build: bool,
+) -> Result<(), Vec<StudyDiagnostic>> {
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let child_pid = child.id();
     let prior_pid = if supersede_active_ui_build {
         ACTIVE_BUILD_SLOT.lock().ok().and_then(|mut guard| {
@@ -3425,56 +3530,20 @@ fn compile_study_source_to_wasm_impl(
     // Read stderr on a helper thread while polling child exit against timeout/cancellation so
     // pipe buffers never deadlock and superseded or stalled builds terminate promptly.
     let stderr_pipe = child.stderr.take();
-    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+    let stderr_handle = std::thread::spawn(move || {
         use std::io::Read;
+        // Keep draining after the retained diagnostic budget to avoid blocking rustc.
         let mut buf = Vec::new();
         if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf).ok();
+            drop(pipe.by_ref().take(4 * 1024 * 1024).read_to_end(&mut buf));
+            drop(std::io::copy(&mut pipe, &mut std::io::sink()));
         }
         buf
     });
-    let started_at = std::time::Instant::now();
-    let mut exit_status = None;
-    let mut abort_reason: Option<(&'static str, String)> = None;
-    loop {
-        if cancel_flag.load(Ordering::Acquire) {
-            let _ = child.kill().ok();
-            let _ = child.wait().ok();
-            abort_reason = Some((
-                "AERIS_BUILD_CANCELLED",
-                "compilation cancelled by a newer build".to_string(),
-            ));
-            break;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break;
-            }
-            Ok(None) => {
-                if started_at.elapsed() >= RUSTC_BUILD_TIMEOUT {
-                    let _ = child.kill().ok();
-                    let _ = child.wait().ok();
-                    abort_reason = Some((
-                        "AERIS_RUSTC_TIMEOUT",
-                        format!(
-                            "rustc compilation exceeded {}s timeout",
-                            RUSTC_BUILD_TIMEOUT.as_secs()
-                        ),
-                    ));
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Err(err) => {
-                let _ = child.kill().ok();
-                abort_reason = Some((
-                    "AERIS_RUSTC_SPAWN",
-                    format!("failed waiting on rustc: {err}"),
-                ));
-                break;
-            }
-        }
+    let status = wait_for_compiler(&mut child, &cancel_flag);
+    if status.is_err() {
+        drop(child.kill());
+        drop(child.wait());
     }
     if supersede_active_ui_build
         && let Ok(mut guard) = ACTIVE_BUILD_SLOT.lock()
@@ -3485,94 +3554,50 @@ fn compile_study_source_to_wasm_impl(
         *guard = None;
     }
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
-    if let Some((code, msg)) = abort_reason {
-        cleanup(&build_dir);
-        return Err(vec![StudyDiagnostic {
-            severity: StudyDiagnosticSeverity::Error,
-            line: 1,
-            column: 1,
-            code: Some(code.to_string()),
-            message: msg,
-        }]);
-    }
-    let Some(status) = exit_status else {
-        cleanup(&build_dir);
-        return Err(vec![StudyDiagnostic {
-            severity: StudyDiagnosticSeverity::Error,
-            line: 1,
-            column: 1,
-            code: Some("AERIS_RUSTC_SPAWN".to_string()),
-            message: "rustc exited without a status".to_string(),
-        }]);
-    };
-
-    if !status.success() {
+    if !status?.success() {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
-        let diags = parse_rustc_json_diagnostics(&stderr);
-        cleanup(&build_dir);
-        return Err(diags);
+        return Err(parse_rustc_json_diagnostics(&stderr));
     }
+    Ok(())
+}
 
-    let wasm_bytes = match fs::read(&out_wasm_path) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            cleanup(&build_dir);
-            return Err(vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_BUILD_IO".to_string()),
-                message: format!("failed to read compiled wasm artifact: {err}"),
-            }]);
+fn wait_for_compiler(
+    child: &mut std::process::Child,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+) -> Result<std::process::ExitStatus, Vec<StudyDiagnostic>> {
+    let started_at = std::time::Instant::now();
+    loop {
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(build_error(
+                "AERIS_BUILD_CANCELLED",
+                "compilation cancelled by a newer build".to_owned(),
+            ));
         }
-    };
-    cleanup(&build_dir);
-
-    let compiled = CompiledWasmStudy::from_bytes(&wasm_bytes, StudySandboxLimits::default())
-        .map_err(|err| {
-            vec![StudyDiagnostic {
-                severity: StudyDiagnosticSeverity::Error,
-                line: 1,
-                column: 1,
-                code: Some("AERIS_SANDBOX_REJECTED".to_string()),
-                message: err.to_string(),
-            }]
-        })?;
-
-    if let Some(project_store) = store {
-        let cache_dir = project_store.root.join(ARTIFACT_CACHE_DIR_NAME);
-        if fs::create_dir_all(&cache_dir).is_ok() {
-            let slug = cache_key.cache_slug();
-            let stored = StoredCacheKey {
-                policy_version: STUDY_TOOLCHAIN_POLICY_VERSION,
-                sdk_compatibility_epoch: cache_key.sdk_compatibility_epoch,
-                sandbox_abi_version: STUDY_SANDBOX_ABI_VERSION,
-                toolchain_identity: cache_key.toolchain_identity.clone(),
-                target_triple: cache_key.target_triple.clone(),
-                source_sha256: cache_key.source_sha256.clone(),
-                lockfile_sha256: cache_key.lockfile_sha256.clone(),
-            };
-            let _ = atomic_write(&cache_dir.join(format!("{slug}.wasm")), &wasm_bytes).ok();
-            if let Ok(json) = serde_json::to_string_pretty(&stored) {
-                let _ = atomic_write(&cache_dir.join(format!("{slug}.json")), json.as_bytes()).ok();
-            }
+        if let Some(status) = child.try_wait().map_err(|err| {
+            build_error(
+                "AERIS_RUSTC_SPAWN",
+                format!("failed waiting on rustc: {err}"),
+            )
+        })? {
+            return Ok(status);
         }
+        if started_at.elapsed() >= RUSTC_BUILD_TIMEOUT {
+            return Err(build_error(
+                "AERIS_RUSTC_TIMEOUT",
+                format!(
+                    "rustc compilation exceeded {}s timeout",
+                    RUSTC_BUILD_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-
-    Ok(CompiledStudyArtifact {
-        artifact_sha256: bytes_sha256_hex(&wasm_bytes),
-        source_sha256: user_source_sha,
-        toolchain_identity,
-        wasm_bytes,
-        compiled,
-    })
 }
 
 /// Runs static sandbox validation, compiles to WASM when the dev pack is ready, and executes
 /// the compiled study inside `wasmi` against a deterministic offline market preview fixture
 /// without opening any provider session.
 #[must_use]
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
 pub(crate) fn run_offline_preview_check(
     source: &str,
     preset: PreviewFixturePreset,
@@ -3580,209 +3605,225 @@ pub(crate) fn run_offline_preview_check(
     let fixture = StudyPreviewFixture::generate(preset, 120, 60);
     let spec = parse_study_source_spec(source, "Preview");
     let limits = StudySandboxLimits::default();
-    match compile_study_source_to_wasm(source) {
-        Ok(artifact) => {
-            let preview_of = spec
-                .capabilities
-                .has(StudyCapabilities::ORDER_FLOW)
-                .then(|| {
-                    aeris_study_sdk::wasm_runtime::aggregate_order_flow_columns(&fixture.bars, None)
-                });
-            let preview_liq: Vec<aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns> =
-                if spec.capabilities.has(StudyCapabilities::LIQUIDATIONS) {
-                    let n = fixture.bars.len();
-                    (0..3usize)
-                        .map(|v_idx| {
-                            let scale = (v_idx + 1) as f64;
-                            aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns {
-                                venue_id: format!("venue_{v_idx}"),
-                                long_usd: (0..n)
-                                    .map(|i| {
-                                        if (i + v_idx) % 2 == 0 {
-                                            120_000.0 * scale * (1.0 + ((i % 7) as f64) * 0.5)
-                                        } else {
-                                            0.0
-                                        }
-                                    })
-                                    .collect(),
-                                short_usd: (0..n)
-                                    .map(|i| {
-                                        if (i + v_idx) % 3 != 0 {
-                                            160_000.0 * scale * (1.0 + ((i % 5) as f64) * 0.6)
-                                        } else {
-                                            0.0
-                                        }
-                                    })
-                                    .collect(),
-                                long_contracts: vec![2.0 * scale; n],
-                                short_contracts: vec![2.5 * scale; n],
-                            }
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            let preview_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-                timeframe_seconds: 60,
-                price_scale: fixture.bars.price_scale,
-                quantity_scale: fixture.bars.quantity_scale,
-                is_realtime: false,
-                is_confirmed_bar: true,
-                is_new_bar: false,
-                symbol: "PREVIEW".to_string(),
-                ..Default::default()
-            };
-            let preview_footprint =
-                spec.capabilities
-                    .has(StudyCapabilities::FOOTPRINT)
-                    .then(|| {
-                        let n = fixture.bars.len();
-                        let mut bar_offsets = Vec::with_capacity(n + 1);
-                        let mut has_data = vec![0_u8; n];
-                        let mut level_steps = vec![0.0_f64; n];
-                        let mut prices = Vec::new();
-                        let mut buy_vols = Vec::new();
-                        let mut sell_vols = Vec::new();
-                        let step = 10_f64.powi(-i32::from(fixture.bars.price_scale));
-                        bar_offsets.push(0_u32);
-                        for i in 0..n {
-                            if i + 32 >= n {
-                                let px = aeris_study_sdk::fixed_point_to_f64(
-                                    fixture.bars.close[i],
-                                    fixture.bars.price_scale,
-                                )
-                                .unwrap_or(100.0);
-                                let vol = aeris_study_sdk::fixed_point_to_f64(
-                                    fixture.bars.volume[i],
-                                    fixture.bars.quantity_scale,
-                                )
-                                .unwrap_or(10.0)
-                                .max(1.0);
-                                has_data[i] = 1;
-                                level_steps[i] = step;
-                                prices.push(px);
-                                buy_vols.push(vol * 0.55);
-                                sell_vols.push(vol * 0.45);
-                            }
-                            bar_offsets.push(u32::try_from(prices.len()).unwrap_or(u32::MAX));
-                        }
-                        aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
-                            bar_offsets,
-                            has_data,
-                            level_steps,
-                            prices,
-                            buy_vols,
-                            sell_vols,
-                        }
-                    });
-            let (preview_recent_trades, preview_tape_profile) =
-                if spec.capabilities.has(StudyCapabilities::ORDER_FLOW) {
-                    let n = fixture.bars.len();
-                    let count = n.min(32);
-                    let mut packed = Vec::with_capacity(count * 4);
-                    let mut by_price: BTreeMap<i64, (f64, f64, f64, f64)> = BTreeMap::new();
-                    for offset in 0..count {
-                        let idx = n - 1 - offset;
-                        let ts_ms = (fixture.bars.timestamps_unix_nanos[idx] / 1_000_000) as f64;
-                        let raw_px = fixture.bars.close[idx];
-                        let px =
-                            aeris_study_sdk::fixed_point_to_f64(raw_px, fixture.bars.price_scale)
-                                .unwrap_or(100.0);
-                        let qty = aeris_study_sdk::fixed_point_to_f64(
-                            fixture.bars.volume[idx],
-                            fixture.bars.quantity_scale,
-                        )
-                        .unwrap_or(1.0)
-                        .max(1.0)
-                            / 10.0;
-                        let is_buy = raw_px >= fixture.bars.open[idx];
-                        let side = if is_buy { 1.0 } else { -1.0 };
-                        packed.extend_from_slice(&[ts_ms, px, qty, side]);
-                        let entry = by_price.entry(raw_px).or_insert((px, 0.0, 0.0, 0.0));
-                        if is_buy {
-                            entry.1 += qty;
-                        } else {
-                            entry.2 += qty;
-                        }
-                        entry.3 += 1.0;
-                    }
-                    let mut profile = Vec::with_capacity(by_price.len() * 4);
-                    for (px, bv, sv, cnt) in by_price.into_values() {
-                        profile.extend_from_slice(&[px, bv, sv, cnt]);
-                    }
-                    (Some(packed), Some(profile))
-                } else {
-                    (None, None)
-                };
-            let preview_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
-                recent_trades: preview_recent_trades,
-                tape_profile: preview_tape_profile,
-                strategy_config: Some(spec.strategy_config),
-                footprint: preview_footprint,
-                ..Default::default()
-            };
-            match artifact.compiled.execute_columnar_complete(
-                &fixture.bars,
-                spec.outputs.len(),
-                &[],
-                &[],
-                &[],
-                preview_of.as_ref(),
-                &preview_liq,
-                None,
-                &preview_meta,
-                Some(&preview_extras),
-                limits,
-            ) {
-                Ok(result) => {
-                    let primary = result.outputs.first().map_or(&[][..], Vec::as_slice);
-                    let finite_count = primary.iter().filter(|v| v.is_some()).count();
-                    let last_label = primary
-                        .iter()
-                        .rev()
-                        .find_map(|v| *v)
-                        .map_or_else(|| "NaN".to_string(), |v| format!("{v:.2}"));
-                    #[allow(clippy::cast_precision_loss)]
-                    let elapsed_ms = (result.elapsed_micros as f64) / 1000.0;
-                    let summary = format!(
-                        "WASM Preview [{preset:?}]: {} series, {finite_count}/{} pts, last={last_label}, {elapsed_ms:.2}ms, fuel={}",
-                        result.outputs.len(),
-                        fixture.bars.len(),
-                        result.fuel_consumed
-                    );
-                    let telemetry = WasmStudyTelemetry {
-                        fuel_consumed: result.fuel_consumed,
-                        fuel_limit: limits.max_instruction_fuel,
-                        elapsed_micros: result.elapsed_micros,
-                        bar_count: fixture.bars.len(),
-                        scene_object_count: result.scene_object_count,
-                        alert_count: result.alerts.len(),
-                        logs: result.logs,
-                        strategy_report: result.strategy_report,
-                    };
-                    (Vec::new(), summary, Some(telemetry))
-                }
-                Err(err) => (
-                    vec![StudyDiagnostic {
-                        severity: StudyDiagnosticSeverity::Error,
-                        line: 1,
-                        column: 1,
-                        code: Some("AERIS_WASM_TRAP".to_string()),
-                        message: err.to_string(),
-                    }],
-                    format!("WASM Preview [{preset:?}] trapped: {err}"),
-                    None,
-                ),
-            }
-        }
+    let artifact = match compile_study_source_to_wasm(source) {
+        Ok(artifact) => artifact,
         Err(diagnostics) => {
             let summary = format!(
                 "Preview [{preset:?}] blocked: {} diagnostic(s) must be fixed",
                 diagnostics.len()
             );
-            (diagnostics, summary, None)
+            return (diagnostics, summary, None);
         }
+    };
+    match execute_preview(&artifact.compiled, &fixture, &spec, limits) {
+        Ok(result) => {
+            let primary = result.outputs.first().map_or(&[][..], Vec::as_slice);
+            let finite_count = primary.iter().filter(|v| v.is_some()).count();
+            let last_label = primary
+                .iter()
+                .rev()
+                .find_map(|v| *v)
+                .map_or_else(|| "NaN".to_string(), |v| format!("{v:.2}"));
+            let elapsed_ms =
+                std::time::Duration::from_micros(result.elapsed_micros).as_secs_f64() * 1000.0;
+            let summary = format!(
+                "WASM Preview [{preset:?}]: {} series, {finite_count}/{} pts, last={last_label}, {elapsed_ms:.2}ms, fuel={}",
+                result.outputs.len(),
+                fixture.bars.len(),
+                result.fuel_consumed
+            );
+            let telemetry = WasmStudyTelemetry {
+                fuel_consumed: result.fuel_consumed,
+                fuel_limit: limits.max_instruction_fuel,
+                elapsed_micros: result.elapsed_micros,
+                bar_count: fixture.bars.len(),
+                scene_object_count: result.scene_object_count,
+                alert_count: result.alerts.len(),
+                logs: result.logs,
+                strategy_report: result.strategy_report,
+            };
+            (Vec::new(), summary, Some(telemetry))
+        }
+        Err(err) => (
+            build_error("AERIS_WASM_TRAP", err.to_string()),
+            format!("WASM Preview [{preset:?}] trapped: {err}"),
+            None,
+        ),
     }
+}
+
+fn execute_preview(
+    compiled: &CompiledWasmStudy,
+    fixture: &StudyPreviewFixture,
+    spec: &ParsedStudySpec,
+    limits: StudySandboxLimits,
+) -> Result<
+    aeris_study_sdk::wasm_runtime::WasmMultiExecutionResult,
+    aeris_study_sdk::wasm_runtime::WasmSandboxError,
+> {
+    let preview_of = spec
+        .capabilities
+        .has(StudyCapabilities::ORDER_FLOW)
+        .then(|| aeris_study_sdk::wasm_runtime::aggregate_order_flow_columns(&fixture.bars, None));
+    let preview_liq: Vec<aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns> =
+        if spec.capabilities.has(StudyCapabilities::LIQUIDATIONS) {
+            preview_liquidations(fixture.bars.len())
+        } else {
+            Vec::new()
+        };
+    let preview_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+        timeframe_seconds: 60,
+        price_scale: fixture.bars.price_scale,
+        quantity_scale: fixture.bars.quantity_scale,
+        source: aeris_study_sdk::wasm_runtime::WaveSource::Historical,
+        is_confirmed_bar: true,
+        is_new_bar: false,
+        symbol: "PREVIEW".to_string(),
+        ..Default::default()
+    };
+    let preview_footprint = spec
+        .capabilities
+        .has(StudyCapabilities::FOOTPRINT)
+        .then(|| preview_footprint(fixture));
+    let (preview_recent_trades, preview_tape_profile) =
+        if spec.capabilities.has(StudyCapabilities::ORDER_FLOW) {
+            preview_tape(fixture)
+        } else {
+            (None, None)
+        };
+    let preview_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+        recent_trades: preview_recent_trades,
+        tape_profile: preview_tape_profile,
+        strategy_config: Some(spec.strategy_config),
+        footprint: preview_footprint,
+        ..Default::default()
+    };
+    compiled.execute_columnar_complete(
+        WasmWave {
+            order_flow: preview_of.as_ref(),
+            liquidations: &preview_liq,
+            extras: Some(&preview_extras),
+            ..WasmWave::new(&fixture.bars, spec.outputs.len(), &preview_meta)
+        },
+        limits,
+    )
+}
+
+fn preview_liquidations(
+    n: usize,
+) -> Vec<aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns> {
+    [1.0, 2.0, 3.0]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(v_idx, scale)| aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns {
+                venue_id: format!("venue_{v_idx}"),
+                long_usd: (0..n)
+                    .map(|i| {
+                        if (i + v_idx) % 2 == 0 {
+                            let phase = u8::try_from(i % 7).expect("phase below 7");
+                            120_000.0 * scale * (1.0 + f64::from(phase) * 0.5)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+                short_usd: (0..n)
+                    .map(|i| {
+                        if (i + v_idx) % 3 != 0 {
+                            let phase = u8::try_from(i % 5).expect("phase below 5");
+                            160_000.0 * scale * (1.0 + f64::from(phase) * 0.6)
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect(),
+                long_contracts: vec![2.0 * scale; n],
+                short_contracts: vec![2.5 * scale; n],
+            },
+        )
+        .collect()
+}
+
+fn preview_footprint(
+    fixture: &StudyPreviewFixture,
+) -> aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
+    let n = fixture.bars.len();
+    let mut bar_offsets = Vec::with_capacity(n + 1);
+    let mut has_data = vec![0_u8; n];
+    let mut level_steps = vec![0.0_f64; n];
+    let mut prices = Vec::new();
+    let mut buy_vols = Vec::new();
+    let mut sell_vols = Vec::new();
+    let step = 10_f64.powi(-i32::from(fixture.bars.price_scale));
+    bar_offsets.push(0_u32);
+    for i in 0..n {
+        if i + 32 >= n {
+            let px = aeris_study_sdk::fixed_point_to_f64(
+                fixture.bars.close[i],
+                fixture.bars.price_scale,
+            )
+            .unwrap_or(100.0);
+            let vol = aeris_study_sdk::fixed_point_to_f64(
+                fixture.bars.volume[i],
+                fixture.bars.quantity_scale,
+            )
+            .unwrap_or(10.0)
+            .max(1.0);
+            has_data[i] = 1;
+            level_steps[i] = step;
+            prices.push(px);
+            buy_vols.push(vol * 0.55);
+            sell_vols.push(vol * 0.45);
+        }
+        bar_offsets.push(u32::try_from(prices.len()).unwrap_or(u32::MAX));
+    }
+    aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
+        bar_offsets,
+        has_data,
+        level_steps,
+        prices,
+        buy_vols,
+        sell_vols,
+    }
+}
+
+fn preview_tape(fixture: &StudyPreviewFixture) -> (Option<Vec<f64>>, Option<Vec<f64>>) {
+    let n = fixture.bars.len();
+    let count = n.min(32);
+    let mut packed = Vec::with_capacity(count * 4);
+    let mut by_price: BTreeMap<i64, (f64, f64, f64, f64)> = BTreeMap::new();
+    for offset in 0..count {
+        let idx = n - 1 - offset;
+        let ts_ms =
+            num_traits::ToPrimitive::to_f64(&(fixture.bars.timestamps_unix_nanos[idx] / 1_000_000))
+                .expect("whole milliseconds from i64 nanoseconds fit exactly");
+        let raw_px = fixture.bars.close[idx];
+        let px =
+            aeris_study_sdk::fixed_point_to_f64(raw_px, fixture.bars.price_scale).unwrap_or(100.0);
+        let qty = aeris_study_sdk::fixed_point_to_f64(
+            fixture.bars.volume[idx],
+            fixture.bars.quantity_scale,
+        )
+        .unwrap_or(1.0)
+        .max(1.0)
+            / 10.0;
+        let is_buy = raw_px >= fixture.bars.open[idx];
+        let side = if is_buy { 1.0 } else { -1.0 };
+        packed.extend_from_slice(&[ts_ms, px, qty, side]);
+        let entry = by_price.entry(raw_px).or_insert((px, 0.0, 0.0, 0.0));
+        if is_buy {
+            entry.1 += qty;
+        } else {
+            entry.2 += qty;
+        }
+        entry.3 += 1.0;
+    }
+    let mut profile = Vec::with_capacity(by_price.len() * 4);
+    for (px, bv, sv, cnt) in by_price.into_values() {
+        profile.extend_from_slice(&[px, bv, sv, cnt]);
+    }
+    (Some(packed), Some(profile))
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -3975,9 +4016,21 @@ mod tests {
     use aeris_study_sdk::project::StudyProjectTemplate;
     use aeris_study_sdk::sandbox::StudySandboxColumnarBars;
     use aeris_study_sdk::wasm_runtime::{
-        WasmExecutionExtras, WasmMultiExecutionResult, WasmRunInstance, WasmSandboxError,
-        WasmStudyMeta,
+        WasmExecutionExtras, WasmMultiExecutionResult, WasmParameters, WasmRunInstance,
+        WasmSandboxError, WasmStudyMeta,
     };
+
+    #[test]
+    fn header_scan_skips_unicode_identifiers_and_quoted_delimiters() {
+        let source = r##"const π: f64 = 3.0;
+            /* strategy!("ignored") */
+            indicator!("价格, )", shorttitle = r#"α, β"#, overlay = true)"##;
+        let header = super::parse_header_macro_call(source).expect("indicator header");
+        assert_eq!(header.declared_title.as_deref(), Some("价格, )"));
+        assert_eq!(header.short_title.as_deref(), Some("α, β"));
+        assert_eq!(header.pane, Some(StudyPaneTarget::Price));
+        assert_eq!(header.diagnostics.len(), 0);
+    }
 
     /// One wave over `bars` with only numeric parameters and no secondary inputs.
     fn plain_wave(
@@ -3988,18 +4041,14 @@ mod tests {
         meta: &WasmStudyMeta,
         extras: &WasmExecutionExtras,
     ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
-        run.execute_wave(
-            bars,
-            output_count,
-            params,
-            &[],
-            &[],
-            None,
-            &[],
-            None,
-            meta,
-            Some(extras),
-        )
+        run.execute_wave(WasmWave {
+            extras: Some(extras),
+            params: WasmParameters {
+                numeric: params,
+                strings: &[],
+            },
+            ..WasmWave::new(bars, output_count, meta)
+        })
     }
 
     /// Exact `f64` for a test row index or count, which stays far below 2^53.
@@ -4027,7 +4076,11 @@ mod tests {
                 StudyProjectTemplate::StatelessOverlay,
             )
             .expect("creates project");
-        let good_src = library.get("user.ksr6_custom").unwrap().source.clone();
+        let good_src = library
+            .get("user.ksr6_custom")
+            .expect("expected entry")
+            .source
+            .clone();
         let digest = source_sha256_hex(&good_src);
         library
             .record_build_success("user.ksr6_custom", digest.clone(), digest)
@@ -4039,7 +4092,7 @@ mod tests {
             )
             .expect("updates draft");
         store
-            .save_project(library.get("user.ksr6_custom").unwrap())
+            .save_project(library.get("user.ksr6_custom").expect("expected entry"))
             .expect("saves project");
 
         // Inject one corrupt sibling directory to prove isolation.
@@ -4059,7 +4112,13 @@ mod tests {
         reloaded
             .revert_to_last_good("user.ksr6_custom")
             .expect("reverts to persisted last-good source");
-        assert_eq!(reloaded.get("user.ksr6_custom").unwrap().source, good_src);
+        assert_eq!(
+            reloaded
+                .get("user.ksr6_custom")
+                .expect("expected entry")
+                .source,
+            good_src
+        );
 
         store
             .delete_project("user.ksr6_custom")
@@ -4096,7 +4155,7 @@ mod tests {
                 StudyProjectTemplate::AlertStudy,
             )
             .expect("creates project");
-        let project = library.get("user.portable").unwrap();
+        let project = library.get("user.portable").expect("expected entry");
         let exported = export_project_bundle_json(project).expect("exports bundle");
         let (manifest, source) = import_project_bundle_json(&exported).expect("imports bundle");
         assert_eq!(manifest.identifier, "user.portable");
@@ -4162,14 +4221,14 @@ mod tests {
         };
         fs::write(
             cache_dir.join("fresh.json"),
-            serde_json::to_string(&fresh).unwrap(),
+            serde_json::to_string(&fresh).expect("serde_json::to_string should succeed"),
         )
-        .unwrap();
+        .expect("fs::write should succeed");
         fs::write(
             cache_dir.join("stale.json"),
-            serde_json::to_string(&stale).unwrap(),
+            serde_json::to_string(&stale).expect("serde_json::to_string should succeed"),
         )
-        .unwrap();
+        .expect("fs::write should succeed");
 
         assert_eq!(store.prune_stale_artifact_cache("rustc 1.99.0"), 1);
         assert!(cache_dir.join("fresh.json").exists());
@@ -4405,15 +4464,12 @@ pub fn calculate_multi(
         };
         let result = artifact
             .compiled
-            .execute_columnar_extended(
-                &fixture.bars,
-                2,
-                &[],
-                &[],
-                &[secondary],
-                Some(&order_flow),
-                None,
-                &aeris_study_sdk::wasm_runtime::WasmStudyMeta::default(),
+            .execute_columnar_complete(
+                WasmWave {
+                    secondaries: &[secondary],
+                    order_flow: Some(&order_flow),
+                    ..WasmWave::new(&fixture.bars, 2, &WasmStudyMeta::default())
+                },
                 StudySandboxLimits::default(),
             )
             .expect("Phase 3 extended execution succeeds");
@@ -4424,9 +4480,7 @@ pub fn calculate_multi(
         assert!((last_cvd - 400.0).abs() < 1e-6, "got {last_cvd}");
     }
 
-    #[test]
-    fn phase_4_incremental_on_bar_beats_full_recompute_by_10x_and_survives_5000_ticks() {
-        let source = r"
+    const INCREMENTAL_EMA_SOURCE: &str = r"
 // @pane: price
 // @output: ema | Fast Incremental EMA | line | #38bdf8
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -4459,6 +4513,10 @@ pub fn on_bar(
     out[0] = next;
 }
 ";
+
+    #[test]
+    fn phase_4_incremental_on_bar_beats_full_recompute_by_10x_and_survives_5000_ticks() {
+        let source = INCREMENTAL_EMA_SOURCE;
         let artifact = compile_study_source_to_wasm(source).expect("incremental study compiles");
         assert!(artifact.compiled.supports_incremental());
 
@@ -4480,15 +4538,17 @@ pub fn on_bar(
 
         let (vals, tick_fuel) = inst
             .step_bar(
-                1_000,
-                true,
-                true,
-                150.0,
-                152.0,
-                149.0,
-                151.0,
-                100.0,
-                999_000_000_000,
+                aeris_study_sdk::wasm_runtime::WasmBarStep {
+                    bar_index: 1_000,
+                    is_new_bar: true,
+                    is_confirmed: true,
+                    open: 150.0,
+                    high: 152.0,
+                    low: 149.0,
+                    close: 151.0,
+                    volume: 100.0,
+                    timestamp_ns: 999_000_000_000,
+                },
                 1,
             )
             .expect("single incremental tick succeeds");
@@ -4505,15 +4565,17 @@ pub fn on_bar(
             let price = 150.0 + f64::from(tick) * 0.01;
             let (out, _) = inst
                 .step_bar(
-                    1_000 + tick as usize,
-                    true,
-                    true,
-                    price,
-                    price + 1.0,
-                    price - 1.0,
-                    price,
-                    50.0,
-                    1_000_000_000_000 + i64::from(tick) * 60_000_000_000,
+                    aeris_study_sdk::wasm_runtime::WasmBarStep {
+                        bar_index: 1_000 + tick as usize,
+                        is_new_bar: true,
+                        is_confirmed: true,
+                        open: price,
+                        high: price + 1.0,
+                        low: price - 1.0,
+                        close: price,
+                        volume: 50.0,
+                        timestamp_ns: 1_000_000_000_000 + i64::from(tick) * 60_000_000_000,
+                    },
                     1,
                 )
                 .expect("soak tick must succeed without memory growth or fuel leak");
@@ -4598,7 +4660,7 @@ pub fn calculate_multi(
             )
             .expect("updates library source");
         store
-            .save_project(library.get("user.math_lib").unwrap())
+            .save_project(library.get("user.math_lib").expect("expected entry"))
             .expect("saves library");
 
         // 2. Compile a consumer study importing `// @use: user.math_lib`
@@ -4664,7 +4726,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
         library
             .update_source("user.momentum_scan", src.to_string())
             .expect("updates source");
-        let project = library.get("user.momentum_scan").unwrap();
+        let project = library.get("user.momentum_scan").expect("expected entry");
         let json = export_project_bundle_json(project).expect("exports bundle with metadata");
         assert!(json.contains("\"author\": \"Aeris Quant\""));
         assert!(json.contains("\"momentum\""));
@@ -4680,8 +4742,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
         let summary = aeris_study_sdk::scanner::evaluate_wasm_scan(
             &artifact.compiled,
             1,
-            &[],
-            &[],
+            WasmParameters::default(),
             aeris_study_sdk::scanner::WasmScanPredicate::GreaterThan {
                 output_index: 0,
                 threshold: 60.0,
@@ -4704,6 +4765,33 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
         assert_eq!(summary.matches[0].symbol, "BULL");
     }
 
+    fn verify_restarted_registration(root: &Path) {
+        // Simulate app restart with a fresh StudyProjectStore and restore registration.
+        let restarted_store = StudyProjectStore::new(root);
+        let persisted = WorkspaceChartStudyState {
+            local_id: 1,
+            identifier: "user.restart_ema".to_string(),
+            implementation_revision: 1,
+            output_identifiers: vec!["value".to_string()],
+            visible: true,
+            ..WorkspaceChartStudyState::default()
+        };
+        let series = BarSeriesKey {
+            provider_id: "test".to_string(),
+            instrument_id: "RESTART".to_string(),
+            entitlement_id: "default".to_string(),
+            period: aeris_study_sdk::BarPeriod::Time { seconds: 60 },
+            definition_version: 1,
+        };
+        let (compiled, spec) = restarted_store
+            .load_compiled_wasm_study(&persisted.identifier)
+            .expect("loads compiled wasm study after restart");
+        let restored =
+            build_wasm_study_registration_from_state(&persisted, &series, &spec, compiled, None);
+        assert_eq!(restored.definition.identifier, "user.restart_ema");
+        assert!(restored.program.dynamic_calculate.is_some());
+    }
+
     #[test]
     fn wasm_study_survives_restart_restore_and_executes_1000_bars_within_budget() {
         let root = std::env::temp_dir().join(format!(
@@ -4724,7 +4812,11 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
                 StudyProjectTemplate::StatefulRecursive,
             )
             .expect("creates project");
-        let src = library.get("user.restart_ema").unwrap().source.clone();
+        let src = library
+            .get("user.restart_ema")
+            .expect("expected entry")
+            .source
+            .clone();
 
         let build_start = std::time::Instant::now();
         let artifact = compile_study_source_to_wasm(&src).expect("compiles to wasm");
@@ -4750,33 +4842,10 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
             )
             .expect("records build");
         store
-            .save_project(library.get("user.restart_ema").unwrap())
+            .save_project(library.get("user.restart_ema").expect("expected entry"))
             .expect("saves project");
 
-        // Simulate app restart with a fresh StudyProjectStore and restore registration.
-        let restarted_store = StudyProjectStore::new(&root);
-        let persisted = WorkspaceChartStudyState {
-            local_id: 1,
-            identifier: "user.restart_ema".to_string(),
-            implementation_revision: 1,
-            output_identifiers: vec!["value".to_string()],
-            visible: true,
-            ..WorkspaceChartStudyState::default()
-        };
-        let series = BarSeriesKey {
-            provider_id: "test".to_string(),
-            instrument_id: "RESTART".to_string(),
-            entitlement_id: "default".to_string(),
-            period: aeris_study_sdk::BarPeriod::Time { seconds: 60 },
-            definition_version: 1,
-        };
-        let (compiled, spec) = restarted_store
-            .load_compiled_wasm_study(&persisted.identifier)
-            .expect("loads compiled wasm study after restart");
-        let restored =
-            build_wasm_study_registration_from_state(&persisted, &series, &spec, compiled, None);
-        assert_eq!(restored.definition.identifier, "user.restart_ema");
-        assert!(restored.program.dynamic_calculate.is_some());
+        verify_restarted_registration(&root);
 
         // Measure 1,000-bar wasmi execution latency on the restored artifact.
         let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 1_000, 60);
@@ -4796,9 +4865,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
         let _ = fs::remove_dir_all(&root).ok();
     }
 
-    #[test]
-    fn separate_pane_and_plot_directives_parse_and_compile_advanced_oscillator() {
-        let src = r"
+    const SQUEEZE_SOURCE: &str = r"
 // @pane: separate
 // @plot: histogram
 pub fn calculate(
@@ -4854,6 +4921,10 @@ pub fn calculate(
     }
 }
 ";
+
+    #[test]
+    fn separate_pane_and_plot_directives_parse_and_compile_advanced_oscillator() {
+        let src = SQUEEZE_SOURCE;
         let spec = parse_study_source_spec(src, "Squeeze");
         assert_eq!(spec.pane, StudyPaneTarget::Dedicated { group: 0 });
         assert_eq!(spec.outputs.len(), 1);
@@ -4870,26 +4941,21 @@ pub fn calculate(
         assert!(res.values[1_499].is_some());
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn multi_output_median_atr_bands_and_fills_compile_and_execute() {
-        let hash = "#";
-        let src = format!(
-            r"
+    const MEDIAN_BANDS_SOURCE: &str = r"
 // @pane: price
 // @width: 2
 // @input: length | int | 3 | Median Length
 // @input: atr_length | int | 14 | ATR Length
 // @input: atr_mult | float | 2.0 | ATR Multiplier
-// @output: median | Median | line | {hash}ef4444
-// @output: upper | Upper Band | line | {hash}22c55e
-// @output: lower | Lower Band | line | {hash}d946ef
-// @output: ema | Median EMA | line | {hash}3b82f6
-// @output: bull_fill | Bull Cloud | line | {hash}00000000
-// @output: bear_fill | Bear Cloud | line | {hash}00000000
-// @fill: 4, 3 | {hash}22c55e33
-// @fill: 5, 3 | {hash}d946ef33
-// @level: 100.0 | Pivot | dashed | {hash}94a3b880
+// @output: median | Median | line | #ef4444
+// @output: upper | Upper Band | line | #22c55e
+// @output: lower | Lower Band | line | #d946ef
+// @output: ema | Median EMA | line | #3b82f6
+// @output: bull_fill | Bull Cloud | line | #00000000
+// @output: bear_fill | Bear Cloud | line | #00000000
+// @fill: 4, 3 | #22c55e33
+// @fill: 5, 3 | #d946ef33
+// @level: 100.0 | Pivot | dashed | #94a3b880
 pub fn calculate_multi(
     _open: &[f64],
     high: &[f64],
@@ -4897,74 +4963,74 @@ pub fn calculate_multi(
     close: &[f64],
     _volume: &[f64],
     outs: &mut [&mut [f64]],
-) {{
+) {
     let length = (super::param(0, 3.0).round() as usize).clamp(1, 200);
     let atr_len = (super::param(1, 14.0).round() as usize).clamp(1, 200);
     let atr_mult = super::param(2, 2.0).max(0.0);
     let n = close.len();
-    if n == 0 || outs.len() < 6 {{
+    if n == 0 || outs.len() < 6 {
         return;
-    }}
+    }
     let mut hl2 = vec![0.0_f64; n];
     let mut tr = vec![0.0_f64; n];
-    for i in 0..n {{
+    for i in 0..n {
         hl2[i] = 0.5 * (high[i] + low[i]);
         let hl = high[i] - low[i];
-        tr[i] = if i == 0 {{
+        tr[i] = if i == 0 {
             hl
-        }} else {{
+        } else {
             hl.max((high[i] - close[i - 1]).abs())
                 .max((low[i] - close[i - 1]).abs())
-        }};
-    }}
+        };
+    }
     let mut rma_atr = f64::NAN;
     let mut ema_med = f64::NAN;
     let alpha_ema = 2.0 / (length as f64 + 1.0);
     let mut win = vec![0.0_f64; length];
-    for i in 0..n {{
-        if i + 1 < atr_len {{
+    for i in 0..n {
+        if i + 1 < atr_len {
             rma_atr = f64::NAN;
-        }} else if i + 1 == atr_len {{
+        } else if i + 1 == atr_len {
             let mut sum = 0.0;
-            for j in 0..atr_len {{
+            for j in 0..atr_len {
                 sum += tr[j];
-            }}
+            }
             rma_atr = sum / (atr_len as f64);
-        }} else {{
+        } else {
             rma_atr = (rma_atr * (atr_len as f64 - 1.0) + tr[i]) / (atr_len as f64);
-        }}
-        if i + 1 < length {{
+        }
+        if i + 1 < length {
             continue;
-        }}
+        }
         let start = i + 1 - length;
         win.copy_from_slice(&hl2[start..=i]);
         win.sort_by(|a, b| a.total_cmp(b));
         let rank_idx = ((0.5 * (length as f64)).ceil() as usize).saturating_sub(1).min(length - 1);
         let median = win[rank_idx];
-        ema_med = if !ema_med.is_finite() {{
+        ema_med = if !ema_med.is_finite() {
             median
-        }} else {{
+        } else {
             alpha_ema * median + (1.0 - alpha_ema) * ema_med
-        }};
+        };
         outs[0][i] = median;
-        if rma_atr.is_finite() {{
+        if rma_atr.is_finite() {
             let band = atr_mult * rma_atr;
             outs[1][i] = median + band;
             outs[2][i] = median - band;
-        }}
+        }
         outs[3][i] = ema_med;
-        if median > ema_med {{
+        if median > ema_med {
             outs[4][i] = median;
             outs[5][i] = f64::NAN;
-        }} else {{
+        } else {
             outs[4][i] = f64::NAN;
             outs[5][i] = median;
-        }}
-    }}
-}}
-"
-        );
-        let spec = parse_study_source_spec(&src, "Median");
+        }
+    }
+}
+        ";
+
+    fn verify_median_spec(spec: &ParsedStudySpec) {
         assert_eq!(spec.pane, StudyPaneTarget::Price);
         assert_eq!(spec.line_width, 2);
         assert_eq!(spec.inputs.len(), 4);
@@ -4974,8 +5040,15 @@ pub fn calculate_multi(
         assert_eq!(spec.outputs.len(), 6);
         assert_eq!(spec.fills.len(), 2);
         assert_eq!(spec.levels.len(), 1);
+    }
 
-        let artifact = compile_study_source_to_wasm(&src).expect("median compiles to wasm");
+    #[test]
+    fn multi_output_median_atr_bands_and_fills_compile_and_execute() {
+        let src = MEDIAN_BANDS_SOURCE;
+        let spec = parse_study_source_spec(src, "Median");
+        verify_median_spec(&spec);
+
+        let artifact = compile_study_source_to_wasm(src).expect("median compiles to wasm");
         let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::RangeBound, 120, 60);
         let res_default = artifact
             .compiled
@@ -5001,8 +5074,8 @@ pub fn calculate_multi(
                 StudySandboxLimits::default(),
             )
             .expect("multi-output median executes cleanly with overridden multiplier");
-        let upper_2x = res_default.outputs[1][119].unwrap();
-        let upper_4x = res_wider.outputs[1][119].unwrap();
+        let upper_2x = res_default.outputs[1][119].expect("res_default.outputs should be present");
+        let upper_4x = res_wider.outputs[1][119].expect("res_wider.outputs should be present");
         assert!(
             upper_4x > upper_2x,
             "increasing atr_mult param from 2.0 to 4.0 must widen upper band ({upper_4x} vs {upper_2x})"
@@ -5079,10 +5152,7 @@ pub fn calculate(
         assert!(res.scene_bytes.len() > 24 * 40);
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn wasm_multi_exchange_stacked_liquidations_compiles_and_stacks_cleanly() {
-        let src = r#"
+    const STACKED_LIQUIDATIONS_SOURCE: &str = r#"
 // @pane: separate
 // @format: usd
 // @require: liquidations
@@ -5168,6 +5238,10 @@ pub fn calculate_multi(
     }
 }
 "#;
+
+    #[test]
+    fn wasm_multi_exchange_stacked_liquidations_compiles_and_stacks_cleanly() {
+        let src = STACKED_LIQUIDATIONS_SOURCE;
         let spec = parse_study_source_spec(src, "Stacked Liquidations");
         assert_eq!(spec.pane, StudyPaneTarget::Dedicated { group: 0 });
         assert_eq!(
@@ -5179,7 +5253,64 @@ pub fn calculate_multi(
 
         let artifact = compile_study_source_to_wasm(src).expect("liquidations study compiles");
         let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::RangeBound, 4, 60);
-        let liq = vec![
+        let liq = liquidation_columns();
+        let meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            timeframe_seconds: 60,
+            price_scale: 2,
+            quantity_scale: 4,
+            source: aeris_study_sdk::wasm_runtime::WaveSource::Historical,
+            is_confirmed_bar: true,
+            is_new_bar: false,
+            symbol: "BTC".to_string(),
+            ..Default::default()
+        };
+        let res = artifact
+            .compiled
+            .execute_columnar_complete(
+                WasmWave {
+                    liquidations: &liq,
+                    ..WasmWave::new(&fixture.bars, 7, &meta)
+                },
+                StudySandboxLimits::default(),
+            )
+            .expect("stacked liquidations executes in wasmi");
+        verify_liquidation_stacks(&res);
+    }
+
+    fn verify_liquidation_stacks(res: &WasmMultiExecutionResult) {
+        // Bar 0: all 3 venues active above & below 0 -> cumulative stack [5.0M, 2.0M, 0.5M] and [-1.75M, -0.75M, -0.25M]
+        let expected = [
+            5_000_000.0,
+            2_000_000.0,
+            500_000.0,
+            -1_750_000.0,
+            -750_000.0,
+            -250_000.0,
+            0.0,
+        ];
+        for (index, value) in expected.into_iter().enumerate() {
+            assert_eq!(res.outputs[index][0], Some(value), "output {index}");
+        }
+
+        // Bar 1: v_top short == 0 -> out[0][1] must be None (no phantom cap), while out[1][1] = 1.0M, out[2][1] = 0.2M
+        assert_eq!(res.outputs[0][1], None);
+        assert_eq!(res.outputs[1][1], Some(1_000_000.0));
+        assert_eq!(res.outputs[2][1], Some(200_000.0));
+
+        // Bar 2: v_mid short == 0 while v_top = 5M & v_base = 1M -> out[0][2] = 6M, out[1][2] = None, out[2][2] = 1M
+        assert_eq!(res.outputs[0][2], Some(6_000_000.0));
+        assert_eq!(res.outputs[1][2], None);
+        assert_eq!(res.outputs[2][2], Some(1_000_000.0));
+
+        // Bar 3: zero liquidations -> all 6 histogram outputs None, zero baseline stays 0.0
+        for output in res.outputs.iter().take(6) {
+            assert_eq!(output[3], None);
+        }
+        assert_eq!(res.outputs[6][3], Some(0.0));
+    }
+
+    fn liquidation_columns() -> Vec<aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns> {
+        vec![
             aeris_study_sdk::wasm_runtime::WasmVenueLiquidationColumns {
                 venue_id: "v_top".to_string(),
                 long_usd: vec![1_000_000.0, 2_000_000.0, 0.0, 0.0],
@@ -5201,63 +5332,10 @@ pub fn calculate_multi(
                 long_contracts: vec![2.5; 4],
                 short_contracts: vec![5.0; 4],
             },
-        ];
-        let meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            timeframe_seconds: 60,
-            price_scale: 2,
-            quantity_scale: 4,
-            is_realtime: false,
-            is_confirmed_bar: true,
-            is_new_bar: false,
-            symbol: "BTC".to_string(),
-            ..Default::default()
-        };
-        let res = artifact
-            .compiled
-            .execute_columnar_extended_with_liquidations(
-                &fixture.bars,
-                7,
-                &[],
-                &[],
-                &[],
-                None,
-                &liq,
-                None,
-                &meta,
-                StudySandboxLimits::default(),
-            )
-            .expect("stacked liquidations executes in wasmi");
-
-        // Bar 0: all 3 venues active above & below 0 -> cumulative stack [5.0M, 2.0M, 0.5M] and [-1.75M, -0.75M, -0.25M]
-        assert_eq!(res.outputs[0][0], Some(5_000_000.0));
-        assert_eq!(res.outputs[1][0], Some(2_000_000.0));
-        assert_eq!(res.outputs[2][0], Some(500_000.0));
-        assert_eq!(res.outputs[3][0], Some(-1_750_000.0));
-        assert_eq!(res.outputs[4][0], Some(-750_000.0));
-        assert_eq!(res.outputs[5][0], Some(-250_000.0));
-        assert_eq!(res.outputs[6][0], Some(0.0));
-
-        // Bar 1: v_top short == 0 -> out[0][1] must be None (no phantom cap), while out[1][1] = 1.0M, out[2][1] = 0.2M
-        assert_eq!(res.outputs[0][1], None);
-        assert_eq!(res.outputs[1][1], Some(1_000_000.0));
-        assert_eq!(res.outputs[2][1], Some(200_000.0));
-
-        // Bar 2: v_mid short == 0 while v_top = 5M & v_base = 1M -> out[0][2] = 6M, out[1][2] = None, out[2][2] = 1M
-        assert_eq!(res.outputs[0][2], Some(6_000_000.0));
-        assert_eq!(res.outputs[1][2], None);
-        assert_eq!(res.outputs[2][2], Some(1_000_000.0));
-
-        // Bar 3: zero liquidations -> all 6 histogram outputs None, zero baseline stays 0.0
-        for output in res.outputs.iter().take(6) {
-            assert_eq!(output[3], None);
-        }
-        assert_eq!(res.outputs[6][3], Some(0.0));
+        ]
     }
 
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn wasm_chart_pattern_scanner_compiles_and_emits_main_chart_scene() {
-        let src = r#"
+    const CHART_PATTERN_SCANNER_SOURCE: &str = r#"
 // @pane: price
 // @input: pivot_len | int | 5 | Swing Pivot Length | min=2 | max=20 | group=Detection
 // @input: max_patterns | int | 6 | Max Recent Patterns | min=1 | max=16 | group=Detection
@@ -6088,6 +6166,10 @@ pub fn calculate_multi(
     }
 }
 "#;
+
+    #[test]
+    fn wasm_chart_pattern_scanner_compiles_and_emits_main_chart_scene() {
+        let src = CHART_PATTERN_SCANNER_SOURCE;
         let spec = parse_study_source_spec(src, "Chart Pattern Scanner");
         assert_eq!(spec.pane, StudyPaneTarget::Price);
         assert_eq!(spec.outputs.len(), 7);
@@ -6155,6 +6237,18 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
                 .any(|d| d.code.as_deref() == Some("AERIS_UNSUPPORTED_SCRIPT_VERSION"))
         );
 
+        verify_pine_manifest_sync(src);
+
+        let artifact = compile_study_source_to_wasm(src).expect("pine v2 run() compiles to wasm");
+        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 120, 60);
+        let res = artifact
+            .compiled
+            .execute_columnar_outputs(&fixture.bars, 1, StudySandboxLimits::default())
+            .expect("pine v2 executes in wasmi");
+        assert!(res.outputs[0].iter().flatten().count() > 80);
+    }
+
+    fn verify_pine_manifest_sync(src: &str) {
         let dir = std::env::temp_dir().join(format!("aeris_pine_v2_store_{}", std::process::id()));
         drop(fs::remove_dir_all(&dir));
         let store = StudyProjectStore::new(&dir);
@@ -6173,14 +6267,6 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         assert_eq!(menu[0].identifier, "pine_st");
         assert!(menu[0].favorite);
         drop(fs::remove_dir_all(&dir));
-
-        let artifact = compile_study_source_to_wasm(src).expect("pine v2 run() compiles to wasm");
-        let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 120, 60);
-        let res = artifact
-            .compiled
-            .execute_columnar_outputs(&fixture.bars, 1, StudySandboxLimits::default())
-            .expect("pine v2 executes in wasmi");
-        assert!(res.outputs[0].iter().flatten().count() > 80);
     }
 
     #[test]
@@ -6261,17 +6347,17 @@ pub fn run(_ctx: &mut super::Ctx<'_>) {}
         )
         .expect("sync");
         let digest = "b".repeat(64);
-        lib.record_build_success("user.my_lib", digest.clone(), digest.clone())
+        lib.record_build_success("user.my_lib", digest.clone(), digest)
             .expect("build success");
         assert_eq!(
             lib.get("user.my_lib")
-                .unwrap()
+                .expect("expected entry")
                 .manifest
                 .implementation_revision,
             2
         );
         store
-            .save_project(lib.get("user.my_lib").unwrap())
+            .save_project(lib.get("user.my_lib").expect("expected entry"))
             .expect("save");
         assert!(store.toggle_favorite("user.my_lib").expect("fav"));
 
@@ -6369,24 +6455,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         );
     }
 
-    #[test]
-    fn live_tape_time_and_sales_script_and_input_step_validation_work_end_to_end() {
-        // 1. Unaligned default/min/step must be caught immediately by editor diagnostics.
-        let bad_input_src = r#"//@version=2
-// @input: w | int | 58 | Width | min=20 | max=220 | step=4
-indicator!(title = "Bad Step", overlay = true);
-pub fn run(_ctx: &mut super::Ctx<'_>) {}
-"#;
-        let (_, bad_diags) = parse_study_source_spec_with_diagnostics(bad_input_src, "Bad");
-        assert!(
-            bad_diags
-                .iter()
-                .any(|d| d.code.as_deref() == Some("AERIS_INPUT_DEFAULT")),
-            "expected AERIS_INPUT_DEFAULT diagnostic, got {bad_diags:?}"
-        );
-
-        // 2. Time & Sales on Chart v2 script using `super::tape::*` compiles, validates, and renders.
-        let tns_src = r#"//@version=2
+    const TIME_AND_SALES_SOURCE: &str = r#"//@version=2
 // @require: trades
 // @input: position | choice | Top Right | Position | options=Top Right,Middle Right,Bottom Right,Top Left,Middle Left,Bottom Left | group=Layout
 // @input: rows | int | 16 | Rows | min=5 | max=45 | step=1 | group=Layout
@@ -6457,6 +6526,25 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
     }
 }
 "#;
+
+    #[test]
+    fn live_tape_time_and_sales_script_and_input_step_validation_work_end_to_end() {
+        // 1. Unaligned default/min/step must be caught immediately by editor diagnostics.
+        let bad_input_src = r#"//@version=2
+// @input: w | int | 58 | Width | min=20 | max=220 | step=4
+indicator!(title = "Bad Step", overlay = true);
+pub fn run(_ctx: &mut super::Ctx<'_>) {}
+"#;
+        let (_, bad_diags) = parse_study_source_spec_with_diagnostics(bad_input_src, "Bad");
+        assert!(
+            bad_diags
+                .iter()
+                .any(|d| d.code.as_deref() == Some("AERIS_INPUT_DEFAULT")),
+            "expected AERIS_INPUT_DEFAULT diagnostic, got {bad_diags:?}"
+        );
+
+        // 2. Time & Sales on Chart v2 script using `super::tape::*` compiles, validates, and renders.
+        let tns_src = TIME_AND_SALES_SOURCE;
         let (spec, diags) = parse_study_source_spec_with_diagnostics(tns_src, "T&S");
         assert!(diags.is_empty(), "unexpected diagnostics: {diags:?}");
         assert!(spec.capabilities.has(StudyCapabilities::ORDER_FLOW));
@@ -6746,6 +6834,30 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         );
     }
 
+    fn cloud_summary(source: &str) -> aeris_account_runtime::CloudScriptSummary {
+        aeris_account_runtime::CloudScriptSummary {
+            script_id: "scr_01testcloud".to_string(),
+            name: "Cloud Demo".to_string(),
+            short_title: Some("CDEMO".to_string()),
+            description: "Open-source test indicator".to_string(),
+            kind: "indicator".to_string(),
+            visibility: "public".to_string(),
+            publisher_id: "sub_alice".to_string(),
+            publisher_name: "Alice Trader".to_string(),
+            official: false,
+            latest_version: 1,
+            latest_sdk_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
+            latest_script_version: 2,
+            latest_source_sha256: source_sha256_hex(source),
+            latest_changelog: "Initial release".to_string(),
+            capabilities: Vec::new(),
+            tags: Vec::new(),
+            installs: 0,
+            created_at: "2026-12-03T00:00:00Z".to_string(),
+            updated_at: "2026-12-03T00:00:00Z".to_string(),
+        }
+    }
+
     #[test]
     fn cloud_origin_manifest_persists_and_tracks_available_updates() {
         let root = std::env::temp_dir().join(format!(
@@ -6769,27 +6881,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         let project = library.get("user.cloud_demo").expect("project").clone();
         store.save_project(&project).expect("save project");
 
-        let summary = aeris_account_runtime::CloudScriptSummary {
-            script_id: "scr_01testcloud".to_string(),
-            name: "Cloud Demo".to_string(),
-            short_title: Some("CDEMO".to_string()),
-            description: "Open-source test indicator".to_string(),
-            kind: "indicator".to_string(),
-            visibility: "public".to_string(),
-            publisher_id: "sub_alice".to_string(),
-            publisher_name: "Alice Trader".to_string(),
-            official: false,
-            latest_version: 1,
-            latest_sdk_epoch: aeris_study_sdk::STUDY_SDK_COMPATIBILITY_EPOCH,
-            latest_script_version: 2,
-            latest_source_sha256: source_sha256_hex(&project.source),
-            latest_changelog: "Initial release".to_string(),
-            capabilities: Vec::new(),
-            tags: Vec::new(),
-            installs: 0,
-            created_at: "2026-12-03T00:00:00Z".to_string(),
-            updated_at: "2026-12-03T00:00:00Z".to_string(),
-        };
+        let summary = cloud_summary(&project.source);
 
         let published = store
             .record_cloud_publish(&project.manifest.identifier, &summary)
@@ -6813,11 +6905,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             "a non-official origin keeps the manifest bytes released versions wrote"
         );
 
-        let installed = store.list_installed_cloud_versions();
-        assert_eq!(installed.len(), 1);
-        assert_eq!(installed[0].0, "user.cloud_demo");
-        assert_eq!(installed[0].1.script_id, "scr_01testcloud");
-        assert_eq!(installed[0].1.installed_version, 1);
+        verify_installed_cloud_version(&store);
 
         let updates = vec![aeris_account_runtime::CloudScriptUpdate {
             script_id: "scr_01testcloud".to_string(),
@@ -6844,6 +6932,14 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         assert!(reloaded_cloud.official);
 
         let _ = fs::remove_dir_all(&root).ok();
+    }
+
+    fn verify_installed_cloud_version(store: &StudyProjectStore) {
+        let installed = store.list_installed_cloud_versions();
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].0, "user.cloud_demo");
+        assert_eq!(installed[0].1.script_id, "scr_01testcloud");
+        assert_eq!(installed[0].1.installed_version, 1);
     }
 
     /// Guest probe for theme contrast, the viewport transform and box text controls.
@@ -6939,20 +7035,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
 
         let artifact = compile_study_source_to_wasm(source).expect("sdk v2 probe compiles to wasm");
         let limits = StudySandboxLimits::default();
-        let dark_extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
-            theme: Some(aeris_study_sdk::StudyThemePalette::default()),
-            viewport_geometry: Some(aeris_study_sdk::StudyViewportGeometry {
-                pane_width_px: 1000.0,
-                pane_height_px: 500.0,
-                dpr: 2.0,
-                price_min: 80.0,
-                price_max: 160.0,
-                is_log_scale: false,
-                bar_spacing_px: 10.0,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
+        let dark_extras = viewport_extras(1000.0, 500.0, 80.0, 160.0);
         let meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
             timeframe_seconds: 60,
             price_scale: fixture.bars.price_scale,
@@ -6962,16 +7045,10 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         let res_dark_lin = artifact
             .compiled
             .execute_columnar_complete(
-                &fixture.bars,
-                4,
-                &[],
-                &[],
-                &[],
-                None,
-                &[],
-                None,
-                &meta,
-                Some(&dark_extras),
+                WasmWave {
+                    extras: Some(&dark_extras),
+                    ..WasmWave::new(&fixture.bars, 4, &meta)
+                },
                 limits,
             )
             .expect("dark linear executes");
@@ -6980,10 +7057,59 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         assert!(res_dark_lin.outputs[1][last].expect("lin_err") < 1e-9);
         assert!(res_dark_lin.outputs[3][last].expect("text_w") > 50.0);
 
-        let boxes = aeris_study_sdk::wasm_runtime::decode_scene_boxes(
-            &res_dark_lin.scene_bytes,
-            &fixture.bars,
-        );
+        verify_preview_boxes(&res_dark_lin, &fixture.bars);
+
+        // Now flip to Light theme & Log scale: semi-transparent white contrast flips from light to dark!
+        let mut light_log_extras = dark_extras;
+        light_log_extras.theme = Some(aeris_study_sdk::StudyThemePalette {
+            is_dark: false,
+            bg: aeris_study_sdk::StudyColor::rgb(255, 255, 255),
+            fg: aeris_study_sdk::StudyColor::rgb(15, 23, 42),
+            ..Default::default()
+        });
+        light_log_extras.viewport_geometry = Some(aeris_study_sdk::StudyViewportGeometry {
+            is_log_scale: true,
+            ..light_log_extras
+                .viewport_geometry
+                .expect("light_log_extras.viewport_geometry should be present")
+        });
+        let res_light_log = artifact
+            .compiled
+            .execute_columnar_complete(
+                WasmWave {
+                    extras: Some(&light_log_extras),
+                    ..WasmWave::new(&fixture.bars, 4, &meta)
+                },
+                limits,
+            )
+            .expect("light log executes");
+        assert_eq!(res_light_log.outputs[0][last], Some(1.0));
+        assert!(res_light_log.outputs[2][last].expect("log_err") < 1e-6);
+    }
+
+    fn viewport_extras(width: f64, height: f64, min: f64, max: f64) -> WasmExecutionExtras {
+        WasmExecutionExtras {
+            theme: Some(aeris_study_sdk::StudyThemePalette::default()),
+            viewport_geometry: Some(aeris_study_sdk::StudyViewportGeometry {
+                pane_width_px: width,
+                pane_height_px: height,
+                dpr: 2.0,
+                price_min: min,
+                price_max: max,
+                is_log_scale: false,
+                bar_spacing_px: 10.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn verify_preview_boxes(
+        res_dark_lin: &WasmMultiExecutionResult,
+        bars: &StudySandboxColumnarBars,
+    ) {
+        let boxes =
+            aeris_study_sdk::wasm_runtime::decode_scene_boxes(&res_dark_lin.scene_bytes, bars);
         assert_eq!(boxes.len(), 2);
         assert_eq!(
             boxes[0].text_overflow,
@@ -6997,37 +7123,6 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         );
         assert_eq!(boxes[1].text_padding_millipx, 3_000);
         assert!(!boxes[1].text_auto_contrast);
-
-        // Now flip to Light theme & Log scale: semi-transparent white contrast flips from light to dark!
-        let mut light_log_extras = dark_extras;
-        light_log_extras.theme = Some(aeris_study_sdk::StudyThemePalette {
-            is_dark: false,
-            bg: aeris_study_sdk::StudyColor::rgb(255, 255, 255),
-            fg: aeris_study_sdk::StudyColor::rgb(15, 23, 42),
-            ..Default::default()
-        });
-        light_log_extras.viewport_geometry = Some(aeris_study_sdk::StudyViewportGeometry {
-            is_log_scale: true,
-            ..light_log_extras.viewport_geometry.unwrap()
-        });
-        let res_light_log = artifact
-            .compiled
-            .execute_columnar_complete(
-                &fixture.bars,
-                4,
-                &[],
-                &[],
-                &[],
-                None,
-                &[],
-                None,
-                &meta,
-                Some(&light_log_extras),
-                limits,
-            )
-            .expect("light log executes");
-        assert_eq!(res_light_log.outputs[0][last], Some(1.0));
-        assert!(res_light_log.outputs[2][last].expect("log_err") < 1e-6);
     }
 
     /// Guest probe for persistent state, the time slice and trap isolation.
@@ -7077,6 +7172,17 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
 }
 "#;
 
+    fn full_wave_meta(fixture: &StudyPreviewFixture) -> WasmStudyMeta {
+        WasmStudyMeta {
+            timeframe_seconds: 60,
+            price_scale: fixture.bars.price_scale,
+            quantity_scale: fixture.bars.quantity_scale,
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Full,
+            dirty_from: 0,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn sdk_v2_persistent_state_time_slice_and_fault_recovery_work_in_wasm() {
         let source = SDK_V2_STATEFUL_PROBE_SOURCE;
@@ -7089,14 +7195,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             .expect("instantiate run");
         let last = fixture.bars.len() - 1;
 
-        let base_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            timeframe_seconds: 60,
-            price_scale: fixture.bars.price_scale,
-            quantity_scale: fixture.bars.quantity_scale,
-            update_reason: aeris_market_runtime::study::StudyUpdateReason::Full,
-            dirty_from: 0,
-            ..Default::default()
-        };
+        let base_meta = full_wave_meta(&fixture);
 
         let names = &aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
             param_names: vec!["mult".to_string(), "trigger_trap".to_string()],
@@ -7114,7 +7213,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
 
         // 2. 50 repeated UPDATE_TICK waves: state increments and guest memory never leaks!
         let tick_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            is_realtime: true,
+            source: aeris_study_sdk::wasm_runtime::WaveSource::Realtime,
             is_confirmed_bar: false,
             update_reason: aeris_market_runtime::study::StudyUpdateReason::Tick,
             dirty_from: last,
@@ -7134,25 +7233,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             "reusable wave scratch arena must prevent linear memory growth across ticks"
         );
 
-        // 3. UPDATE_VIEWPORT & UPDATE_INPUT preserve state!
-        let vp_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            update_reason: aeris_market_runtime::study::StudyUpdateReason::Viewport,
-            dirty_from: fixture.bars.len(),
-            ..base_meta.clone()
-        };
-        let r_vp = plain_wave(&mut run, bars, 4, &[1.0, 0.0], &vp_meta, names).expect("viewport");
-        assert_eq!(r_vp.outputs[0][last], Some(4.0));
-        assert_eq!(r_vp.outputs[1][last], Some(row_f64(fixture.bars.len())));
-        assert!((r_vp.outputs[2][last].unwrap() - 52.50).abs() < 1e-6);
-
-        let input_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            update_reason: aeris_market_runtime::study::StudyUpdateReason::Input,
-            dirty_from: 0,
-            ..base_meta.clone()
-        };
-        let r_in = plain_wave(&mut run, bars, 4, &[2.0, 0.0], &input_meta, names).expect("input");
-        assert_eq!(r_in.outputs[0][last], Some(1.0));
-        assert!((r_in.outputs[2][last].unwrap() - (53.0 * 2.0 + 0.50)).abs() < 1e-6);
+        verify_viewport_and_input_state(&mut run, bars, &base_meta, names);
 
         // 4. Guest panic traps safely without crashing host and fresh re-instantiation starts clean.
         let trap_err = plain_wave(&mut run, bars, 4, &[1.0, 1.0], &tick_meta, names)
@@ -7163,20 +7244,49 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             .instantiate_run(limits)
             .expect("re-instantiate");
         let r_clean = clean_run
-            .execute_wave(
-                &fixture.bars,
-                4,
-                &[1.0, 0.0],
-                &[],
-                &[],
-                None,
-                &[],
-                None,
-                &base_meta,
-                None,
-            )
+            .execute_wave(WasmWave {
+                params: WasmParameters {
+                    numeric: &[1.0, 0.0],
+                    strings: &[],
+                },
+                ..WasmWave::new(&fixture.bars, 4, &base_meta)
+            })
             .expect("clean wave after trap");
         assert_eq!(r_clean.outputs[2][last], Some(1.0));
+    }
+
+    fn verify_viewport_and_input_state(
+        run: &mut WasmRunInstance,
+        bars: &StudySandboxColumnarBars,
+        base_meta: &WasmStudyMeta,
+        names: &WasmExecutionExtras,
+    ) {
+        let last = bars.len() - 1;
+        // 3. UPDATE_VIEWPORT & UPDATE_INPUT preserve state!
+        let vp_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Viewport,
+            dirty_from: bars.len(),
+            ..base_meta.clone()
+        };
+        let r_vp = plain_wave(run, bars, 4, &[1.0, 0.0], &vp_meta, names).expect("viewport");
+        assert_eq!(r_vp.outputs[0][last], Some(4.0));
+        assert_eq!(r_vp.outputs[1][last], Some(row_f64(bars.len())));
+        assert!(
+            (r_vp.outputs[2][last].expect("r_vp.outputs should be present") - 52.50).abs() < 1e-6
+        );
+
+        let input_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Input,
+            dirty_from: 0,
+            ..base_meta.clone()
+        };
+        let r_in = plain_wave(run, bars, 4, &[2.0, 0.0], &input_meta, names).expect("input");
+        assert_eq!(r_in.outputs[0][last], Some(1.0));
+        assert!(
+            (r_in.outputs[2][last].expect("r_in.outputs should be present") - (53.0 * 2.0 + 0.50))
+                .abs()
+                < 1e-6
+        );
     }
 
     const FOOTPRINT_VOLUME_PROFILE_V2_SCRIPT: &str = r#"//@version=2
@@ -7344,7 +7454,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
                     sell_vols.push(12.0 + f64::from(lvl) * 2.0);
                 }
             }
-            bar_offsets.push(u32::try_from(prices.len()).unwrap());
+            bar_offsets.push(u32::try_from(prices.len()).expect("fixture fits u32"));
         }
         let fp_soa = aeris_study_sdk::wasm_runtime::WasmFootprintSoa {
             bar_offsets,
@@ -7380,19 +7490,13 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         let cov_res = cov_wasm
             .compiled
             .execute_columnar_complete(
-                &fixture.bars,
-                1,
-                &[],
-                &[],
-                &[],
-                None,
-                &[],
-                None,
-                &aeris_study_sdk::wasm_runtime::WasmStudyMeta::default(),
-                Some(&aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
-                    footprint: Some(fp_soa),
-                    ..Default::default()
-                }),
+                WasmWave {
+                    extras: Some(&aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
+                        footprint: Some(fp_soa),
+                        ..Default::default()
+                    }),
+                    ..WasmWave::new(&fixture.bars, 1, &WasmStudyMeta::default())
+                },
                 StudySandboxLimits::default(),
             )
             .expect("fp cov executes");
@@ -7417,54 +7521,19 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             .compiled
             .instantiate_run(StudySandboxLimits::default())
             .expect("instantiate profile");
-        let full_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            timeframe_seconds: 60,
-            price_scale: fixture.bars.price_scale,
-            quantity_scale: fixture.bars.quantity_scale,
-            update_reason: aeris_market_runtime::study::StudyUpdateReason::Full,
-            dirty_from: 0,
-            ..Default::default()
-        };
-        let mut extras = aeris_study_sdk::wasm_runtime::WasmExecutionExtras {
-            theme: Some(aeris_study_sdk::StudyThemePalette::default()),
-            viewport_geometry: Some(aeris_study_sdk::StudyViewportGeometry {
-                pane_width_px: 1200.0,
-                pane_height_px: 600.0,
-                dpr: 2.0,
-                price_min: 98.0,
-                price_max: 105.0,
-                is_log_scale: false,
-                bar_spacing_px: 10.0,
-                ..Default::default()
-            }),
-            footprint: Some(fp_soa),
-            ..Default::default()
-        };
+        let full_meta = full_wave_meta(&fixture);
+        let mut extras = viewport_extras(1200.0, 600.0, 98.0, 105.0);
+        extras.footprint = Some(fp_soa);
         let full_res = plain_wave(&mut run, &fixture.bars, 1, &[], &full_meta, &extras)
             .expect("profile full wave");
         assert!(full_res.scene_object_count >= 5);
         assert_eq!(full_res.outputs[0][n - 1], Some(102.0));
 
-        let vp_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            update_reason: aeris_market_runtime::study::StudyUpdateReason::Viewport,
-            dirty_from: n,
-            ..full_meta.clone()
-        };
-        let vp_started = std::time::Instant::now();
-        let mut vp_fuel_total = 0_u64;
-        for step in 0..100 {
-            if let Some(geom) = extras.viewport_geometry.as_mut() {
-                geom.price_min = 98.0 + f64::from(step) * 0.01;
-                geom.price_max = 105.0 + f64::from(step) * 0.01;
-            }
-            let r = plain_wave(&mut run, &fixture.bars, 1, &[], &vp_meta, &extras)
-                .expect("viewport wave");
-            vp_fuel_total = vp_fuel_total.saturating_add(r.fuel_consumed);
-        }
-        let vp_avg_us = vp_started.elapsed().as_micros() / 100;
+        let (vp_fuel_total, vp_avg_us) =
+            measure_profile_viewports(&mut run, &fixture.bars, &full_meta, &mut extras);
 
         let tick_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
-            is_realtime: true,
+            source: aeris_study_sdk::wasm_runtime::WaveSource::Realtime,
             is_confirmed_bar: false,
             update_reason: aeris_market_runtime::study::StudyUpdateReason::Tick,
             dirty_from: n - 1,
@@ -7498,9 +7567,32 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         );
     }
 
-    #[test]
-    fn wasm_v2_circle_polygon_fill_and_viewport_bar_x_round_trip() {
-        let source = r#"//@version=2
+    fn measure_profile_viewports(
+        run: &mut WasmRunInstance,
+        bars: &StudySandboxColumnarBars,
+        full_meta: &WasmStudyMeta,
+        extras: &mut WasmExecutionExtras,
+    ) -> (u64, u128) {
+        let vp_meta = aeris_study_sdk::wasm_runtime::WasmStudyMeta {
+            update_reason: aeris_market_runtime::study::StudyUpdateReason::Viewport,
+            dirty_from: bars.len(),
+            ..full_meta.clone()
+        };
+        let vp_started = std::time::Instant::now();
+        let mut vp_fuel_total = 0_u64;
+        for step in 0..100 {
+            if let Some(geom) = extras.viewport_geometry.as_mut() {
+                geom.price_min = 98.0 + f64::from(step) * 0.01;
+                geom.price_max = 105.0 + f64::from(step) * 0.01;
+            }
+            let r = plain_wave(run, bars, 1, &[], &vp_meta, extras).expect("viewport wave");
+            vp_fuel_total = vp_fuel_total.saturating_add(r.fuel_consumed);
+        }
+        let vp_avg_us = vp_started.elapsed().as_micros() / 100;
+        (vp_fuel_total, vp_avg_us)
+    }
+
+    const CIRCLE_POLYGON_SOURCE: &str = r#"//@version=2
 // @output: v | Test | line | linewidth=1
 indicator!("CirclePolyViewport", overlay = true);
 
@@ -7534,6 +7626,10 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         .draw();
 }
 "#;
+
+    #[test]
+    fn wasm_v2_circle_polygon_fill_and_viewport_bar_x_round_trip() {
+        let source = CIRCLE_POLYGON_SOURCE;
         let artifact = compile_study_source_to_wasm(source).expect("circle/poly/viewport compiles");
         let mut run = artifact
             .compiled
@@ -7564,18 +7660,10 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             ..Default::default()
         };
         let res = run
-            .execute_wave(
-                &fixture.bars,
-                1,
-                &[],
-                &[],
-                &[],
-                None,
-                &[],
-                None,
-                &meta,
-                Some(&extras),
-            )
+            .execute_wave(WasmWave {
+                extras: Some(&extras),
+                ..WasmWave::new(&fixture.bars, 1, &meta)
+            })
             .expect("execute circle/poly/viewport");
         let objects =
             aeris_study_sdk::wasm_runtime::decode_scene_objects(&res.scene_bytes, &fixture.bars);
@@ -7628,18 +7716,10 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             ..Default::default()
         };
         let res = run
-            .execute_wave(
-                &fixture.bars,
-                1,
-                &[],
-                &[],
-                &[],
-                None,
-                &[],
-                None,
-                &meta,
-                Some(&extras),
-            )
+            .execute_wave(WasmWave {
+                extras: Some(&extras),
+                ..WasmWave::new(&fixture.bars, 1, &meta)
+            })
             .expect("execute large trades template");
         let objects =
             aeris_study_sdk::wasm_runtime::decode_scene_objects(&res.scene_bytes, &fixture.bars);

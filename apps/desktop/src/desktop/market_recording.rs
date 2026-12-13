@@ -392,7 +392,7 @@ impl TerminalApp {
         cx: &mut Context<Self>,
     ) {
         self.close_market_recording(window, cx);
-        let surface = self.active_surface().clone();
+        let surface = self.active_surface();
         surface.update(cx, |surface, surface_cx| {
             surface.open_recording_replay(instrument, session_started_unix_millis, surface_cx);
         });
@@ -800,6 +800,34 @@ fn session_chooser(
         )
 }
 
+fn replay_button(
+    terminal: &Entity<TerminalApp>,
+    index: usize,
+    entry: &RecordingEntry,
+    choosing: bool,
+    theme: &AerisTheme,
+) -> Button {
+    let symbol = shown_symbol(&entry.chosen);
+    let replay = terminal.clone();
+    let replay_instrument = entry.chosen.instrument.clone();
+    let replay_sessions = entry.sessions.clone();
+    Button::new(("market_recording_replay", index), theme)
+        .variant(ButtonVariant::Ghost)
+        .icon(header_icon(HugeIcon::Play))
+        .label(tr!(shell::MARKET_RECORDING_OPEN_REPLAY))
+        .aria_label(tr!(
+            shell::MARKET_RECORDING_OPEN_REPLAY_ARIA,
+            symbol = symbol
+        ))
+        .selected(choosing)
+        .disabled(replay_sessions.is_empty())
+        .on_press(move |_, window, cx| {
+            let instrument = replay_instrument.clone();
+            replay.update(cx, |terminal, terminal_cx| {
+                terminal.choose_recording_replay(instrument, &replay_sessions, window, terminal_cx);
+            });
+        })
+}
 fn recording_row(
     terminal: &Entity<TerminalApp>,
     index: usize,
@@ -807,6 +835,7 @@ fn recording_row(
     choosing: bool,
     theme: &AerisTheme,
 ) -> AnyElement {
+    let play = replay_button(terminal, index, &entry, choosing, theme);
     let RecordingEntry {
         chosen,
         bytes,
@@ -816,12 +845,9 @@ fn recording_row(
     let symbol = shown_symbol(&chosen).to_string();
     let toggle = terminal.clone();
     let delete = terminal.clone();
-    let replay = terminal.clone();
     let instrument = chosen.instrument.clone();
-    let replay_instrument = chosen.instrument.clone();
     let chooser =
         choosing.then(|| session_chooser(terminal, index, &chosen.instrument, &sessions, theme));
-    let replay_sessions = sessions.clone();
     let row = div()
         .flex()
         .items_center()
@@ -843,29 +869,7 @@ fn recording_row(
                 }),
             ),
         )
-        .child(
-            Button::new(("market_recording_replay", index), theme)
-                .variant(ButtonVariant::Ghost)
-                .icon(header_icon(HugeIcon::Play))
-                .label(tr!(shell::MARKET_RECORDING_OPEN_REPLAY))
-                .aria_label(tr!(
-                    shell::MARKET_RECORDING_OPEN_REPLAY_ARIA,
-                    symbol = symbol
-                ))
-                .selected(choosing)
-                .disabled(sessions.is_empty())
-                .on_press(move |_, window, cx| {
-                    let instrument = replay_instrument.clone();
-                    replay.update(cx, |terminal, terminal_cx| {
-                        terminal.choose_recording_replay(
-                            instrument,
-                            &replay_sessions,
-                            window,
-                            terminal_cx,
-                        );
-                    });
-                }),
-        )
+        .child(play)
         .child(
             Button::new(("market_recording_delete", index), theme)
                 .variant(ButtonVariant::Ghost)

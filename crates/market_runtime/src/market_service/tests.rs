@@ -33,7 +33,7 @@ fn registered_login_schema_is_provider_owned() {
     let rithmic = providers
         .iter()
         .find(|provider| provider.id == "rithmic")
-        .unwrap();
+        .expect("matching entry");
     let descriptors::ConnectMethod::VaultCredentials { schema } = rithmic.connect else {
         panic!("Rithmic publishes vault login fields");
     };
@@ -55,7 +55,7 @@ fn registered_login_schema_is_provider_owned() {
         providers
             .iter()
             .find(|provider| provider.id == "hyperliquid")
-            .unwrap()
+            .expect("matching entry")
             .connect,
         descriptors::ConnectMethod::Public
     );

@@ -19,7 +19,7 @@ use aeris_market_runtime::{
     BrokerVenueRunner, ProviderAttribution, ProviderCatalogSymbol, ProviderConnectionKind,
     ProviderDailyBarCadence, ProviderFeedLevel, ProviderPresentationDescriptor,
     plugin::{
-        ActiveWorkerGuard, AlertDemandUpdate, COMMAND_CAPACITY, CalendarBarStamp,
+        ActiveWorkerGuard, AlertDemandUpdate, COMMAND_CAPACITY, CalendarBarStamp, CandleAdmission,
         CandleDemandPolicy, CatalogPublisher, CatalogSessionBinding, ConcurrencyLimits,
         DemandFlushPolicy, DepthCapabilities, HistoryRequest, HistorySnapshot, HistorySource,
         LiveModel, ProviderCapabilities, ProviderCatalogChannels, ProviderCatalogCommand,
@@ -111,7 +111,7 @@ pub(crate) const RITHMIC_DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         live_model: LiveModel::TradeBuilt,
         calendar_bar_stamp: CalendarBarStamp::SessionOpen,
         overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-        candle_requires_connected: false,
+        candle_admission: CandleAdmission::CurrentGeneration,
         candle_correction_detail: "Provider candle correction requires covering history",
         candle_wire_interval: None,
         candle_demand_policy: CandleDemandPolicy::SessionManaged,
@@ -213,21 +213,27 @@ pub(crate) fn rithmic_wire(demand: &ProviderDemand) -> Result<RithmicRealtimeDem
             .instruments
             .iter()
             .filter_map(|requested| {
-                let trades = requested.streams.contains(MarketStream::Bars)
-                    || requested.streams.contains(MarketStream::Trades)
-                    || requested.streams.contains(MarketStream::Depth);
-                let quotes = requested.streams.contains(MarketStream::Quotes);
-                let order_book = requested.streams.contains(MarketStream::Depth);
+                let mut streams = StreamRequirements::NONE;
+                if requested.streams.contains(MarketStream::Bars)
+                    || requested.streams.contains(MarketStream::Depth)
+                {
+                    streams = streams.with(MarketStream::Trades);
+                }
+                for stream in [
+                    MarketStream::Trades,
+                    MarketStream::Quotes,
+                    MarketStream::Depth,
+                ] {
+                    if requested.streams.contains(stream) {
+                        streams = streams.with(stream);
+                    }
+                }
                 let order_levels = requested.order_levels;
-                (trades || quotes || order_book || order_levels).then_some(
-                    RithmicInstrumentDemand {
-                        instrument: requested.instrument.clone(),
-                        trades,
-                        quotes,
-                        order_book,
-                        order_levels,
-                    },
-                )
+                (!streams.is_empty() || order_levels).then(|| RithmicInstrumentDemand {
+                    instrument: requested.instrument.clone(),
+                    streams,
+                    order_levels,
+                })
             })
             .collect(),
     })
@@ -512,20 +518,11 @@ fn start_rithmic_runtime(
 ) -> Result<ProviderRuntimeRecord, String> {
     let enabled = spec.realtime_enabled;
     let descriptor = spec.descriptor;
+    let reconnect_delay = enabled
+        .then(|| handle.configured_reconnect_delay(descriptor.id))
+        .transpose()?;
     let mut started = handle.start_history_runtime(spec)?;
     let wake = handle.wake();
-    let active_workers = handle.active_workers();
-    let reconnect_delay = if enabled {
-        match handle.configured_reconnect_delay(descriptor.id) {
-            Ok(delay) => Some(delay),
-            Err(error) => {
-                started.cancel_and_join();
-                return Err(error);
-            }
-        }
-    } else {
-        None
-    };
     let (catalog_events_tx, catalog_events) = mpsc::sync_channel(COMMAND_CAPACITY);
     let catalog_events_tx = CatalogPublisher::new(catalog_events_tx, descriptor.id, wake.clone());
     let (catalog_controls_tx, catalog_controls_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
@@ -536,33 +533,28 @@ fn start_rithmic_runtime(
     let worker_wake = RithmicWorkerWake::default();
     let catalog_controls = RithmicControlSender::new(catalog_controls_tx, worker_wake.clone());
     let realtime_controls = RithmicControlSender::new(realtime_controls_tx, worker_wake.clone());
-    if enabled {
+    if let Some(reconnect_delay) = reconnect_delay {
         let worker_cancellation = Arc::clone(&started.cancellation);
         let worker_lifecycle = Arc::clone(&started.lifecycle);
-        let Some(reconnect_delay) = reconnect_delay else {
-            started.cancel_and_join();
-            return Err("Provider reconnect policy is unavailable".to_string());
-        };
-        let worker_activity = Arc::clone(&active_workers);
-        let provider_wake = worker_wake;
+        let worker_activity = handle.active_workers();
         let provider = thread::Builder::new()
             .name(crate::rithmic_realtime::WORKER_NAME.to_string())
             .spawn(move || {
-                provider_wake.bind(thread::current());
+                worker_wake.bind(thread::current());
                 let _activity = ActiveWorkerGuard::register(
                     crate::rithmic_realtime::WORKER_NAME,
                     worker_activity,
                 );
-                crate::rithmic_realtime::run(
-                    &catalog_controls_rx,
-                    &catalog_events_tx,
-                    &realtime_controls_rx,
-                    &realtime_events_tx,
-                    &wake,
+                crate::rithmic_realtime::run(crate::rithmic_realtime::ProviderChannels {
+                    catalog_controls: &catalog_controls_rx,
+                    catalog_publications: &catalog_events_tx,
+                    realtime_controls: &realtime_controls_rx,
+                    realtime_publications: &realtime_events_tx,
+                    coordinator_wake: &wake,
                     reconnect_delay,
-                    &login,
-                    &history_prewarm,
-                );
+                    login: &login,
+                    history_prewarm: &history_prewarm,
+                });
                 if !worker_cancellation.load(Ordering::Acquire) {
                     worker_lifecycle.mark_terminal_failure("Provider runtime stopped unexpectedly");
                 }
@@ -585,15 +577,20 @@ fn start_rithmic_runtime(
         // register its intentionally closed control channel as a session.
         realtime: enabled.then(|| realtime_channels(realtime_controls, realtime_events, binding)),
         display_depth: None,
-        catalog: ProviderCatalogChannels {
-            enabled,
-            channels: Box::new(RithmicCatalogChannel {
-                controls: catalog_controls,
-                events: catalog_events,
-            }),
-        },
+        catalog: catalog_channels(enabled, catalog_controls, catalog_events),
         workers: started.workers,
     })
+}
+
+fn catalog_channels(
+    enabled: bool,
+    controls: RithmicControlSender<RithmicCatalogControl>,
+    events: Receiver<RithmicCatalogEvent>,
+) -> ProviderCatalogChannels {
+    ProviderCatalogChannels {
+        enabled,
+        channels: Box::new(RithmicCatalogChannel { controls, events }),
+    }
 }
 
 pub(crate) fn default_broker_venue_runner(revision: RithmicLoginRevision) -> BrokerVenueRunner {

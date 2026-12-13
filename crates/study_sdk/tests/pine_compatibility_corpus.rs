@@ -75,26 +75,7 @@ fn calculate_ksr6(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String> {
 ///    - Bottom-right metrics dashboard table (`create_table` + `set_table_cell`)
 #[test]
 fn ksr6_composite_overlay_is_expressible_through_public_sdk_only() {
-    let primary = sample_series("NVDA", BarPeriod::time(300).expect("5m"));
-    let daily = resolve_market_input(
-        &primary,
-        None,
-        Some(StudyTimeframe::parse_label("1D").expect("1D")),
-        StreamRequirements::BARS,
-    )
-    .expect("daily MTF input");
-    let benchmark = resolve_market_input(
-        &primary,
-        Some(&StudySymbolRef::new("corpus_provider", "SPY")),
-        Some(StudyTimeframe::CurrentChart),
-        StreamRequirements::BARS,
-    )
-    .expect("benchmark cross-symbol input");
-
-    let definition = StudyDefinitionBuilder::new("corpus.ksr6")
-        .market(primary, StreamRequirements::BARS)
-        .market(daily.series, daily.streams)
-        .market(benchmark.series, benchmark.streams)
+    let definition = ksr6_inputs()
         .setting(
             StudySettingBuilder::color("bull_color", StudyColor::rgb(0x22, 0xc5, 0x5e))
                 .label("Bullish Trend")
@@ -154,15 +135,31 @@ fn ksr6_composite_overlay_is_expressible_through_public_sdk_only() {
     assert_eq!(registration.definition.dependencies.len(), 3);
 }
 
-/// 2. `ZigZag` / pivot indicator with long-lived mutable line & label lifecycles.
-#[test]
-fn zigzag_mutable_scene_lifecycle_is_expressible_through_public_sdk_only() {
-    #[derive(Clone, Default)]
-    struct ZigZagState {
-        last_line: Option<StudySceneObjectId>,
-    }
+fn ksr6_inputs() -> StudyDefinitionBuilder {
+    let primary = sample_series("NVDA", BarPeriod::time(300).expect("5m"));
+    let daily = resolve_market_input(
+        &primary,
+        None,
+        Some(StudyTimeframe::parse_label("1D").expect("1D")),
+        StreamRequirements::BARS,
+    )
+    .expect("daily MTF input");
+    let benchmark = resolve_market_input(
+        &primary,
+        Some(&StudySymbolRef::new("corpus_provider", "SPY")),
+        Some(StudyTimeframe::CurrentChart),
+        StreamRequirements::BARS,
+    )
+    .expect("benchmark cross-symbol input");
 
-    let definition = StudyDefinitionBuilder::new("corpus.zigzag")
+    StudyDefinitionBuilder::new("corpus.ksr6")
+        .market(primary, StreamRequirements::BARS)
+        .market(daily.series, daily.streams)
+        .market(benchmark.series, benchmark.streams)
+}
+
+fn zigzag_definition() -> aeris_study_sdk::StudyDefinition {
+    StudyDefinitionBuilder::new("corpus.zigzag")
         .market(
             sample_series("ES", BarPeriod::time(60).expect("1m")),
             StreamRequirements::BARS,
@@ -179,7 +176,18 @@ fn zigzag_mutable_scene_lifecycle_is_expressible_through_public_sdk_only() {
                 .build(),
         )
         .invalidation(StudyInvalidationPolicy::FromFirstChanged)
-        .build();
+        .build()
+}
+
+/// 2. `ZigZag` / pivot indicator with long-lived mutable line & label lifecycles.
+#[test]
+fn zigzag_mutable_scene_lifecycle_is_expressible_through_public_sdk_only() {
+    #[derive(Clone, Default)]
+    struct ZigZagState {
+        last_line: Option<StudySceneObjectId>,
+    }
+
+    let definition = zigzag_definition();
 
     let registration = NativeStudyRegistration {
         settings: StudySettings::defaults(&definition.settings).expect("valid zigzag settings"),
@@ -295,7 +303,7 @@ fn fvg_and_session_opening_range_with_alerts_are_expressible_through_public_sdk_
                 ctx.emit_alert(StudyAlertEvent {
                     condition_id: "or_breakout_high".to_string(),
                     message: "Opening range high breakout".to_string(),
-                    bar_timestamp_unix_nanos: *ts.last().unwrap(),
+                    bar_timestamp_unix_nanos: *ts.last().expect("nonempty test sequence"),
                     frequency: StudyAlertFrequency::OncePerBarClose,
                 })?;
             }
@@ -528,33 +536,68 @@ fn soak_label(ts: i64, price: f64, text: String, color: StudyColor) -> StudyLabe
     }
 }
 
+fn soak_box(
+    ts: i64,
+    price: f64,
+    border_color: StudyColor,
+    fill_color: Option<StudyColor>,
+) -> StudyBoxObject {
+    StudyBoxObject {
+        top_left: StudyPoint::new(ts, price),
+        bottom_right: StudyPoint::new(ts + 60_000_000_000, price - 1.0),
+        border_color,
+        border_width: 1,
+        border_style: StudyLineStyle::Solid,
+        extend: StudyLineExtend::None,
+        fill_color,
+        text: None,
+        text_color: None,
+        text_halign: StudyTextAlign::Center,
+        text_valign: StudyTextVAlign::Middle,
+        text_size: StudyTextSize::Normal,
+        text_overflow: aeris_study_sdk::StudyTextOverflow::Visible,
+        text_padding_millipx: 4_000,
+        text_auto_contrast: false,
+        x_anchor: StudyHorizontalAnchor::Time,
+    }
+}
+
+fn assert_scene_limit(mut scene: StudySceneState) {
+    // Fill to exact MAXIMUM_STUDY_SCENE_OBJECTS and confirm deterministic overflow rejection.
+    while scene.len() < aeris_study_sdk::MAXIMUM_STUDY_SCENE_OBJECTS {
+        scene
+            .create_label(soak_label(
+                1_000_000_000,
+                1.0,
+                "cap".to_string(),
+                StudyColor::rgb(0, 0, 0),
+            ))
+            .expect("fits up to exact cap");
+    }
+    assert!(
+        scene
+            .create_label(soak_label(
+                2_000_000_000,
+                1.0,
+                "overflow".to_string(),
+                StudyColor::rgb(0, 0, 0),
+            ))
+            .is_err()
+    );
+}
+
 #[test]
 fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
     let mut scene = StudySceneState::default();
     let mut live_ids = Vec::with_capacity(400);
     for i in 0..400_u32 {
         let id = scene
-            .create_box(StudyBoxObject {
-                top_left: StudyPoint::new(i64::from(i) * 60_000_000_000, 100.0 + f64::from(i)),
-                bottom_right: StudyPoint::new(
-                    (i64::from(i) + 1) * 60_000_000_000,
-                    99.0 + f64::from(i),
-                ),
-                border_color: StudyColor::rgb(0x38, 0xbd, 0xf8),
-                border_width: 1,
-                border_style: StudyLineStyle::Solid,
-                extend: StudyLineExtend::None,
-                fill_color: Some(StudyColor::rgba(0x38, 0xbd, 0xf8, 0x20)),
-                text: None,
-                text_color: None,
-                text_halign: StudyTextAlign::Center,
-                text_valign: StudyTextVAlign::Middle,
-                text_size: StudyTextSize::Normal,
-                text_overflow: aeris_study_sdk::StudyTextOverflow::Visible,
-                text_padding_millipx: 4_000,
-                text_auto_contrast: false,
-                x_anchor: StudyHorizontalAnchor::Time,
-            })
+            .create_box(soak_box(
+                i64::from(i) * 60_000_000_000,
+                100.0 + f64::from(i),
+                StudyColor::rgb(0x38, 0xbd, 0xf8),
+                Some(StudyColor::rgba(0x38, 0xbd, 0xf8, 0x20)),
+            ))
             .expect("initial 400 boxes fit under bound");
         live_ids.push(id);
     }
@@ -570,24 +613,12 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
         for k in 0..5_u32 {
             let ts = (400 + i64::from(wave) * 5 + i64::from(k)) * 60_000_000_000;
             let id = next
-                .create_box(StudyBoxObject {
-                    top_left: StudyPoint::new(ts, 500.0 + f64::from(k)),
-                    bottom_right: StudyPoint::new(ts + 60_000_000_000, 499.0 + f64::from(k)),
-                    border_color: StudyColor::rgb(0x22, 0xc5, 0x5e),
-                    border_width: 1,
-                    border_style: StudyLineStyle::Solid,
-                    extend: StudyLineExtend::None,
-                    fill_color: None,
-                    text: None,
-                    text_color: None,
-                    text_halign: StudyTextAlign::Center,
-                    text_valign: StudyTextVAlign::Middle,
-                    text_size: StudyTextSize::Normal,
-                    text_overflow: aeris_study_sdk::StudyTextOverflow::Visible,
-                    text_padding_millipx: 4_000,
-                    text_auto_contrast: false,
-                    x_anchor: StudyHorizontalAnchor::Time,
-                })
+                .create_box(soak_box(
+                    ts,
+                    500.0 + f64::from(k),
+                    StudyColor::rgb(0x22, 0xc5, 0x5e),
+                    None,
+                ))
                 .expect("steady-state create stays bounded");
             live_ids.push(id);
         }
@@ -611,25 +642,5 @@ fn large_history_and_high_object_count_scene_soak_remains_strictly_bounded() {
         scene = next;
     }
 
-    // Fill to exact MAXIMUM_STUDY_SCENE_OBJECTS and confirm deterministic overflow rejection.
-    while scene.len() < aeris_study_sdk::MAXIMUM_STUDY_SCENE_OBJECTS {
-        scene
-            .create_label(soak_label(
-                1_000_000_000,
-                1.0,
-                "cap".to_string(),
-                StudyColor::rgb(0, 0, 0),
-            ))
-            .expect("fits up to exact cap");
-    }
-    assert!(
-        scene
-            .create_label(soak_label(
-                2_000_000_000,
-                1.0,
-                "overflow".to_string(),
-                StudyColor::rgb(0, 0, 0),
-            ))
-            .is_err()
-    );
+    assert_scene_limit(scene);
 }

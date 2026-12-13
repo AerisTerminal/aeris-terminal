@@ -59,8 +59,7 @@ pub struct HyperliquidTradeBatch {
 pub fn decode_trades_batch(
     payload: &serde_json::value::RawValue,
     wire_coin: &str,
-    instrument_id: &str,
-    entitlement_id: &str,
+    identity: crate::MarketIdentity<'_>,
     session_generation: u64,
     received_unix_nanos: i64,
     first_sequence: u64,
@@ -68,7 +67,7 @@ pub fn decode_trades_batch(
     if session_generation == 0 || first_sequence == 0 || received_unix_nanos <= 0 {
         return Err("hyperliquid trade batch identity is invalid".to_string());
     }
-    if wire_coin.trim().is_empty() || instrument_id.trim().is_empty() {
+    if wire_coin.trim().is_empty() || identity.instrument_id.trim().is_empty() {
         return Err("hyperliquid trade batch identity is invalid".to_string());
     }
     let rows: Vec<WireTrade> = serde_json::from_str(payload.get())
@@ -112,8 +111,8 @@ pub fn decode_trades_batch(
         let trade = MarketTrade {
             metadata: EventMetadata {
                 provider_id: "hyperliquid".to_string(),
-                instrument_id: instrument_id.to_string(),
-                entitlement_id: entitlement_id.to_string(),
+                instrument_id: identity.instrument_id.to_string(),
+                entitlement_id: identity.entitlement_id.to_string(),
                 source_sequence: sequence,
                 session_generation,
                 timestamps: QualifiedTimestamp {
@@ -201,8 +200,7 @@ mod tests {
         let batch = decode_trades_batch(
             &raw(&payload()),
             "BTC",
-            "hyperliquid:perp:BTC",
-            "hyperliquid:public",
+            crate::BTC_PERP,
             3,
             1_700_000_000_200_000_000,
             10,
@@ -229,8 +227,7 @@ mod tests {
             decode_trades_batch(
                 &raw(&payload()),
                 "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
+                crate::BTC_PERP,
                 3,
                 1_700_000_000_200_000_000,
                 sequence,
@@ -253,17 +250,9 @@ mod tests {
         let trade = |time: i64| {
             let row = json!([{"coin": "BTC", "px": "1.0", "sz": "1.0", "side": "B",
                 "time": time, "tid": 7, "hash": "0xabc", "users": ["0x1", "0x2"]}]);
-            decode_trades_batch(
-                &raw(&row),
-                "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
-                1,
-                2,
-                1,
-            )
-            .expect("trade")
-            .trades
+            decode_trades_batch(&raw(&row), "BTC", crate::BTC_PERP, 1, 2, 1)
+                .expect("trade")
+                .trades
         };
         let capacity = i64::try_from(DeliveredTradeIds::CAPACITY).expect("capacity fits i64");
         let mut delivered = DeliveredTradeIds::default();
@@ -284,18 +273,7 @@ mod tests {
             {"coin": "ETH", "px": "1.0", "sz": "1.0", "side": "B", "time": 1,
              "tid": 7, "hash": "0xabc", "users": ["0xbuyer", "0xseller"]},
         ]);
-        assert!(
-            decode_trades_batch(
-                &raw(&wrong_coin),
-                "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
-                1,
-                2,
-                1
-            )
-            .is_err()
-        );
+        assert!(decode_trades_batch(&raw(&wrong_coin), "BTC", crate::BTC_PERP, 1, 2, 1).is_err());
         let bad_side = json!([{
             "coin": "BTC",
             "px": "1.0",
@@ -306,34 +284,12 @@ mod tests {
             "hash": "0xabc",
             "users": ["0xbuyer", "0xseller"]
         }]);
-        assert!(
-            decode_trades_batch(
-                &raw(&bad_side),
-                "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
-                1,
-                2,
-                1
-            )
-            .is_err()
-        );
+        assert!(decode_trades_batch(&raw(&bad_side), "BTC", crate::BTC_PERP, 1, 2, 1).is_err());
         let bad_price = json!([
             {"coin": "BTC", "px": "abc", "sz": "1.0", "side": "B", "time": 1,
              "tid": 7, "hash": "0xabc", "users": ["0xbuyer", "0xseller"]},
         ]);
-        assert!(
-            decode_trades_batch(
-                &raw(&bad_price),
-                "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
-                1,
-                2,
-                1
-            )
-            .is_err()
-        );
+        assert!(decode_trades_batch(&raw(&bad_price), "BTC", crate::BTC_PERP, 1, 2, 1).is_err());
         let missing_required_identity = json!([{
             "coin": "BTC", "px": "1.0", "sz": "1.0", "side": "B", "time": 1,
             "tid": 7, "hash": "0xabc"
@@ -342,8 +298,7 @@ mod tests {
             decode_trades_batch(
                 &raw(&missing_required_identity),
                 "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
+                crate::BTC_PERP,
                 1,
                 2,
                 1

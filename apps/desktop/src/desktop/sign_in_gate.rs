@@ -92,11 +92,14 @@ fn sign_in_surface(theme: &AerisTheme) -> Div {
         .font_weight(platform_font_weight(TypographyRole::Normal))
 }
 
-fn sign_in_body(account: &DesktopAccount, notice: StartupNotice, theme: &AerisTheme) -> Div {
-    let colors = theme.colors;
+fn startup_status(
+    account: &DesktopAccount,
+    notice: StartupNotice,
+    theme: &AerisTheme,
+) -> (Option<String>, bool, Vec<AnyElement>) {
     let menu = account.menu_state();
     let stage = sign_in_stage(&menu, account.verification_pending());
-    let (status, failed, actions) = match notice {
+    match notice {
         StartupNotice::None => (
             sign_in_status(&menu, stage),
             menu.error.is_some(),
@@ -112,7 +115,11 @@ fn sign_in_body(account: &DesktopAccount, notice: StartupNotice, theme: &AerisTh
             true,
             Vec::new(),
         ),
-    };
+    }
+}
+fn sign_in_body(account: &DesktopAccount, notice: StartupNotice, theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    let (status, failed, actions) = startup_status(account, notice, theme);
     div().flex_1().flex().items_center().justify_center().child(
         div()
             .w(px(SIGN_IN_COLUMN_WIDTH))
@@ -359,7 +366,47 @@ pub(super) fn open_sign_in_window(gate: SignInGate, cx: &mut App) {
         }
     })
     .detach();
-    let options = WindowOptions {
+    let options = sign_in_window_options(cx);
+    let window_gate = Rc::clone(&gate);
+    let opening = cx.open_window(options, move |window, cx| {
+        let view = cx.new(|_| SignInWindow {
+            gate: window_gate,
+            account,
+            theme,
+        });
+        view.update(cx, |view, cx| view.start_account_listener(window, cx));
+        view
+    });
+    cx.spawn(async move |cx| {
+        let result = opening.await;
+        if matches!(gate.borrow().phase, GatePhase::Closing) {
+            return;
+        }
+        if let Err(error) = result {
+            diagnostic!("Aeris sign-in window could not open: {error}");
+            let (dialog, shutdown) = cx.update(|cx| {
+                (
+                    super::report_window_unavailable(&error, cx),
+                    close_gate(&gate, cx),
+                )
+            });
+            dialog.await;
+            if let Some(shutdown) = shutdown {
+                shutdown.await;
+            }
+            cx.update(|cx| cx.quit());
+            return;
+        }
+        cx.update(|cx| {
+            cx.activate(true);
+            super::update::record_startup_complete(cx);
+        });
+    })
+    .detach();
+}
+
+fn sign_in_window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
             size(px(SIGN_IN_WINDOW_WIDTH), px(SIGN_IN_WINDOW_HEIGHT)),
@@ -371,32 +418,7 @@ pub(super) fn open_sign_in_window(gate: SignInGate, cx: &mut App) {
             traffic_light_position: None,
         }),
         ..Default::default()
-    };
-    let opened = cx.open_window(options, |window, cx| {
-        let view = cx.new(|_| SignInWindow {
-            gate: Rc::clone(&gate),
-            account,
-            theme,
-        });
-        view.update(cx, |view, cx| view.start_account_listener(window, cx));
-        view
-    });
-    if let Err(error) = opened {
-        diagnostic!("Aeris sign-in window could not open: {error}");
-        let dialog = super::report_window_unavailable(&error, cx);
-        let shutdown = close_gate(&gate, cx);
-        cx.spawn(async move |cx| {
-            dialog.await;
-            if let Some(shutdown) = shutdown {
-                shutdown.await;
-            }
-            cx.update(|cx| cx.quit());
-        })
-        .detach();
-        return;
     }
-    cx.activate(true);
-    super::update::record_startup_complete(cx);
 }
 
 struct SignInWindow {

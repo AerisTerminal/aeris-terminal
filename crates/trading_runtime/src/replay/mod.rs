@@ -2,6 +2,7 @@
 //! Do not update the expected ledger to accommodate a simulated-path refactor.
 
 use super::*;
+use crate::service::{ConfigurationCommand, EntryCommand, OrderChangeCommand};
 use aeris_trading::market::{
     FeedReason, FeedState, InstrumentTerms, MarketFeedEvent, MarketRoute, TradingQuote,
 };
@@ -69,7 +70,7 @@ impl ReplayHarness {
         let core = TradingCore::open(
             &configuration.database_path,
             configuration.retention.validate()?,
-            configuration.clock.clone(),
+            Arc::clone(&configuration.clock),
             configuration.execution,
             Weak::new(),
             Arc::new(crate::core::market::feed::MarketFeedInbox::new(
@@ -260,15 +261,21 @@ impl ReplayHarness {
     }
 
     fn register_account(&mut self, account: TradingAccount) -> Result<(), String> {
-        self.command(|reply| Command::RegisterAccount(account, reply))
+        self.command(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterAccount(account, reply))
+        })
     }
 
     fn register_instrument(&mut self, instrument: TradingInstrument) -> Result<(), String> {
-        self.command(|reply| Command::RegisterInstrument(instrument, reply))
+        self.command(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterInstrument(instrument, reply))
+        })
     }
 
     fn register_risk_profile(&mut self, profile: RiskProfile) -> Result<(), String> {
-        self.command(|reply| Command::RegisterRiskProfile(profile, reply))
+        self.command(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterRiskProfile(profile, reply))
+        })
     }
 
     fn set_fee_schedule(
@@ -276,19 +283,23 @@ impl ReplayHarness {
         account_id: TradingAccountId,
         schedule: aeris_trading::FeeSchedule,
     ) -> Result<(), String> {
-        self.command(|reply| Command::SetFeeSchedule(account_id, schedule, reply))
+        self.command(|reply| {
+            Command::Configuration(ConfigurationCommand::SetFeeSchedule(
+                account_id, schedule, reply,
+            ))
+        })
     }
 
     fn place_order(&mut self, order: PlaceOrder) -> Result<Order, String> {
         self.ensure_route();
-        self.command(|reply| Command::CallerPlace(order, reply))
+        self.command(|reply| Command::Entry(EntryCommand::CallerPlace(order, reply)))
     }
 
     fn place_inline_bracket(
         &mut self,
         bracket: PlaceInlineBracket,
     ) -> Result<PlacementOutcome, String> {
-        self.command(|reply| Command::CallerInlineBracket(bracket, reply))
+        self.command(|reply| Command::Entry(EntryCommand::CallerInlineBracket(bracket, reply)))
     }
 
     fn observe_market(
@@ -307,14 +318,14 @@ impl ReplayHarness {
     }
 
     fn modify_order(&mut self, order: ModifyOrder) -> Result<Order, String> {
-        self.command(|reply| Command::CallerModify(order, reply))
+        self.command(|reply| Command::OrderChange(OrderChangeCommand::CallerModify(order, reply)))
     }
 
     fn place_oco(&mut self, pair: PlaceOco) -> Result<[Order; 2], String> {
-        self.command(|reply| Command::CallerOco(pair, reply))
+        self.command(|reply| Command::Entry(EntryCommand::CallerOco(pair, reply)))
     }
     fn cancel_order(&mut self, id: ClientOrderId) -> Result<Order, String> {
-        self.command(|reply| Command::Cancel(id, reply))
+        self.command(|reply| Command::OrderChange(OrderChangeCommand::Cancel(id, reply)))
     }
 
     fn flatten(&mut self, scope: FlattenScope) -> Result<FlattenOutcome, String> {
@@ -344,6 +355,40 @@ impl ReplayHarness {
 
     fn transcript(&self) -> String {
         ledger(&self.snapshot().expect("replay snapshot"))
+    }
+
+    fn cancel_seeded_order(&mut self, seed: u64, step: usize) {
+        let open = self
+            .snapshot()
+            .expect("snapshot")
+            .orders
+            .into_iter()
+            .find(|order| order.status.is_open());
+        if let Some(order) = open {
+            self.cancel_order(order.client_order_id)
+                .unwrap_or_else(|error| panic!("replay seed={seed} step={step} cancel: {error}"));
+        }
+    }
+    fn restart_seeded(&mut self, seed: u64, step: usize) {
+        let before = self.snapshot().expect("before restart");
+        self.restart()
+            .unwrap_or_else(|error| panic!("replay seed={seed} step={step} restart: {error}"));
+        let recovered = self.snapshot().expect("after restart");
+        assert_eq!(
+            (
+                recovered.revision,
+                recovered.orders,
+                recovered.order_events,
+                recovered.fills
+            ),
+            (
+                before.revision,
+                before.orders,
+                before.order_events,
+                before.fills
+            ),
+            "replay seed={seed} step={step}: durable recovery (marks are memory-only)"
+        );
     }
 
     /// Fixed-seed, bounded command stream. Every mismatch includes the seed and step.
@@ -388,42 +433,8 @@ impl ReplayHarness {
                             panic!("replay seed={seed} step={step} quote: {error}")
                         });
                 }
-                2 => {
-                    let open = self
-                        .snapshot()
-                        .expect("snapshot")
-                        .orders
-                        .into_iter()
-                        .find(|order| order.status.is_open());
-                    if let Some(order) = open {
-                        self.cancel_order(order.client_order_id)
-                            .unwrap_or_else(|error| {
-                                panic!("replay seed={seed} step={step} cancel: {error}")
-                            });
-                    }
-                }
-                _ => {
-                    let before = self.snapshot().expect("before restart");
-                    self.restart().unwrap_or_else(|error| {
-                        panic!("replay seed={seed} step={step} restart: {error}")
-                    });
-                    let recovered = self.snapshot().expect("after restart");
-                    assert_eq!(
-                        (
-                            recovered.revision,
-                            recovered.orders,
-                            recovered.order_events,
-                            recovered.fills
-                        ),
-                        (
-                            before.revision,
-                            before.orders,
-                            before.order_events,
-                            before.fills
-                        ),
-                        "replay seed={seed} step={step}: durable recovery (marks are memory-only)"
-                    );
-                }
+                2 => self.cancel_seeded_order(seed, step),
+                _ => self.restart_seeded(seed, step),
             }
             let snapshot = self.snapshot().expect("snapshot");
             assert!(
@@ -516,9 +527,7 @@ fn record(stage: &str, service: &ReplayHarness, trace: &mut String) {
     .expect("write stage");
 }
 
-fn ledger(snapshot: &TradingSnapshot) -> String {
-    let mut result = String::new();
-    writeln!(result, "revision={}", snapshot.revision).expect("write revision");
+fn write_order_history(result: &mut String, snapshot: &TradingSnapshot) {
     for order in &snapshot.orders {
         writeln!(
             result,
@@ -555,6 +564,12 @@ fn ledger(snapshot: &TradingSnapshot) -> String {
         )
         .expect("write event");
     }
+}
+
+fn ledger(snapshot: &TradingSnapshot) -> String {
+    let mut result = String::new();
+    writeln!(result, "revision={}", snapshot.revision).expect("write revision");
+    write_order_history(&mut result, snapshot);
     for fill in &snapshot.fills {
         writeln!(
             result,
@@ -640,7 +655,7 @@ fn start_golden_service_with_instrument(
     mut instrument: TradingInstrument,
 ) -> ReplayHarness {
     let mut configuration = config(directory);
-    let manual_clock = clock.clone();
+    let manual_clock = Arc::clone(&clock);
     configuration.clock = clock;
     configuration.retention.maximum_fills = 64;
     configuration.retention.maximum_order_events = 64;
@@ -648,7 +663,7 @@ fn start_golden_service_with_instrument(
     let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
     service
         .register_account(TradingAccount {
-            id: account.clone(),
+            id: account,
             display_name: "SIM • Test".to_string(),
             environment: AccountEnvironment::Simulated,
             venue_id: "aeris-sim".to_string(),
@@ -692,7 +707,7 @@ fn crypto_replay_harness(
     let account_id = TradingAccountId::try_new("aeris-sim-1").expect("account");
     harness
         .register_risk_profile(RiskProfile {
-            account_id: account_id.clone(),
+            account_id,
             profile_id: "replay-risk".to_string(),
             version: 1,
             session_start_unix_nanos: 1,
@@ -740,28 +755,24 @@ fn assert_crypto_fill_accounting(harness: &ReplayHarness, fill: &Fill, expected:
     assert_eq!(stored_realized, expected.units());
 }
 
-fn crypto_stop_restart_accounting_scenario() -> String {
-    let directory = TestDirectory::new("crypto-stop-restart-golden");
-    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let (mut harness, crypto) = crypto_replay_harness(&directory, clock.clone());
-    let mut trace = String::new();
+fn replay_crypto_stop(harness: &mut ReplayHarness, crypto: &TradingInstrument, trace: &mut String) {
     let mut entry = market_order("crypto-entry", OrderSide::Buy, 2, 2_000);
     entry.instrument_id = crypto.instrument_id.clone();
     // A market entry waits as a Live order without a retained quote, exactly like
     // production; the fixture observation still supplies its fill.
     harness.place_order(entry).expect("buy accepted");
     harness
-        .observe_market(crypto_replay_quote(&crypto, 10_000, 10_025, 1, 1_000))
+        .observe_market(crypto_replay_quote(crypto, 10_000, 10_025, 1, 1_000))
         .expect("fresh quote");
     let entry_fills = harness
-        .observe_market(crypto_replay_quote(&crypto, 10_000, 10_025, 3, 3_000))
+        .observe_market(crypto_replay_quote(crypto, 10_000, 10_025, 3, 3_000))
         .expect("market buy fills");
     assert_eq!(entry_fills.len(), 1);
     assert_eq!(
         entry_fills[0].price,
         FixedPoint::try_new(10_025, 2).expect("ask")
     );
-    record("market buy at ask", &harness, &mut trace);
+    record("market buy at ask", harness, trace);
 
     let mut stop = market_order("crypto-stop", OrderSide::Sell, 4, 4_000);
     stop.instrument_id = crypto.instrument_id.clone();
@@ -769,17 +780,17 @@ fn crypto_stop_restart_accounting_scenario() -> String {
     stop.time_in_force = TimeInForce::GoodTillCancelled;
     stop.stop_price = Some(FixedPoint::try_new(9_800, 2).expect("stop"));
     harness.place_order(stop).expect("stop accepted");
-    record("sell stop working", &harness, &mut trace);
+    record("sell stop working", harness, trace);
     let before_restart = harness.snapshot().expect("before first restart");
     harness.restart().expect("first restart");
-    record("restart without chart demand", &harness, &mut trace);
+    record("restart without chart demand", harness, trace);
     assert_eq!(
         harness.snapshot().expect("restored").orders,
         before_restart.orders
     );
     assert_eq!(
         harness
-            .observe_market(crypto_replay_quote(&crypto, 10_000, 10_025, 3, 3_000))
+            .observe_market(crypto_replay_quote(crypto, 10_000, 10_025, 3, 3_000))
             .expect("retired quote"),
         []
     );
@@ -795,7 +806,15 @@ fn crypto_stop_restart_accounting_scenario() -> String {
         harness.snapshot().expect("stale").revision,
         before_restart.revision
     );
-    record("stale pre-restart quote ignored", &harness, &mut trace);
+    record("stale pre-restart quote ignored", harness, trace);
+}
+
+fn crypto_stop_restart_accounting_scenario() -> String {
+    let directory = TestDirectory::new("crypto-stop-restart-golden");
+    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
+    let (mut harness, crypto) = crypto_replay_harness(&directory, Arc::clone(&clock));
+    let mut trace = String::new();
+    replay_crypto_stop(&mut harness, &crypto, &mut trace);
 
     clock.set_wall_unix_nanos(5_000);
     let exit_fills = harness
@@ -878,12 +897,34 @@ fn assert_ledger_chain(harness: &ReplayHarness, expected: &[(LedgerEntryKind, i6
     assert_eq!(chain, expected);
 }
 
+fn assert_fee_round_trip(harness: &ReplayHarness) {
+    let flat = harness.snapshot().expect("flat");
+    assert_eq!(flat.positions[0].net_quantity.units(), 0);
+    assert_eq!(
+        flat.positions[0].realized_pnl,
+        FixedPoint::try_new(1_250, 2).expect("exact realized")
+    );
+    assert_eq!(
+        flat.account_pnl[0].balance,
+        Some(FixedPoint::try_new(5_001_000, 2).expect("balance"))
+    );
+    assert_ledger_chain(
+        harness,
+        &[
+            (LedgerEntryKind::Deposit, 5_000_000),
+            (LedgerEntryKind::Commission, -125),
+            (LedgerEntryKind::RealizedPnl, 1_250),
+            (LedgerEntryKind::Commission, -125),
+        ],
+    );
+}
+
 /// The exact fee-charged round trip: a funded account pays a per-contract commission on the
 /// taker entry and exit and banks the exact realized P&L between them.
 fn fee_round_trip_scenario() -> String {
     let directory = TestDirectory::new("fee-round-trip-golden");
     let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let mut harness = start_golden_service(&directory, clock.clone());
+    let mut harness = start_golden_service(&directory, clock);
     harness
         .set_fee_schedule(
             TradingAccountId::try_new("aeris-sim-1").expect("account"),
@@ -922,25 +963,7 @@ fn fee_round_trip_scenario() -> String {
         exit_fills[0].price,
         FixedPoint::try_new(10_050, 2).expect("bid")
     );
-    let flat = harness.snapshot().expect("flat");
-    assert_eq!(flat.positions[0].net_quantity.units(), 0);
-    assert_eq!(
-        flat.positions[0].realized_pnl,
-        FixedPoint::try_new(1_250, 2).expect("exact realized")
-    );
-    assert_eq!(
-        flat.account_pnl[0].balance,
-        Some(FixedPoint::try_new(5_001_000, 2).expect("balance"))
-    );
-    assert_ledger_chain(
-        &harness,
-        &[
-            (LedgerEntryKind::Deposit, 5_000_000),
-            (LedgerEntryKind::Commission, -125),
-            (LedgerEntryKind::RealizedPnl, 1_250),
-            (LedgerEntryKind::Commission, -125),
-        ],
-    );
+    assert_fee_round_trip(&harness);
     record(
         "taker exit banks realized net of fees",
         &harness,
@@ -1023,7 +1046,7 @@ fn assert_group_status(harness: &ReplayHarness, group_id: &str, expected: &str) 
 fn bracket_stop_after_restart_scenario() -> String {
     let directory = TestDirectory::new("bracket-stop-restart-golden");
     let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let mut harness = start_golden_service(&directory, clock.clone());
+    let mut harness = start_golden_service(&directory, Arc::clone(&clock));
     let mut trace = String::new();
     let mut entry = market_order("golden-bracket", OrderSide::Buy, 2, 2_000);
     entry.quantity = quantity(2);
@@ -1032,25 +1055,7 @@ fn bracket_stop_after_restart_scenario() -> String {
     harness
         .place_inline_bracket(PlaceInlineBracket {
             entry,
-            template: BracketStrategyTemplate {
-                template_id: "golden-bracket".into(),
-                revision: 1,
-                name: "Golden stop and targets".to_string(),
-                stop_offset_ticks: 8,
-                targets: vec![
-                    BracketTarget {
-                        offset_ticks: 8,
-                        quantity_percent: 50,
-                    },
-                    BracketTarget {
-                        offset_ticks: 16,
-                        quantity_percent: 50,
-                    },
-                ],
-                trailing_stop: None,
-                break_even: None,
-                enabled: true,
-            },
+            template: two_target_template("golden-bracket", "Golden stop and targets"),
         })
         .expect("bracket placed");
     harness
@@ -1113,12 +1118,35 @@ fn replay_bracket_stop_after_restart_golden() {
     );
 }
 
+fn assert_maker_cascade(harness: &ReplayHarness, flat: &TradingSnapshot) {
+    assert_eq!(flat.positions[0].net_quantity.units(), 0);
+    assert!(flat.orders.iter().all(|order| !order.status.is_open()));
+    assert_ledger_chain(
+        harness,
+        &[
+            (LedgerEntryKind::Deposit, 5_000_000),
+            (LedgerEntryKind::Commission, -10),
+            (LedgerEntryKind::RealizedPnl, -22_500),
+            (LedgerEntryKind::Commission, -10),
+        ],
+    );
+    for target in flat.orders.iter().filter(|order| {
+        order.order_type == OrderType::Limit && order.client_order_id.as_str() != "maker-golden"
+    }) {
+        assert!(flat.order_events.iter().any(|event| {
+            event.order_id == target.id
+                && event.kind == OrderEventKind::Cancelled
+                && event.reason == Some(aeris_trading::OrderEventReason::Cascade)
+        }));
+    }
+}
+
 /// One transcript binds the maker entry, held-leg activation, stop cascade, both
 /// commissions and two durable recoveries rather than testing them in isolation.
 fn maker_bracket_fee_chain_scenario() -> String {
     let directory = TestDirectory::new("maker-bracket-fee-golden");
     let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let mut harness = start_golden_service(&directory, clock.clone());
+    let mut harness = start_golden_service(&directory, Arc::clone(&clock));
     harness
         .set_fee_schedule(
             TradingAccountId::try_new("aeris-sim-1").expect("account"),
@@ -1137,28 +1165,10 @@ fn maker_bracket_fee_chain_scenario() -> String {
     harness
         .place_inline_bracket(PlaceInlineBracket {
             entry,
-            template: BracketStrategyTemplate {
-                template_id: "maker-golden".into(),
-                revision: 1,
-                name: "Maker stop and targets".into(),
-                stop_offset_ticks: 8,
-                targets: vec![
-                    BracketTarget {
-                        offset_ticks: 8,
-                        quantity_percent: 50,
-                    },
-                    BracketTarget {
-                        offset_ticks: 16,
-                        quantity_percent: 50,
-                    },
-                ],
-                trailing_stop: None,
-                break_even: None,
-                enabled: true,
-            },
+            template: two_target_template("maker-golden", "Maker stop and targets"),
         })
         .expect("resting bracket");
-    assert_eq!(harness.snapshot().unwrap().fills.len(), 0);
+    assert_eq!(harness.snapshot().expect("read snapshot").fills.len(), 0);
     record("maker entry and three held legs", &harness, &mut trace);
     let entry_fills = harness
         .observe_market(observation(9_875, 9_900, 3, 3_000))
@@ -1186,26 +1196,7 @@ fn maker_bracket_fee_chain_scenario() -> String {
     assert_eq!(exit_fills[0].price.units(), 9_675);
     assert_group_status(&harness, "maker-golden", "completed");
     let flat = harness.snapshot().expect("flat");
-    assert_eq!(flat.positions[0].net_quantity.units(), 0);
-    assert!(flat.orders.iter().all(|order| !order.status.is_open()));
-    assert_ledger_chain(
-        &harness,
-        &[
-            (LedgerEntryKind::Deposit, 5_000_000),
-            (LedgerEntryKind::Commission, -10),
-            (LedgerEntryKind::RealizedPnl, -22_500),
-            (LedgerEntryKind::Commission, -10),
-        ],
-    );
-    for target in flat.orders.iter().filter(|order| {
-        order.order_type == OrderType::Limit && order.client_order_id.as_str() != "maker-golden"
-    }) {
-        assert!(flat.order_events.iter().any(|event| {
-            event.order_id == target.id
-                && event.kind == OrderEventKind::Cancelled
-                && event.reason == Some(aeris_trading::OrderEventReason::Cascade)
-        }));
-    }
+    assert_maker_cascade(&harness, &flat);
     record(
         "stop fills and cascades targets with exit fee",
         &harness,
@@ -1214,7 +1205,7 @@ fn maker_bracket_fee_chain_scenario() -> String {
     harness.restart().expect("second restart");
     assert_restart_preserves(&flat, &harness.snapshot().expect("second recovery"));
     assert_eq!(
-        harness.snapshot().unwrap().ledger_entries,
+        harness.snapshot().expect("read snapshot").ledger_entries,
         flat.ledger_entries
     );
     record("second restart preserves fee chain", &harness, &mut trace);
@@ -1391,14 +1382,7 @@ fn script_place_touch_modify_cancel_flatten(
     record("flatten", service, trace);
 }
 
-fn simulated_place_touch_modify_cancel_bracket_flatten_reverse_kill_scenario() -> String {
-    let directory = TestDirectory::new("simulated-golden");
-    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let mut service = start_golden_service(&directory, clock.clone());
-    let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
-    let mut trace = String::new();
-    script_place_touch_modify_cancel_flatten(&mut service, &clock, &account, &mut trace);
-
+fn script_bracket_entry(service: &mut ReplayHarness, trace: &mut String) {
     // The bracket's market entry waits for its fixture fill observation, so a provider
     // resume drops the retained flatten quote before the group places.
     service.resume_live_without_quote();
@@ -1424,7 +1408,18 @@ fn simulated_place_touch_modify_cancel_bracket_flatten_reverse_kill_scenario() -
     service
         .observe_market(observation(10_000, 10_025, 8, 8_000))
         .expect("bracket entry fills");
-    record("bracket active", &service, &mut trace);
+    record("bracket active", service, trace);
+}
+
+fn simulated_place_touch_modify_cancel_bracket_flatten_reverse_kill_scenario() -> String {
+    let directory = TestDirectory::new("simulated-golden");
+    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
+    let mut service = start_golden_service(&directory, Arc::clone(&clock));
+    let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
+    let mut trace = String::new();
+    script_place_touch_modify_cancel_flatten(&mut service, &clock, &account, &mut trace);
+
+    script_bracket_entry(&mut service, &mut trace);
     clock.set_wall_unix_nanos(8_000);
     service
         .feed_quote(&observation(10_100, 10_125, 9, 9_000))
@@ -1524,7 +1519,7 @@ fn replay_failed_flatten_commit_keeps_memory_and_disk_at_last_commit() {
         .expect("post-restart quote");
     let flattened = harness
         .flatten(FlattenScope {
-            account: Some(account.clone()),
+            account: Some(account),
             instrument: None,
         })
         .expect("flatten succeeds after restart");
@@ -1582,7 +1577,7 @@ fn replay_failed_reverse_commit_leaves_the_position_untouched() {
         .feed_quote(&observation(10_100, 10_125, 4, 6_000))
         .expect("post-restart quote");
     let reversed = harness
-        .reverse_position(account.clone(), instrument().instrument_id)
+        .reverse_position(account, instrument().instrument_id)
         .expect("reverse succeeds after restart");
     assert_eq!(reversed.fills.len(), 2);
     let after = harness.snapshot().expect("after reverse");
@@ -1671,7 +1666,7 @@ fn simulated_place_touch_modify_cancel_bracket_flatten_reverse_kill_golden() {
 fn simulated_bracket_stop_touch_cancels_target_scenario() -> String {
     let directory = TestDirectory::new("simulated-stop-golden");
     let clock = std::sync::Arc::new(crate::clock::ManualClock::new(2_000));
-    let mut service = start_golden_service(&directory, clock.clone());
+    let mut service = start_golden_service(&directory, Arc::clone(&clock));
     let mut trace = String::new();
     service
         .place_inline_bracket(PlaceInlineBracket {
@@ -1835,7 +1830,7 @@ fn replay_failed_copied_accept_has_no_partial_orders_or_dispatches() {
         .expect("target registered");
     harness
         .command(|reply| {
-            Command::RegisterTradeCopier(
+            Command::Configuration(ConfigurationCommand::RegisterTradeCopier(
                 TradeCopierConfig {
                     source_account_id: TradingAccountId::try_new("aeris-sim-1").expect("source"),
                     revision: 1,
@@ -1847,7 +1842,7 @@ fn replay_failed_copied_accept_has_no_partial_orders_or_dispatches() {
                     }],
                 },
                 reply,
-            )
+            ))
         })
         .expect("copier registered");
     let before = harness.snapshot().expect("before");
@@ -1862,16 +1857,18 @@ fn replay_failed_copied_accept_has_no_partial_orders_or_dispatches() {
     assert_eq!(harness.snapshot().expect("accepted").orders.len(), 2);
     let committed = harness.snapshot().expect("committed");
     harness.restart().expect("restart after successful copy");
-    let mut durable = committed.clone();
+    let mut durable = committed;
     durable.copy_dispatches.clear(); // Dispatch diagnostics are bounded process-local views.
     assert_eq!(harness.snapshot().expect("recovered"), durable);
 }
 
-#[test]
-fn replay_failed_broker_submit_does_not_publish_reserved_request() {
-    let directory = TestDirectory::new("broker-reserved-commit");
-    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let mut harness = start_golden_service(&directory, clock);
+fn attach_replay_account(
+    harness: &mut ReplayHarness,
+) -> (
+    TradingAccountId,
+    u64,
+    aeris_trading::venue_outbox::VenueRequestReceiver,
+) {
     let account_id = TradingAccountId::try_new("replay-demo").expect("id");
     harness
         .register_account(TradingAccount {
@@ -1890,7 +1887,16 @@ fn replay_failed_broker_submit_does_not_publish_reserved_request() {
         requests.try_recv(),
         Ok(crate::venue::VenueRequest::Reconcile { .. })
     ));
-    settle_replay_reconcile(&mut harness, generation);
+    settle_replay_reconcile(harness, generation);
+    (account_id, generation, requests)
+}
+
+#[test]
+fn replay_failed_broker_submit_does_not_publish_reserved_request() {
+    let directory = TestDirectory::new("broker-reserved-commit");
+    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
+    let mut harness = start_golden_service(&directory, clock);
+    let (account_id, _, requests) = attach_replay_account(&mut harness);
     let mut order = market_order("broker-commit", OrderSide::Buy, 1, 1_000);
     order.account_id = account_id;
     let before = harness.snapshot().expect("before");
@@ -1917,36 +1923,36 @@ fn replay_failed_broker_submit_does_not_publish_reserved_request() {
     ));
 }
 
+fn accepted_broker_report(placed: &Order) -> crate::venue::VenueUpdate {
+    crate::venue::VenueUpdate::Order {
+        order: aeris_trading::venue::BrokerOrder {
+            broker_order_id: "501".into(),
+            client_order_id: Some(placed.client_order_id.as_str().into()),
+            instrument_id: placed.instrument_id.clone(),
+            side: placed.side,
+            kind: aeris_trading::venue::BrokerOrderKind::Market,
+            quantity: placed.quantity,
+            filled_quantity: placed.filled_quantity,
+            limit_price: None,
+            stop_price: None,
+        },
+        state: aeris_trading::venue::BrokerOrderState::Accepted,
+        reason: None,
+    }
+}
+
 #[test]
 fn broker_report_and_deal_commit_failures_preserve_order_lifecycle_facts() {
     use crate::venue::{VenueEvent, VenueUpdate};
-    use aeris_trading::venue::{BrokerFill, BrokerOrder, BrokerOrderKind, BrokerOrderState};
+    use aeris_trading::venue::BrokerFill;
 
     let directory = TestDirectory::new("broker-report-rollback");
     let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let mut harness = start_golden_service(&directory, clock.clone());
+    let mut harness = start_golden_service(&directory, Arc::clone(&clock));
     // Broker lifecycle facts are stamped at the owner clock; no simulated fill needs the
     // rebased execution floor here.
     clock.set_wall_unix_nanos(5_000);
-    let account_id = TradingAccountId::try_new("replay-demo").expect("id");
-    harness
-        .register_account(TradingAccount {
-            id: account_id.clone(),
-            display_name: "replay demo".into(),
-            environment: AccountEnvironment::Demo,
-            venue_id: aeris_trading::venue::BROKER_VENUE_ID.into(),
-            broker_ref: Some("sanitized".into()),
-            currency: "USD".into(),
-            currency_scale: 2,
-            starting_equity: None,
-        })
-        .expect("account");
-    let (generation, requests) = harness.command(attach_venue).expect("attach");
-    assert!(matches!(
-        requests.try_recv(),
-        Ok(crate::venue::VenueRequest::Reconcile { .. })
-    ));
-    settle_replay_reconcile(&mut harness, generation);
+    let (account_id, generation, requests) = attach_replay_account(&mut harness);
     let mut request = market_order("broker-rollback", OrderSide::Buy, 1, 1_000);
     request.account_id = account_id;
     let placed = harness.place_order(request).expect("place");
@@ -1960,25 +1966,7 @@ fn broker_report_and_deal_commit_failures_preserve_order_lifecycle_facts() {
         observed_unix_nanos: 5_000,
         update,
     };
-    let report = BrokerOrder {
-        broker_order_id: "501".into(),
-        client_order_id: Some(placed.client_order_id.as_str().into()),
-        instrument_id: placed.instrument_id.clone(),
-        side: placed.side,
-        kind: BrokerOrderKind::Market,
-        quantity: placed.quantity,
-        filled_quantity: placed.filled_quantity,
-        limit_price: None,
-        stop_price: None,
-    };
-    let accepted = event(
-        generation,
-        VenueUpdate::Order {
-            order: report.clone(),
-            state: BrokerOrderState::Accepted,
-            reason: None,
-        },
-    );
+    let accepted = event(generation, accepted_broker_report(&placed));
     assert_failed_venue_commit(&mut harness, &accepted);
     let (generation, _) = harness.command(attach_venue).expect("reattach");
     harness
@@ -2083,8 +2071,9 @@ fn replay_failed_cancel_all_rolls_back_bracket_and_multiple_orders() {
     other.limit_price = Some(FixedPoint::try_new(8_900, 2).expect("price"));
     harness.place_order(other).expect("second order");
     let before = harness.snapshot().expect("before");
-    let cancel =
-        |harness: &mut ReplayHarness| harness.command(|reply| Command::CancelAll(None, reply));
+    let cancel = |harness: &mut ReplayHarness| {
+        harness.command(|reply| Command::OrderChange(OrderChangeCommand::CancelAll(None, reply)))
+    };
     harness.crash_during_commit(1);
     assert!(cancel(&mut harness).is_err());
     assert_eq!(harness.snapshot().expect("memory"), before);
@@ -2294,13 +2283,7 @@ fn replay_seed_and_scenario_are_byte_deterministic() {
     assert_eq!(first, failure(), "rerunning seed reproduces failure");
 }
 
-/// VAL-TRD-042: an explicit OCO pair under one wide quote that satisfies both members fills
-/// exactly one and cancels the sibling in the same step; 100 runs and a restart replay
-/// produce the identical transcript.
-fn oco_wide_quote_transcript(restart_before_quote: bool) -> String {
-    let directory = TestDirectory::new("oco-wide-quote");
-    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
-    let mut harness = start_golden_service(&directory, clock);
+fn place_replay_oco(harness: &mut ReplayHarness) {
     harness
         .observe_market(observation(9_950, 10_000, 1, 1_000))
         .expect("fresh quote");
@@ -2318,6 +2301,16 @@ fn oco_wide_quote_transcript(restart_before_quote: bool) -> String {
             second: sell,
         })
         .expect("oco pair accepted");
+}
+
+/// VAL-TRD-042: an explicit OCO pair under one wide quote that satisfies both members fills
+/// exactly one and cancels the sibling in the same step; 100 runs and a restart replay
+/// produce the identical transcript.
+fn oco_wide_quote_transcript(restart_before_quote: bool) -> String {
+    let directory = TestDirectory::new("oco-wide-quote");
+    let clock = std::sync::Arc::new(crate::clock::ManualClock::new(5_000));
+    let mut harness = start_golden_service(&directory, clock);
+    place_replay_oco(&mut harness);
     if restart_before_quote {
         harness.restart().expect("restart before the wide quote");
     }
@@ -2417,6 +2410,35 @@ fn role_coverage(
         .sum()
 }
 
+fn assert_durable_leg_coverage(harness: &ReplayHarness, label: &str) {
+    let database =
+        rusqlite::Connection::open(&harness.configuration.database_path).expect("coverage reader");
+    let dangling: i64 = database
+        .query_row(
+            "SELECT count(*) FROM order_group_legs l
+             WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = l.order_id)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("dangling leg count");
+    let open_in_terminal: i64 = database
+        .query_row(
+            "SELECT count(*) FROM order_group_legs l
+             JOIN order_groups g ON g.group_id = l.group_id
+             JOIN orders o ON o.id = l.order_id
+             WHERE g.status IN ('completed','cancelled')
+               AND o.status IN ('working','inactive')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("orphan leg count");
+    assert_eq!(
+        (dangling, open_in_terminal),
+        (0, 0),
+        "{label}: no dangling legs and no open legs in terminal groups"
+    );
+}
+
 fn assert_coverage_invariant(harness: &ReplayHarness, label: &str) {
     let snapshot = harness.snapshot().expect("snapshot");
     let mut scopes = std::collections::BTreeSet::new();
@@ -2459,39 +2481,14 @@ fn assert_coverage_invariant(harness: &ReplayHarness, label: &str) {
             }
         }
     }
-    let database =
-        rusqlite::Connection::open(&harness.configuration.database_path).expect("coverage reader");
-    let dangling: i64 = database
-        .query_row(
-            "SELECT count(*) FROM order_group_legs l
-             WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.id = l.order_id)",
-            [],
-            |row| row.get(0),
-        )
-        .expect("dangling leg count");
-    let open_in_terminal: i64 = database
-        .query_row(
-            "SELECT count(*) FROM order_group_legs l
-             JOIN order_groups g ON g.group_id = l.group_id
-             JOIN orders o ON o.id = l.order_id
-             WHERE g.status IN ('completed','cancelled')
-               AND o.status IN ('working','inactive')",
-            [],
-            |row| row.get(0),
-        )
-        .expect("orphan leg count");
-    assert_eq!(
-        (dangling, open_in_terminal),
-        (0, 0),
-        "{label}: no dangling legs and no open legs in terminal groups"
-    );
+    assert_durable_leg_coverage(harness, label);
 }
 
-fn two_target_template() -> BracketStrategyTemplate {
+fn two_target_template(id: &str, name: &str) -> BracketStrategyTemplate {
     BracketStrategyTemplate {
-        template_id: "coverage-template".to_string(),
+        template_id: id.into(),
         revision: 1,
-        name: "Coverage".to_string(),
+        name: name.into(),
         stop_offset_ticks: 8,
         targets: vec![
             BracketTarget {
@@ -2562,7 +2559,7 @@ fn protection_tracks_the_position_through_close_scale_in_and_reversal() {
     harness
         .place_inline_bracket(PlaceInlineBracket {
             entry: bracket_entry("coverage-entry", 4, 2, 2_000),
-            template: two_target_template(),
+            template: two_target_template("coverage-template", "Coverage"),
         })
         .expect("bracket accepted");
     assert_eq!(
@@ -2684,7 +2681,7 @@ fn seeded_bracket_coverage_property_holds_after_every_step() {
                     if harness
                         .place_inline_bracket(PlaceInlineBracket {
                             entry,
-                            template: two_target_template(),
+                            template: two_target_template("coverage-template", "Coverage"),
                         })
                         .is_err()
                     {

@@ -26,8 +26,10 @@ use aeris_account_runtime::{
 };
 use aeris_localization::{runtime, tr, trading};
 
+type AccountChangeCallback = dyn Fn() + Send + Sync;
+
 /// A window's account-change callback. The session holds it weakly.
-pub type AccountChangeWake = Arc<dyn Fn() + Send + Sync>;
+pub type AccountChangeWake = Arc<AccountChangeCallback>;
 
 /// Most change wakes one session holds at once: the sign-in window and each
 /// workspace window register one.
@@ -112,15 +114,6 @@ fn open_login_browser_with(
         return Err(tr!(trading::INVALID_AUTHORIZATION_URL).to_string());
     }
     open_browser(url).map_err(|_| tr!(trading::BROWSER_OPEN_FAILED).to_string())
-}
-
-/// Returns the current sanitized runtime-owned account view.
-///
-/// # Errors
-///
-/// Returns an error when the account runtime request fails or the reply is invalid.
-pub fn fetch_account_status(service: &AccountService) -> Result<AccountView, String> {
-    Ok(service.account_status())
 }
 
 /// Cancels one pending account-runtime-owned login transaction.
@@ -405,6 +398,9 @@ enum AccountResponse {
         seq: u64,
         epoch: u64,
     },
+    // Only the scripted runtime can fail to read a status. The local service
+    // returns its current view even when a remote request failed.
+    #[cfg(test)]
     StatusFailed {
         seq: u64,
         epoch: u64,
@@ -498,7 +494,7 @@ struct AccountShared {
     requests: SyncSender<AccountRequest>,
     /// Wakes the poller early so it re-plans its next tick.
     poller: SyncSender<PollerEvent>,
-    change_wakes: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
+    change_wakes: Mutex<Vec<Weak<AccountChangeCallback>>>,
 }
 
 /// What the account poller thread receives: a worker reply, or a request to
@@ -1071,22 +1067,7 @@ fn account_view_authenticated(view: &AccountView) -> bool {
 
 fn apply_account_response(shared: &AccountShared, response: AccountResponse) {
     match response {
-        AccountResponse::Authorized(authorization) => {
-            // The engine holds the Authorizing view; the browser is open.
-            // The URL is retained so a lost browser window can be reopened
-            // without starting a second engine transaction. The transaction
-            // opens at once and the next poll fetches immediately, so the
-            // outcome reaches the UI instead of waiting on an idle interval.
-            if let Ok(mut url) = shared.authorization_url.lock() {
-                *url = Some(authorization.authorization_url);
-            }
-            shared.login_open.store(true, Ordering::Release);
-            shared.pending.store(false, Ordering::Release);
-            clear_transient_account_error(shared);
-            clear_login_action_error(shared);
-            rewind_status_poll(shared);
-            publish_change(shared);
-        }
+        AccountResponse::Authorized(authorization) => begin_browser_login(shared, authorization),
         AccountResponse::BrowserReopened => {
             shared.pending.store(false, Ordering::Release);
             clear_transient_account_error(shared);
@@ -1099,39 +1080,14 @@ fn apply_account_response(shared: &AccountShared, response: AccountResponse) {
             publish_change(shared);
         }
         AccountResponse::Status { view, seq, epoch } => {
-            if seq != shared.status_seq.load(Ordering::Acquire) {
+            if !finish_status_fetch(shared, seq) || epoch != shared.epoch.load(Ordering::Acquire) {
                 return;
             }
-            shared.status_in_flight.store(false, Ordering::Release);
-            if epoch != shared.epoch.load(Ordering::Acquire) {
-                // Cancelled, retried, or signed out since the fetch: the
-                // stale result drops without touching current state.
-                return;
-            }
-            shared
-                .initial_status_resolved
-                .store(true, Ordering::Release);
-            if !is_authorizing(&view) {
-                shared.login_open.store(false, Ordering::Release);
-                if let Ok(mut url) = shared.authorization_url.lock() {
-                    url.take();
-                }
-            }
-            let authenticated = account_view_authenticated(&view);
-            store_view(shared, view);
-            if authenticated {
-                clear_account_error(shared);
-            } else {
-                clear_transient_account_error(shared);
-            }
-            publish_change(shared);
+            apply_current_status(shared, view);
         }
+        #[cfg(test)]
         AccountResponse::StatusFailed { seq, epoch, error } => {
-            if seq != shared.status_seq.load(Ordering::Acquire) {
-                return;
-            }
-            shared.status_in_flight.store(false, Ordering::Release);
-            if epoch != shared.epoch.load(Ordering::Acquire) {
+            if !finish_status_fetch(shared, seq) || epoch != shared.epoch.load(Ordering::Acquire) {
                 return;
             }
             // The transaction stays open: polling continues as the automatic
@@ -1173,6 +1129,52 @@ fn apply_account_response(shared: &AccountShared, response: AccountResponse) {
             publish_change(shared);
         }
     }
+}
+
+fn finish_status_fetch(shared: &AccountShared, seq: u64) -> bool {
+    if seq != shared.status_seq.load(Ordering::Acquire) {
+        return false;
+    }
+    // Only this fetch may release its slot. Cancellation can still retire its view.
+    shared.status_in_flight.store(false, Ordering::Release);
+    true
+}
+
+fn apply_current_status(shared: &AccountShared, view: AccountView) {
+    shared
+        .initial_status_resolved
+        .store(true, Ordering::Release);
+    if !is_authorizing(&view) {
+        shared.login_open.store(false, Ordering::Release);
+        if let Ok(mut url) = shared.authorization_url.lock() {
+            url.take();
+        }
+    }
+    let authenticated = account_view_authenticated(&view);
+    store_view(shared, view);
+    if authenticated {
+        clear_account_error(shared);
+    } else {
+        clear_transient_account_error(shared);
+    }
+    publish_change(shared);
+}
+
+fn begin_browser_login(shared: &AccountShared, authorization: LoginAuthorization) {
+    // The engine holds the Authorizing view; the browser is open.
+    // The URL is retained so a lost browser window can be reopened
+    // without starting a second engine transaction. The transaction
+    // opens at once and the next poll fetches immediately, so the
+    // outcome reaches the UI instead of waiting on an idle interval.
+    if let Ok(mut url) = shared.authorization_url.lock() {
+        *url = Some(authorization.authorization_url);
+    }
+    shared.login_open.store(true, Ordering::Release);
+    shared.pending.store(false, Ordering::Release);
+    clear_transient_account_error(shared);
+    clear_login_action_error(shared);
+    rewind_status_poll(shared);
+    publish_change(shared);
 }
 
 fn apply_retired_account_view(shared: &AccountShared, view: AccountView) {
@@ -1312,9 +1314,10 @@ fn handle_account_request(service: &AccountService, request: AccountRequest) -> 
             Ok(view) => AccountResponse::Cancelled(view),
             Err(error) => AccountResponse::Failed(error),
         },
-        AccountRequest::RefreshStatus { seq, epoch } => match fetch_account_status(service) {
-            Ok(view) => AccountResponse::Status { view, seq, epoch },
-            Err(error) => AccountResponse::StatusFailed { seq, epoch, error },
+        AccountRequest::RefreshStatus { seq, epoch } => AccountResponse::Status {
+            view: service.account_status(),
+            seq,
+            epoch,
         },
         AccountRequest::RefreshProfile { epoch } => AccountResponse::ProfileRefreshQueued {
             view: service.request_profile_refresh(),

@@ -223,9 +223,7 @@ mod tests {
         })
         .expect("candidate trading owner starts on the copy");
         assert!(service.status().expect("owner status").schema_version > 0);
-        service
-            .shutdown_after_owner_exit_for_test()
-            .expect("candidate trading owner stops");
+        service.shutdown_for_test("candidate trading owner stops");
         drop(service);
         assert_eq!(user_version(copy.database_path()), SCHEMA_VERSION);
     }

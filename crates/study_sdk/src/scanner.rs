@@ -5,7 +5,9 @@
 //! budgets, returning ranked [`WasmScanMatch`] hits without opening provider sessions.
 
 use crate::sandbox::{StudySandboxColumnarBars, StudySandboxLimits};
-use crate::wasm_runtime::{CompiledWasmStudy, WasmStudyMeta};
+use crate::wasm_runtime::{
+    CompiledWasmStudy, WasmMultiExecutionResult, WasmParameters, WasmStudyMeta, WasmWave,
+};
 
 /// Maximum symbols evaluated in one bounded WASM study scan pass.
 pub const MAXIMUM_WASM_SCAN_SYMBOLS: usize = 256;
@@ -60,8 +62,7 @@ pub struct WasmScanSummary {
 pub fn evaluate_wasm_scan(
     compiled: &CompiledWasmStudy,
     output_count: usize,
-    params: &[f64],
-    str_params: &[(usize, String)],
+    params: WasmParameters<'_>,
     predicate: WasmScanPredicate,
     symbols: &[WasmScanSymbolInput<'_>],
     per_symbol_limits: Option<StudySandboxLimits>,
@@ -77,22 +78,18 @@ pub fn evaluate_wasm_scan(
         let meta = WasmStudyMeta {
             price_scale: entry.bars.price_scale,
             quantity_scale: entry.bars.quantity_scale,
-            is_realtime: false,
+            source: crate::wasm_runtime::WaveSource::Historical,
             is_confirmed_bar: true,
             is_new_bar: false,
             symbol: entry.symbol.to_string(),
             timeframe_seconds: 60,
             ..WasmStudyMeta::default()
         };
-        let Ok(result) = compiled.execute_columnar_with_typed_params(
-            entry.bars,
-            output_count,
+        let wave = WasmWave {
             params,
-            str_params,
-            None,
-            &meta,
-            limits,
-        ) else {
+            ..WasmWave::new(entry.bars, output_count, &meta)
+        };
+        let Ok(result) = compiled.execute_columnar_complete(wave, limits) else {
             summary.failed_symbols += 1;
             continue;
         };
@@ -100,54 +97,7 @@ pub fn evaluate_wasm_scan(
             .total_fuel_consumed
             .saturating_add(result.fuel_consumed);
 
-        let (matched, value) = match predicate {
-            WasmScanPredicate::GreaterThan {
-                output_index,
-                threshold,
-            } => {
-                let curr = latest_value(&result.outputs, output_index);
-                (
-                    curr.is_some_and(|v| v > threshold),
-                    curr.unwrap_or(f64::NAN),
-                )
-            }
-            WasmScanPredicate::LessThan {
-                output_index,
-                threshold,
-            } => {
-                let curr = latest_value(&result.outputs, output_index);
-                (
-                    curr.is_some_and(|v| v < threshold),
-                    curr.unwrap_or(f64::NAN),
-                )
-            }
-            WasmScanPredicate::CrossesAbove {
-                output_index,
-                threshold,
-            } => {
-                let (prev, curr) = last_two_values(&result.outputs, output_index);
-                let ok =
-                    prev.is_some_and(|p| p <= threshold) && curr.is_some_and(|c| c > threshold);
-                (ok, curr.unwrap_or(f64::NAN))
-            }
-            WasmScanPredicate::CrossesBelow {
-                output_index,
-                threshold,
-            } => {
-                let (prev, curr) = last_two_values(&result.outputs, output_index);
-                let ok =
-                    prev.is_some_and(|p| p >= threshold) && curr.is_some_and(|c| c < threshold);
-                (ok, curr.unwrap_or(f64::NAN))
-            }
-            WasmScanPredicate::NonZero { output_index } => {
-                let curr = latest_value(&result.outputs, output_index);
-                (curr.is_some_and(|v| v != 0.0), curr.unwrap_or(f64::NAN))
-            }
-            WasmScanPredicate::AlertTriggered => {
-                let curr = latest_value(&result.outputs, 0).unwrap_or(0.0);
-                (!result.alerts.is_empty(), curr)
-            }
-        };
+        let (matched, value) = evaluate_predicate(predicate, &result);
 
         if matched {
             summary.matches.push(WasmScanMatch {
@@ -165,6 +115,58 @@ pub fn evaluate_wasm_scan(
             .then_with(|| a.symbol.cmp(&b.symbol))
     });
     summary
+}
+
+fn evaluate_predicate(
+    predicate: WasmScanPredicate,
+    result: &WasmMultiExecutionResult,
+) -> (bool, f64) {
+    match predicate {
+        WasmScanPredicate::GreaterThan {
+            output_index,
+            threshold,
+        } => {
+            let curr = latest_value(&result.outputs, output_index);
+            (
+                curr.is_some_and(|v| v > threshold),
+                curr.unwrap_or(f64::NAN),
+            )
+        }
+        WasmScanPredicate::LessThan {
+            output_index,
+            threshold,
+        } => {
+            let curr = latest_value(&result.outputs, output_index);
+            (
+                curr.is_some_and(|v| v < threshold),
+                curr.unwrap_or(f64::NAN),
+            )
+        }
+        WasmScanPredicate::CrossesAbove {
+            output_index,
+            threshold,
+        } => {
+            let (prev, curr) = last_two_values(&result.outputs, output_index);
+            let ok = prev.is_some_and(|p| p <= threshold) && curr.is_some_and(|c| c > threshold);
+            (ok, curr.unwrap_or(f64::NAN))
+        }
+        WasmScanPredicate::CrossesBelow {
+            output_index,
+            threshold,
+        } => {
+            let (prev, curr) = last_two_values(&result.outputs, output_index);
+            let ok = prev.is_some_and(|p| p >= threshold) && curr.is_some_and(|c| c < threshold);
+            (ok, curr.unwrap_or(f64::NAN))
+        }
+        WasmScanPredicate::NonZero { output_index } => {
+            let curr = latest_value(&result.outputs, output_index);
+            (curr.is_some_and(|v| v != 0.0), curr.unwrap_or(f64::NAN))
+        }
+        WasmScanPredicate::AlertTriggered => {
+            let curr = latest_value(&result.outputs, 0).unwrap_or(0.0);
+            (!result.alerts.is_empty(), curr)
+        }
+    }
 }
 
 fn latest_value(outputs: &[Vec<Option<f64>>], output_index: usize) -> Option<f64> {
@@ -240,11 +242,16 @@ mod tests {
                 bars: &flat.bars,
             },
         ];
-        let up_last =
-            crate::fixed_point_to_f64(*up.bars.close.last().unwrap(), up.bars.price_scale).unwrap();
-        let flat_last =
-            crate::fixed_point_to_f64(*flat.bars.close.last().unwrap(), flat.bars.price_scale)
-                .unwrap();
+        let up_last = crate::fixed_point_to_f64(
+            *up.bars.close.last().expect("nonempty test sequence"),
+            up.bars.price_scale,
+        )
+        .expect("crate::fixed_point_to_f64 should be present");
+        let flat_last = crate::fixed_point_to_f64(
+            *flat.bars.close.last().expect("nonempty test sequence"),
+            flat.bars.price_scale,
+        )
+        .expect("crate::fixed_point_to_f64 should be present");
         let threshold = f64::midpoint(up_last, flat_last);
         let expected_winner = if up_last > flat_last {
             "UP_SYM"
@@ -254,8 +261,7 @@ mod tests {
         let summary = evaluate_wasm_scan(
             &compiled,
             1,
-            &[],
-            &[],
+            WasmParameters::default(),
             WasmScanPredicate::GreaterThan {
                 output_index: 0,
                 threshold,

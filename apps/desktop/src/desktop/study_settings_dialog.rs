@@ -120,15 +120,29 @@ fn constraint_hint(control: &StudySettingControl) -> Option<String> {
     }
 }
 
-fn boolean_control(
-    app: &Entity<WorkspaceSurface>,
+#[derive(Clone, Copy)]
+struct SettingRow<'a> {
+    app: &'a Entity<WorkspaceSurface>,
+    dialog: &'a StudySettingsDialogState,
     control_id: usize,
-    spec: &StudySettingSpec,
-    label: SharedString,
-    selected: bool,
+    spec: &'a StudySettingSpec,
     enabled: bool,
-    theme: &AerisTheme,
-) -> AnyElement {
+    theme: &'a AerisTheme,
+}
+
+fn boolean_control(row: SettingRow<'_>, label: SharedString) -> AnyElement {
+    let SettingRow {
+        app,
+        dialog,
+        control_id,
+        spec,
+        enabled,
+        theme,
+    } = row;
+    let selected = matches!(
+        dialog.draft_values.get(&spec.identifier),
+        Some(StudySettingValue::Boolean(true))
+    );
     let identifier = spec.identifier.clone();
     let update = app.clone();
     Switch::new(
@@ -147,14 +161,17 @@ fn boolean_control(
 }
 
 fn choice_control(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &StudySettingsDialogState,
-    control_id: usize,
-    spec: &StudySettingSpec,
+    row: SettingRow<'_>,
     options: &[aeris_market_runtime::study::StudySettingChoiceOption],
-    enabled: bool,
-    theme: &AerisTheme,
 ) -> AnyElement {
+    let SettingRow {
+        app,
+        dialog,
+        control_id,
+        spec,
+        enabled,
+        theme,
+    } = row;
     let current = match dialog.draft_values.get(&spec.identifier) {
         Some(StudySettingValue::Choice(value)) => Some(value.as_str()),
         _ => None,
@@ -217,15 +234,15 @@ fn text_control(
     )
 }
 
-fn timeframe_control(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &StudySettingsDialogState,
-    control_id: usize,
-    spec: &StudySettingSpec,
-    allow_current_chart: bool,
-    enabled: bool,
-    theme: &AerisTheme,
-) -> AnyElement {
+fn timeframe_control(row: SettingRow<'_>, allow_current_chart: bool) -> AnyElement {
+    let SettingRow {
+        app,
+        dialog,
+        control_id,
+        spec,
+        enabled,
+        theme,
+    } = row;
     let current = match dialog.draft_values.get(&spec.identifier) {
         Some(StudySettingValue::Timeframe(tf)) => tf.to_label(),
         _ => String::new(),
@@ -387,30 +404,25 @@ fn session_control(
     )
 }
 
-fn color_setting_control(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &StudySettingsDialogState,
-    control_id: usize,
-    spec: &StudySettingSpec,
-    label: &SharedString,
-    enabled: bool,
-    theme: &AerisTheme,
-) -> AnyElement {
-    let value = match dialog
+fn color_setting_control(row: SettingRow<'_>, label: &SharedString) -> AnyElement {
+    let enabled = row.enabled;
+    let value = match row
+        .dialog
         .draft_values
-        .get(&spec.identifier)
-        .unwrap_or(&spec.default)
+        .get(&row.spec.identifier)
+        .unwrap_or(&row.spec.default)
     {
         StudySettingValue::Color(color) => color.to_hex(),
         _ => String::new(),
     };
-    let target = StudyColorPickerTarget::Setting(spec.identifier.clone());
-    let open_picker = dialog
+    let target = StudyColorPickerTarget::Setting(row.spec.identifier.clone());
+    let open_picker = row
+        .dialog
         .color_picker
         .as_ref()
         .filter(|picker| picker.target == target);
     let open = open_picker.is_some();
-    let toggle = app.clone();
+    let toggle = row.app.clone();
     let toggle_target = target.clone();
     let mut control = div()
         .relative()
@@ -418,11 +430,11 @@ fn color_setting_control(
         .opacity(if enabled { 1.0 } else { 0.55 })
         .child(
             color_swatch_button(
-                ("study_setting_color", control_id),
+                ("study_setting_color", row.control_id),
                 label.clone(),
                 &value,
                 open,
-                theme,
+                row.theme,
             )
             .on_press(move |_, window, cx| {
                 if !enabled {
@@ -435,15 +447,15 @@ fn color_setting_control(
             }),
         );
     if let Some(picker) = open_picker {
-        let select = app.clone();
+        let select = row.app.clone();
         let select_target = target;
-        let dismiss = app.clone();
+        let dismiss = row.app.clone();
         control = control.child(gpui::deferred(
             ColorPicker::new(
-                ("study_setting_color_popover", control_id),
+                ("study_setting_color_popover", row.control_id),
                 value,
                 &picker.input,
-                theme,
+                row.theme,
             )
             .error(picker.error.as_deref())
             .on_select(move |value, _, cx| {
@@ -460,45 +472,22 @@ fn color_setting_control(
     control.into_any_element()
 }
 
-fn setting_control(
-    app: &Entity<WorkspaceSurface>,
-    dialog: &StudySettingsDialogState,
-    control_id: usize,
-    spec: &StudySettingSpec,
-    label: &SharedString,
-    enabled: bool,
-    theme: &AerisTheme,
-) -> AnyElement {
+fn setting_control(row: SettingRow<'_>, label: &SharedString) -> AnyElement {
+    let SettingRow {
+        app,
+        dialog,
+        control_id,
+        spec,
+        enabled,
+        theme,
+    } = row;
     match &spec.presentation.control {
-        StudySettingControl::Boolean => boolean_control(
-            app,
-            control_id,
-            spec,
-            label.clone(),
-            matches!(
-                dialog.draft_values.get(&spec.identifier),
-                Some(StudySettingValue::Boolean(true))
-            ),
-            enabled,
-            theme,
-        ),
-        StudySettingControl::Choice { options } => {
-            choice_control(app, dialog, control_id, spec, options, enabled, theme)
-        }
-        StudySettingControl::Color => {
-            color_setting_control(app, dialog, control_id, spec, label, enabled, theme)
-        }
+        StudySettingControl::Boolean => boolean_control(row, label.clone()),
+        StudySettingControl::Choice { options } => choice_control(row, options),
+        StudySettingControl::Color => color_setting_control(row, label),
         StudySettingControl::Timeframe {
             allow_current_chart,
-        } => timeframe_control(
-            app,
-            dialog,
-            control_id,
-            spec,
-            *allow_current_chart,
-            enabled,
-            theme,
-        ),
+        } => timeframe_control(row, *allow_current_chart),
         StudySettingControl::Source { .. } => {
             source_control(app, dialog, control_id, spec, enabled, theme)
         }
@@ -644,7 +633,15 @@ fn setting_row(
     let details = description
         .into_iter()
         .chain(constraint_hint(&spec.presentation.control).map(SharedString::from));
-    let control = setting_control(app, dialog, control_id, spec, &label, enabled, theme);
+    let row = SettingRow {
+        app,
+        dialog,
+        control_id,
+        spec,
+        enabled,
+        theme,
+    };
+    let control = setting_control(row, &label);
     Some(described_setting_row(label, details, control, theme))
 }
 

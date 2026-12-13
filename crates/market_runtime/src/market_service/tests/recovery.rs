@@ -207,11 +207,7 @@ fn cme_day_bar_rolls_at_chicago_session_boundary_on_both_sides_of_dst() {
     }
 }
 
-#[test]
-fn installed_non_cme_instruments_resolve_contract_continuous_and_unknown_calendars() {
-    use aeris_instruments::{CalendarSourceKind, SessionPhase};
-
-    let mut boundary = Boundary::new();
+fn contract_hours_instrument() -> InstallProviderInstrument {
     let mut contract = instrument();
     contract.instrument_id = "instrument:rithmic:FX:EURUSD".into();
     contract.provider_symbol = "EURUSD".into();
@@ -225,6 +221,15 @@ fn installed_non_cme_instruments_resolve_contract_continuous_and_unknown_calenda
         }],
         ..Default::default()
     }));
+    contract
+}
+
+#[test]
+fn installed_non_cme_instruments_resolve_contract_continuous_and_unknown_calendars() {
+    use aeris_instruments::{CalendarSourceKind, SessionPhase};
+
+    let mut boundary = Boundary::new();
+    let contract = contract_hours_instrument();
     boundary.install(contract.clone());
     let at = utc_minute("2026-10-19T00:30:00Z") * 60_000;
     assert_eq!(
@@ -249,7 +254,7 @@ fn installed_non_cme_instruments_resolve_contract_continuous_and_unknown_calenda
         SessionPhase::Closed
     );
 
-    let mut continuous = contract.clone();
+    let mut continuous = contract;
     continuous.instrument_id = "instrument:rithmic:crypto:BTC".into();
     continuous.provider_symbol = "BTC".into();
     continuous.venue_id = "Hyperliquid".into();
@@ -270,7 +275,7 @@ fn installed_non_cme_instruments_resolve_contract_continuous_and_unknown_calenda
         SessionPhase::AlwaysOpen
     );
 
-    let mut unknown = continuous.clone();
+    let mut unknown = continuous;
     unknown.instrument_id = "instrument:rithmic:unmapped:SYMBOL".into();
     unknown.provider_symbol = "SYMBOL".into();
     unknown.venue_id = "unmapped".into();
@@ -342,7 +347,7 @@ fn scripted_hyperliquid_coordinator(
     let mut coordinator = Coordinator::with_clock(
         crate::market_service::configured_engine().expect("configured engine"),
         providers,
-        clock.clone(),
+        Arc::<crate::market_service::clock::ScriptedClock>::clone(clock),
     );
     coordinator.provider_registry.register(
         "hyperliquid",
@@ -356,33 +361,16 @@ fn scripted_hyperliquid_coordinator(
     (coordinator, events)
 }
 
-#[test]
-fn hyperliquid_coordinator_retries_at_bounded_jittered_deadlines() {
-    use crate::hyperliquid_realtime::HyperliquidRealtimeEvent;
-    use crate::market_service::reconnect::{Backoff, ReconnectPolicy, RetryClass, RetryDecision};
-    let clock = Arc::new(crate::market_service::clock::ScriptedClock::new(
-        utc_minute("2026-08-17T14:00:00Z") * 60_000_000_000,
-    ));
-    let transcript = Arc::new(Mutex::new(DemandTranscript::default()));
-    let (mut coordinator, events) = scripted_hyperliquid_coordinator(&clock, &transcript);
-    let (commands, command_receiver) = mpsc::sync_channel(8);
-    let turn = |coordinator: &mut Coordinator<'static>| {
-        assert!(coordinator_turn(
-            coordinator,
-            &command_receiver,
-            &[(
-                crate::market_service::HYPERLIQUID_DESCRIPTOR.id,
-                crate::market_service::HYPERLIQUID_DESCRIPTOR.demand_flush,
-            )],
-            &std::sync::atomic::AtomicBool::new(false),
-            Some(Duration::ZERO),
-        ));
-    };
+fn start_retry_demand(
+    coordinator: &mut Coordinator<'static>,
+    commands: &mpsc::SyncSender<Command>,
+    turn: impl Fn(&mut Coordinator<'static>),
+) {
     let (reply, received) = mpsc::sync_channel(1);
     commands
         .send(Command::Attach(client(1), reply))
         .expect("attach command");
-    turn(&mut coordinator);
+    turn(coordinator);
     received.recv().expect("attach reply").expect("attached");
     let (reply, received) = mpsc::sync_channel(1);
     commands
@@ -395,7 +383,7 @@ fn hyperliquid_coordinator_retries_at_bounded_jittered_deadlines() {
             reply,
         ))
         .expect("register command");
-    turn(&mut coordinator);
+    turn(coordinator);
     received
         .recv()
         .expect("register reply")
@@ -412,7 +400,7 @@ fn hyperliquid_coordinator_retries_at_bounded_jittered_deadlines() {
     commands
         .send(Command::InstallProviderInstrument(installed, reply))
         .expect("install");
-    turn(&mut coordinator);
+    turn(coordinator);
     received.recv().expect("install reply").expect("installed");
     let (reply, received) = mpsc::sync_channel(1);
     commands
@@ -425,9 +413,35 @@ fn hyperliquid_coordinator_retries_at_bounded_jittered_deadlines() {
             reply,
         ))
         .expect("demand");
-    turn(&mut coordinator);
+    turn(coordinator);
     received.recv().expect("demand reply").expect("demanded");
-    turn(&mut coordinator);
+    turn(coordinator);
+}
+fn retry_turn(coordinator: &mut Coordinator<'static>, command_receiver: &mpsc::Receiver<Command>) {
+    assert!(coordinator_turn(
+        coordinator,
+        command_receiver,
+        &[(
+            crate::market_service::HYPERLIQUID_DESCRIPTOR.id,
+            crate::market_service::HYPERLIQUID_DESCRIPTOR.demand_flush,
+        )],
+        &std::sync::atomic::AtomicBool::new(false),
+        Some(Duration::ZERO),
+    ));
+}
+
+#[test]
+fn hyperliquid_coordinator_retries_at_bounded_jittered_deadlines() {
+    use crate::hyperliquid_realtime::HyperliquidRealtimeEvent;
+    use crate::market_service::reconnect::{Backoff, ReconnectPolicy, RetryClass, RetryDecision};
+    let clock = Arc::new(crate::market_service::clock::ScriptedClock::new(
+        utc_minute("2026-08-17T14:00:00Z") * 60_000_000_000,
+    ));
+    let transcript = Arc::new(Mutex::new(DemandTranscript::default()));
+    let (mut coordinator, events) = scripted_hyperliquid_coordinator(&clock, &transcript);
+    let (commands, command_receiver) = mpsc::sync_channel(8);
+    let turn = |coordinator: &mut Coordinator<'static>| retry_turn(coordinator, &command_receiver);
+    start_retry_demand(&mut coordinator, &commands, turn);
     let mut expected = Backoff::new(ReconnectPolicy::hyperliquid(), clock.as_ref(), 0x5052_4f56);
     for attempt in 0..6 {
         let epoch = coordinator
@@ -485,21 +499,8 @@ fn hyperliquid_coordinator_retries_at_bounded_jittered_deadlines() {
     }
 }
 
-#[test]
-fn rithmic_transport_recovery_does_not_stack_coordinator_retry() {
+fn disconnect_transport(boundary: &mut Boundary, epoch: Epoch<ProviderTag>) {
     use crate::market_service::provider_event::{ProviderEvent, ProviderFault, ProviderFaultKind};
-    let mut boundary = Boundary::new();
-    let transcript = Arc::new(Mutex::new(DemandTranscript::default()));
-    boundary.register_replay_session(Box::new(RecordingSession {
-        transcript: Arc::clone(&transcript),
-        adapter_retries_transport: true,
-    }));
-    boundary.demand(boundary.series(), 1);
-    let epoch = boundary
-        .coordinator
-        .provider_registry
-        .epoch("rithmic")
-        .expect("epoch");
     let wire =
         crate::rithmic_realtime::into_wire_provider_event(RithmicRealtimeEvent::Disconnected(
             1,
@@ -518,6 +519,24 @@ fn rithmic_transport_recovery_does_not_stack_coordinator_retry() {
             kind: wire.kind,
         });
     boundary.tick();
+}
+
+#[test]
+fn rithmic_transport_recovery_does_not_stack_coordinator_retry() {
+    use crate::market_service::provider_event::ProviderEvent;
+    let mut boundary = Boundary::new();
+    let transcript = Arc::new(Mutex::new(DemandTranscript::default()));
+    boundary.register_replay_session(Box::new(RecordingSession {
+        transcript: Arc::clone(&transcript),
+        adapter_retries_transport: true,
+    }));
+    boundary.demand(boundary.series(), 1);
+    let epoch = boundary
+        .coordinator
+        .provider_registry
+        .epoch("rithmic")
+        .expect("epoch");
+    disconnect_transport(&mut boundary, epoch);
     assert!(
         boundary
             .coordinator

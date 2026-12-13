@@ -529,17 +529,7 @@ impl TerminalApp {
             .clone()
             .filter(|tab| !tab.panes.is_empty())
             .ok_or_else(|| tr!(panels::LAYOUT_NO_CHARTS, name = name))?;
-        let charts = snapshot
-            .panes
-            .iter()
-            .map(|pane| {
-                let interval = aeris_market_runtime::persisted_interval(&pane.interval)
-                    .unwrap_or(ChartInterval::Minute1);
-                pane.instrument
-                    .clone()
-                    .map(|instrument| (instrument, interval))
-            })
-            .collect::<Option<Vec<_>>>()
+        let charts = Self::layout_markets(&snapshot)
             .ok_or_else(|| tr!(panels::LAYOUT_CHART_NO_MARKET, name = name))?;
         let mut market_panes =
             Vec::<engine_market_worker::WorkspaceMarketPane>::with_capacity(charts.len());
@@ -556,12 +546,7 @@ impl TerminalApp {
                 }
             }
         }
-        let workspace_id = market_panes[0].workspace_id;
-        let pane_ids = market_panes
-            .iter()
-            .map(|pane| (pane.pane_id, pane.consumer_id))
-            .collect::<Vec<_>>();
-        let Some(mut tab) = opened_layout_tab(&snapshot, &pane_ids, workspace_id, 1) else {
+        let Some(mut tab) = Self::arrange_layout(&snapshot, &market_panes) else {
             self.retire_market_panes(market_panes, cx);
             return Err(tr!(panels::LAYOUT_ARRANGEMENT_INVALID, name = name));
         };
@@ -578,26 +563,12 @@ impl TerminalApp {
         self.retire_market_panes(market_panes, cx);
         let mut workspace =
             workspace.ok_or_else(|| tr!(panels::LAYOUT_OPEN_FAILED, name = name))?;
-        workspace.autosaved_snapshot = Some(normalized_layout_tab(&tab));
-        workspace.focus = workspace.focus.clone().tab_index(0).tab_stop(true);
-        Self::wire_restored_surfaces(std::slice::from_ref(&workspace), 0, self.frames.dirty(), cx);
-        for pane in &workspace.panes {
-            pane.surface.update(cx, |surface, surface_cx| {
-                surface.apply_theme(&self.theme, surface_cx);
-            });
-        }
+        self.attach_layout_surfaces(&mut workspace, &tab, cx);
         self.saved
             .layout_drawings_mut()
             .entry(layout_id)
             .or_insert_with(|| LayoutDrawings::from_saved(&saved_drawings));
-        self.remember_active_tab_page();
-        self.show_terminal_view(cx);
-        self.set_workspace_resource_class(
-            self.tabs.active_index(),
-            ConsumerResourceClass::Background,
-            cx,
-        );
-        self.tabs.push_active(workspace);
+        self.activate_new_workspace(workspace, cx);
         let now_unix_ms = self.now_unix_ms();
         self.saved
             .layouts_mut()
@@ -606,6 +577,47 @@ impl TerminalApp {
         self.record_layout_change(cx);
         cx.notify();
         Ok(())
+    }
+    fn arrange_layout(
+        snapshot: &WorkspaceTabState,
+        market_panes: &[engine_market_worker::WorkspaceMarketPane],
+    ) -> Option<WorkspaceTabState> {
+        let workspace_id = market_panes.first()?.workspace_id;
+        let pane_ids = market_panes
+            .iter()
+            .map(|pane| (pane.pane_id, pane.consumer_id))
+            .collect::<Vec<_>>();
+        opened_layout_tab(snapshot, &pane_ids, workspace_id, 1)
+    }
+    fn layout_markets(
+        snapshot: &WorkspaceTabState,
+    ) -> Option<Vec<(InstallProviderInstrument, ChartInterval)>> {
+        snapshot
+            .panes
+            .iter()
+            .map(|pane| {
+                let interval = aeris_market_runtime::persisted_interval(&pane.interval)
+                    .unwrap_or(ChartInterval::Minute1);
+                pane.instrument
+                    .clone()
+                    .map(|instrument| (instrument, interval))
+            })
+            .collect()
+    }
+    fn attach_layout_surfaces(
+        &self,
+        workspace: &mut WorkspaceTab,
+        tab: &WorkspaceTabState,
+        cx: &mut Context<Self>,
+    ) {
+        workspace.autosaved_snapshot = Some(normalized_layout_tab(tab));
+        workspace.focus = workspace.focus.clone().tab_index(0).tab_stop(true);
+        Self::wire_restored_surfaces(std::slice::from_ref(workspace), 0, self.frames.dirty(), cx);
+        for pane in &workspace.panes {
+            pane.surface.update(cx, |surface, surface_cx| {
+                surface.apply_theme(&self.theme, surface_cx);
+            });
+        }
     }
 }
 

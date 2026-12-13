@@ -367,33 +367,7 @@ impl RenderOnce for Tab {
         let border_width = platform_border_width(&self.theme);
         let mut tab = match self.surface {
             TabSurface::Segmented => {
-                let state = segmented_tab_colors(&self.theme, selected);
-                let height = if self.compact {
-                    COMPACT_TAB_LIST_HEIGHT
-                } else {
-                    TAB_LIST_HEIGHT
-                };
-                // The underline covers the list's baseline, as the Theme System's inset
-                // baseline shadow sits under the tab's own bottom border.
-                tab.flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .h(height)
-                    .mb(-border_width)
-                    .border_b(TAB_UNDERLINE_WIDTH)
-                    .text_xs()
-                    .whitespace_nowrap()
-                    .border_color(
-                        state
-                            .border
-                            .map_or_else(gpui::transparent_black, gpui_color),
-                    )
-                    .when_some(state.fill, |tab, fill| tab.bg(gpui_color(fill)))
-                    .text_color(gpui_color(state.text))
-                    .hover(move |tab| tab.text_color(gpui_color(state.hover_text)))
-                    .active(move |tab| tab.text_color(gpui_color(state.active_text)))
-                    .focus_visible(move |tab| tab.border_color(gpui_color(colors.ring_primary)))
+                render_underlined_tab(tab, &self.theme, selected, self.compact, border_width)
             }
             TabSurface::Track => render_track_tab(tab, &self.theme, selected, border_width),
             TabSurface::Segment => render_segment_tab(tab, &self.theme, selected),
@@ -449,6 +423,43 @@ impl RenderOnce for Tab {
             TabSurface::Chrome { .. } => tab.rounded(px(CHROME_TAB_INACTIVE_RADIUS)),
         }
     }
+}
+
+fn render_underlined_tab(
+    tab: BaseButton,
+    theme: &AerisTheme,
+    selected: bool,
+    compact: bool,
+    border_width: Pixels,
+) -> BaseButton {
+    let colors = theme.colors;
+    let state = segmented_tab_colors(theme, selected);
+    let height = if compact {
+        COMPACT_TAB_LIST_HEIGHT
+    } else {
+        TAB_LIST_HEIGHT
+    };
+    // The underline covers the list's baseline, as the Theme System's inset
+    // baseline shadow sits under the tab's own bottom border.
+    tab.flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(height)
+        .mb(-border_width)
+        .border_b(TAB_UNDERLINE_WIDTH)
+        .text_xs()
+        .whitespace_nowrap()
+        .border_color(
+            state
+                .border
+                .map_or_else(gpui::transparent_black, gpui_color),
+        )
+        .when_some(state.fill, |tab, fill| tab.bg(gpui_color(fill)))
+        .text_color(gpui_color(state.text))
+        .hover(move |tab| tab.text_color(gpui_color(state.hover_text)))
+        .active(move |tab| tab.text_color(gpui_color(state.active_text)))
+        .focus_visible(move |tab| tab.border_color(gpui_color(colors.ring_primary)))
 }
 
 fn render_segment_tab(tab: BaseButton, theme: &AerisTheme, selected: bool) -> BaseButton {
@@ -603,10 +614,18 @@ fn paint_attached_chrome_tab(
         gpui_color(resting_fill),
     ));
 
+    let outline = ChromeTabOutline {
+        left: xl,
+        right: xr,
+        top: yt,
+        bottom: yb,
+        top_radius: rt,
+        flare_radius: rb,
+    };
     let mut fill_path = PathBuilder::fill();
     fill_path.move_to(point(px(xl - rb), px(bottom)));
     fill_path.line_to(point(px(xl - rb), px(yb)));
-    trace_attached_chrome_tab_outline(&mut fill_path, xl, xr, yt, yb, rt, rb);
+    outline.trace(&mut fill_path);
     fill_path.line_to(point(px(xr + rb), px(bottom)));
     fill_path.close();
     if let Ok(path) = fill_path.build() {
@@ -616,51 +635,62 @@ fn paint_attached_chrome_tab(
     let mut stroke_path = PathBuilder::stroke(border_width);
     stroke_path.move_to(point(px(clear_left), px(yb)));
     stroke_path.line_to(point(px(xl - rb), px(yb)));
-    trace_attached_chrome_tab_outline(&mut stroke_path, xl, xr, yt, yb, rt, rb);
+    outline.trace(&mut stroke_path);
     stroke_path.line_to(point(px(clear_right), px(yb)));
     if let Ok(path) = stroke_path.build() {
         window.paint_path(path, gpui_color(border_color));
     }
 }
 
-fn trace_attached_chrome_tab_outline(
-    path: &mut PathBuilder,
-    xl: f32,
-    xr: f32,
-    yt: f32,
-    yb: f32,
-    rt: f32,
-    rb: f32,
-) {
-    let kb = rb * QUARTER_CIRCLE_KAPPA;
-    let kt = rt * QUARTER_CIRCLE_KAPPA;
-    // Left concave bottom flare: horizontal tangent at (xl - rb, yb) -> vertical at (xl, yb - rb).
-    path.cubic_bezier_to(
-        point(px(xl), px(yb - rb)),
-        point(px(xl - rb + kb), px(yb)),
-        point(px(xl), px(yb - rb + kb)),
-    );
-    path.line_to(point(px(xl), px(yt + rt)));
-    // Top-left convex corner.
-    path.cubic_bezier_to(
-        point(px(xl + rt), px(yt)),
-        point(px(xl), px(yt + rt - kt)),
-        point(px(xl + rt - kt), px(yt)),
-    );
-    path.line_to(point(px(xr - rt), px(yt)));
-    // Top-right convex corner.
-    path.cubic_bezier_to(
-        point(px(xr), px(yt + rt)),
-        point(px(xr - rt + kt), px(yt)),
-        point(px(xr), px(yt + rt - kt)),
-    );
-    path.line_to(point(px(xr), px(yb - rb)));
-    // Right concave bottom flare: vertical tangent at (xr, yb - rb) -> horizontal at (xr + rb, yb).
-    path.cubic_bezier_to(
-        point(px(xr + rb), px(yb)),
-        point(px(xr), px(yb - rb + kb)),
-        point(px(xr + rb - kb), px(yb)),
-    );
+struct ChromeTabOutline {
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    top_radius: f32,
+    flare_radius: f32,
+}
+
+impl ChromeTabOutline {
+    fn trace(&self, path: &mut PathBuilder) {
+        let Self {
+            left: xl,
+            right: xr,
+            top: yt,
+            bottom: yb,
+            top_radius: rt,
+            flare_radius: rb,
+        } = *self;
+        let kb = rb * QUARTER_CIRCLE_KAPPA;
+        let kt = rt * QUARTER_CIRCLE_KAPPA;
+        // Left concave bottom flare: horizontal tangent at (xl - rb, yb) -> vertical at (xl, yb - rb).
+        path.cubic_bezier_to(
+            point(px(xl), px(yb - rb)),
+            point(px(xl - rb + kb), px(yb)),
+            point(px(xl), px(yb - rb + kb)),
+        );
+        path.line_to(point(px(xl), px(yt + rt)));
+        // Top-left convex corner.
+        path.cubic_bezier_to(
+            point(px(xl + rt), px(yt)),
+            point(px(xl), px(yt + rt - kt)),
+            point(px(xl + rt - kt), px(yt)),
+        );
+        path.line_to(point(px(xr - rt), px(yt)));
+        // Top-right convex corner.
+        path.cubic_bezier_to(
+            point(px(xr), px(yt + rt)),
+            point(px(xr - rt + kt), px(yt)),
+            point(px(xr), px(yt + rt - kt)),
+        );
+        path.line_to(point(px(xr), px(yb - rb)));
+        // Right concave bottom flare: vertical tangent at (xr, yb - rb) -> horizontal at (xr + rb, yb).
+        path.cubic_bezier_to(
+            point(px(xr + rb), px(yb)),
+            point(px(xr), px(yb - rb + kb)),
+            point(px(xr + rb - kb), px(yb)),
+        );
+    }
 }
 
 fn render_track_tab(
@@ -807,7 +837,7 @@ mod tests {
                 _cx: &mut Context<Self>,
             ) -> impl IntoElement {
                 let theme = AerisTheme::dark();
-                let captured = self.bounds.clone();
+                let captured = Rc::clone(&self.bounds);
                 let border_width = super::platform_border_width(&theme);
                 let horizontal_bleed = px(super::CHROME_TAB_FLARE_RADIUS) + border_width;
                 div().w(px(400.0)).h(px(42.0)).flex().items_end().child(
@@ -833,11 +863,11 @@ mod tests {
         }
 
         let captured = Rc::new(RefCell::new(None));
-        let probe_bounds = captured.clone();
+        let probe_bounds = Rc::clone(&captured);
         let (_view, cx) = cx.add_window_view(move |_, _| Probe {
             bounds: probe_bounds,
         });
-        cx.refresh().unwrap();
+        cx.refresh().expect("refresh should succeed");
         let bounds = captured.borrow().expect("backdrop canvas must paint");
         assert!(
             (f32::from(bounds.size.width) - (180.0 + 2.0 * super::CHROME_TAB_FLARE_RADIUS)).abs()
@@ -878,8 +908,8 @@ mod tests {
                 _cx: &mut Context<Self>,
             ) -> impl IntoElement {
                 let theme = AerisTheme::dark();
-                let active_slot = self.active_content.clone();
-                let inactive_slot = self.inactive_content.clone();
+                let active_slot = Rc::clone(&self.active_content);
+                let inactive_slot = Rc::clone(&self.inactive_content);
                 let tab_probe =
                     |id: &'static str,
                      selected: bool,
@@ -916,15 +946,22 @@ mod tests {
 
         let active_content = Rc::new(RefCell::new(None));
         let inactive_content = Rc::new(RefCell::new(None));
-        let active_capture = active_content.clone();
-        let inactive_capture = inactive_content.clone();
+        let active_capture = Rc::clone(&active_content);
+        let inactive_capture = Rc::clone(&inactive_content);
         let (_view, cx) = cx.add_window_view(move |_, _| Probe {
             active_content: active_capture,
             inactive_content: inactive_capture,
         });
-        cx.refresh().unwrap();
+        cx.refresh().expect("refresh should succeed");
         let active = active_content.borrow().expect("active content bounds");
         let inactive = inactive_content.borrow().expect("inactive content bounds");
+        assert_content_alignment(active, inactive);
+    }
+
+    fn assert_content_alignment(
+        active: gpui::Bounds<gpui::Pixels>,
+        inactive: gpui::Bounds<gpui::Pixels>,
+    ) {
         assert!(
             (f32::from(active.origin.y) - f32::from(inactive.origin.y)).abs() < 0.01,
             "vertical shift between active ({:?}) and inactive ({:?})",

@@ -20,6 +20,17 @@ pub struct FixtureMarketWorker {
     model: MarketBarClientModel,
 }
 
+impl Default for FixtureMarketWorker {
+    fn default() -> Self {
+        Self {
+            source: EmbeddedReplaySource,
+            model: MarketBarClientModel::new(
+                NonZeroUsize::new(MODEL_ITEM_CAPACITY).unwrap_or(NonZeroUsize::MIN),
+            ),
+        }
+    }
+}
+
 impl FixtureMarketWorker {
     /// Builds a canonical covering publication for the selected fixture series.
     ///
@@ -47,19 +58,6 @@ impl FixtureMarketWorker {
         ))
     }
 
-    /// Creates a deterministic disconnected fixture worker.
-    ///
-    /// # Errors
-    /// Retained for the common worker-start contract; construction is infallible.
-    pub fn try_new() -> Result<Self, String> {
-        Ok(Self {
-            source: EmbeddedReplaySource,
-            model: MarketBarClientModel::new(
-                NonZeroUsize::new(MODEL_ITEM_CAPACITY).unwrap_or(NonZeroUsize::MIN),
-            ),
-        })
-    }
-
     /// Loads and publishes a bounded fixture snapshot.
     ///
     /// # Errors
@@ -81,8 +79,7 @@ impl FixtureMarketWorker {
         let snapshot = snapshot
             .try_with_publication_generation(generation)
             .map_err(|error| error.to_string())?;
-        let publication =
-            self.finish_publication(ReplayStreamUpdate::Snapshot(snapshot.clone()))?;
+        let publication = self.finish_publication(ReplayStreamUpdate::Snapshot(snapshot))?;
         let ReplayStreamUpdate::Snapshot(decoded_snapshot) = publication.update else {
             return Err("fixture snapshot published a delta".to_string());
         };
@@ -149,7 +146,7 @@ mod tests {
 
     #[test]
     fn fixture_market_publishes_disconnected_bounded_snapshots() {
-        let mut market = FixtureMarketWorker::try_new().expect("fixture constructs");
+        let mut market = FixtureMarketWorker::default();
         let first = market.publish_snapshot(2).expect("first snapshot");
         assert_eq!(first.generation.retained_items(), 2);
         assert_eq!(first.subscription_id, "desktop_fixture_market_bars");

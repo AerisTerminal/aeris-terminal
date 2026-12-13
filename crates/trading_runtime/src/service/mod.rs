@@ -22,15 +22,19 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::mpsc::SyncSender;
 
-pub(crate) enum Command {
-    Status(Reply<TradingServiceStatus>),
-    Subscribe(Reply<(u64, Arc<crate::core::publication::SubscriberSlot>)>),
-    Unsubscribe(u64),
-    WorkingSet(Reply<crate::core::publication::WorkingSet>),
+pub(crate) enum ConfigurationCommand {
     RegisterAccount(TradingAccount, Reply<()>),
     CreatePracticeAccount(CreatePracticeAccount, Reply<TradingAccount>),
     DeletePracticeAccount(TradingAccountId, Reply<TradingAccount>),
     RegisterInstrument(TradingInstrument, Reply<()>),
+    SetFeeSchedule(TradingAccountId, FeeSchedule, Reply<()>),
+    RegisterRiskProfile(RiskProfile, Reply<()>),
+    RegisterSessionPlan(SessionPlan, Reply<()>),
+    RegisterTradeCopier(TradeCopierConfig, Reply<()>),
+    RegisterStrategyTemplate(BracketStrategyTemplate, Reply<()>),
+}
+
+pub(crate) enum EntryCommand {
     Place(PlaceOrder, bool, Reply<Order>),
     #[cfg(test)]
     CallerPlace(PlaceOrder, Reply<Order>),
@@ -46,6 +50,9 @@ pub(crate) enum Command {
     #[cfg(test)]
     CallerProtective(PlaceProtection, Reply<Order>),
     EvaluateRisk(PlaceOrder, Reply<RiskEvaluation>),
+}
+
+pub(crate) enum OrderChangeCommand {
     Modify(ModifyOrder, Reply<Order>),
     #[cfg(test)]
     CallerModify(ModifyOrder, Reply<Order>),
@@ -59,11 +66,16 @@ pub(crate) enum Command {
     CancelChecked(RevisionedCancelOrder, Reply<Result<Order, Box<Order>>>),
     CancelAll(Option<TradingAccountId>, Reply<Vec<Order>>),
     MoveBracketLevel(MoveBracketLevel, Reply<()>),
-    SetFeeSchedule(TradingAccountId, FeeSchedule, Reply<()>),
-    RegisterRiskProfile(RiskProfile, Reply<()>),
-    RegisterSessionPlan(SessionPlan, Reply<()>),
-    RegisterTradeCopier(TradeCopierConfig, Reply<()>),
-    RegisterStrategyTemplate(BracketStrategyTemplate, Reply<()>),
+}
+
+pub(crate) enum Command {
+    Status(Reply<TradingServiceStatus>),
+    Subscribe(Reply<(u64, Arc<crate::core::publication::SubscriberSlot>)>),
+    Unsubscribe(u64),
+    WorkingSet(Reply<crate::core::publication::WorkingSet>),
+    Configuration(ConfigurationCommand),
+    Entry(EntryCommand),
+    OrderChange(OrderChangeCommand),
     LockAccount(TradingAccountId, String, i64, Reply<()>),
     UnlockAccount(TradingAccountId, Reply<()>),
     SetRiskSessionBoundary(TradingAccountId, crate::RiskSessionBoundary, Reply<()>),

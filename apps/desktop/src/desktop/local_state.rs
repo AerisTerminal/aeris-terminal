@@ -452,22 +452,7 @@ fn sanitize_side_panels(pane: &mut WorkspacePaneState) {
     }
 }
 
-pub(super) fn sanitize_workspace(mut workspace: WorkspaceState) -> WorkspaceState {
-    if workspace.workspace_tabs.is_empty() {
-        return default_workspace();
-    }
-    // Provider session/selection generations fence one live runtime process.
-    // They are not durable instrument identity. Persisting a generation > 1
-    // across the desktop's in-process runtime restart can make that old value
-    // authoritative before the new provider session starts at generation 1,
-    // causing every real provider event and freshly resolved selection to be
-    // rejected as stale. Rebase every durable instrument copy to the initial
-    // process generation while preserving its stable provider/instrument route.
-    for pane in workspace_panes(&mut workspace) {
-        if let Some(instrument) = pane.instrument.as_mut() {
-            rebase_durable_instrument(instrument);
-        }
-    }
+fn sanitize_templates(workspace: &mut WorkspaceState) {
     let mut template_names = std::collections::BTreeSet::new();
     workspace.chart_settings_templates.retain(|template| {
         valid_chart_settings_template(template)
@@ -498,6 +483,40 @@ pub(super) fn sanitize_workspace(mut workspace: WorkspaceState) -> WorkspaceStat
     // Aeris Charts owns the canonical style defaults. Retire the legacy host-side
     // default template so reset cannot be overwritten after the engine API runs.
     workspace.default_chart_settings = None;
+}
+
+fn sanitize_chart_alerts(chart: &mut aeris_contracts::WorkspaceChartState) {
+    for alert in &mut chart.price_alerts {
+        if let Some(instrument) = alert.instrument.as_mut() {
+            rebase_durable_instrument(instrument);
+        }
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    chart.price_alerts.retain(|alert| {
+        !alert.id.is_empty()
+            && alert.id.len() <= 128
+            && ids.insert(alert.id.clone())
+            && alert.instrument.as_ref().is_some_and(|instrument| {
+                !instrument.provider.is_empty()
+                    && !instrument.instrument_id.is_empty()
+                    && !instrument.entitlement_id.is_empty()
+                    && instrument.price_scale <= 18
+            })
+            && PriceAlertCondition::try_from(alert.condition).is_ok()
+            && PriceAlertFrequency::try_from(alert.frequency).is_ok()
+            && PriceAlertStatus::try_from(alert.status).is_ok()
+            && alert.price_scale_side <= 2
+    });
+    chart
+        .price_alerts
+        .truncate(aeris_market_runtime::MAXIMUM_PRICE_ALERTS_PER_CONSUMER);
+}
+
+pub(super) fn sanitize_workspace(mut workspace: WorkspaceState) -> WorkspaceState {
+    if workspace.workspace_tabs.is_empty() {
+        return default_workspace();
+    }
+    sanitize_templates(&mut workspace);
     sanitize_watchlist(&mut workspace);
     workspace.screener_scans = super::saved_scans::sanitize_saved_scans(&workspace.screener_scans);
     workspace.market_recording = super::market_recording::MarketRecordingChoice::from_workspace(
@@ -507,35 +526,22 @@ pub(super) fn sanitize_workspace(mut workspace: WorkspaceState) -> WorkspaceStat
     // The migration chain has already lifted the document to the current schema; keep the
     // revision stamp here as the invariant for paths that never pass through a file.
     workspace.schema_revision = workspace.schema_revision.max(CURRENT_WORKSPACE_SCHEMA);
+    // Provider session/selection generations fence one live runtime process.
+    // They are not durable instrument identity. Persisting a generation > 1
+    // across the desktop's in-process runtime restart can make that old value
+    // authoritative before the new provider session starts at generation 1,
+    // causing every real provider event and freshly resolved selection to be
+    // rejected as stale. Rebase every durable instrument copy to the initial
+    // process generation while preserving its stable provider/instrument route.
     for pane in workspace_panes(&mut workspace) {
+        if let Some(instrument) = pane.instrument.as_mut() {
+            rebase_durable_instrument(instrument);
+        }
         sanitize_side_panels(pane);
         let Some(chart) = &mut pane.chart else {
             continue;
         };
-        for alert in &mut chart.price_alerts {
-            if let Some(instrument) = alert.instrument.as_mut() {
-                rebase_durable_instrument(instrument);
-            }
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        chart.price_alerts.retain(|alert| {
-            !alert.id.is_empty()
-                && alert.id.len() <= 128
-                && ids.insert(alert.id.clone())
-                && alert.instrument.as_ref().is_some_and(|instrument| {
-                    !instrument.provider.is_empty()
-                        && !instrument.instrument_id.is_empty()
-                        && !instrument.entitlement_id.is_empty()
-                        && instrument.price_scale <= 18
-                })
-                && PriceAlertCondition::try_from(alert.condition).is_ok()
-                && PriceAlertFrequency::try_from(alert.frequency).is_ok()
-                && PriceAlertStatus::try_from(alert.status).is_ok()
-                && alert.price_scale_side <= 2
-        });
-        chart
-            .price_alerts
-            .truncate(aeris_market_runtime::MAXIMUM_PRICE_ALERTS_PER_CONSUMER);
+        sanitize_chart_alerts(chart);
         chart.studies = sanitize_studies(std::mem::take(&mut chart.studies));
         if chart
             .appearance
@@ -1145,32 +1151,70 @@ mod tests {
         }
     }
 
+    fn round_trip_appearance() -> WorkspaceChartAppearanceState {
+        WorkspaceChartAppearanceState {
+            grid_visible: false,
+            grid_color: "#334155".to_string(),
+            grid_style: 2,
+            crosshair_color: "#94a3b8".to_string(),
+            crosshair_width: 2,
+            crosshair_style: 1,
+            up_color: "#10b981".to_string(),
+            down_color: "#ef4444".to_string(),
+            wick_up_color: "#34d399".to_string(),
+            wick_down_color: "#f87171".to_string(),
+            border_up_color: "#059669".to_string(),
+            border_down_color: "#dc2626".to_string(),
+            wick_visible: true,
+            border_visible: false,
+            open_visible: true,
+            thin_bars: false,
+            line_color: "#3b82f6".to_string(),
+            line_width: 3,
+            line_style: 0,
+            area_top_color: "#2563eb".to_string(),
+            baseline_top_color: "#22c55e".to_string(),
+            baseline_bottom_color: "#ef4444".to_string(),
+            background_color: "#0b1220".to_string(),
+            text_color: "#e2e8f0".to_string(),
+            area_bottom_color: "#2563eb00".to_string(),
+            crosshair_style_custom: Some(true),
+            axis_border_color: "#475569".to_string(),
+            axis_text_color: "theme".to_string(),
+            axis_borders_visible: Some(false),
+        }
+    }
+
+    fn round_trip_indicators() -> Vec<WorkspaceChartIndicatorState> {
+        vec![
+            WorkspaceChartIndicatorState {
+                kind: "rsi".to_string(),
+                visible: true,
+                volume: None,
+                session_profile: None,
+            },
+            WorkspaceChartIndicatorState {
+                kind: "volume".to_string(),
+                visible: true,
+                volume: Some(WorkspaceVolumeSettingsState {
+                    up_color: "#26A69A80".to_string(),
+                    down_color: String::new(),
+                    average_enabled: true,
+                    average_kind: 1,
+                    average_length: 50,
+                    average_color: "#FF9800".to_string(),
+                    placement: 1,
+                }),
+                session_profile: None,
+            },
+        ]
+    }
+
     fn round_trip_chart_state() -> WorkspaceChartState {
         WorkspaceChartState {
             chart_type: "bars".to_string(),
             chart_state_json: r#"[{"id":1,"kind":"horizontal_line","pane_index":0,"points":[{"logical":0.0,"price":42000.0}]}]"#.to_string(),
-            indicators: vec![
-                WorkspaceChartIndicatorState {
-                    kind: "rsi".to_string(),
-                    visible: true,
-                    volume: None,
-                    session_profile: None,
-                },
-                WorkspaceChartIndicatorState {
-                    kind: "volume".to_string(),
-                    visible: true,
-                    volume: Some(WorkspaceVolumeSettingsState {
-                        up_color: "#26A69A80".to_string(),
-                        down_color: String::new(),
-                        average_enabled: true,
-                        average_kind: 1,
-                        average_length: 50,
-                        average_color: "#FF9800".to_string(),
-                        placement: 1,
-                    }),
-                    session_profile: None,
-                },
-            ],
+            indicators: round_trip_indicators(),
             price_axis: Some(WorkspacePriceAxisState {
                 flags: 1 | 2 | 64,
                 mode: 0,
@@ -1184,37 +1228,7 @@ mod tests {
                 persisted_sma_study(1, 50, false),
                 persisted_sma_study(2, 20, true),
             ],
-            appearance: Some(WorkspaceChartAppearanceState {
-                grid_visible: false,
-                grid_color: "#334155".to_string(),
-                grid_style: 2,
-                crosshair_color: "#94a3b8".to_string(),
-                crosshair_width: 2,
-                crosshair_style: 1,
-                up_color: "#10b981".to_string(),
-                down_color: "#ef4444".to_string(),
-                wick_up_color: "#34d399".to_string(),
-                wick_down_color: "#f87171".to_string(),
-                border_up_color: "#059669".to_string(),
-                border_down_color: "#dc2626".to_string(),
-                wick_visible: true,
-                border_visible: false,
-                open_visible: true,
-                thin_bars: false,
-                line_color: "#3b82f6".to_string(),
-                line_width: 3,
-                line_style: 0,
-                area_top_color: "#2563eb".to_string(),
-                baseline_top_color: "#22c55e".to_string(),
-                baseline_bottom_color: "#ef4444".to_string(),
-                background_color: "#0b1220".to_string(),
-                text_color: "#e2e8f0".to_string(),
-                area_bottom_color: "#2563eb00".to_string(),
-                crosshair_style_custom: Some(true),
-                axis_border_color: "#475569".to_string(),
-                axis_text_color: "theme".to_string(),
-                axis_borders_visible: Some(false),
-            }),
+            appearance: Some(round_trip_appearance()),
             order_flow: Some(round_trip_order_flow()),
             context_panel_visible: true,
             context_panel_tab: 2,
@@ -1302,9 +1316,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn workspace_file_round_trip_preserves_layout_symbol_and_timeframe() {
-        let path = temporary_workspace_path();
+    fn execution_workspace() -> WorkspaceState {
         let mut workspace = default_workspace();
         workspace.active_workspace_id = 42;
         workspace.workspace_revision = 9;
@@ -1349,21 +1361,10 @@ mod tests {
         second.pane_id = 8;
         second.consumer_id = 18;
         second.size_basis_points = 6_000;
-        second
-            .instrument
-            .as_mut()
-            .expect("second instrument")
-            .instrument_id = "hyperliquid:perp:SOL".to_string();
-        second
-            .instrument
-            .as_mut()
-            .expect("second instrument")
-            .provider_symbol = "SOL".to_string();
-        second
-            .instrument
-            .as_mut()
-            .expect("second instrument")
-            .display_symbol = "SOL-USDC".to_string();
+        let instrument = second.instrument.as_mut().expect("second instrument");
+        instrument.instrument_id = "hyperliquid:perp:SOL".to_string();
+        instrument.provider_symbol = "SOL".to_string();
+        instrument.display_symbol = "SOL-USDC".to_string();
         second.interval = ChartInterval::Hour1.label().to_string();
         tab.panes.push(second);
         tab.layout = Some(WorkspaceLayoutState {
@@ -1386,9 +1387,20 @@ mod tests {
             })),
         });
 
+        workspace
+    }
+
+    #[test]
+    fn workspace_file_round_trip_preserves_layout_symbol_and_timeframe() {
+        let path = temporary_workspace_path();
+        let workspace = execution_workspace();
         save_workspace_to_path(&workspace, &path).expect("workspace saves");
         let restored = load_workspace_from_path(&path).expect("workspace reloads");
         assert_eq!(restored, workspace);
+        assert_eq!(
+            load_workspace_from_path(&path).expect("second load"),
+            restored
+        );
 
         let parent = path.parent().expect("temporary workspace parent");
         std::fs::remove_dir_all(parent).expect("temporary workspace cleanup");
@@ -1788,7 +1800,7 @@ mod tests {
         assert!(from_file);
         assert_eq!(
             restored,
-            sanitize_workspace(current.clone()),
+            sanitize_workspace(current),
             "a released version's bare workspace file is the primary, migrated in memory"
         );
 
@@ -2417,7 +2429,7 @@ mod tests {
         let saved = chart_settings_template("Scalping");
         let default = chart_settings_template("Default");
         workspace.chart_settings_templates = vec![saved.clone()];
-        workspace.default_chart_settings = Some(default.clone());
+        workspace.default_chart_settings = Some(default);
 
         save_workspace_to_path(&workspace, &path).expect("workspace saves");
         let restored = load_workspace_from_path(&path).expect("workspace reloads");
@@ -2454,7 +2466,7 @@ mod tests {
         let (restored, raw_payload) =
             load_legacy_workspace_from_path(&legacy_path).expect("legacy workspace migrates");
         let expected = sanitize_workspace(workspace_migrations::migrate_workspace(
-            legacy_document.clone(),
+            legacy_document,
             0,
             None,
         ));

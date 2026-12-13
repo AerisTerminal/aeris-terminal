@@ -281,6 +281,11 @@ impl LocalInstall {
     }
 }
 
+fn already_installed(active: &ActiveRelease, signed: &SignedReleaseManifest) -> bool {
+    active.install_generation == signed.manifest().install_generation
+        && active.release_identity == signed.manifest().release_identity
+}
+
 fn run_verified(
     command: VerifiedCommand,
     executable: &Path,
@@ -308,10 +313,7 @@ fn run_verified(
                 .installer
                 .audit_active_release()
                 .map_err(|error| error.to_string())?
-                .is_some_and(|active| {
-                    active.install_generation == signed.manifest().install_generation
-                        && active.release_identity == signed.manifest().release_identity
-                })
+                .is_some_and(|active| already_installed(&active, &signed))
             {
                 // A user may re-run the same standard Windows installer. The
                 // active release audit above already verified the installed
@@ -956,9 +958,8 @@ fn verify_prepared_channel(
     verify_prepared_channel_with_policy(
         channel,
         active,
-        &origin.verifying_key,
+        origin,
         minimum_generation,
-        &origin.base_url,
         install_root,
         read_quarantined_release(install_root)?.as_ref(),
     )
@@ -967,19 +968,18 @@ fn verify_prepared_channel(
 fn verify_prepared_channel_with_policy(
     channel: &ReleaseChannelPointer,
     active: &ActiveRelease,
-    verifying_key: &VerifyingKey,
+    origin: &ReleaseOrigin,
     minimum_generation: u64,
-    base_url: &str,
     install_root: &Path,
     quarantined: Option<&QuarantinedRelease>,
 ) -> Result<(), String> {
     verify_release_manifest(
         &channel.signed_release,
-        verifying_key,
+        &origin.verifying_key,
         &ReleasePolicy::native(minimum_generation),
     )
     .map_err(|error| error.to_string())?;
-    validate_release_channel(channel, base_url)?;
+    validate_release_channel(channel, &origin.base_url)?;
     let signed = &channel.signed_release;
     if signed.manifest().channel != RELEASE_CHANNEL {
         return Err("prepared release manifest does not match the stable channel".to_string());
@@ -2025,6 +2025,30 @@ enum DesktopProbation {
     TimedOut,
 }
 
+fn launch_quarantine(install_root: &Path) -> Option<QuarantinedRelease> {
+    match read_quarantined_release(install_root) {
+        Ok(quarantined) => quarantined,
+        Err(error) => {
+            aeris_observability::diagnostic!(
+                "Aeris Terminal failed-release quarantine could not be read: {error}"
+            );
+            None
+        }
+    }
+}
+
+fn promote_after_probation(
+    installer: &ReleaseInstaller,
+    active: &ActiveRelease,
+    launcher_generation: u64,
+) {
+    if should_promote_after_probation(active, launcher_generation)
+        && let Err(error) = spawn_active_launcher_promotion(installer)
+    {
+        aeris_observability::diagnostic!("Aeris Terminal launcher promotion deferred: {error}");
+    }
+}
+
 fn launch_active_desktop(
     installer: &ReleaseInstaller,
     hooks: &NativeHooks,
@@ -2037,23 +2061,11 @@ fn launch_active_desktop(
     let retained = installer
         .retained_known_good_release()
         .map_err(|error| error.to_string())?;
-    let quarantined = match read_quarantined_release(install_root) {
-        Ok(quarantined) => quarantined,
-        Err(error) => {
-            aeris_observability::diagnostic!(
-                "Aeris Terminal failed-release quarantine could not be read: {error}"
-            );
-            None
-        }
-    };
+    let quarantined = launch_quarantine(install_root);
     // Read before the desktop starts: the marker it records proves only its own start.
     let accepted = release_accepted(install_root, &active);
     let launcher_generation = current_release_identity().install_generation;
-    // A retained predecessor means this launch may still be inside the bounded
-    // rollback probation window. Do not let the candidate desktop spawn its
-    // versioned launcher helper until that window has passed: on Windows the
-    // helper executable would lock the very candidate directory rollback must
-    // be able to remove.
+    // A versioned helper would lock the candidate directory on Windows during rollback.
     let suppress_launcher_promotion = retained.is_some()
         || suppress_launcher_promotion_for_generation(
             &active,
@@ -2080,48 +2092,31 @@ fn launch_active_desktop(
     } else {
         observe_desktop_probation(&mut child, install_root, &active, STARTUP_COMPLETE_TIMEOUT)
     };
-    match probation {
+    let startup_error = match probation {
         Ok(DesktopProbation::Completed) => {
-            if should_promote_after_probation(&active, launcher_generation)
-                && let Err(error) = spawn_active_launcher_promotion(installer)
-            {
-                aeris_observability::diagnostic!(
-                    "Aeris Terminal launcher promotion deferred: {error}"
-                );
-            }
-            Ok(())
+            promote_after_probation(installer, &active, launcher_generation);
+            return Ok(());
         }
-        Ok(DesktopProbation::ExitedSuccessfully) => Ok(()),
-        Ok(DesktopProbation::ExitedUnsuccessfully) => {
-            aeris_observability::diagnostic!(
-                "Aeris Terminal active release {} exited during startup; restoring retained known-good release",
-                active.install_generation
-            );
-            rollback_and_launch_retained(
-                installer,
-                hooks,
-                install_root,
-                &active,
-                "active Aeris desktop exited during startup",
-            )
-        }
+        Ok(DesktopProbation::ExitedSuccessfully) => return Ok(()),
+        Ok(DesktopProbation::ExitedUnsuccessfully) => "active Aeris desktop exited during startup",
         Ok(DesktopProbation::TimedOut) => {
-            aeris_observability::diagnostic!(
-                "Aeris Terminal active release {} did not finish starting; restoring retained known-good release",
-                active.install_generation
-            );
             let startup_error = "active Aeris desktop did not finish starting";
             stop_unfinished_desktop(&mut child)
                 .map_err(|error| format!("{startup_error}; {error}"))?;
-            rollback_and_launch_retained(installer, hooks, install_root, &active, startup_error)
+            startup_error
         }
         Err(error) => {
             aeris_observability::diagnostic!(
                 "Aeris Terminal startup observation degraded: {error}"
             );
-            Ok(())
+            return Ok(());
         }
-    }
+    };
+    aeris_observability::diagnostic!(
+        "Aeris Terminal active release {}: {startup_error}; restoring retained known-good release",
+        active.install_generation
+    );
+    rollback_and_launch_retained(installer, hooks, install_root, &active, startup_error)
 }
 
 /// Whether a desktop of the active release finished starting in an earlier launch, which
@@ -2659,7 +2654,7 @@ mod tests {
             ))
         );
         assert_eq!(
-            rejected.map(|_| ()).unwrap_err().to_string(),
+            rejected.map(|_| ()).expect_err("map must fail").to_string(),
             "release block plan signature verification failed"
         );
     }
@@ -2716,7 +2711,7 @@ mod tests {
         };
         let final_path = bundle_root.join(&target.path);
         let partial = block_partial_download_path(&final_path).expect("block partial path");
-        let mut interrupted = reused.clone();
+        let mut interrupted = reused;
         interrupted.extend_from_slice(b"partial");
         fs::write(&partial, interrupted).expect("interrupted partial");
 
@@ -2821,6 +2816,15 @@ mod tests {
         fs::remove_dir_all(base).expect("remove readiness fixture");
     }
 
+    fn prepared_origin(signing_key: &SigningKey) -> ReleaseOrigin {
+        ReleaseOrigin {
+            verifying_key: signing_key.verifying_key(),
+            bootstrap_minimum_generation: 8,
+            base_url: "https://auth.aeris.test/releases".to_string(),
+            source: Box::new(HttpsReleaseSource::new()),
+        }
+    }
+
     #[test]
     fn prepared_update_requires_signed_newer_metadata_and_exact_cached_files() {
         let payload = b"prepared desktop";
@@ -2831,16 +2835,9 @@ mod tests {
             install_generation: 7,
             directory_name: "00000000000000000007-current".to_string(),
         };
-        verify_prepared_channel_with_policy(
-            &channel,
-            &active,
-            &signing_key.verifying_key(),
-            8,
-            "https://auth.aeris.test/releases",
-            &base,
-            None,
-        )
-        .expect("newer signed prepared release verifies");
+        let origin = prepared_origin(&signing_key);
+        verify_prepared_channel_with_policy(&channel, &active, &origin, 8, &base, None)
+            .expect("newer signed prepared release verifies");
 
         let same_generation = ActiveRelease {
             install_generation: 8,
@@ -2850,11 +2847,10 @@ mod tests {
             verify_prepared_channel_with_policy(
                 &channel,
                 &same_generation,
-                &signing_key.verifying_key(),
+                &origin,
                 8,
-                "https://auth.aeris.test/releases",
                 &base,
-                None,
+                None
             )
             .is_err()
         );
@@ -2871,16 +2867,8 @@ mod tests {
         tampered.signed_release =
             serde_json::from_value(wire).expect("unsigned tampered bytes decode");
         assert!(
-            verify_prepared_channel_with_policy(
-                &tampered,
-                &active,
-                &signing_key.verifying_key(),
-                8,
-                "https://auth.aeris.test/releases",
-                &base,
-                None,
-            )
-            .is_err()
+            verify_prepared_channel_with_policy(&tampered, &active, &origin, 8, &base, None)
+                .is_err()
         );
 
         let downloads = base.join(".release-downloads");
@@ -2904,6 +2892,31 @@ mod tests {
         fs::remove_dir_all(base).expect("prepared fixture removes");
     }
 
+    fn assert_rollout_held(
+        channel: &ReleaseChannelPointer,
+        active: &ActiveRelease,
+        base: &Path,
+        signing_key: &SigningKey,
+    ) {
+        assert!(!release_offer_eligible(channel, Some(active), base, None));
+        assert!(!release_offer_eligible(channel, None, base, None));
+        let held = channel_update_check_report(active.install_generation, channel, false);
+        assert_eq!(held.latest_generation, active.install_generation);
+        assert_eq!(held.latest_version, env!("CARGO_PKG_VERSION"));
+        assert!(!held.update_available);
+        assert!(
+            verify_prepared_channel_with_policy(
+                channel,
+                active,
+                &prepared_origin(signing_key),
+                8,
+                base,
+                None
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn rollout_hold_and_quarantine_present_newer_release_as_current() {
         let base = temporary_base("rollout-gate");
@@ -2921,29 +2934,7 @@ mod tests {
         };
         channel.signed_release =
             sign_release_manifest(manifest, &signing_key).expect("held rollout resigns");
-        assert!(!release_offer_eligible(
-            &channel,
-            Some(&active),
-            &base,
-            None
-        ));
-        assert!(!release_offer_eligible(&channel, None, &base, None));
-        let held = channel_update_check_report(active.install_generation, &channel, false);
-        assert_eq!(held.latest_generation, active.install_generation);
-        assert_eq!(held.latest_version, env!("CARGO_PKG_VERSION"));
-        assert!(!held.update_available);
-        assert!(
-            verify_prepared_channel_with_policy(
-                &channel,
-                &active,
-                &signing_key.verifying_key(),
-                8,
-                "https://auth.aeris.test/releases",
-                &base,
-                None,
-            )
-            .is_err()
-        );
+        assert_rollout_held(&channel, &active, &base, &signing_key);
 
         let mut manifest = channel.signed_release.manifest().clone();
         manifest.rollout = RolloutMetadata {
@@ -2969,15 +2960,24 @@ mod tests {
             verify_prepared_channel_with_policy(
                 &channel,
                 &active,
-                &signing_key.verifying_key(),
+                &prepared_origin(&signing_key),
                 8,
-                "https://auth.aeris.test/releases",
                 &base,
-                Some(&quarantined),
+                Some(&quarantined)
             )
             .is_err()
         );
 
+        assert_quarantine_promotion(&base, active, &channel, &quarantined);
+        fs::remove_dir_all(base).expect("rollout fixture removes");
+    }
+
+    fn assert_quarantine_promotion(
+        base: &Path,
+        active: ActiveRelease,
+        channel: &ReleaseChannelPointer,
+        quarantined: &QuarantinedRelease,
+    ) {
         let failed = ActiveRelease {
             release_identity: channel.release_identity.clone(),
             install_generation: channel.install_generation,
@@ -2986,12 +2986,14 @@ mod tests {
                 channel.install_generation, channel.release_identity
             ),
         };
-        write_quarantined_release(&base, &failed).expect("quarantine writes");
+        write_quarantined_release(base, &failed).expect("quarantine writes");
         assert_eq!(
-            read_quarantined_release(&base).expect("quarantine reads"),
-            Some(quarantined.clone())
+            read_quarantined_release(base)
+                .expect("quarantine reads")
+                .as_ref(),
+            Some(quarantined)
         );
-        assert!(suppress_launcher_promotion(&active, Some(&quarantined)));
+        assert!(suppress_launcher_promotion(&active, Some(quarantined)));
         assert!(suppress_launcher_promotion_for_generation(&active, None, 8));
         assert!(!suppress_launcher_promotion_for_generation(
             &active, None, 6
@@ -3002,12 +3004,11 @@ mod tests {
         };
         assert!(!suppress_launcher_promotion(
             &newer_active,
-            Some(&quarantined)
+            Some(quarantined)
         ));
         assert!(should_promote_after_probation(&newer_active, 8));
         assert!(!should_promote_after_probation(&newer_active, 9));
         assert!(!should_promote_after_probation(&newer_active, 10));
-        fs::remove_dir_all(base).expect("rollout fixture removes");
     }
 
     #[test]
@@ -3032,7 +3033,7 @@ mod tests {
         };
         assert!(!prepared_matches_current_offer(&prepared, &held));
 
-        let mut changed_same_identity = prepared_channel.clone();
+        let mut changed_same_identity = prepared_channel;
         let mut changed_manifest = changed_same_identity.signed_release.manifest().clone();
         changed_manifest.rollout.percentage = 50;
         changed_same_identity.signed_release =
@@ -3153,7 +3154,7 @@ mod tests {
     impl RecordingHandshake {
         fn new(steps: &RestartSteps, fail_at: Option<&'static str>) -> Self {
             Self {
-                steps: steps.clone(),
+                steps: std::sync::Arc::clone(steps),
                 fail_at,
                 stopped_desktop: std::sync::Mutex::new(None),
             }
@@ -3258,7 +3259,7 @@ mod tests {
                 bootstrap_minimum_generation: 0,
                 source: Box::new(OfferedChannelSource {
                     channel: serde_json::to_vec(offered).expect("offered channel encodes"),
-                    steps: steps.clone(),
+                    steps: std::sync::Arc::clone(steps),
                 }),
             }
         }

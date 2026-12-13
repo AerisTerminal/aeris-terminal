@@ -1030,17 +1030,7 @@ impl MarketScreener {
                     selection.generation == rejection.command_generation
                 }) =>
             {
-                let selection = self.pending_selection.take();
-                self.message = selection.map(|selection| match selection.purpose {
-                    SelectionPurpose::Open { .. } => tr!(
-                        panels::SCREENER_SELECTION_UNAVAILABLE,
-                        symbol = selection.display_symbol
-                    ),
-                    SelectionPurpose::Watchlist => tr!(
-                        panels::SCREENER_WATCHLIST_ADD_FAILED,
-                        symbol = selection.display_symbol
-                    ),
-                });
+                self.selection_rejected();
                 true
             }
             ProviderCatalogEvent::ScanUpdated(scan) => {
@@ -1051,6 +1041,19 @@ impl MarketScreener {
             }
             _ => false,
         }
+    }
+    fn selection_rejected(&mut self) {
+        let selection = self.pending_selection.take();
+        self.message = selection.map(|selection| match selection.purpose {
+            SelectionPurpose::Open { .. } => tr!(
+                panels::SCREENER_SELECTION_UNAVAILABLE,
+                symbol = selection.display_symbol
+            ),
+            SelectionPurpose::Watchlist => tr!(
+                panels::SCREENER_WATCHLIST_ADD_FAILED,
+                symbol = selection.display_symbol
+            ),
+        });
     }
 }
 

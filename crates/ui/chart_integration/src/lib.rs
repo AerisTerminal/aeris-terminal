@@ -76,14 +76,15 @@ pub use view::{
     ChartStudySceneTable, ChartStudySceneTableCell, ChartStudyTablePosition, ChartStudyTextAlign,
     ChartStudyTextOverflow, ChartStudyTextSize, ChartStudyTextVAlign, ChartStudyThresholdRegion,
     ChartThemeDefaults, ChartThemePalette, ChartType, ChartViewportGeometry, DrawingsLockSummary,
-    FootprintDisplayMode, OrderFlowAggregation, OrderFlowApplyError, OrderFlowDefaultColors,
-    OrderFlowSettings, OrderFlowTapeChange, OrderFlowTrade, PriceAxisMenuAction,
-    PriceAxisMenuState, VolumeAverageKind, VolumeAverageSettings, VolumeDefaultColors,
-    VolumePlacement, VolumeSettings, chart_color_hex, drawing_color_hex,
+    FootprintDisplayMode, FootprintExtension, OrderFlowAggregation, OrderFlowApplyError,
+    OrderFlowDefaultColors, OrderFlowSettings, OrderFlowStream, OrderFlowTapeChange,
+    OrderFlowTrade, PriceAxisMenuAction, PriceAxisMenuState, VolumeAverageKind,
+    VolumeAverageSettings, VolumeDefaultColors, VolumePlacement, VolumeSettings, chart_color_hex,
+    drawing_color_hex,
 };
 pub use view::{
-    ChartStudyUpdateBadge, ChartStudyValueFormat, DEFAULT_STUDY_LINE_WIDTH,
-    MAXIMUM_STUDY_LINE_WIDTH,
+    ChartStudyCandleStyle, ChartStudyOutputId, ChartStudyUpdateBadge, ChartStudyValueFormat,
+    DEFAULT_STUDY_LINE_WIDTH, MAXIMUM_STUDY_LINE_WIDTH,
 };
 pub use view::{
     ChartTradingSession, SessionProfileKind, SessionProfileSettings, SessionVolumeProfileSettings,

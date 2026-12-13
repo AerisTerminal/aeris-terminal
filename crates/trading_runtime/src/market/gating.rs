@@ -126,7 +126,7 @@ mod tests {
         }
         let shorter = policy
             .with_max_quote_age(InstrumentClass::CryptoSpot, 2_000)
-            .unwrap();
+            .expect("with max quote age");
         assert_eq!(
             shorter.max_quote_age(InstrumentClass::CryptoPerpetual),
             10_000

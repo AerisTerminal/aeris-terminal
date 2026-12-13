@@ -54,7 +54,9 @@ zeroize = { workspace = true, features = ["alloc"] }
 embed-resource.workspace = true
 
 [dev-dependencies]
-aeris_chart_integration = { path = "../../crates/ui/chart_integration", features = ["test-support"] }
+# Binary tests consume the library as a dependency, where cfg(test) is absent.
+aeris_desktop = { path = ".", features = ["diagnostics"] }
+aeris_chart_integration = { path = "../../crates/ui/chart_integration", features = ["test-support", "diagnostics"] }
 gpui = { workspace = true, features = ["test-support"] }
 aeris_platform_runtime = { path = "../../crates/platform_runtime", features = ["live-gates"] }
 sha2.workspace = true

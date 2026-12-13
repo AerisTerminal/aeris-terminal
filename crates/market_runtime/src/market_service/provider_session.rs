@@ -628,7 +628,8 @@ mod tests {
     use std::sync::{Arc, Mutex, mpsc::Receiver};
     use std::time::Duration;
 
-    struct ScriptedSession(Arc<Mutex<(usize, Vec<ProviderDemand>, usize)>>);
+    type SessionLog = (usize, Vec<ProviderDemand>, usize);
+    struct ScriptedSession(Arc<Mutex<SessionLog>>);
 
     impl ProviderSession for ScriptedSession {
         fn connect(
@@ -636,12 +637,16 @@ mod tests {
             _: Epoch<ProviderTag>,
             _: ProviderEventSink,
         ) -> Result<bool, ProviderSessionError> {
-            self.0.lock().unwrap().0 += 1;
+            self.0.lock().expect("unpoisoned test lock").0 += 1;
             Ok(true)
         }
 
         fn apply_demand(&self, demand: &ProviderDemand) -> Result<bool, ProviderSessionError> {
-            self.0.lock().unwrap().1.push(demand.clone());
+            self.0
+                .lock()
+                .expect("unpoisoned test lock")
+                .1
+                .push(demand.clone());
             Ok(true)
         }
 
@@ -650,7 +655,7 @@ mod tests {
         }
 
         fn release_idle(&self) -> Result<bool, ProviderSessionError> {
-            self.0.lock().unwrap().2 += 1;
+            self.0.lock().expect("unpoisoned test lock").2 += 1;
             Ok(true)
         }
 
@@ -671,7 +676,7 @@ mod tests {
             provider_id: "provider_b".into(),
             instrument_id: symbol.into(),
             entitlement_id: String::new(),
-            period: BarPeriod::time(seconds).unwrap(),
+            period: BarPeriod::time(seconds).expect("valid bar period"),
             definition_version: 1,
         }
     }
@@ -739,23 +744,29 @@ mod tests {
         );
         let first = registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("registry should be present");
         registry.connected("hyperliquid", first, clock.monotonic());
         for revision in 0..5 {
             let mut demand = ProviderDemand::default();
             demand
                 .explicit_trade_ids
                 .insert(format!("symbol-{revision}"));
-            registry.apply_demand("hyperliquid", &demand).unwrap();
-            registry.apply_demand("hyperliquid", &demand).unwrap();
+            registry
+                .apply_demand("hyperliquid", &demand)
+                .expect("apply market demand");
+            registry
+                .apply_demand("hyperliquid", &demand)
+                .expect("apply market demand");
             assert_eq!(
-                registry.connect("hyperliquid", clock.monotonic()).unwrap(),
+                registry
+                    .connect("hyperliquid", clock.monotonic())
+                    .expect("test connection"),
                 None
             );
         }
-        assert_eq!(calls.lock().unwrap().0, 1);
-        assert_eq!(calls.lock().unwrap().1.len(), 5);
+        assert_eq!(calls.lock().expect("unpoisoned test lock").0, 1);
+        assert_eq!(calls.lock().expect("unpoisoned test lock").1.len(), 5);
     }
 
     #[test]
@@ -776,7 +787,10 @@ mod tests {
                     policy,
                     &clock,
                 );
-                let epoch = registry.connect(id, clock.monotonic()).unwrap().unwrap();
+                let epoch = registry
+                    .connect(id, clock.monotonic())
+                    .expect("test connection")
+                    .expect("registry.connect should be present");
                 registry.connected(id, epoch, clock.monotonic());
                 (id, epoch, calls)
             })
@@ -785,16 +799,93 @@ mod tests {
             for (id, epoch, _) in &records {
                 let mut demand = ProviderDemand::default();
                 demand.explicit_trade_ids.insert(change.to_string());
-                assert!(registry.apply_demand(id, &demand).unwrap());
-                assert_eq!(registry.connect(id, clock.monotonic()).unwrap(), None);
+                assert!(
+                    registry
+                        .apply_demand(id, &demand)
+                        .expect("apply market demand")
+                );
+                assert_eq!(
+                    registry
+                        .connect(id, clock.monotonic())
+                        .expect("test connection"),
+                    None
+                );
                 assert_eq!(registry.epoch(id), Some(*epoch));
             }
         }
         for (id, _, calls) in records {
-            let calls = calls.lock().unwrap();
+            let calls = calls.lock().expect("unpoisoned test lock");
             assert_eq!(calls.0, 1, "{id} connected more than once");
             assert_eq!(calls.1.len(), 5, "{id} missed a demand change");
         }
+    }
+
+    fn assert_demand_diffs(
+        registry: &mut ProviderRegistry,
+        clock: &ScriptedClock,
+        b_epoch: Epoch<ProviderTag>,
+        b_calls: &Mutex<SessionLog>,
+        book: &ProviderInstrumentDemand,
+        changes: Vec<(&'static str, ProviderDemand)>,
+    ) {
+        for (index, (change, demand)) in changes.into_iter().enumerate() {
+            assert!(
+                demand.instruments.contains(book),
+                "{change} lost order book"
+            );
+            assert!(
+                registry
+                    .apply_demand("provider_b", &demand)
+                    .expect("apply market demand")
+            );
+            assert!(
+                registry
+                    .apply_demand("provider_b", &demand)
+                    .expect("apply market demand")
+            );
+            assert_eq!(
+                registry
+                    .connect("provider_b", clock.monotonic())
+                    .expect("test connection"),
+                None
+            );
+            assert_eq!(registry.epoch("provider_b"), Some(b_epoch));
+            let calls = b_calls.lock().expect("unpoisoned test lock");
+            assert_eq!(calls.0, 1, "{change} reconnected provider B");
+            assert_eq!(calls.1.len(), index + 2, "{change} missed a demand diff");
+            assert_eq!(calls.1.last(), Some(&demand), "{change} payload was lost");
+            assert_eq!(calls.2, 0, "{change} released active provider B");
+        }
+    }
+
+    fn assert_only_idle_provider_released(
+        registry: &mut ProviderRegistry,
+        b_epoch: Epoch<ProviderTag>,
+        a_calls: &Mutex<SessionLog>,
+        b_calls: &Mutex<SessionLog>,
+    ) {
+        assert!(
+            registry
+                .apply_demand("provider_a", &ProviderDemand::default())
+                .expect("apply market demand")
+        );
+        assert!(
+            registry
+                .release_idle("provider_a")
+                .expect("release_idle should succeed")
+        );
+        assert_eq!(registry.epoch("provider_a"), None);
+        assert_eq!(
+            registry.connections["provider_a"].state,
+            ConnectionState::Idle
+        );
+        assert_eq!(registry.epoch("provider_b"), Some(b_epoch));
+        assert_eq!(
+            registry.connections["provider_b"].state,
+            ConnectionState::Online
+        );
+        assert_eq!(a_calls.lock().expect("unpoisoned test lock").2, 1);
+        assert_eq!(b_calls.lock().expect("unpoisoned test lock").2, 0);
     }
 
     #[test]
@@ -810,10 +901,15 @@ mod tests {
                 ReconnectPolicy::hyperliquid(),
                 &clock,
             );
-            let epoch = registry.connect(id, clock.monotonic()).unwrap().unwrap();
+            let epoch = registry
+                .connect(id, clock.monotonic())
+                .expect("test connection")
+                .expect("registry.connect should be present");
             registry.connected(id, epoch, clock.monotonic());
         }
-        let b_epoch = registry.epoch("provider_b").unwrap();
+        let b_epoch = registry
+            .epoch("provider_b")
+            .expect("epoch should be present");
         let a_demand = ProviderDemand {
             instruments: vec![ProviderInstrumentDemand {
                 instrument: scripted_instrument("provider_a", "quote"),
@@ -824,46 +920,20 @@ mod tests {
             ..Default::default()
         };
         let (book, b_demand, changes) = provider_b_demand_changes();
-        assert!(registry.apply_demand("provider_a", &a_demand).unwrap());
-        assert!(registry.apply_demand("provider_b", &b_demand).unwrap());
         assert!(
             registry
-                .apply_demand("provider_a", &ProviderDemand::default())
-                .unwrap()
+                .apply_demand("provider_a", &a_demand)
+                .expect("apply market demand")
         );
-        assert!(registry.release_idle("provider_a").unwrap());
-        assert_eq!(registry.epoch("provider_a"), None);
-        assert_eq!(
-            registry.connections["provider_a"].state,
-            ConnectionState::Idle
+        assert!(
+            registry
+                .apply_demand("provider_b", &b_demand)
+                .expect("apply market demand")
         );
-        assert_eq!(registry.epoch("provider_b"), Some(b_epoch));
-        assert_eq!(
-            registry.connections["provider_b"].state,
-            ConnectionState::Online
-        );
-        assert_eq!(a_calls.lock().unwrap().2, 1);
-        assert_eq!(b_calls.lock().unwrap().2, 0);
+        assert_only_idle_provider_released(&mut registry, b_epoch, &a_calls, &b_calls);
 
-        for (index, (change, demand)) in changes.into_iter().enumerate() {
-            assert!(
-                demand.instruments.contains(&book),
-                "{change} lost order book"
-            );
-            assert!(registry.apply_demand("provider_b", &demand).unwrap());
-            assert!(registry.apply_demand("provider_b", &demand).unwrap());
-            assert_eq!(
-                registry.connect("provider_b", clock.monotonic()).unwrap(),
-                None
-            );
-            assert_eq!(registry.epoch("provider_b"), Some(b_epoch));
-            let calls = b_calls.lock().unwrap();
-            assert_eq!(calls.0, 1, "{change} reconnected provider B");
-            assert_eq!(calls.1.len(), index + 2, "{change} missed a demand diff");
-            assert_eq!(calls.1.last(), Some(&demand), "{change} payload was lost");
-            assert_eq!(calls.2, 0, "{change} released active provider B");
-        }
-        let calls = a_calls.lock().unwrap();
+        assert_demand_diffs(&mut registry, &clock, b_epoch, &b_calls, &book, changes);
+        let calls = a_calls.lock().expect("unpoisoned test lock");
         assert_eq!(calls.0, 1);
         assert_eq!(calls.1, vec![a_demand, ProviderDemand::default()]);
         assert_eq!(calls.2, 1);
@@ -882,8 +952,8 @@ mod tests {
         );
         let first = registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("registry should be present");
         registry.connected("hyperliquid", first, clock.monotonic());
         registry.disconnected("hyperliquid", first, clock.monotonic());
         let at = registry
@@ -895,7 +965,7 @@ mod tests {
         let second = retry[0].1;
         assert_ne!(second, first);
         assert_eq!(registry.epoch("hyperliquid"), Some(second));
-        assert_eq!(calls.lock().unwrap().0, 2);
+        assert_eq!(calls.lock().expect("unpoisoned test lock").0, 2);
     }
 
     struct HyperliquidChannels {
@@ -934,10 +1004,10 @@ mod tests {
         );
         let first = registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("registry should be present");
         registry.disconnected("hyperliquid", first, clock.monotonic());
-        let due = registry.next_retry().unwrap();
+        let due = registry.next_retry().expect("next_retry should be present");
         clock.advance(due.duration_since(clock.monotonic()));
         // The original Connect remains queued, so the bounded control channel is full.
         assert_eq!(registry.retry_due(clock.monotonic()).len(), 0);
@@ -984,11 +1054,11 @@ mod tests {
         );
         let first = registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("registry should be present");
         registry.disconnected("hyperliquid", first, clock.monotonic());
         drop(channels.controls);
-        let due = registry.next_retry().unwrap();
+        let due = registry.next_retry().expect("next_retry should be present");
         clock.advance(due.duration_since(clock.monotonic()));
         assert_eq!(registry.retry_due(clock.monotonic()).len(), 0);
         assert_eq!(
@@ -1025,21 +1095,37 @@ mod tests {
         );
         let epoch = registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("registry should be present");
         let mut demand = ProviderDemand::default();
         demand.explicit_trade_ids.insert("BTC".into());
-        assert!(!registry.apply_demand("hyperliquid", &demand).unwrap());
-        assert!(!registry.release_idle("hyperliquid").unwrap());
+        assert!(
+            !registry
+                .apply_demand("hyperliquid", &demand)
+                .expect("apply market demand")
+        );
+        assert!(
+            !registry
+                .release_idle("hyperliquid")
+                .expect("release_idle should succeed")
+        );
         assert_eq!(registry.epoch("hyperliquid"), Some(epoch));
-        channels.controls.try_recv().unwrap();
-        assert!(registry.apply_demand("hyperliquid", &demand).unwrap());
+        channels.controls.try_recv().expect("queued message");
+        assert!(
+            registry
+                .apply_demand("hyperliquid", &demand)
+                .expect("apply market demand")
+        );
         assert_eq!(
             registry.connections["hyperliquid"].last_demand.as_ref(),
             Some(&demand)
         );
-        channels.controls.try_recv().unwrap();
-        assert!(registry.release_idle("hyperliquid").unwrap());
+        channels.controls.try_recv().expect("queued message");
+        assert!(
+            registry
+                .release_idle("hyperliquid")
+                .expect("release_idle should succeed")
+        );
         assert_eq!(registry.epoch("hyperliquid"), None);
     }
 
@@ -1056,8 +1142,8 @@ mod tests {
         );
         let epoch = registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("registry should be present");
         drop(channels.controls);
         assert_eq!(
             registry.apply_demand("hyperliquid", &ProviderDemand::default()),
@@ -1087,9 +1173,10 @@ mod tests {
         );
         let first = registry
             .connect("hyperliquid", clock.monotonic())
-            .unwrap()
-            .unwrap();
-        let HyperliquidRealtimeControl::Connect(first_sink) = channels.controls.try_recv().unwrap()
+            .expect("test connection")
+            .expect("registry should be present");
+        let HyperliquidRealtimeControl::Connect(first_sink) =
+            channels.controls.try_recv().expect("queued message")
         else {
             panic!("first connect");
         };
@@ -1116,12 +1203,71 @@ mod tests {
         assert_ne!(second, first);
         assert_eq!(first_sink.stamp(()).epoch, first);
         assert!(matches!(
-            channels.controls.try_recv().unwrap(),
+            channels.controls.try_recv().expect("queued message"),
             HyperliquidRealtimeControl::Connect(sink) if sink.epoch == second
         ));
         registry.disconnected("hyperliquid", first, now);
         assert_eq!(registry.epoch("hyperliquid"), Some(second));
         assert_eq!(registry.next_retry(), None);
+    }
+
+    fn assert_subscriptions_reuse_connection(
+        registry: &mut ProviderRegistry,
+        clock: &ScriptedClock,
+        queued: &std::sync::mpsc::Receiver<crate::rithmic_realtime::RithmicRealtimeControl>,
+    ) {
+        for revision in 0..5 {
+            let mut demand = ProviderDemand::default();
+            demand
+                .explicit_trade_ids
+                .insert(format!("selection-{revision}"));
+            assert!(
+                registry
+                    .apply_demand("rithmic", &demand)
+                    .expect("apply market demand")
+            );
+            assert!(matches!(
+                queued.try_recv().expect("queued message"),
+                crate::rithmic_realtime::RithmicRealtimeControl::Subscribe(_)
+            ));
+            assert!(
+                registry
+                    .connect("rithmic", clock.monotonic())
+                    .expect("test connection")
+                    .is_none()
+            );
+        }
+    }
+    fn assert_rebound_wire(
+        binding: &Mutex<RithmicBinding>,
+        events_tx: &std::sync::mpsc::SyncSender<crate::rithmic_realtime::RithmicRealtimeEvent>,
+        events: &std::sync::mpsc::Receiver<crate::rithmic_realtime::RithmicRealtimeEvent>,
+        second: Epoch<ProviderTag>,
+    ) {
+        let connecting = binding
+            .lock()
+            .expect("unpoisoned test lock")
+            .take(events)
+            .expect("take should be present");
+        assert_eq!(connecting.generation, second);
+        assert_eq!(connecting.wire_generation, 8);
+        assert!(matches!(
+            connecting.kind,
+            super::super::ProviderEventKind::Connecting
+        ));
+        events_tx
+            .send(crate::rithmic_realtime::RithmicRealtimeEvent::Heartbeat(
+                7, None,
+            ))
+            .expect("send test message");
+        assert!(
+            binding
+                .lock()
+                .expect("unpoisoned test lock")
+                .take(events)
+                .is_none(),
+            "old wire event is retired"
+        );
     }
 
     #[test]
@@ -1145,54 +1291,42 @@ mod tests {
         );
         let first = registry
             .connect("rithmic", clock.monotonic())
-            .unwrap()
-            .unwrap();
+            .expect("test connection")
+            .expect("registry should be present");
         assert!(queued.try_recv().is_err(), "binding never opens a socket");
-        events_tx.send(Wire::Connected(7)).unwrap();
-        let initial = binding.lock().unwrap().take(&events).unwrap();
+        events_tx
+            .send(Wire::Connected(7))
+            .expect("send test message");
+        let initial = binding
+            .lock()
+            .expect("unpoisoned test lock")
+            .take(&events)
+            .expect("take should be present");
         assert_eq!(initial.generation, first);
         assert!(matches!(
             initial.kind,
             super::super::ProviderEventKind::Connected
         ));
-        for revision in 0..5 {
-            let mut demand = ProviderDemand::default();
-            demand
-                .explicit_trade_ids
-                .insert(format!("selection-{revision}"));
-            assert!(registry.apply_demand("rithmic", &demand).unwrap());
-            assert!(matches!(
-                queued.try_recv().unwrap(),
-                crate::rithmic_realtime::RithmicRealtimeControl::Subscribe(_)
-            ));
-            assert!(
-                registry
-                    .connect("rithmic", clock.monotonic())
-                    .unwrap()
-                    .is_none()
-            );
-        }
-        events_tx.send(Wire::Connecting(8)).unwrap();
-        let replaced = binding.lock().unwrap().take(&events).unwrap();
+        assert_subscriptions_reuse_connection(&mut registry, &clock, &queued);
+        events_tx
+            .send(Wire::Connecting(8))
+            .expect("send test message");
+        let replaced = binding
+            .lock()
+            .expect("unpoisoned test lock")
+            .take(&events)
+            .expect("take should be present");
         assert_eq!(replaced.generation, first);
         assert!(matches!(
             replaced.kind,
             super::super::ProviderEventKind::TransportReplaced
         ));
-        let second = registry.rebind("rithmic").unwrap().unwrap();
+        let second = registry
+            .rebind("rithmic")
+            .expect("rebind should succeed")
+            .expect("registry.rebind should be present");
         assert_ne!(first, second);
         assert!(queued.try_recv().is_err(), "rebind never opens a socket");
-        let connecting = binding.lock().unwrap().take(&events).unwrap();
-        assert_eq!(connecting.generation, second);
-        assert_eq!(connecting.wire_generation, 8);
-        assert!(matches!(
-            connecting.kind,
-            super::super::ProviderEventKind::Connecting
-        ));
-        events_tx.send(Wire::Heartbeat(7, None)).unwrap();
-        assert!(
-            binding.lock().unwrap().take(&events).is_none(),
-            "old wire event is retired"
-        );
+        assert_rebound_wire(&binding, &events_tx, &events, second);
     }
 }

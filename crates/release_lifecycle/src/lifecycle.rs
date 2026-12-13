@@ -3,8 +3,7 @@
 //! Packaging supplies the small stable launcher that calls this boundary. The
 //! desktop never replaces or deletes itself.
 
-#[cfg(target_os = "windows")]
-#[cfg_attr(not(test), allow(unused_imports))]
+#[cfg(all(test, target_os = "windows"))]
 use std::os::windows::fs::OpenOptionsExt;
 use std::{
     collections::BTreeSet,
@@ -870,6 +869,35 @@ impl ReleaseInstaller {
         self.version_path(release)
     }
 
+    fn check_candidate_readiness<H: LifecycleHooks>(
+        &self,
+        journal: &mut UpdateJournal,
+        hooks: &H,
+    ) -> Result<(), LifecycleError> {
+        // Readiness runs the candidate on a copy of the user's data before the active
+        // pointer moves, and its outcome is journaled first, so recovery never has to run
+        // candidate code to decide whether the update stands.
+        if hooks.health_check(&journal.candidate).is_err() {
+            journal.state = UpdateState::RollingBack;
+            self.write_update_journal(journal)?;
+            self.restore_previous_after_candidate_failure(journal)?;
+            self.remove_update_journal()?;
+            return Err(LifecycleError::HealthCheckFailed);
+        }
+        journal.state = UpdateState::ReadinessPassed;
+        self.write_update_journal(journal)
+    }
+
+    fn installation_policy(&self, previous: Option<&ActiveRelease>) -> ReleasePolicy {
+        let mut policy = self.policy.clone();
+        if let Some(active) = previous {
+            policy.minimum_install_generation = policy
+                .minimum_install_generation
+                .max(active.install_generation.saturating_add(1));
+        }
+        policy
+    }
+
     /// Stages, verifies, activates, health-checks, and cleans one release.
     ///
     /// `bundle_root` is a packaging-owned download directory and is never used
@@ -890,12 +918,7 @@ impl ReleaseInstaller {
         }
         let previous = self.audit_active_release()?;
         let previous_retained = self.retained_known_good_release()?;
-        let mut policy = self.policy.clone();
-        if let Some(active) = &previous {
-            policy.minimum_install_generation = policy
-                .minimum_install_generation
-                .max(active.install_generation.saturating_add(1));
-        }
+        let policy = self.installation_policy(previous.as_ref());
         verify_release_manifest(signed, &self.verifying_key, &policy)?;
         let directory_name = format!(
             "{:020}-{}",
@@ -940,18 +963,7 @@ impl ReleaseInstaller {
             }
             return Err(error);
         }
-        // Readiness runs the candidate on a copy of the user's data before the active
-        // pointer moves, and its outcome is journaled first, so recovery never has to run
-        // candidate code to decide whether the update stands.
-        if hooks.health_check(&candidate).is_err() {
-            journal.state = UpdateState::RollingBack;
-            self.write_update_journal(&journal)?;
-            self.restore_previous_after_candidate_failure(&journal)?;
-            self.remove_update_journal()?;
-            return Err(LifecycleError::HealthCheckFailed);
-        }
-        journal.state = UpdateState::ReadinessPassed;
-        self.write_update_journal(&journal)?;
+        self.check_candidate_readiness(&mut journal, hooks)?;
         self.commit_pointer(&candidate)?;
         journal.state = UpdateState::Cleanup;
         self.write_update_journal(&journal)?;
@@ -1453,10 +1465,9 @@ impl ReleaseInstaller {
         })
     }
 
-    fn resume_retained_rollback<H: LifecycleHooks>(
+    fn verify_rollback_marker(
         &self,
-        mut journal: RetainedRollbackJournal,
-        hooks: &H,
+        journal: &RetainedRollbackJournal,
     ) -> Result<(), LifecycleError> {
         let retained_marker = self.read_retained_known_good()?;
         match journal.state {
@@ -1476,6 +1487,15 @@ impl ReleaseInstaller {
             }
             _ => {}
         }
+        Ok(())
+    }
+
+    fn resume_retained_rollback<H: LifecycleHooks>(
+        &self,
+        mut journal: RetainedRollbackJournal,
+        hooks: &H,
+    ) -> Result<(), LifecycleError> {
+        self.verify_rollback_marker(&journal)?;
         let mut rollback_policy = self.policy.clone();
         rollback_policy.minimum_install_generation = 0;
         self.audit_release(&journal.target, &rollback_policy)?;
@@ -1886,6 +1906,56 @@ fn native_legacy_cache_root() -> Result<PathBuf, LifecycleError> {
     }
 }
 
+fn native_vault_entries() -> Vec<VaultEntry> {
+    vec![
+        VaultEntry {
+            service: "com.aeris.terminal".to_string(),
+            key: "provider-rithmic-login-v2".to_string(),
+        },
+        // Earlier builds kept a Rithmic Test-only login under this key.
+        VaultEntry {
+            service: "com.aeris.terminal".to_string(),
+            key: "provider-rithmic-test-default-v1".to_string(),
+        },
+        VaultEntry {
+            service: "com.aeris.account".to_string(),
+            key: "account-refresh-default-v1".to_string(),
+        },
+        VaultEntry {
+            service: "com.aeris.account".to_string(),
+            key: "account-entitlement-lease-v1".to_string(),
+        },
+        VaultEntry {
+            service: "com.aeris.account".to_string(),
+            key: "account-entitlement-directory-v1".to_string(),
+        },
+        VaultEntry {
+            service: "com.aeris.account".to_string(),
+            key: "account-device-key-v1".to_string(),
+        },
+        VaultEntry {
+            service: "com.aeris.account".to_string(),
+            key: "account-profile-v1".to_string(),
+        },
+        VaultEntry {
+            service: "aeris-context-data".to_string(),
+            key: "eia_api_key".to_string(),
+        },
+        VaultEntry {
+            service: "aeris-context-data".to_string(),
+            key: "usda_api_key".to_string(),
+        },
+        VaultEntry {
+            service: "aeris-context-data".to_string(),
+            key: "data_gov_api_key".to_string(),
+        },
+        VaultEntry {
+            service: "aeris-context-data".to_string(),
+            key: "fred_api_key".to_string(),
+        },
+    ]
+}
+
 /// Builds the versioned inventory for all currently owned native artifacts.
 ///
 /// # Errors
@@ -1943,53 +2013,7 @@ pub fn native_installation_inventory(
         cache_roots: vec![cache],
         log_roots: vec![logs],
         legacy_cleanup_roots,
-        vault_entries: vec![
-            VaultEntry {
-                service: "com.aeris.terminal".to_string(),
-                key: "provider-rithmic-login-v2".to_string(),
-            },
-            // Earlier builds kept a Rithmic Test-only login under this key.
-            VaultEntry {
-                service: "com.aeris.terminal".to_string(),
-                key: "provider-rithmic-test-default-v1".to_string(),
-            },
-            VaultEntry {
-                service: "com.aeris.account".to_string(),
-                key: "account-refresh-default-v1".to_string(),
-            },
-            VaultEntry {
-                service: "com.aeris.account".to_string(),
-                key: "account-entitlement-lease-v1".to_string(),
-            },
-            VaultEntry {
-                service: "com.aeris.account".to_string(),
-                key: "account-entitlement-directory-v1".to_string(),
-            },
-            VaultEntry {
-                service: "com.aeris.account".to_string(),
-                key: "account-device-key-v1".to_string(),
-            },
-            VaultEntry {
-                service: "com.aeris.account".to_string(),
-                key: "account-profile-v1".to_string(),
-            },
-            VaultEntry {
-                service: "aeris-context-data".to_string(),
-                key: "eia_api_key".to_string(),
-            },
-            VaultEntry {
-                service: "aeris-context-data".to_string(),
-                key: "usda_api_key".to_string(),
-            },
-            VaultEntry {
-                service: "aeris-context-data".to_string(),
-                key: "data_gov_api_key".to_string(),
-            },
-            VaultEntry {
-                service: "aeris-context-data".to_string(),
-                key: "fred_api_key".to_string(),
-            },
-        ],
+        vault_entries: native_vault_entries(),
         registrations,
     })
 }
@@ -3479,7 +3503,7 @@ mod tests {
         installer
             .write_update_journal(&UpdateJournal {
                 state: UpdateState::ReadinessPassed,
-                candidate: candidate.clone(),
+                candidate,
                 previous: Some(previous.clone()),
                 previous_retained: None,
             })
@@ -3549,11 +3573,8 @@ mod tests {
         let _ = remove_owned_path(&root);
     }
 
-    #[test]
-    fn readiness_passed_recovery_finishes_after_partial_known_good_rotation_without_running_the_candidate()
-     {
-        let root = temporary_root("rollback-after-partial-cleanup");
-        let (first, key, first_bundle) = release(&root, 1);
+    fn first_install(root: &Path) -> (ReleaseInstaller, ActiveRelease, SigningKey) {
+        let (first, key, first_bundle) = release(root, 1);
         let installer = ReleaseInstaller::new(
             root.join("install"),
             key.verifying_key(),
@@ -3564,16 +3585,28 @@ mod tests {
             .install(&first, &first_bundle, &Hooks::default())
             .expect("first install")
             .active;
-        let (second, _, second_bundle) = release(&root, 2);
-        let second = sign_release_manifest(second.manifest, &key).expect("same key");
-        let candidate = ActiveRelease {
+        (installer, previous, key)
+    }
+
+    fn recovery_candidate(second: &SignedReleaseManifest) -> ActiveRelease {
+        ActiveRelease {
             release_identity: second.manifest.release_identity.clone(),
             install_generation: second.manifest.install_generation,
             directory_name: format!(
                 "{:020}-{}",
                 second.manifest.install_generation, second.manifest.release_identity
             ),
-        };
+        }
+    }
+
+    #[test]
+    fn readiness_passed_recovery_finishes_after_partial_known_good_rotation_without_running_the_candidate()
+     {
+        let root = temporary_root("rollback-after-partial-cleanup");
+        let (installer, previous, key) = first_install(&root);
+        let (second, _, second_bundle) = release(&root, 2);
+        let second = sign_release_manifest(second.manifest, &key).expect("same key");
+        let candidate = recovery_candidate(&second);
         let candidate_root = installer.version_path(&candidate).expect("candidate path");
         ReleaseInstaller::stage(&second, &second_bundle, &candidate_root).expect("stage candidate");
         installer
@@ -3673,7 +3706,7 @@ mod tests {
         installer
             .write_update_journal(&UpdateJournal {
                 state: UpdateState::RollingBack,
-                candidate: candidate.clone(),
+                candidate,
                 previous: Some(previous.clone()),
                 previous_retained: None,
             })
@@ -4031,27 +4064,10 @@ mod tests {
             UpdateState::Cleanup,
         ] {
             let root = temporary_root(&format!("recover-{state:?}"));
-            let (first, key, first_bundle) = release(&root, 1);
-            let installer = ReleaseInstaller::new(
-                root.join("install"),
-                key.verifying_key(),
-                ReleasePolicy::native(0),
-            )
-            .expect("installer");
-            let previous = installer
-                .install(&first, &first_bundle, &Hooks::default())
-                .expect("first install")
-                .active;
+            let (installer, previous, key) = first_install(&root);
             let (second, _, second_bundle) = release(&root, 2);
             let second = sign_release_manifest(second.manifest, &key).expect("same key");
-            let candidate = ActiveRelease {
-                release_identity: second.manifest.release_identity.clone(),
-                install_generation: second.manifest.install_generation,
-                directory_name: format!(
-                    "{:020}-{}",
-                    second.manifest.install_generation, second.manifest.release_identity
-                ),
-            };
+            let candidate = recovery_candidate(&second);
             let candidate_root = installer.version_path(&candidate).expect("candidate path");
             fs::create_dir_all(candidate_root.parent().expect("versions root"))
                 .expect("versions root");
@@ -4214,17 +4230,7 @@ mod tests {
     #[test]
     fn locked_old_release_defers_cleanup_without_completing_update() {
         let root = temporary_root("old-release-locked");
-        let (first, key, first_bundle) = release(&root, 1);
-        let installer = ReleaseInstaller::new(
-            root.join("install"),
-            key.verifying_key(),
-            ReleasePolicy::native(0),
-        )
-        .expect("installer");
-        let first_active = installer
-            .install(&first, &first_bundle, &Hooks::default())
-            .expect("first install")
-            .active;
+        let (installer, first_active, key) = first_install(&root);
         let (second, _, second_bundle) = release(&root, 2);
         let second = sign_release_manifest(second.manifest, &key).expect("same key");
         installer

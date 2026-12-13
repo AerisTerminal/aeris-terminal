@@ -547,6 +547,59 @@ mod tests {
     use aeris_trading::venue::BrokerOrderKind;
     use aeris_trading::{OrderEventReason, OrderType, TimeInForce};
 
+    fn assert_simulated_transitions(status: OrderStatus) {
+        use OrderStatus as S;
+        let mut order = super::super::tests::order(1, status);
+        order.order_type = OrderType::StopLimit;
+        order.stop_price = order.limit_price;
+        order.time_in_force = TimeInForce::Day;
+        order.expires_at_unix_nanos = Some(2);
+        let active = matches!(status, S::Working | S::PartiallyFilled);
+        let open = matches!(status, S::Inactive | S::Working | S::PartiallyFilled);
+        for (edge, result, allowed) in [
+            (
+                "activate",
+                activate(order.clone(), 2),
+                status == S::Inactive,
+            ),
+            (
+                "modify",
+                modify_with_cause(order.clone(), ModificationCause::Management, 2).map(|(o, _)| o),
+                active,
+            ),
+            (
+                "resize",
+                resize(
+                    order.clone(),
+                    FixedPoint::try_new(3, 0).expect("quantity"),
+                    ResizeCause::CoverageGrow,
+                    2,
+                )
+                .map(|(o, _)| o),
+                open,
+            ),
+            (
+                "trigger",
+                trigger(order.clone(), 2).map(|(order, _)| order),
+                status == S::Working,
+            ),
+            ("fill", fill_simulated(order.clone(), 2), active),
+            (
+                "cancel",
+                cancel_with_cause(order.clone(), CancellationCause::Cascade, 2).map(|(o, _)| o),
+                open,
+            ),
+            ("expire", expire(order.clone(), 2), open),
+            ("reject", reject(order.clone(), 2), status == S::Pending),
+        ] {
+            assert_eq!(result.is_ok(), allowed, "{status:?} {edge}");
+            if let Ok(updated) = result {
+                assert_eq!(updated.revision, order.revision + 1, "{status:?} {edge}");
+                assert_eq!(updated.updated_unix_nanos, 2, "{status:?} {edge}");
+                assert_eq!(updated.accepted_unix_nanos, order.accepted_unix_nanos);
+            }
+        }
+    }
     #[test]
     fn simulated_lifecycle_transition_table() {
         use OrderStatus as S;
@@ -563,62 +616,12 @@ mod tests {
             S::Rejected,
         ];
         for status in statuses {
-            let mut order = super::super::tests::order(1, status);
-            order.order_type = OrderType::StopLimit;
-            order.stop_price = order.limit_price;
-            order.time_in_force = TimeInForce::Day;
-            order.expires_at_unix_nanos = Some(2);
-            let active = matches!(status, S::Working | S::PartiallyFilled);
-            let open = matches!(status, S::Inactive | S::Working | S::PartiallyFilled);
-            for (edge, result, allowed) in [
-                (
-                    "activate",
-                    activate(order.clone(), 2),
-                    status == S::Inactive,
-                ),
-                (
-                    "modify",
-                    modify_with_cause(order.clone(), ModificationCause::Management, 2)
-                        .map(|(o, _)| o),
-                    active,
-                ),
-                (
-                    "resize",
-                    resize(
-                        order.clone(),
-                        FixedPoint::try_new(3, 0).expect("quantity"),
-                        ResizeCause::CoverageGrow,
-                        2,
-                    )
-                    .map(|(o, _)| o),
-                    open,
-                ),
-                (
-                    "trigger",
-                    trigger(order.clone(), 2).map(|(order, _)| order),
-                    status == S::Working,
-                ),
-                ("fill", fill_simulated(order.clone(), 2), active),
-                (
-                    "cancel",
-                    cancel_with_cause(order.clone(), CancellationCause::Cascade, 2).map(|(o, _)| o),
-                    open,
-                ),
-                ("expire", expire(order.clone(), 2), open),
-                ("reject", reject(order.clone(), 2), status == S::Pending),
-            ] {
-                assert_eq!(result.is_ok(), allowed, "{status:?} {edge}");
-                if let Ok(updated) = result {
-                    assert_eq!(updated.revision, order.revision + 1, "{status:?} {edge}");
-                    assert_eq!(updated.updated_unix_nanos, 2, "{status:?} {edge}");
-                    assert_eq!(updated.accepted_unix_nanos, order.accepted_unix_nanos);
-                }
-            }
+            assert_simulated_transitions(status);
         }
     }
 
     #[test]
-    fn simulated_lifecycle_causes_and_deadlines() {
+    fn simulated_modification_and_cancellation_causes() {
         use OrderStatus as S;
         for cause in [
             ModificationCause::User,
@@ -646,6 +649,10 @@ mod tests {
             assert_eq!(reason, cause.reason());
             assert_eq!(cancelled.terminal_unix_nanos, Some(2));
         }
+    }
+    #[test]
+    fn simulated_lifecycle_causes_and_deadlines() {
+        use OrderStatus as S;
         let working = super::super::tests::order(1, S::Working);
         assert!(trigger(working.clone(), 2).is_err(), "only stops trigger");
         let mut stop = working.clone();
@@ -754,6 +761,33 @@ mod tests {
         assert!(fill_simulated(filled, 3).is_err());
     }
 
+    fn assert_cancelled_order_cannot_reopen(pending: &Order, report: &BrokerOrder) {
+        let (cancelled, _) = broker_report(
+            pending,
+            report,
+            BrokerOrderState::Cancelled,
+            false,
+            false,
+            6,
+        )
+        .expect("cancel report")
+        .expect("transition");
+        assert_eq!(
+            (cancelled.revision, cancelled.terminal_unix_nanos),
+            (4, Some(6))
+        );
+        assert!(
+            broker_report(
+                &cancelled,
+                report,
+                BrokerOrderState::Accepted,
+                false,
+                false,
+                7
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn broker_report_is_idempotent_and_terminal_reports_cannot_reopen() {
         let mut pending = super::super::tests::order(1, OrderStatus::Pending);
@@ -811,31 +845,7 @@ mod tests {
             .expect("pending acceptance")
             .is_none()
         );
-        let (cancelled, _) = broker_report(
-            &pending,
-            &report,
-            BrokerOrderState::Cancelled,
-            false,
-            false,
-            6,
-        )
-        .expect("cancel report")
-        .expect("transition");
-        assert_eq!(
-            (cancelled.revision, cancelled.terminal_unix_nanos),
-            (4, Some(6))
-        );
-        assert!(
-            broker_report(
-                &cancelled,
-                &report,
-                BrokerOrderState::Accepted,
-                false,
-                false,
-                7
-            )
-            .is_err()
-        );
+        assert_cancelled_order_cannot_reopen(&pending, &report);
     }
 
     #[test]
@@ -882,53 +892,30 @@ mod tests {
 
     #[test]
     fn broker_deal_transition_table_preserves_pending_and_terminal_states() {
+        use OrderStatus as S;
         let cases = [
-            (OrderStatus::Inactive, None, None),
+            (S::Inactive, None, None),
+            (S::Pending, Some(S::PartiallyFilled), Some(S::Filled)),
+            (S::Working, Some(S::PartiallyFilled), Some(S::Filled)),
             (
-                OrderStatus::Pending,
-                Some(OrderStatus::PartiallyFilled),
-                Some(OrderStatus::Filled),
+                S::PartiallyFilled,
+                Some(S::PartiallyFilled),
+                Some(S::Filled),
             ),
             (
-                OrderStatus::Working,
-                Some(OrderStatus::PartiallyFilled),
-                Some(OrderStatus::Filled),
+                S::PendingModify,
+                Some(S::PendingModify),
+                Some(S::PendingModify),
             ),
             (
-                OrderStatus::PartiallyFilled,
-                Some(OrderStatus::PartiallyFilled),
-                Some(OrderStatus::Filled),
+                S::PendingCancel,
+                Some(S::PendingCancel),
+                Some(S::PendingCancel),
             ),
-            (
-                OrderStatus::PendingModify,
-                Some(OrderStatus::PendingModify),
-                Some(OrderStatus::PendingModify),
-            ),
-            (
-                OrderStatus::PendingCancel,
-                Some(OrderStatus::PendingCancel),
-                Some(OrderStatus::PendingCancel),
-            ),
-            (
-                OrderStatus::Filled,
-                Some(OrderStatus::Filled),
-                Some(OrderStatus::Filled),
-            ),
-            (
-                OrderStatus::Cancelled,
-                Some(OrderStatus::Cancelled),
-                Some(OrderStatus::Cancelled),
-            ),
-            (
-                OrderStatus::Expired,
-                Some(OrderStatus::Expired),
-                Some(OrderStatus::Expired),
-            ),
-            (
-                OrderStatus::Rejected,
-                Some(OrderStatus::Rejected),
-                Some(OrderStatus::Rejected),
-            ),
+            (S::Filled, Some(S::Filled), Some(S::Filled)),
+            (S::Cancelled, Some(S::Cancelled), Some(S::Cancelled)),
+            (S::Expired, Some(S::Expired), Some(S::Expired)),
+            (S::Rejected, Some(S::Rejected), Some(S::Rejected)),
         ];
         for (status, partial_status, complete_status) in cases {
             for (filled_units, expected) in [(1, partial_status), (2, complete_status)] {

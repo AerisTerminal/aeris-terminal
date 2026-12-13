@@ -38,26 +38,30 @@ struct Config {
     out: Option<PathBuf>,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            provider: "hyperliquid".to_owned(),
+            symbols: ["BTC", "ETH", "SOL", "HYPE", "AMD", "XYZ100"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            intervals: vec![ChartInterval::Minute15, ChartInterval::Hour1],
+            target_bars: 1500,
+            strategy_mode: "all".to_owned(),
+            commission_bps: 4.0,
+            capital: 10_000.0,
+            root: std::env::temp_dir()
+                .join("aeris_validation")
+                .join("strategy_probe"),
+            out: None,
+        }
+    }
+}
+
 impl Config {
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
-        let mut provider = "hyperliquid".to_string();
-        let mut symbols = vec![
-            "BTC".to_string(),
-            "ETH".to_string(),
-            "SOL".to_string(),
-            "HYPE".to_string(),
-            "AMD".to_string(),
-            "XYZ100".to_string(),
-        ];
-        let mut intervals = vec![ChartInterval::Minute15, ChartInterval::Hour1];
-        let mut target_bars = 1500usize;
-        let mut strategy_mode = "all".to_string();
-        let mut commission_bps = 4.0;
-        let mut capital = 10_000.0;
-        let mut root = std::env::temp_dir()
-            .join("aeris_validation")
-            .join("strategy_probe");
-        let mut out = None;
+        let mut config = Self::default();
 
         let mut iter = args.into_iter();
         while let Some(flag) = iter.next() {
@@ -65,9 +69,9 @@ impl Config {
                 .next()
                 .ok_or_else(|| format!("missing value for {flag}"))?;
             match flag.as_str() {
-                "--provider" => provider = val,
+                "--provider" => config.provider = val,
                 "--symbols" => {
-                    symbols = val
+                    config.symbols = val
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -75,7 +79,7 @@ impl Config {
                         .collect();
                 }
                 "--intervals" => {
-                    intervals = val
+                    config.intervals = val
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -83,43 +87,33 @@ impl Config {
                         .collect::<Result<Vec<_>, _>>()?;
                 }
                 "--bars" => {
-                    target_bars = val
+                    config.target_bars = val
                         .parse::<usize>()
                         .map_err(|_| format!("invalid --bars value: {val}"))?;
                 }
-                "--strategy" => strategy_mode = val,
+                "--strategy" => config.strategy_mode = val,
                 "--commission-bps" => {
-                    commission_bps = val
+                    config.commission_bps = val
                         .parse::<f64>()
                         .map_err(|_| format!("invalid --commission-bps: {val}"))?;
                 }
                 "--capital" => {
-                    capital = val
+                    config.capital = val
                         .parse::<f64>()
                         .map_err(|_| format!("invalid --capital: {val}"))?;
                 }
-                "--validation-root" => root = PathBuf::from(val),
-                "--out" => out = Some(PathBuf::from(val)),
+                "--validation-root" => config.root = PathBuf::from(val),
+                "--out" => config.out = Some(PathBuf::from(val)),
                 other => return Err(format!("unknown flag: {other}")),
             }
         }
-        if symbols.is_empty() {
+        if config.symbols.is_empty() {
             return Err("--symbols must not be empty".to_string());
         }
-        if intervals.is_empty() {
+        if config.intervals.is_empty() {
             return Err("--intervals must not be empty".to_string());
         }
-        Ok(Self {
-            provider,
-            symbols,
-            intervals,
-            target_bars,
-            strategy_mode,
-            commission_bps,
-            capital,
-            root,
-            out,
-        })
+        Ok(config)
     }
 }
 
@@ -220,22 +214,12 @@ fn fetch_history(
     target_bars: usize,
 ) -> ProbeResult<(InstrumentDescriptor, Vec<MarketBar>)> {
     let mut cap = SeriesCapture::new(generation);
-    let instrument_id = if symbol.contains(':') {
-        format!("{provider}:builder:{symbol}")
-    } else {
-        format!("{provider}:perp:{symbol}")
-    };
     market(service.select_and_demand(
         CLIENT,
         SelectionRequest {
             consumer_id: CONSUMER,
             generation,
-            instrument: InstrumentRequest::Ref(InstrumentRef {
-                provider_id: provider.into(),
-                instrument_id,
-                entitlement_id: format!("{provider}-public"),
-                query: Some(symbol.into()),
-            }),
+            instrument: probe_instrument(provider, symbol),
             interval,
             streams: StreamRequirements::BARS,
             viewport: None,
@@ -298,6 +282,20 @@ fn fetch_history(
     Ok((descriptor, cap.bars))
 }
 
+fn probe_instrument(provider: &str, symbol: &str) -> InstrumentRequest {
+    let instrument_id = if symbol.contains(':') {
+        format!("{provider}:builder:{symbol}")
+    } else {
+        format!("{provider}:perp:{symbol}")
+    };
+    InstrumentRequest::Ref(InstrumentRef {
+        provider_id: provider.into(),
+        instrument_id,
+        entitlement_id: format!("{provider}-public"),
+        query: Some(symbol.into()),
+    })
+}
+
 fn to_columnar(descriptor: &InstrumentDescriptor, bars: &[MarketBar]) -> StudySandboxColumnarBars {
     let mut ts = Vec::with_capacity(bars.len());
     let mut open = Vec::with_capacity(bars.len());
@@ -344,7 +342,10 @@ struct StrategySummaryRow {
     total_trades: usize,
 }
 
-#[allow(clippy::too_many_lines)] // one linear probe pipeline: fetch, run strategies, print the matrix and summary, optionally write JSON.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear probe pipeline: fetch, run strategies, print the matrix and summary, optionally write JSON."
+)]
 fn run(cfg: &Config) -> ProbeResult<()> {
     let root = initialize_data_root(DataRootMode::Validation {
         root: cfg.root.clone(),
@@ -463,9 +464,10 @@ fn run(cfg: &Config) -> ProbeResult<()> {
             .filter(|r| r.report.net_profit_pct > 0.0)
             .count();
         let total_trades: usize = rows.iter().map(|r| r.report.total_trades).sum();
-        // count is a strategy-run tally, far below f64's exact integer range.
-        #[allow(clippy::cast_precision_loss)]
-        let count_f64 = count as f64;
+        let count_f64 = f64::from(
+            u32::try_from(count)
+                .map_err(|_| ProbeError::Runtime("strategy tally exceeds u32".to_owned()))?,
+        );
         let avg_net = rows.iter().map(|r| r.report.net_profit_pct).sum::<f64>() / count_f64;
         let avg_pf = rows.iter().map(|r| r.report.profit_factor).sum::<f64>() / count_f64;
         let avg_wr = rows.iter().map(|r| r.report.win_rate_pct).sum::<f64>() / count_f64;

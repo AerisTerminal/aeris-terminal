@@ -75,11 +75,13 @@ pub fn fetch(
     let page = client.fetch_klines(
         sym_ref.kind,
         &sym_ref.wire_symbol,
-        series.period,
-        start_millis,
-        end_millis,
-        maximum_bars,
-        now_millis,
+        &crate::http::CandleRequest {
+            period: series.period,
+            start_millis,
+            end_millis,
+            limit: maximum_bars,
+            now_millis,
+        },
         BinanceHttpConfig::default(),
         stop,
     )?;
@@ -88,6 +90,13 @@ pub fn fetch(
             "Binance history request was cancelled".to_string(),
         ));
     }
+    history_snapshot(page, ranged)
+}
+
+fn history_snapshot(
+    page: crate::candles::BinanceCandlePage,
+    ranged: bool,
+) -> CryptoResult<ProviderHistorySnapshot> {
     let price_scale = u8::try_from(NORMALIZED_PRICE_SCALE)
         .map_err(|_| CryptoError::History("Binance price scale is invalid".to_string()))?;
     let quantity_scale = u8::try_from(NORMALIZED_QUANTITY_SCALE)

@@ -34,7 +34,7 @@ pub const DEFAULT_SANDBOX_STACK_BYTES: usize = 512 * 1024;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StudySandboxLimits {
     pub max_instruction_fuel: u64,
-    pub max_deadline_ms: u64,
+    pub deadline_ms: u64,
     pub max_memory_bytes: usize,
     pub max_stack_bytes: usize,
     pub max_output_points: usize,
@@ -47,7 +47,7 @@ impl Default for StudySandboxLimits {
     fn default() -> Self {
         Self {
             max_instruction_fuel: DEFAULT_SANDBOX_FUEL_LIMIT,
-            max_deadline_ms: DEFAULT_SANDBOX_DEADLINE_MS,
+            deadline_ms: DEFAULT_SANDBOX_DEADLINE_MS,
             max_memory_bytes: DEFAULT_SANDBOX_MEMORY_BYTES,
             max_stack_bytes: DEFAULT_SANDBOX_STACK_BYTES,
             max_output_points: 16_384,
@@ -167,14 +167,20 @@ pub fn validate_sandbox_package(
     {
         return Err(StudySandboxAdmissionError::InvalidArtifactDigest);
     }
-    let req = &header.requested_limits;
+    validate_requested_limits(&header.requested_limits, host_limits)
+}
+
+fn validate_requested_limits(
+    req: &StudySandboxLimits,
+    host_limits: &StudySandboxLimits,
+) -> Result<(), StudySandboxAdmissionError> {
     if req.max_instruction_fuel == 0 || req.max_instruction_fuel > host_limits.max_instruction_fuel
     {
         return Err(StudySandboxAdmissionError::ResourceLimitExceeded(
             "instruction_fuel",
         ));
     }
-    if req.max_deadline_ms == 0 || req.max_deadline_ms > host_limits.max_deadline_ms {
+    if req.deadline_ms == 0 || req.deadline_ms > host_limits.deadline_ms {
         return Err(StudySandboxAdmissionError::ResourceLimitExceeded(
             "deadline_ms",
         ));
@@ -449,7 +455,7 @@ mod tests {
         assert!(registry.resolve_exact("user.ksr6", 2).is_none());
 
         // Length mismatch rejects without disturbing rev 1.
-        let mut bad_len = header.clone();
+        let mut bad_len = header;
         bad_len.implementation_revision = 2;
         bad_len.artifact_bytes = 16;
         assert_eq!(

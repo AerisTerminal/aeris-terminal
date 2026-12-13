@@ -129,14 +129,12 @@ impl WorkspaceSurface {
                 study
             })
             .collect::<Vec<_>>();
-        self.studies
-            .defer_restored(restored.iter().map(|persisted| PendingRuntimeStudyState {
-                persisted: persisted.clone(),
-                resolved_chart_series: None,
-                remove_on_registration: false,
-                persist_on_registration: true,
-                blocked: false,
-            }));
+        self.studies.defer_restored(
+            restored
+                .iter()
+                .cloned()
+                .map(PendingRuntimeStudyState::edited),
+        );
         self.persistence.mark_dirty();
         self.synchronize_runtime_studies(cx);
         restored

@@ -28,7 +28,7 @@ use aeris_bybit_market_adapter::{
 use aeris_coinbase_market_adapter::{
     COINBASE_WS_URL, CoinbaseBookApplyOutcome, CoinbaseBookState, CoinbaseWsEvent,
 };
-use aeris_crypto_common::{BookLevelUpdate, LiquidationLedger, LocalOrderBook};
+use aeris_crypto_common::{BookLevelUpdate, LocalOrderBook};
 use aeris_hyperliquid_market_adapter::{HYPERLIQUID_WS_URL, WsClientEvent as HlWsEvent};
 use aeris_market_data::AggressorSide;
 use aeris_observability::diagnostic;
@@ -55,7 +55,6 @@ const DEPTH_SNAPSHOT_CAP: usize = 1_000;
 const DEPTH_RESYNC_CHANNEL_CAP: usize = 32;
 const INGRESS_RETRY_SLEEP: Duration = Duration::from_millis(2);
 const IDLE_WAIT_INTERVAL: Duration = Duration::from_millis(250);
-const ONE_FIXED: i64 = 100_000_000;
 /// Short static placeholder passed to exchange decoders whose output is unpacked
 /// into compact `VenueTradeItem` values on the same venue thread.
 const VENUE_TEMP_TAG: &str = "v";
@@ -523,15 +522,16 @@ impl VenuePool {
             match thread::Builder::new()
                 .name(lane.thread_name().to_string())
                 .spawn(move || {
-                    run_venue_lane(
+                    LaneWorker {
                         lane,
-                        &worker_control,
-                        &worker_tx,
-                        &worker_stop,
-                        &worker_session_stop,
-                        &worker_liqs,
+                        control: &worker_control,
+                        ingress_tx: &worker_tx,
+                        stop: &worker_stop,
+                        session_stop: &worker_session_stop,
+                        liquidations: &worker_liqs,
                         generation,
-                    );
+                    }
+                    .run();
                 }) {
                 Ok(handle) => {
                     self.lanes.insert(lane, SpawnedLane { control, handle });
@@ -733,81 +733,63 @@ impl LaneBooks {
     }
 
     fn publish_dirty(&mut self, lane: VenueLane, ingress_tx: &SyncSender<VenueIngress>) {
-        let venue = lane.venue();
+        let publish = |dirty: &mut bool, symbol_id, book: &LocalOrderBook, updated_at| {
+            *dirty = !send_book(ingress_tx, lane.venue(), symbol_id, book, updated_at);
+        };
         match self {
             Self::None => {}
             Self::Binance { books, .. } => {
                 for slot in books.values_mut() {
                     if slot.dirty && slot.sync.is_synced() {
-                        let msg = VenueIngress::BookSnapshot {
-                            venue,
-                            symbol_id: slot.symbol_id,
-                            book: slot.sync.local_book().clone(),
-                            updated_at: slot.updated_at,
-                        };
-                        if ingress_tx.try_send(msg).is_ok() {
-                            slot.dirty = false;
-                        }
+                        publish(
+                            &mut slot.dirty,
+                            slot.symbol_id,
+                            slot.sync.local_book(),
+                            slot.updated_at,
+                        );
                     }
                 }
             }
             Self::Bybit(books) => {
                 for slot in books.values_mut() {
                     if slot.dirty && slot.state.is_synced() {
-                        let msg = VenueIngress::BookSnapshot {
-                            venue,
-                            symbol_id: slot.symbol_id,
-                            book: slot.state.local_book().clone(),
-                            updated_at: slot.updated_at,
-                        };
-                        if ingress_tx.try_send(msg).is_ok() {
-                            slot.dirty = false;
-                        }
+                        publish(
+                            &mut slot.dirty,
+                            slot.symbol_id,
+                            slot.state.local_book(),
+                            slot.updated_at,
+                        );
                     }
                 }
             }
             Self::Okx(books) => {
                 for slot in books.values_mut() {
                     if slot.dirty && slot.state.is_synced() {
-                        let msg = VenueIngress::BookSnapshot {
-                            venue,
-                            symbol_id: slot.symbol_id,
-                            book: slot.state.local_book().clone(),
-                            updated_at: slot.updated_at,
-                        };
-                        if ingress_tx.try_send(msg).is_ok() {
-                            slot.dirty = false;
-                        }
+                        publish(
+                            &mut slot.dirty,
+                            slot.symbol_id,
+                            slot.state.local_book(),
+                            slot.updated_at,
+                        );
                     }
                 }
             }
             Self::Coinbase(books) => {
                 for slot in books.values_mut() {
                     if slot.dirty && slot.state.is_synced() {
-                        let msg = VenueIngress::BookSnapshot {
-                            venue,
-                            symbol_id: slot.symbol_id,
-                            book: slot.state.local_book().clone(),
-                            updated_at: slot.updated_at,
-                        };
-                        if ingress_tx.try_send(msg).is_ok() {
-                            slot.dirty = false;
-                        }
+                        publish(
+                            &mut slot.dirty,
+                            slot.symbol_id,
+                            slot.state.local_book(),
+                            slot.updated_at,
+                        );
                     }
                 }
             }
             Self::Hyperliquid(books) => {
                 for slot in books.values_mut() {
                     if slot.dirty && slot.book.is_synced() {
-                        let msg = VenueIngress::BookSnapshot {
-                            venue,
-                            symbol_id: slot.symbol_id,
-                            book: slot.book.clone(),
-                            updated_at: slot.updated_at,
-                        };
-                        if ingress_tx.try_send(msg).is_ok() {
-                            slot.dirty = false;
-                        }
+                        publish(&mut slot.dirty, slot.symbol_id, &slot.book, slot.updated_at);
                     }
                 }
             }
@@ -815,41 +797,142 @@ impl LaneBooks {
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn run_venue_lane(
-    lane: VenueLane,
-    control: &LaneControl,
+fn send_book(
     ingress_tx: &SyncSender<VenueIngress>,
-    stop: &Arc<AtomicBool>,
-    session_stop: &Arc<AtomicBool>,
-    liquidations: &Arc<SharedLiquidationLedgers>,
+    venue: VenueKind,
+    symbol_id: AggSymbolId,
+    book: &LocalOrderBook,
+    updated_at: Instant,
+) -> bool {
+    ingress_tx
+        .try_send(VenueIngress::BookSnapshot {
+            venue,
+            symbol_id,
+            book: book.clone(),
+            updated_at,
+        })
+        .is_ok()
+}
+
+#[derive(Clone, Copy)]
+struct LaneWorker<'a> {
+    lane: VenueLane,
+    control: &'a LaneControl,
+    ingress_tx: &'a SyncSender<VenueIngress>,
+    stop: &'a Arc<AtomicBool>,
+    session_stop: &'a Arc<AtomicBool>,
+    liquidations: &'a SharedLiquidationLedgers,
     generation: u64,
-) {
-    let mut backoff = VENUE_BACKOFF_INITIAL;
-    let mut binance_req_id: u64 = 1;
+}
 
-    loop {
-        let Some((mut applied_version, mut targets)) =
-            control.wait_until_non_empty_or_stop(stop, session_stop)
-        else {
-            return;
-        };
+struct LaneFeed<'a> {
+    worker: LaneWorker<'a>,
+    targets: VenueLaneTargets,
+    applied_version: u64,
+    subscribed_at: BTreeMap<AggSymbolId, i64>,
+    books: LaneBooks,
+    pending_trades: Vec<VenueTradeItem>,
+    local_seq: u64,
+    connected_at: Instant,
+    last_activity: Instant,
+    last_ping: Instant,
+    last_book_publish: Instant,
+}
 
+enum LaneUpdate {
+    Active,
+    Idle,
+    Failed,
+}
+
+impl LaneWorker<'_> {
+    fn run(self) {
+        let Self {
+            lane,
+            control,
+            stop,
+            session_stop,
+            ingress_tx,
+            ..
+        } = self;
+        let mut backoff = VENUE_BACKOFF_INITIAL;
+        let mut binance_req_id: u64 = 1;
+
+        loop {
+            let Some((applied_version, targets)) =
+                control.wait_until_non_empty_or_stop(stop, session_stop)
+            else {
+                return;
+            };
+            let Some(mut sock) = self.connect(&targets, &mut binance_req_id, backoff) else {
+                if should_stop(stop, session_stop) {
+                    return;
+                }
+                control.wait_backoff(backoff, stop, session_stop);
+                backoff = (backoff * 2).min(VENUE_BACKOFF_MAX);
+                continue;
+            };
+            let mut feed = LaneFeed::new(self, applied_version, targets);
+            if !send_ingress_checked(
+                ingress_tx,
+                VenueIngress::Connected { lane },
+                stop,
+                session_stop,
+            ) {
+                control.set_shutdown(None);
+                sock.close();
+                return;
+            }
+            let idle = feed.drive(&mut sock, &mut binance_req_id, &mut backoff);
+            control.set_shutdown(None);
+            sock.close();
+            if should_stop(stop, session_stop) {
+                return;
+            }
+            if !send_ingress_checked(
+                ingress_tx,
+                VenueIngress::Disconnected { lane },
+                stop,
+                session_stop,
+            ) {
+                return;
+            }
+            if feed.connected_at.elapsed() >= VENUE_HEALTHY_RESET_AFTER {
+                backoff = VENUE_BACKOFF_INITIAL;
+            }
+            if !idle {
+                control.wait_backoff(backoff, stop, session_stop);
+                backoff = (backoff * 2).min(VENUE_BACKOFF_MAX);
+            }
+        }
+    }
+
+    fn connect(
+        self,
+        targets: &VenueLaneTargets,
+        binance_req_id: &mut u64,
+        backoff: Duration,
+    ) -> Option<MarketSocket> {
+        let Self {
+            lane,
+            control,
+            stop,
+            session_stop,
+            ..
+        } = self;
         let (mut sock, shutdown_handle) =
             match MarketSocket::connect(lane.ws_url(), AGGREGATED_VENUE_TIMEOUT, session_stop) {
                 Ok(pair) => pair,
                 Err(error) => {
                     if should_stop(stop, session_stop) {
-                        return;
+                        return None;
                     }
                     diagnostic!(
                         "Aeris aggregated {} connect failed ({error}); retrying in {}s",
                         lane.label(),
                         backoff.as_secs()
                     );
-                    control.wait_backoff(backoff, stop, session_stop);
-                    backoff = (backoff * 2).min(VENUE_BACKOFF_MAX);
-                    continue;
+                    return None;
                 }
             };
         control.set_shutdown(Some(shutdown_handle));
@@ -859,199 +942,190 @@ fn run_venue_lane(
             lane,
             &mut sock,
             &empty_targets,
-            &targets,
-            &mut binance_req_id,
+            targets,
+            binance_req_id,
             true,
         ) {
             control.set_shutdown(None);
             sock.close();
             if should_stop(stop, session_stop) {
-                return;
+                return None;
             }
             diagnostic!(
                 "Aeris aggregated {} subscribe failed ({error}); retrying in {}s",
                 lane.label(),
                 backoff.as_secs()
             );
-            control.wait_backoff(backoff, stop, session_stop);
-            backoff = (backoff * 2).min(VENUE_BACKOFF_MAX);
-            continue;
+            return None;
         }
+        Some(sock)
+    }
+}
 
+impl<'a> LaneFeed<'a> {
+    fn new(worker: LaneWorker<'a>, applied_version: u64, targets: VenueLaneTargets) -> Self {
         let connected_at = Instant::now();
         let now_nanos = now_unix_nanos();
-        let mut subscribed_at: BTreeMap<AggSymbolId, i64> = targets
+        let subscribed_at: BTreeMap<AggSymbolId, i64> = targets
             .symbols
             .values()
             .map(|target| (target.symbol_id, now_nanos))
             .collect();
-        let mut last_activity = connected_at;
-        let mut last_ping = connected_at;
-        let mut last_book_publish = connected_at;
-        let mut books = LaneBooks::for_lane(lane);
-        let mut pending_trades: Vec<VenueTradeItem> = Vec::with_capacity(VENUE_TRADE_FLUSH_COUNT);
-        let mut local_seq: u64 = 0;
+        Self {
+            worker,
+            targets,
+            applied_version,
+            subscribed_at,
+            books: LaneBooks::for_lane(worker.lane),
+            pending_trades: Vec::with_capacity(VENUE_TRADE_FLUSH_COUNT),
+            local_seq: 0,
+            connected_at,
+            last_activity: connected_at,
+            last_ping: connected_at,
+            last_book_publish: connected_at,
+        }
+    }
 
-        if !send_ingress_checked(
-            ingress_tx,
-            VenueIngress::Connected { lane },
+    fn drive(
+        &mut self,
+        sock: &mut MarketSocket,
+        binance_req_id: &mut u64,
+        backoff: &mut Duration,
+    ) -> bool {
+        let LaneWorker {
+            lane,
             stop,
             session_stop,
-        ) {
-            control.set_shutdown(None);
-            sock.close();
-            return;
-        }
-
-        let mut disconnected_cleanly_for_idle = false;
-        'connected: loop {
-            if should_stop(stop, session_stop) {
-                break 'connected;
+            ingress_tx,
+            ..
+        } = self.worker;
+        while !should_stop(stop, session_stop) {
+            match self.update(sock, binance_req_id) {
+                LaneUpdate::Active => {}
+                LaneUpdate::Idle => return true,
+                LaneUpdate::Failed => break,
             }
-
-            if let Some((next_version, next_targets)) = control.snapshot_if_changed(applied_version)
-            {
-                applied_version = next_version;
-                if next_targets.symbols.is_empty() {
-                    disconnected_cleanly_for_idle = true;
-                    break 'connected;
-                }
-                if let Err(error) = reconcile_lane_subscriptions(
-                    lane,
-                    &mut sock,
-                    &targets,
-                    &next_targets,
-                    &mut binance_req_id,
-                    false,
-                ) {
-                    diagnostic!(
-                        "Aeris aggregated {} subscription update failed ({error}); reconnecting",
-                        lane.label()
-                    );
-                    break 'connected;
-                }
-                let updated_nanos = now_unix_nanos();
-                let next_ids: BTreeSet<AggSymbolId> =
-                    next_targets.symbols.values().map(|t| t.symbol_id).collect();
-                subscribed_at.retain(|id, _| next_ids.contains(id));
-                for id in next_ids {
-                    subscribed_at.entry(id).or_insert(updated_nanos);
-                }
-                targets = next_targets;
-                books.retain_targets(&targets);
-            }
-
-            books.drain_binance_snapshots();
-
-            if last_ping.elapsed() >= PING_INTERVAL {
-                if let Err(error) = send_lane_ping(lane, &mut sock) {
+            self.books.drain_binance_snapshots();
+            if self.last_ping.elapsed() >= PING_INTERVAL {
+                if let Err(error) = send_lane_ping(lane, sock) {
                     diagnostic!(
                         "Aeris aggregated {} keepalive failed ({error}); reconnecting",
                         lane.label()
                     );
-                    break 'connected;
+                    break;
                 }
-                last_ping = Instant::now();
+                self.last_ping = Instant::now();
             }
 
-            if last_activity.elapsed() >= VENUE_SILENCE_TIMEOUT {
+            if self.last_activity.elapsed() >= VENUE_SILENCE_TIMEOUT {
                 diagnostic!(
                     "Aeris aggregated {} silent for {}s; reconnecting",
                     lane.label(),
                     VENUE_SILENCE_TIMEOUT.as_secs()
                 );
-                break 'connected;
+                break;
+            }
+            if !self.poll(sock) {
+                break;
+            }
+            if self.last_book_publish.elapsed() >= BOOK_PUBLISH_INTERVAL {
+                self.books.publish_dirty(lane, ingress_tx);
+                self.last_book_publish = Instant::now();
             }
 
-            let poll_window = if pending_trades.is_empty() {
-                VENUE_IDLE_READ_TIMEOUT
-            } else {
-                VENUE_ACTIVE_READ_TIMEOUT
-            };
-            let deadline = Instant::now() + poll_window;
-            let mut transport_broken = false;
-            for _ in 0..MAX_FRAMES_PER_POLL {
-                let poll = sock.read_event_with(deadline, |text| {
-                    parse_lane_frame(
-                        lane,
-                        text,
-                        &targets,
-                        &subscribed_at,
-                        &mut books,
-                        &mut pending_trades,
-                        ingress_tx,
-                        liquidations,
-                        session_stop,
-                        generation,
-                        &mut local_seq,
-                    );
-                });
-                match poll {
-                    Ok(MarketSocketPoll::Text | MarketSocketPoll::Pong) => {
-                        last_activity = Instant::now();
-                        if pending_trades.len() >= VENUE_TRADE_FLUSH_COUNT
-                            && !flush_pending_trades(
-                                lane,
-                                &mut pending_trades,
-                                ingress_tx,
-                                stop,
-                                session_stop,
-                            )
-                        {
-                            break 'connected;
-                        }
-                    }
-                    Err(err) if err.is_read_timeout() => break,
-                    Err(err) => {
-                        if !should_stop(stop, session_stop) {
-                            diagnostic!(
-                                "Aeris aggregated {} disconnected ({err}); reconnecting",
-                                lane.label()
-                            );
-                        }
-                        transport_broken = true;
-                        break;
-                    }
-                }
-            }
-            if transport_broken {
-                break 'connected;
-            }
-
-            if !flush_pending_trades(lane, &mut pending_trades, ingress_tx, stop, session_stop) {
-                break 'connected;
-            }
-
-            if last_book_publish.elapsed() >= BOOK_PUBLISH_INTERVAL {
-                books.publish_dirty(lane, ingress_tx);
-                last_book_publish = Instant::now();
-            }
-
-            if connected_at.elapsed() >= VENUE_HEALTHY_RESET_AFTER {
-                backoff = VENUE_BACKOFF_INITIAL;
+            if self.connected_at.elapsed() >= VENUE_HEALTHY_RESET_AFTER {
+                *backoff = VENUE_BACKOFF_INITIAL;
             }
         }
+        false
+    }
 
-        control.set_shutdown(None);
-        sock.close();
-        if should_stop(stop, session_stop) {
-            return;
+    fn update(&mut self, sock: &mut MarketSocket, binance_req_id: &mut u64) -> LaneUpdate {
+        let LaneWorker { lane, control, .. } = self.worker;
+        if let Some((next_version, next_targets)) =
+            control.snapshot_if_changed(self.applied_version)
+        {
+            self.applied_version = next_version;
+            if next_targets.symbols.is_empty() {
+                return LaneUpdate::Idle;
+            }
+            if let Err(error) = reconcile_lane_subscriptions(
+                lane,
+                sock,
+                &self.targets,
+                &next_targets,
+                binance_req_id,
+                false,
+            ) {
+                diagnostic!(
+                    "Aeris aggregated {} subscription update failed ({error}); reconnecting",
+                    lane.label()
+                );
+                return LaneUpdate::Failed;
+            }
+            let updated_nanos = now_unix_nanos();
+            let next_ids: BTreeSet<AggSymbolId> =
+                next_targets.symbols.values().map(|t| t.symbol_id).collect();
+            self.subscribed_at.retain(|id, _| next_ids.contains(id));
+            for id in next_ids {
+                self.subscribed_at.entry(id).or_insert(updated_nanos);
+            }
+            self.targets = next_targets;
+            self.books.retain_targets(&self.targets);
         }
-        if !send_ingress_checked(
+        LaneUpdate::Active
+    }
+
+    fn poll(&mut self, sock: &mut MarketSocket) -> bool {
+        let LaneWorker {
+            lane,
             ingress_tx,
-            VenueIngress::Disconnected { lane },
             stop,
             session_stop,
-        ) {
-            return;
+            ..
+        } = self.worker;
+        let poll_window = if self.pending_trades.is_empty() {
+            VENUE_IDLE_READ_TIMEOUT
+        } else {
+            VENUE_ACTIVE_READ_TIMEOUT
+        };
+        let deadline = Instant::now() + poll_window;
+        for _ in 0..MAX_FRAMES_PER_POLL {
+            let poll = sock.read_event_with(deadline, |text| self.parse(text));
+            match poll {
+                Ok(MarketSocketPoll::Text | MarketSocketPoll::Pong) => {
+                    self.last_activity = Instant::now();
+                    if self.pending_trades.len() >= VENUE_TRADE_FLUSH_COUNT
+                        && !flush_pending_trades(
+                            lane,
+                            &mut self.pending_trades,
+                            ingress_tx,
+                            stop,
+                            session_stop,
+                        )
+                    {
+                        return false;
+                    }
+                }
+                Err(err) if err.is_read_timeout() => break,
+                Err(err) => {
+                    if !should_stop(stop, session_stop) {
+                        diagnostic!(
+                            "Aeris aggregated {} disconnected ({err}); reconnecting",
+                            lane.label()
+                        );
+                    }
+                    return false;
+                }
+            }
         }
-        if connected_at.elapsed() >= VENUE_HEALTHY_RESET_AFTER {
-            backoff = VENUE_BACKOFF_INITIAL;
-        }
-        if !disconnected_cleanly_for_idle {
-            control.wait_backoff(backoff, stop, session_stop);
-            backoff = (backoff * 2).min(VENUE_BACKOFF_MAX);
-        }
+        flush_pending_trades(
+            lane,
+            &mut self.pending_trades,
+            ingress_tx,
+            stop,
+            session_stop,
+        )
     }
 }
 
@@ -1249,175 +1323,146 @@ fn reconcile_hyperliquid_subscriptions(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_lane_frame(
-    lane: VenueLane,
-    text: &str,
-    targets: &VenueLaneTargets,
-    subscribed_at: &BTreeMap<AggSymbolId, i64>,
-    books: &mut LaneBooks,
-    pending_trades: &mut Vec<VenueTradeItem>,
-    ingress_tx: &SyncSender<VenueIngress>,
-    liquidations: &SharedLiquidationLedgers,
-    session_stop: &Arc<AtomicBool>,
-    generation: u64,
-    local_seq: &mut u64,
-) {
-    match lane {
-        VenueLane::BinanceFuturesMarket
-        | VenueLane::BinanceFuturesPublic
-        | VenueLane::BinanceSpot => parse_binance_frame(
-            lane,
-            text,
-            targets,
-            subscribed_at,
-            books,
-            pending_trades,
-            ingress_tx,
-            &liquidations.binance,
-            session_stop,
-        ),
-        VenueLane::BybitLinear | VenueLane::BybitSpot => parse_bybit_frame(
-            text,
-            targets,
-            subscribed_at,
-            books,
-            pending_trades,
-            &liquidations.bybit,
-            generation,
-            local_seq,
-        ),
-        VenueLane::OkxPublic => parse_okx_frame(
-            text,
-            targets,
-            subscribed_at,
-            books,
-            pending_trades,
-            &liquidations.okx,
-            generation,
-            local_seq,
-        ),
-        VenueLane::CoinbaseSpot => parse_coinbase_frame(
-            text,
-            targets,
-            subscribed_at,
-            books,
-            pending_trades,
-            generation,
-            local_seq,
-        ),
-        VenueLane::Hyperliquid => parse_hyperliquid_frame(
-            text,
-            targets,
-            subscribed_at,
-            books,
-            pending_trades,
-            generation,
-            local_seq,
-        ),
+fn text_trade(
+    venue: VenueKind,
+    symbol_id: AggSymbolId,
+    sub_nanos: i64,
+    id: String,
+    trade: &aeris_market_data::MarketTrade,
+    received_nanos: i64,
+) -> VenueTradeItem {
+    let exchange_nanos = trade
+        .metadata
+        .timestamps
+        .exchange_unix_nanos
+        .unwrap_or(received_nanos);
+    VenueTradeItem {
+        symbol_id,
+        dedup_key: TradeDedupKey::Text(venue, symbol_id, id.clone()),
+        subscribed_unix_nanos: sub_nanos,
+        price: trade.price,
+        quantity: trade.quantity,
+        exchange_unix_nanos: exchange_nanos,
+        received_unix_nanos: received_nanos,
+        aggressor: trade.aggressor,
+        trade_id: TradeIdRepr::Text(id),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_binance_frame(
-    lane: VenueLane,
-    text: &str,
-    targets: &VenueLaneTargets,
-    subscribed_at: &BTreeMap<AggSymbolId, i64>,
-    books: &mut LaneBooks,
-    pending_trades: &mut Vec<VenueTradeItem>,
-    ingress_tx: &SyncSender<VenueIngress>,
-    liquidation_ledger: &LiquidationLedger,
-    session_stop: &Arc<AtomicBool>,
-) {
-    let Ok(parsed) = aeris_binance_market_adapter::parse_ws_frame(text) else {
-        return;
-    };
-    let received_nanos = now_unix_nanos();
-    match parsed {
-        BinanceWsEvent::AggTrade(raw) => {
-            let Ok(decoded) = aeris_binance_market_adapter::decode_agg_trade_raw(&raw) else {
-                return;
-            };
-            let Some(target) = targets.symbols.get(&decoded.wire_symbol) else {
-                return;
-            };
-            let sub_nanos = subscribed_at.get(&target.symbol_id).copied().unwrap_or(0);
-            pending_trades.push(VenueTradeItem {
-                symbol_id: target.symbol_id,
-                dedup_key: TradeDedupKey::Numeric(
-                    VenueKind::Binance,
-                    target.symbol_id,
-                    decoded.agg_trade_id,
-                ),
-                subscribed_unix_nanos: sub_nanos,
-                price: decoded.price,
-                quantity: decoded.quantity,
-                exchange_unix_nanos: decoded.exchange_nanos,
-                received_unix_nanos: received_nanos,
-                aggressor: decoded.aggressor,
-                trade_id: TradeIdRepr::Numeric(decoded.agg_trade_id),
-            });
+impl LaneFeed<'_> {
+    fn parse(&mut self, text: &str) {
+        match self.worker.lane {
+            VenueLane::BinanceFuturesMarket
+            | VenueLane::BinanceFuturesPublic
+            | VenueLane::BinanceSpot => self.parse_binance(text),
+            VenueLane::BybitLinear | VenueLane::BybitSpot => self.parse_bybit(text),
+            VenueLane::OkxPublic => self.parse_okx(text),
+            VenueLane::CoinbaseSpot => self.parse_coinbase(text),
+            VenueLane::Hyperliquid => self.parse_hyperliquid(text),
         }
-        BinanceWsEvent::DepthUpdate(raw) => {
-            let _ = lane;
-            let LaneBooks::Binance {
-                kind,
-                books: map,
-                depth_tx,
-                inflight,
-                ..
-            } = books
-            else {
-                return;
-            };
-            let Ok(delta) = aeris_binance_market_adapter::decode_depth_update(&raw) else {
-                return;
-            };
-            let Some(target) = targets.symbols.get(&delta.symbol) else {
-                return;
-            };
-            let sym = delta.symbol.clone();
-            let slot = map.entry(sym.clone()).or_insert_with(|| BinanceBookSlot {
-                symbol_id: target.symbol_id,
-                sync: BinanceOrderBookSync::new(*kind),
-                dirty: false,
-                was_synced: false,
-                updated_at: Instant::now(),
-                last_resync: None,
-            });
-            slot.symbol_id = target.symbol_id;
-            match slot.sync.on_ws_delta(delta) {
-                BinanceBookOutcome::Updated => {
-                    slot.was_synced = true;
-                    slot.updated_at = Instant::now();
-                    slot.dirty = true;
+    }
+
+    fn parse_binance(&mut self, text: &str) {
+        let Ok(parsed) = aeris_binance_market_adapter::parse_ws_frame(text) else {
+            return;
+        };
+        let received_nanos = now_unix_nanos();
+        match parsed {
+            BinanceWsEvent::AggTrade(raw) => {
+                let Ok(decoded) = aeris_binance_market_adapter::decode_agg_trade_raw(&raw) else {
+                    return;
+                };
+                let Some(target) = self.targets.symbols.get(&decoded.wire_symbol) else {
+                    return;
+                };
+                let sub_nanos = self
+                    .subscribed_at
+                    .get(&target.symbol_id)
+                    .copied()
+                    .unwrap_or(0);
+                self.pending_trades.push(VenueTradeItem {
+                    symbol_id: target.symbol_id,
+                    dedup_key: TradeDedupKey::Numeric(
+                        VenueKind::Binance,
+                        target.symbol_id,
+                        decoded.agg_trade_id,
+                    ),
+                    subscribed_unix_nanos: sub_nanos,
+                    price: decoded.price,
+                    quantity: decoded.quantity,
+                    exchange_unix_nanos: decoded.exchange_nanos,
+                    received_unix_nanos: received_nanos,
+                    aggressor: decoded.aggressor,
+                    trade_id: TradeIdRepr::Numeric(decoded.agg_trade_id),
+                });
+            }
+            BinanceWsEvent::DepthUpdate(raw) => self.binance_depth(&raw),
+            BinanceWsEvent::ForceOrder(raw) => {
+                if let Ok((sym, event)) = aeris_binance_market_adapter::decode_force_order(&raw) {
+                    self.worker.liquidations.binance.record(&sym, event);
                 }
-                BinanceBookOutcome::BufferedAwaitingSnapshot | BinanceBookOutcome::NeedsResync => {
-                    if slot.was_synced && !slot.sync.is_synced() {
-                        slot.was_synced = false;
-                        slot.dirty = false;
-                        let _ = ingress_tx.try_send(VenueIngress::BookCleared {
-                            venue: VenueKind::Binance,
-                            symbol_id: target.symbol_id,
-                        });
-                    }
-                    let can = slot
-                        .last_resync
-                        .is_none_or(|at| at.elapsed() >= RESYNC_COOLDOWN);
-                    if can {
-                        slot.last_resync = Some(Instant::now());
-                        spawn_binance_depth_resync(*kind, sym, depth_tx, inflight, session_stop);
-                    }
+            }
+            _ => {}
+        }
+    }
+
+    fn binance_depth(&mut self, raw: &serde_json::value::RawValue) {
+        let LaneBooks::Binance {
+            kind,
+            books: map,
+            depth_tx,
+            inflight,
+            ..
+        } = &mut self.books
+        else {
+            return;
+        };
+        let Ok(delta) = aeris_binance_market_adapter::decode_depth_update(raw) else {
+            return;
+        };
+        let Some(target) = self.targets.symbols.get(&delta.symbol) else {
+            return;
+        };
+        let sym = delta.symbol.clone();
+        let slot = map.entry(sym.clone()).or_insert_with(|| BinanceBookSlot {
+            symbol_id: target.symbol_id,
+            sync: BinanceOrderBookSync::new(*kind),
+            dirty: false,
+            was_synced: false,
+            updated_at: Instant::now(),
+            last_resync: None,
+        });
+        slot.symbol_id = target.symbol_id;
+        match slot.sync.on_ws_delta(delta) {
+            BinanceBookOutcome::Updated => {
+                slot.was_synced = true;
+                slot.updated_at = Instant::now();
+                slot.dirty = true;
+            }
+            BinanceBookOutcome::BufferedAwaitingSnapshot | BinanceBookOutcome::NeedsResync => {
+                if slot.was_synced && !slot.sync.is_synced() {
+                    slot.was_synced = false;
+                    slot.dirty = false;
+                    let _ = self.worker.ingress_tx.try_send(VenueIngress::BookCleared {
+                        venue: VenueKind::Binance,
+                        symbol_id: target.symbol_id,
+                    });
+                }
+                let can = slot
+                    .last_resync
+                    .is_none_or(|at| at.elapsed() >= RESYNC_COOLDOWN);
+                if can {
+                    slot.last_resync = Some(Instant::now());
+                    spawn_binance_depth_resync(
+                        *kind,
+                        sym,
+                        depth_tx,
+                        inflight,
+                        self.worker.session_stop,
+                    );
                 }
             }
         }
-        BinanceWsEvent::ForceOrder(raw) => {
-            if let Ok((sym, event)) = aeris_binance_market_adapter::decode_force_order(&raw) {
-                liquidation_ledger.record(&sym, event);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1461,368 +1506,346 @@ fn spawn_binance_depth_resync(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_bybit_frame(
-    text: &str,
-    targets: &VenueLaneTargets,
-    subscribed_at: &BTreeMap<AggSymbolId, i64>,
-    books: &mut LaneBooks,
-    pending_trades: &mut Vec<VenueTradeItem>,
-    liquidation_ledger: &LiquidationLedger,
-    generation: u64,
-    local_seq: &mut u64,
-) {
-    let Ok(parsed) = aeris_bybit_market_adapter::parse_ws_frame(text) else {
-        return;
-    };
-    let received_nanos = now_unix_nanos();
-    match parsed {
-        BybitWsEvent::Trades { symbol, data } => {
-            let Some(target) = targets.symbols.get(&symbol) else {
-                return;
-            };
-            let sub_nanos = subscribed_at.get(&target.symbol_id).copied().unwrap_or(0);
-            if let Ok(decoded) = aeris_bybit_market_adapter::decode_public_trades(
-                &data,
-                VENUE_TEMP_TAG,
-                VENUE_TEMP_TAG,
-                generation,
-                local_seq,
-                received_nanos,
-            ) {
-                for (id, trade) in decoded {
-                    let exchange_nanos = trade
-                        .metadata
-                        .timestamps
-                        .exchange_unix_nanos
-                        .unwrap_or(received_nanos);
-                    pending_trades.push(VenueTradeItem {
-                        symbol_id: target.symbol_id,
-                        dedup_key: TradeDedupKey::Text(
+impl LaneFeed<'_> {
+    fn parse_bybit(&mut self, text: &str) {
+        let Ok(parsed) = aeris_bybit_market_adapter::parse_ws_frame(text) else {
+            return;
+        };
+        let received_nanos = now_unix_nanos();
+        match parsed {
+            BybitWsEvent::Trades { symbol, data } => {
+                let Some(target) = self.targets.symbols.get(&symbol) else {
+                    return;
+                };
+                let sub_nanos = self
+                    .subscribed_at
+                    .get(&target.symbol_id)
+                    .copied()
+                    .unwrap_or(0);
+                if let Ok(decoded) = aeris_bybit_market_adapter::decode_public_trades(
+                    &data,
+                    VENUE_TEMP_TAG,
+                    VENUE_TEMP_TAG,
+                    self.worker.generation,
+                    &mut self.local_seq,
+                    received_nanos,
+                ) {
+                    for (id, trade) in decoded {
+                        self.pending_trades.push(text_trade(
                             VenueKind::Bybit,
                             target.symbol_id,
-                            id.clone(),
-                        ),
-                        subscribed_unix_nanos: sub_nanos,
-                        price: trade.price,
-                        quantity: trade.quantity,
-                        exchange_unix_nanos: exchange_nanos,
-                        received_unix_nanos: received_nanos,
-                        aggressor: trade.aggressor,
-                        trade_id: TradeIdRepr::Text(id),
-                    });
-                }
-            }
-        }
-        BybitWsEvent::Orderbook {
-            symbol,
-            msg_type,
-            ts_ms,
-            data,
-        } => {
-            let LaneBooks::Bybit(map) = books else {
-                return;
-            };
-            let Some(target) = targets.symbols.get(&symbol) else {
-                return;
-            };
-            if let Ok(msg) = aeris_bybit_market_adapter::decode_orderbook(&data, &msg_type, ts_ms) {
-                let slot = map.entry(symbol).or_insert_with(|| BybitBookSlot {
-                    symbol_id: target.symbol_id,
-                    state: BybitBookState::new(),
-                    dirty: false,
-                    updated_at: Instant::now(),
-                });
-                slot.symbol_id = target.symbol_id;
-                if slot.state.apply(&msg).unwrap_or(false) {
-                    slot.updated_at = Instant::now();
-                    slot.dirty = true;
-                }
-            }
-        }
-        BybitWsEvent::Liquidations { symbol, data } => {
-            if let Ok(events) = aeris_bybit_market_adapter::decode_liquidations(&data) {
-                for event in events {
-                    liquidation_ledger.record(&symbol, event);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_okx_frame(
-    text: &str,
-    targets: &VenueLaneTargets,
-    subscribed_at: &BTreeMap<AggSymbolId, i64>,
-    books: &mut LaneBooks,
-    pending_trades: &mut Vec<VenueTradeItem>,
-    liquidation_ledger: &LiquidationLedger,
-    generation: u64,
-    local_seq: &mut u64,
-) {
-    let Ok(parsed) = aeris_okx_market_adapter::parse_ws_frame(text) else {
-        return;
-    };
-    let received_nanos = now_unix_nanos();
-    match parsed {
-        OkxWsEvent::Trades { inst_id, data } => {
-            let Some(target) = targets.symbols.get(&inst_id) else {
-                return;
-            };
-            let sub_nanos = subscribed_at.get(&target.symbol_id).copied().unwrap_or(0);
-            if let Ok(decoded) = aeris_okx_market_adapter::decode_trades(
-                &data,
-                VENUE_TEMP_TAG,
-                VENUE_TEMP_TAG,
-                target.ct_val_fixed,
-                generation,
-                local_seq,
-                received_nanos,
-            ) {
-                for (id, trade) in decoded {
-                    let exchange_nanos = trade
-                        .metadata
-                        .timestamps
-                        .exchange_unix_nanos
-                        .unwrap_or(received_nanos);
-                    pending_trades.push(VenueTradeItem {
-                        symbol_id: target.symbol_id,
-                        dedup_key: TradeDedupKey::Text(
-                            VenueKind::Okx,
-                            target.symbol_id,
-                            id.clone(),
-                        ),
-                        subscribed_unix_nanos: sub_nanos,
-                        price: trade.price,
-                        quantity: trade.quantity,
-                        exchange_unix_nanos: exchange_nanos,
-                        received_unix_nanos: received_nanos,
-                        aggressor: trade.aggressor,
-                        trade_id: TradeIdRepr::Text(id),
-                    });
-                }
-            }
-        }
-        OkxWsEvent::Books {
-            inst_id,
-            action,
-            data,
-        } => {
-            let LaneBooks::Okx(map) = books else {
-                return;
-            };
-            let Some(target) = targets.symbols.get(&inst_id) else {
-                return;
-            };
-            if let Ok(msgs) =
-                aeris_okx_market_adapter::decode_books(&data, &action, target.ct_val_fixed)
-            {
-                let slot = map.entry(inst_id).or_insert_with(|| OkxBookSlot {
-                    symbol_id: target.symbol_id,
-                    state: OkxBookState::new(),
-                    dirty: false,
-                    updated_at: Instant::now(),
-                });
-                slot.symbol_id = target.symbol_id;
-                for msg in msgs {
-                    if slot.state.apply(&msg) == OkxBookApplyOutcome::Updated {
-                        slot.updated_at = Instant::now();
-                        slot.dirty = true;
+                            sub_nanos,
+                            id,
+                            &trade,
+                            received_nanos,
+                        ));
                     }
                 }
             }
-        }
-        OkxWsEvent::Liquidations { data } => {
-            if let Ok(decoded) =
-                aeris_okx_market_adapter::decode_ws_liquidations(&data, &|inst_id| {
-                    targets.symbols.get(inst_id).map_or(1.0, |target| {
-                        aeris_okx_market_adapter::liquidations::ct_val_scale(
-                            target.ct_val_fixed.max(ONE_FIXED.min(target.ct_val_fixed)),
-                        )
-                    })
-                })
-            {
-                for (inst_id, event) in decoded {
-                    liquidation_ledger.record(&inst_id, event);
+            BybitWsEvent::Orderbook {
+                symbol,
+                msg_type,
+                ts_ms,
+                data,
+            } => {
+                self.bybit_book(symbol, &data, &msg_type, ts_ms);
+            }
+            BybitWsEvent::Liquidations { symbol, data } => {
+                if let Ok(events) = aeris_bybit_market_adapter::decode_liquidations(&data) {
+                    for event in events {
+                        self.worker.liquidations.bybit.record(&symbol, event);
+                    }
                 }
             }
+            _ => {}
         }
-        _ => {}
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn parse_coinbase_frame(
-    text: &str,
-    targets: &VenueLaneTargets,
-    subscribed_at: &BTreeMap<AggSymbolId, i64>,
-    books: &mut LaneBooks,
-    pending_trades: &mut Vec<VenueTradeItem>,
-    generation: u64,
-    local_seq: &mut u64,
-) {
-    let Ok(parsed) = aeris_coinbase_market_adapter::parse_ws_frame(text) else {
-        return;
-    };
-    let received_nanos = now_unix_nanos();
-    match parsed {
-        CoinbaseWsEvent::MarketTrades {
-            events: raw_events, ..
-        } => {
-            let Ok(decoded) = aeris_coinbase_market_adapter::decode_ws_trades(
-                &raw_events,
-                |product_id| {
-                    targets
-                        .symbols
-                        .contains_key(product_id)
-                        .then(|| (VENUE_TEMP_TAG.to_string(), VENUE_TEMP_TAG.to_string()))
-                },
-                generation,
-                local_seq,
-                received_nanos,
-            ) else {
-                return;
-            };
-            for (product_id, trade_id, trade) in decoded {
-                let Some(target) = targets.symbols.get(&product_id) else {
-                    continue;
-                };
-                let sub_nanos = subscribed_at.get(&target.symbol_id).copied().unwrap_or(0);
-                let exchange_nanos = trade
-                    .metadata
-                    .timestamps
-                    .exchange_unix_nanos
-                    .unwrap_or(received_nanos);
-                pending_trades.push(VenueTradeItem {
-                    symbol_id: target.symbol_id,
-                    dedup_key: TradeDedupKey::Text(
-                        VenueKind::Coinbase,
-                        target.symbol_id,
-                        trade_id.clone(),
-                    ),
-                    subscribed_unix_nanos: sub_nanos,
-                    price: trade.price,
-                    quantity: trade.quantity,
-                    exchange_unix_nanos: exchange_nanos,
-                    received_unix_nanos: received_nanos,
-                    aggressor: trade.aggressor,
-                    trade_id: TradeIdRepr::Text(trade_id),
-                });
+    fn bybit_book(
+        &mut self,
+        symbol: String,
+        data: &serde_json::value::RawValue,
+        msg_type: &str,
+        ts_ms: i64,
+    ) {
+        let LaneBooks::Bybit(map) = &mut self.books else {
+            return;
+        };
+        let Some(target) = self.targets.symbols.get(&symbol) else {
+            return;
+        };
+        if let Ok(msg) = aeris_bybit_market_adapter::decode_orderbook(data, msg_type, ts_ms) {
+            let slot = map.entry(symbol).or_insert_with(|| BybitBookSlot {
+                symbol_id: target.symbol_id,
+                state: BybitBookState::new(),
+                dirty: false,
+                updated_at: Instant::now(),
+            });
+            slot.symbol_id = target.symbol_id;
+            if slot.state.apply(&msg).unwrap_or(false) {
+                slot.updated_at = Instant::now();
+                slot.dirty = true;
             }
         }
-        CoinbaseWsEvent::L2Data {
-            timestamp_nanos,
-            events: raw_events,
-            ..
-        } => {
-            let LaneBooks::Coinbase(map) = books else {
-                return;
-            };
-            let fallback_ts = if timestamp_nanos > 0 {
-                timestamp_nanos
-            } else {
-                received_nanos
-            };
-            let Ok(msgs) =
-                aeris_coinbase_market_adapter::decode_l2_events(&raw_events, fallback_ts)
-            else {
-                return;
-            };
-            for msg in msgs {
-                let Some(target) = targets.symbols.get(&msg.product_id) else {
-                    continue;
+    }
+
+    fn parse_okx(&mut self, text: &str) {
+        let Ok(parsed) = aeris_okx_market_adapter::parse_ws_frame(text) else {
+            return;
+        };
+        let received_nanos = now_unix_nanos();
+        match parsed {
+            OkxWsEvent::Trades { inst_id, data } => {
+                let Some(target) = self.targets.symbols.get(&inst_id) else {
+                    return;
                 };
-                let slot = map
-                    .entry(msg.product_id.clone())
-                    .or_insert_with(|| CoinbaseBookSlot {
-                        symbol_id: target.symbol_id,
-                        state: CoinbaseBookState::new(),
-                        dirty: false,
-                        updated_at: Instant::now(),
-                    });
-                slot.symbol_id = target.symbol_id;
-                if slot.state.apply(&msg) == CoinbaseBookApplyOutcome::Updated {
+                let sub_nanos = self
+                    .subscribed_at
+                    .get(&target.symbol_id)
+                    .copied()
+                    .unwrap_or(0);
+                if let Ok(decoded) = aeris_okx_market_adapter::decode_trades(
+                    &data,
+                    aeris_okx_market_adapter::TradeInstrument {
+                        instrument_id: VENUE_TEMP_TAG,
+                        entitlement_id: VENUE_TEMP_TAG,
+                        ct_val_fixed: target.ct_val_fixed,
+                    },
+                    self.worker.generation,
+                    &mut self.local_seq,
+                    received_nanos,
+                ) {
+                    for (id, trade) in decoded {
+                        self.pending_trades.push(text_trade(
+                            VenueKind::Okx,
+                            target.symbol_id,
+                            sub_nanos,
+                            id,
+                            &trade,
+                            received_nanos,
+                        ));
+                    }
+                }
+            }
+            OkxWsEvent::Books {
+                inst_id,
+                action,
+                data,
+            } => {
+                self.okx_book(inst_id, &action, &data);
+            }
+            OkxWsEvent::Liquidations { data } => {
+                if let Ok(decoded) =
+                    aeris_okx_market_adapter::decode_ws_liquidations(&data, &|inst_id| {
+                        self.targets.symbols.get(inst_id).map_or(1.0, |target| {
+                            aeris_okx_market_adapter::liquidations::ct_val_scale(
+                                target.ct_val_fixed,
+                            )
+                        })
+                    })
+                {
+                    for (inst_id, event) in decoded {
+                        self.worker.liquidations.okx.record(&inst_id, event);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn okx_book(&mut self, inst_id: String, action: &str, data: &serde_json::value::RawValue) {
+        let LaneBooks::Okx(map) = &mut self.books else {
+            return;
+        };
+        let Some(target) = self.targets.symbols.get(&inst_id) else {
+            return;
+        };
+        if let Ok(msgs) = aeris_okx_market_adapter::decode_books(data, action, target.ct_val_fixed)
+        {
+            let slot = map.entry(inst_id).or_insert_with(|| OkxBookSlot {
+                symbol_id: target.symbol_id,
+                state: OkxBookState::new(),
+                dirty: false,
+                updated_at: Instant::now(),
+            });
+            slot.symbol_id = target.symbol_id;
+            for msg in msgs {
+                if slot.state.apply(&msg) == OkxBookApplyOutcome::Updated {
                     slot.updated_at = Instant::now();
                     slot.dirty = true;
                 }
             }
         }
-        CoinbaseWsEvent::Heartbeat { .. }
-        | CoinbaseWsEvent::Subscriptions { .. }
-        | CoinbaseWsEvent::Ignored { .. } => {}
+    }
+
+    fn parse_coinbase(&mut self, text: &str) {
+        let Ok(parsed) = aeris_coinbase_market_adapter::parse_ws_frame(text) else {
+            return;
+        };
+        let targets = &self.targets;
+        let received_nanos = now_unix_nanos();
+        match parsed {
+            CoinbaseWsEvent::MarketTrades {
+                events: raw_events, ..
+            } => {
+                let Ok(decoded) = aeris_coinbase_market_adapter::decode_ws_trades(
+                    &raw_events,
+                    |product_id| {
+                        targets
+                            .symbols
+                            .contains_key(product_id)
+                            .then(|| (VENUE_TEMP_TAG.to_string(), VENUE_TEMP_TAG.to_string()))
+                    },
+                    self.worker.generation,
+                    &mut self.local_seq,
+                    received_nanos,
+                ) else {
+                    return;
+                };
+                for (product_id, trade_id, trade) in decoded {
+                    let Some(target) = self.targets.symbols.get(&product_id) else {
+                        continue;
+                    };
+                    let sub_nanos = self
+                        .subscribed_at
+                        .get(&target.symbol_id)
+                        .copied()
+                        .unwrap_or(0);
+                    self.pending_trades.push(text_trade(
+                        VenueKind::Coinbase,
+                        target.symbol_id,
+                        sub_nanos,
+                        trade_id,
+                        &trade,
+                        received_nanos,
+                    ));
+                }
+            }
+            CoinbaseWsEvent::L2Data {
+                timestamp_nanos,
+                events: raw_events,
+                ..
+            } => {
+                self.coinbase_book(&raw_events, timestamp_nanos, received_nanos);
+            }
+            CoinbaseWsEvent::Heartbeat { .. }
+            | CoinbaseWsEvent::Subscriptions { .. }
+            | CoinbaseWsEvent::Ignored { .. } => {}
+        }
+    }
+
+    fn coinbase_book(
+        &mut self,
+        raw_events: &serde_json::value::RawValue,
+        timestamp_nanos: i64,
+        received_nanos: i64,
+    ) {
+        let LaneBooks::Coinbase(map) = &mut self.books else {
+            return;
+        };
+        let fallback_ts = if timestamp_nanos > 0 {
+            timestamp_nanos
+        } else {
+            received_nanos
+        };
+        let Ok(msgs) = aeris_coinbase_market_adapter::decode_l2_events(raw_events, fallback_ts)
+        else {
+            return;
+        };
+        for msg in msgs {
+            let Some(target) = self.targets.symbols.get(&msg.product_id) else {
+                continue;
+            };
+            let slot = map
+                .entry(msg.product_id.clone())
+                .or_insert_with(|| CoinbaseBookSlot {
+                    symbol_id: target.symbol_id,
+                    state: CoinbaseBookState::new(),
+                    dirty: false,
+                    updated_at: Instant::now(),
+                });
+            slot.symbol_id = target.symbol_id;
+            if slot.state.apply(&msg) == CoinbaseBookApplyOutcome::Updated {
+                slot.updated_at = Instant::now();
+                slot.dirty = true;
+            }
+        }
+    }
+
+    fn parse_hyperliquid(&mut self, text: &str) {
+        let Ok(parsed) = aeris_hyperliquid_market_adapter::parse_ws_frame(text) else {
+            return;
+        };
+        let received_nanos = now_unix_nanos();
+        match parsed {
+            HlWsEvent::Trades { coin, trades: raw } => {
+                let Some(target) = self.targets.symbols.get(&coin) else {
+                    return;
+                };
+                let sub_nanos = self
+                    .subscribed_at
+                    .get(&target.symbol_id)
+                    .copied()
+                    .unwrap_or(0);
+                self.local_seq = self.local_seq.saturating_add(1).max(1);
+                if let Ok(batch) = aeris_hyperliquid_market_adapter::decode_trades_batch(
+                    &raw,
+                    &coin,
+                    aeris_hyperliquid_market_adapter::MarketIdentity {
+                        instrument_id: VENUE_TEMP_TAG,
+                        entitlement_id: VENUE_TEMP_TAG,
+                    },
+                    self.worker.generation,
+                    received_nanos,
+                    self.local_seq,
+                ) {
+                    for trade in batch.trades {
+                        let exchange_nanos = trade
+                            .metadata
+                            .timestamps
+                            .exchange_unix_nanos
+                            .unwrap_or(received_nanos);
+                        let (dedup_key, trade_id) =
+                            hyperliquid_trade_id(target.symbol_id, trade.trade_id);
+                        self.pending_trades.push(VenueTradeItem {
+                            symbol_id: target.symbol_id,
+                            dedup_key,
+                            subscribed_unix_nanos: sub_nanos,
+                            price: trade.price,
+                            quantity: trade.quantity,
+                            exchange_unix_nanos: exchange_nanos,
+                            received_unix_nanos: received_nanos,
+                            aggressor: trade.aggressor,
+                            trade_id,
+                        });
+                    }
+                }
+            }
+            HlWsEvent::Book { coin, book: raw } => {
+                apply_hyperliquid_book(
+                    &coin,
+                    &raw,
+                    &self.targets,
+                    &mut self.books,
+                    self.worker.generation,
+                    received_nanos,
+                );
+            }
+            _ => {}
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn parse_hyperliquid_frame(
-    text: &str,
-    targets: &VenueLaneTargets,
-    subscribed_at: &BTreeMap<AggSymbolId, i64>,
-    books: &mut LaneBooks,
-    pending_trades: &mut Vec<VenueTradeItem>,
-    generation: u64,
-    local_seq: &mut u64,
-) {
-    let Ok(parsed) = aeris_hyperliquid_market_adapter::parse_ws_frame(text) else {
-        return;
-    };
-    let received_nanos = now_unix_nanos();
-    match parsed {
-        HlWsEvent::Trades { coin, trades: raw } => {
-            let Some(target) = targets.symbols.get(&coin) else {
-                return;
-            };
-            let sub_nanos = subscribed_at.get(&target.symbol_id).copied().unwrap_or(0);
-            *local_seq = local_seq.saturating_add(1).max(1);
-            if let Ok(batch) = aeris_hyperliquid_market_adapter::decode_trades_batch(
-                &raw,
-                &coin,
-                VENUE_TEMP_TAG,
-                VENUE_TEMP_TAG,
-                generation,
-                received_nanos,
-                *local_seq,
-            ) {
-                for trade in batch.trades {
-                    let exchange_nanos = trade
-                        .metadata
-                        .timestamps
-                        .exchange_unix_nanos
-                        .unwrap_or(received_nanos);
-                    let (dedup_key, trade_id) = match trade.trade_id.parse::<u64>() {
-                        Ok(num) => (
-                            TradeDedupKey::Numeric(VenueKind::Hyperliquid, target.symbol_id, num),
-                            TradeIdRepr::Numeric(num),
-                        ),
-                        Err(_) => (
-                            TradeDedupKey::Text(
-                                VenueKind::Hyperliquid,
-                                target.symbol_id,
-                                trade.trade_id.clone(),
-                            ),
-                            TradeIdRepr::Text(trade.trade_id),
-                        ),
-                    };
-                    pending_trades.push(VenueTradeItem {
-                        symbol_id: target.symbol_id,
-                        dedup_key,
-                        subscribed_unix_nanos: sub_nanos,
-                        price: trade.price,
-                        quantity: trade.quantity,
-                        exchange_unix_nanos: exchange_nanos,
-                        received_unix_nanos: received_nanos,
-                        aggressor: trade.aggressor,
-                        trade_id,
-                    });
-                }
-            }
-        }
-        HlWsEvent::Book { coin, book: raw } => {
-            apply_hyperliquid_book(&coin, &raw, targets, books, generation, received_nanos);
-        }
-        _ => {}
+fn hyperliquid_trade_id(symbol_id: AggSymbolId, id: String) -> (TradeDedupKey, TradeIdRepr) {
+    match id.parse::<u64>() {
+        Ok(num) => (
+            TradeDedupKey::Numeric(VenueKind::Hyperliquid, symbol_id, num),
+            TradeIdRepr::Numeric(num),
+        ),
+        Err(_) => (
+            TradeDedupKey::Text(VenueKind::Hyperliquid, symbol_id, id.clone()),
+            TradeIdRepr::Text(id),
+        ),
     }
 }
 
@@ -1843,8 +1866,10 @@ fn apply_hyperliquid_book(
     let Ok(decoded) = aeris_hyperliquid_market_adapter::decode_book_snapshot(
         raw,
         coin,
-        VENUE_TEMP_TAG,
-        VENUE_TEMP_TAG,
+        aeris_hyperliquid_market_adapter::MarketIdentity {
+            instrument_id: VENUE_TEMP_TAG,
+            entitlement_id: VENUE_TEMP_TAG,
+        },
         generation,
         1,
         received_nanos,
@@ -1887,6 +1912,46 @@ fn apply_hyperliquid_book(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_ingress_keeps_book_dirty_until_latest_snapshot_is_sent() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let lane = VenueLane::Hyperliquid;
+        tx.try_send(VenueIngress::Connected { lane })
+            .expect("occupy queue");
+        let mut book = LocalOrderBook::new(20);
+        let level = |price| BookLevelUpdate {
+            price,
+            quantity: 1,
+            order_count: None,
+        };
+        book.apply_snapshot(&[level(100)], &[level(102)])
+            .expect("valid snapshot");
+        let mut books = LaneBooks::Hyperliquid(BTreeMap::from([(
+            "BTC".into(),
+            HlBookSlot {
+                symbol_id: AggSymbolId(1),
+                book,
+                dirty: true,
+                updated_at: Instant::now(),
+            },
+        )]));
+        books.publish_dirty(lane, &tx);
+        assert!(matches!(rx.try_recv(), Ok(VenueIngress::Connected { .. })));
+        let LaneBooks::Hyperliquid(map) = &mut books else {
+            unreachable!()
+        };
+        let slot = map.get_mut("BTC").expect("book");
+        assert!(slot.dirty);
+        let latest = Instant::now();
+        slot.updated_at = latest;
+        books.publish_dirty(lane, &tx);
+        assert!(
+            matches!(rx.try_recv(),Ok(VenueIngress::BookSnapshot {updated_at,..}) if updated_at==latest)
+        );
+        books.publish_dirty(lane, &tx);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn single_venue_drop_and_reconnect_never_triggers_provider_recovery() {

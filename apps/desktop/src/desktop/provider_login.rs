@@ -90,13 +90,19 @@ pub(super) struct ProviderLoginFlow {
     discovery: Option<gpui::Task<()>>,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AgreementProgress {
+    Idle,
+    Submitting,
+    Rechecking,
+}
+
 struct ProviderAgreementModal {
     provider: ProviderId,
     agreements: Vec<PendingAgreement>,
     /// Explicitly chosen by the user; never defaulted or pre-selected.
     usage_capacity: Option<MarketDataUsageCapacity>,
-    submitting: bool,
-    rechecking: bool,
+    progress: AgreementProgress,
     error: Option<String>,
     during_sign_in: bool,
 }
@@ -242,8 +248,32 @@ impl TerminalApp {
         let initial_system = saved
             .map(|saved| saved.system_name)
             .or_else(|| schema.default_system.map(str::to_string));
-        let inputs = schema
-            .fields
+        let inputs = Self::login_inputs(schema.fields, window, cx);
+        let search = Self::login_search(window, cx);
+        self.provider_login.form = Some(ProviderLoginForm {
+            provider,
+            servers,
+            server,
+            systems: Systems::Discovering,
+            system: initial_system,
+            dropdown: None,
+            search,
+            search_scroll: ScrollHandle::new(),
+            inputs,
+            message: None,
+        });
+        if schema.discover_servers {
+            self.discover_provider_systems(cx);
+        }
+        cx.notify();
+    }
+
+    fn login_inputs(
+        fields: &[aeris_market_runtime::LoginField],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(&'static str, Entity<InputState>)> {
+        let inputs = fields
             .iter()
             .filter(|field| {
                 matches!(
@@ -263,6 +293,10 @@ impl TerminalApp {
         if let Some((_, first)) = inputs.first() {
             first.update(cx, |input, input_cx| input.focus(window, input_cx));
         }
+        inputs
+    }
+
+    fn login_search(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         let search = cx.new(|input_cx| {
             InputState::new(window, input_cx).placeholder(tr!(trading::SEARCH_CONNECTION_OPTIONS))
         });
@@ -273,22 +307,7 @@ impl TerminalApp {
             }
         })
         .detach();
-        self.provider_login.form = Some(ProviderLoginForm {
-            provider,
-            servers,
-            server,
-            systems: Systems::Discovering,
-            system: initial_system,
-            dropdown: None,
-            search,
-            search_scroll: ScrollHandle::new(),
-            inputs,
-            message: None,
-        });
-        if schema.discover_servers {
-            self.discover_provider_systems(cx);
-        }
-        cx.notify();
+        search
     }
 
     pub(super) fn disconnect_provider(
@@ -495,6 +514,29 @@ impl TerminalApp {
         );
     }
 
+    fn begin_login_operation(
+        &mut self,
+        provider: ProviderId,
+        operation: LoginOperation,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let view = self.provider_login.connections.view_mut(provider);
+        if self.provider_login.operations.contains_key(provider.id()) {
+            if operation != LoginOperation::Checking {
+                view.message = Some(tr!(trading::LOGIN_CHANGE_RUNNING).to_string());
+                view.failed = true;
+                cx.notify();
+            }
+            return false;
+        }
+        view.operation = Some(operation);
+        if operation != LoginOperation::Checking {
+            view.message = None;
+            view.failed = false;
+        }
+        true
+    }
+
     fn run_provider_login_operation(
         &mut self,
         provider: ProviderId,
@@ -503,19 +545,8 @@ impl TerminalApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        let view = self.provider_login.connections.view_mut(provider);
-        if self.provider_login.operations.contains_key(provider.id()) {
-            if operation != LoginOperation::Checking {
-                view.message = Some(tr!(trading::LOGIN_CHANGE_RUNNING).to_string());
-                view.failed = true;
-                cx.notify();
-            }
+        if !self.begin_login_operation(provider, operation, cx) {
             return;
-        }
-        view.operation = Some(operation);
-        if operation != LoginOperation::Checking {
-            view.message = None;
-            view.failed = false;
         }
         let market = self.lifecycle.market().clone();
         let work = cx.background_executor().spawn(async move {
@@ -605,8 +636,7 @@ impl TerminalApp {
                     provider,
                     agreements,
                     usage_capacity: None,
-                    submitting: false,
-                    rechecking: false,
+                    progress: AgreementProgress::Idle,
                     error: None,
                     during_sign_in: operation == LoginOperation::SigningIn,
                 });
@@ -617,26 +647,7 @@ impl TerminalApp {
                         .last_saved
                         .insert(provider.id(), login.clone());
                 }
-                match (operation, &saved) {
-                    (LoginOperation::Checking, _) => {
-                        view.message = None;
-                        view.failed = false;
-                    }
-                    (LoginOperation::SigningIn, None) => {}
-                    (LoginOperation::SigningIn, Some(login)) => {
-                        view.message = Some(signed_in_message(login));
-                        view.failed = false;
-                    }
-                    (LoginOperation::CheckingAgreements, _) => {
-                        view.message = Some(tr!(trading::AGREEMENTS_NONE_PENDING).to_string());
-                        view.failed = false;
-                    }
-                    (LoginOperation::Forgetting, _) => {
-                        view.message = Some(tr!(trading::LOGIN_REMOVED).to_string());
-                        view.failed = false;
-                    }
-                }
-                view.saved = saved.map_or(SavedLogin::Missing, SavedLogin::Saved);
+                view.apply_saved_login(operation, saved);
                 if operation == LoginOperation::SigningIn {
                     self.post_provider_connected_notice(provider, cx);
                     self.complete_provider_sign_in_ui(provider, window, cx);
@@ -645,13 +656,13 @@ impl TerminalApp {
                 }
             }
             (LoginOperation::SigningIn, Err(error)) => {
-                if let Some(form) = &mut self.provider_login.form {
-                    if form.provider == provider {
-                        form.message = Some(error);
-                    } else {
-                        view.message = Some(error);
-                        view.failed = true;
-                    }
+                if let Some(form) = self
+                    .provider_login
+                    .form
+                    .as_mut()
+                    .filter(|form| form.provider == provider)
+                {
+                    form.message = Some(error);
                 } else {
                     view.message = Some(error);
                     view.failed = true;
@@ -784,8 +795,7 @@ impl TerminalApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(modal) = &mut self.provider_login.agreement_modal
-            && !modal.submitting
-            && !modal.rechecking
+            && modal.progress == AgreementProgress::Idle
         {
             modal.usage_capacity = Some(capacity);
             modal.error = None;
@@ -807,7 +817,7 @@ impl TerminalApp {
         let Some(modal) = &mut self.provider_login.agreement_modal else {
             return;
         };
-        if modal.submitting || modal.rechecking {
+        if modal.progress != AgreementProgress::Idle {
             return;
         }
         let Some(agreement) = modal.agreements.first() else {
@@ -819,7 +829,7 @@ impl TerminalApp {
         let provider = modal.provider;
         let agreement_id = agreement.id.clone();
         let usage_capacity = modal.usage_capacity;
-        modal.submitting = true;
+        modal.progress = AgreementProgress::Submitting;
         modal.error = None;
         let market = self.lifecycle.market().clone();
         let work = cx.background_executor().spawn(async move {
@@ -841,11 +851,11 @@ impl TerminalApp {
         let Some(modal) = &mut self.provider_login.agreement_modal else {
             return;
         };
-        if modal.submitting || modal.rechecking {
+        if modal.progress != AgreementProgress::Idle {
             return;
         }
         let provider = modal.provider;
-        modal.rechecking = true;
+        modal.progress = AgreementProgress::Rechecking;
         modal.error = None;
         let market = self.lifecycle.market().clone();
         let work = cx.background_executor().spawn(async move {
@@ -897,8 +907,7 @@ impl TerminalApp {
         let Some(modal) = &mut self.provider_login.agreement_modal else {
             return;
         };
-        modal.submitting = false;
-        modal.rechecking = false;
+        modal.progress = AgreementProgress::Idle;
         match result {
             Ok(AgreementActionOutcome::Remaining(remaining)) => {
                 modal.agreements = remaining;
@@ -941,172 +950,12 @@ impl TerminalApp {
         let modal = self.provider_login.agreement_modal.as_ref()?;
         let agreement = modal.agreements.first()?;
         let theme = &self.theme;
-        let colors = theme.colors;
-        let provider_name = modal
-            .provider
-            .descriptor()
-            .map_or(tr!(trading::PROVIDER_FALLBACK), |descriptor| {
-                descriptor.display_name
-            });
-        let total = modal.agreements.len().to_string();
-        let subtitle = tr!(
-            trading::AGREEMENT_SUBTITLE,
-            provider = provider_name,
-            current = "1",
-            total = total
-        );
         let dismiss = terminal.clone();
         let cancel = terminal.clone();
         let accept = terminal.clone();
-        let busy = modal.submitting || modal.rechecking;
+        let busy = modal.progress != AgreementProgress::Idle;
         let accept_disabled =
             busy || (agreement.requires_usage_capacity && modal.usage_capacity.is_none());
-
-        let body_text = if agreement.body.trim().is_empty() {
-            tr!(trading::AGREEMENT_BODY_EMPTY).to_string()
-        } else {
-            agreement.body.clone()
-        };
-        let body_paragraphs = body_text
-            .split("\n\n")
-            .enumerate()
-            .map(|(index, paragraph)| {
-                div()
-                    .id(("provider_agreement_paragraph", index))
-                    .text_xs()
-                    .line_height(px(18.0))
-                    .text_color(gpui_color(colors.text_primary))
-                    .child(paragraph.to_string())
-            })
-            .collect::<Vec<_>>();
-
-        let capacity_section = agreement.requires_usage_capacity.then(|| {
-            let choose_non_pro = terminal.clone();
-            let choose_pro = terminal.clone();
-            let selected = modal.usage_capacity;
-            div()
-                .mt_3()
-                .p_3()
-                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-                .border_1()
-                .border_color(gpui_color(colors.border_divider))
-                .bg(gpui_color(colors.surface_secondary))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui_color(colors.text_primary))
-                        .child(tr!(trading::AGREEMENT_CAPACITY_LABEL)),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(gpui_color(colors.text_secondary))
-                        .child(tr!(trading::AGREEMENT_CAPACITY_HINT)),
-                )
-                .child(
-                    div()
-                        .pt_1()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Button::new("provider_agreement_non_professional", theme)
-                                .variant(
-                                    if selected == Some(MarketDataUsageCapacity::NonProfessional) {
-                                        ButtonVariant::Inverse
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    },
-                                )
-                                .button_size(ButtonSize::Sm)
-                                .label(tr!(trading::AGREEMENT_NON_PROFESSIONAL))
-                                .disabled(busy)
-                                .on_click(move |_, _, cx| {
-                                    choose_non_pro.update(cx, |terminal, terminal_cx| {
-                                        terminal.select_agreement_usage_capacity(
-                                            MarketDataUsageCapacity::NonProfessional,
-                                            terminal_cx,
-                                        );
-                                    });
-                                }),
-                        )
-                        .child(
-                            Button::new("provider_agreement_professional", theme)
-                                .variant(
-                                    if selected == Some(MarketDataUsageCapacity::Professional) {
-                                        ButtonVariant::Inverse
-                                    } else {
-                                        ButtonVariant::Secondary
-                                    },
-                                )
-                                .button_size(ButtonSize::Sm)
-                                .label(tr!(trading::AGREEMENT_PROFESSIONAL))
-                                .disabled(busy)
-                                .on_click(move |_, _, cx| {
-                                    choose_pro.update(cx, |terminal, terminal_cx| {
-                                        terminal.select_agreement_usage_capacity(
-                                            MarketDataUsageCapacity::Professional,
-                                            terminal_cx,
-                                        );
-                                    });
-                                }),
-                        ),
-                )
-        });
-
-        let fallback_row = agreement.url.clone().map(|url| {
-            let open_portal = terminal.clone();
-            let recheck = terminal.clone();
-            div()
-                .mt_3()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    Button::new("provider_agreement_open_portal", theme)
-                        .variant(ButtonVariant::Secondary)
-                        .button_size(ButtonSize::Sm)
-                        .label(tr!(trading::AGREEMENT_OPEN_WEB_PORTAL))
-                        .disabled(busy)
-                        .on_click(move |_, _, cx| {
-                            let target = url.clone();
-                            open_portal.update(cx, |terminal, terminal_cx| {
-                                terminal.open_agreement_web_portal(&target, terminal_cx);
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("provider_agreement_recheck", theme)
-                        .variant(ButtonVariant::Secondary)
-                        .button_size(ButtonSize::Sm)
-                        .label(if modal.rechecking {
-                            tr!(trading::AGREEMENT_RECHECKING)
-                        } else {
-                            tr!(trading::AGREEMENT_RECHECK)
-                        })
-                        .loading(modal.rechecking)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            recheck.update(cx, |terminal, terminal_cx| {
-                                terminal.recheck_provider_agreements(window, terminal_cx);
-                            });
-                        }),
-                )
-        });
-
-        let error_banner = modal.error.as_ref().map(|message| {
-            div()
-                .mt_2()
-                .text_xs()
-                .text_color(gpui_color(colors.danger))
-                .child(message.clone())
-        });
-
         Some(
             Dialog::new(
                 "provider_agreement_modal",
@@ -1117,25 +966,26 @@ impl TerminalApp {
                 },
             )
             .title(agreement.title.clone())
-            .subtitle(subtitle)
-            .child(
-                div()
-                    .id("provider_agreement_body")
-                    .max_h(px(AGREEMENT_BODY_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-                    .border_1()
-                    .border_color(gpui_color(colors.border_divider))
-                    .bg(gpui_color(colors.surface_secondary))
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(body_paragraphs),
+            .subtitle(modal.subtitle())
+            .child(agreement_body(agreement, theme))
+            .children(
+                agreement
+                    .requires_usage_capacity
+                    .then(|| modal.capacity_section(terminal, theme)),
             )
-            .children(capacity_section)
-            .children(fallback_row)
-            .children(error_banner)
+            .children(
+                agreement
+                    .url
+                    .as_ref()
+                    .map(|url| modal.portal_row(terminal, url.clone(), theme)),
+            )
+            .children(modal.error.as_ref().map(|message| {
+                div()
+                    .mt_2()
+                    .text_xs()
+                    .text_color(gpui_color(theme.colors.danger))
+                    .child(message.clone())
+            }))
             .action(
                 Button::new("provider_agreement_cancel", theme)
                     .variant(ButtonVariant::Secondary)
@@ -1146,25 +996,211 @@ impl TerminalApp {
                         cancel.update(cx, TerminalApp::close_provider_agreement_modal);
                     }),
             )
-            .action(
-                Button::new("provider_agreement_accept", theme)
-                    .variant(ButtonVariant::Accent)
+            .action(modal.accept_button(accept, accept_disabled, theme))
+            .into_any_element(),
+        )
+    }
+}
+
+impl ProviderLoginView {
+    fn apply_saved_login(&mut self, operation: LoginOperation, saved: Option<SavedProviderLogin>) {
+        match (operation, &saved) {
+            (LoginOperation::Checking, _) => {
+                self.message = None;
+                self.failed = false;
+            }
+            (LoginOperation::SigningIn, None) => {}
+            (LoginOperation::SigningIn, Some(login)) => {
+                self.message = Some(signed_in_message(login));
+                self.failed = false;
+            }
+            (LoginOperation::CheckingAgreements, _) => {
+                self.message = Some(tr!(trading::AGREEMENTS_NONE_PENDING).to_string());
+                self.failed = false;
+            }
+            (LoginOperation::Forgetting, _) => {
+                self.message = Some(tr!(trading::LOGIN_REMOVED).to_string());
+                self.failed = false;
+            }
+        }
+        self.saved = saved.map_or(SavedLogin::Missing, SavedLogin::Saved);
+    }
+}
+
+fn agreement_body(agreement: &PendingAgreement, theme: &AerisTheme) -> impl IntoElement {
+    let colors = theme.colors;
+    let body_text = if agreement.body.trim().is_empty() {
+        tr!(trading::AGREEMENT_BODY_EMPTY)
+    } else {
+        agreement.body.as_str()
+    };
+    let body_paragraphs = body_text
+        .split("\n\n")
+        .enumerate()
+        .map(|(index, paragraph)| {
+            div()
+                .id(("provider_agreement_paragraph", index))
+                .text_xs()
+                .line_height(px(18.0))
+                .text_color(gpui_color(colors.text_primary))
+                .child(paragraph.to_string())
+        });
+    div()
+        .id("provider_agreement_body")
+        .max_h(px(AGREEMENT_BODY_MAX_HEIGHT))
+        .overflow_y_scroll()
+        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+        .border_1()
+        .border_color(gpui_color(colors.border_divider))
+        .bg(gpui_color(colors.surface_secondary))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(body_paragraphs)
+}
+
+impl ProviderAgreementModal {
+    fn accept_button(
+        &self,
+        accept: Entity<TerminalApp>,
+        accept_disabled: bool,
+        theme: &AerisTheme,
+    ) -> Button {
+        Button::new("provider_agreement_accept", theme)
+            .variant(ButtonVariant::Accent)
+            .button_size(ButtonSize::Sm)
+            .label(if self.progress == AgreementProgress::Submitting {
+                tr!(trading::AGREEMENT_ACCEPTING)
+            } else {
+                tr!(trading::AGREEMENT_ACCEPT)
+            })
+            .loading(self.progress == AgreementProgress::Submitting)
+            .disabled(accept_disabled)
+            .on_click(move |_, window, cx| {
+                accept.update(cx, |terminal, terminal_cx| {
+                    terminal.accept_current_provider_agreement(window, terminal_cx);
+                });
+            })
+    }
+
+    fn subtitle(&self) -> String {
+        let provider_name = self
+            .provider
+            .descriptor()
+            .map_or(tr!(trading::PROVIDER_FALLBACK), |descriptor| {
+                descriptor.display_name
+            });
+        let total = self.agreements.len().to_string();
+        tr!(
+            trading::AGREEMENT_SUBTITLE,
+            provider = provider_name,
+            current = "1",
+            total = total
+        )
+    }
+
+    fn capacity_section(&self, terminal: &Entity<TerminalApp>, theme: &AerisTheme) -> Div {
+        let colors = theme.colors;
+        let busy = self.progress != AgreementProgress::Idle;
+        let choice = |id: &'static str, capacity: MarketDataUsageCapacity, label: &'static str| {
+            let choose = terminal.clone();
+            Button::new(id, theme)
+                .variant(if self.usage_capacity == Some(capacity) {
+                    ButtonVariant::Inverse
+                } else {
+                    ButtonVariant::Secondary
+                })
+                .button_size(ButtonSize::Sm)
+                .label(label)
+                .disabled(busy)
+                .on_click(move |_, _, cx| {
+                    choose.update(cx, |terminal, terminal_cx| {
+                        terminal.select_agreement_usage_capacity(capacity, terminal_cx);
+                    });
+                })
+        };
+        div()
+            .mt_3()
+            .p_3()
+            .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+            .border_1()
+            .border_color(gpui_color(colors.border_divider))
+            .bg(gpui_color(colors.surface_secondary))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(gpui_color(colors.text_primary))
+                    .child(tr!(trading::AGREEMENT_CAPACITY_LABEL)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(gpui_color(colors.text_secondary))
+                    .child(tr!(trading::AGREEMENT_CAPACITY_HINT)),
+            )
+            .child(
+                div()
+                    .pt_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(choice(
+                        "provider_agreement_non_professional",
+                        MarketDataUsageCapacity::NonProfessional,
+                        tr!(trading::AGREEMENT_NON_PROFESSIONAL),
+                    ))
+                    .child(choice(
+                        "provider_agreement_professional",
+                        MarketDataUsageCapacity::Professional,
+                        tr!(trading::AGREEMENT_PROFESSIONAL),
+                    )),
+            )
+    }
+
+    fn portal_row(&self, terminal: &Entity<TerminalApp>, url: String, theme: &AerisTheme) -> Div {
+        let busy = self.progress != AgreementProgress::Idle;
+        let open_portal = terminal.clone();
+        let recheck = terminal.clone();
+        div()
+            .mt_3()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                Button::new("provider_agreement_open_portal", theme)
+                    .variant(ButtonVariant::Secondary)
                     .button_size(ButtonSize::Sm)
-                    .label(if modal.submitting {
-                        tr!(trading::AGREEMENT_ACCEPTING)
-                    } else {
-                        tr!(trading::AGREEMENT_ACCEPT)
-                    })
-                    .loading(modal.submitting)
-                    .disabled(accept_disabled)
-                    .on_click(move |_, window, cx| {
-                        accept.update(cx, |terminal, terminal_cx| {
-                            terminal.accept_current_provider_agreement(window, terminal_cx);
+                    .label(tr!(trading::AGREEMENT_OPEN_WEB_PORTAL))
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| {
+                        open_portal.update(cx, |terminal, terminal_cx| {
+                            terminal.open_agreement_web_portal(&url, terminal_cx);
                         });
                     }),
             )
-            .into_any_element(),
-        )
+            .child(
+                Button::new("provider_agreement_recheck", theme)
+                    .variant(ButtonVariant::Secondary)
+                    .button_size(ButtonSize::Sm)
+                    .label(if self.progress == AgreementProgress::Rechecking {
+                        tr!(trading::AGREEMENT_RECHECKING)
+                    } else {
+                        tr!(trading::AGREEMENT_RECHECK)
+                    })
+                    .loading(self.progress == AgreementProgress::Rechecking)
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        recheck.update(cx, |terminal, terminal_cx| {
+                            terminal.recheck_provider_agreements(window, terminal_cx);
+                        });
+                    }),
+            )
     }
 }
 
@@ -1200,6 +1236,64 @@ pub(super) fn provider_login_form(
     let colors = theme.colors;
     let escape = terminal.clone();
     let signing_in = view.operation == Some(LoginOperation::SigningIn);
+    let rows = login_rows(terminal, form, schema, theme, cx);
+    Some(
+        div()
+            .id("provider_login_form")
+            .flex()
+            .flex_col()
+            .on_key_down(move |event, _, cx| {
+                if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    escape.update(cx, |terminal, cx| {
+                        if terminal
+                            .provider_login
+                            .form
+                            .as_ref()
+                            .is_some_and(|form| form.dropdown.is_some())
+                        {
+                            terminal.close_provider_login_dropdown(cx);
+                        } else {
+                            terminal.close_provider_login_form(cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+            })
+            .children(rows)
+            .children(discovery_failure(terminal, form, theme))
+            .children(signing_in.then(|| {
+                div()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(gpui_color(colors.text_secondary))
+                    .child(tr!(
+                        trading::SIGNING_IN_TO,
+                        system = form
+                            .system
+                            .as_deref()
+                            .unwrap_or(tr!(trading::PROVIDER_FALLBACK))
+                    ))
+            }))
+            .children(form.message.as_ref().map(|message| {
+                div()
+                    .pb_2()
+                    .text_sm()
+                    .text_color(gpui_color(colors.danger))
+                    .child(message.clone())
+            }))
+            .child(form_actions(terminal, form, signing_in, theme))
+            .into_any_element(),
+    )
+}
+
+fn login_rows(
+    terminal: &Entity<TerminalApp>,
+    form: &ProviderLoginForm,
+    schema: &aeris_market_runtime::LoginSchema,
+    theme: &AerisTheme,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let colors = theme.colors;
     let field = |control: AnyElement| {
         div()
             .w(px(accounts_panel::ACCOUNTS_FIELD_WIDTH))
@@ -1255,53 +1349,7 @@ pub(super) fn provider_login_form(
             theme,
         ));
     }
-    Some(
-        div()
-            .id("provider_login_form")
-            .flex()
-            .flex_col()
-            .on_key_down(move |event, _, cx| {
-                if event.keystroke.key.eq_ignore_ascii_case("escape") {
-                    escape.update(cx, |terminal, cx| {
-                        if terminal
-                            .provider_login
-                            .form
-                            .as_ref()
-                            .is_some_and(|form| form.dropdown.is_some())
-                        {
-                            terminal.close_provider_login_dropdown(cx);
-                        } else {
-                            terminal.close_provider_login_form(cx);
-                        }
-                    });
-                    cx.stop_propagation();
-                }
-            })
-            .children(rows)
-            .children(discovery_failure(terminal, form, theme))
-            .children(signing_in.then(|| {
-                div()
-                    .pb_2()
-                    .text_sm()
-                    .text_color(gpui_color(colors.text_secondary))
-                    .child(tr!(
-                        trading::SIGNING_IN_TO,
-                        system = form
-                            .system
-                            .as_deref()
-                            .unwrap_or(tr!(trading::PROVIDER_FALLBACK))
-                    ))
-            }))
-            .children(form.message.as_ref().map(|message| {
-                div()
-                    .pb_2()
-                    .text_sm()
-                    .text_color(gpui_color(colors.danger))
-                    .child(message.clone())
-            }))
-            .child(form_actions(terminal, form, signing_in, theme))
-            .into_any_element(),
-    )
+    rows
 }
 
 fn discovery_failure(
@@ -1647,7 +1695,7 @@ mod tests {
                     vault.insert(id.to_string(), "vault-only fixture entry".to_string());
                     Ok::<(), ProviderAuthError>(())
                 })
-                .unwrap();
+                .expect("submit");
             assert_eq!(
                 vault.get("unrelated").map(String::as_str),
                 Some("preserved")

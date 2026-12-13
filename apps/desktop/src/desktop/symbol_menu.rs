@@ -231,51 +231,10 @@ fn symbol_provider_menu(
             surface.choose_symbol_scope(SymbolSearchScope::All, window, surface_cx);
         });
     });
-    let provider_rows = providers.into_iter().enumerate().map(|(index, provider)| {
-        let row_app = app.clone();
-        let hover_app = app.clone();
-        let id = provider.id();
-        let active = state.scope.provider() == Some(id);
-        let opens_flyout = scope_flyout_available(state, provider);
-        let mut trailing = div().flex().items_center().gap_1();
-        if active {
-            trailing = trailing.child(
-                header_icon(HugeIcon::CheckIcon)
-                    .with_size(px(16.0))
-                    .color(gpui_color(colors.text_default)),
-            );
-        }
-        if opens_flyout {
-            trailing = trailing.child(
-                header_icon(HugeIcon::ArrowRight)
-                    .with_size(px(16.0))
-                    .color(gpui_color(colors.text_secondary)),
-            );
-        }
-        // A provider row can both be the current scope and open its flyout, so it carries
-        // its own check-and-chevron trailing content instead of `MenuRow::checked`.
-        MenuRow::compact(
-            ("symbol_provider_row", index + 1),
-            provider.display(),
-            theme,
-        )
-        .leading(provider_exchange_mark(provider, px(18.0), false, &colors))
-        .highlighted(state.flyout_provider == Some(provider))
-        .disabled(state.availability.selection_pending)
-        .trailing(trailing)
-        .on_hover(move |hovered, _, cx| {
-            if *hovered {
-                hover_app.update(cx, |surface, surface_cx| {
-                    surface.set_symbol_scope_flyout(opens_flyout.then_some(provider), surface_cx);
-                });
-            }
-        })
-        .on_click(move |_, window, cx| {
-            row_app.update(cx, |surface, surface_cx| {
-                surface.choose_symbol_scope(SymbolSearchScope::Provider(id), window, surface_cx);
-            });
-        })
-    });
+    let provider_rows = providers
+        .into_iter()
+        .enumerate()
+        .map(|(index, provider)| provider_scope_row(app, state, theme, index, provider));
     let root = MenuPanel::new("symbol_provider_menu", MenuPlacement::InFlow, theme)
         .width(px(SYMBOL_PROVIDER_MENU_WIDTH))
         .animate_from(PopupAnimationOrigin::TOP_LEFT)
@@ -296,6 +255,58 @@ fn symbol_provider_menu(
                 },
             ),
     )
+}
+fn provider_scope_row(
+    app: &Entity<WorkspaceSurface>,
+    state: &InstrumentSelectorState,
+    theme: &AerisTheme,
+    index: usize,
+    provider: ProviderId,
+) -> MenuRow {
+    let colors = theme.colors;
+    let row_app = app.clone();
+    let hover_app = app.clone();
+    let id = provider.id();
+    let active = state.scope.provider() == Some(id);
+    let opens_flyout = scope_flyout_available(state, provider);
+    let mut trailing = div().flex().items_center().gap_1();
+    if active {
+        trailing = trailing.child(
+            header_icon(HugeIcon::CheckIcon)
+                .with_size(px(16.0))
+                .color(gpui_color(colors.text_default)),
+        );
+    }
+    if opens_flyout {
+        trailing = trailing.child(
+            header_icon(HugeIcon::ArrowRight)
+                .with_size(px(16.0))
+                .color(gpui_color(colors.text_secondary)),
+        );
+    }
+    // A provider row can both be the current scope and open its flyout, so it carries
+    // its own check-and-chevron trailing content instead of `MenuRow::checked`.
+    MenuRow::compact(
+        ("symbol_provider_row", index + 1),
+        provider.display(),
+        theme,
+    )
+    .leading(provider_exchange_mark(provider, px(18.0), false, &colors))
+    .highlighted(state.flyout_provider == Some(provider))
+    .disabled(state.availability.selection_pending)
+    .trailing(trailing)
+    .on_hover(move |hovered, _, cx| {
+        if *hovered {
+            hover_app.update(cx, |surface, surface_cx| {
+                surface.set_symbol_scope_flyout(opens_flyout.then_some(provider), surface_cx);
+            });
+        }
+    })
+    .on_click(move |_, window, cx| {
+        row_app.update(cx, |surface, surface_cx| {
+            surface.choose_symbol_scope(SymbolSearchScope::Provider(id), window, surface_cx);
+        });
+    })
 }
 
 fn provider_search_categories_available(provider: ProviderId) -> bool {
@@ -337,24 +348,7 @@ fn symbol_scope_flyout(
         .animate_from(PopupAnimationOrigin::new(0.0, 0.25));
     if !exchanges.is_empty() {
         let all_app = app.clone();
-        panel = panel.child(
-            MenuRow::compact(
-                ("symbol_exchange_row", 0_usize),
-                tr!(panels::SYMBOL_MENU_ALL_EXCHANGES),
-                theme,
-            )
-            .checked(state.scope == SymbolSearchScope::Provider(id))
-            .disabled(state.availability.selection_pending)
-            .on_click(move |_, window, cx| {
-                all_app.update(cx, |surface, surface_cx| {
-                    surface.choose_symbol_scope(
-                        SymbolSearchScope::Provider(id),
-                        window,
-                        surface_cx,
-                    );
-                });
-            }),
-        );
+        panel = panel.child(all_exchanges_row(all_app, state, provider, theme));
         panel = panel.children(exchanges.iter().enumerate().map(|(index, exchange)| {
             let row_app = app.clone();
             let scope = SymbolSearchScope::Exchange {
@@ -402,6 +396,26 @@ fn symbol_scope_flyout(
         .left(px(SYMBOL_PROVIDER_MENU_WIDTH + TIMEFRAME_FLYOUT_GAP))
         .top(px(top))
         .child(panel)
+}
+fn all_exchanges_row(
+    all_app: Entity<WorkspaceSurface>,
+    state: &InstrumentSelectorState,
+    provider: ProviderId,
+    theme: &AerisTheme,
+) -> MenuRow {
+    let id = provider.id();
+    MenuRow::compact(
+        ("symbol_exchange_row", 0_usize),
+        tr!(panels::SYMBOL_MENU_ALL_EXCHANGES),
+        theme,
+    )
+    .checked(state.scope == SymbolSearchScope::Provider(id))
+    .disabled(state.availability.selection_pending)
+    .on_click(move |_, window, cx| {
+        all_app.update(cx, |surface, surface_cx| {
+            surface.choose_symbol_scope(SymbolSearchScope::Provider(id), window, surface_cx);
+        });
+    })
 }
 
 pub(super) fn instrument_dialog_row(

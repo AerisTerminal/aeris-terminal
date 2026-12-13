@@ -86,6 +86,8 @@ mod callbacks;
 mod catalog;
 mod retry;
 
+#[cfg(test)]
+use crate::{RithmicDataFamily, RithmicReadOnlySubscription};
 use callbacks::valid_identity;
 pub use callbacks::{
     RithmicAuthorizedSilenceEvidenceFault, RithmicCallbackLimits, RithmicCatalogCallback,
@@ -95,7 +97,7 @@ pub use callbacks::{
 pub use catalog::{
     RithmicCatalogEvent, RithmicCatalogRejection, RithmicInstrumentSelection,
     RithmicProductListing, RithmicProviderCommandError, RithmicProviderInstrument,
-    RithmicReadOnlySubscription, RithmicSymbolSearch,
+    RithmicSymbolSearch,
 };
 use catalog::{RithmicSelectionMode, validate_provider_instruments};
 pub use retry::{
@@ -196,6 +198,33 @@ struct SharedCallbacks {
     timing: Mutex<Option<RithmicSessionTiming>>,
     commands: Mutex<Option<(SessionGeneration, SyncSender<RithmicSessionCommand>)>>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl SharedCallbacks {
+    fn reset_for_session(&self) {
+        {
+            let mut callbacks = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            callbacks.queue.clear();
+            callbacks.queued_bytes = 0;
+            callbacks.terminal = None;
+            callbacks.failed = false;
+        }
+        {
+            let mut catalog = self
+                .catalog
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            catalog.queue.clear();
+            catalog.queued_bytes = 0;
+        }
+        *self
+            .timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
 }
 
 #[derive(Clone)]
@@ -510,31 +539,7 @@ impl ProviderSessionDriver for RithmicProviderDriver {
         }
         let credentials = RithmicCredentialBytes::try_copy_from_vault(credentials)
             .map_err(|_| RithmicProviderDriverError::InvalidCredentials)?;
-        {
-            let mut callbacks = self
-                .callbacks
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            callbacks.queue.clear();
-            callbacks.queued_bytes = 0;
-            callbacks.terminal = None;
-            callbacks.failed = false;
-        }
-        {
-            let mut catalog = self
-                .callbacks
-                .catalog
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            catalog.queue.clear();
-            catalog.queued_bytes = 0;
-        }
-        *self
-            .callbacks
-            .timing
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.callbacks.reset_for_session();
         let stop = Arc::new(AtomicBool::new(false));
         let abort = Arc::new(ConnectionAbort::default());
         let (command_tx, command_rx) = sync_channel(SESSION_COMMAND_CAPACITY);
@@ -734,7 +739,15 @@ fn stream_ticker(
         return Ok(());
     }
     collect_market(
-        connection, config, generation, stop, commands, emitter, installed,
+        connection,
+        config,
+        session_worker::SessionOutput {
+            generation,
+            emitter,
+            stop,
+        },
+        commands,
+        installed,
     )
 }
 
@@ -909,6 +922,27 @@ fn session_failure(error: RithmicSessionError) -> (ProviderInvalidationReason, R
     (reason, error.retry_disposition())
 }
 
+fn retained_market_bytes(event: &MarketEvent) -> Option<usize> {
+    let metadata = event.metadata();
+    let bytes = metadata
+        .provider_id
+        .capacity()
+        .checked_add(metadata.instrument_id.capacity())?
+        .checked_add(metadata.entitlement_id.capacity())?;
+    match event {
+        MarketEvent::Trade(trade) => bytes.checked_add(trade.trade_id.capacity()),
+        MarketEvent::DepthSnapshot(snapshot) => {
+            let levels = snapshot
+                .bids
+                .capacity()
+                .checked_add(snapshot.asks.capacity())?;
+            bytes.checked_add(levels.checked_mul(size_of::<DepthLevel>())?)
+        }
+        MarketEvent::OrderLevels(event) => bytes.checked_add(order_level_event_bytes(event)?),
+        MarketEvent::Quote(_) | MarketEvent::DepthDelta(_) => Some(bytes),
+    }
+}
+
 fn retained_event_bytes(event: &ProviderSessionEvent) -> Option<usize> {
     let mut bytes = size_of::<ProviderSessionEvent>();
     let mut add = |value: usize| {
@@ -937,27 +971,7 @@ fn retained_event_bytes(event: &ProviderSessionEvent) -> Option<usize> {
                 add(instrument.venue_id.capacity())?;
             }
         }
-        ProviderSessionEvent::Market { event, .. } => {
-            let metadata = event.metadata();
-            add(metadata.provider_id.capacity())?;
-            add(metadata.instrument_id.capacity())?;
-            add(metadata.entitlement_id.capacity())?;
-            match event {
-                MarketEvent::Trade(trade) => add(trade.trade_id.capacity())?,
-                MarketEvent::DepthSnapshot(snapshot) => {
-                    add(snapshot
-                        .bids
-                        .capacity()
-                        .checked_mul(size_of::<DepthLevel>())?)?;
-                    add(snapshot
-                        .asks
-                        .capacity()
-                        .checked_mul(size_of::<DepthLevel>())?)?;
-                }
-                MarketEvent::OrderLevels(event) => add(order_level_event_bytes(event)?)?,
-                MarketEvent::Quote(_) | MarketEvent::DepthDelta(_) => {}
-            }
-        }
+        ProviderSessionEvent::Market { event, .. } => add(retained_market_bytes(event)?)?,
         ProviderSessionEvent::DiscoveryStarted
         | ProviderSessionEvent::AuthenticationChanged { .. }
         | ProviderSessionEvent::Heartbeat { .. }
@@ -1193,9 +1207,7 @@ mod tests {
                 })),
             },
             entitlement_id: "rithmic-test-cme".to_string(),
-            trades: true,
-            quotes: true,
-            order_book: true,
+            subscription: full_subscription(),
             order_levels: true,
         }
     }
@@ -1351,8 +1363,7 @@ mod tests {
             "MNQU6",
             "CME",
             "rithmic-test:CME:MNQU6",
-            RithmicReadOnlySubscription::try_new(true, true, true)
-                .expect("read-only selection validates"),
+            full_subscription(),
         )
         .expect("selection validates");
         let state = CatalogCommandState {
@@ -1424,8 +1435,7 @@ mod tests {
             symbol,
             "CME",
             "rithmic-test:CME:selection",
-            RithmicReadOnlySubscription::try_new(true, true, true)
-                .expect("read-only selection validates"),
+            full_subscription(),
         )
         .expect("selection validates")
     }
@@ -1474,9 +1484,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn silence_evidence_faults_are_generation_scoped_and_reconnect_stops_cleanly() {
-        let task: Arc<SessionTask> = Arc::new(|config, generation, _, stop, _, _, emitter| {
+    fn silence_fault_task() -> Arc<SessionTask> {
+        Arc::new(|config, generation, _, stop, _, _, emitter| {
             if !emitter.send(ProviderSessionEvent::DiscoveryStarted)
                 || !emitter.send(ProviderSessionEvent::SystemsDiscovered {
                     environments: vec![RithmicProviderConfig::environment()],
@@ -1507,7 +1516,12 @@ mod tests {
             while !stop.load(Ordering::Acquire) {
                 thread::yield_now();
             }
-        });
+        })
+    }
+
+    #[test]
+    fn silence_evidence_faults_are_generation_scoped_and_reconnect_stops_cleanly() {
+        let task = silence_fault_task();
         let config = config()
             .with_authorized_silence_evidence_fault(
                 generation(1),
@@ -1652,6 +1666,69 @@ mod tests {
         })
     }
 
+    fn diagnostic_events(generation: SessionGeneration) -> [MarketEvent; 4] {
+        let metadata = |source_sequence| {
+            let source_offset =
+                i64::try_from(source_sequence).expect("diagnostic source sequence fits i64");
+            EventMetadata {
+                provider_id: PROVIDER_ID.to_string(),
+                instrument_id: "future-cme-es-2027-06".to_string(),
+                entitlement_id: "rithmic-test-cme".to_string(),
+                source_sequence,
+                session_generation: generation.get(),
+                timestamps: QualifiedTimestamp {
+                    exchange_unix_nanos: Some(1_800_000_000_000_000_000 + source_offset),
+                    provider_unix_nanos: None,
+                    received_unix_nanos: 1_800_000_001_000_000_000 + source_offset,
+                },
+            }
+        };
+        [
+            MarketEvent::Trade(MarketTrade {
+                metadata: metadata(1),
+                trade_id: "trade-1".to_string(),
+                price: 510_025,
+                quantity: 1,
+                aggressor: AggressorSide::Buy,
+            }),
+            MarketEvent::Quote(TopOfBookQuote {
+                metadata: metadata(2),
+                bid: Some(aeris_market_data::QuoteLevel {
+                    price: 510_000,
+                    quantity: Some(2),
+                    order_count: Some(1),
+                }),
+                ask: Some(aeris_market_data::QuoteLevel {
+                    price: 510_025,
+                    quantity: Some(3),
+                    order_count: Some(1),
+                }),
+            }),
+            MarketEvent::DepthSnapshot(DepthSnapshot {
+                metadata: metadata(3),
+                bids: vec![DepthLevel {
+                    price: 510_000,
+                    quantity: 2,
+                    order_count: Some(1),
+                }],
+                asks: vec![DepthLevel {
+                    price: 510_025,
+                    quantity: 3,
+                    order_count: Some(1),
+                }],
+            }),
+            MarketEvent::DepthDelta(DepthDelta {
+                metadata: metadata(4),
+                side: BookSide::Bid,
+                level: DepthLevel {
+                    price: 509_975,
+                    quantity: 4,
+                    order_count: Some(2),
+                },
+            }),
+        ]
+    }
+
     fn diagnostic_market_task() -> Arc<SessionTask> {
         Arc::new(|config, generation, _, stop, _, _, emitter| {
             if !emitter.send(ProviderSessionEvent::DiscoveryStarted)
@@ -1673,67 +1750,7 @@ mod tests {
             {
                 return;
             }
-            let metadata = |source_sequence| {
-                let source_offset =
-                    i64::try_from(source_sequence).expect("diagnostic source sequence fits i64");
-                EventMetadata {
-                    provider_id: PROVIDER_ID.to_string(),
-                    instrument_id: "future-cme-es-2027-06".to_string(),
-                    entitlement_id: "rithmic-test-cme".to_string(),
-                    source_sequence,
-                    session_generation: generation.get(),
-                    timestamps: QualifiedTimestamp {
-                        exchange_unix_nanos: Some(1_800_000_000_000_000_000 + source_offset),
-                        provider_unix_nanos: None,
-                        received_unix_nanos: 1_800_000_001_000_000_000 + source_offset,
-                    },
-                }
-            };
-            let events = [
-                MarketEvent::Trade(MarketTrade {
-                    metadata: metadata(1),
-                    trade_id: "trade-1".to_string(),
-                    price: 510_025,
-                    quantity: 1,
-                    aggressor: AggressorSide::Buy,
-                }),
-                MarketEvent::Quote(TopOfBookQuote {
-                    metadata: metadata(2),
-                    bid: Some(aeris_market_data::QuoteLevel {
-                        price: 510_000,
-                        quantity: Some(2),
-                        order_count: Some(1),
-                    }),
-                    ask: Some(aeris_market_data::QuoteLevel {
-                        price: 510_025,
-                        quantity: Some(3),
-                        order_count: Some(1),
-                    }),
-                }),
-                MarketEvent::DepthSnapshot(DepthSnapshot {
-                    metadata: metadata(3),
-                    bids: vec![DepthLevel {
-                        price: 510_000,
-                        quantity: 2,
-                        order_count: Some(1),
-                    }],
-                    asks: vec![DepthLevel {
-                        price: 510_025,
-                        quantity: 3,
-                        order_count: Some(1),
-                    }],
-                }),
-                MarketEvent::DepthDelta(DepthDelta {
-                    metadata: metadata(4),
-                    side: BookSide::Bid,
-                    level: DepthLevel {
-                        price: 509_975,
-                        quantity: 4,
-                        order_count: Some(2),
-                    },
-                }),
-            ];
-            for event in events {
+            for event in diagnostic_events(generation) {
                 if !emitter.send(ProviderSessionEvent::Market { generation, event }) {
                     return;
                 }
@@ -1792,9 +1809,7 @@ mod tests {
         );
 
         let mut unselected = instrument();
-        unselected.trades = false;
-        unselected.quotes = false;
-        unselected.order_book = false;
+        unselected.subscription = RithmicReadOnlySubscription::EMPTY;
         assert_eq!(
             RithmicProviderConfig::try_new(
                 crate::RITHMIC_APPLICATION_NAME,
@@ -1957,6 +1972,13 @@ mod tests {
             }
         );
 
+        assert_order_level_timestamps(&mut canonical, source);
+    }
+
+    fn assert_order_level_timestamps(
+        canonical: &mut CanonicalSessionState,
+        source: SourceTimestamp,
+    ) {
         let level = DecodedMarketMessage::DepthByOrderSnapshot(DepthByOrderSnapshotMessage::Level(
             crate::DepthByOrderSnapshotLevel {
                 identity: identity(),
@@ -2240,6 +2262,17 @@ mod tests {
         assert!(matches!(event, MarketEvent::Trade(_)));
     }
 
+    fn assert_bid_only(event: &MarketEvent) {
+        assert!(matches!(
+            event,
+            MarketEvent::Quote(TopOfBookQuote {
+                bid: Some(_),
+                ask: None,
+                ..
+            })
+        ));
+    }
+
     #[test]
     fn quote_conversion_preserves_unchanged_and_cleared_sides() {
         let config = config();
@@ -2258,42 +2291,23 @@ mod tests {
         };
         let partial = canonical
             .convert(
-                DecodedMarketMessage::Quote(QuoteUpdate {
-                    identity: identity(),
-                    bid: QuoteSideUpdate::Value(bid),
-                    ask: QuoteSideUpdate::Unchanged,
-                    is_snapshot: false,
-                    timestamp: timestamp(),
-                }),
+                quote(QuoteSideUpdate::Value(bid), QuoteSideUpdate::Unchanged),
                 1,
                 1,
             )
             .expect("partial quote converts")
             .expect("partial quote publishes replacement BBO state");
-        assert!(matches!(
-            partial,
-            MarketEvent::Quote(TopOfBookQuote {
-                bid: Some(_),
-                ask: None,
-                ..
-            })
-        ));
-        let quote = canonical
+        assert_bid_only(&partial);
+        let both = canonical
             .convert(
-                DecodedMarketMessage::Quote(QuoteUpdate {
-                    identity: identity(),
-                    bid: QuoteSideUpdate::Unchanged,
-                    ask: QuoteSideUpdate::Value(ask),
-                    is_snapshot: false,
-                    timestamp: timestamp(),
-                }),
+                quote(QuoteSideUpdate::Unchanged, QuoteSideUpdate::Value(ask)),
                 2,
                 2,
             )
             .expect("quote converts")
             .expect("both sides produce a quote");
         assert!(matches!(
-            quote,
+            both,
             MarketEvent::Quote(TopOfBookQuote {
                 bid: Some(aeris_market_data::QuoteLevel {
                     price: 510_025,
@@ -2310,26 +2324,13 @@ mod tests {
         ));
         let cleared = canonical
             .convert(
-                DecodedMarketMessage::Quote(QuoteUpdate {
-                    identity: identity(),
-                    bid: QuoteSideUpdate::Unchanged,
-                    ask: QuoteSideUpdate::Cleared,
-                    is_snapshot: false,
-                    timestamp: timestamp(),
-                }),
+                quote(QuoteSideUpdate::Unchanged, QuoteSideUpdate::Cleared),
                 3,
                 3,
             )
             .expect("clear converts")
             .expect("clear publishes replacement BBO state");
-        assert!(matches!(
-            cleared,
-            MarketEvent::Quote(TopOfBookQuote {
-                bid: Some(_),
-                ask: None,
-                ..
-            })
-        ));
+        assert_bid_only(&cleared);
     }
 
     fn quote(bid: QuoteSideUpdate, ask: QuoteSideUpdate) -> DecodedMarketMessage {
@@ -2422,10 +2423,7 @@ mod tests {
 
     /// Order levels are published unfiltered: a pre-open book is legitimately
     /// crossed, and withholding any update would break continuity.
-    #[test]
-    fn crossed_order_level_image_publishes_every_resting_order() {
-        let config = config();
-        let mut canonical = CanonicalSessionState::new(&config, generation(5));
+    fn buffer_crossed_image(canonical: &mut CanonicalSessionState) {
         for (ordinal, (side, price, order_id)) in [
             (DepthByOrderSide::Bid, 5_100.50, "bid-1"),
             (DepthByOrderSide::Ask, 5_100.25, "ask-1"),
@@ -2455,6 +2453,13 @@ mod tests {
                 Ok(None)
             );
         }
+    }
+
+    #[test]
+    fn crossed_order_level_image_publishes_every_resting_order() {
+        let config = config();
+        let mut canonical = CanonicalSessionState::new(&config, generation(5));
+        buffer_crossed_image(&mut canonical);
         assert_eq!(
             canonical
                 .convert(
@@ -2732,15 +2737,59 @@ mod tests {
         assert!(elapsed < Duration::from_secs(2));
     }
 
+    fn full_subscription() -> RithmicReadOnlySubscription {
+        use RithmicDataFamily::{OrderBook, Quotes, Trades};
+        RithmicReadOnlySubscription::try_new([Trades, Quotes, OrderBook])
+            .expect("read-only selection validates")
+    }
+
+    #[test]
+    fn subscription_rejects_empty_and_keeps_streams_independent() {
+        use RithmicDataFamily::{OrderBook, Quotes, Trades};
+        assert_eq!(
+            RithmicReadOnlySubscription::try_new([]),
+            Err(crate::ProtocolError::EmptyMarketDataSelection)
+        );
+        for families in [
+            &[Trades][..],
+            &[Quotes],
+            &[OrderBook],
+            &[Trades, Quotes],
+            &[Trades, OrderBook],
+            &[Quotes, OrderBook],
+            &[Trades, Quotes, OrderBook],
+            &[Quotes, Quotes],
+        ] {
+            let subscription =
+                RithmicReadOnlySubscription::try_new(families.iter().copied()).expect("nonempty");
+            assert_eq!(subscription.trades(), families.contains(&Trades));
+            assert_eq!(subscription.quotes(), families.contains(&Quotes));
+            assert_eq!(subscription.order_book(), families.contains(&OrderBook));
+            let fallback = subscription.level_one_fallback();
+            assert_eq!(
+                fallback.is_some(),
+                families.contains(&OrderBook)
+                    && (families.contains(&Quotes) || families.contains(&Trades))
+            );
+            if let Some(level_one) = fallback {
+                assert_eq!(level_one.trades(), subscription.trades());
+                assert_eq!(level_one.quotes(), subscription.quotes());
+                assert!(!level_one.order_book());
+            }
+        }
+    }
+
     fn search(search_generation: usize) -> RithmicSymbolSearch {
         RithmicSymbolSearch::try_new(
             NonZeroUsize::new(search_generation).expect("search generation is nonzero"),
             "ES",
-            Some("CME".to_string()),
-            None,
+            crate::SymbolSearchCollectionRequest {
+                exchange: Some("CME".to_string()),
+                product_code: None,
+                maximum_results: nonzero(16),
+            },
             Some(InstrumentType::Future),
             SearchPattern::Contains,
-            nonzero(16),
         )
         .expect("search validates")
     }
@@ -2756,11 +2805,13 @@ mod tests {
             RithmicSymbolSearch::try_new(
                 NonZeroUsize::MIN,
                 "x".repeat(MAXIMUM_IDENTITY_BYTES + 1),
-                None,
-                None,
+                crate::SymbolSearchCollectionRequest {
+                    exchange: None,
+                    product_code: None,
+                    maximum_results: nonzero(1),
+                },
                 None,
                 SearchPattern::Equals,
-                nonzero(1),
             ),
             Err(RithmicProviderCommandError::InvalidRequest)
         );
@@ -2768,11 +2819,13 @@ mod tests {
             RithmicSymbolSearch::try_new(
                 NonZeroUsize::MIN,
                 "ES",
-                None,
-                None,
+                crate::SymbolSearchCollectionRequest {
+                    exchange: None,
+                    product_code: None,
+                    maximum_results: nonzero(MAXIMUM_INSTRUMENTS + 1),
+                },
                 None,
                 SearchPattern::Equals,
-                nonzero(MAXIMUM_INSTRUMENTS + 1),
             ),
             Err(RithmicProviderCommandError::InvalidRequest)
         );
@@ -2783,8 +2836,7 @@ mod tests {
             "ESM7",
             "CME",
             "private-entitlement",
-            RithmicReadOnlySubscription::try_new(true, true, true)
-                .expect("read-only selection validates"),
+            full_subscription(),
         )
         .expect("selection validates");
         let selection_debug = format!("{selection:?}");
@@ -2800,11 +2852,7 @@ mod tests {
                 "ESM7",
                 "CME",
                 "entitlement",
-                RithmicReadOnlySubscription {
-                    trades: false,
-                    quotes: false,
-                    order_book: false,
-                },
+                RithmicReadOnlySubscription::EMPTY,
             ),
             Err(RithmicProviderCommandError::InvalidRequest)
         );
@@ -2819,8 +2867,7 @@ mod tests {
             "MNQU6",
             "CME-Delayed",
             entitlement_id,
-            RithmicReadOnlySubscription::try_new(true, true, true)
-                .expect("read-only selection validates"),
+            full_subscription(),
         )
         .expect("delayed selection validates");
         let selected = selected_instrument(
@@ -3003,6 +3050,20 @@ mod tests {
         );
     }
 
+    fn catalog_symbols() -> CollectedSymbols {
+        CollectedSymbols {
+            results: vec![SymbolSearchResult {
+                symbol: "ESM7".to_string(),
+                exchange: "CME".to_string(),
+                name: Some("E-mini S&P 500".to_string()),
+                product_code: Some("ES".to_string()),
+                instrument_type: Some("FUTURE".to_string()),
+                expiration_date: Some("202706".to_string()),
+            }],
+            duplicate_count: 0,
+        }
+    }
+
     #[test]
     fn catalog_callbacks_are_bounded_generation_fenced_and_redacted() {
         let producer_done = Arc::new(Barrier::new(2));
@@ -3010,17 +3071,7 @@ mod tests {
         let send_results = Arc::new(Mutex::new(None));
         let task_results = Arc::clone(&send_results);
         let task: Arc<SessionTask> = Arc::new(move |_, generation, _, _, _, _, emitter| {
-            let symbols = CollectedSymbols {
-                results: vec![SymbolSearchResult {
-                    symbol: "ESM7".to_string(),
-                    exchange: "CME".to_string(),
-                    name: Some("E-mini S&P 500".to_string()),
-                    product_code: Some("ES".to_string()),
-                    instrument_type: Some("FUTURE".to_string()),
-                    expiration_date: Some("202706".to_string()),
-                }],
-                duplicate_count: 0,
-            };
+            let symbols = catalog_symbols();
             let first = emitter.send_catalog(RithmicCatalogEvent::SearchCompleted {
                 session_generation: generation,
                 search_generation: NonZeroUsize::MIN,
@@ -3231,26 +3282,20 @@ mod tests {
     fn retry_schedule_is_capped_resettable_and_exact_generation_fenced() {
         let mut retries = RithmicRetryScheduler::default();
         let now = Instant::now();
-        for expected in RETRY_DELAYS {
-            let ticket = retries
-                .record_invalid(
-                    generation(9),
-                    ProviderInvalidationReason::Transport,
-                    RetryDisposition::Transient,
-                    now,
-                )
-                .expect("transient failure schedules retry");
-            assert_eq!(ticket.reason, ProviderInvalidationReason::Transport);
-            assert_eq!(ticket.due_at.duration_since(now), expected);
-        }
-        let capped = retries
-            .record_invalid(
+        let transient = |scheduler: &mut RithmicRetryScheduler| {
+            scheduler.record_invalid(
                 generation(9),
                 ProviderInvalidationReason::Transport,
                 RetryDisposition::Transient,
                 now,
             )
-            .expect("capped retry remains scheduled");
+        };
+        for expected in RETRY_DELAYS {
+            let ticket = transient(&mut retries).expect("transient failure schedules retry");
+            assert_eq!(ticket.reason, ProviderInvalidationReason::Transport);
+            assert_eq!(ticket.due_at.duration_since(now), expected);
+        }
+        let capped = transient(&mut retries).expect("capped retry remains scheduled");
         assert_eq!(capped.due_at.duration_since(now), Duration::from_secs(8));
         assert_eq!(
             retries.record_invalid(
@@ -3264,14 +3309,7 @@ mod tests {
         assert_eq!(retries.ticket(), None);
 
         retries.established();
-        let reset = retries
-            .record_invalid(
-                generation(9),
-                ProviderInvalidationReason::Transport,
-                RetryDisposition::Transient,
-                now,
-            )
-            .expect("established session resets the delay");
+        let reset = transient(&mut retries).expect("established session resets the delay");
         assert_eq!(reset.due_at.duration_since(now), Duration::from_millis(250));
         assert!(!retries.take_due(
             RithmicProviderRuntimeState::RecoveryRequired {
@@ -3283,14 +3321,7 @@ mod tests {
         assert_eq!(retries.ticket(), None);
 
         retries.established();
-        let exact = retries
-            .record_invalid(
-                generation(9),
-                ProviderInvalidationReason::Transport,
-                RetryDisposition::Transient,
-                now,
-            )
-            .expect("retry schedules");
+        let exact = transient(&mut retries).expect("retry schedules");
         assert!(retries.take_due(
             RithmicProviderRuntimeState::RecoveryRequired {
                 generation: Some(generation(9)),
@@ -3328,6 +3359,41 @@ mod tests {
         (task, peak_logins)
     }
 
+    fn assert_initial_stream(
+        worker: &mut RithmicProviderRuntime<MemoryVault, RithmicProviderDriver>,
+        events: &RithmicProviderEvents,
+        retries: &mut RithmicRetryScheduler,
+        now: Instant,
+        first: SessionGeneration,
+    ) {
+        assert!(matches!(
+            wait_applied(worker, events, retries, now),
+            AppliedRithmicEvent::Semantic(ProviderSessionEvent::DiscoveryStarted)
+        ));
+        assert!(matches!(
+            wait_applied(worker, events, retries, now),
+            AppliedRithmicEvent::Semantic(ProviderSessionEvent::SystemsDiscovered { .. })
+        ));
+        assert!(matches!(
+            wait_applied(worker, events, retries, now),
+            AppliedRithmicEvent::Semantic(ProviderSessionEvent::AuthenticationChanged {
+                generation,
+                state: AuthenticationState::Accepted,
+            }) if generation == first
+        ));
+        assert!(matches!(
+            wait_applied(worker, events, retries, now),
+            AppliedRithmicEvent::Semantic(ProviderSessionEvent::InstrumentsDiscovered {
+                generation,
+                ..
+            }) if generation == first
+        ));
+        assert_eq!(
+            worker.state().expect("state reads"),
+            RithmicProviderRuntimeState::Streaming { generation: first }
+        );
+    }
+
     #[test]
     fn vault_callbacks_drive_shared_runtime_recovery_and_exact_retry() {
         let (task, peak_logins) = counted_runtime_task();
@@ -3341,32 +3407,7 @@ mod tests {
         assert_eq!(first, generation(1));
         let now = Instant::now();
 
-        assert!(matches!(
-            wait_applied(&mut worker, &events, &mut retries, now),
-            AppliedRithmicEvent::Semantic(ProviderSessionEvent::DiscoveryStarted)
-        ));
-        assert!(matches!(
-            wait_applied(&mut worker, &events, &mut retries, now),
-            AppliedRithmicEvent::Semantic(ProviderSessionEvent::SystemsDiscovered { .. })
-        ));
-        assert!(matches!(
-            wait_applied(&mut worker, &events, &mut retries, now),
-            AppliedRithmicEvent::Semantic(ProviderSessionEvent::AuthenticationChanged {
-                generation,
-                state: AuthenticationState::Accepted,
-            }) if generation == first
-        ));
-        assert!(matches!(
-            wait_applied(&mut worker, &events, &mut retries, now),
-            AppliedRithmicEvent::Semantic(ProviderSessionEvent::InstrumentsDiscovered {
-                generation,
-                ..
-            }) if generation == first
-        ));
-        assert_eq!(
-            worker.state().expect("state reads"),
-            RithmicProviderRuntimeState::Streaming { generation: first }
-        );
+        assert_initial_stream(&mut worker, &events, &mut retries, now, first);
 
         let AppliedRithmicEvent::RetryScheduled(ticket) =
             wait_applied(&mut worker, &events, &mut retries, now)
@@ -3424,6 +3465,30 @@ mod tests {
         drop(worker);
     }
 
+    fn assert_network_loss(
+        worker: &mut RithmicProviderRuntime<MemoryVault, RithmicProviderDriver>,
+        events: &RithmicProviderEvents,
+        retries: &mut RithmicRetryScheduler,
+    ) {
+        assert_eq!(
+            apply_rithmic_environment_event(
+                worker,
+                events,
+                retries,
+                RithmicEnvironmentEvent::Network(NetworkEvent::Unavailable),
+            )
+            .expect("network loss fences the session"),
+            None
+        );
+        assert_eq!(retries.ticket(), None);
+        assert_eq!(events.try_recv(), None);
+        assert_eq!(events.try_recv_catalog(), None);
+        assert_eq!(
+            worker.state().expect("state reads"),
+            RithmicProviderRuntimeState::NetworkUnavailable
+        );
+    }
+
     #[test]
     fn native_environment_fences_callbacks_retries_and_reconnects_fresh() {
         let (driver, events) = RithmicProviderDriver::with_task(
@@ -3452,23 +3517,7 @@ mod tests {
             now,
         );
 
-        assert_eq!(
-            apply_rithmic_environment_event(
-                &mut worker,
-                &events,
-                &mut retries,
-                RithmicEnvironmentEvent::Network(NetworkEvent::Unavailable),
-            )
-            .expect("network loss fences the session"),
-            None
-        );
-        assert_eq!(retries.ticket(), None);
-        assert_eq!(events.try_recv(), None);
-        assert_eq!(events.try_recv_catalog(), None);
-        assert_eq!(
-            worker.state().expect("state reads"),
-            RithmicProviderRuntimeState::NetworkUnavailable
-        );
+        assert_network_loss(&mut worker, &events, &mut retries);
 
         let second = apply_rithmic_environment_event(
             &mut worker,

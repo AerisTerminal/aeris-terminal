@@ -35,20 +35,20 @@ pub struct HyperliquidMarketContext {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[allow(non_snake_case)]
+#[serde(rename_all = "camelCase")]
 struct WireAssetCtx {
     #[serde(default)]
-    markPx: Option<RawDecimal>,
+    mark_px: Option<RawDecimal>,
     #[serde(default)]
-    oraclePx: Option<RawDecimal>,
+    oracle_px: Option<RawDecimal>,
     #[serde(default)]
-    midPx: Option<RawDecimal>,
+    mid_px: Option<RawDecimal>,
     #[serde(default)]
     funding: Option<RawDecimal>,
     #[serde(default)]
-    openInterest: Option<RawDecimal>,
+    open_interest: Option<RawDecimal>,
     #[serde(default)]
-    dayNtlVlm: Option<RawDecimal>,
+    day_ntl_vlm: Option<RawDecimal>,
 }
 
 /// Live subscription envelope: context fields ride inside `ctx`.
@@ -99,12 +99,12 @@ fn decode_ctx_object(
     let fixed =
         |value: Option<RawDecimal>, scale: u32| value.map(|raw| raw.to_fixed(scale)).transpose();
     Ok(HyperliquidMarketContext {
-        mark_price: fixed(wire.markPx, NORMALIZED_PRICE_SCALE)?,
-        oracle_price: fixed(wire.oraclePx, NORMALIZED_PRICE_SCALE)?,
-        mid_price: fixed(wire.midPx, NORMALIZED_PRICE_SCALE)?,
+        mark_price: fixed(wire.mark_px, NORMALIZED_PRICE_SCALE)?,
+        oracle_price: fixed(wire.oracle_px, NORMALIZED_PRICE_SCALE)?,
+        mid_price: fixed(wire.mid_px, NORMALIZED_PRICE_SCALE)?,
         funding_rate: fixed(wire.funding, FUNDING_RATE_SCALE)?,
-        open_interest: fixed(wire.openInterest, NORMALIZED_QUANTITY_SCALE)?,
-        day_volume: fixed(wire.dayNtlVlm, NOTIONAL_SCALE)?,
+        open_interest: fixed(wire.open_interest, NORMALIZED_QUANTITY_SCALE)?,
+        day_volume: fixed(wire.day_ntl_vlm, NOTIONAL_SCALE)?,
     })
 }
 

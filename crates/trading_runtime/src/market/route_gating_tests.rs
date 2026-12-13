@@ -23,9 +23,7 @@ fn route_less_store(directory: &TestDirectory) -> TradingServiceConfig {
     service
         .register_instrument(instrument())
         .expect("instrument");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
     configuration
 }
 
@@ -93,7 +91,8 @@ fn route_less_instrument_rejects_admission_with_quote_unavailable() {
         resting_buy_limit("route-less-limit"),
     ] {
         assert_eq!(
-            core.place_order(&request).unwrap_err(),
+            core.place_order(&request)
+                .expect_err("place order must fail"),
             RejectReason::QuoteUnavailable.to_string(),
             "{}",
             request.client_order_id.as_str()

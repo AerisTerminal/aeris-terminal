@@ -23,7 +23,7 @@ const MAXIMUM_PROBE_BARS: usize = 20_000;
 struct Observation {
     generation: u64,
     selected: Option<aeris_market_runtime::InstrumentDescriptor>,
-    live: bool,
+    presentation: Option<aeris_market_runtime::SeriesPresentationStatus>,
     bars: Vec<MarketBar>,
     forming: bool,
     updates: u64,
@@ -45,7 +45,7 @@ impl Observation {
         Self {
             generation: 0,
             selected: None,
-            live: false,
+            presentation: None,
             bars: Vec::new(),
             forming: false,
             updates: 0,
@@ -66,13 +66,56 @@ impl Observation {
     fn reset(&mut self, generation: u64) {
         self.generation = generation;
         self.selected = None;
-        self.live = false;
+        self.presentation = None;
         self.bars.clear();
         self.forming = false;
         self.updates = 0;
         self.snapshots = 0;
         self.history_started = false;
         self.closed_bars = 0;
+    }
+
+    fn is_live(&self) -> bool {
+        self.presentation == Some(aeris_market_runtime::SeriesPresentationStatus::Live)
+    }
+
+    fn observe_update(
+        &mut self,
+        update: &aeris_market_runtime::engine::ConsumerSeriesUpdate,
+    ) -> ProbeResult<()> {
+        self.updates += 1;
+        let prior_forming = self.forming;
+        self.forming = update.forming;
+        match update.operation {
+            SeriesTailOperation::Revise => {
+                if let Some(last) = self.bars.last_mut()
+                    && last.exchange_timestamp_unix_nanos
+                        == update.bar.exchange_timestamp_unix_nanos
+                {
+                    *last = update.bar;
+                }
+            }
+            SeriesTailOperation::Append => {
+                if self.bars.len() >= MAXIMUM_PROBE_BARS {
+                    return Err(ProbeError::Invariant(
+                        "live tail exceeds probe bar capacity".to_string(),
+                    ));
+                }
+                if self.bars.last().is_none_or(|bar| {
+                    bar.exchange_timestamp_unix_nanos < update.bar.exchange_timestamp_unix_nanos
+                }) {
+                    if self
+                        .bars
+                        .last()
+                        .is_some_and(|bar| closes_forming_bar(prior_forming, *bar, update.bar, 60))
+                    {
+                        self.closed_bars += 1;
+                    }
+                    self.bars.push(update.bar);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn observe(&mut self, event: MarketRuntimeEvent) -> ProbeResult<()> {
@@ -93,10 +136,7 @@ impl Observation {
             MarketRuntimeEvent::SeriesState(state)
                 if state.generation.0.get() == self.generation =>
             {
-                self.live = matches!(
-                    state.presentation,
-                    Some(aeris_market_runtime::SeriesPresentationStatus::Live)
-                );
+                self.presentation = state.presentation;
                 self.transitions.push(json!({
                     "at":utc_now().to_rfc3339(), "generation":self.generation,
                     "phase":format!("{:?}", state.presentation), "epoch":self.epoch,
@@ -125,37 +165,7 @@ impl Observation {
             MarketRuntimeEvent::SeriesUpdate(update)
                 if update.generation.0.get() == self.generation =>
             {
-                self.updates += 1;
-                let prior_forming = self.forming;
-                self.forming = update.forming;
-                match update.operation {
-                    SeriesTailOperation::Revise => {
-                        if let Some(last) = self.bars.last_mut()
-                            && last.exchange_timestamp_unix_nanos
-                                == update.bar.exchange_timestamp_unix_nanos
-                        {
-                            *last = update.bar;
-                        }
-                    }
-                    SeriesTailOperation::Append => {
-                        if self.bars.len() >= MAXIMUM_PROBE_BARS {
-                            return Err(ProbeError::Invariant(
-                                "live tail exceeds probe bar capacity".to_string(),
-                            ));
-                        }
-                        if self.bars.last().is_none_or(|bar| {
-                            bar.exchange_timestamp_unix_nanos
-                                < update.bar.exchange_timestamp_unix_nanos
-                        }) {
-                            if self.bars.last().is_some_and(|bar| {
-                                closes_forming_bar(prior_forming, *bar, update.bar, 60)
-                            }) {
-                                self.closed_bars += 1;
-                            }
-                            self.bars.push(update.bar);
-                        }
-                    }
-                }
+                self.observe_update(&update)?;
             }
             _ => {}
         }
@@ -274,7 +284,7 @@ fn select(
         },
     ))?;
     state.until(service, Duration::from_secs(40), |observed| {
-        observed.selected.is_some() && observed.live && observed.bars.len() > 10
+        observed.selected.is_some() && observed.is_live() && observed.bars.len() > 10
     })?;
     let (bars, gaps) = check_continuity(&state.bars, seconds);
     evidence.check(
@@ -313,7 +323,7 @@ fn reconnect(
     state.until(service, Duration::from_secs(25), |current| {
         current.epoch > old_epoch
             && current.sessions > old_sessions
-            && current.live
+            && current.is_live()
             && current.bars.len() > 10
     })?;
     let (_, gaps) = check_continuity(&state.bars, 60);
@@ -336,7 +346,7 @@ fn retry_schedule(
     let started_unix_ms = utc_now().timestamp_millis();
     market(service.probe_fail_provider_websocket("hyperliquid", 2))?;
     state.until(service, Duration::from_secs(30), |current| {
-        current.epoch >= prior + 3 && current.live && current.sessions >= 3
+        current.epoch >= prior + 3 && current.is_live() && current.sessions >= 3
     })?;
     let attempts: Vec<_> = state
         .transitions

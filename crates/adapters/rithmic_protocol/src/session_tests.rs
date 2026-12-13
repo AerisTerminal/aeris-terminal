@@ -12,7 +12,9 @@ use crate::{
     RithmicProviderDriver, RithmicProviderEvents, RithmicRequestKind, RithmicRequestOutcome,
     RithmicSession, RithmicSessionError, RithmicSessionLimits, RithmicSessionMessage,
     RithmicUserType, SessionGeneration, TimeBarReplayRequest, TimeBarType,
-    endpoint::RithmicEndpoint, generated::rti, session::STOPPING_LOGOUT_TIMEOUT,
+    endpoint::RithmicEndpoint,
+    generated::rti,
+    session::{ConnectionControl, STOPPING_LOGOUT_TIMEOUT},
 };
 use prost::Message as _;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
@@ -40,8 +42,8 @@ const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(3);
 /// Budget `MarketService::shutdown` receives from the desktop on quit.
 const DESKTOP_SHUTDOWN_BUDGET: Duration = Duration::from_secs(2);
 const FIXTURE_ACCOUNT: RithmicAccountKey<'static> = RithmicAccountKey {
-    fcm_id: "fixture-fcm",
-    ib_id: "fixture-ib",
+    fcm: "fixture-fcm",
+    ib: "fixture-ib",
     account_id: "fixture-account",
 };
 
@@ -57,33 +59,14 @@ fn discovery_closes_before_fresh_ticker_login_over_tls() {
     let server = thread::Builder::new()
         .name("rithmic-two-connection-fixture".to_string())
         .spawn(move || -> Result<(SocketAddr, SocketAddr), String> {
-            let (mut discovery, discovery_peer) = accept_websocket(&listener, &server_config)?;
-            assert_system_discovery_request(&read_binary(&mut discovery)?);
-            discovery
-                .send(Message::binary(system_info_response(&[TEST_SYSTEM], &[])))
-                .map_err(|error| error.to_string())?;
-            discovery.close(None).map_err(|error| error.to_string())?;
-            finish_server_close(&mut discovery)?;
-            drop(discovery);
-
+            let discovery_peer = serve_discovery(&listener, &server_config)?;
             let (mut ticker, ticker_peer) = accept_websocket(&listener, &server_config)?;
             assert_login_request(&read_binary(&mut ticker)?)?;
-            ticker
-                .send(Message::binary(login_response(true, &[])))
-                .map_err(|error| error.to_string())?;
+            send_frame(&mut ticker, login_response(true, &[]))?;
             assert_heartbeat_request(&read_binary(&mut ticker)?);
-            ticker
-                .send(Message::binary(heartbeat_response()))
-                .map_err(|error| error.to_string())?;
-            ticker
-                .send(Message::binary(trade_update()))
-                .map_err(|error| error.to_string())?;
-            assert_logout_request(&read_binary(&mut ticker)?);
-            ticker
-                .send(Message::binary(logout_response()))
-                .map_err(|error| error.to_string())?;
-            require_close(&mut ticker)?;
-            finish_server_close(&mut ticker)?;
+            send_frame(&mut ticker, heartbeat_response())?;
+            send_frame(&mut ticker, trade_update())?;
+            serve_logout(&mut ticker)?;
             Ok((discovery_peer, ticker_peer))
         })
         .expect("spawn local Rithmic TLS server");
@@ -93,7 +76,7 @@ fn discovery_closes_before_fresh_ticker_login_over_tls() {
         fixture_credentials(),
         fixture_application(),
         fixture_limits(),
-        None,
+        ConnectionControl::default(),
         client_config,
     )
     .expect("discover and log in over local TLS");
@@ -172,7 +155,7 @@ fn priceless_trade_marker_is_skipped_before_the_next_trade() {
         fixture_credentials(),
         fixture_application(),
         fixture_limits(),
-        None,
+        ConnectionControl::default(),
         client_config,
     )
     .expect("discover and log in over local TLS");
@@ -230,7 +213,7 @@ fn authenticated_close_deadline_survives_continuous_control_frames() {
         fixture_credentials(),
         fixture_application(),
         limits,
-        None,
+        ConnectionControl::default(),
         client_config,
     )
     .expect("discover and log in over local TLS");
@@ -269,7 +252,10 @@ fn stop_interrupts_a_blocked_tls_read_and_still_logs_out() {
         fixture_credentials(),
         fixture_application(),
         fixture_limits(),
-        Some(Arc::clone(&stop)),
+        ConnectionControl {
+            stop: Some(Arc::clone(&stop)),
+            abort: None,
+        },
         client_config,
     )
     .expect("discover and log in over local TLS");
@@ -400,33 +386,14 @@ fn history_replay_uses_fresh_history_plant_connection_over_tls() {
     let server = thread::Builder::new()
         .name("rithmic-history-plant-fixture".to_string())
         .spawn(move || -> Result<(), String> {
-            let (mut discovery, _) = accept_websocket(&listener, &server_config)?;
-            assert_system_discovery_request(&read_binary(&mut discovery)?);
-            discovery
-                .send(Message::binary(system_info_response(&[TEST_SYSTEM], &[])))
-                .map_err(|error| error.to_string())?;
-            discovery.close(None).map_err(|error| error.to_string())?;
-            finish_server_close(&mut discovery)?;
-            drop(discovery);
-
+            serve_discovery(&listener, &server_config)?;
             let (mut history, _) = accept_websocket(&listener, &server_config)?;
             assert_history_login_request(&read_binary(&mut history)?)?;
-            history
-                .send(Message::binary(login_response(true, &[])))
-                .map_err(|error| error.to_string())?;
+            send_frame(&mut history, login_response(true, &[]))?;
             assert_time_replay_request(&read_binary(&mut history)?);
-            history
-                .send(Message::binary(time_replay_bar()))
-                .map_err(|error| error.to_string())?;
-            history
-                .send(Message::binary(time_replay_complete()))
-                .map_err(|error| error.to_string())?;
-            assert_logout_request(&read_binary(&mut history)?);
-            history
-                .send(Message::binary(logout_response()))
-                .map_err(|error| error.to_string())?;
-            require_close(&mut history)?;
-            finish_server_close(&mut history)
+            send_frame(&mut history, time_replay_bar())?;
+            send_frame(&mut history, time_replay_complete())?;
+            serve_logout(&mut history)
         })
         .expect("spawn local history TLS server");
 
@@ -439,31 +406,35 @@ fn history_replay_uses_fresh_history_plant_connection_over_tls() {
         client_config,
     )
     .expect("discover and log in to history plant");
+    let request = TimeBarReplayRequest {
+        symbol: "ESM7",
+        exchange: "CME",
+        bar_type: TimeBarType::Minute,
+        period: 1,
+        start_seconds: 1_800_000_000,
+        finish_seconds: 1_800_000_060,
+        maximum_bars: 2,
+        correlation_id: Some("req:1"),
+    };
     connection
-        .replay_time_bars(TimeBarReplayRequest {
-            symbol: "ESM7",
-            exchange: "CME",
-            bar_type: TimeBarType::Minute,
-            period: 1,
-            start_seconds: 1_800_000_000,
-            finish_seconds: 1_800_000_060,
-            maximum_bars: 2,
-            correlation_id: Some("req:1"),
-        })
+        .replay_time_bars(request)
         .expect("send time replay request");
     assert_eq!(
         connection.replay_time_bars(TimeBarReplayRequest {
-            symbol: "ESM7",
-            exchange: "CME",
-            bar_type: TimeBarType::Minute,
-            period: 1,
-            start_seconds: 1_800_000_000,
-            finish_seconds: 1_800_000_060,
-            maximum_bars: 2,
             correlation_id: Some("req:2"),
+            ..request
         }),
         Err(RithmicSessionError::RequestInFlight)
     );
+    assert_time_replay_response(&mut connection);
+    connection.close().expect("close history connection");
+    server
+        .join()
+        .expect("local history TLS server did not panic")
+        .expect("local history TLS lifecycle completed");
+}
+
+fn assert_time_replay_response(connection: &mut crate::RithmicHistoryConnection) {
     assert!(matches!(
         connection.read_next().expect("read replay bar"),
         RithmicSessionMessage::History(DecodedHistoryMessage::TimeBar {
@@ -482,11 +453,28 @@ fn history_replay_uses_fresh_history_plant_connection_over_tls() {
             accepted: true,
         })
     );
-    connection.close().expect("close history connection");
-    server
-        .join()
-        .expect("local history TLS server did not panic")
-        .expect("local history TLS lifecycle completed");
+}
+
+fn serve_order_snapshot(order: &mut ServerWebSocket) -> Result<(), String> {
+    let subscribe = rti::RequestSubscribeForOrderUpdates::decode(read_binary(order)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    if subscribe.template_id != 308
+        || subscribe.account_id.as_deref() != Some(FIXTURE_ACCOUNT.account_id)
+    {
+        return Err("expected the order-update subscription first".to_string());
+    }
+    send_frame(order, order_notification(None))?;
+    send_frame(order, order_updates_response())?;
+    let snapshot = rti::RequestShowOrders::decode(read_binary(order)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    if snapshot.template_id != 320
+        || snapshot.account_id.as_deref() != Some(FIXTURE_ACCOUNT.account_id)
+    {
+        return Err("expected the order snapshot after the acknowledgement".to_string());
+    }
+    send_frame(order, order_notification(Some(true)))?;
+    send_frame(order, show_orders_response())?;
+    Ok(())
 }
 
 #[test]
@@ -504,39 +492,8 @@ fn order_stream_subscribes_before_snapshot_over_tls() {
                 &server_config,
                 rti::request_login::SysInfraType::OrderPlant,
             )?;
-            let subscribe =
-                rti::RequestSubscribeForOrderUpdates::decode(read_binary(&mut order)?.as_slice())
-                    .map_err(|error| error.to_string())?;
-            if subscribe.template_id != 308
-                || subscribe.account_id.as_deref() != Some(FIXTURE_ACCOUNT.account_id)
-            {
-                return Err("expected the order-update subscription first".to_string());
-            }
-            order
-                .send(Message::binary(order_notification(None)))
-                .map_err(|error| error.to_string())?;
-            order
-                .send(Message::binary(order_updates_response()))
-                .map_err(|error| error.to_string())?;
-            let snapshot = rti::RequestShowOrders::decode(read_binary(&mut order)?.as_slice())
-                .map_err(|error| error.to_string())?;
-            if snapshot.template_id != 320
-                || snapshot.account_id.as_deref() != Some(FIXTURE_ACCOUNT.account_id)
-            {
-                return Err("expected the order snapshot after the acknowledgement".to_string());
-            }
-            order
-                .send(Message::binary(order_notification(Some(true))))
-                .map_err(|error| error.to_string())?;
-            order
-                .send(Message::binary(show_orders_response()))
-                .map_err(|error| error.to_string())?;
-            assert_logout_request(&read_binary(&mut order)?);
-            order
-                .send(Message::binary(logout_response()))
-                .map_err(|error| error.to_string())?;
-            require_close(&mut order)?;
-            finish_server_close(&mut order)
+            serve_order_snapshot(&mut order)?;
+            serve_logout(&mut order)
         })
         .expect("spawn local order-plant TLS server");
 
@@ -594,10 +551,7 @@ fn bracket_stream_and_commands_keep_one_reply_per_lane_over_tls() {
             )?;
             serve_bracket_stream(&mut order)?;
             serve_bracket_commands(&mut order)?;
-            assert_logout_request(&read_binary(&mut order)?);
-            send_frame(&mut order, logout_response())?;
-            require_close(&mut order)?;
-            finish_server_close(&mut order)
+            serve_logout(&mut order)
         })
         .expect("spawn local bracket TLS server");
 
@@ -707,6 +661,10 @@ fn exercise_bracket_commands(connection: &mut RithmicOrderConnection) {
         DecodedOrderMessage::RequestComplete(completion)
             if completion.request == RithmicRequestKind::UpdateStopLevel
     ));
+    exercise_position_exit(connection);
+}
+
+fn exercise_position_exit(connection: &mut RithmicOrderConnection) {
     let exit = ExitPositionRequest {
         account: FIXTURE_ACCOUNT,
         symbol: "ESM7",
@@ -762,6 +720,10 @@ fn serve_bracket_stream(order: &mut ServerWebSocket) -> Result<(), String> {
         }
         .encode_to_vec(),
     )?;
+    serve_bracket_snapshots(order)
+}
+
+fn serve_bracket_snapshots(order: &mut ServerWebSocket) -> Result<(), String> {
     let targets = rti::RequestShowBrackets::decode(read_binary(order)?.as_slice())
         .map_err(|error| error.to_string())?;
     let stops = rti::RequestShowBracketStops::decode(read_binary(order)?.as_slice())
@@ -875,6 +837,25 @@ fn serve_bracket_commands(order: &mut ServerWebSocket) -> Result<(), String> {
     Ok(())
 }
 
+fn serve_pnl_snapshot(pnl: &mut ServerWebSocket) -> Result<(), String> {
+    let subscribe = rti::RequestPnLPositionUpdates::decode(read_binary(pnl)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    if subscribe.template_id != 400
+        || subscribe.request != Some(rti::request_pn_l_position_updates::Request::Subscribe.into())
+    {
+        return Err("expected the PnL subscription first".to_string());
+    }
+    send_frame(pnl, pnl_updates_response())?;
+    let snapshot = rti::RequestPnLPositionSnapshot::decode(read_binary(pnl)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    if snapshot.template_id != 402 {
+        return Err("expected the PnL snapshot after the acknowledgement".to_string());
+    }
+    send_frame(pnl, account_pnl_snapshot())?;
+    send_frame(pnl, pnl_snapshot_response())?;
+    Ok(())
+}
+
 #[test]
 fn pnl_stream_subscribes_before_snapshot_over_tls() {
     let fixture = LocalTlsFixture::bind();
@@ -890,32 +871,8 @@ fn pnl_stream_subscribes_before_snapshot_over_tls() {
                 &server_config,
                 rti::request_login::SysInfraType::PnlPlant,
             )?;
-            let subscribe =
-                rti::RequestPnLPositionUpdates::decode(read_binary(&mut pnl)?.as_slice())
-                    .map_err(|error| error.to_string())?;
-            if subscribe.template_id != 400
-                || subscribe.request
-                    != Some(rti::request_pn_l_position_updates::Request::Subscribe.into())
-            {
-                return Err("expected the PnL subscription first".to_string());
-            }
-            pnl.send(Message::binary(pnl_updates_response()))
-                .map_err(|error| error.to_string())?;
-            let snapshot =
-                rti::RequestPnLPositionSnapshot::decode(read_binary(&mut pnl)?.as_slice())
-                    .map_err(|error| error.to_string())?;
-            if snapshot.template_id != 402 {
-                return Err("expected the PnL snapshot after the acknowledgement".to_string());
-            }
-            pnl.send(Message::binary(account_pnl_snapshot()))
-                .map_err(|error| error.to_string())?;
-            pnl.send(Message::binary(pnl_snapshot_response()))
-                .map_err(|error| error.to_string())?;
-            assert_logout_request(&read_binary(&mut pnl)?);
-            pnl.send(Message::binary(logout_response()))
-                .map_err(|error| error.to_string())?;
-            require_close(&mut pnl)?;
-            finish_server_close(&mut pnl)
+            serve_pnl_snapshot(&mut pnl)?;
+            serve_logout(&mut pnl)
         })
         .expect("spawn local PnL-plant TLS server");
 
@@ -1002,14 +959,7 @@ fn permission_denied_login_is_a_terminal_rejection() {
     let server = thread::Builder::new()
         .name("rithmic-permission-fixture".to_string())
         .spawn(move || -> Result<(), String> {
-            let (mut discovery, _) = accept_websocket(&listener, &server_config)?;
-            assert_system_discovery_request(&read_binary(&mut discovery)?);
-            discovery
-                .send(Message::binary(system_info_response(&[TEST_SYSTEM], &[])))
-                .map_err(|error| error.to_string())?;
-            discovery.close(None).map_err(|error| error.to_string())?;
-            finish_server_close(&mut discovery)?;
-            drop(discovery);
+            serve_discovery(&listener, &server_config)?;
 
             let (mut ticker, _) = accept_websocket(&listener, &server_config)?;
             assert_login_request(&read_binary(&mut ticker)?)?;
@@ -1032,7 +982,7 @@ fn permission_denied_login_is_a_terminal_rejection() {
         fixture_credentials(),
         fixture_application(),
         fixture_limits(),
-        None,
+        ConnectionControl::default(),
         client_config,
     );
     let Err(error) = result else {
@@ -1074,7 +1024,7 @@ fn unavailable_system_is_terminal_and_redacted() {
         fixture_credentials(),
         fixture_application(),
         fixture_limits(),
-        None,
+        ConnectionControl::default(),
         client_config,
     );
     let Err(error) = result else {
@@ -1117,7 +1067,7 @@ fn discovery_response_deadline_is_bounded_and_transient() {
             response_timeout: Duration::from_millis(100),
             ..fixture_limits()
         },
-        None,
+        ConnectionControl::default(),
         client_config,
     );
     assert!(matches!(result, Err(RithmicSessionError::Deadline)));
@@ -1205,19 +1155,31 @@ fn accept_websocket(
         .map_err(|error| error.to_string())
 }
 
+fn serve_discovery(
+    listener: &TcpListener,
+    server_config: &Arc<ServerConfig>,
+) -> Result<SocketAddr, String> {
+    let (mut discovery, peer) = accept_websocket(listener, server_config)?;
+    assert_system_discovery_request(&read_binary(&mut discovery)?);
+    send_frame(&mut discovery, system_info_response(&[TEST_SYSTEM], &[]))?;
+    discovery.close(None).map_err(|error| error.to_string())?;
+    finish_server_close(&mut discovery)?;
+    Ok(peer)
+}
+
+fn serve_logout(socket: &mut ServerWebSocket) -> Result<(), String> {
+    assert_logout_request(&read_binary(socket)?);
+    send_frame(socket, logout_response())?;
+    require_close(socket)?;
+    finish_server_close(socket)
+}
+
 /// Serves system discovery, then accepts the fresh ticker login.
 fn accept_ticker_login(
     listener: &TcpListener,
     server_config: &Arc<ServerConfig>,
 ) -> Result<ServerWebSocket, String> {
-    let (mut discovery, _) = accept_websocket(listener, server_config)?;
-    assert_system_discovery_request(&read_binary(&mut discovery)?);
-    discovery
-        .send(Message::binary(system_info_response(&[TEST_SYSTEM], &[])))
-        .map_err(|error| error.to_string())?;
-    discovery.close(None).map_err(|error| error.to_string())?;
-    finish_server_close(&mut discovery)?;
-    drop(discovery);
+    serve_discovery(listener, server_config)?;
 
     let (mut ticker, _) = accept_websocket(listener, server_config)?;
     assert_login_request(&read_binary(&mut ticker)?)?;
@@ -1233,12 +1195,7 @@ fn accept_trading_login(
     server_config: &Arc<ServerConfig>,
     plant: rti::request_login::SysInfraType,
 ) -> Result<ServerWebSocket, String> {
-    let (mut discovery, _) = accept_websocket(listener, server_config)?;
-    assert_system_discovery_request(&read_binary(&mut discovery)?);
-    send_frame(&mut discovery, system_info_response(&[TEST_SYSTEM], &[]))?;
-    discovery.close(None).map_err(|error| error.to_string())?;
-    finish_server_close(&mut discovery)?;
-    drop(discovery);
+    serve_discovery(listener, server_config)?;
 
     let (mut plant_socket, _) = accept_websocket(listener, server_config)?;
     assert_trading_login_request(&read_binary(&mut plant_socket)?, plant)?;
@@ -1275,13 +1232,15 @@ fn fixture_driver(
         config,
         callback_limits,
         Arc::new(move |credentials, application, limits, stop, abort| {
-            RithmicSession::connect_with_abort(
+            RithmicSession::connect_with(
                 endpoint,
                 credentials,
                 application,
                 limits,
-                stop,
-                abort,
+                ConnectionControl {
+                    stop: Some(stop),
+                    abort: Some(abort),
+                },
                 client_config.clone(),
             )
         }),
@@ -1699,6 +1658,118 @@ fn fixture_limits() -> RithmicSessionLimits {
     }
 }
 
+fn serve_agreement_list(repo: &mut ServerWebSocket) -> Result<(), String> {
+    let list_req = rti::RequestListUnacceptedAgreements::decode(read_binary(repo)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    assert_eq!(list_req.template_id, 500);
+    repo.send(Message::binary(
+        rti::ResponseListUnacceptedAgreements {
+            template_id: 501,
+            rq_handler_rp_code: vec!["0".to_string()],
+            agreement_id: Some("cme-self-cert-1".to_string()),
+            agreement_title: Some("CME Market Data Self-Certification".to_string()),
+            agreement_acceptance_request: Some("Market Data Usage Capacity".to_string()),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+    .map_err(|error| error.to_string())?;
+    repo.send(Message::binary(
+        rti::ResponseListUnacceptedAgreements {
+            template_id: 501,
+            rp_code: vec!["0".to_string()],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn serve_agreement_document(repo: &mut ServerWebSocket) -> Result<(), String> {
+    let show_req = rti::RequestShowAgreement::decode(read_binary(repo)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    assert_eq!(show_req.template_id, 506);
+    assert_eq!(show_req.agreement_id.as_deref(), Some("cme-self-cert-1"));
+    repo.send(Message::binary(
+        rti::ResponseShowAgreement {
+            template_id: 507,
+            rq_handler_rp_code: vec!["0".to_string()],
+            agreement_id: Some("cme-self-cert-1".to_string()),
+            agreement_title: Some("CME Market Data Self-Certification".to_string()),
+            agreement: Some(b"Part one of the CME subscriber agreement.\n\n".to_vec()),
+            agreement_mandatory_flag: Some("Y".to_string()),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+    .map_err(|error| error.to_string())?;
+    repo.send(Message::binary(
+        rti::ResponseShowAgreement {
+            template_id: 507,
+            rq_handler_rp_code: vec!["0".to_string()],
+            agreement_id: Some("cme-self-cert-1".to_string()),
+            agreement: Some(b"Part two confirming Non-Professional vs Professional.".to_vec()),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+    .map_err(|error| error.to_string())?;
+    repo.send(Message::binary(
+        rti::ResponseShowAgreement {
+            template_id: 507,
+            rp_code: vec!["0".to_string()],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn serve_agreement_acceptance(repo: &mut ServerWebSocket) -> Result<(), String> {
+    let accept_req = rti::RequestAcceptAgreement::decode(read_binary(repo)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    assert_eq!(accept_req.template_id, 504);
+    assert_eq!(accept_req.agreement_id.as_deref(), Some("cme-self-cert-1"));
+    assert_eq!(
+        accept_req.market_data_usage_capacity.as_deref(),
+        Some("Non-Professional")
+    );
+    repo.send(Message::binary(
+        rti::ResponseAcceptAgreement {
+            template_id: 505,
+            rp_code: vec!["0".to_string()],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+    .map_err(|error| error.to_string())?;
+
+    let self_cert_req =
+        rti::RequestSetRithmicMrktDataSelfCertStatus::decode(read_binary(repo)?.as_slice())
+            .map_err(|error| error.to_string())?;
+    assert_eq!(self_cert_req.template_id, 508);
+    assert_eq!(
+        self_cert_req.agreement_id.as_deref(),
+        Some("cme-self-cert-1")
+    );
+    assert_eq!(
+        self_cert_req.market_data_usage_capacity.as_deref(),
+        Some("Non-Professional")
+    );
+    repo.send(Message::binary(
+        rti::ResponseSetRithmicMrktDataSelfCertStatus {
+            template_id: 509,
+            rp_code: vec!["0".to_string()],
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    ))
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 #[test]
 fn repository_plant_lists_streams_accepts_self_certifies_and_logs_out_over_tls() {
     use aeris_provider_spi::MarketDataUsageCapacity;
@@ -1711,15 +1782,7 @@ fn repository_plant_lists_streams_accepts_self_certifies_and_logs_out_over_tls()
     let server = thread::Builder::new()
         .name("rithmic-repository-fixture".to_string())
         .spawn(move || -> Result<(), String> {
-            let (mut discovery, _) = accept_websocket(&listener, &server_config)?;
-            assert_system_discovery_request(&read_binary(&mut discovery)?);
-            discovery
-                .send(Message::binary(system_info_response(&[TEST_SYSTEM], &[])))
-                .map_err(|error| error.to_string())?;
-            discovery.close(None).map_err(|error| error.to_string())?;
-            finish_server_close(&mut discovery)?;
-            drop(discovery);
-
+            serve_discovery(&listener, &server_config)?;
             let (mut repo, _) = accept_websocket(&listener, &server_config)?;
             let login = rti::RequestLogin::decode(read_binary(&mut repo)?.as_slice())
                 .map_err(|error| error.to_string())?;
@@ -1727,123 +1790,11 @@ fn repository_plant_lists_streams_accepts_self_certifies_and_logs_out_over_tls()
                 login.infra_type,
                 Some(rti::request_login::SysInfraType::RepositoryPlant.into())
             );
-            repo.send(Message::binary(login_response(true, &[])))
-                .map_err(|error| error.to_string())?;
-
-            let list_req =
-                rti::RequestListUnacceptedAgreements::decode(read_binary(&mut repo)?.as_slice())
-                    .map_err(|error| error.to_string())?;
-            assert_eq!(list_req.template_id, 500);
-            repo.send(Message::binary(
-                rti::ResponseListUnacceptedAgreements {
-                    template_id: 501,
-                    rq_handler_rp_code: vec!["0".to_string()],
-                    agreement_id: Some("cme-self-cert-1".to_string()),
-                    agreement_title: Some("CME Market Data Self-Certification".to_string()),
-                    agreement_acceptance_request: Some("Market Data Usage Capacity".to_string()),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-            ))
-            .map_err(|error| error.to_string())?;
-            repo.send(Message::binary(
-                rti::ResponseListUnacceptedAgreements {
-                    template_id: 501,
-                    rp_code: vec!["0".to_string()],
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-            ))
-            .map_err(|error| error.to_string())?;
-
-            let show_req = rti::RequestShowAgreement::decode(read_binary(&mut repo)?.as_slice())
-                .map_err(|error| error.to_string())?;
-            assert_eq!(show_req.template_id, 506);
-            assert_eq!(show_req.agreement_id.as_deref(), Some("cme-self-cert-1"));
-            repo.send(Message::binary(
-                rti::ResponseShowAgreement {
-                    template_id: 507,
-                    rq_handler_rp_code: vec!["0".to_string()],
-                    agreement_id: Some("cme-self-cert-1".to_string()),
-                    agreement_title: Some("CME Market Data Self-Certification".to_string()),
-                    agreement: Some(b"Part one of the CME subscriber agreement.\n\n".to_vec()),
-                    agreement_mandatory_flag: Some("Y".to_string()),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-            ))
-            .map_err(|error| error.to_string())?;
-            repo.send(Message::binary(
-                rti::ResponseShowAgreement {
-                    template_id: 507,
-                    rq_handler_rp_code: vec!["0".to_string()],
-                    agreement_id: Some("cme-self-cert-1".to_string()),
-                    agreement: Some(
-                        b"Part two confirming Non-Professional vs Professional.".to_vec(),
-                    ),
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-            ))
-            .map_err(|error| error.to_string())?;
-            repo.send(Message::binary(
-                rti::ResponseShowAgreement {
-                    template_id: 507,
-                    rp_code: vec!["0".to_string()],
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-            ))
-            .map_err(|error| error.to_string())?;
-
-            let accept_req =
-                rti::RequestAcceptAgreement::decode(read_binary(&mut repo)?.as_slice())
-                    .map_err(|error| error.to_string())?;
-            assert_eq!(accept_req.template_id, 504);
-            assert_eq!(accept_req.agreement_id.as_deref(), Some("cme-self-cert-1"));
-            assert_eq!(
-                accept_req.market_data_usage_capacity.as_deref(),
-                Some("Non-Professional")
-            );
-            repo.send(Message::binary(
-                rti::ResponseAcceptAgreement {
-                    template_id: 505,
-                    rp_code: vec!["0".to_string()],
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-            ))
-            .map_err(|error| error.to_string())?;
-
-            let self_cert_req = rti::RequestSetRithmicMrktDataSelfCertStatus::decode(
-                read_binary(&mut repo)?.as_slice(),
-            )
-            .map_err(|error| error.to_string())?;
-            assert_eq!(self_cert_req.template_id, 508);
-            assert_eq!(
-                self_cert_req.agreement_id.as_deref(),
-                Some("cme-self-cert-1")
-            );
-            assert_eq!(
-                self_cert_req.market_data_usage_capacity.as_deref(),
-                Some("Non-Professional")
-            );
-            repo.send(Message::binary(
-                rti::ResponseSetRithmicMrktDataSelfCertStatus {
-                    template_id: 509,
-                    rp_code: vec!["0".to_string()],
-                    ..Default::default()
-                }
-                .encode_to_vec(),
-            ))
-            .map_err(|error| error.to_string())?;
-
-            assert_logout_request(&read_binary(&mut repo)?);
-            repo.send(Message::binary(logout_response()))
-                .map_err(|error| error.to_string())?;
-            require_close(&mut repo)?;
-            finish_server_close(&mut repo)?;
-            Ok(())
+            send_frame(&mut repo, login_response(true, &[]))?;
+            serve_agreement_list(&mut repo)?;
+            serve_agreement_document(&mut repo)?;
+            serve_agreement_acceptance(&mut repo)?;
+            serve_logout(&mut repo)
         })
         .expect("spawn repository TLS server");
 
@@ -1867,8 +1818,8 @@ fn repository_plant_lists_streams_accepts_self_certifies_and_logs_out_over_tls()
         .expect("assembles multi-chunk agreement");
     assert_eq!(document.title, "CME Market Data Self-Certification");
     assert!(document.mandatory);
-    assert!(document.requires_usage_capacity);
-    assert!(document.is_self_certification);
+    assert!(document.requires_usage_capacity());
+    assert!(document.is_self_certification());
     assert_eq!(
         document.body,
         "Part one of the CME subscriber agreement.\n\nPart two confirming Non-Professional vs Professional."

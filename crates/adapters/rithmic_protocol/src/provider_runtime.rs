@@ -222,6 +222,12 @@ impl fmt::Display for RithmicProviderRuntimeError {
 
 impl Error for RithmicProviderRuntimeError {}
 
+/// Independent platform signals can arrive in either order during resume.
+struct PlatformAvailability {
+    suspended: bool,
+    network_available: bool,
+}
+
 /// Single-writer Rithmic provider lifecycle owner.
 pub struct RithmicProviderRuntime<V, D: ProviderSessionDriver> {
     owner_thread: ThreadId,
@@ -232,8 +238,7 @@ pub struct RithmicProviderRuntime<V, D: ProviderSessionDriver> {
     state: RithmicProviderRuntimeState,
     last_generation: u64,
     connection_desired: bool,
-    suspended: bool,
-    network_available: bool,
+    platform: PlatformAvailability,
     diagnostics: Option<ProviderRuntimeDiagnostics>,
     _not_send: PhantomData<Rc<()>>,
 }
@@ -307,8 +312,10 @@ where
             state: RithmicProviderRuntimeState::Disconnected,
             last_generation: 0,
             connection_desired: false,
-            suspended: false,
-            network_available: true,
+            platform: PlatformAvailability {
+                suspended: false,
+                network_available: true,
+            },
             diagnostics,
             _not_send: PhantomData,
         })
@@ -541,7 +548,7 @@ where
         trigger: ConnectTrigger,
     ) -> Result<SessionGeneration, RithmicProviderRuntimeError> {
         self.ensure_owner()?;
-        if self.suspended || !self.network_available {
+        if self.platform.suspended || !self.platform.network_available {
             return Err(RithmicProviderRuntimeError::InvalidTransition);
         }
         let valid_transition = matches!(
@@ -630,8 +637,8 @@ where
             return Err(RithmicProviderRuntimeError::InvalidTransition);
         }
         self.connection_desired = true;
-        if self.suspended
-            || !self.network_available
+        if self.platform.suspended
+            || !self.platform.network_available
             || matches!(
                 self.state,
                 RithmicProviderRuntimeState::StopUnconfirmed { .. }
@@ -759,10 +766,10 @@ where
         self.ensure_owner()?;
         match event {
             PowerEvent::Suspending => {
-                if self.suspended || self.state == RithmicProviderRuntimeState::Stopped {
+                if self.platform.suspended || self.state == RithmicProviderRuntimeState::Stopped {
                     return Err(RithmicProviderRuntimeError::InvalidTransition);
                 }
-                self.suspended = true;
+                self.platform.suspended = true;
                 if matches!(
                     self.state,
                     RithmicProviderRuntimeState::StopUnconfirmed { .. }
@@ -775,10 +782,10 @@ where
                 Ok(None)
             }
             PowerEvent::Resumed => {
-                if !self.suspended || self.state == RithmicProviderRuntimeState::Stopped {
+                if !self.platform.suspended || self.state == RithmicProviderRuntimeState::Stopped {
                     return Err(RithmicProviderRuntimeError::InvalidTransition);
                 }
-                self.suspended = false;
+                self.platform.suspended = false;
                 if matches!(
                     self.state,
                     RithmicProviderRuntimeState::StopUnconfirmed { .. }
@@ -786,14 +793,14 @@ where
                     return Ok(None);
                 }
                 if !self.connection_desired {
-                    self.state = if self.network_available {
+                    self.state = if self.platform.network_available {
                         RithmicProviderRuntimeState::Disconnected
                     } else {
                         RithmicProviderRuntimeState::NetworkUnavailable
                     };
                     return Ok(None);
                 }
-                if !self.network_available {
+                if !self.platform.network_available {
                     self.state = RithmicProviderRuntimeState::NetworkUnavailable;
                     return Ok(None);
                 }
@@ -817,10 +824,12 @@ where
         self.ensure_owner()?;
         match event {
             NetworkEvent::Unavailable => {
-                if !self.network_available || self.state == RithmicProviderRuntimeState::Stopped {
+                if !self.platform.network_available
+                    || self.state == RithmicProviderRuntimeState::Stopped
+                {
                     return Err(RithmicProviderRuntimeError::InvalidTransition);
                 }
-                self.network_available = false;
+                self.platform.network_available = false;
                 if matches!(
                     self.state,
                     RithmicProviderRuntimeState::StopUnconfirmed { .. }
@@ -834,10 +843,12 @@ where
                 Ok(None)
             }
             NetworkEvent::Available => {
-                if self.network_available || self.state == RithmicProviderRuntimeState::Stopped {
+                if self.platform.network_available
+                    || self.state == RithmicProviderRuntimeState::Stopped
+                {
                     return Err(RithmicProviderRuntimeError::InvalidTransition);
                 }
-                self.network_available = true;
+                self.platform.network_available = true;
                 if matches!(
                     self.state,
                     RithmicProviderRuntimeState::StopUnconfirmed { .. }
@@ -845,14 +856,14 @@ where
                     return Ok(None);
                 }
                 if !self.connection_desired {
-                    self.state = if self.suspended {
+                    self.state = if self.platform.suspended {
                         RithmicProviderRuntimeState::Suspended
                     } else {
                         RithmicProviderRuntimeState::Disconnected
                     };
                     return Ok(None);
                 }
-                if self.suspended {
+                if self.platform.suspended {
                     self.state = RithmicProviderRuntimeState::Suspended;
                     return Ok(None);
                 }
@@ -890,12 +901,12 @@ where
             self.diagnostics_mark_stopped()?;
             return Ok(None);
         }
-        if self.suspended {
+        if self.platform.suspended {
             self.state = RithmicProviderRuntimeState::Suspended;
             self.diagnostics_mark_disconnected()?;
             return Ok(None);
         }
-        if !self.network_available {
+        if !self.platform.network_available {
             self.state = RithmicProviderRuntimeState::NetworkUnavailable;
             self.diagnostics_mark_disconnected()?;
             return Ok(None);
@@ -1271,7 +1282,7 @@ mod tests {
         Arc<Mutex<DriverState>>,
     ) {
         let driver = RecordingDriver::default();
-        let state = driver.0.clone();
+        let state = Arc::clone(&driver.0);
         let runtime = RithmicProviderRuntime::try_new(
             MemoryVault {
                 secret: Some(b"device-only-provider-token".to_vec()),
@@ -1344,9 +1355,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn production_runtime_records_generation_fenced_ui_diagnostics() {
-        let mut runtime = RithmicProviderRuntime::try_new(
+    fn diagnostics_runtime() -> RithmicProviderRuntime<MemoryVault, RecordingDriver> {
+        RithmicProviderRuntime::try_new(
             MemoryVault {
                 secret: Some(b"device-only-provider-token".to_vec()),
                 fail_load: false,
@@ -1360,7 +1370,12 @@ mod tests {
                 )
                 .expect("diagnostics environment validates"),
         )
-        .expect("diagnostics runtime opens");
+        .expect("diagnostics runtime opens")
+    }
+
+    #[test]
+    fn production_runtime_records_generation_fenced_ui_diagnostics() {
+        let mut runtime = diagnostics_runtime();
         let generation = runtime
             .connect(ConnectTrigger::Initial)
             .expect("session starts");
@@ -1376,11 +1391,12 @@ mod tests {
         chain.set(LatencyBoundary::UiEnqueue, 20);
         chain.set(LatencyBoundary::FrameSubmit, 30);
         chain.set(LatencyBoundary::Present, 40);
-        for metric in [
+        let metrics = [
             LocalLatencyMetric::ModelPublishToUiEnqueue,
             LocalLatencyMetric::UiEnqueueToFrameSubmit,
             LocalLatencyMetric::FrameSubmitToPresent,
-        ] {
+        ];
+        for metric in metrics {
             runtime
                 .record_latency_diagnostics(generation, metric, &chain)
                 .expect("UI latency records");
@@ -1400,11 +1416,7 @@ mod tests {
             snapshot.queues[DiagnosticsQueue::UiUpdate as usize].high_water_items,
             2
         );
-        for metric in [
-            LocalLatencyMetric::ModelPublishToUiEnqueue,
-            LocalLatencyMetric::UiEnqueueToFrameSubmit,
-            LocalLatencyMetric::FrameSubmitToPresent,
-        ] {
+        for metric in metrics {
             assert_eq!(
                 snapshot.detailed_latency[metric as usize]
                     .expect("detailed histogram publishes")
@@ -1487,7 +1499,7 @@ mod tests {
     #[test]
     fn failed_provider_stop_does_not_leave_diagnostics_streaming() {
         let driver = RecordingDriver::default();
-        let state = driver.0.clone();
+        let state = Arc::clone(&driver.0);
         let mut runtime = RithmicProviderRuntime::try_new(
             MemoryVault {
                 secret: Some(b"device-only-provider-token".to_vec()),
@@ -1792,7 +1804,7 @@ mod tests {
     #[test]
     fn confirmed_stop_retry_marks_production_diagnostics_stopped() {
         let driver = RecordingDriver::default();
-        let state = driver.0.clone();
+        let state = Arc::clone(&driver.0);
         let mut runtime = RithmicProviderRuntime::try_new(
             MemoryVault {
                 secret: Some(b"device-only-provider-token".to_vec()),

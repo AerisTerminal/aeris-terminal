@@ -17,13 +17,13 @@ pub use aeris_market_runtime::{
         MAXIMUM_STUDY_TABLE_CELLS, NativeStudyCalculate, NativeStudyProgram,
         NativeStudyRegistration, NativeStudyState, NativeStudyStateFactory, STUDY_EDGE_PX_SCALE,
         STUDY_UPDATE_MODE_SETTING_ID, StudyAlertEvent, StudyAlertFrequency, StudyBarField,
-        StudyBoxObject, StudyCandleBar, StudyChartContext, StudyCircleObject, StudyColor,
-        StudyDecimal, StudyDefinition, StudyDependency, StudyDepthView, StudyDirtyRange,
-        StudyEventCoalescePolicy, StudyEventKind, StudyEventPoint, StudyEventTimeline,
-        StudyExecutionContext, StudyExecutionInputs, StudyExecutionMeta, StudyFillSpec,
-        StudyHorizontalAnchor, StudyInputSeries, StudyInstanceId, StudyInstrumentMeta,
-        StudyInvalidationPolicy, StudyLabelObject, StudyLabelStyle, StudyLevelSpec,
-        StudyLineExtend, StudyLineFillObject, StudyLineObject, StudyLineStyle,
+        StudyBarMeta, StudyBoxObject, StudyCandleBar, StudyChartContext, StudyCircleObject,
+        StudyColor, StudyDecimal, StudyDefinition, StudyDependency, StudyDepthView,
+        StudyDirtyRange, StudyEventCoalescePolicy, StudyEventKind, StudyEventPoint,
+        StudyEventTimeline, StudyExecutionContext, StudyExecutionInputs, StudyExecutionMeta,
+        StudyFillSpec, StudyHorizontalAnchor, StudyInputSeries, StudyInstanceId,
+        StudyInstrumentMeta, StudyInvalidationPolicy, StudyLabelObject, StudyLabelStyle,
+        StudyLevelSpec, StudyLineExtend, StudyLineFillObject, StudyLineObject, StudyLineStyle,
         StudyLiquidationSample, StudyLiveMarketData, StudyMarketInput, StudyMarketSeries,
         StudyMtfConfirmation, StudyMtfGapPolicy, StudyOpenInterestSample, StudyOutputBuffer,
         StudyOutputId, StudyOutputPresentation, StudyOutputSpec, StudyPaneTarget, StudyPlotKind,
@@ -68,7 +68,7 @@ pub mod prelude {
     pub use crate::{
         BarPeriod, BarSeriesKey, MarketStream, NativeStudyProgram, NativeStudyRegistration,
         NativeStudyState, StreamRequirements, StudyAlertEvent, StudyAlertFrequency, StudyBarField,
-        StudyBoxObject, StudyChartContext, StudyColor, StudyDecimal, StudyDefinition,
+        StudyBarMeta, StudyBoxObject, StudyChartContext, StudyColor, StudyDecimal, StudyDefinition,
         StudyDependency, StudyDirtyRange, StudyEventCoalescePolicy, StudyEventKind,
         StudyEventPoint, StudyEventTimeline, StudyExecutionContext, StudyExecutionInputs,
         StudyExecutionMeta, StudyFillSpec, StudyHorizontalAnchor, StudyInputSeries,
@@ -1158,6 +1158,34 @@ pub mod builtins {
             );
         }
 
+        #[track_caller]
+        fn count_ema_visits(
+            state: &mut aeris_charts_indicators::IncrementalEmaState,
+            source: &[i64],
+            output: &mut [Option<f64>],
+            start: usize,
+            operation: &str,
+        ) -> usize {
+            let divisor = 100.0;
+            let mut visited = 0usize;
+
+            rebuild_ema_output(
+                state,
+                source.len(),
+                start,
+                |index| {
+                    visited += 1;
+                    fixed_point_sample(source.get(index).copied(), divisor)
+                },
+                |index, value| {
+                    output[index] = value;
+                    Ok(())
+                },
+            )
+            .expect(operation);
+            visited
+        }
+
         #[test]
         fn ema_adapter_visits_only_checkpoint_bounded_fixed_point_rows() {
             let mut source = (0..5_000)
@@ -1167,23 +1195,7 @@ pub mod builtins {
             let mut state = aeris_charts_indicators::IncrementalEmaState::new(
                 NonZeroUsize::new(20).expect("period"),
             );
-            let divisor = 100.0;
-            let mut visited = 0usize;
-
-            rebuild_ema_output(
-                &mut state,
-                source.len(),
-                0,
-                |index| {
-                    visited += 1;
-                    fixed_point_sample(source.get(index).copied(), divisor)
-                },
-                |index, value| {
-                    output[index] = value;
-                    Ok(())
-                },
-            )
-            .expect("full EMA rebuild");
+            let visited = count_ema_visits(&mut state, &source, &mut output, 0, "full EMA rebuild");
             assert_eq!(visited, source.len());
             let dense = source
                 .iter()
@@ -1193,62 +1205,28 @@ pub mod builtins {
 
             let last = source.len() - 1;
             source[last] += 250;
-            visited = 0;
-            rebuild_ema_output(
-                &mut state,
-                source.len(),
-                last,
-                |index| {
-                    visited += 1;
-                    fixed_point_sample(source.get(index).copied(), divisor)
-                },
-                |index, value| {
-                    output[index] = value;
-                    Ok(())
-                },
-            )
-            .expect("tail EMA revision");
+            let visited =
+                count_ema_visits(&mut state, &source, &mut output, last, "tail EMA revision");
             assert_eq!(visited, 1);
             assert_eq!(state.last_work_rows(), 1);
 
             source.push(25_000);
             output.push(None);
-            visited = 0;
             let appended = source.len() - 1;
-            rebuild_ema_output(
-                &mut state,
-                source.len(),
-                appended,
-                |index| {
-                    visited += 1;
-                    fixed_point_sample(source.get(index).copied(), divisor)
-                },
-                |index, value| {
-                    output[index] = value;
-                    Ok(())
-                },
-            )
-            .expect("EMA append");
+            let visited =
+                count_ema_visits(&mut state, &source, &mut output, appended, "EMA append");
             assert_eq!(visited, 1);
             assert_eq!(state.last_work_rows(), 1);
 
             let repaired = 2_500;
             source[repaired] -= 375;
-            visited = 0;
-            rebuild_ema_output(
+            let visited = count_ema_visits(
                 &mut state,
-                source.len(),
+                &source,
+                &mut output,
                 repaired,
-                |index| {
-                    visited += 1;
-                    fixed_point_sample(source.get(index).copied(), divisor)
-                },
-                |index, value| {
-                    output[index] = value;
-                    Ok(())
-                },
-            )
-            .expect("historical EMA repair");
+                "historical EMA repair",
+            );
             assert_eq!(visited, state.last_work_rows());
             assert!(visited >= source.len() - repaired);
             assert!(visited < source.len() - repaired + 1_024);
@@ -1615,7 +1593,10 @@ mod tests {
             ),
             Err(StudySdkError::UnsupportedImplementationRevision { revision: 2, .. })
         ));
+    }
 
+    #[test]
+    fn trusted_registry_rejects_package_identity_mismatch() {
         let mismatched_packages = [TrustedStudyPackage::new(
             "example.trusted",
             STUDY_SDK_COMPATIBILITY_EPOCH,
@@ -1633,7 +1614,10 @@ mod tests {
             ),
             Err(StudySdkError::PackageIdentityMismatch { .. })
         ));
+    }
 
+    #[test]
+    fn trusted_registry_rejects_package_dependency_mismatch() {
         let dependency_mismatch_packages = [TrustedStudyPackage::new(
             "example.trusted",
             STUDY_SDK_COMPATIBILITY_EPOCH,
@@ -1653,7 +1637,10 @@ mod tests {
             Err(StudySdkError::PackageDependencyMismatch(identifier))
                 if identifier == "example.trusted"
         ));
+    }
 
+    #[test]
+    fn trusted_registry_rejects_package_settings_mismatch() {
         let settings_mismatch_packages = [TrustedStudyPackage::new(
             "example.trusted",
             STUDY_SDK_COMPATIBILITY_EPOCH,

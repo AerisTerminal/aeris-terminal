@@ -3,6 +3,7 @@
 mod watchlist;
 
 use super::chart_sync::ChartSyncKind;
+use super::update::UpdatePoll;
 use super::*;
 use aeris_localization::{shell, tr};
 use aeris_observability::diagnostic;
@@ -285,15 +286,32 @@ impl TerminalApp {
         })
     }
 
+    fn restore_pages(document: &WorkspaceState) -> app_navigation::AppPages {
+        let mut pages = app_navigation::AppPages::default();
+        pages
+            .screener
+            .scans
+            .restore(saved_scans::sanitized_saved_scans(&document.screener_scans));
+        pages
+    }
+    fn restore_recording(document: &WorkspaceState) -> market_recording::MarketRecordingUi {
+        market_recording::MarketRecordingUi::restore(
+            market_recording::MarketRecordingChoice::from_workspace(
+                document.market_recording.as_ref(),
+            ),
+        )
+    }
     pub(super) fn new(
         init: TerminalShellInit,
         lifecycle: DesktopLifecycle,
         command_palette_input: Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let pages = Self::restore_pages(&init.workspace_document);
         let frames = FrameScheduler::default();
         let workspace_persistence =
             Self::start_workspace_layout_persistence(&init, &lifecycle, frames.dirty());
+
         let mut tabs = TabStrip::new(init.workspaces, init.active_workspace_id);
         Self::wire_restored_surfaces(tabs.as_slice(), tabs.active_index(), frames.dirty(), cx);
         let (layout_library, layout_drawings) = layout_tabs::restored_layouts(
@@ -302,11 +320,7 @@ impl TerminalApp {
             layout_tabs::now_unix_ms(&lifecycle),
             cx,
         );
-        let recording = market_recording::MarketRecordingUi::restore(
-            market_recording::MarketRecordingChoice::from_workspace(
-                init.workspace_document.market_recording.as_ref(),
-            ),
-        );
+        let recording = Self::restore_recording(&init.workspace_document);
         let restored = WorkspaceSnapshot {
             layout: workspace_layout_tabs(tabs.as_slice(), cx),
             active_workspace_id: tabs.active().id,
@@ -317,15 +331,9 @@ impl TerminalApp {
         };
         // Only the tabbed shell owns the workspace document the choice is saved in.
         let records_market = init.workspace_shell == WorkspaceShellKind::Tabs;
-        let mut pages = app_navigation::AppPages::default();
-        pages
-            .screener
-            .scans
-            .restore(saved_scans::sanitized_saved_scans(
-                &init.workspace_document.screener_scans,
-            ));
+
         let trading_store = start_trading_store(&lifecycle, frames.dirty(), cx);
-        let restore_outcome = init.restore_outcome.clone();
+        let restore_outcome = init.restore_outcome;
         let (updater, download_offer) = start_update_clients();
         let mut terminal = Self {
             tabs,
@@ -345,12 +353,7 @@ impl TerminalApp {
                 restored,
                 layout_library,
                 layout_drawings,
-                saved_workspace::SavedWorkspaceTemplates {
-                    chart_settings: init.chart_settings_templates,
-                    drawings: init.drawing_templates,
-                    drawing_tool_defaults: init.drawing_tool_defaults,
-                    indicators: init.indicator_templates,
-                },
+                init.templates,
             ),
             chart_menus: ChartMenus::default(),
             overlays: OverlayStack::new(command_palette_input),
@@ -799,8 +802,8 @@ impl TerminalApp {
         for workspace in self.tabs.iter() {
             for pane in &workspace.panes {
                 let activate = pane.surface.update(cx, |surface, _| {
-                    let pending = surface.pending_pane_activate == PaneActivationRequest::Pending;
-                    surface.pending_pane_activate = PaneActivationRequest::None;
+                    let pending = surface.requests.activation == PaneActivationRequest::Pending;
+                    surface.requests.activation = PaneActivationRequest::None;
                     pending
                 });
                 if activate {
@@ -859,7 +862,7 @@ impl TerminalApp {
             for pane in &workspace.panes {
                 let request = pane
                     .surface
-                    .update(cx, |surface, _| surface.pending_chart_context_menu.take());
+                    .update(cx, |surface, _| surface.requests.context_menu.take());
                 if let Some(request) = request {
                     requested = Some(ChartContextMenu {
                         workspace_id: workspace.id,
@@ -885,7 +888,7 @@ impl TerminalApp {
             for pane in &workspace.panes {
                 let request = pane
                     .surface
-                    .update(cx, |surface, _| surface.pending_settings_request.take());
+                    .update(cx, |surface, _| surface.requests.settings.take());
                 if let Some(request) = request {
                     requested = Some((workspace.id, pane.id, pane.surface.clone(), request));
                 }
@@ -920,7 +923,7 @@ impl TerminalApp {
             for pane in &workspace.panes {
                 let study_id = pane
                     .surface
-                    .update(cx, |surface, _| surface.pending_study_remove_request.take());
+                    .update(cx, |surface, _| surface.requests.remove_study.take());
                 if let Some(study_id) = study_id {
                     requested = Some((workspace.id, pane.id, pane.surface.clone(), study_id));
                 }
@@ -940,7 +943,7 @@ impl TerminalApp {
             for pane in &workspace.panes {
                 let study_id = pane
                     .surface
-                    .update(cx, |surface, _| surface.pending_study_update_request.take());
+                    .update(cx, |surface, _| surface.requests.update_study.take());
                 if let Some(study_id) = study_id {
                     requested = Some((workspace.id, pane.id, pane.surface.clone(), study_id));
                 }
@@ -1009,8 +1012,7 @@ impl TerminalApp {
         for workspace in self.tabs.iter() {
             for pane in &workspace.panes {
                 pane.surface.update(cx, |surface, surface_cx| {
-                    WorkspaceSurface::refresh_user_scripts_cache(surface_cx);
-                    surface.sync_cloud_study_update_badges(surface_cx);
+                    surface.refresh_user_scripts_cache(surface_cx);
                 });
             }
         }
@@ -1220,46 +1222,46 @@ impl TerminalApp {
     ) {
         match setting {
             ChartColorSetting::Up => {
-                appearance.up_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.up_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::Down => {
-                appearance.down_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.down_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::WickUp => {
-                appearance.wick_up_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.wick_up_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::WickDown => {
-                appearance.wick_down_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.wick_down_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::BorderUp => {
-                appearance.border_up_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.border_up_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::BorderDown => {
-                appearance.border_down_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.border_down_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::Line => {
-                appearance.line_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.line_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::AreaTop => {
-                appearance.area_top_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.area_top_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::AreaBottom => {
-                appearance.area_bottom_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.area_bottom_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::BaselineTop => {
-                appearance.baseline_top_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.baseline_top_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::BaselineBottom => {
-                appearance.baseline_bottom_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.baseline_bottom_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::Background => {
-                appearance.background_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.background_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::Text => {
-                appearance.text_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.text_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::Grid => {
-                appearance.grid_color = ChartAppearanceColor::Custom(color.clone());
+                appearance.grid_color = ChartAppearanceColor::Custom(color);
             }
             ChartColorSetting::Crosshair => {
                 appearance.crosshair_color = ChartAppearanceColor::Custom(color);
@@ -1293,7 +1295,7 @@ impl TerminalApp {
                 visibility.show_execution_marks = !visibility.show_execution_marks;
             }
             ChartSettingsAction::ToggleExtendOrderLinesLeft => {
-                visibility.extend_order_lines_left = !visibility.extend_order_lines_left;
+                visibility.toggle_line_span();
             }
             _ => return false,
         }
@@ -1387,16 +1389,13 @@ impl TerminalApp {
             ChartSettingsAction::FootprintMode(mode) => settings.display_mode = mode,
             ChartSettingsAction::FootprintTicksPerRow(ticks) => settings.ticks_per_row = ticks,
             ChartSettingsAction::ToggleFootprintNakedPocs => {
-                settings.footprint_extensions.show_naked_pocs =
-                    !settings.footprint_extensions.show_naked_pocs;
+                settings.footprint_extensions[FootprintExtension::NakedPocs] ^= true;
             }
             ChartSettingsAction::ToggleFootprintStackedImbalanceZones => {
-                settings.footprint_extensions.show_stacked_imbalance_zones =
-                    !settings.footprint_extensions.show_stacked_imbalance_zones;
+                settings.footprint_extensions[FootprintExtension::StackedImbalanceZones] ^= true;
             }
             ChartSettingsAction::ToggleFootprintUnfinishedAuctions => {
-                settings.footprint_extensions.show_unfinished_auctions =
-                    !settings.footprint_extensions.show_unfinished_auctions;
+                settings.footprint_extensions[FootprintExtension::UnfinishedAuctions] ^= true;
             }
             ChartSettingsAction::ToggleFootprintExtendedSummary => {
                 settings.show_extended_summary = !settings.show_extended_summary;
@@ -1491,85 +1490,65 @@ impl TerminalApp {
         let Some(mut appearance) = surface.read(cx).chart_appearance(cx) else {
             return;
         };
-        match action {
-            ChartSettingsAction::ToggleGrid => appearance.grid_visible = !appearance.grid_visible,
-            ChartSettingsAction::GridStyle(style) => appearance.grid_style = style.min(4),
-            ChartSettingsAction::CrosshairMode(_)
-            | ChartSettingsAction::FootprintMode(_)
-            | ChartSettingsAction::FootprintTicksPerRow(_)
-            | ChartSettingsAction::ToggleFootprintNakedPocs
-            | ChartSettingsAction::ToggleFootprintStackedImbalanceZones
-            | ChartSettingsAction::ToggleFootprintUnfinishedAuctions
-            | ChartSettingsAction::ToggleFootprintExtendedSummary
-            | ChartSettingsAction::ToggleFootprintHistory
-            | ChartSettingsAction::TpoCells(_)
-            | ChartSettingsAction::TpoPeriod(_)
-            | ChartSettingsAction::TpoValueArea(_)
-            | ChartSettingsAction::TpoInitialBalance(_)
-            | ChartSettingsAction::ToggleOrderManagementLines
-            | ChartSettingsAction::ToggleExecutionMarks
-            | ChartSettingsAction::ToggleExtendOrderLinesLeft
-            | ChartSettingsAction::ToggleSymbolLegend
-            | ChartSettingsAction::ToggleSymbolLegendValues
-            | ChartSettingsAction::ToggleSymbolLegendLogo
-            | ChartSettingsAction::ToggleIndicatorLegend
-            | ChartSettingsAction::ToggleIndicatorLegendValues
-            | ChartSettingsAction::ToggleChartTradeButtons
-            | ChartSettingsAction::ToggleFillGlow
-            | ChartSettingsAction::ToggleAxisBorders => unreachable!(),
-            ChartSettingsAction::CrosshairWidth(width) => {
-                appearance.crosshair_width = width.clamp(1, 4);
+        surface.update(cx, |surface, surface_cx| {
+            match action {
+                ChartSettingsAction::ToggleGrid => {
+                    appearance.grid_visible = !appearance.grid_visible;
+                    surface.set_chart_canvas_appearance(&appearance, surface_cx);
+                    return;
+                }
+                ChartSettingsAction::GridStyle(style) => {
+                    appearance.grid_style = style.min(4);
+                    surface.set_chart_canvas_appearance(&appearance, surface_cx);
+                    return;
+                }
+                ChartSettingsAction::CrosshairMode(_)
+                | ChartSettingsAction::FootprintMode(_)
+                | ChartSettingsAction::FootprintTicksPerRow(_)
+                | ChartSettingsAction::ToggleFootprintNakedPocs
+                | ChartSettingsAction::ToggleFootprintStackedImbalanceZones
+                | ChartSettingsAction::ToggleFootprintUnfinishedAuctions
+                | ChartSettingsAction::ToggleFootprintExtendedSummary
+                | ChartSettingsAction::ToggleFootprintHistory
+                | ChartSettingsAction::TpoCells(_)
+                | ChartSettingsAction::TpoPeriod(_)
+                | ChartSettingsAction::TpoValueArea(_)
+                | ChartSettingsAction::TpoInitialBalance(_)
+                | ChartSettingsAction::ToggleOrderManagementLines
+                | ChartSettingsAction::ToggleExecutionMarks
+                | ChartSettingsAction::ToggleExtendOrderLinesLeft
+                | ChartSettingsAction::ToggleSymbolLegend
+                | ChartSettingsAction::ToggleSymbolLegendValues
+                | ChartSettingsAction::ToggleSymbolLegendLogo
+                | ChartSettingsAction::ToggleIndicatorLegend
+                | ChartSettingsAction::ToggleIndicatorLegendValues
+                | ChartSettingsAction::ToggleChartTradeButtons
+                | ChartSettingsAction::ToggleFillGlow
+                | ChartSettingsAction::ToggleAxisBorders => unreachable!(),
+                ChartSettingsAction::CrosshairWidth(width) => {
+                    appearance.crosshair_width = width.clamp(1, 4);
+                    surface.set_chart_canvas_appearance(&appearance, surface_cx);
+                    return;
+                }
+                ChartSettingsAction::CrosshairStyle(style) => {
+                    appearance.crosshair_style = style.min(4);
+                    surface.set_chart_canvas_appearance(&appearance, surface_cx);
+                    return;
+                }
+                ChartSettingsAction::ToggleWicks => {
+                    appearance.wick_visible = !appearance.wick_visible;
+                }
+                ChartSettingsAction::ToggleBorders => {
+                    appearance.border_visible = !appearance.border_visible;
+                }
+                ChartSettingsAction::ToggleOpen => {
+                    appearance.open_visible = !appearance.open_visible;
+                }
+                ChartSettingsAction::ToggleThinBars => appearance.thin_bars = !appearance.thin_bars,
+                ChartSettingsAction::LineWidth(width) => appearance.line_width = width.clamp(1, 4),
+                ChartSettingsAction::LineStyle(style) => appearance.line_style = style.min(4),
             }
-            ChartSettingsAction::CrosshairStyle(style) => {
-                appearance.crosshair_style = style.min(4);
-            }
-            ChartSettingsAction::ToggleWicks => appearance.wick_visible = !appearance.wick_visible,
-            ChartSettingsAction::ToggleBorders => {
-                appearance.border_visible = !appearance.border_visible;
-            }
-            ChartSettingsAction::ToggleOpen => appearance.open_visible = !appearance.open_visible,
-            ChartSettingsAction::ToggleThinBars => appearance.thin_bars = !appearance.thin_bars,
-            ChartSettingsAction::LineWidth(width) => appearance.line_width = width.clamp(1, 4),
-            ChartSettingsAction::LineStyle(style) => appearance.line_style = style.min(4),
-        }
-        surface.update(cx, |surface, surface_cx| match action {
-            ChartSettingsAction::ToggleGrid
-            | ChartSettingsAction::GridStyle(_)
-            | ChartSettingsAction::CrosshairWidth(_)
-            | ChartSettingsAction::CrosshairStyle(_) => {
-                surface.set_chart_canvas_appearance(&appearance, surface_cx);
-            }
-            ChartSettingsAction::ToggleWicks
-            | ChartSettingsAction::ToggleBorders
-            | ChartSettingsAction::ToggleOpen
-            | ChartSettingsAction::ToggleThinBars
-            | ChartSettingsAction::LineWidth(_)
-            | ChartSettingsAction::LineStyle(_) => {
-                surface.set_chart_series_appearance(&appearance, surface_cx);
-            }
-            ChartSettingsAction::CrosshairMode(_)
-            | ChartSettingsAction::FootprintMode(_)
-            | ChartSettingsAction::FootprintTicksPerRow(_)
-            | ChartSettingsAction::ToggleFootprintNakedPocs
-            | ChartSettingsAction::ToggleFootprintStackedImbalanceZones
-            | ChartSettingsAction::ToggleFootprintUnfinishedAuctions
-            | ChartSettingsAction::ToggleFootprintExtendedSummary
-            | ChartSettingsAction::ToggleFootprintHistory
-            | ChartSettingsAction::TpoCells(_)
-            | ChartSettingsAction::TpoPeriod(_)
-            | ChartSettingsAction::TpoValueArea(_)
-            | ChartSettingsAction::TpoInitialBalance(_)
-            | ChartSettingsAction::ToggleOrderManagementLines
-            | ChartSettingsAction::ToggleExecutionMarks
-            | ChartSettingsAction::ToggleExtendOrderLinesLeft
-            | ChartSettingsAction::ToggleSymbolLegend
-            | ChartSettingsAction::ToggleSymbolLegendValues
-            | ChartSettingsAction::ToggleSymbolLegendLogo
-            | ChartSettingsAction::ToggleIndicatorLegend
-            | ChartSettingsAction::ToggleIndicatorLegendValues
-            | ChartSettingsAction::ToggleChartTradeButtons
-            | ChartSettingsAction::ToggleFillGlow
-            | ChartSettingsAction::ToggleAxisBorders => unreachable!(),
+            surface.set_chart_series_appearance(&appearance, surface_cx);
         });
     }
 
@@ -1607,7 +1586,7 @@ impl TerminalApp {
                 snapshot.trading_visibility.show_order_management_lines,
             ),
             show_execution_marks: Some(snapshot.trading_visibility.show_execution_marks),
-            extend_order_lines_left: Some(snapshot.trading_visibility.extend_order_lines_left),
+            extend_order_lines_left: Some(snapshot.trading_visibility.extends_left()),
             legend: Some(workspace_surface::persisted_chart_legend(snapshot.legend)),
         })
     }
@@ -1635,11 +1614,11 @@ impl TerminalApp {
         } else {
             template.time_zone.as_str()
         };
-        let trading_visibility = ChartTradingVisibilitySettings {
-            show_order_management_lines: template.show_order_management_lines.unwrap_or(true),
-            show_execution_marks: template.show_execution_marks.unwrap_or(false),
-            extend_order_lines_left: template.extend_order_lines_left.unwrap_or(false),
-        };
+        let trading_visibility = ChartTradingVisibilitySettings::restored(
+            template.show_order_management_lines,
+            template.show_execution_marks,
+            template.extend_order_lines_left,
+        );
         let legend = workspace_surface::restored_chart_legend(template.legend);
         surface.update(cx, |surface, surface_cx| {
             surface.set_chart_appearance(&appearance, surface_cx);
@@ -1738,7 +1717,7 @@ impl TerminalApp {
             cx.notify();
             return;
         }
-        let Some(template) = self.current_chart_settings_template(menu, name.clone(), cx) else {
+        let Some(template) = self.current_chart_settings_template(menu, name, cx) else {
             return;
         };
         if !self.saved.store_chart_settings_template(template) {
@@ -2315,8 +2294,7 @@ impl TerminalApp {
             self.chrome.tool_menu(),
             &self.chrome.preferences().drawing_favorites,
             active_tool,
-            window.viewport_size(),
-            window.rem_size(),
+            window,
             &self.theme,
         )
     }
@@ -2343,39 +2321,7 @@ impl TerminalApp {
                 menu.capture_flyout_open = true;
                 self.show_chart_context_menu(menu, cx);
             }
-            ChartContextAction::CopyCapture => {
-                let mut copied = None;
-                self.update_context_menu_pane(
-                    &menu,
-                    |surface, surface_cx| copied = surface.copy_chart_capture(surface_cx),
-                    cx,
-                );
-                let Some(copied) = copied else {
-                    self.chart_menus.close_context();
-                    cx.notify();
-                    return;
-                };
-                // The menu stays open while the capture renders off the UI thread, then confirms
-                // on the same row as Copy price does.
-                self.show_chart_context_menu(menu.clone(), cx);
-                cx.spawn_in(window, async move |terminal, cx| {
-                    let copied = copied.await;
-                    if let Err(error) = terminal.update_in(cx, |terminal, window, terminal_cx| {
-                        if !terminal.chart_menus.context_shows(&menu) {
-                            return;
-                        }
-                        if copied {
-                            terminal.show_chart_copy_feedback(action, window, terminal_cx);
-                        } else {
-                            terminal.close_chart_context_menu(terminal_cx);
-                        }
-                    }) && terminal.upgrade().is_some()
-                    {
-                        diagnostic!("Live workspace could not receive chart copy result: {error}");
-                    }
-                })
-                .detach();
-            }
+            ChartContextAction::CopyCapture => self.copy_context_capture(menu, window, cx),
             ChartContextAction::SaveCapture => {
                 self.chart_menus.close_context();
                 self.update_context_menu_pane(&menu, WorkspaceSurface::save_chart_capture, cx);
@@ -2413,6 +2359,48 @@ impl TerminalApp {
             }
         }
         cx.notify();
+    }
+    fn copy_context_capture(
+        &mut self,
+        menu: ChartContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut copied = None;
+        self.update_context_menu_pane(
+            &menu,
+            |surface, surface_cx| copied = surface.copy_chart_capture(surface_cx),
+            cx,
+        );
+        let Some(copied) = copied else {
+            self.chart_menus.close_context();
+
+            return;
+        };
+        // The menu stays open while the capture renders off the UI thread, then confirms
+        // on the same row as Copy price does.
+        self.show_chart_context_menu(menu.clone(), cx);
+        cx.spawn_in(window, async move |terminal, cx| {
+            let copied = copied.await;
+            if let Err(error) = terminal.update_in(cx, |terminal, window, terminal_cx| {
+                if !terminal.chart_menus.context_shows(&menu) {
+                    return;
+                }
+                if copied {
+                    terminal.show_chart_copy_feedback(
+                        ChartContextAction::CopyCapture,
+                        window,
+                        terminal_cx,
+                    );
+                } else {
+                    terminal.close_chart_context_menu(terminal_cx);
+                }
+            }) && terminal.upgrade().is_some()
+            {
+                diagnostic!("Live workspace could not receive chart copy result: {error}");
+            }
+        })
+        .detach();
     }
 
     /// Shows "Copied" on the open menu's `action` row, then closes the menu unless a newer copy
@@ -2554,39 +2542,28 @@ impl TerminalApp {
     }
 
     fn broadcast_indicator_chrome(&mut self, menu: &ChartContextMenu, cx: &mut Context<Self>) {
-        let (names, values, price_lines) = self
+        let chrome = self
             .tabs
             .iter()
             .find(|workspace| workspace.id == menu.workspace_id)
             .and_then(|workspace| workspace.panes.iter().find(|pane| pane.id == menu.pane_id))
             .and_then(|pane| pane.surface.read(cx).chart.clone())
-            .map_or(
-                (
-                    self.chrome.preferences().indicator_name_labels_visible,
-                    self.chrome.preferences().indicator_value_labels_visible,
-                    self.chrome.preferences().indicator_price_lines_visible,
-                ),
+            .map_or_else(
+                || self.chrome.preferences().indicator_chrome(),
                 |chart| {
                     let chart = chart.read(cx);
-                    (
-                        chart.indicator_name_labels_visible(),
-                        chart.indicator_value_labels_visible(),
-                        chart.indicator_price_lines_visible(),
-                    )
+                    aeris_chart_integration::ChartIndicatorChrome {
+                        name_labels_visible: chart.indicator_name_labels_visible(),
+                        value_labels_visible: chart.indicator_value_labels_visible(),
+                        price_lines_visible: chart.indicator_price_lines_visible(),
+                    }
                 },
             );
-        self.chrome.preferences_mut().indicator_name_labels_visible = names;
-        self.chrome.preferences_mut().indicator_value_labels_visible = values;
-        self.chrome.preferences_mut().indicator_price_lines_visible = price_lines;
+        self.chrome.preferences_mut().set_indicator_chrome(chrome);
         for workspace in self.tabs.iter() {
             for pane in &workspace.panes {
                 pane.surface.update(cx, |surface, surface_cx| {
-                    surface.apply_indicator_chrome_preferences(
-                        names,
-                        values,
-                        price_lines,
-                        surface_cx,
-                    );
+                    surface.apply_indicator_chrome_preferences(chrome, surface_cx);
                 });
             }
         }
@@ -3026,40 +3003,20 @@ impl TerminalApp {
                 return Err(error.to_string());
             }
         };
-        let surface = workspace_surface_entity(
-            pane.startup,
-            pane.worker,
-            &self.lifecycle,
-            self.chart_chrome_for_new_surface(cx),
-            WorkspaceSurfaceRestore::default(),
-            window,
-            cx,
-        );
-        Self::wire_pane_notices(&surface, cx);
-        Self::wire_pane_market_wake(&surface, self.frames.dirty(), cx);
+        let surface = self.new_pane_surface((pane.startup, pane.worker), window, cx);
         surface.update(cx, |workspace, workspace_cx| {
             workspace.apply_theme(&self.theme, workspace_cx);
         });
-        let mut workspace = WorkspaceTab {
-            id: workspace_id,
-            label: String::new(),
-            saved_layout_id: 0,
-            autosaved_snapshot: None,
-            panes: vec![WorkspacePane {
+        let mut workspace = Self::single_pane_tab(
+            workspace_id,
+            WorkspacePane {
                 id: pane_id,
                 consumer_id,
                 surface: surface.clone(),
-            }],
-            active_pane: 0,
+            },
             layout,
-            maximized_pane: None,
-            swallow_pane_mouse_up: false,
-            page: market_screener::AppView::Terminal,
-            generation: 1,
-            focus: cx.focus_handle(),
-            chart_sync: chart_sync::ChartSync::default(),
-            panes_with_bars: 0,
-        };
+            cx,
+        );
         if let Err(error) = self.assign_new_layout(&mut workspace, name, cx) {
             surface.update(cx, |surface, surface_cx| {
                 surface.set_market_resource_class(ConsumerResourceClass::Detached, surface_cx);
@@ -3071,6 +3028,17 @@ impl TerminalApp {
             app.absorb_surface_observation(&surface, cx);
         })
         .detach();
+        self.activate_new_workspace(workspace, cx);
+        self.notices.clear_workspace_error();
+        self.record_layout_change(cx);
+        cx.notify();
+        Ok(())
+    }
+    pub(super) fn activate_new_workspace(
+        &mut self,
+        workspace: WorkspaceTab,
+        cx: &mut Context<Self>,
+    ) {
         self.remember_active_tab_page();
         self.show_terminal_view(cx);
         self.set_workspace_resource_class(
@@ -3079,10 +3047,47 @@ impl TerminalApp {
             cx,
         );
         self.tabs.push_active(workspace);
-        self.notices.clear_workspace_error();
-        self.record_layout_change(cx);
-        cx.notify();
-        Ok(())
+    }
+    fn new_pane_surface(
+        &self,
+        market: (MarketWorkerStartup, MarketDataWorker),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<WorkspaceSurface> {
+        let surface = workspace_surface_entity(
+            market,
+            &self.lifecycle,
+            self.chart_chrome_for_new_surface(cx),
+            WorkspaceSurfaceRestore::default(),
+            window,
+            cx,
+        );
+        Self::wire_pane_notices(&surface, cx);
+        Self::wire_pane_market_wake(&surface, self.frames.dirty(), cx);
+        surface
+    }
+    fn single_pane_tab(
+        workspace_id: u64,
+        pane: WorkspacePane,
+        layout: AerisChartWorkspace,
+        cx: &mut Context<Self>,
+    ) -> WorkspaceTab {
+        WorkspaceTab {
+            id: workspace_id,
+            label: String::new(),
+            saved_layout_id: 0,
+            autosaved_snapshot: None,
+            panes: vec![pane],
+            active_pane: 0,
+            layout,
+            maximized_pane: None,
+            swallow_pane_mouse_up: false,
+            page: market_screener::AppView::Terminal,
+            generation: 1,
+            focus: cx.focus_handle(),
+            chart_sync: chart_sync::ChartSync::default(),
+            panes_with_bars: 0,
+        }
     }
 
     pub(super) fn new_workspace(
@@ -3131,9 +3136,7 @@ impl TerminalApp {
                 source.chrome.side_panel_size(),
             )
         };
-        let source_surface = workspace.panes[workspace.active_pane].surface.clone();
         let workspace_id = workspace.id;
-        let insertion_index = workspace.active_pane.saturating_add(1);
         let pane = match factory.create_pane(workspace_id, product, interval) {
             Ok(pane) => pane,
             Err(error) => {
@@ -3142,17 +3145,7 @@ impl TerminalApp {
                 return;
             }
         };
-        let surface = workspace_surface_entity(
-            pane.startup,
-            pane.worker,
-            &self.lifecycle,
-            self.chart_chrome_for_new_surface(cx),
-            WorkspaceSurfaceRestore::default(),
-            window,
-            cx,
-        );
-        Self::wire_pane_notices(&surface, cx);
-        Self::wire_pane_market_wake(&surface, self.frames.dirty(), cx);
+        let surface = self.new_pane_surface((pane.startup, pane.worker), window, cx);
         let default_options = self.drawing_tool_default_options(drawing_tool);
         surface.update(cx, |surface, surface_cx| {
             surface.apply_theme(&self.theme, surface_cx);
@@ -3165,15 +3158,33 @@ impl TerminalApp {
             app.absorb_surface_observation(&surface, cx);
         })
         .detach();
+        self.install_split_pane(
+            WorkspacePane {
+                id: pane.pane_id,
+                consumer_id: pane.consumer_id,
+                surface,
+            },
+            split_direction,
+            cx,
+        );
+    }
+    fn install_split_pane(
+        &mut self,
+        pane: WorkspacePane,
+        split_direction: ChartSplitDirection,
+        cx: &mut Context<Self>,
+    ) {
         let workspace = self.tabs.active_mut();
         workspace.maximized_pane = None;
         workspace.swallow_pane_mouse_up = false;
         let source_pane_id = workspace.panes[workspace.active_pane].id;
+        let insertion_index = workspace.active_pane.saturating_add(1);
+        let source_surface = workspace.panes[workspace.active_pane].surface.clone();
         if let Err(error) = workspace
             .layout
-            .split(source_pane_id, split_direction, pane.pane_id)
+            .split(source_pane_id, split_direction, pane.id)
         {
-            surface.update(cx, |surface, surface_cx| {
+            pane.surface.update(cx, |surface, surface_cx| {
                 surface.set_market_resource_class(ConsumerResourceClass::Detached, surface_cx);
                 surface.retire_market_worker(surface_cx);
             });
@@ -3184,14 +3195,7 @@ impl TerminalApp {
         source_surface.update(cx, |surface, surface_cx| {
             surface.apply_side_panels(SidePanelVisibility::default(), surface_cx);
         });
-        workspace.panes.insert(
-            insertion_index,
-            WorkspacePane {
-                id: pane.pane_id,
-                consumer_id: pane.consumer_id,
-                surface,
-            },
-        );
+        workspace.panes.insert(insertion_index, pane);
         workspace.active_pane = insertion_index;
         workspace.generation = workspace.generation.saturating_add(1);
         self.notices.clear_workspace_error();
@@ -3305,11 +3309,11 @@ impl TerminalApp {
             let eq = editor.strategy_equity_chart.clone();
             let dd = editor.strategy_drawdown_chart.clone();
             eq.update(cx, |chart, chart_cx| {
-                chart.set_theme(self.theme);
+                chart.set_theme(&self.theme);
                 chart_cx.notify();
             });
             dd.update(cx, |chart, chart_cx| {
-                chart.set_theme(self.theme);
+                chart.set_theme(&self.theme);
                 chart_cx.notify();
             });
         }
@@ -3631,18 +3635,18 @@ impl TerminalApp {
         true
     }
 
-    pub(super) fn on_key_down(
+    fn modal_key_down(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.overlays.is_open(OverlayKind::CommandPalette) {
             if self.command_palette_key_down(event, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
             }
-            return;
+            return true;
         }
         if self.overlays.is_open(OverlayKind::KeyboardShortcuts) {
             if event.keystroke.key.as_str() == "escape" {
@@ -3650,7 +3654,7 @@ impl TerminalApp {
                 window.prevent_default();
                 cx.stop_propagation();
             }
-            return;
+            return true;
         }
         if self.overlays.is_open(OverlayKind::MarketRecording) {
             if event.keystroke.key.as_str() == "escape" {
@@ -3658,16 +3662,27 @@ impl TerminalApp {
                 window.prevent_default();
                 cx.stop_propagation();
             }
-            return;
+            return true;
         }
         if self.modal_dialog_key_down(event, window, cx) {
-            return;
+            return true;
         }
         if self.keyboard_trading.confirming() {
             if self.trading_confirmation_key_down(event, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
             }
+            return true;
+        }
+        false
+    }
+    pub(super) fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_key_down(event, window, cx) {
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("escape")
@@ -3786,24 +3801,26 @@ impl TerminalApp {
         });
     }
 
+    fn poll_workspace_receipts(&mut self, cx: &mut Context<Self>) {
+        if self.window.is_closing() {
+            return;
+        }
+        let Some(writer) = self.saved.writer() else {
+            return;
+        };
+        if writer.poll() {
+            self.notices.set_workspace_error(writer.error());
+            cx.notify();
+        }
+    }
+
     /// Drains only the sources and panes marked since the last frame, each within its
     /// own budget. A source with work left after its budget marks itself again, which
     /// requests the next frame.
     fn run_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let work = self.frames.begin_frame();
-        if work.contains(AppSource::PersistenceReceipts)
-            && !self.window.is_closing()
-            && self
-                .saved
-                .writer()
-                .is_some_and(WorkspaceLayoutPersistence::poll)
-        {
-            let error = self
-                .saved
-                .writer()
-                .and_then(WorkspaceLayoutPersistence::error);
-            self.notices.set_workspace_error(error);
-            cx.notify();
+        if work.contains(AppSource::PersistenceReceipts) {
+            self.poll_workspace_receipts(cx);
         }
         if work.contains(AppSource::Updater) {
             self.maintain_updater(window, cx);
@@ -3885,15 +3902,17 @@ impl TerminalApp {
         let Some(updater) = self.services.updater_mut() else {
             return;
         };
-        let update = updater.poll();
-        if update.announce_ready {
-            self.post_update_ready_notice(cx);
-        }
-        if update.changed {
-            cx.notify();
-        }
-        if update.restart_prepared {
-            self.prepare_update_restart_after_workspace_persistence(window, cx);
+        match updater.poll() {
+            UpdatePoll::Unchanged => {}
+            UpdatePoll::Changed => cx.notify(),
+            UpdatePoll::AnnounceReady => {
+                self.post_update_ready_notice(cx);
+                cx.notify();
+            }
+            UpdatePoll::RestartPrepared => {
+                cx.notify();
+                self.prepare_update_restart_after_workspace_persistence(window, cx);
+            }
         }
     }
 }
@@ -4021,6 +4040,31 @@ impl TerminalApp {
         .detach();
     }
 
+    fn fallback_price_axis_state(&self, left: bool) -> PriceAxisMenuState {
+        let indicators = self.chrome.preferences().indicator_chrome();
+        let mut flags = PriceAxisMenuState::PRICE_LINE
+            | PriceAxisMenuState::LAST_VALUE
+            | PriceAxisMenuState::TITLE
+            | PriceAxisMenuState::COUNTDOWN
+            | PriceAxisMenuState::AUTO_SCALE
+            | PriceAxisMenuState::ALIGN_LABELS;
+        if indicators.name_labels_visible {
+            flags |= PriceAxisMenuState::INDICATOR_NAMES;
+        }
+        if indicators.value_labels_visible {
+            flags |= PriceAxisMenuState::INDICATOR_VALUES;
+        }
+        if indicators.price_lines_visible {
+            flags |= PriceAxisMenuState::INDICATOR_PRICE_LINES;
+        }
+        PriceAxisMenuState {
+            flags,
+            mode: 0,
+            left,
+            precision: None,
+        }
+    }
+
     pub(super) fn chart_surface_menus(
         &self,
         terminal: &Entity<Self>,
@@ -4033,30 +4077,7 @@ impl TerminalApp {
             if let ChartContextKind::PriceAxis { pane, left } = menu.kind {
                 let state = self
                     .context_menu_price_axis_state(&menu, pane, left, cx)
-                    .unwrap_or_else(|| {
-                        let prefs = self.chrome.preferences();
-                        let mut flags = PriceAxisMenuState::PRICE_LINE
-                            | PriceAxisMenuState::LAST_VALUE
-                            | PriceAxisMenuState::TITLE
-                            | PriceAxisMenuState::COUNTDOWN
-                            | PriceAxisMenuState::AUTO_SCALE
-                            | PriceAxisMenuState::ALIGN_LABELS;
-                        if prefs.indicator_name_labels_visible {
-                            flags |= PriceAxisMenuState::INDICATOR_NAMES;
-                        }
-                        if prefs.indicator_value_labels_visible {
-                            flags |= PriceAxisMenuState::INDICATOR_VALUES;
-                        }
-                        if prefs.indicator_price_lines_visible {
-                            flags |= PriceAxisMenuState::INDICATOR_PRICE_LINES;
-                        }
-                        PriceAxisMenuState {
-                            flags,
-                            mode: 0,
-                            left,
-                            precision: None,
-                        }
-                    });
+                    .unwrap_or_else(|| self.fallback_price_axis_state(left));
                 return price_axis_menu_layer(terminal, &menu, state, viewport, &self.theme);
             }
             let mut flags = self.context_menu_chart_object_flags(&menu, cx);

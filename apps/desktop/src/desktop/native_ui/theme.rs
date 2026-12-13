@@ -3,7 +3,7 @@ use aeris_design_system::{
     platform_typography,
 };
 use gpui::{Div, FontWeight, Hsla, Pixels, Styled, div, px};
-use gpui_base::{ColorTokens, RadiusTokens, Theme, ThemeAppearance};
+use gpui_base::{Theme, ThemeAppearance};
 
 /// Text-field tokens (`platform-CSS.md` base rules): a `border-secondary` field on
 /// `surface-secondary` in every theme, placed on `surface` panels and dialogs,
@@ -223,34 +223,30 @@ pub(crate) fn base_theme(theme: &AerisTheme) -> Theme {
         ..Theme::default()
     };
     let selection = selection_color(theme);
-    base.tokens.colors = ColorTokens {
-        background: gpui_color(colors.surface_primary),
-        foreground: gpui_color(colors.text_default),
-        surface: gpui_color(colors.surface_primary),
-        surface_foreground: gpui_color(colors.text_default),
-        primary: gpui_color(colors.accent),
-        primary_foreground: gpui_color(colors.text_inverse),
-        secondary: gpui_color(colors.surface_secondary),
-        secondary_foreground: gpui_color(colors.text_default),
-        muted: gpui_color(colors.surface_secondary),
-        muted_foreground: gpui_color(colors.text_secondary),
-        accent: gpui_color(colors.accent),
-        accent_foreground: gpui_color(colors.text_inverse),
-        destructive: gpui_color(colors.danger),
-        destructive_foreground: gpui_color(colors.danger_foreground),
-        border: gpui_color(colors.border_primary),
-        input: gpui_color(colors.border_secondary),
-        ring: gpui_color(colors.ring_primary),
-        selection,
-    };
-    base.tokens.radius = RadiusTokens {
-        none: px(0.0),
-        sm: px(f32::from(RadiusToken::Sm.logical_pixels())),
-        md: px(f32::from(RadiusToken::Df.logical_pixels())),
-        lg: px(f32::from(RadiusToken::Lg.logical_pixels())),
-        xl: px(f32::from(RadiusToken::Xl.logical_pixels())),
-        full: px(f32::from(RadiusToken::Full.logical_pixels())),
-    };
+    base.tokens.colors.background = gpui_color(colors.surface_primary);
+    base.tokens.colors.foreground = gpui_color(colors.text_default);
+    base.tokens.colors.surface = gpui_color(colors.surface_primary);
+    base.tokens.colors.surface_foreground = gpui_color(colors.text_default);
+    base.tokens.colors.primary = gpui_color(colors.accent);
+    base.tokens.colors.primary_foreground = gpui_color(colors.text_inverse);
+    base.tokens.colors.secondary = gpui_color(colors.surface_secondary);
+    base.tokens.colors.secondary_foreground = gpui_color(colors.text_default);
+    base.tokens.colors.muted = gpui_color(colors.surface_secondary);
+    base.tokens.colors.muted_foreground = gpui_color(colors.text_secondary);
+    base.tokens.colors.accent = gpui_color(colors.accent);
+    base.tokens.colors.accent_foreground = gpui_color(colors.text_inverse);
+    base.tokens.colors.destructive = gpui_color(colors.danger);
+    base.tokens.colors.destructive_foreground = gpui_color(colors.danger_foreground);
+    base.tokens.colors.border = gpui_color(colors.border_primary);
+    base.tokens.colors.input = gpui_color(colors.border_secondary);
+    base.tokens.colors.ring = gpui_color(colors.ring_primary);
+    base.tokens.colors.selection = selection;
+    base.tokens.radius.none = px(0.0);
+    base.tokens.radius.sm = px(f32::from(RadiusToken::Sm.logical_pixels()));
+    base.tokens.radius.md = px(f32::from(RadiusToken::Df.logical_pixels()));
+    base.tokens.radius.lg = px(f32::from(RadiusToken::Lg.logical_pixels()));
+    base.tokens.radius.xl = px(f32::from(RadiusToken::Xl.logical_pixels()));
+    base.tokens.radius.full = px(f32::from(RadiusToken::Full.logical_pixels()));
     base.tokens.typography.sans = platform_font_family().into();
     let normal_weight = FontWeight(f32::from(
         platform_typography().weight(TypographyRole::Normal),

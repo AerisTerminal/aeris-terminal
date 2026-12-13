@@ -379,7 +379,7 @@ impl SeriesLifecycle {
         let Some(trade) = self.trade_model_mut() else {
             return Err("Trade-built lifecycle is unavailable".into());
         };
-        if trade.live_only {
+        if trade.is_live_only() {
             // Already announced; re-arm the live edge after a recovery attempt
             // and fold in the trades it buffered.
             trade.replay_buffered()?;
@@ -709,6 +709,33 @@ impl SeriesLifecycle {
         out.push(SeriesEffect::ReportStatus(PresentationStatus::Recovering));
     }
 
+    fn change_phase(&mut self, phase: SessionPhase, ctx: &StepContext<'_>, out: &mut EffectBuf) {
+        if matches!(self.state,SeriesState::Dormant{phase:current,..} if current==phase) {
+            return;
+        }
+        match phase {
+            SessionPhase::Closed | SessionPhase::Break => {
+                self.state = SeriesState::Dormant {
+                    phase,
+                    until: ctx.next_transition,
+                };
+                out.push(SeriesEffect::ReportStatus(PresentationStatus::AwaitingData));
+            }
+            _ if self.dormant_session_rolled(ctx.clock) => {
+                self.request_recovery(RecoveryReason::SessionRolled, out);
+            }
+            _ => {
+                self.state = SeriesState::Live {
+                    last_progress: ctx.clock.monotonic(),
+                    observed_live: false,
+                };
+                out.push(SeriesEffect::ReportStatus(
+                    PresentationStatus::ConnectingLive,
+                ));
+            }
+        }
+    }
+
     fn step_live(&mut self, input: SeriesInput<'_>, ctx: &StepContext<'_>, out: &mut EffectBuf) {
         match input {
             SeriesInput::Online(_)
@@ -741,29 +768,7 @@ impl SeriesLifecycle {
                 };
                 out.push(SeriesEffect::ReportStatus(PresentationStatus::AwaitingData));
             }
-            SeriesInput::PhaseChanged(phase) if matches!(self.state, SeriesState::Dormant { phase: current, .. } if current == phase) =>
-                {}
-            SeriesInput::PhaseChanged(phase)
-                if matches!(phase, SessionPhase::Closed | SessionPhase::Break) =>
-            {
-                self.state = SeriesState::Dormant {
-                    phase,
-                    until: ctx.next_transition,
-                };
-                out.push(SeriesEffect::ReportStatus(PresentationStatus::AwaitingData));
-            }
-            SeriesInput::PhaseChanged(_) if self.dormant_session_rolled(ctx.clock) => {
-                self.request_recovery(RecoveryReason::SessionRolled, out);
-            }
-            SeriesInput::PhaseChanged(_) => {
-                self.state = SeriesState::Live {
-                    last_progress: ctx.clock.monotonic(),
-                    observed_live: false,
-                };
-                out.push(SeriesEffect::ReportStatus(
-                    PresentationStatus::ConnectingLive,
-                ));
-            }
+            SeriesInput::PhaseChanged(phase) => self.change_phase(phase, ctx, out),
             SeriesInput::ProviderOffline(epoch) if self.epoch != Some(epoch) => {
                 self.stale_inputs = self.stale_inputs.saturating_add(1);
             }
@@ -796,6 +801,27 @@ impl SeriesLifecycle {
 }
 
 impl Coordinator<'_> {
+    fn report_candle_status(&mut self, series: &BarSeriesKey, presentation: PresentationStatus) {
+        let state = if matches!(
+            self.series.candle(series).map(SeriesLifecycle::state),
+            Some(SeriesState::Failed { .. })
+        ) {
+            SeriesLoadState::Failed
+        } else {
+            match presentation {
+                PresentationStatus::Loading | PresentationStatus::ConnectingLive => {
+                    SeriesLoadState::Resolving
+                }
+                PresentationStatus::Live => SeriesLoadState::Live,
+                PresentationStatus::Recovering | PresentationStatus::HistoryUnavailable => {
+                    SeriesLoadState::Partial
+                }
+                PresentationStatus::AwaitingData => SeriesLoadState::Empty,
+            }
+        };
+        self.broadcast_candle_presentation(series, state, presentation);
+    }
+
     /// The coordinator applies I/O effects after the per-series pure transition.
     pub(super) fn transition_candle_series(
         &mut self,
@@ -843,23 +869,7 @@ impl Coordinator<'_> {
                 }
                 SeriesEffect::CancelHistory => self.history.cancel_series(series),
                 SeriesEffect::ReportStatus(presentation) => {
-                    let state = if matches!(
-                        self.series.candle(series).map(SeriesLifecycle::state),
-                        Some(SeriesState::Failed { .. })
-                    ) {
-                        SeriesLoadState::Failed
-                    } else {
-                        match presentation {
-                            PresentationStatus::Loading | PresentationStatus::ConnectingLive => {
-                                SeriesLoadState::Resolving
-                            }
-                            PresentationStatus::Live => SeriesLoadState::Live,
-                            PresentationStatus::Recovering
-                            | PresentationStatus::HistoryUnavailable => SeriesLoadState::Partial,
-                            PresentationStatus::AwaitingData => SeriesLoadState::Empty,
-                        }
-                    };
-                    self.broadcast_candle_presentation(series, state, presentation);
+                    self.report_candle_status(series, presentation);
                 }
                 SeriesEffect::SubscribeLive
                 | SeriesEffect::PublishDelta
@@ -942,7 +952,7 @@ mod tests {
             ProviderGeneration(NonZeroU64::new(1).expect("generation")),
             "BTC",
             "1m",
-            clock.clone(),
+            Arc::<ScriptedClock>::clone(&clock),
         );
         let epoch = EpochSequence::<ProviderTag>::default().next();
         let ticket = HistoryTicket {
@@ -1036,8 +1046,13 @@ mod tests {
             live.series.instrument_id = format!("{}:BTC", live.series.provider_id);
             ticket.series = live.series.clone();
             live = SeriesLifecycle::from_trade(
-                TradeModel::with_clock(&live.series, live.generation, "CME", clock.clone())
-                    .expect("time-series trade model"),
+                TradeModel::with_clock(
+                    &live.series,
+                    live.generation,
+                    "CME",
+                    Arc::<ScriptedClock>::clone(&clock),
+                )
+                .expect("time-series trade model"),
             );
         }
         (live, clock, epoch, ticket)
@@ -1183,57 +1198,64 @@ mod tests {
         );
     }
 
+    fn seed_lifecycle_case(
+        case: LifecycleCase,
+    ) -> (SeriesLifecycle, Arc<ScriptedClock>, HistoryTicket) {
+        let (mut live, clock, epoch, ticket) = case_fixture(case);
+        let online = step(
+            &mut live,
+            clock.as_ref(),
+            SessionPhase::AlwaysOpen,
+            SeriesInput::Online(epoch),
+        );
+        assert!(
+            matches!(live.state(), SeriesState::Seeding { .. }),
+            "{case:?}"
+        );
+        assert!(
+            online
+                .iter()
+                .any(|effect| effect == SeriesEffect::RequestHistory)
+        );
+        step(
+            &mut live,
+            clock.as_ref(),
+            SessionPhase::AlwaysOpen,
+            SeriesInput::HistoryRequested(&ticket),
+        );
+        let stale = HistoryTicket {
+            seq: 2,
+            ..ticket.clone()
+        };
+        step(
+            &mut live,
+            clock.as_ref(),
+            SessionPhase::AlwaysOpen,
+            SeriesInput::Seeded(Some(&stale)),
+        );
+        assert_eq!(live.stale_inputs, 1, "{case:?}: retired ticket rejected");
+        assert!(!live.history_ready());
+        step(
+            &mut live,
+            clock.as_ref(),
+            SessionPhase::AlwaysOpen,
+            SeriesInput::Seeded(Some(&ticket)),
+        );
+        seed_case(case, &mut live, &[bar_at(0, 1), bar_at(1, 2)], bar_at(2, 3));
+        live.connected = true;
+        if live.trade_model().is_some() {
+            live.mark_trade_online();
+        }
+        assert!(live.history_ready(), "{case:?}: history-ready");
+        ingest_case(case, &mut live);
+        assert_contiguous_one_forming(case, &live);
+        (live, clock, ticket)
+    }
+
     #[test]
     fn contract_is_shared_by_candle_and_sequence_models() {
         for case in [LifecycleCase::CandleOverlay, LifecycleCase::Sequence] {
-            let (mut live, clock, epoch, ticket) = case_fixture(case);
-            let online = step(
-                &mut live,
-                clock.as_ref(),
-                SessionPhase::AlwaysOpen,
-                SeriesInput::Online(epoch),
-            );
-            assert!(
-                matches!(live.state(), SeriesState::Seeding { .. }),
-                "{case:?}"
-            );
-            assert!(
-                online
-                    .iter()
-                    .any(|effect| effect == SeriesEffect::RequestHistory)
-            );
-            step(
-                &mut live,
-                clock.as_ref(),
-                SessionPhase::AlwaysOpen,
-                SeriesInput::HistoryRequested(&ticket),
-            );
-            let stale = HistoryTicket {
-                seq: 2,
-                ..ticket.clone()
-            };
-            step(
-                &mut live,
-                clock.as_ref(),
-                SessionPhase::AlwaysOpen,
-                SeriesInput::Seeded(Some(&stale)),
-            );
-            assert_eq!(live.stale_inputs, 1, "{case:?}: retired ticket rejected");
-            assert!(!live.history_ready());
-            step(
-                &mut live,
-                clock.as_ref(),
-                SessionPhase::AlwaysOpen,
-                SeriesInput::Seeded(Some(&ticket)),
-            );
-            seed_case(case, &mut live, &[bar_at(0, 1), bar_at(1, 2)], bar_at(2, 3));
-            live.connected = true;
-            if live.trade_model().is_some() {
-                live.mark_trade_online();
-            }
-            assert!(live.history_ready(), "{case:?}: history-ready");
-            ingest_case(case, &mut live);
-            assert_contiguous_one_forming(case, &live);
+            let (mut live, clock, ticket) = seed_lifecycle_case(case);
             step(
                 &mut live,
                 clock.as_ref(),
@@ -1253,10 +1275,7 @@ mod tests {
                 ),
                 "{case:?}"
             );
-            let rejoin_ticket = HistoryTicket {
-                seq: 3,
-                ..ticket.clone()
-            };
+            let rejoin_ticket = HistoryTicket { seq: 3, ..ticket };
             step(
                 &mut live,
                 clock.as_ref(),
@@ -1302,6 +1321,41 @@ mod tests {
                 .any(|effect| effect == SeriesEffect::RequestHistory)
         );
         assert_eq!(effects.status(), Some(PresentationStatus::ConnectingLive));
+    }
+
+    fn assert_closed_seed_is_dormant() {
+        let (mut closed, clock, epoch, ticket) = fixture();
+        step(
+            &mut closed,
+            clock.as_ref(),
+            SessionPhase::Closed,
+            SeriesInput::Online(epoch),
+        );
+        step(
+            &mut closed,
+            clock.as_ref(),
+            SessionPhase::Closed,
+            SeriesInput::HistoryRequested(&ticket),
+        );
+        let effects = step(
+            &mut closed,
+            clock.as_ref(),
+            SessionPhase::Closed,
+            SeriesInput::Seeded(Some(&ticket)),
+        );
+        assert!(matches!(
+            closed.state(),
+            SeriesState::Dormant {
+                phase: SessionPhase::Closed,
+                ..
+            }
+        ));
+        assert_eq!(effects.status(), Some(PresentationStatus::AwaitingData));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| effect == SeriesEffect::PublishCoveringSnapshot)
+        );
     }
 
     #[test]
@@ -1356,38 +1410,7 @@ mod tests {
                 .any(|effect| effect == SeriesEffect::PublishCoveringSnapshot)
         );
 
-        let (mut closed, clock, epoch, ticket) = fixture();
-        step(
-            &mut closed,
-            clock.as_ref(),
-            SessionPhase::Closed,
-            SeriesInput::Online(epoch),
-        );
-        step(
-            &mut closed,
-            clock.as_ref(),
-            SessionPhase::Closed,
-            SeriesInput::HistoryRequested(&ticket),
-        );
-        let effects = step(
-            &mut closed,
-            clock.as_ref(),
-            SessionPhase::Closed,
-            SeriesInput::Seeded(Some(&ticket)),
-        );
-        assert!(matches!(
-            closed.state(),
-            SeriesState::Dormant {
-                phase: SessionPhase::Closed,
-                ..
-            }
-        ));
-        assert_eq!(effects.status(), Some(PresentationStatus::AwaitingData));
-        assert!(
-            effects
-                .iter()
-                .any(|effect| effect == SeriesEffect::PublishCoveringSnapshot)
-        );
+        assert_closed_seed_is_dormant();
     }
 
     #[test]
@@ -1681,6 +1704,31 @@ mod tests {
         assert_eq!(effects.status(), Some(PresentationStatus::AwaitingData));
     }
 
+    fn assert_trade_wakes_dormant_series() {
+        let (mut trade, _, _, _) = case_fixture(LifecycleCase::Sequence);
+        seed_case(
+            LifecycleCase::Sequence,
+            &mut trade,
+            &[bar_at(0, 1), bar_at(1, 2)],
+            bar_at(2, 3),
+        );
+        trade.state = SeriesState::Dormant {
+            phase: SessionPhase::Break,
+            until: None,
+        };
+        ingest_case(LifecycleCase::Sequence, &mut trade);
+        assert!(
+            matches!(
+                trade.state(),
+                SeriesState::Live {
+                    observed_live: true,
+                    ..
+                }
+            ),
+            "trade during Dormant resumes live series"
+        );
+    }
+
     #[test]
     fn lifecycle_dormant_reopens_or_reseeds_after_session_roll() {
         let (mut lifecycle, clock, _, _) = seeded_live();
@@ -1730,28 +1778,7 @@ mod tests {
                 .any(|effect| effect == SeriesEffect::RequestHistory)
         );
 
-        let (mut trade, _, _, _) = case_fixture(LifecycleCase::Sequence);
-        seed_case(
-            LifecycleCase::Sequence,
-            &mut trade,
-            &[bar_at(0, 1), bar_at(1, 2)],
-            bar_at(2, 3),
-        );
-        trade.state = SeriesState::Dormant {
-            phase: SessionPhase::Break,
-            until: None,
-        };
-        ingest_case(LifecycleCase::Sequence, &mut trade);
-        assert!(
-            matches!(
-                trade.state(),
-                SeriesState::Live {
-                    observed_live: true,
-                    ..
-                }
-            ),
-            "trade during Dormant resumes live series"
-        );
+        assert_trade_wakes_dormant_series();
     }
 
     #[test]

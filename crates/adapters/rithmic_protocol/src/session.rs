@@ -32,7 +32,7 @@ pub(crate) const STOPPING_LOGOUT_TIMEOUT: Duration = Duration::from_secs(1);
 /// across plant logins (`TICKER_PLANT`, `HISTORY_PLANT`, `ORDER_PLANT`,
 /// `PNL_PLANT`, `REPOSITORY_PLANT`) so subsequent plants skip the redundant
 /// discovery TLS+WSS round-trip.
-const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const DISCOVERY_CACHE_TTL: Duration = Duration::from_mins(15);
 
 struct GatewayDiscoveryEntry {
     discovered_at: Instant,
@@ -80,9 +80,17 @@ fn invalidate_gateway_systems(gateway: RithmicGateway) {
     cache.remove(&gateway);
 }
 
-struct ConnectionControl<'a> {
-    stop: Option<Arc<AtomicBool>>,
-    abort: Option<&'a ConnectionAbort>,
+#[derive(Clone, Copy)]
+struct PlantLogin<'a> {
+    credentials: RithmicCredentials<'a>,
+    application: RithmicApplication<'a>,
+    plant: RithmicPlant,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct ConnectionControl<'a> {
+    pub(crate) stop: Option<Arc<AtomicBool>>,
+    pub(crate) abort: Option<&'a ConnectionAbort>,
 }
 
 impl ConnectionControl<'_> {
@@ -329,23 +337,25 @@ impl RithmicSession {
         .map(RithmicRepositoryConnection::new)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, rithmic_kit))]
     pub(crate) fn connect_with(
         endpoint: RithmicEndpoint,
         credentials: RithmicCredentials<'_>,
         application: RithmicApplication<'_>,
         limits: RithmicSessionLimits,
-        stop: Option<Arc<AtomicBool>>,
+        control: ConnectionControl<'_>,
         tls_config: ClientConfig,
     ) -> Result<RithmicTickerConnection, RithmicSessionError> {
         Self::connect_plant_with(
             endpoint,
-            credentials,
-            application,
+            PlantLogin {
+                credentials,
+                application,
+                plant: RithmicPlant::Ticker,
+            },
             limits,
-            ConnectionControl { stop, abort: None },
+            control,
             tls_config,
-            RithmicPlant::Ticker,
         )
         .map(RithmicTickerConnection::new)
     }
@@ -373,31 +383,6 @@ impl RithmicSession {
     }
 
     #[cfg(all(test, rithmic_kit))]
-    pub(crate) fn connect_with_abort(
-        endpoint: RithmicEndpoint,
-        credentials: RithmicCredentials<'_>,
-        application: RithmicApplication<'_>,
-        limits: RithmicSessionLimits,
-        stop: Arc<AtomicBool>,
-        abort: &ConnectionAbort,
-        tls_config: ClientConfig,
-    ) -> Result<RithmicTickerConnection, RithmicSessionError> {
-        Self::connect_plant_with(
-            endpoint,
-            credentials,
-            application,
-            limits,
-            ConnectionControl {
-                stop: Some(stop),
-                abort: Some(abort),
-            },
-            tls_config,
-            RithmicPlant::Ticker,
-        )
-        .map(RithmicTickerConnection::new)
-    }
-
-    #[cfg(all(test, rithmic_kit))]
     pub(crate) fn connect_order_with(
         endpoint: RithmicEndpoint,
         credentials: RithmicCredentials<'_>,
@@ -407,15 +392,14 @@ impl RithmicSession {
     ) -> Result<RithmicOrderConnection, RithmicSessionError> {
         Self::connect_plant_with(
             endpoint,
-            credentials,
-            application,
-            limits,
-            ConnectionControl {
-                stop: None,
-                abort: None,
+            PlantLogin {
+                credentials,
+                application,
+                plant: RithmicPlant::Order,
             },
+            limits,
+            ConnectionControl::default(),
             tls_config,
-            RithmicPlant::Order,
         )
         .map(RithmicOrderConnection::new)
     }
@@ -430,15 +414,14 @@ impl RithmicSession {
     ) -> Result<RithmicPnlConnection, RithmicSessionError> {
         Self::connect_plant_with(
             endpoint,
-            credentials,
-            application,
-            limits,
-            ConnectionControl {
-                stop: None,
-                abort: None,
+            PlantLogin {
+                credentials,
+                application,
+                plant: RithmicPlant::Pnl,
             },
+            limits,
+            ConnectionControl::default(),
             tls_config,
-            RithmicPlant::Pnl,
         )
         .map(RithmicPnlConnection::new)
     }
@@ -453,15 +436,14 @@ impl RithmicSession {
     ) -> Result<RithmicRepositoryConnection, RithmicSessionError> {
         Self::connect_plant_with(
             endpoint,
-            credentials,
-            application,
-            limits,
-            ConnectionControl {
-                stop: None,
-                abort: None,
+            PlantLogin {
+                credentials,
+                application,
+                plant: RithmicPlant::Repository,
             },
+            limits,
+            ConnectionControl::default(),
             tls_config,
-            RithmicPlant::Repository,
         )
         .map(RithmicRepositoryConnection::new)
     }
@@ -477,12 +459,14 @@ impl RithmicSession {
     ) -> Result<RithmicHistoryConnection, RithmicSessionError> {
         Self::connect_plant_with(
             endpoint,
-            credentials,
-            application,
+            PlantLogin {
+                credentials,
+                application,
+                plant: RithmicPlant::History,
+            },
             limits,
             ConnectionControl { stop, abort: None },
             tls_config,
-            RithmicPlant::History,
         )
         .map(RithmicHistoryConnection::new)
     }
@@ -560,10 +544,7 @@ impl RithmicSession {
                 let systems = Self::discover_systems_with(
                     endpoint,
                     limits,
-                    ConnectionControl {
-                        stop: control.stop.clone(),
-                        abort: control.abort,
-                    },
+                    control.clone(),
                     tls_config.clone(),
                 )?;
                 let matched = systems.iter().any(|name| name == credentials.system_name);
@@ -573,18 +554,13 @@ impl RithmicSession {
                 }
             }
         }
-        let mut result = Self::login_plant_only(
-            endpoint,
+        let login = PlantLogin {
             credentials,
             application,
-            limits,
-            ConnectionControl {
-                stop: control.stop.clone(),
-                abort: control.abort,
-            },
-            tls_config.clone(),
             plant,
-        );
+        };
+        let mut result =
+            Self::login_plant_only(endpoint, login, limits, control.clone(), tls_config.clone());
         // Absorb a single transient gateway handshake EOF (e.g., TLS
         // unexpected-eof during multi-plant startup) before surfacing
         // recovery to the UI.
@@ -592,15 +568,7 @@ impl RithmicSession {
             invalidate_gateway_systems(credentials.gateway);
             std::thread::sleep(Duration::from_millis(250));
             if !control.is_stopped() {
-                result = Self::login_plant_only(
-                    endpoint,
-                    credentials,
-                    application,
-                    limits,
-                    control,
-                    tls_config,
-                    plant,
-                );
+                result = Self::login_plant_only(endpoint, login, limits, control, tls_config);
             }
         }
         if matches!(
@@ -614,47 +582,31 @@ impl RithmicSession {
         result
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, rithmic_kit))]
     fn connect_plant_with(
         endpoint: RithmicEndpoint,
-        credentials: RithmicCredentials<'_>,
-        application: RithmicApplication<'_>,
+        login: PlantLogin<'_>,
         limits: RithmicSessionLimits,
         control: ConnectionControl<'_>,
         tls_config: ClientConfig,
-        plant: RithmicPlant,
     ) -> Result<AuthenticatedConnection, RithmicSessionError> {
-        let systems = Self::discover_systems_with(
-            endpoint,
-            limits,
-            ConnectionControl {
-                stop: control.stop.clone(),
-                abort: control.abort,
-            },
-            tls_config.clone(),
-        )?;
-        if !systems.iter().any(|name| name == credentials.system_name) {
+        let systems =
+            Self::discover_systems_with(endpoint, limits, control.clone(), tls_config.clone())?;
+        if !systems
+            .iter()
+            .any(|name| name == login.credentials.system_name)
+        {
             return Err(RithmicSessionError::SystemUnavailable);
         }
-        Self::login_plant_only(
-            endpoint,
-            credentials,
-            application,
-            limits,
-            control,
-            tls_config,
-            plant,
-        )
+        Self::login_plant_only(endpoint, login, limits, control, tls_config)
     }
 
     fn login_plant_only(
         endpoint: RithmicEndpoint,
-        credentials: RithmicCredentials<'_>,
-        application: RithmicApplication<'_>,
+        login: PlantLogin<'_>,
         limits: RithmicSessionLimits,
         control: ConnectionControl<'_>,
         tls_config: ClientConfig,
-        plant: RithmicPlant,
     ) -> Result<AuthenticatedConnection, RithmicSessionError> {
         let ConnectionControl { stop, abort } = control;
         let endpoint = endpoint.validate()?;
@@ -670,17 +622,29 @@ impl RithmicSession {
             &mut socket,
             &backend,
             OutboundRequest::Login(LoginRequest {
-                user: credentials.user,
-                password: credentials.password,
-                app_name: application.name,
-                app_version: application.version,
-                system_name: credentials.system_name,
-                plant,
+                user: login.credentials.user,
+                password: login.credentials.password,
+                app_name: login.application.name,
+                app_version: login.application.version,
+                system_name: login.credentials.system_name,
+                plant: login.plant,
             }),
         )?;
         set_deadline(&mut socket, Instant::now() + limits.response_timeout);
-        let login = read_control(&mut socket, &backend)?;
-        match login {
+        let response = read_control(&mut socket, &backend)?;
+        Self::finish_login(socket, limits, login, response)
+    }
+
+    fn finish_login(
+        socket: RithmicWebSocket,
+        limits: RithmicSessionLimits,
+        login: PlantLogin<'_>,
+        response: DecodedControlMessage,
+    ) -> Result<AuthenticatedConnection, RithmicSessionError> {
+        let PlantLogin {
+            credentials, plant, ..
+        } = login;
+        match response {
             DecodedControlMessage::Login {
                 accepted: true,
                 heartbeat_seconds: Some(heartbeat_seconds),
@@ -1246,25 +1210,23 @@ fn read_binary_until(
 fn decode_session_message(
     frame: &[u8],
 ) -> Result<Option<RithmicSessionMessage>, RithmicSessionError> {
-    let codec = RithmicProtocolCodec;
-    match codec.decode_control(frame) {
+    match RithmicProtocolCodec::decode_control(frame) {
         Ok(message) => return Ok(Some(RithmicSessionMessage::Control(message))),
         Err(ProtocolError::UnsupportedTemplate(_)) => {}
         Err(error) => return Err(map_protocol_error(error)),
     }
-    match codec.decode_catalog(frame) {
+    match RithmicProtocolCodec::decode_catalog(frame) {
         Ok(message) => return Ok(Some(RithmicSessionMessage::Catalog(message))),
         Err(ProtocolError::UnsupportedTemplate(_)) => {}
         Err(error) => return Err(map_protocol_error(error)),
     }
-    match codec.decode_market(frame) {
+    match RithmicProtocolCodec::decode_market(frame) {
         Ok(Some(message)) => return Ok(Some(RithmicSessionMessage::Market(message))),
         Ok(None) => return Ok(None),
         Err(ProtocolError::UnsupportedTemplate(_)) => {}
         Err(error) => return Err(map_protocol_error(error)),
     }
-    codec
-        .decode_history(frame)
+    RithmicProtocolCodec::decode_history(frame)
         .map(|message| Some(RithmicSessionMessage::History(message)))
         .map_err(map_protocol_error)
 }

@@ -3,7 +3,7 @@ use super::lifecycle::CandleHandoffSeed;
 use super::{
     ActiveWorkerGuard, Arc, AtomicBool, BTreeSet, BarSeriesKey, Command, ConsumerId, Coordinator,
     DemandWaiter, EMPTY_CURRENT_HISTORY_DETAIL, EMPTY_CURRENT_HISTORY_RETAINED_DETAIL,
-    EmptyCurrentHistory, FailureStage, FormingBar, GenerationId, HISTORY_CAPACITY_EXHAUSTED,
+    EmptyCurrentHistory, FailureStage, GenerationId, HISTORY_CAPACITY_EXHAUSTED,
     HISTORY_SERIES_HIGH_WATERMARK, HISTORY_SERIES_TARGET_BARS, HistoryRange, HistoryRequest,
     HistorySnapshot, HistorySource, INITIAL_HISTORY_BARS, InstallProviderInstrument,
     MAXIMUM_HISTORY_BARS_PER_REQUEST, MAXIMUM_HISTORY_RETRIES, MarketBar, Mutex, Ordering,
@@ -348,11 +348,15 @@ fn merge_confirmed_empty_range(existing: &mut HistoryRange, range: HistoryRange)
     }
 }
 
+pub(super) struct HistoryChannels {
+    pub(super) requests: Receiver<HistoryRequest>,
+    pub(super) completions: SyncSender<Command>,
+}
+
 pub(super) fn spawn_history_worker(
     name: &'static str,
     source: Box<dyn HistorySource>,
-    requests: Receiver<HistoryRequest>,
-    completions: SyncSender<Command>,
+    channels: HistoryChannels,
     shutdown: Arc<AtomicBool>,
     backfill_preempt: Arc<AtomicBool>,
     active_workers: Arc<Mutex<BTreeSet<String>>>,
@@ -363,8 +367,8 @@ pub(super) fn spawn_history_worker(
             let _activity = ActiveWorkerGuard::register(name, active_workers);
             run_history_worker(
                 source,
-                &requests,
-                &completions,
+                &channels.requests,
+                &channels.completions,
                 &shutdown,
                 &backfill_preempt,
             );
@@ -379,6 +383,187 @@ struct PendingTradeBackfill {
     stop: Arc<AtomicBool>,
 }
 
+fn fetch_trade_backfill(
+    source: &mut dyn HistorySource,
+    backfill: &PendingTradeBackfill,
+    requests: &Receiver<HistoryRequest>,
+    completions: &SyncSender<Command>,
+    shutdown: &AtomicBool,
+    backfill_preempt: &Arc<AtomicBool>,
+) -> Result<Option<HistoryRequest>, ()> {
+    let mut next = None;
+    let mut channel_closed = false;
+    let provider_id = &backfill.series.provider_id;
+    let instrument_id = &backfill.series.instrument_id;
+    let entitlement_id = &backfill.series.entitlement_id;
+    let provider_generation = backfill.provider_generation;
+    source.fetch_historical_trades_chunked(
+        &backfill.series,
+        provider_generation.0.get(),
+        &backfill.instrument,
+        backfill_preempt,
+        &mut |trades| {
+            if shutdown.load(Ordering::Acquire)
+                || backfill.stop.load(Ordering::Acquire)
+                || backfill_preempt.load(Ordering::Acquire)
+            {
+                return false;
+            }
+            if !trades.is_empty()
+                && completions
+                    .send(Command::HistoricalTradesCompleted {
+                        provider_id: provider_id.clone(),
+                        instrument_id: instrument_id.clone(),
+                        entitlement_id: entitlement_id.clone(),
+                        provider_generation,
+                        trades,
+                    })
+                    .is_err()
+            {
+                channel_closed = true;
+                return false;
+            }
+            // Yield immediately if a new chart bar request arrived.
+            if let Ok(next_request) = requests.try_recv() {
+                next = Some(next_request);
+                return false;
+            }
+            true
+        },
+    );
+    if channel_closed { Err(()) } else { Ok(next) }
+}
+
+fn coalesce_history_requests(
+    queued: &mut Vec<(HistoryRequest, bool)>,
+    requests: &Receiver<HistoryRequest>,
+) -> bool {
+    // Brief coalescing window so sibling panes restored on cold launch
+    // arrive together and all paint their local disk-cache previews
+    // before the first blocking network fetch begins.
+    let coalesce_deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
+    while queued.len() < super::HISTORY_CAPACITY {
+        let remaining = coalesce_deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match requests.recv_timeout(remaining) {
+            Ok(request) => queued.push((request, false)),
+            Err(super::RecvTimeoutError::Timeout) => break,
+            Err(super::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+    true
+}
+
+fn emit_history_previews(
+    source: &mut dyn HistorySource,
+    queued: &mut [(HistoryRequest, bool)],
+    completions: &SyncSender<Command>,
+) -> bool {
+    // Emit local disk-cache previews for every queued initial pane request
+    // BEFORE blocking on the first network fetch, so all restored panes in
+    // a multi-chart layout paint Frame 1 immediately.
+    for (queued_request, preview_emitted) in queued {
+        if !*preview_emitted
+            && queued_request.range.is_none()
+            && !queued_request.stop.load(Ordering::Acquire)
+        {
+            *preview_emitted = true;
+            if let Some(preview) = source.cached_snapshot(queued_request)
+                && completions
+                    .send(Command::HistoryCachedPreview {
+                        series: queued_request.series.clone(),
+                        provider_generation: queued_request.provider_generation,
+                        snapshot: preview,
+                    })
+                    .is_err()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn take_history_request(
+    queued: &mut Vec<(HistoryRequest, bool)>,
+    current_burst: &mut usize,
+) -> HistoryRequest {
+    // Current repair/initial load precede optional backfill, but every
+    // fourth slot serves the oldest waiting request to prevent starvation.
+    let index = if *current_burst < 3 {
+        queued
+            .iter()
+            .position(|(request, _)| request.range.is_none())
+            .unwrap_or(0)
+    } else {
+        queued
+            .iter()
+            .position(|(request, _)| request.range.is_some())
+            .unwrap_or(0)
+    };
+    let (request, _) = queued.remove(index);
+    *current_burst = if request.range.is_some() || *current_burst == 3 {
+        0
+    } else {
+        *current_burst + 1
+    };
+    request
+}
+
+fn fetch_history_request(
+    source: &mut dyn HistorySource,
+    request: HistoryRequest,
+    completions: &SyncSender<Command>,
+    shutdown: &AtomicBool,
+    pending_backfills: &mut std::collections::VecDeque<PendingTradeBackfill>,
+) -> bool {
+    const MAXIMUM_PENDING_TRADE_BACKFILLS: usize = 8;
+    let result = if request.stop.load(Ordering::Acquire) {
+        Err("history request cancelled before fetch".to_string())
+    } else {
+        source.fetch(&request)
+    };
+    let HistoryRequest {
+        series,
+        provider_generation,
+        range,
+        instrument,
+        stop,
+        ticket,
+        backfill_trades,
+        ..
+    } = request;
+    let backfill_instrument = (backfill_trades && range.is_none() && result.is_ok())
+        .then_some(instrument)
+        .flatten();
+    let completion =
+        Command::HistoryCompleted(series.clone(), provider_generation, range, result, ticket);
+    if completions.send(completion).is_err() {
+        return false;
+    }
+    if let Some(instrument) = backfill_instrument
+        && !shutdown.load(Ordering::Acquire)
+        && !stop.load(Ordering::Acquire)
+    {
+        pending_backfills.retain(|entry| {
+            !(entry.series.provider_id == series.provider_id
+                && entry.series.instrument_id == series.instrument_id)
+        });
+        while pending_backfills.len() >= MAXIMUM_PENDING_TRADE_BACKFILLS {
+            pending_backfills.pop_front();
+        }
+        pending_backfills.push_back(PendingTradeBackfill {
+            series,
+            provider_generation,
+            instrument,
+            stop,
+        });
+    }
+    true
+}
+
 pub(super) fn run_history_worker(
     mut source: Box<dyn HistorySource>,
     requests: &Receiver<HistoryRequest>,
@@ -387,7 +572,6 @@ pub(super) fn run_history_worker(
     backfill_preempt: &Arc<AtomicBool>,
 ) {
     const HISTORY_IDLE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
-    const MAXIMUM_PENDING_TRADE_BACKFILLS: usize = 8;
     let mut queued = Vec::<(HistoryRequest, bool)>::new();
     let mut pending_backfills = std::collections::VecDeque::<PendingTradeBackfill>::new();
     let mut current_burst = 0usize;
@@ -410,47 +594,17 @@ pub(super) fn run_history_worker(
                         pending_backfills.push_front(backfill);
                         continue;
                     }
-                    let mut channel_closed = false;
-                    let provider_id = backfill.series.provider_id.clone();
-                    let instrument_id = backfill.series.instrument_id.clone();
-                    let entitlement_id = backfill.series.entitlement_id.clone();
-                    let provider_generation = backfill.provider_generation;
-                    source.fetch_historical_trades_chunked(
-                        &backfill.series,
-                        provider_generation.0.get(),
-                        &backfill.instrument,
+                    match fetch_trade_backfill(
+                        source.as_mut(),
+                        &backfill,
+                        requests,
+                        completions,
+                        shutdown,
                         backfill_preempt,
-                        &mut |trades| {
-                            if shutdown.load(Ordering::Acquire)
-                                || backfill.stop.load(Ordering::Acquire)
-                                || backfill_preempt.load(Ordering::Acquire)
-                            {
-                                return false;
-                            }
-                            if !trades.is_empty()
-                                && completions
-                                    .send(Command::HistoricalTradesCompleted {
-                                        provider_id: provider_id.clone(),
-                                        instrument_id: instrument_id.clone(),
-                                        entitlement_id: entitlement_id.clone(),
-                                        provider_generation,
-                                        trades,
-                                    })
-                                    .is_err()
-                            {
-                                channel_closed = true;
-                                return false;
-                            }
-                            // Yield immediately if a new chart bar request arrived.
-                            if let Ok(next_request) = requests.try_recv() {
-                                queued.push((next_request, false));
-                                return false;
-                            }
-                            true
-                        },
-                    );
-                    if channel_closed {
-                        return;
+                    ) {
+                        Ok(Some(next)) => queued.push((next, false)),
+                        Ok(None) => {}
+                        Err(()) => return,
                     }
                 }
                 continue;
@@ -463,105 +617,22 @@ pub(super) fn run_history_worker(
                 }
                 Err(super::RecvTimeoutError::Disconnected) => return,
             }
-            // Brief coalescing window so sibling panes restored on cold launch
-            // arrive together and all paint their local disk-cache previews
-            // before the first blocking network fetch begins.
-            let coalesce_deadline =
-                std::time::Instant::now() + std::time::Duration::from_millis(15);
-            while queued.len() < super::HISTORY_CAPACITY {
-                let remaining =
-                    coalesce_deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match requests.recv_timeout(remaining) {
-                    Ok(request) => queued.push((request, false)),
-                    Err(super::RecvTimeoutError::Timeout) => break,
-                    Err(super::RecvTimeoutError::Disconnected) => return,
-                }
+            if !coalesce_history_requests(&mut queued, requests) {
+                return;
             }
         }
-        // Emit local disk-cache previews for every queued initial pane request
-        // BEFORE blocking on the first network fetch, so all restored panes in
-        // a multi-chart layout paint Frame 1 immediately.
-        for (queued_request, preview_emitted) in &mut queued {
-            if !*preview_emitted
-                && queued_request.range.is_none()
-                && !queued_request.stop.load(Ordering::Acquire)
-            {
-                *preview_emitted = true;
-                if let Some(preview) = source.cached_snapshot(queued_request)
-                    && completions
-                        .send(Command::HistoryCachedPreview {
-                            series: queued_request.series.clone(),
-                            provider_generation: queued_request.provider_generation,
-                            snapshot: preview,
-                        })
-                        .is_err()
-                {
-                    return;
-                }
-            }
-        }
-        // Current repair/initial load precede optional backfill, but every
-        // fourth slot serves the oldest waiting request to prevent starvation.
-        let index = if current_burst < 3 {
-            queued
-                .iter()
-                .position(|(request, _)| request.range.is_none())
-                .unwrap_or(0)
-        } else {
-            queued
-                .iter()
-                .position(|(request, _)| request.range.is_some())
-                .unwrap_or(0)
-        };
-        let (request, _) = queued.remove(index);
-        current_burst = if request.range.is_some() || current_burst == 3 {
-            0
-        } else {
-            current_burst + 1
-        };
-        let result = if request.stop.load(Ordering::Acquire) {
-            Err("history request cancelled before fetch".to_string())
-        } else {
-            source.fetch(&request)
-        };
-        let HistoryRequest {
-            series,
-            provider_generation,
-            range,
-            instrument,
-            stop,
-            ticket,
-            backfill_trades,
-            ..
-        } = request;
-        let backfill_instrument = (backfill_trades && range.is_none() && result.is_ok())
-            .then_some(instrument)
-            .flatten();
-        let completion =
-            Command::HistoryCompleted(series.clone(), provider_generation, range, result, ticket);
-        if completions.send(completion).is_err() {
+        if !emit_history_previews(source.as_mut(), &mut queued, completions) {
             return;
         }
-        if let Some(instrument) = backfill_instrument
-            && !shutdown.load(Ordering::Acquire)
-            && !stop.load(Ordering::Acquire)
-        {
-            pending_backfills.retain(|entry| {
-                !(entry.series.provider_id == series.provider_id
-                    && entry.series.instrument_id == series.instrument_id)
-            });
-            while pending_backfills.len() >= MAXIMUM_PENDING_TRADE_BACKFILLS {
-                pending_backfills.pop_front();
-            }
-            pending_backfills.push_back(PendingTradeBackfill {
-                series,
-                provider_generation,
-                instrument,
-                stop,
-            });
+        let request = take_history_request(&mut queued, &mut current_burst);
+        if !fetch_history_request(
+            source.as_mut(),
+            request,
+            completions,
+            shutdown,
+            &mut pending_backfills,
+        ) {
+            return;
         }
     }
 }
@@ -713,32 +784,23 @@ impl Coordinator<'_> {
             );
             return false;
         };
-        let kind = if range.is_some() {
-            LaneKind::Backfill
-        } else {
-            LaneKind::Current
-        };
+        let kind = LaneKind::for_range(range);
         let attempt = self.history.attempts(series, epoch, kind).saturating_add(1);
         diagnostic!(
             "Aeris engine {} history attempt {attempt} failed for {}: {error}",
             series.provider_id,
             series.instrument_id
         );
-        let retry = self.history.schedule(
-            series.clone(),
-            epoch,
-            kind,
-            range,
-            self.clock.as_ref(),
-            false,
-        );
+        let retry = self
+            .history
+            .schedule(series.clone(), epoch, range, self.clock.as_ref(), false);
         // An older-range page sits behind the published series; retrying it
         // leaves the current series state untouched.
         if retry && range.is_none() {
             if self
                 .series
                 .trade(series)
-                .is_some_and(|model| model.live_only)
+                .is_some_and(super::TradeModel::is_live_only)
             {
                 // A live-only series keeps its unavailable notice; the slow
                 // probe must not look like a fresh recovery to consumers.
@@ -777,7 +839,7 @@ impl Coordinator<'_> {
                 if self
                     .series
                     .trade(&series)
-                    .is_some_and(|model| model.live_only)
+                    .is_some_and(super::TradeModel::is_live_only)
                 {
                     self.broadcast_series_history_unavailable(&series);
                 } else {
@@ -966,11 +1028,7 @@ impl Coordinator<'_> {
             .verify_provider_request(&series.provider_id, ProviderRequest::HistoricalBars)
             .map_err(|_| "provider does not support historical bars")?;
         let epoch = self.history_epoch_for_request(series, generation)?;
-        let kind = if range.is_some() {
-            LaneKind::Backfill
-        } else {
-            LaneKind::Current
-        };
+        let kind = LaneKind::for_range(range);
         let range = if let Some(requested) = range {
             let Some(missing) = self.uncovered_history_range(series, epoch, requested) else {
                 // The provider already answered this older range empty; repeat that answer.
@@ -1008,6 +1066,17 @@ impl Coordinator<'_> {
         if !self.history_retry_ready(series, epoch, kind, range) {
             return Ok(());
         }
+        self.dispatch_ready_history(series, generation, epoch, range)
+    }
+
+    fn dispatch_ready_history(
+        &mut self,
+        series: &BarSeriesKey,
+        generation: ProviderGeneration,
+        epoch: crate::engine::fence::Epoch<crate::engine::fence::ProviderTag>,
+        range: Option<HistoryRange>,
+    ) -> Result<(), &'static str> {
+        let kind = LaneKind::for_range(range);
         let instrument = self.history_request_instrument(series);
         let ticket = self
             .history
@@ -1029,7 +1098,7 @@ impl Coordinator<'_> {
             instrument,
             maximum_bars,
             range,
-            stop: Arc::clone(&stop),
+            stop,
             backfill_trades,
         };
         let dispatched = self.dispatch_history_request(request, &ticket, range)?;
@@ -1052,14 +1121,8 @@ impl Coordinator<'_> {
             }
             Err(error) => {
                 self.history.defer(&ticket, range);
-                self.history.schedule(
-                    series.clone(),
-                    epoch,
-                    kind,
-                    range,
-                    self.clock.as_ref(),
-                    true,
-                );
+                self.history
+                    .schedule(series.clone(), epoch, range, self.clock.as_ref(), true);
                 Err(error)
             }
         }
@@ -1261,7 +1324,7 @@ impl Coordinator<'_> {
             || !self
                 .series
                 .trade(series)
-                .is_some_and(|model| model.live_only)
+                .is_some_and(super::TradeModel::is_live_only)
         {
             self.history_failed(series, generation);
             return;
@@ -1328,29 +1391,99 @@ impl Coordinator<'_> {
                 }
                 self.dispatch_deferred_history(ticket, generation);
                 if !retry {
-                    if range.is_none() {
-                        if self.series_uses_candles(series) {
-                            self.transition_candle_series(
-                                series,
-                                super::lifecycle::SeriesInput::HistoryRetryExhausted,
-                            );
-                            let _ = self.cancel_live_history_reseed(series);
-                            self.history_failed(series, generation);
-                        } else {
-                            let _ = self.cancel_live_history_reseed(series);
-                            self.install_live_only_trade_series(series, generation);
-                        }
-                    } else {
-                        self.broadcast_older_history_error_for(
-                            series,
-                            "Visible history backfill is temporarily unavailable",
-                        );
-                    }
+                    self.handle_exhausted_history(series, generation, range);
                 }
                 None
             }
         }
     }
+    fn handle_exhausted_history(
+        &mut self,
+        series: &BarSeriesKey,
+        generation: ProviderGeneration,
+        range: Option<HistoryRange>,
+    ) {
+        if range.is_none() {
+            if self.series_uses_candles(series) {
+                self.transition_candle_series(
+                    series,
+                    super::lifecycle::SeriesInput::HistoryRetryExhausted,
+                );
+                let _ = self.cancel_live_history_reseed(series);
+                self.history_failed(series, generation);
+            } else {
+                let _ = self.cancel_live_history_reseed(series);
+                self.install_live_only_trade_series(series, generation);
+            }
+        } else {
+            self.broadcast_older_history_error_for(
+                series,
+                "Visible history backfill is temporarily unavailable",
+            );
+        }
+    }
+    fn repair_and_realign_history(
+        &mut self,
+        ticket: &HistoryTicket,
+        generation: ProviderGeneration,
+        range: Option<HistoryRange>,
+        snapshot: HistorySnapshot,
+        replacing_existing: bool,
+    ) -> Option<bool> {
+        let series = &ticket.series;
+        // A live-only series merges its trade-built bars with the recovered
+        // covering history; the canonical result reseeds the live handoff.
+        let live_only_rejoin = range.is_none()
+            && self
+                .series
+                .trade(series)
+                .is_some_and(super::TradeModel::is_live_only);
+        let Some(prepared) = self.prepare_history_repair(series, generation, range, snapshot)
+        else {
+            if range.is_none() {
+                let _ = self.cancel_live_history_reseed(series);
+            }
+            self.history_failed(series, generation);
+            return None;
+        };
+        let detached_from_live = prepared.detached_from_live;
+        // The merge result reseeds the live handoff from canonical instead of
+        // the provider-forming seed, so retained trade-built bars survive.
+        let reseed_live =
+            range.is_none() && !detached_from_live && !(live_only_rejoin && replacing_existing);
+        let install = if prepared.replace_window {
+            CompletedHistoryInstall::Window { reseed_live }
+        } else if replacing_existing {
+            CompletedHistoryInstall::Covering { reseed_live }
+        } else {
+            CompletedHistoryInstall::Initial
+        };
+        let seeds_live = install.reseeds_live();
+        if !self.install_completed_history(ticket, generation, &prepared.snapshot, install) {
+            if range.is_none() {
+                let _ = self.cancel_live_history_reseed(series);
+            }
+            return None;
+        }
+        if detached_from_live {
+            self.history
+                .set_detached(series, ticket.provider, true, self.clock.as_ref());
+        } else if range.is_none() {
+            self.history
+                .set_detached(series, ticket.provider, false, self.clock.as_ref());
+        }
+        if !self.realign_live_after_history_install(
+            series,
+            generation,
+            range,
+            live_only_rejoin && replacing_existing,
+            detached_from_live,
+        ) {
+            return None;
+        }
+        Some(seeds_live)
+    }
+
     pub(super) fn history_completed(
         &mut self,
         ticket: &HistoryTicket,
@@ -1385,59 +1518,15 @@ impl Coordinator<'_> {
                 })
         });
         let replacing_existing = self.engine.series_bar_count(series).is_some();
-        // A live-only series merges its trade-built bars with the recovered
-        // covering history; the canonical result reseeds the live handoff.
-        let live_only_rejoin = range.is_none()
-            && self
-                .series
-                .trade(series)
-                .is_some_and(|model| model.live_only);
-        let Some(prepared) = self.prepare_history_repair(series, generation, range, snapshot)
-        else {
-            if range.is_none() {
-                let _ = self.cancel_live_history_reseed(series);
-            }
-            self.history_failed(series, generation);
-            return;
-        };
-        let detached_from_live = prepared.detached_from_live;
-        // The merge result reseeds the live handoff from canonical instead of
-        // the provider-forming seed, so retained trade-built bars survive.
-        let reseed_live =
-            range.is_none() && !detached_from_live && !(live_only_rejoin && replacing_existing);
-        let install = if prepared.replace_window {
-            CompletedHistoryInstall::Window { reseed_live }
-        } else if replacing_existing {
-            CompletedHistoryInstall::Covering { reseed_live }
-        } else {
-            CompletedHistoryInstall::Initial
-        };
-        let seeds_live = install.reseeds_live();
-        if self
-            .install_completed_history(ticket, generation, prepared.snapshot, install)
-            .is_none()
-        {
-            if range.is_none() {
-                let _ = self.cancel_live_history_reseed(series);
-            }
-            return;
-        }
-        if detached_from_live {
-            self.history
-                .set_detached(series, ticket.provider, true, self.clock.as_ref());
-        } else if range.is_none() {
-            self.history
-                .set_detached(series, ticket.provider, false, self.clock.as_ref());
-        }
-        if !self.realign_live_after_history_install(
-            series,
+        let Some(seeds_live) = self.repair_and_realign_history(
+            ticket,
             generation,
             range,
-            live_only_rejoin && replacing_existing,
-            detached_from_live,
-        ) {
+            snapshot,
+            replacing_existing,
+        ) else {
             return;
-        }
+        };
         self.pending.remove(series);
         self.series_live_if_ready(series);
         if range.is_none() && replacing_existing {
@@ -1533,9 +1622,28 @@ impl Coordinator<'_> {
             }
         }
         if live_only_merge && let Some(model) = self.series.trade_mut(series) {
-            model.live_only = false;
+            model.mark_history_rejoined();
         }
         true
+    }
+
+    fn record_empty_range(
+        &mut self,
+        ticket: &HistoryTicket,
+        range: HistoryRange,
+        backwards_exhausted: bool,
+    ) {
+        let series = &ticket.series;
+        if let Some(coverage) = self.history.coverage_mut(series, ticket.provider) {
+            if backwards_exhausted {
+                coverage.backwards_exhausted = true;
+            }
+            match &mut coverage.confirmed_empty {
+                Some(existing) => merge_confirmed_empty_range(existing, range),
+                none @ None => *none = Some(range),
+            }
+        }
+        self.broadcast_history_start_for(series);
     }
 
     fn handle_empty_history(
@@ -1548,16 +1656,7 @@ impl Coordinator<'_> {
         let series = &ticket.series;
         let epoch = ticket.provider;
         if let Some(range) = range {
-            if let Some(coverage) = self.history.coverage_mut(series, epoch) {
-                if snapshot.backwards_exhausted {
-                    coverage.backwards_exhausted = true;
-                }
-                match &mut coverage.confirmed_empty {
-                    Some(existing) => merge_confirmed_empty_range(existing, range),
-                    none @ None => *none = Some(range),
-                }
-            }
-            self.broadcast_history_start_for(series);
+            self.record_empty_range(ticket, range, snapshot.backwards_exhausted);
             self.dispatch_deferred_history(ticket, generation);
             return;
         }
@@ -1566,7 +1665,7 @@ impl Coordinator<'_> {
             if self
                 .series
                 .trade(series)
-                .is_some_and(|model| model.live_only)
+                .is_some_and(super::TradeModel::is_live_only)
             {
                 // A live-only probe answered empty; the trade stream stays
                 // authoritative and the unavailable notice stands.
@@ -1762,43 +1861,24 @@ impl Coordinator<'_> {
         &mut self,
         ticket: &HistoryTicket,
         generation: ProviderGeneration,
-        snapshot: HistorySnapshot,
+        snapshot: &HistorySnapshot,
         install: CompletedHistoryInstall,
-    ) -> Option<(Vec<MarketBar>, Option<FormingBar>)> {
+    ) -> bool {
         let series = &ticket.series;
-        let price_scale = snapshot.price_scale;
-        let quantity_scale = snapshot.quantity_scale;
-        let handoff_boundary_unix_nanos = snapshot.handoff_boundary_unix_nanos;
-        let mut forming = snapshot.forming;
-        let provider_forming = self
-            .providers
-            .live_model(&series.provider_id)
-            .and_then(|_| forming.take());
-        let bars = snapshot.bars;
+        let scales =
+            crate::engine::SeriesScales::new(snapshot.price_scale, snapshot.quantity_scale);
+        let bars = &snapshot.bars;
         let installed = match install {
-            CompletedHistoryInstall::Window { .. } => self.engine.replace_history_window(
-                generation,
-                series,
-                price_scale,
-                quantity_scale,
-                bars.clone(),
-                true,
-            ),
-            CompletedHistoryInstall::Covering { .. } => self.engine.replace_covering_history(
-                generation,
-                series,
-                price_scale,
-                quantity_scale,
-                bars.clone(),
-                true,
-            ),
-            CompletedHistoryInstall::Initial => self.engine.install_history(
-                generation,
-                series,
-                price_scale,
-                quantity_scale,
-                bars.clone(),
-            ),
+            CompletedHistoryInstall::Window { .. } => self
+                .engine
+                .replace_history_window(generation, series, scales, bars, true),
+            CompletedHistoryInstall::Covering { .. } => self
+                .engine
+                .replace_covering_history(generation, series, scales, bars, true),
+            CompletedHistoryInstall::Initial => {
+                self.engine
+                    .install_history(generation, series, scales.price, scales.quantity, bars)
+            }
         };
         let publications = match installed {
             Ok(publications) => publications,
@@ -1812,13 +1892,28 @@ impl Coordinator<'_> {
                         &error.to_string(),
                     );
                 }
-                return None;
+                return false;
             }
         };
         self.publish_installed_history(&publications);
-        if !install.reseeds_live() {
-            return Some((bars, forming));
-        }
+        !install.reseeds_live() || self.seed_completed_history(ticket, generation, snapshot)
+    }
+
+    fn seed_completed_history(
+        &mut self,
+        ticket: &HistoryTicket,
+        generation: ProviderGeneration,
+        snapshot: &HistorySnapshot,
+    ) -> bool {
+        let series = &ticket.series;
+        let price_scale = snapshot.price_scale;
+        let quantity_scale = snapshot.quantity_scale;
+        let handoff_boundary_unix_nanos = snapshot.handoff_boundary_unix_nanos;
+        let provider_forming = self
+            .providers
+            .live_model(&series.provider_id)
+            .and(snapshot.forming);
+        let bars = &snapshot.bars;
         if self.series_uses_candles(series) {
             if let Err(error) = self.install_candle_seed(
                 series,
@@ -1826,28 +1921,28 @@ impl Coordinator<'_> {
                 CandleHandoffSeed {
                     price_scale,
                     quantity_scale,
-                    bars: &bars,
+                    bars,
                     forming: provider_forming,
                 },
                 Some(ticket),
             ) {
                 self.fail_history_handoff(series, &error);
-                return None;
+                return false;
             }
         } else if let Err(error) = self.install_trade_seed(
             series,
             TradeHandoffSeed {
                 price_scale,
                 quantity_scale,
-                bars: &bars,
+                bars,
                 forming: provider_forming,
                 handoff_boundary_unix_nanos,
             },
         ) {
             self.fail_history_handoff(series, &error);
-            return None;
+            return false;
         }
-        Some((bars, forming))
+        true
     }
 
     fn fail_history_handoff(&mut self, series: &BarSeriesKey, error: &str) {
@@ -1907,8 +2002,7 @@ impl Coordinator<'_> {
             self.engine.replace_history_window(
                 generation,
                 series,
-                snapshot.price_scale,
-                snapshot.quantity_scale,
+                crate::engine::SeriesScales::new(snapshot.price_scale, snapshot.quantity_scale),
                 compacted.bars,
                 true,
             )
@@ -1916,8 +2010,7 @@ impl Coordinator<'_> {
             self.engine.replace_covering_history(
                 generation,
                 series,
-                snapshot.price_scale,
-                snapshot.quantity_scale,
+                crate::engine::SeriesScales::new(snapshot.price_scale, snapshot.quantity_scale),
                 compacted.bars,
                 true,
             )
@@ -2229,11 +2322,13 @@ mod tests {
             start_unix_nanos: 1,
             end_unix_nanos: 2,
         });
-        requests.send(backfill).unwrap();
+        requests.send(backfill).expect("send test message");
         let cancelled = test_history_request("cancelled");
         cancelled.stop.store(true, Ordering::Release);
-        requests.send(cancelled).unwrap();
-        requests.send(test_history_request("current")).unwrap();
+        requests.send(cancelled).expect("send test message");
+        requests
+            .send(test_history_request("current"))
+            .expect("send test message");
         drop(requests);
         run_history_worker(
             Box::new(RecordingHistorySource {
@@ -2244,7 +2339,10 @@ mod tests {
             &AtomicBool::new(false),
             &Arc::new(AtomicBool::new(false)),
         );
-        assert_eq!(*calls.lock().unwrap(), ["current", "backfill"]);
+        assert_eq!(
+            *calls.lock().expect("unpoisoned test lock"),
+            ["current", "backfill"]
+        );
     }
 
     #[test]
@@ -2291,9 +2389,15 @@ mod tests {
         let calls = StdArc::new(StdMutex::new(Vec::new()));
         let (requests_tx, requests_rx) = mpsc::sync_channel(2);
         let (completions_tx, completions_rx) = mpsc::sync_channel(1);
-        completions_tx.send(Command::ProviderWake).unwrap();
-        requests_tx.send(test_history_request("first")).unwrap();
-        requests_tx.send(test_history_request("second")).unwrap();
+        completions_tx
+            .send(Command::ProviderWake)
+            .expect("send test message");
+        requests_tx
+            .send(test_history_request("first"))
+            .expect("send test message");
+        requests_tx
+            .send(test_history_request("second"))
+            .expect("send test message");
         drop(requests_tx);
         let observed = StdArc::clone(&calls);
         let worker = thread::spawn(move || {
@@ -2318,7 +2422,10 @@ mod tests {
             Ok(Command::HistoryCompleted(series, _, _, _, _)) if series.instrument_id == "second"
         ));
         worker.join().expect("worker exits after draining");
-        assert_eq!(*calls.lock().unwrap(), ["first", "second"]);
+        assert_eq!(
+            *calls.lock().expect("unpoisoned test lock"),
+            ["first", "second"]
+        );
     }
 
     #[test]
@@ -2327,7 +2434,9 @@ mod tests {
         let (requests_tx, requests_rx) = mpsc::sync_channel(super::super::HISTORY_CAPACITY);
         let (completions_tx, _completions_rx) = mpsc::sync_channel(super::super::HISTORY_CAPACITY);
         for name in ["current-a", "current-b", "current-c", "current-d"] {
-            requests_tx.send(test_history_request(name)).unwrap();
+            requests_tx
+                .send(test_history_request(name))
+                .expect("send test message");
         }
         for name in ["backfill-old", "backfill-new"] {
             let mut request = test_history_request(name);
@@ -2335,7 +2444,7 @@ mod tests {
                 start_unix_nanos: 1,
                 end_unix_nanos: 2,
             });
-            requests_tx.send(request).unwrap();
+            requests_tx.send(request).expect("send test message");
         }
         drop(requests_tx);
         run_history_worker(
@@ -2348,7 +2457,7 @@ mod tests {
             &Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(
-            *calls.lock().unwrap(),
+            *calls.lock().expect("unpoisoned test lock"),
             [
                 "current-a",
                 "current-b",

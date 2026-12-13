@@ -279,9 +279,7 @@ impl SymbolSearchScope {
 /// Durable shell chrome that follows the user across charts and workspaces.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChartChromePreferences {
-    pub indicator_name_labels_visible: bool,
-    pub indicator_value_labels_visible: bool,
-    pub indicator_price_lines_visible: bool,
+    pub indicators: ChartIndicatorChrome,
     pub chart_type: ChartType,
     /// Instrument categories the symbol menu searches; at least one is always included.
     pub symbol_search_categories: InstrumentSearchCategories,
@@ -609,9 +607,7 @@ impl Default for ChartChromePreferences {
         let indicator_chrome = ChartIndicatorChrome::default();
         let initial_theme = AerisTheme::initial();
         Self {
-            indicator_name_labels_visible: indicator_chrome.name_labels_visible,
-            indicator_value_labels_visible: indicator_chrome.value_labels_visible,
-            indicator_price_lines_visible: indicator_chrome.price_lines_visible,
+            indicators: indicator_chrome,
             chart_type: ChartType::Candles,
             symbol_search_categories: InstrumentSearchCategories::ALL,
             symbol_search_scope: SymbolSearchScope::All,
@@ -643,6 +639,15 @@ fn chrome_point_origin(point: Option<&WorkspaceChromePoint>) -> Option<(f32, f32
 }
 
 impl ChartChromePreferences {
+    #[must_use]
+    pub const fn indicator_chrome(&self) -> ChartIndicatorChrome {
+        self.indicators
+    }
+
+    pub const fn set_indicator_chrome(&mut self, chrome: ChartIndicatorChrome) {
+        self.indicators = chrome;
+    }
+
     /// Resolves the saved platform theme color mode.
     #[must_use]
     pub fn theme(&self) -> AerisTheme {
@@ -651,11 +656,11 @@ impl ChartChromePreferences {
 
     /// The durable workspace-document form of the preferences.
     #[must_use]
-    pub fn to_workspace_chrome(&self) -> WorkspaceChromeState {
+    pub fn to_workspace_chrome(self) -> WorkspaceChromeState {
         WorkspaceChromeState {
-            indicator_name_labels_visible: self.indicator_name_labels_visible,
-            indicator_value_labels_visible: self.indicator_value_labels_visible,
-            indicator_price_lines_visible: self.indicator_price_lines_visible,
+            indicator_name_labels_visible: self.indicators.name_labels_visible,
+            indicator_value_labels_visible: self.indicators.value_labels_visible,
+            indicator_price_lines_visible: self.indicators.price_lines_visible,
             chart_type: self.chart_type.identifier().to_string(),
             symbol_search_futures: self.symbol_search_categories.futures,
             symbol_search_equities: self.symbol_search_categories.equities,
@@ -678,7 +683,7 @@ impl ChartChromePreferences {
             order_template: self
                 .order_template
                 .map_or_default(aeris_trading_runtime::order_template_id),
-            shortcut_overrides: self.shortcut_overrides.to_workspace(),
+            shortcut_overrides: self.shortcut_overrides.workspace_overrides(),
             theme_mode: self.theme_mode.label().to_string(),
         }
     }
@@ -691,9 +696,9 @@ impl ChartChromePreferences {
         let Some(state) = state else {
             return preferences;
         };
-        preferences.indicator_name_labels_visible = state.indicator_name_labels_visible;
-        preferences.indicator_value_labels_visible = state.indicator_value_labels_visible;
-        preferences.indicator_price_lines_visible = state.indicator_price_lines_visible;
+        preferences.indicators.name_labels_visible = state.indicator_name_labels_visible;
+        preferences.indicators.value_labels_visible = state.indicator_value_labels_visible;
+        preferences.indicators.price_lines_visible = state.indicator_price_lines_visible;
         if let Some(chart_type) = ChartType::from_identifier(&state.chart_type) {
             preferences.chart_type = chart_type;
         }
@@ -701,12 +706,7 @@ impl ChartChromePreferences {
             futures: state.symbol_search_futures,
             equities: state.symbol_search_equities,
         };
-        // A search that excludes every category would never return anything.
-        if !preferences.symbol_search_categories.futures
-            && !preferences.symbol_search_categories.equities
-        {
-            preferences.symbol_search_categories = InstrumentSearchCategories::ALL;
-        }
+        preferences.ensure_search_categories();
         preferences.symbol_search_scope = SymbolSearchScope::parse(&state.symbol_search_scope);
         if let Some(window_frame) = WindowFrame::from_identifier(&state.window_frame) {
             preferences.window_frame = window_frame;
@@ -799,63 +799,78 @@ fn parse_chrome_flag(value: &str) -> bool {
 #[must_use]
 pub fn parse_chart_chrome_preferences(contents: &str) -> ChartChromePreferences {
     let mut preferences = ChartChromePreferences::default();
-    let mut names_from_split_key = false;
-    let mut values_from_split_key = false;
-    for line in contents.lines() {
-        if let Some(value) = line.strip_prefix("indicator_name_labels=") {
-            preferences.indicator_name_labels_visible = parse_chrome_flag(value);
-            names_from_split_key = true;
-        } else if let Some(value) = line.strip_prefix("indicator_value_labels=") {
-            preferences.indicator_value_labels_visible = parse_chrome_flag(value);
-            values_from_split_key = true;
-        } else if let Some(value) = line.strip_prefix("indicator_labels=") {
-            let visible = parse_chrome_flag(value);
-            if !names_from_split_key {
-                preferences.indicator_name_labels_visible = visible;
+    let mut combined = None;
+    let mut names = None;
+    let mut values = None;
+    for (key, value) in contents.lines().filter_map(|line| line.split_once('=')) {
+        match key {
+            "indicator_name_labels" => names = Some(parse_chrome_flag(value)),
+            "indicator_value_labels" => values = Some(parse_chrome_flag(value)),
+            "indicator_labels" => combined = Some(parse_chrome_flag(value)),
+            "indicator_price_lines" => {
+                preferences.indicators.price_lines_visible = parse_chrome_flag(value);
             }
-            if !values_from_split_key {
-                preferences.indicator_value_labels_visible = visible;
+            "chart_type" => {
+                if let Some(chart_type) = ChartType::from_identifier(value) {
+                    preferences.chart_type = chart_type;
+                }
             }
-        } else if let Some(value) = line.strip_prefix("indicator_price_lines=") {
-            preferences.indicator_price_lines_visible = parse_chrome_flag(value);
-        } else if let Some(value) = line.strip_prefix("chart_type=")
-            && let Some(chart_type) = ChartType::from_identifier(value)
-        {
-            preferences.chart_type = chart_type;
-        } else if let Some(value) = line.strip_prefix("symbol_search_futures=") {
-            preferences.symbol_search_categories.futures = parse_chrome_flag(value);
-        } else if let Some(value) = line.strip_prefix("symbol_search_equities=") {
-            preferences.symbol_search_categories.equities = parse_chrome_flag(value);
-        } else if let Some(value) = line.strip_prefix("symbol_search_scope=") {
-            preferences.symbol_search_scope = SymbolSearchScope::parse(value);
-        } else if let Some(value) = line.strip_prefix("window_frame=")
-            && let Some(window_frame) = WindowFrame::from_identifier(value)
-        {
-            preferences.window_frame = window_frame;
-        } else if let Some(value) = line.strip_prefix("drawing_toolbar=") {
-            preferences.drawing_toolbar = ChromeVisibility::from_shown(parse_chrome_flag(value));
-        } else if let Some(value) = line.strip_prefix("drawing_favorites=") {
-            preferences.drawing_favorites.parse_tools(value);
-        } else if let Some(value) = line.strip_prefix("drawing_favorites_toolbar=") {
-            preferences.drawing_favorites.toolbar_visible = parse_chrome_flag(value);
-        } else if let Some(value) = line.strip_prefix("drawing_favorites_origin=") {
-            preferences.drawing_favorites.toolbar_origin = parse_toolbar_origin(value);
-        } else if let Some(value) = line.strip_prefix("trading_shortcuts=") {
-            preferences.trading_shortcuts = TradingShortcutMode::from_identifier(value);
-        } else if let Some(value) = line.strip_prefix("chart_trade_buttons=") {
-            preferences.chart_trade_buttons =
-                ChromeVisibility::from_shown(parse_chrome_flag(value));
-        } else if let Some(value) = line.strip_prefix("drawing_context_toolbar_origin=") {
-            preferences.drawing_context_toolbar_origin = parse_toolbar_origin(value);
+            "symbol_search_futures" => {
+                preferences.symbol_search_categories.futures = parse_chrome_flag(value);
+            }
+            "symbol_search_equities" => {
+                preferences.symbol_search_categories.equities = parse_chrome_flag(value);
+            }
+            "symbol_search_scope" => {
+                preferences.symbol_search_scope = SymbolSearchScope::parse(value);
+            }
+            "window_frame" => {
+                if let Some(frame) = WindowFrame::from_identifier(value) {
+                    preferences.window_frame = frame;
+                }
+            }
+            "drawing_toolbar" => {
+                preferences.drawing_toolbar =
+                    ChromeVisibility::from_shown(parse_chrome_flag(value));
+            }
+            "drawing_favorites" => preferences.drawing_favorites.parse_tools(value),
+            "drawing_favorites_toolbar" => {
+                preferences.drawing_favorites.toolbar_visible = parse_chrome_flag(value);
+            }
+            "drawing_favorites_origin" => {
+                preferences.drawing_favorites.toolbar_origin = parse_toolbar_origin(value);
+            }
+            "trading_shortcuts" => {
+                preferences.trading_shortcuts = TradingShortcutMode::from_identifier(value);
+            }
+            "chart_trade_buttons" => {
+                preferences.chart_trade_buttons =
+                    ChromeVisibility::from_shown(parse_chrome_flag(value));
+            }
+            "drawing_context_toolbar_origin" => {
+                preferences.drawing_context_toolbar_origin = parse_toolbar_origin(value);
+            }
+            _ => {}
         }
     }
-    // A search that excludes every category would never return anything.
-    if !preferences.symbol_search_categories.futures
-        && !preferences.symbol_search_categories.equities
-    {
-        preferences.symbol_search_categories = InstrumentSearchCategories::ALL;
+    // Split keys take precedence regardless of where the combined legacy key occurs.
+    if let Some(visible) = names.or(combined) {
+        preferences.indicators.name_labels_visible = visible;
     }
+    if let Some(visible) = values.or(combined) {
+        preferences.indicators.value_labels_visible = visible;
+    }
+    preferences.ensure_search_categories();
     preferences
+}
+
+impl ChartChromePreferences {
+    fn ensure_search_categories(&mut self) {
+        // A search that excludes every category would never return anything.
+        if !self.symbol_search_categories.futures && !self.symbol_search_categories.equities {
+            self.symbol_search_categories = InstrumentSearchCategories::ALL;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -885,9 +900,7 @@ mod tests {
         );
         assert_eq!(persistence.reports_directory(), root.join("reports"));
         let downloads = PathBuf::from("Downloads").join("Aeris Reports");
-        let browsed = persistence
-            .clone()
-            .with_reports_directory(downloads.clone());
+        let browsed = persistence.with_reports_directory(downloads.clone());
         assert_eq!(browsed.reports_directory(), downloads);
         assert_eq!(
             browsed.workspace_path(),
@@ -1044,9 +1057,11 @@ mod tests {
 
     fn hidden_chrome_preferences() -> ChartChromePreferences {
         ChartChromePreferences {
-            indicator_name_labels_visible: false,
-            indicator_value_labels_visible: true,
-            indicator_price_lines_visible: false,
+            indicators: super::ChartIndicatorChrome {
+                name_labels_visible: false,
+                value_labels_visible: true,
+                price_lines_visible: false,
+            },
             chart_type: ChartType::Bars,
             symbol_search_categories: InstrumentSearchCategories {
                 futures: true,
@@ -1078,27 +1093,37 @@ mod tests {
     }
 
     #[test]
-    fn chart_chrome_preferences_parse_from_the_legacy_file() {
+    fn legacy_indicator_keys_keep_independent_visibility() {
         let defaults = parse_chart_chrome_preferences("");
-        assert!(defaults.indicator_name_labels_visible);
-        assert!(defaults.indicator_value_labels_visible);
+        assert!(defaults.indicators.name_labels_visible);
+        assert!(defaults.indicators.value_labels_visible);
         assert!(
-            !defaults.indicator_price_lines_visible,
+            !defaults.indicators.price_lines_visible,
             "indicator price lines follow the Aeris Charts default and start hidden"
         );
         assert_eq!(defaults.chart_type, ChartType::Candles);
         let legacy = parse_chart_chrome_preferences("indicator_labels=0\n");
-        assert!(!legacy.indicator_name_labels_visible);
-        assert!(!legacy.indicator_value_labels_visible);
-        assert!(!legacy.indicator_price_lines_visible);
+        assert!(!legacy.indicators.name_labels_visible);
+        assert!(!legacy.indicators.value_labels_visible);
+        assert!(!legacy.indicators.price_lines_visible);
         assert_eq!(legacy.chart_type, ChartType::Candles);
         let mixed = parse_chart_chrome_preferences(
             "indicator_labels=0\nindicator_name_labels=1\nindicator_value_labels=0\nindicator_price_lines=0\nchart_type=line\n",
         );
-        assert!(mixed.indicator_name_labels_visible);
-        assert!(!mixed.indicator_value_labels_visible);
-        assert!(!mixed.indicator_price_lines_visible);
+        assert!(mixed.indicators.name_labels_visible);
+        assert!(!mixed.indicators.value_labels_visible);
+        assert!(!mixed.indicators.price_lines_visible);
         assert_eq!(mixed.chart_type, ChartType::Line);
+        let reversed = parse_chart_chrome_preferences(
+            "indicator_name_labels=0\nindicator_labels=0\nindicator_labels=1\n",
+        );
+        assert!(!reversed.indicators.name_labels_visible);
+        assert!(reversed.indicators.value_labels_visible);
+    }
+
+    #[test]
+    fn chart_chrome_preferences_parse_from_the_legacy_file() {
+        let defaults = parse_chart_chrome_preferences("");
         // The legacy file predates order templates and saved theme preferences.
         let initial_theme = AerisTheme::initial();
         let hidden = ChartChromePreferences {

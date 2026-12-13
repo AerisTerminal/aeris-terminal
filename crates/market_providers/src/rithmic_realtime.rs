@@ -34,12 +34,13 @@ use aeris_rithmic_protocol_adapter::{
     MAXIMUM_RITHMIC_SEARCH_RESULTS, ProductCodeResult, ProviderInvalidationReason,
     ProviderSessionEvent, RITHMIC_APPLICATION_NAME, RITHMIC_LOGIN_VAULT_KEY, RITHMIC_VAULT_SERVICE,
     RithmicCallbackLimits, RithmicCatalogEvent as AdapterCatalogEvent, RithmicCatalogRejection,
-    RithmicEnvironmentEvent, RithmicInstrumentSelection, RithmicProductListing,
+    RithmicDataFamily, RithmicEnvironmentEvent, RithmicInstrumentSelection, RithmicProductListing,
     RithmicProviderCommandError, RithmicProviderConfig, RithmicProviderDriver,
     RithmicProviderEvents, RithmicProviderInstrument, RithmicProviderRuntime,
     RithmicProviderRuntimeConfig, RithmicProviderRuntimeError, RithmicProviderRuntimeState,
     RithmicReadOnlySubscription, RithmicRetryScheduler, RithmicSessionLimits, RithmicSymbolSearch,
-    SearchPattern, SessionGeneration, SymbolSearchResult, apply_rithmic_environment_event,
+    SearchPattern, SessionGeneration, SymbolSearchCollectionRequest, SymbolSearchResult,
+    apply_rithmic_environment_event,
     catalog_cache::{
         CachedProduct, CachedResolvedInstrument, CachedSymbol, RithmicCatalogCache, unix_now_secs,
     },
@@ -61,13 +62,12 @@ const ENVIRONMENT_CAPACITY: usize = 8;
 /// Aeris charts Rithmic futures only, and contract searches filter to them.
 const LISTED_PRODUCT_ASSET_CLASS: &str = "futures";
 
+use aeris_market_runtime::engine::{MarketStream, StreamRequirements};
+
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // Four independent provider stream subscriptions.
 pub(crate) struct RithmicInstrumentDemand {
     pub(crate) instrument: InstallProviderInstrument,
-    pub(crate) trades: bool,
-    pub(crate) quotes: bool,
-    pub(crate) order_book: bool,
+    pub(crate) streams: StreamRequirements,
     pub(crate) order_levels: bool,
 }
 
@@ -153,15 +153,15 @@ type Runtime = RithmicProviderRuntime<NativeCredentialVault, RithmicProviderDriv
 pub(crate) use aeris_rithmic_protocol_adapter::RithmicLoginRevision;
 
 #[derive(Clone, Copy)]
-struct ProviderChannels<'a> {
-    catalog_controls: &'a Receiver<RithmicCatalogControl>,
-    catalog_publications: &'a CatalogPublisher<RithmicCatalogEvent>,
-    realtime_controls: &'a Receiver<RithmicRealtimeControl>,
-    realtime_publications: &'a SyncSender<RithmicRealtimeEvent>,
-    coordinator_wake: &'a ProviderCoordinatorWake,
-    reconnect_delay: Duration,
-    login: &'a RithmicLoginRevision,
-    history_prewarm: &'a AtomicBool,
+pub(crate) struct ProviderChannels<'a> {
+    pub(crate) catalog_controls: &'a Receiver<RithmicCatalogControl>,
+    pub(crate) catalog_publications: &'a CatalogPublisher<RithmicCatalogEvent>,
+    pub(crate) realtime_controls: &'a Receiver<RithmicRealtimeControl>,
+    pub(crate) realtime_publications: &'a SyncSender<RithmicRealtimeEvent>,
+    pub(crate) coordinator_wake: &'a ProviderCoordinatorWake,
+    pub(crate) reconnect_delay: Duration,
+    pub(crate) login: &'a RithmicLoginRevision,
+    pub(crate) history_prewarm: &'a AtomicBool,
 }
 
 impl ProviderChannels<'_> {
@@ -503,11 +503,13 @@ impl CatalogCommands {
         RithmicSymbolSearch::try_new(
             wire,
             search.query.to_ascii_uppercase(),
-            search.exchange.clone(),
-            None,
+            SymbolSearchCollectionRequest {
+                exchange: search.exchange.clone(),
+                product_code: None,
+                maximum_results,
+            },
             Some(InstrumentType::Future),
             SearchPattern::Equals,
-            maximum_results,
         )
         .map(CatalogSearchRequest::Symbols)
         .map_err(|_| CatalogDispatchFailure::InvalidRequest)
@@ -905,77 +907,47 @@ enum CatalogSessionExit {
     Closed,
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_catalog_session(
-    mut runtime: Runtime,
+    runtime: Runtime,
     events: RithmicProviderEvents,
     channels: ProviderChannels<'_>,
-    environment: &Receiver<EnvironmentMessage>,
-    environment_state: &mut EnvironmentState,
+    monitors: &mut EnvironmentMonitors,
     mut generation: u64,
     initial_control: RithmicCatalogControl,
 ) -> CatalogSessionExit {
-    let login = channels.login.current();
-    let mut retries = RithmicRetryScheduler::default();
-    let mut commands = CatalogCommands::disk_backed();
-    let mut initial_control = Some(initial_control);
-    let mut prewarm_signaled_session: Option<SessionGeneration> = None;
-    if let Err(error) =
-        apply_current_environment(&mut runtime, &events, &mut retries, *environment_state)
-    {
+    let mut session = CatalogHandoff {
+        runtime,
+        events,
+        retries: RithmicRetryScheduler::default(),
+        login: channels.login.current(),
+        commands: CatalogCommands::disk_backed(),
+    };
+    let mut prewarm_signaled_session = None;
+    if let Err(error) = apply_current_environment(
+        &mut session.runtime,
+        &session.events,
+        &mut session.retries,
+        monitors.state,
+    ) {
         diagnostic!("Aeris Rithmic catalog session could not start: {error}");
-        if let Some(control) = initial_control.take() {
-            reject_catalog_control(channels.catalog_publications, &control, Some(generation));
-        }
-        return retry_catalog_session(&mut runtime, generation);
+        reject_catalog_control(
+            channels.catalog_publications,
+            &initial_control,
+            Some(generation),
+        );
+        return retry_catalog_session(&mut session.runtime, generation);
     }
+    let mut initial_control = Some(initial_control);
     loop {
-        match poll_catalog_environment(
-            environment,
-            environment_state,
-            &mut runtime,
-            &events,
-            &mut retries,
-        ) {
-            Ok(true) => {
-                let pending = commands.has_pending();
-                generation = retire_pending_catalog_generation(
-                    channels.catalog_publications,
-                    generation,
-                    &mut commands,
-                );
-                if pending {
-                    // Restart an offline-born session after retiring its
-                    // pending demand so consumers re-demand on the fresh
-                    // generation.
-                    return retry_catalog_session(&mut runtime, generation);
-                }
-                continue;
-            }
+        match session.poll_catalog(monitors, channels, &mut generation) {
+            Ok(true) => continue,
             Ok(false) => {}
-            Err(()) => {
-                stop_runtime(&mut runtime);
-                return CatalogSessionExit::Closed;
-            }
-        }
-        if channels.login_changed(login) {
-            generation = retire_pending_catalog_generation(
-                channels.catalog_publications,
-                generation,
-                &mut commands,
-            );
-            return retry_catalog_session(&mut runtime, generation);
+            Err(exit) => return exit,
         }
         match channels.realtime_controls.try_recv() {
             Ok(RithmicRealtimeControl::Subscribe(demand)) if !demand.is_empty() => {
                 return CatalogSessionExit::Demand {
-                    handoff: Box::new(CatalogHandoff {
-                        runtime,
-                        events,
-                        retries,
-                        login,
-                        commands,
-                    }),
+                    handoff: Box::new(session),
                     generation,
                     demand,
                 };
@@ -983,107 +955,166 @@ fn run_catalog_session(
             Ok(RithmicRealtimeControl::Subscribe(_) | RithmicRealtimeControl::Stop)
             | Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
-                stop_runtime(&mut runtime);
+                stop_runtime(&mut session.runtime);
                 return CatalogSessionExit::Closed;
             }
         }
-        loop {
-            let control = initial_control
-                .take()
-                .map_or_else(|| channels.catalog_controls.try_recv(), Ok);
-            match control {
-                Ok(control) => dispatch_catalog_control(
-                    &AdapterSession {
-                        runtime: &runtime,
-                        events: &events,
-                    },
-                    channels.catalog_publications,
-                    generation,
-                    &mut commands,
-                    control,
-                    false,
-                ),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    stop_runtime(&mut runtime);
-                    return CatalogSessionExit::Closed;
-                }
-            }
-        }
-        while let Some(callback) = events.try_recv_catalog() {
-            if active_generation(&runtime) != Some(callback.generation) {
-                continue;
-            }
-            if let Some(selection) = publish_catalog_callback(
-                channels.catalog_publications,
-                generation,
-                callback.event,
-                &mut commands,
-            ) {
-                // The login stays open: the coordinator answers a resolved
-                // selection with a realtime demand for this same generation,
-                // and further catalog commands keep working meanwhile.
-                channels.publish_catalog(selection);
-            }
-        }
-        dispatch_queued_searches(
+        if !drive_catalog_commands(
             &AdapterSession {
-                runtime: &runtime,
-                events: &events,
+                runtime: &session.runtime,
+                events: &session.events,
             },
-            channels.catalog_publications,
+            channels,
             generation,
-            &mut commands,
-        );
-        if let Ok(RithmicProviderRuntimeState::Streaming {
-            generation: ready_generation,
-        }) = runtime.state()
-        {
-            if prewarm_signaled_session != Some(ready_generation) {
-                prewarm_signaled_session = Some(ready_generation);
-                channels.signal_history_prewarm();
-            }
-            prewarm_listing(
-                &AdapterSession {
-                    runtime: &runtime,
-                    events: &events,
-                },
-                ready_generation,
-                &mut commands,
-            );
+            &mut session.commands,
+            initial_control.take(),
+            &mut prewarm_signaled_session,
+        ) {
+            stop_runtime(&mut session.runtime);
+            return CatalogSessionExit::Closed;
         }
-        if catalog_session_failed(&mut runtime, &events, &mut retries) {
-            generation = retire_pending_catalog_generation(
-                channels.catalog_publications,
-                generation,
-                &mut commands,
-            );
-            return retry_catalog_session(&mut runtime, generation);
-        }
-        let restarted = match retries.retry_due(&mut runtime, Instant::now()) {
-            Ok(started) => started.is_some(),
-            Err(error) => {
-                diagnostic!("Aeris Rithmic reconnect start failed: {error}");
-                if retries.ticket().is_none() {
-                    reject_pending_catalog(
-                        channels.catalog_publications,
-                        generation,
-                        &mut commands,
-                    );
-                    return retry_catalog_session(&mut runtime, generation);
-                }
-                false
-            }
-        };
-        if restarted {
-            generation = retire_pending_catalog_generation(
-                channels.catalog_publications,
-                generation,
-                &mut commands,
-            );
+        if let Err(exit) = advance_catalog_session(&mut session, channels, &mut generation) {
+            return exit;
         }
         thread::sleep(ADAPTER_CONTROL_WAIT);
     }
+}
+
+impl CatalogHandoff {
+    fn poll_catalog(
+        &mut self,
+        monitors: &mut EnvironmentMonitors,
+        channels: ProviderChannels<'_>,
+        generation: &mut u64,
+    ) -> Result<bool, CatalogSessionExit> {
+        let (environment, environment_state) = monitors.parts();
+        match poll_catalog_environment(
+            environment,
+            environment_state,
+            &mut self.runtime,
+            &self.events,
+            &mut self.retries,
+        ) {
+            Ok(true) => {
+                let pending = self.commands.has_pending();
+                *generation = retire_pending_catalog_generation(
+                    channels.catalog_publications,
+                    *generation,
+                    &mut self.commands,
+                );
+                if pending {
+                    // Restart an offline-born session after retiring its
+                    // pending demand so consumers re-demand on the fresh
+                    // *generation.
+                    return Err(retry_catalog_session(&mut self.runtime, *generation));
+                }
+                return Ok(true);
+            }
+            Ok(false) => {}
+            Err(()) => {
+                stop_runtime(&mut self.runtime);
+                return Err(CatalogSessionExit::Closed);
+            }
+        }
+        if channels.login_changed(self.login) {
+            *generation = retire_pending_catalog_generation(
+                channels.catalog_publications,
+                *generation,
+                &mut self.commands,
+            );
+            return Err(retry_catalog_session(&mut self.runtime, *generation));
+        }
+        Ok(false)
+    }
+}
+fn drive_catalog_commands(
+    session: &AdapterSession<'_>,
+    channels: ProviderChannels<'_>,
+    generation: u64,
+    commands: &mut CatalogCommands,
+    mut initial_control: Option<RithmicCatalogControl>,
+    prewarm_signaled_session: &mut Option<SessionGeneration>,
+) -> bool {
+    loop {
+        let control = initial_control
+            .take()
+            .map_or_else(|| channels.catalog_controls.try_recv(), Ok);
+        match control {
+            Ok(control) => dispatch_catalog_control(
+                session,
+                channels.catalog_publications,
+                generation,
+                commands,
+                control,
+                false,
+            ),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+    while let Some(callback) = session.events.try_recv_catalog() {
+        if session.active_generation() != Some(callback.generation) {
+            continue;
+        }
+        if let Some(selection) = publish_catalog_callback(
+            channels.catalog_publications,
+            generation,
+            callback.event,
+            commands,
+        ) {
+            // The login stays open: the coordinator answers a resolved
+            // selection with a realtime demand for this same generation,
+            // and further catalog commands keep working meanwhile.
+            channels.publish_catalog(selection);
+        }
+    }
+    dispatch_queued_searches(session, channels.catalog_publications, generation, commands);
+    if let Ok(RithmicProviderRuntimeState::Streaming {
+        generation: ready_generation,
+    }) = session.runtime.state()
+    {
+        if *prewarm_signaled_session != Some(ready_generation) {
+            *prewarm_signaled_session = Some(ready_generation);
+            channels.signal_history_prewarm();
+        }
+        prewarm_listing(session, ready_generation, commands);
+    }
+    true
+}
+
+fn advance_catalog_session(
+    session: &mut CatalogHandoff,
+    channels: ProviderChannels<'_>,
+    generation: &mut u64,
+) -> Result<(), CatalogSessionExit> {
+    let CatalogHandoff {
+        runtime,
+        events,
+        retries,
+        commands,
+        ..
+    } = session;
+    if catalog_session_failed(runtime, events, retries) {
+        *generation =
+            retire_pending_catalog_generation(channels.catalog_publications, *generation, commands);
+        return Err(retry_catalog_session(runtime, *generation));
+    }
+    let restarted = match retries.retry_due(runtime, Instant::now()) {
+        Ok(started) => started.is_some(),
+        Err(error) => {
+            diagnostic!("Aeris Rithmic reconnect start failed: {error}");
+            if retries.ticket().is_none() {
+                reject_pending_catalog(channels.catalog_publications, *generation, commands);
+                return Err(retry_catalog_session(runtime, *generation));
+            }
+            false
+        }
+    };
+    if restarted {
+        *generation =
+            retire_pending_catalog_generation(channels.catalog_publications, *generation, commands);
+    }
+    Ok(())
 }
 
 fn catalog_session_failed(
@@ -1127,7 +1158,13 @@ fn poll_catalog_environment(
 }
 
 fn catalog_selection_subscription(realtime: bool) -> Option<RithmicReadOnlySubscription> {
-    RithmicReadOnlySubscription::try_new(realtime, true, realtime).ok()
+    use RithmicDataFamily::{OrderBook, Quotes, Trades};
+    let families: &[_] = if realtime {
+        &[Trades, Quotes, OrderBook]
+    } else {
+        &[Quotes]
+    };
+    RithmicReadOnlySubscription::try_new(families.iter().copied()).ok()
 }
 
 /// The adapter session catalog commands are sent on.
@@ -1574,6 +1611,70 @@ fn install_to_cached_instrument(
     }
 }
 
+fn cache_search_results(
+    commands: &mut CatalogCommands,
+    search: &SentSearch,
+    instruments: &[ProviderInstrumentSummary],
+) {
+    if let Some(cache) = commands.disk_cache.as_mut() {
+        let cached: Vec<CachedSymbol> = instruments
+            .iter()
+            .map(|summary| CachedSymbol {
+                is_front_month_alias: summary.kind == ProviderInstrumentKind::FrontMonthAlias,
+                symbol: summary.symbol.clone(),
+                exchange: summary.exchange.clone(),
+                name: summary.name.clone(),
+                product_code: summary.product_code.clone(),
+                instrument_type: summary.instrument_type.clone(),
+                expiration_date: summary.expiration_date.clone(),
+            })
+            .collect();
+        cache.store_search(
+            &search.query,
+            search.exchange.as_deref(),
+            cached,
+            unix_now_secs(),
+        );
+    }
+}
+
+fn reject_adapter_command(
+    commands: &mut CatalogCommands,
+    generation: NonZeroUsize,
+) -> Option<(CatalogIssuer, bool)> {
+    Some(match commands.rejected(generation)? {
+        RejectedCommand::Search(search) => {
+            search.log_unanswered();
+            (search.issuer?, false)
+        }
+        RejectedCommand::Selection(issuer) => (issuer, true),
+    })
+}
+
+fn resolve_selection(
+    commands: &mut CatalogCommands,
+    provider_generation: u64,
+    selection_generation: NonZeroUsize,
+    instrument: InstrumentDescriptor,
+    entitlement_id: String,
+) -> Option<RithmicCatalogEvent> {
+    let issuer = commands.selection_installed(selection_generation)?;
+    let installed = protocol_instrument(
+        provider_generation,
+        issuer.generation,
+        instrument,
+        entitlement_id,
+    );
+    if let Some(cache) = commands.disk_cache.as_mut() {
+        cache.store_instrument(install_to_cached_instrument(&installed, unix_now_secs()));
+    }
+    Some(RithmicCatalogEvent::SelectionResolved {
+        consumer_id: issuer.consumer_id,
+        command_generation: issuer.generation,
+        instrument: installed,
+    })
+}
+
 fn publish_catalog_callback(
     publications: &CatalogPublisher<RithmicCatalogEvent>,
     provider_generation: u64,
@@ -1594,27 +1695,7 @@ fn publish_catalog_callback(
                 .collect::<Vec<_>>();
             instruments.sort_by(front_month_first);
             search.log_answered(instruments.len());
-            if let Some(cache) = commands.disk_cache.as_mut() {
-                let cached: Vec<CachedSymbol> = instruments
-                    .iter()
-                    .map(|summary| CachedSymbol {
-                        is_front_month_alias: summary.kind
-                            == ProviderInstrumentKind::FrontMonthAlias,
-                        symbol: summary.symbol.clone(),
-                        exchange: summary.exchange.clone(),
-                        name: summary.name.clone(),
-                        product_code: summary.product_code.clone(),
-                        instrument_type: summary.instrument_type.clone(),
-                        expiration_date: summary.expiration_date.clone(),
-                    })
-                    .collect();
-                cache.store_search(
-                    &search.query,
-                    search.exchange.as_deref(),
-                    cached,
-                    unix_now_secs(),
-                );
-            }
+            cache_search_results(commands, &search, &instruments);
             if let Some(issuer) = search.issuer {
                 publish_search_result(publications, provider_generation, issuer, instruments);
             }
@@ -1640,35 +1721,19 @@ fn publish_catalog_callback(
             instrument,
             entitlement_id,
             ..
-        } => {
-            let issuer = commands.selection_installed(selection_generation)?;
-            let installed = protocol_instrument(
-                provider_generation,
-                issuer.generation,
-                instrument,
-                entitlement_id,
-            );
-            if let Some(cache) = commands.disk_cache.as_mut() {
-                cache.store_instrument(install_to_cached_instrument(&installed, unix_now_secs()));
-            }
-            Some(RithmicCatalogEvent::SelectionResolved {
-                consumer_id: issuer.consumer_id,
-                command_generation: issuer.generation,
-                instrument: installed,
-            })
-        }
+        } => resolve_selection(
+            commands,
+            provider_generation,
+            selection_generation,
+            instrument,
+            entitlement_id,
+        ),
         AdapterCatalogEvent::CommandRejected {
             command_generation,
             reason,
             ..
         } => {
-            let (issuer, selection) = match commands.rejected(command_generation)? {
-                RejectedCommand::Search(search) => {
-                    search.log_unanswered();
-                    (search.issuer?, false)
-                }
-                RejectedCommand::Selection(issuer) => (issuer, true),
-            };
+            let (issuer, selection) = reject_adapter_command(commands, command_generation)?;
             reject_catalog_generation(
                 publications,
                 issuer,
@@ -1895,30 +1960,11 @@ fn bounded_search_results(requested: u32) -> Option<NonZeroUsize> {
         .and_then(NonZeroUsize::new)
 }
 
-pub(crate) fn run(
-    catalog_controls: &Receiver<RithmicCatalogControl>,
-    catalog_publications: &CatalogPublisher<RithmicCatalogEvent>,
-    realtime_controls: &Receiver<RithmicRealtimeControl>,
-    realtime_publications: &SyncSender<RithmicRealtimeEvent>,
-    coordinator_wake: &ProviderCoordinatorWake,
-    reconnect_delay: Duration,
-    login: &RithmicLoginRevision,
-    history_prewarm: &AtomicBool,
-) {
-    let channels = ProviderChannels {
-        catalog_controls,
-        catalog_publications,
-        realtime_controls,
-        realtime_publications,
-        coordinator_wake,
-        reconnect_delay,
-        login,
-        history_prewarm,
-    };
+pub(crate) fn run(channels: ProviderChannels<'_>) {
     let mut environment: Option<EnvironmentMonitors> = None;
     let mut last_generation = 0_u64;
     loop {
-        match realtime_controls.try_recv() {
+        match channels.realtime_controls.try_recv() {
             Ok(RithmicRealtimeControl::Subscribe(demand)) if !demand.is_empty() => {
                 let Some(env) = ensure_environment(&mut environment, channels) else {
                     channels.publish_realtime(RithmicRealtimeEvent::Disconnected(
@@ -2126,16 +2172,7 @@ fn handle_idle_catalog(
         }
     };
     let generation = next_generation(last_generation, last_generation);
-    let (environment_events, environment_state) = environment.parts();
-    match run_catalog_session(
-        runtime,
-        events,
-        channels,
-        environment_events,
-        environment_state,
-        generation,
-        control,
-    ) {
+    match run_catalog_session(runtime, events, channels, environment, generation, control) {
         CatalogSessionExit::Demand {
             handoff,
             generation,
@@ -2250,7 +2287,7 @@ fn handle_live_catalog(
 
 /// Session state entering live demand: either the catalog login handed over
 /// intact or a fresh login that still has to connect.
-struct LiveSessionStart {
+struct LiveSession {
     runtime: Runtime,
     events: RithmicProviderEvents,
     retries: RithmicRetryScheduler,
@@ -2259,14 +2296,14 @@ struct LiveSessionStart {
     streaming: Option<SessionGeneration>,
 }
 
-fn live_session_start(handoff: Option<Box<CatalogHandoff>>) -> Result<LiveSessionStart, String> {
+fn live_session_start(handoff: Option<Box<CatalogHandoff>>) -> Result<LiveSession, String> {
     if let Some(handoff) = handoff {
         let handoff = *handoff;
         let streaming = match handoff.runtime.state() {
             Ok(RithmicProviderRuntimeState::Streaming { generation }) => Some(generation),
             _ => None,
         };
-        Ok(LiveSessionStart {
+        Ok(LiveSession {
             runtime: handoff.runtime,
             events: handoff.events,
             retries: handoff.retries,
@@ -2275,7 +2312,7 @@ fn live_session_start(handoff: Option<Box<CatalogHandoff>>) -> Result<LiveSessio
         })
     } else {
         let (runtime, events) = open_catalog_runtime()?;
-        Ok(LiveSessionStart {
+        Ok(LiveSession {
             runtime,
             events,
             retries: RithmicRetryScheduler::default(),
@@ -2285,10 +2322,9 @@ fn live_session_start(handoff: Option<Box<CatalogHandoff>>) -> Result<LiveSessio
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_demand(
-    mut demand: RithmicRealtimeDemand,
-    mut generation: u64,
+    demand: RithmicRealtimeDemand,
+    generation: u64,
     handoff: Option<Box<CatalogHandoff>>,
     channels: ProviderChannels<'_>,
     environment: &Receiver<EnvironmentMessage>,
@@ -2300,7 +2336,7 @@ fn run_demand(
     let login = handoff
         .as_ref()
         .map_or_else(|| channels.login.current(), |handoff| handoff.login);
-    let Ok(start) = live_session_start(handoff) else {
+    let Ok(mut session) = live_session_start(handoff) else {
         channels.publish_realtime(RithmicRealtimeEvent::Disconnected(generation, None));
         return wait_for_replacement(
             channels,
@@ -2311,169 +2347,44 @@ fn run_demand(
             true,
         );
     };
-    let LiveSessionStart {
-        mut runtime,
-        events,
-        mut retries,
-        mut commands,
-        streaming,
-    } = start;
     channels.publish_realtime(RithmicRealtimeEvent::Connecting(generation));
-    let mut subscription_generation = streaming;
-    let mut subscription_dirty = true;
-    let mut last_subscription_change = Instant::now();
-    const PREWARM_IDLE_DELAY: Duration = Duration::from_secs(5);
-    if streaming.is_some() {
+    let mut current = LiveDemand {
+        demand,
+        generation,
+        dirty: true,
+        changed: Instant::now(),
+    };
+    if session.streaming.is_some() {
         // The handed-over login already discovered its instruments; the
         // catalog loop consumed that callback, so report readiness here.
         channels.publish_realtime(RithmicRealtimeEvent::Connected(generation));
     }
     if !handed_over
-        && apply_current_environment(&mut runtime, &events, &mut retries, *environment_state)
-            .is_err()
+        && apply_current_environment(
+            &mut session.runtime,
+            &session.events,
+            &mut session.retries,
+            *environment_state,
+        )
+        .is_err()
     {
         channels.publish_realtime(RithmicRealtimeEvent::Recovering(generation, None));
     }
-    let end = 'session: loop {
-        if channels.coordinator_wake.overflowed("rithmic", generation) {
-            stop_runtime(&mut runtime);
-            break LiveSessionEnd::Exit(SelectionExit::Replace {
-                demand,
-                generation,
-                transport_recovery: true,
-            });
-        }
-        match poll_environment(
-            environment,
-            environment_state,
-            &mut runtime,
-            &events,
-            &mut retries,
-            channels,
-            generation,
-        ) {
-            Ok(Some(updated)) => {
-                // The restarted connection is a new adapter session that can
-                // answer none of the commands sent on the previous one.
-                reject_pending_catalog(channels.catalog_publications, generation, &mut commands);
-                generation = updated;
-                subscription_generation = None;
-                subscription_dirty = true;
-            }
-            Ok(None) => {}
-            Err(()) => {
-                stop_runtime(&mut runtime);
-                break LiveSessionEnd::Exit(SelectionExit::Closed { generation });
-            }
-        }
-        if channels.login_changed(login) {
-            // Idle publishes a recoverable disconnect, so the coordinator
-            // reissues this demand on a session that reads the new login.
-            break LiveSessionEnd::Exit(stop_selection(&mut runtime, generation));
-        }
-        loop {
-            match channels.realtime_controls.try_recv() {
-                Ok(RithmicRealtimeControl::Subscribe(replacement)) => {
-                    demand = replacement;
-                    subscription_dirty = true;
-                    last_subscription_change = Instant::now();
-                    if demand.is_empty() {
-                        break 'session LiveSessionEnd::Exit(stop_selection(
-                            &mut runtime,
-                            generation,
-                        ));
-                    }
-                }
-                Ok(RithmicRealtimeControl::Stop) => {
-                    break 'session LiveSessionEnd::Exit(stop_selection(&mut runtime, generation));
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    stop_runtime(&mut runtime);
-                    break 'session LiveSessionEnd::Exit(SelectionExit::Closed { generation });
-                }
-            }
-        }
-        if let Some(exit) =
-            handle_live_catalog(&mut runtime, &events, channels, generation, &mut commands)
-        {
-            break LiveSessionEnd::Exit(exit);
-        }
-        if drain_live_events(
-            &mut runtime,
-            &events,
-            &mut retries,
-            channels,
-            generation,
-            &mut subscription_generation,
-        ) == LiveDrain::SessionEnded
-        {
-            break LiveSessionEnd::Failed {
-                transport_recovery: true,
-            };
-        }
-        if subscription_dirty
-            && subscription_generation
-                .is_some_and(|ready| active_generation(&runtime) == Some(ready))
-        {
-            match replace_live_subscriptions(&events, subscription_generation, &demand) {
-                Ok(()) => subscription_dirty = false,
-                Err(RithmicProviderCommandError::QueueFull) => {}
-                Err(
-                    RithmicProviderCommandError::SessionUnavailable
-                    | RithmicProviderCommandError::StaleGeneration,
-                ) => subscription_generation = None,
-                Err(RithmicProviderCommandError::InvalidRequest) => {
-                    channels.publish_realtime(RithmicRealtimeEvent::Disconnected(generation, None));
-                    stop_runtime(&mut runtime);
-                    break LiveSessionEnd::Failed {
-                        transport_recovery: false,
-                    };
-                }
-            }
-        }
-        if !subscription_dirty
-            && last_subscription_change.elapsed() >= PREWARM_IDLE_DELAY
-            && let Some(ready) = subscription_generation
-        {
-            prewarm_listing(
-                &AdapterSession {
-                    runtime: &runtime,
-                    events: &events,
-                },
-                ready,
-                &mut commands,
-            );
-        }
-        let restarted = match retries.retry_due(&mut runtime, Instant::now()) {
-            Ok(started) => started.is_some(),
-            Err(error) => {
-                diagnostic!("Aeris Rithmic reconnect start failed: {error}");
-                if retries.ticket().is_none() {
-                    channels.publish_realtime(RithmicRealtimeEvent::Failed(generation, error));
-                    stop_runtime(&mut runtime);
-                    break LiveSessionEnd::Failed {
-                        transport_recovery: false,
-                    };
-                }
-                false
-            }
-        };
-        if restarted {
-            generation = retire_pending_catalog_generation(
-                channels.catalog_publications,
-                generation,
-                &mut commands,
-            );
-            subscription_generation = None;
-            subscription_dirty = true;
-            channels.publish_realtime(RithmicRealtimeEvent::Connecting(generation));
-        }
-        std::thread::sleep(ADAPTER_CONTROL_WAIT);
-    };
+    let end = current.drive(
+        &mut session,
+        channels,
+        login,
+        environment,
+        environment_state,
+    );
+    let generation = current.generation;
     // Every exit has stopped the session, so no callback can still answer
     // its searches or selections.
-    reject_pending_catalog(channels.catalog_publications, generation, &mut commands);
+    reject_pending_catalog(
+        channels.catalog_publications,
+        generation,
+        &mut session.commands,
+    );
     match end {
         LiveSessionEnd::Exit(exit) => exit,
         LiveSessionEnd::Failed { transport_recovery } => wait_for_replacement(
@@ -2484,6 +2395,219 @@ fn run_demand(
             generation,
             transport_recovery,
         ),
+    }
+}
+
+struct LiveDemand {
+    demand: RithmicRealtimeDemand,
+    generation: u64,
+    dirty: bool,
+    changed: Instant,
+}
+
+impl LiveDemand {
+    fn drive(
+        &mut self,
+        session: &mut LiveSession,
+        channels: ProviderChannels<'_>,
+        login: u64,
+        environment: &Receiver<EnvironmentMessage>,
+        environment_state: &mut EnvironmentState,
+    ) -> LiveSessionEnd {
+        loop {
+            if channels
+                .coordinator_wake
+                .overflowed("rithmic", self.generation)
+            {
+                stop_runtime(&mut session.runtime);
+                return LiveSessionEnd::Exit(SelectionExit::Replace {
+                    demand: std::mem::take(&mut self.demand),
+                    generation: self.generation,
+                    transport_recovery: true,
+                });
+            }
+            match poll_environment(
+                environment,
+                environment_state,
+                session,
+                channels,
+                self.generation,
+            ) {
+                Ok(Some(updated)) => {
+                    // The restarted connection is a new adapter session that can
+                    // answer none of the commands sent on the previous one.
+                    reject_pending_catalog(
+                        channels.catalog_publications,
+                        self.generation,
+                        &mut session.commands,
+                    );
+                    self.generation = updated;
+                    session.streaming = None;
+                    self.dirty = true;
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    stop_runtime(&mut session.runtime);
+                    return LiveSessionEnd::Exit(SelectionExit::Closed {
+                        generation: self.generation,
+                    });
+                }
+            }
+            if channels.login_changed(login) {
+                // Idle publishes a recoverable disconnect, so the coordinator
+                // reissues this demand on a session that reads the new login.
+                return LiveSessionEnd::Exit(stop_selection(&mut session.runtime, self.generation));
+            }
+            if let Some(end) = self.process_controls(session, channels) {
+                return end;
+            }
+            if let Some(end) = self.update_subscriptions(session, channels) {
+                return end;
+            }
+            if let Some(end) = self.retry(session, channels) {
+                return end;
+            }
+            std::thread::sleep(ADAPTER_CONTROL_WAIT);
+        }
+    }
+
+    fn process_controls(
+        &mut self,
+        session: &mut LiveSession,
+        channels: ProviderChannels<'_>,
+    ) -> Option<LiveSessionEnd> {
+        loop {
+            match channels.realtime_controls.try_recv() {
+                Ok(RithmicRealtimeControl::Subscribe(replacement)) => {
+                    self.demand = replacement;
+                    self.dirty = true;
+                    self.changed = Instant::now();
+                    if self.demand.is_empty() {
+                        return Some(LiveSessionEnd::Exit(stop_selection(
+                            &mut session.runtime,
+                            self.generation,
+                        )));
+                    }
+                }
+                Ok(RithmicRealtimeControl::Stop) => {
+                    return Some(LiveSessionEnd::Exit(stop_selection(
+                        &mut session.runtime,
+                        self.generation,
+                    )));
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    stop_runtime(&mut session.runtime);
+                    return Some(LiveSessionEnd::Exit(SelectionExit::Closed {
+                        generation: self.generation,
+                    }));
+                }
+            }
+        }
+        if let Some(exit) = handle_live_catalog(
+            &mut session.runtime,
+            &session.events,
+            channels,
+            self.generation,
+            &mut session.commands,
+        ) {
+            return Some(LiveSessionEnd::Exit(exit));
+        }
+        if drain_live_events(
+            &mut session.runtime,
+            &session.events,
+            &mut session.retries,
+            channels,
+            self.generation,
+            &mut session.streaming,
+        ) == LiveDrain::SessionEnded
+        {
+            return Some(LiveSessionEnd::Failed {
+                transport_recovery: true,
+            });
+        }
+        None
+    }
+
+    fn update_subscriptions(
+        &mut self,
+        session: &mut LiveSession,
+        channels: ProviderChannels<'_>,
+    ) -> Option<LiveSessionEnd> {
+        const PREWARM_IDLE_DELAY: Duration = Duration::from_secs(5);
+        if self.dirty
+            && session
+                .streaming
+                .is_some_and(|ready| active_generation(&session.runtime) == Some(ready))
+        {
+            match replace_live_subscriptions(&session.events, session.streaming, &self.demand) {
+                Ok(()) => self.dirty = false,
+                Err(RithmicProviderCommandError::QueueFull) => {}
+                Err(
+                    RithmicProviderCommandError::SessionUnavailable
+                    | RithmicProviderCommandError::StaleGeneration,
+                ) => session.streaming = None,
+                Err(RithmicProviderCommandError::InvalidRequest) => {
+                    channels.publish_realtime(RithmicRealtimeEvent::Disconnected(
+                        self.generation,
+                        None,
+                    ));
+                    stop_runtime(&mut session.runtime);
+                    return Some(LiveSessionEnd::Failed {
+                        transport_recovery: false,
+                    });
+                }
+            }
+        }
+        if !self.dirty
+            && self.changed.elapsed() >= PREWARM_IDLE_DELAY
+            && let Some(ready) = session.streaming
+        {
+            prewarm_listing(
+                &AdapterSession {
+                    runtime: &session.runtime,
+                    events: &session.events,
+                },
+                ready,
+                &mut session.commands,
+            );
+        }
+        None
+    }
+
+    fn retry(
+        &mut self,
+        session: &mut LiveSession,
+        channels: ProviderChannels<'_>,
+    ) -> Option<LiveSessionEnd> {
+        let restarted = match session
+            .retries
+            .retry_due(&mut session.runtime, Instant::now())
+        {
+            Ok(started) => started.is_some(),
+            Err(error) => {
+                diagnostic!("Aeris Rithmic reconnect start failed: {error}");
+                if session.retries.ticket().is_none() {
+                    channels.publish_realtime(RithmicRealtimeEvent::Failed(self.generation, error));
+                    stop_runtime(&mut session.runtime);
+                    return Some(LiveSessionEnd::Failed {
+                        transport_recovery: false,
+                    });
+                }
+                false
+            }
+        };
+        if restarted {
+            self.generation = retire_pending_catalog_generation(
+                channels.catalog_publications,
+                self.generation,
+                &mut session.commands,
+            );
+            session.streaming = None;
+            self.dirty = true;
+            channels.publish_realtime(RithmicRealtimeEvent::Connecting(self.generation));
+        }
+        None
     }
 }
 
@@ -2501,6 +2625,65 @@ enum LiveDrain {
     Open,
     /// The session failed and was stopped; wait for replacement demand.
     SessionEnded,
+}
+
+fn queue_market_event(
+    pending: &mut PendingBooks,
+    channels: ProviderChannels<'_>,
+    generation: u64,
+    event: MarketEvent,
+) {
+    match event {
+        MarketEvent::Trade(mut trade) => {
+            pending.flush(channels, generation);
+            channels.login.record_l1_active();
+            trade.metadata.session_generation = generation;
+            channels.publish_realtime(RithmicRealtimeEvent::Trade(generation, trade));
+        }
+        MarketEvent::Quote(mut quote) => {
+            channels.login.record_l1_active();
+            quote.metadata.session_generation = generation;
+            pending.queue_quote(channels, generation, quote);
+        }
+        MarketEvent::DepthSnapshot(mut snapshot) => {
+            if snapshot.bids.is_empty() && snapshot.asks.is_empty() {
+                channels.login.record_l2_unavailable();
+            } else {
+                channels.login.record_l2_active();
+            }
+            snapshot.metadata.session_generation = generation;
+            pending.queue_depth(channels, generation, snapshot);
+        }
+        MarketEvent::OrderLevels(mut event) => {
+            let metadata = match &mut event {
+                OrderLevelEvent::Snapshot(snapshot) => {
+                    if !snapshot.orders.is_empty() {
+                        channels.login.record_l3_active();
+                    }
+                    &mut snapshot.metadata
+                }
+                OrderLevelEvent::Update(update) => {
+                    if !update.changes.is_empty() {
+                        channels.login.record_l3_active();
+                    }
+                    &mut update.metadata
+                }
+                OrderLevelEvent::Reset(reset) => {
+                    if matches!(
+                        reset.reason,
+                        OrderLevelInterruption::SubscriptionRefused
+                            | OrderLevelInterruption::SnapshotRefused
+                    ) {
+                        channels.login.record_l3_unavailable();
+                    }
+                    &mut reset.metadata
+                }
+            };
+            metadata.session_generation = generation;
+            pending.queue_order_levels(channels, generation, event);
+        }
+        MarketEvent::DepthDelta(_) => pending.flush(channels, generation),
+    }
 }
 
 fn drain_live_events(
@@ -2526,65 +2709,8 @@ fn drain_live_events(
                     channels.signal_history_prewarm();
                     channels.publish_realtime(RithmicRealtimeEvent::Connected(generation));
                 }
-                ProviderSessionEvent::Market {
-                    event: MarketEvent::Trade(mut trade),
-                    ..
-                } => {
-                    pending.flush(channels, generation);
-                    channels.login.record_l1_active();
-                    trade.metadata.session_generation = generation;
-                    channels.publish_realtime(RithmicRealtimeEvent::Trade(generation, trade));
-                }
-                ProviderSessionEvent::Market {
-                    event: MarketEvent::Quote(mut quote),
-                    ..
-                } => {
-                    channels.login.record_l1_active();
-                    quote.metadata.session_generation = generation;
-                    pending.queue_quote(channels, generation, quote);
-                }
-                ProviderSessionEvent::Market {
-                    event: MarketEvent::DepthSnapshot(mut snapshot),
-                    ..
-                } => {
-                    if snapshot.bids.is_empty() && snapshot.asks.is_empty() {
-                        channels.login.record_l2_unavailable();
-                    } else {
-                        channels.login.record_l2_active();
-                    }
-                    snapshot.metadata.session_generation = generation;
-                    pending.queue_depth(channels, generation, snapshot);
-                }
-                ProviderSessionEvent::Market {
-                    event: MarketEvent::OrderLevels(mut event),
-                    ..
-                } => {
-                    let metadata = match &mut event {
-                        OrderLevelEvent::Snapshot(snapshot) => {
-                            if !snapshot.orders.is_empty() {
-                                channels.login.record_l3_active();
-                            }
-                            &mut snapshot.metadata
-                        }
-                        OrderLevelEvent::Update(update) => {
-                            if !update.changes.is_empty() {
-                                channels.login.record_l3_active();
-                            }
-                            &mut update.metadata
-                        }
-                        OrderLevelEvent::Reset(reset) => {
-                            if matches!(
-                                reset.reason,
-                                OrderLevelInterruption::SubscriptionRefused
-                                    | OrderLevelInterruption::SnapshotRefused
-                            ) {
-                                channels.login.record_l3_unavailable();
-                            }
-                            &mut reset.metadata
-                        }
-                    };
-                    metadata.session_generation = generation;
-                    pending.queue_order_levels(channels, generation, event);
+                ProviderSessionEvent::Market { event, .. } => {
+                    queue_market_event(&mut pending, channels, generation, event);
                 }
                 ProviderSessionEvent::Heartbeat {
                     transport_rtt_nanos,
@@ -2596,7 +2722,6 @@ fn drain_live_events(
                 ProviderSessionEvent::DiscoveryStarted
                 | ProviderSessionEvent::SystemsDiscovered { .. }
                 | ProviderSessionEvent::AuthenticationChanged { .. }
-                | ProviderSessionEvent::Market { .. }
                 | ProviderSessionEvent::Invalidated { .. }
                 | ProviderSessionEvent::Stopped => {
                     pending.flush(channels, generation);
@@ -2754,9 +2879,7 @@ fn stop_selection(runtime: &mut Runtime, generation: u64) -> SelectionExit {
 fn poll_environment(
     environment: &Receiver<EnvironmentMessage>,
     state: &mut EnvironmentState,
-    runtime: &mut Runtime,
-    events: &RithmicProviderEvents,
-    retries: &mut RithmicRetryScheduler,
+    session: &mut LiveSession,
     channels: ProviderChannels<'_>,
     generation: u64,
 ) -> Result<Option<u64>, ()> {
@@ -2766,7 +2889,12 @@ fn poll_environment(
         Err(TryRecvError::Empty) => return Ok(None),
     };
     state.observe(event);
-    match apply_rithmic_environment_event(runtime, events, retries, event) {
+    match apply_rithmic_environment_event(
+        &mut session.runtime,
+        &session.events,
+        &mut session.retries,
+        event,
+    ) {
         Ok(Some(_)) => {
             let generation = next_generation(generation, generation);
             channels.publish_realtime(RithmicRealtimeEvent::Connecting(generation));
@@ -2978,9 +3106,25 @@ fn provider_instrument(
     Ok(RithmicProviderInstrument {
         descriptor,
         entitlement_id: selected.entitlement_id.clone(),
-        trades: demand.trades,
-        quotes: demand.quotes,
-        order_book: demand.order_book,
+        subscription: RithmicReadOnlySubscription::try_new(
+            [
+                demand
+                    .streams
+                    .contains(MarketStream::Trades)
+                    .then_some(RithmicDataFamily::Trades),
+                demand
+                    .streams
+                    .contains(MarketStream::Quotes)
+                    .then_some(RithmicDataFamily::Quotes),
+                demand
+                    .streams
+                    .contains(MarketStream::Depth)
+                    .then_some(RithmicDataFamily::OrderBook),
+            ]
+            .into_iter()
+            .flatten(),
+        )
+        .map_err(|_| RithmicProviderCommandError::InvalidRequest)?,
         order_levels: demand.order_levels,
     })
 }
@@ -3226,7 +3370,8 @@ mod tests {
         assert_eq!(super::replacement_delay(false, false, &mut backoff), None);
         assert_eq!(super::replacement_delay(true, true, &mut backoff), None);
         for _ in 0..20 {
-            let delay = super::replacement_delay(true, false, &mut backoff).unwrap();
+            let delay = super::replacement_delay(true, false, &mut backoff)
+                .expect("super::replacement_delay should be present");
             assert!(delay >= std::time::Duration::from_secs(1));
             assert!(delay <= std::time::Duration::from_secs(30));
         }
@@ -3314,8 +3459,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_drain_round_merges_contiguous_order_level_updates_independently_of_depth() {
+    fn with_test_channels(
+        test: impl FnOnce(super::ProviderChannels<'_>, std::sync::mpsc::Receiver<RithmicRealtimeEvent>),
+    ) {
         let (_catalog_sender, catalog_controls) = mpsc::sync_channel(1);
         let (catalog_events, _catalog_published) = mpsc::sync_channel(1);
         let catalog_publications = super::CatalogPublisher::new(
@@ -3338,64 +3484,71 @@ mod tests {
             login: &login,
             history_prewarm: &history_prewarm,
         };
-        let mut pending = super::PendingBooks::default();
+        test(channels, published);
+    }
 
-        pending.queue_order_levels(channels, 7, OrderLevelEvent::Update(order_level_update(0)));
-        pending.queue_depth(channels, 7, depth_snapshot("MNQ", 5));
-        pending.queue_order_levels(channels, 7, OrderLevelEvent::Update(order_level_update(1)));
-        pending.queue_depth(channels, 7, depth_snapshot("MNQ", 6));
-        assert!(
-            published.try_recv().is_err(),
-            "contiguous updates and a newer aggregate image stay pending"
-        );
+    #[test]
+    fn a_drain_round_merges_contiguous_order_level_updates_independently_of_depth() {
+        with_test_channels(|channels, published| {
+            let mut pending = super::PendingBooks::default();
 
-        pending.queue_order_levels(channels, 7, OrderLevelEvent::Update(order_level_update(3)));
-        let Ok(RithmicRealtimeEvent::OrderLevels(7, OrderLevelEvent::Update(merged))) =
-            published.try_recv()
-        else {
-            panic!("a discontinuous update flushes the merged one first");
-        };
-        assert_eq!(
-            (
-                merged.previous_revision,
-                merged.revision,
-                merged.changes.len(),
-                merged.provider_sequence
-            ),
-            (0, 2, 2, Some(11))
-        );
+            pending.queue_order_levels(channels, 7, OrderLevelEvent::Update(order_level_update(0)));
+            pending.queue_depth(channels, 7, depth_snapshot("MNQ", 5));
+            pending.queue_order_levels(channels, 7, OrderLevelEvent::Update(order_level_update(1)));
+            pending.queue_depth(channels, 7, depth_snapshot("MNQ", 6));
+            assert!(
+                published.try_recv().is_err(),
+                "contiguous updates and a newer aggregate image stay pending"
+            );
 
-        pending.queue_order_levels(
-            channels,
-            7,
-            OrderLevelEvent::Snapshot(OrderLevelSnapshot {
-                metadata: depth_snapshot("MNQ", 20).metadata,
-                image: 2,
-                revision: 0,
-                provider_sequence: Some(20),
-                orders: Vec::new(),
-            }),
-        );
-        assert!(matches!(
-            published.try_recv(),
-            Ok(RithmicRealtimeEvent::OrderLevels(7, OrderLevelEvent::Update(update)))
-                if (update.previous_revision, update.revision) == (3, 4)
-        ));
-        assert!(
-            matches!(
+            pending.queue_order_levels(channels, 7, OrderLevelEvent::Update(order_level_update(3)));
+            let Ok(RithmicRealtimeEvent::OrderLevels(7, OrderLevelEvent::Update(merged))) =
+                published.try_recv()
+            else {
+                panic!("a discontinuous update flushes the merged one first");
+            };
+            assert_eq!(
+                (
+                    merged.previous_revision,
+                    merged.revision,
+                    merged.changes.len(),
+                    merged.provider_sequence
+                ),
+                (0, 2, 2, Some(11))
+            );
+
+            pending.queue_order_levels(
+                channels,
+                7,
+                OrderLevelEvent::Snapshot(OrderLevelSnapshot {
+                    metadata: depth_snapshot("MNQ", 20).metadata,
+                    image: 2,
+                    revision: 0,
+                    provider_sequence: Some(20),
+                    orders: Vec::new(),
+                }),
+            );
+            assert!(matches!(
                 published.try_recv(),
-                Ok(RithmicRealtimeEvent::OrderLevels(7, OrderLevelEvent::Snapshot(snapshot)))
-                    if snapshot.image == 2
-            ),
-            "a covering image is never held behind an older update"
-        );
+                Ok(RithmicRealtimeEvent::OrderLevels(7, OrderLevelEvent::Update(update)))
+                    if (update.previous_revision, update.revision) == (3, 4)
+            ));
+            assert!(
+                matches!(
+                    published.try_recv(),
+                    Ok(RithmicRealtimeEvent::OrderLevels(7, OrderLevelEvent::Snapshot(snapshot)))
+                        if snapshot.image == 2
+                ),
+                "a covering image is never held behind an older update"
+            );
 
-        pending.flush(channels, 7);
-        assert!(matches!(
-            published.try_recv(),
-            Ok(RithmicRealtimeEvent::Depth(7, snapshot)) if snapshot.metadata.source_sequence == 6
-        ));
-        assert!(published.try_recv().is_err());
+            pending.flush(channels, 7);
+            assert!(matches!(
+                published.try_recv(),
+                Ok(RithmicRealtimeEvent::Depth(7, snapshot)) if snapshot.metadata.source_sequence == 6
+            ));
+            assert!(published.try_recv().is_err());
+        });
     }
     type Publications = (
         super::CatalogPublisher<RithmicCatalogEvent>,
@@ -3681,12 +3834,16 @@ mod tests {
         AdapterCatalogEvent::selection_installed(
             NonZeroU64::MIN,
             wire,
-            format!("{symbol}-CME"),
-            symbol.to_string(),
-            symbol.to_string(),
-            "CME".to_string(),
-            2,
-            0,
+            super::InstrumentDescriptor {
+                instrument_id: format!("{symbol}-CME"),
+                provider_symbol: symbol.to_string(),
+                display_symbol: symbol.to_string(),
+                venue_id: "CME".to_string(),
+                price_scale: 2,
+                quantity_scale: 0,
+                price_increment: None,
+                contract: None,
+            },
             format!("rithmic-test:CME:{symbol}"),
         )
         .expect("valid selection callback")
@@ -4062,6 +4219,24 @@ mod tests {
         }
     }
 
+    fn nasdaq_products() -> CollectedProducts {
+        CollectedProducts {
+            products: vec![
+                ProductCodeResult {
+                    product_code: "MNQ".to_string(),
+                    exchange: "CME".to_string(),
+                    name: Some("Micro E-mini Nasdaq-100".to_string()),
+                },
+                ProductCodeResult {
+                    product_code: "NQ".to_string(),
+                    exchange: "CME".to_string(),
+                    name: None,
+                },
+            ],
+            duplicate_count: 0,
+        }
+    }
+
     #[test]
     fn product_listing_publishes_unselectable_products_without_evicting_searches() {
         let (publications, published) = publications(1);
@@ -4079,21 +4254,7 @@ mod tests {
             2..=u64::try_from(MAXIMUM_RITHMIC_RETAINED_SEARCHES + 1).expect("retention bound fits")
         {
             let listed = issue_search(&mut commands, &search_control(41, generation, ""));
-            let products = CollectedProducts {
-                products: vec![
-                    ProductCodeResult {
-                        product_code: "MNQ".to_string(),
-                        exchange: "CME".to_string(),
-                        name: Some("Micro E-mini Nasdaq-100".to_string()),
-                    },
-                    ProductCodeResult {
-                        product_code: "NQ".to_string(),
-                        exchange: "CME".to_string(),
-                        name: None,
-                    },
-                ],
-                duplicate_count: 0,
-            };
+            let products = nasdaq_products();
             let callback = AdapterCatalogEvent::products_listed(NonZeroU64::MIN, listed, products);
             assert!(publish_catalog_callback(&publications, 7, callback, &mut commands).is_none());
             let result = search_result(published.recv().expect("listing is published"));
@@ -4406,13 +4567,9 @@ mod tests {
 
         let mut nymex = search_control(42, 1, "  ");
         nymex.exchange = Some("NYMEX".into());
-        submit(&session, &publications, &mut commands, nymex);
-        submit(
-            &session,
-            &publications,
-            &mut commands,
-            search_control(43, 1, ""),
-        );
+        for control in [nymex, search_control(43, 1, "")] {
+            submit(&session, &publications, &mut commands, control);
+        }
         assert!(session.take().is_empty(), "cached listings send no command");
         assert_eq!(
             answer(published.try_recv().expect("filtered answer")),
@@ -4423,24 +4580,14 @@ mod tests {
             ["MNQ@CME", "NQ@CME", "CL@NYMEX"]
         );
 
-        submit(
-            &session,
-            &publications,
-            &mut commands,
-            search_control(44, 1, "ES"),
-        );
-        submit(
-            &session,
-            &publications,
-            &mut commands,
-            search_control(45, 1, "NQ"),
-        );
-        submit(
-            &session,
-            &publications,
-            &mut commands,
-            search_control(45, 2, ""),
-        );
+        for (consumer, generation, query) in [(44, 1, "ES"), (45, 1, "NQ"), (45, 2, "")] {
+            submit(
+                &session,
+                &publications,
+                &mut commands,
+                search_control(consumer, generation, query),
+            );
+        }
         assert_eq!(commands_of(&session.take()), [&symbols("ES")]);
         assert_eq!(
             search_rejection(published.try_recv().expect("waiting search is replaced")),
@@ -4652,7 +4799,7 @@ mod tests {
         );
         // Calling prewarm again on the same generation sends no second request.
         super::prewarm_listing(&session, session_generation(1), &mut commands);
-        assert!(session.take().is_empty());
+        assert_eq!(session.take().len(), 0);
 
         // An empty-query consumer search arriving mid-prewarm waits and is answered
         // directly from the cached prewarm listing without a second wire request.
@@ -4662,7 +4809,7 @@ mod tests {
             &mut commands,
             search_control(41, 1, ""),
         );
-        assert!(session.take().is_empty());
+        assert_eq!(session.take().len(), 0);
 
         complete_listing(
             &publications,

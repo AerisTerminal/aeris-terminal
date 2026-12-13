@@ -171,6 +171,13 @@ impl CachedIdToken {
     }
 }
 
+struct LoginMaterial<'a> {
+    account_id: &'a AccountId,
+    profile: &'a AccountProfile,
+    refresh_token: &'a str,
+    id_token: Option<CachedIdToken>,
+}
+
 struct ServiceState {
     view: AccountView,
     pending: Option<PendingLogin>,
@@ -178,6 +185,18 @@ struct ServiceState {
     restore_allowed: bool,
     photo: PhotoSlot,
     id_token: Option<CachedIdToken>,
+}
+
+impl ServiceState {
+    fn check_login_request(&self, request_generation: u64) -> Result<(), &'static str> {
+        if request_generation <= self.last_generation {
+            return Err("retired sign-in request; start a new sign-in");
+        }
+        if self.pending.is_some() {
+            return Err("sign-in is already in progress");
+        }
+        Ok(())
+    }
 }
 
 /// The profile photo for one fetchable address of the signed-in profile.
@@ -1092,23 +1111,11 @@ impl AccountService {
     /// pending, the generation is retired, discovery fails, or no callback
     /// port can be bound.
     pub fn begin_login(&self, request_generation: u64) -> Result<LoginAuthorization, String> {
-        {
-            let state = lock_state(&self.state)?;
-            if request_generation <= state.last_generation {
-                return Err("retired sign-in request; start a new sign-in".to_string());
-            }
-            if state.pending.is_some() {
-                return Err("sign-in is already in progress".to_string());
-            }
-        }
+        lock_state(&self.state)?.check_login_request(request_generation)?;
         let endpoints = self.oidc_endpoints()?;
         let mut state = lock_state(&self.state)?;
-        if request_generation <= state.last_generation {
-            return Err("retired sign-in request; start a new sign-in".to_string());
-        }
-        if state.pending.is_some() {
-            return Err("sign-in is already in progress".to_string());
-        }
+        // Discovery can block while another request takes ownership.
+        state.check_login_request(request_generation)?;
         let verifier = PkceVerifier::generate()?;
         let oauth_state = generate_oauth_random()?;
         let nonce = generate_oauth_random()?;
@@ -1488,11 +1495,13 @@ impl AccountService {
         let tokens = exchange_code(
             &endpoints,
             &agent,
-            &self.config.client_id,
-            &redirect_uri,
-            code,
-            &verifier,
-            &nonce,
+            &oidc::CodeExchange {
+                client_id: &self.config.client_id,
+                redirect_uri: &redirect_uri,
+                code,
+                code_verifier: &verifier,
+                expected_nonce: &nonce,
+            },
         )?;
         let account_id = AccountId::try_new(tokens.subject.as_str())
             .map_err(|_| "sign-in verification failed; retry sign-in".to_string())?;
@@ -1506,21 +1515,18 @@ impl AccountService {
             );
             return Ok(false);
         };
-        Ok(self.complete_with_tokens_and_id_token(
+        Ok(self.commit_login(
             generation,
-            &account_id,
-            &tokens.profile,
-            refresh.expose(),
-            CachedIdToken::from_verified(&tokens),
+            LoginMaterial {
+                account_id: &account_id,
+                profile: &tokens.profile,
+                refresh_token: refresh.expose(),
+                id_token: CachedIdToken::from_verified(&tokens),
+            },
             &vault,
         ))
     }
 
-    /// Publishes the Active session only after the refresh and profile
-    /// material are stored: exchange, verification, and vault all precede any
-    /// success the desktop can render. A retired generation assigns nothing,
-    /// so a late callback can never restore another user's profile. Returns
-    /// whether the Active session published.
     #[cfg(test)]
     fn complete_with_tokens<V>(
         &self,
@@ -1534,25 +1540,24 @@ impl AccountService {
         V: CredentialVault,
         V::Error: std::fmt::Display,
     {
-        self.complete_with_tokens_and_id_token(
+        self.commit_login(
             generation,
-            account_id,
-            profile,
-            refresh_token,
-            None,
+            LoginMaterial {
+                account_id,
+                profile,
+                refresh_token,
+                id_token: None,
+            },
             vault,
         )
     }
 
-    fn complete_with_tokens_and_id_token<V>(
-        &self,
-        generation: u64,
-        account_id: &AccountId,
-        profile: &AccountProfile,
-        refresh_token: &str,
-        id_token: Option<CachedIdToken>,
-        vault: &V,
-    ) -> bool
+    /// Publishes the Active session only after the refresh and profile
+    /// material are stored: exchange, verification, and vault all precede any
+    /// success the desktop can render. A retired generation assigns nothing,
+    /// so a late callback can never restore another user's profile. Returns
+    /// whether the Active session published.
+    fn commit_login<V>(&self, generation: u64, material: LoginMaterial<'_>, vault: &V) -> bool
     where
         V: CredentialVault,
         V::Error: std::fmt::Display,
@@ -1561,6 +1566,12 @@ impl AccountService {
         if !self.login_generation_is_pending(generation) {
             return false;
         }
+        let LoginMaterial {
+            account_id,
+            profile,
+            refresh_token,
+            id_token,
+        } = material;
         let secret = Zeroizing::new(refresh_token.as_bytes().to_vec());
         let stored = !secret.is_empty()
             && vault.store(REFRESH_VAULT_KEY, secret.as_slice()).is_ok()

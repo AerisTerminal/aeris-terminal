@@ -231,7 +231,7 @@ pub struct StudyDefinition {
 /// Explicit finite limits for one study runtime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StudyRuntimeConfig {
-    pub maximum_studies: NonZeroUsize,
+    pub study_capacity: NonZeroUsize,
     pub maximum_dependencies_per_study: NonZeroUsize,
     pub maximum_outputs_per_study: NonZeroUsize,
     pub maximum_points_per_output: NonZeroUsize,
@@ -297,9 +297,14 @@ impl StudyOutputTimeline {
     }
 }
 
+/// A finite scalar or a deliberate gap at an existing study output row.
+pub type StudyOutputSample = Option<f64>;
+
+type MaterializedSamples = Arc<OnceLock<Arc<[StudyOutputSample]>>>;
+
 enum StudyOutputValueNode {
     Branch(Box<[Option<Arc<StudyOutputValueNode>>; STUDY_OUTPUT_VALUE_BRANCH_FACTOR]>),
-    Leaf(Box<[Option<f64>; STUDY_OUTPUT_VALUE_LEAF_LEN]>),
+    Leaf(Box<[StudyOutputSample; STUDY_OUTPUT_VALUE_LEAF_LEN]>),
 }
 
 #[derive(Clone)]
@@ -318,7 +323,7 @@ impl StudyOutputValues {
         }
     }
 
-    fn from_dense(values: &[Option<f64>]) -> Self {
+    fn from_dense(values: &[StudyOutputSample]) -> Self {
         let len = values.len();
         let mut output = Self::empty(len);
         for (chunk_index, chunk) in values.chunks(STUDY_OUTPUT_VALUE_LEAF_LEN).enumerate() {
@@ -332,7 +337,7 @@ impl StudyOutputValues {
         output
     }
 
-    fn value_at(&self, index: usize) -> Option<f64> {
+    fn value_at(&self, index: usize) -> StudyOutputSample {
         debug_assert!(index < self.len);
         let chunk_index = index / STUDY_OUTPUT_VALUE_LEAF_LEN;
         let offset = index % STUDY_OUTPUT_VALUE_LEAF_LEN;
@@ -481,7 +486,7 @@ pub struct StudyOutputSeries {
     pub(super) timeline: StudyOutputTimeline,
     pub(super) values: StudyOutputValues,
     pub(super) point_colors: Arc<BTreeMap<usize, StudyColor>>,
-    pub(super) materialized_values: Arc<OnceLock<Arc<[Option<f64>]>>>,
+    pub(super) materialized_values: MaterializedSamples,
     pub(super) generation: u64,
 }
 
@@ -528,9 +533,10 @@ impl StudyOutputSeries {
         self.timeline.timestamp(index)
     }
 
-    /// Returns one finite scalar value or a deliberate gap.
+    /// Returns `None` outside the series, `Some(None)` for a gap, or
+    /// `Some(Some(value))` for a finite scalar.
     #[must_use]
-    pub fn value(&self, index: usize) -> Option<Option<f64>> {
+    pub fn value(&self, index: usize) -> Option<StudyOutputSample> {
         (index < self.len()).then(|| self.values.value_at(index))
     }
 
@@ -542,7 +548,7 @@ impl StudyOutputSeries {
 
     /// Returns all output values.
     #[must_use]
-    pub fn values(&self) -> &[Option<f64>] {
+    pub fn values(&self) -> &[StudyOutputSample] {
         self.materialized_values
             .get_or_init(|| self.values.to_vec().into())
             .as_ref()

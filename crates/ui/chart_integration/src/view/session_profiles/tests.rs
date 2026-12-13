@@ -282,9 +282,7 @@ fn composite_volume_profiles_end_with_the_newest_session() {
     );
 }
 
-#[test]
-fn the_tpo_chart_type_follows_the_calendar_and_its_settings() {
-    let mut chart = chart_with_bars(MARCH_6_2024 + 22 * HOUR, HALF_HOUR, 286);
+fn configure_quarter_hour_tpo_on_candles(chart: &mut AerisChartView) {
     // Settings chosen on another chart type are kept until the TPO shows.
     let blocks = TpoSettings {
         cells: TpoCells::Blocks,
@@ -310,7 +308,12 @@ fn the_tpo_chart_type_follows_the_calendar_and_its_settings() {
         chart.drawn_tpo_profiles().is_none(),
         "candles have no TPO series"
     );
+}
 
+#[test]
+fn the_tpo_chart_type_follows_the_calendar_and_its_settings() {
+    let mut chart = chart_with_bars(MARCH_6_2024 + 22 * HOUR, HALF_HOUR, 286);
+    configure_quarter_hour_tpo_on_candles(&mut chart);
     chart.set_chart_type(ChartType::Tpo);
     assert!(
         !chart.tpo_drawn(),

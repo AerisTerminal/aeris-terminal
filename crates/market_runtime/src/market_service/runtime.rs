@@ -26,6 +26,49 @@ struct RuntimeChannels {
     recording: Arc<super::recording::MarketRecording>,
 }
 
+struct RuntimeWorkers {
+    commands: SyncSender<Command>,
+    shutdown: Arc<AtomicBool>,
+    active_provider_workers: Arc<Mutex<BTreeSet<String>>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl RuntimeChannels {
+    fn new() -> Self {
+        Self {
+            releases: Arc::default(),
+            latest: Arc::default(),
+            open_interest_cache: Arc::default(),
+            trading_feed: Arc::default(),
+            outbox: Arc::default(),
+            recording: Arc::new(super::recording::MarketRecording::new(Arc::new(
+                super::clock::SystemClock,
+            ))),
+        }
+    }
+
+    fn start_context(&self) -> super::ProviderStartContext {
+        super::ProviderStartContext {
+            recording_replays: Arc::new(super::recording::RecordingReplays::new(
+                Arc::clone(&self.recording),
+                Arc::new(super::clock::SystemClock),
+            )),
+        }
+    }
+}
+
+fn validated_open_interest(
+    sample: aeris_provider_spi::OpenInterestSample,
+) -> Option<aeris_provider_spi::OpenInterestSample> {
+    let valid = |value: &f64| value.is_finite() && *value >= 0.0;
+    valid(&sample.contracts).then_some(aeris_provider_spi::OpenInterestSample {
+        high_contracts: sample.high_contracts.filter(valid),
+        low_contracts: sample.low_contracts.filter(valid),
+        notional_usd: sample.notional_usd.filter(valid),
+        ..sample
+    })
+}
+
 struct MarketQuoteInterestSink(MarketService);
 
 impl QuoteInterestSink for MarketQuoteInterestSink {
@@ -117,8 +160,10 @@ impl ProviderRuntimeRegistry {
             spec.descriptor.capabilities.history.worker,
             spec.history
                 .ok_or_else(|| "Provider history source is unavailable".to_string())?,
-            history_rx,
-            completions.clone(),
+            super::history::HistoryChannels {
+                requests: history_rx,
+                completions: completions.clone(),
+            },
             Arc::clone(&cancellation),
             lifecycle.history_backfill_preempt(),
             Arc::clone(active_workers),
@@ -395,7 +440,6 @@ impl MarketService {
     /// Returns the runtime-owned dated session projection for one installed instrument.
     #[must_use]
     pub fn market_session_status(
-        &self,
         instrument: &aeris_contracts::InstallProviderInstrument,
         now_unix_nanos: i64,
     ) -> crate::MarketSessionStatus {
@@ -544,18 +588,7 @@ impl MarketService {
         if stop.load(Ordering::Acquire) || self.runtime.shutdown.load(Ordering::Acquire) {
             return Err("open interest request cancelled".to_string());
         }
-        let valid = raw
-            .into_iter()
-            .filter(|sample| sample.contracts.is_finite() && sample.contracts >= 0.0)
-            .map(|sample| {
-                let valid = |value: &f64| value.is_finite() && *value >= 0.0;
-                aeris_provider_spi::OpenInterestSample {
-                    high_contracts: sample.high_contracts.filter(valid),
-                    low_contracts: sample.low_contracts.filter(valid),
-                    notional_usd: sample.notional_usd.filter(valid),
-                    ..sample
-                }
-            });
+        let valid = raw.into_iter().filter_map(validated_open_interest);
         let samples = self
             .fold_onto_chart_bars(instrument, series_key.period, |bars| {
                 bars.fold_open_interest(valid)
@@ -738,13 +771,83 @@ impl MarketService {
         .map_err(String::from)
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn configured_engine(
+        providers: &[ProviderRuntimeSpec],
+    ) -> Result<MarketEngine, MarketServiceError> {
+        let descriptors = providers
+            .iter()
+            .map(|provider| provider.descriptor)
+            .collect::<Vec<_>>();
+        super::configured_engine_from_descriptors(&descriptors).map_err(MarketServiceError::Detail)
+    }
+
     fn start_from_builder(builder: MarketServiceBuilder) -> Result<Self, MarketServiceError> {
         let MarketServiceBuilder {
             providers,
             auth_adapters,
             broker_venues,
         } = builder;
+        let metadata = Self::provider_metadata(&providers);
+        let liquidation_breakdowns = providers
+            .iter()
+            .filter_map(|provider| {
+                provider
+                    .liquidation_breakdown
+                    .as_ref()
+                    .map(|snapshot| (provider.descriptor.id, Arc::clone(snapshot)))
+            })
+            .collect();
+        let engine = Self::configured_engine(&providers)?;
+        let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
+        let channels = RuntimeChannels::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_provider_workers = Arc::new(Mutex::new(BTreeSet::new()));
+        let start_context = channels.start_context();
+        let provider_registry = ProviderRuntimeRegistry::start(
+            providers,
+            &command_tx,
+            &engine,
+            &active_provider_workers,
+            &start_context,
+        )
+        .map_err(MarketServiceError::Detail)?;
+        let workers = vec![
+            spawn_coordinator(
+                engine,
+                OwnedCoordinatorChannels {
+                    commands: command_rx,
+                    providers: provider_registry,
+                    liquidation_breakdowns,
+                    open_interest_cache: Arc::clone(&channels.open_interest_cache),
+                    quote_releases: Arc::clone(&channels.releases),
+                    quotes: Arc::clone(&channels.latest),
+                    trading_feed: Arc::clone(&channels.trading_feed),
+                    outbox: Arc::clone(&channels.outbox),
+                    recording: Arc::clone(&channels.recording),
+                },
+                Arc::clone(&shutdown),
+                Arc::new(super::clock::SystemClock),
+            )
+            .map_err(MarketServiceError::WorkerSpawnFailed)?,
+        ];
+        let (provider_auth, broker_venue_runners) =
+            Self::build_registries(auth_adapters, broker_venues)?;
+        Ok(Self::build_market_service(
+            RuntimeWorkers {
+                commands: command_tx,
+                shutdown,
+                active_provider_workers,
+                workers,
+            },
+            start_context,
+            provider_auth,
+            broker_venue_runners,
+            metadata,
+            channels,
+        ))
+    }
+
+    fn provider_metadata(providers: &[ProviderRuntimeSpec]) -> MarketServiceProviders {
         let provider_presentations = providers
             .iter()
             .map(|provider| *provider.descriptor.presentation)
@@ -776,90 +879,12 @@ impl MarketService {
                     .map(|source| (provider.descriptor.id, Arc::clone(source)))
             })
             .collect();
-        let liquidation_breakdowns = providers
-            .iter()
-            .filter_map(|provider| {
-                provider
-                    .liquidation_breakdown
-                    .as_ref()
-                    .map(|snapshot| (provider.descriptor.id, Arc::clone(snapshot)))
-            })
-            .collect();
-        let descriptors = providers
-            .iter()
-            .map(|provider| provider.descriptor)
-            .collect::<Vec<_>>();
-        let engine = super::configured_engine_from_descriptors(&descriptors)
-            .map_err(MarketServiceError::Detail)?;
-        let (command_tx, command_rx) = mpsc::sync_channel(COMMAND_CAPACITY);
-        let quote_releases = Arc::new(Mutex::new(Vec::new()));
-        let quotes = Arc::new(Mutex::new(super::quotes::QuoteBook::default()));
-        let open_interest_cache = Arc::new(Mutex::new(super::OpenInterestCache::default()));
-        let trading_feed = Arc::new(super::trading_feed::TradingFeedOutbox::default());
-        let outbox = Arc::new(super::outbox::ConsumerOutbox::default());
-        let recording = Arc::new(super::recording::MarketRecording::new(Arc::new(
-            super::clock::SystemClock,
-        )));
-        let recording_replays = Arc::new(super::recording::RecordingReplays::new(
-            Arc::clone(&recording),
-            Arc::new(super::clock::SystemClock),
-        ));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let active_provider_workers = Arc::new(Mutex::new(BTreeSet::new()));
-        let start_context = super::ProviderStartContext { recording_replays };
-        let provider_registry = ProviderRuntimeRegistry::start(
-            providers,
-            &command_tx,
-            &engine,
-            &active_provider_workers,
-            &start_context,
-        )
-        .map_err(MarketServiceError::Detail)?;
-        let workers = vec![
-            spawn_coordinator(
-                engine,
-                OwnedCoordinatorChannels {
-                    commands: command_rx,
-                    providers: provider_registry,
-                    liquidation_breakdowns,
-                    open_interest_cache: Arc::clone(&open_interest_cache),
-                    quote_releases: Arc::clone(&quote_releases),
-                    quotes: Arc::clone(&quotes),
-                    trading_feed: Arc::clone(&trading_feed),
-                    outbox: Arc::clone(&outbox),
-                    recording: Arc::clone(&recording),
-                },
-                Arc::clone(&shutdown),
-                Arc::new(super::clock::SystemClock),
-            )
-            .map_err(MarketServiceError::WorkerSpawnFailed)?,
-        ];
-        let (provider_auth, broker_venue_runners) =
-            Self::build_registries(auth_adapters, broker_venues)?;
-        let market = Self::build_market_service(
-            command_tx,
-            shutdown,
-            active_provider_workers,
-            workers,
-            start_context,
-            provider_auth,
-            broker_venue_runners,
-            MarketServiceProviders {
-                presentations: provider_presentations,
-                calendar_bar_stamps,
-                open_interest_sources,
-                liquidation_sources,
-            },
-            RuntimeChannels {
-                releases: quote_releases,
-                latest: quotes,
-                open_interest_cache,
-                trading_feed,
-                outbox,
-                recording,
-            },
-        );
-        Ok(market)
+        MarketServiceProviders {
+            presentations: provider_presentations,
+            calendar_bar_stamps,
+            open_interest_sources,
+            liquidation_sources,
+        }
     }
 
     fn build_registries(
@@ -886,18 +911,20 @@ impl MarketService {
         Ok((provider_auth, broker_venue_runners))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn build_market_service(
-        commands: SyncSender<Command>,
-        shutdown: Arc<AtomicBool>,
-        active_provider_workers: Arc<Mutex<BTreeSet<String>>>,
-        workers: Vec<thread::JoinHandle<()>>,
+        runtime_workers: RuntimeWorkers,
         context: super::ProviderStartContext,
         provider_auth: super::provider_auth::ProviderAuthRegistry,
         broker_venue_runners: super::broker_venue::BrokerVenueRunnerRegistry,
         providers: MarketServiceProviders,
         channels: RuntimeChannels,
     ) -> Self {
+        let RuntimeWorkers {
+            commands,
+            shutdown,
+            active_provider_workers,
+            workers,
+        } = runtime_workers;
         let RuntimeChannels {
             releases: quote_releases,
             latest: quotes,
@@ -1714,7 +1741,10 @@ mod tests {
             rithmic_rx.try_recv(),
             Ok(RithmicCatalogControl::Search(()))
         ));
+        verify_public_catalog_commands();
+    }
 
+    fn verify_public_catalog_commands() {
         let (hyperliquid_tx, hyperliquid_rx) = mpsc::sync_channel(1);
         let (_, hyperliquid_events) =
             mpsc::sync_channel::<crate::hyperliquid_realtime::HyperliquidCatalogEvent>(1);
@@ -1865,48 +1895,47 @@ mod tests {
         }
     }
 
-    #[test]
-    fn queued_request_deadline_cancels_execution_without_waiting_for_coordinator() {
-        let (commands, receiver) = mpsc::sync_channel(1);
-        let service = MarketService::build_market_service(
-            commands,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Mutex::new(BTreeSet::new())),
-            Vec::new(),
-            super::super::ProviderStartContext {
-                recording_replays: Arc::new(super::super::recording::RecordingReplays::new(
-                    Arc::new(super::super::recording::MarketRecording::new(Arc::new(
-                        super::super::clock::SystemClock,
-                    ))),
-                    Arc::new(super::super::clock::SystemClock),
-                )),
+    fn service_without_workers(
+        commands: SyncSender<Command>,
+        presentations: Vec<ProviderPresentationDescriptor>,
+    ) -> MarketService {
+        let channels = RuntimeChannels::new();
+        MarketService::build_market_service(
+            RuntimeWorkers {
+                commands,
+                shutdown: Arc::default(),
+                active_provider_workers: Arc::default(),
+                workers: Vec::new(),
             },
+            channels.start_context(),
             super::super::provider_auth::ProviderAuthRegistry::default(),
             super::super::broker_venue::BrokerVenueRunnerRegistry::default(),
             MarketServiceProviders {
-                presentations: vec![*super::super::RITHMIC_DESCRIPTOR.presentation],
+                presentations,
                 calendar_bar_stamps: BTreeMap::new(),
                 open_interest_sources: BTreeMap::new(),
                 liquidation_sources: BTreeMap::new(),
             },
-            RuntimeChannels {
-                releases: Arc::new(Mutex::new(Vec::new())),
-                latest: Arc::new(Mutex::new(super::super::quotes::QuoteBook::default())),
-                open_interest_cache: Arc::new(Mutex::new(
-                    super::super::OpenInterestCache::default(),
-                )),
-                trading_feed: Arc::new(super::super::trading_feed::TradingFeedOutbox::default()),
-                outbox: Arc::new(super::super::outbox::ConsumerOutbox::default()),
-                recording: Arc::new(super::super::recording::MarketRecording::new(Arc::new(
-                    super::super::clock::SystemClock,
-                ))),
-            },
+            channels,
+        )
+    }
+
+    #[test]
+    fn queued_request_deadline_cancels_execution_without_waiting_for_coordinator() {
+        let (commands, receiver) = mpsc::sync_channel(1);
+        let service = service_without_workers(
+            commands,
+            vec![*super::super::RITHMIC_DESCRIPTOR.presentation],
         );
         assert_eq!(service.provider_presentations()[0].id, "rithmic");
         let result =
             service.request_with_timeout(|reply| Ok(Command::Status(reply)), Duration::ZERO);
-        assert!(result.unwrap_err().contains("cancelled before execution"));
-        let Command::Request(_, state) = receiver.try_recv().unwrap() else {
+        assert!(
+            result
+                .expect_err("result should fail")
+                .contains("cancelled before execution")
+        );
+        let Command::Request(_, state) = receiver.try_recv().expect("queued message") else {
             panic!("request envelope");
         };
         assert!(!state.start());
@@ -1918,62 +1947,35 @@ mod tests {
     #[test]
     fn quote_subscription_drop_queues_bounded_nonblocking_release() {
         let (commands, receiver) = mpsc::sync_channel(2);
-        let releases = Arc::new(Mutex::new(Vec::new()));
-        let service = MarketService::build_market_service(
-            commands,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(Mutex::new(BTreeSet::new())),
-            Vec::new(),
-            super::super::ProviderStartContext {
-                recording_replays: Arc::new(super::super::recording::RecordingReplays::new(
-                    Arc::new(super::super::recording::MarketRecording::new(Arc::new(
-                        super::super::clock::SystemClock,
-                    ))),
-                    Arc::new(super::super::clock::SystemClock),
-                )),
-            },
-            super::super::provider_auth::ProviderAuthRegistry::default(),
-            super::super::broker_venue::BrokerVenueRunnerRegistry::default(),
-            MarketServiceProviders {
-                presentations: vec![],
-                calendar_bar_stamps: BTreeMap::new(),
-                open_interest_sources: BTreeMap::new(),
-                liquidation_sources: BTreeMap::new(),
-            },
-            RuntimeChannels {
-                releases: Arc::clone(&releases),
-                latest: Arc::new(Mutex::new(super::super::quotes::QuoteBook::default())),
-                open_interest_cache: Arc::new(Mutex::new(
-                    super::super::OpenInterestCache::default(),
-                )),
-                trading_feed: Arc::new(super::super::trading_feed::TradingFeedOutbox::default()),
-                outbox: Arc::new(super::super::outbox::ConsumerOutbox::default()),
-                recording: Arc::new(super::super::recording::MarketRecording::new(Arc::new(
-                    super::super::clock::SystemClock,
-                ))),
-            },
-        );
+        let service = service_without_workers(commands, vec![]);
+        let releases = Arc::clone(&service.runtime.quote_releases);
         let service_for_thread = service.clone();
         let subscriber = thread::spawn(move || {
             service_for_thread.subscribe_quotes(
                 LeaseOwner::Trading,
                 InstrumentStreamKey {
                     provider: "hyperliquid".into(),
-                    instrument: aeris_instruments::InstrumentId::try_new("BTC").unwrap(),
+                    instrument: aeris_instruments::InstrumentId::try_new("BTC")
+                        .expect("valid instrument id"),
                     entitlement: None,
                 },
             )
         });
-        let Command::Request(command, state) = receiver.recv().unwrap() else {
+        let Command::Request(command, state) = receiver.recv().expect("recv should succeed") else {
             panic!("quote request must use the cancellation envelope");
         };
         assert!(state.start());
         let Command::AcquireQuote(_, reply) = *command else {
             panic!("expected quote acquisition");
         };
-        let lease = MarketDataLeaseId(std::num::NonZeroU64::new(1).unwrap());
-        reply.send(Ok(lease)).unwrap();
-        let guard = subscriber.join().unwrap().unwrap();
+        let lease = MarketDataLeaseId(
+            std::num::NonZeroU64::new(1).expect("std::num::NonZeroU64::new should be present"),
+        );
+        reply.send(Ok(lease)).expect("send test message");
+        let guard = subscriber
+            .join()
+            .expect("join should succeed")
+            .expect("subscriber.join should succeed");
         assert_eq!(guard.owner(), LeaseOwner::Trading);
         drop(guard);
         assert_eq!(
@@ -1983,7 +1985,7 @@ mod tests {
             vec![lease]
         );
         assert!(matches!(receiver.try_recv(), Ok(Command::ProviderWake)));
-        service.shutdown(Duration::from_secs(1)).unwrap();
+        service.shutdown(Duration::from_secs(1)).expect("shutdown");
     }
 
     #[test]
@@ -2016,44 +2018,44 @@ mod tests {
             .expect("fourth runtime stops");
     }
 
+    use aeris_provider_spi::{
+        ConnectionId, LoginFieldValue, ProviderAuthAdapter, ProviderAuthError, ProviderLoginServer,
+        SavedProviderLogin,
+    };
+    struct MockThirdAuth;
+    impl ProviderAuthAdapter for MockThirdAuth {
+        fn servers(&self) -> Vec<ProviderLoginServer> {
+            vec![ProviderLoginServer {
+                id: "mock-sim",
+                label: "Mock Sim",
+            }]
+        }
+        fn discover_servers(
+            &self,
+            server_id: &str,
+            _stop: Arc<AtomicBool>,
+        ) -> Result<Vec<String>, ProviderAuthError> {
+            Ok(vec![format!("{server_id}:MockSim")])
+        }
+        fn saved_login(&self) -> Result<Option<SavedProviderLogin>, ProviderAuthError> {
+            Ok(None)
+        }
+        fn sign_in(
+            &self,
+            _fields: &[LoginFieldValue<'_>],
+            _stop: Arc<AtomicBool>,
+        ) -> Result<(), ProviderAuthError> {
+            Err(ProviderAuthError::InvalidFields("mock"))
+        }
+        fn forget_login(&self) -> Result<(), ProviderAuthError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn pluggable_third_provider_auth_and_broker_venue_compose_without_runtime_edits() {
-        use aeris_provider_spi::{
-            ConnectionId, LoginFieldValue, ProviderAuthAdapter, ProviderAuthError,
-            ProviderLoginServer, SavedProviderLogin,
-        };
         use aeris_trading::venue::{BrokerVenueLink, VenueCapabilities};
         use std::sync::atomic::AtomicUsize;
-
-        struct MockThirdAuth;
-        impl ProviderAuthAdapter for MockThirdAuth {
-            fn servers(&self) -> Vec<ProviderLoginServer> {
-                vec![ProviderLoginServer {
-                    id: "mock-sim",
-                    label: "Mock Sim",
-                }]
-            }
-            fn discover_servers(
-                &self,
-                server_id: &str,
-                _stop: Arc<AtomicBool>,
-            ) -> Result<Vec<String>, ProviderAuthError> {
-                Ok(vec![format!("{server_id}:MockSim")])
-            }
-            fn saved_login(&self) -> Result<Option<SavedProviderLogin>, ProviderAuthError> {
-                Ok(None)
-            }
-            fn sign_in(
-                &self,
-                _fields: &[LoginFieldValue<'_>],
-                _stop: Arc<AtomicBool>,
-            ) -> Result<(), ProviderAuthError> {
-                Err(ProviderAuthError::InvalidFields("mock"))
-            }
-            fn forget_login(&self) -> Result<(), ProviderAuthError> {
-                Ok(())
-            }
-        }
 
         const MOCK_PRESENTATION: crate::ProviderPresentationDescriptor =
             crate::ProviderPresentationDescriptor {

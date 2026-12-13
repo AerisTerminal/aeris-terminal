@@ -297,6 +297,34 @@ impl Writer {
         Ok(())
     }
 
+    fn create_segment(
+        store: &RecordingStore,
+        active: &mut ActiveInstrument,
+        session_millis: u64,
+    ) -> io::Result<(SegmentOrder, std::fs::File)> {
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let order = SegmentOrder {
+                session_millis,
+                segment: active.next_segment,
+                instrument_key: active.key.clone(),
+            };
+            active.next_segment = active.next_segment.saturating_add(1);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(store.segment_path(&order))
+            {
+                Ok(file) => return Ok((order, file)),
+                Err(error)
+                    if error.kind() == io::ErrorKind::AlreadyExists
+                        && attempts < MAXIMUM_SEGMENT_NAME_ATTEMPTS => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     fn ensure_open(&mut self, id: &InstrumentId) -> io::Result<()> {
         let now_millis = self
             .clock
@@ -336,27 +364,7 @@ impl Writer {
         std::fs::create_dir_all(
             instrument_directory.join(store::session_directory_name(session_millis)),
         )?;
-        let mut attempts = 0;
-        let (order, file) = loop {
-            attempts += 1;
-            let order = SegmentOrder {
-                session_millis,
-                segment: active.next_segment,
-                instrument_key: active.key.clone(),
-            };
-            active.next_segment = active.next_segment.saturating_add(1);
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(store.segment_path(&order))
-            {
-                Ok(file) => break (order, file),
-                Err(error)
-                    if error.kind() == io::ErrorKind::AlreadyExists
-                        && attempts < MAXIMUM_SEGMENT_NAME_ATTEMPTS => {}
-                Err(error) => return Err(error),
-            }
-        };
+        let (order, file) = Self::create_segment(store, active, session_millis)?;
         let mut file = BufWriter::with_capacity(WRITE_BUFFER_BYTES, file);
         file.write_all(&format::segment_header())?;
         let header_bytes = format::SEGMENT_HEADER_BYTES as u64;

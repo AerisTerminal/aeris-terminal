@@ -6,16 +6,16 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
 
 use aeris_bybit_market_adapter::{
-    BYBIT_LINEAR_WS_URL, BYBIT_SPOT_WS_URL, BybitBookState, BybitCatalog, BybitHttpClient,
-    BybitMarketKind, BybitWsEvent, build_ping, build_subscribe, build_unsubscribe,
-    bybit_interval_for_period, decode_liquidations, decode_live_candle, decode_orderbook,
-    decode_public_trades, parse_provider_symbol, parse_ws_frame,
+    BYBIT_LINEAR_WS_URL, BYBIT_SPOT_WS_URL, BybitBookState, BybitHttpClient, BybitMarketKind,
+    BybitWsEvent, build_ping, build_subscribe, build_unsubscribe, bybit_interval_for_period,
+    decode_liquidations, decode_live_candle, decode_orderbook, decode_public_trades,
+    parse_provider_symbol, parse_ws_frame,
 };
 use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDedupRing};
 use aeris_market_data::BarPeriod;
@@ -23,12 +23,12 @@ use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
 };
 use aeris_market_runtime::{
-    ProviderCatalogRejectionReason, ProviderCatalogSymbol, ProviderConnectionKind,
-    ProviderDailyBarCadence, ProviderFeedLevel, ProviderPresentationDescriptor,
+    ProviderCatalogSymbol, ProviderConnectionKind, ProviderDailyBarCadence, ProviderFeedLevel,
+    ProviderPresentationDescriptor,
     plugin::{
-        AlertDemandUpdate, CalendarBarStamp, CandleDemandPolicy, CatalogPublisher,
+        AlertDemandUpdate, CalendarBarStamp, CandleAdmission, CandleDemandPolicy, CatalogPublisher,
         CatalogSessionBinding, ConcurrencyLimits, DemandFlushPolicy, DepthCapabilities, LiveModel,
-        ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor, ProviderEventSink,
+        ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor,
         ProviderHistoryCapabilities, ProviderRecoveryPolicy, ProviderRuntimeSpec, QuoteCapability,
         ReconnectPolicy, TradeDemandPolicy,
     },
@@ -37,11 +37,11 @@ use aeris_observability::diagnostic;
 use aeris_platform_runtime::{MarketSocket, MarketSocketPoll};
 
 use crate::crypto_runtime::{
-    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCandleBatcher,
-    CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
-    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, CryptoTradeBatcher,
-    READ_TIMEOUT, SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
-    emit_lifecycle, next_session_sink, now_unix_nanos, publish_catalog_event, reject_catalog,
+    CONNECT_TIMEOUT, CatalogWorker, CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand,
+    CryptoEventSender, CryptoHistorySource, CryptoInstrument, CryptoInstrumentDemand,
+    CryptoRealtimeControl, CryptoRealtimeEvent, CryptoWorkerConfig, DirectFeed, DirectSockets,
+    READ_TIMEOUT, SharedCryptoCatalogs, SocketStatus, crypto_provider_spec, now_unix_nanos,
+    run_direct,
 };
 
 pub(crate) const BYBIT_PUBLIC_ACCOUNT_ID: &str = "bybit-public";
@@ -107,7 +107,7 @@ const BYBIT_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     live_model: LiveModel::ProviderCandles,
     calendar_bar_stamp: CalendarBarStamp::TradingDateMidnightUtc,
     overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-    candle_requires_connected: true,
+    candle_admission: CandleAdmission::Connected,
     candle_correction_detail: "Bybit candle replacement requires covering history",
     candle_wire_interval: Some(bybit_candle_interval),
     candle_demand_policy: CandleDemandPolicy::ReconcileAfterSelection,
@@ -129,10 +129,12 @@ pub(crate) fn provider_spec(
         BYBIT_DESCRIPTOR,
         CryptoHistorySource::Bybit(BybitHttpClient::default()),
         realtime_enabled,
-        CATALOG_WORKER_NAME,
-        PROVIDER_WORKER_NAME,
-        "Bybit live session is recovering",
-        bybit_interval_for_period,
+        CryptoWorkerConfig {
+            catalog_worker_name: CATALOG_WORKER_NAME,
+            realtime_worker_name: PROVIDER_WORKER_NAME,
+            recovering_detail: "Bybit live session is recovering",
+            interval_for_period: bybit_interval_for_period,
+        },
         move |controls, events, ws_gen, stop| {
             run_catalog(controls, events, ws_gen, stop, &shared_catalogs);
         },
@@ -196,7 +198,6 @@ pub(crate) fn bybit_supported_period(period: BarPeriod) -> Result<(), String> {
     crate::resample::supports_or_derives(period, BYBIT_NATIVE_SECONDS)
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_catalog(
     controls: &Receiver<CryptoCatalogControl>,
     events: &CatalogPublisher<CryptoCatalogEvent>,
@@ -204,158 +205,50 @@ fn run_catalog(
     stop: &Arc<AtomicBool>,
     shared_catalogs: &SharedCryptoCatalogs,
 ) {
-    let mut catalog: Option<Arc<BybitCatalog>> = None;
-    let mut fetched_at: Option<Instant> = None;
-    let mut selection_generation: u64 = 0;
-    let mut next_refresh = Instant::now();
+    CatalogWorker {
+        controls,
+        events,
+        ws_generation,
+        stop,
+        provider: "bybit",
+    }
+    .run(
+        |refresh| {
+            let loaded = shared_catalogs.get_or_fetch_bybit(refresh)?;
 
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let wait = if catalog.is_none() {
-            CATALOG_POLL_INTERVAL
-        } else {
-            next_refresh
-                .saturating_duration_since(Instant::now())
-                .min(CATALOG_POLL_INTERVAL)
-        };
-        match controls.recv_timeout(wait) {
-            Ok(CryptoCatalogControl::Search(search)) => {
-                if catalog.is_none() {
-                    match shared_catalogs.get_or_fetch_bybit(false) {
-                        Ok(loaded) => {
-                            catalog = Some(loaded);
-                            fetched_at = Some(Instant::now());
-                            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                        }
-                        Err(_error) => {
-                            if reject_catalog(
-                                events,
-                                search.consumer_id,
-                                "bybit",
-                                search.search_generation,
-                                ProviderCatalogRejectionReason::SearchRejected,
-                                false,
-                                stop,
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
+            Ok(loaded)
+        },
+        |cat, search, generation| {
+            cat.search(
+                &search.query,
+                usize::try_from(search.maximum_results).unwrap_or(50),
+                search.consumer_id,
+                generation,
+                search.search_generation,
+            )
+        },
+        |cat, select, selection_generation| {
+            let item = cat.get(&select.symbol)?;
+            Some(
+                CryptoInstrument {
+                    instrument_id: item.instrument_id.clone(),
+                    provider_symbol: item.provider_symbol.clone(),
+                    display_symbol: item.display_symbol.clone(),
+                    venue_id: item.kind.exchange_label().to_string(),
+                    quantity_decimals: item.quantity_decimals,
+                    tick_size_fixed: item.tick_size_fixed,
+                    is_spot: item.kind == BybitMarketKind::Spot,
+                    quote_asset: &item.quote_asset,
                 }
-                if let Some(cat) = catalog.as_ref() {
-                    let result = cat.search(
-                        &search.query,
-                        usize::try_from(search.maximum_results).unwrap_or(50),
-                        search.consumer_id,
-                        ws_generation.load(Ordering::Acquire).max(1),
-                        search.search_generation,
-                    );
-                    if publish_catalog_event(
-                        events,
-                        CryptoCatalogEvent::SearchCompleted(result),
-                        stop,
-                    ) {
-                        return;
-                    }
-                }
-            }
-            Ok(CryptoCatalogControl::Select(select)) => {
-                if catalog.is_none() {
-                    match shared_catalogs.get_or_fetch_bybit(false) {
-                        Ok(loaded) => {
-                            catalog = Some(loaded);
-                            fetched_at = Some(Instant::now());
-                            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                        }
-                        Err(_error) => {
-                            if reject_catalog(
-                                events,
-                                select.consumer_id,
-                                "bybit",
-                                select.selection_generation,
-                                ProviderCatalogRejectionReason::InstrumentUnavailable,
-                                true,
-                                stop,
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let Some(item) = catalog.as_ref().and_then(|c| c.get(&select.symbol)) else {
-                    if reject_catalog(
-                        events,
-                        select.consumer_id,
-                        "bybit",
-                        select.selection_generation,
-                        ProviderCatalogRejectionReason::InstrumentUnavailable,
-                        true,
-                        stop,
-                    ) {
-                        return;
-                    }
-                    continue;
-                };
-                selection_generation = selection_generation.saturating_add(1).max(1);
-                let install = build_install_instrument(
+                .install(
                     "bybit",
                     BYBIT_PUBLIC_ENTITLEMENT_ID,
                     ws_generation.load(Ordering::Acquire),
                     selection_generation,
-                    item.instrument_id.clone(),
-                    item.provider_symbol.clone(),
-                    item.display_symbol.clone(),
-                    item.kind.exchange_label().to_string(),
-                    item.quantity_decimals,
-                    item.tick_size_fixed,
-                    item.kind == BybitMarketKind::Spot,
-                    &item.quote_asset,
-                );
-                if publish_catalog_event(
-                    events,
-                    CryptoCatalogEvent::SelectionResolved {
-                        consumer_id: select.consumer_id,
-                        command_generation: select.selection_generation,
-                        instrument: install,
-                    },
-                    stop,
-                ) {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-
-        if let Some(at) = fetched_at {
-            next_refresh = next_refresh.max(at + CATALOG_REFRESH_INTERVAL);
-        }
-        if catalog.is_some() && Instant::now() >= next_refresh {
-            match shared_catalogs.get_or_fetch_bybit(true) {
-                Ok(loaded) => {
-                    catalog = Some(loaded);
-                    fetched_at = Some(Instant::now());
-                    next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                }
-                Err(error) => {
-                    next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                    if publish_catalog_event(
-                        events,
-                        CryptoCatalogEvent::RefreshFailed {
-                            detail: error.into_message(),
-                        },
-                        stop,
-                    ) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
+                ),
+            )
+        },
+    );
 }
 
 struct BybitSegmentSocket {
@@ -481,7 +374,6 @@ fn find_bybit_instrument<'a>(
     list.iter().find(|item| item.provider_symbol == expected)
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_realtime(
     controls: &Receiver<CryptoRealtimeControl>,
     events: &CryptoEventSender,
@@ -490,258 +382,158 @@ fn run_realtime(
     wake: &ProviderCoordinatorWake,
     liquidation_ledger: &LiquidationLedger,
 ) {
-    let mut demand = CryptoDemand::default();
-
-    let mut reconnect = None;
-
-    loop {
-        let Some(sink) = next_session_sink(controls, stop, &mut demand, &mut reconnect) else {
-            return;
-        };
-
-        let generation = sink.epoch.get().get();
-        ws_generation.store(generation, Ordering::Release);
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connecting(generation),
-            wake,
-            stop,
-        ) {
-            return;
+    run_direct(
+        controls,
+        events,
+        stop,
+        ws_generation,
+        wake,
+        |feed, demand| {
+            let linear = BybitSegmentSocket::new(BybitMarketKind::Linear, BYBIT_LINEAR_WS_URL);
+            let spot = BybitSegmentSocket::new(BybitMarketKind::Spot, BYBIT_SPOT_WS_URL);
+            feed.drive(
+                controls,
+                demand,
+                BybitSockets {
+                    linear,
+                    spot,
+                    liquidation_ledger,
+                },
+            )
+        },
+    );
+}
+struct BybitSockets<'a> {
+    linear: BybitSegmentSocket,
+    spot: BybitSegmentSocket,
+    liquidation_ledger: &'a LiquidationLedger,
+}
+impl DirectSockets for BybitSockets<'_> {
+    fn close(&mut self) {
+        self.linear.close();
+        self.spot.close();
+    }
+    fn reconcile(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus {
+        let Self { linear, spot, .. } = self;
+        let stop = feed.stop;
+        let reconcile_ok = std::thread::scope(|scope| {
+            let lin = scope.spawn(|| linear.reconcile(demand, stop));
+            let sp = scope.spawn(|| spot.reconcile(demand, stop));
+            lin.join().is_ok_and(|res| res.is_ok()) && sp.join().is_ok_and(|res| res.is_ok())
+        });
+        if !reconcile_ok {
+            return SocketStatus::Failed;
         }
-
-        let mut linear = BybitSegmentSocket::new(BybitMarketKind::Linear, BYBIT_LINEAR_WS_URL);
-        let mut spot = BybitSegmentSocket::new(BybitMarketKind::Spot, BYBIT_SPOT_WS_URL);
-        let mut seq: u64 = 0;
-        let mut demand_dirty = true;
-        let mut connected = false;
-        let mut failed = false;
-        let mut trade_batcher = CryptoTradeBatcher::new();
-        let mut candle_batcher = CryptoCandleBatcher::new();
-
-        'session: loop {
-            if stop.load(Ordering::Acquire) {
-                trade_batcher.clear();
-                candle_batcher.clear();
-                linear.close();
-                spot.close();
-                return;
-            }
-            while let Ok(ctrl) = controls.try_recv() {
-                match ctrl {
-                    CryptoRealtimeControl::Connect(next) => {
-                        trade_batcher.clear();
-                        candle_batcher.clear();
-                        linear.close();
-                        spot.close();
-                        reconnect = Some(next);
-                        break 'session;
-                    }
-                    CryptoRealtimeControl::Stop => {
-                        trade_batcher.clear();
-                        candle_batcher.clear();
-                        linear.close();
-                        spot.close();
-                        break 'session;
-                    }
-                    CryptoRealtimeControl::Subscribe(next) => {
-                        demand = next;
-                        demand_dirty = true;
-                    }
-                }
-            }
-
-            if demand_dirty {
-                let reconcile_ok = std::thread::scope(|scope| {
-                    let lin = scope.spawn(|| linear.reconcile(&demand, stop));
-                    let sp = scope.spawn(|| spot.reconcile(&demand, stop));
-                    lin.join().is_ok_and(|res| res.is_ok())
-                        && sp.join().is_ok_and(|res| res.is_ok())
-                });
-                if !reconcile_ok {
-                    failed = true;
-                    break 'session;
-                }
-                // Immediately publish already-synced books when a consumer opens
-                // depth on a symbol whose `orderbook.200` stream was already live for quotes.
-                let now_nanos = now_unix_nanos();
-                let now_ms = now_nanos / 1_000_000;
-                for seg in [&linear, &spot] {
-                    for inst in &demand.books {
-                        if let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol)
-                            && sym_ref.kind == seg.kind
-                            && let Some(state) = seg.books.get(&sym_ref.wire_symbol)
-                            && state.is_synced()
-                        {
-                            seq = seq.saturating_add(1).max(1);
-                            if let Ok(snapshot) = state.to_depth_snapshot(
-                                &inst.instrument_id,
-                                &inst.entitlement_id,
-                                generation,
-                                seq,
-                                now_ms,
-                                now_nanos,
-                            ) {
-                                emit_data(
-                                    sink,
-                                    events,
-                                    CryptoRealtimeEvent::Depth(generation, snapshot),
-                                    wake,
-                                );
-                            }
-                        }
-                    }
-                }
-                demand_dirty = false;
-                if !connected && (linear.socket.is_some() || spot.socket.is_some()) {
-                    if !emit_lifecycle(
-                        sink,
-                        events,
-                        CryptoRealtimeEvent::Connected(generation),
-                        wake,
-                        stop,
+        // Immediately publish already-synced books when a consumer opens
+        // depth on a symbol whose `orderbook.200` stream was already live for quotes.
+        let now_nanos = now_unix_nanos();
+        let now_ms = now_nanos / 1_000_000;
+        for seg in [&*linear, &*spot] {
+            for inst in &demand.books {
+                if let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol)
+                    && sym_ref.kind == seg.kind
+                    && let Some(state) = seg.books.get(&sym_ref.wire_symbol)
+                    && state.is_synced()
+                {
+                    feed.seq = feed.seq.saturating_add(1).max(1);
+                    if let Ok(snapshot) = state.to_depth_snapshot(
+                        inst.book_event(feed.generation, feed.seq, now_nanos),
+                        now_ms,
                     ) {
-                        linear.close();
-                        spot.close();
-                        return;
-                    }
-                    connected = true;
-                }
-            }
-
-            let mut any_socket = false;
-            for seg in [&mut linear, &mut spot] {
-                if seg.socket.is_none() {
-                    continue;
-                }
-                any_socket = true;
-                if seg.last_activity.elapsed() > SILENCE_TIMEOUT {
-                    diagnostic!("Aeris bybit {:?} silent for >45s; reconnecting", seg.kind);
-                    failed = true;
-                    break 'session;
-                }
-                if seg.last_ping.elapsed() >= PING_INTERVAL {
-                    if let Some(sock) = seg.socket.as_mut()
-                        && let Err(err) = sock.send_text(&build_ping())
-                    {
-                        diagnostic!(
-                            "Aeris bybit {:?} keepalive failed ({err}); reconnecting",
-                            seg.kind
-                        );
-                        failed = true;
-                        break 'session;
-                    }
-                    seg.last_ping = Instant::now();
-                }
-                let deadline = Instant::now() + READ_TIMEOUT;
-                for _ in 0..32 {
-                    let Some(mut sock) = seg.socket.take() else {
-                        break;
-                    };
-                    let mut text_resync_topic: Option<String> = None;
-                    let read = sock.read_event_with(deadline, |text| {
-                        seg.last_activity = Instant::now();
-                        text_resync_topic = handle_bybit_frame(
-                            seg,
-                            text,
-                            &demand,
-                            liquidation_ledger,
-                            &mut trade_batcher,
-                            &mut candle_batcher,
-                            sink,
-                            events,
-                            wake,
-                            generation,
-                            &mut seq,
-                        );
-                    });
-                    if let Some(topic) = text_resync_topic
-                        && (sock
-                            .send_text(&build_unsubscribe(std::slice::from_ref(&topic)))
-                            .is_err()
-                            || sock
-                                .send_text(&build_subscribe(std::slice::from_ref(&topic)))
-                                .is_err())
-                    {
-                        sock.close();
-                        seg.close();
-                        failed = true;
-                        break 'session;
-                    }
-                    seg.socket = Some(sock);
-                    match read {
-                        Ok(MarketSocketPoll::Text) => {}
-                        Ok(MarketSocketPoll::Pong) => {
-                            seg.last_activity = Instant::now();
-                            emit_data(
-                                sink,
-                                events,
-                                CryptoRealtimeEvent::Heartbeat(generation, None),
-                                wake,
-                            );
-                        }
-                        Err(err) if err.is_read_timeout() => break,
-                        Err(err) => {
-                            diagnostic!(
-                                "Aeris bybit {:?} socket disconnected ({err}); reconnecting",
-                                seg.kind
-                            );
-                            failed = true;
-                            break 'session;
-                        }
+                        feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
                     }
                 }
-            }
-
-            trade_batcher.flush_due(sink, events, wake, generation);
-            candle_batcher.flush(sink, events, wake, generation);
-
-            if !any_socket {
-                std::thread::sleep(Duration::from_millis(10));
             }
         }
-
-        trade_batcher.clear();
-        candle_batcher.clear();
-        linear.close();
-        spot.close();
-        if failed {
-            if !emit_lifecycle(
-                sink,
-                events,
-                CryptoRealtimeEvent::Recovering(generation),
-                wake,
-                stop,
-            ) {
-                return;
+        if linear.socket.is_some() || spot.socket.is_some() {
+            SocketStatus::Active
+        } else {
+            SocketStatus::Idle
+        }
+    }
+    fn poll(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus {
+        let mut status = SocketStatus::Idle;
+        for seg in [&mut self.linear, &mut self.spot] {
+            if seg.socket.is_none() {
+                continue;
             }
-            if !emit_lifecycle(
-                sink,
-                events,
-                CryptoRealtimeEvent::Disconnected(generation),
-                wake,
-                stop,
-            ) {
-                return;
+            status = SocketStatus::Active;
+            if !poll_segment(seg, demand, self.liquidation_ledger, feed) {
+                return SocketStatus::Failed;
+            }
+        }
+        status
+    }
+}
+fn poll_segment(
+    seg: &mut BybitSegmentSocket,
+    demand: &CryptoDemand,
+    liquidation_ledger: &LiquidationLedger,
+    feed: &mut DirectFeed<'_>,
+) -> bool {
+    if seg.last_activity.elapsed() > SILENCE_TIMEOUT {
+        diagnostic!("Aeris bybit {:?} silent for >45s; reconnecting", seg.kind);
+        return false;
+    }
+    if seg.last_ping.elapsed() >= PING_INTERVAL {
+        if let Some(sock) = seg.socket.as_mut()
+            && let Err(err) = sock.send_text(&build_ping())
+        {
+            diagnostic!(
+                "Aeris bybit {:?} keepalive failed ({err}); reconnecting",
+                seg.kind
+            );
+            return false;
+        }
+        seg.last_ping = Instant::now();
+    }
+    let deadline = Instant::now() + READ_TIMEOUT;
+    for _ in 0..32 {
+        let Some(mut sock) = seg.socket.take() else {
+            break;
+        };
+        let mut text_resync_topic: Option<String> = None;
+        let read = sock.read_event_with(deadline, |text| {
+            seg.last_activity = Instant::now();
+            text_resync_topic = handle_bybit_frame(seg, text, demand, liquidation_ledger, feed);
+        });
+        if let Some(topic) = text_resync_topic
+            && (sock
+                .send_text(&build_unsubscribe(std::slice::from_ref(&topic)))
+                .is_err()
+                || sock
+                    .send_text(&build_subscribe(std::slice::from_ref(&topic)))
+                    .is_err())
+        {
+            sock.close();
+            seg.close();
+            return false;
+        }
+        seg.socket = Some(sock);
+        match read {
+            Ok(MarketSocketPoll::Text) => {}
+            Ok(MarketSocketPoll::Pong) => {
+                seg.last_activity = Instant::now();
+                feed.emit(CryptoRealtimeEvent::Heartbeat(feed.generation, None));
+            }
+            Err(err) if err.is_read_timeout() => break,
+            Err(err) => {
+                diagnostic!(
+                    "Aeris bybit {:?} socket disconnected ({err}); reconnecting",
+                    seg.kind
+                );
+                return false;
             }
         }
     }
+    true
 }
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_bybit_frame(
     seg: &mut BybitSegmentSocket,
     text: &str,
     demand: &CryptoDemand,
     liquidation_ledger: &LiquidationLedger,
-    trade_batcher: &mut CryptoTradeBatcher,
-    candle_batcher: &mut CryptoCandleBatcher,
-    sink: ProviderEventSink,
-    events: &CryptoEventSender,
-    wake: &ProviderCoordinatorWake,
-    generation: u64,
-    seq: &mut u64,
+    feed: &mut DirectFeed<'_>,
 ) -> Option<String> {
     let Ok(parsed) = parse_ws_frame(text) else {
         return None;
@@ -749,12 +541,7 @@ fn handle_bybit_frame(
     let received_nanos = now_unix_nanos();
     match parsed {
         BybitWsEvent::Pong => {
-            emit_data(
-                sink,
-                events,
-                CryptoRealtimeEvent::Heartbeat(generation, None),
-                wake,
-            );
+            feed.emit(CryptoRealtimeEvent::Heartbeat(feed.generation, None));
         }
         BybitWsEvent::Trades { symbol, data } => {
             let inst = find_bybit_instrument(&demand.trades, seg.kind, &symbol)?;
@@ -762,22 +549,22 @@ fn handle_bybit_frame(
                 &data,
                 &inst.instrument_id,
                 &inst.entitlement_id,
-                generation,
-                seq,
+                feed.generation,
+                &mut feed.seq,
                 received_nanos,
             ) {
                 let ring = seg
                     .trade_dedup
                     .entry(symbol)
                     .or_insert_with(|| TradeDedupRing::new(4_096));
-                trade_batcher.push_many(
+                feed.trades.push_many(
                     decoded
                         .into_iter()
                         .filter_map(|(id, trade)| ring.insert(id).then_some(trade)),
-                    sink,
-                    events,
-                    wake,
-                    generation,
+                    feed.sink,
+                    feed.events,
+                    feed.wake,
+                    feed.generation,
                 );
             }
         }
@@ -787,67 +574,15 @@ fn handle_bybit_frame(
             ts_ms,
             data,
         } => {
-            let Ok(msg) = decode_orderbook(&data, &msg_type, ts_ms) else {
-                return None;
-            };
-            let state = seg.books.entry(symbol.clone()).or_default();
-            match state.apply(&msg) {
-                Ok(true) => {
-                    if let Some(inst) = find_bybit_instrument(&demand.books, seg.kind, &symbol) {
-                        *seq = seq.saturating_add(1).max(1);
-                        if let Ok(snapshot) = state.to_depth_snapshot(
-                            &inst.instrument_id,
-                            &inst.entitlement_id,
-                            generation,
-                            *seq,
-                            ts_ms,
-                            received_nanos,
-                        ) {
-                            emit_data(
-                                sink,
-                                events,
-                                CryptoRealtimeEvent::Depth(generation, snapshot),
-                                wake,
-                            );
-                        }
-                    }
-                    if let Some(inst) = find_bybit_instrument(&demand.quotes, seg.kind, &symbol) {
-                        *seq = seq.saturating_add(1).max(1);
-                        if let Some(quote) = state.to_top_of_book(
-                            &inst.instrument_id,
-                            &inst.entitlement_id,
-                            generation,
-                            *seq,
-                            ts_ms,
-                            received_nanos,
-                        ) {
-                            emit_data(
-                                sink,
-                                events,
-                                CryptoRealtimeEvent::Quote(generation, quote),
-                                wake,
-                            );
-                        }
-                    }
-                }
-                Ok(false) => {}
-                Err(_) => {
-                    state.reset();
-                    return Some(format!("orderbook.200.{symbol}"));
-                }
-            }
+            let msg = decode_orderbook(&data, &msg_type, ts_ms).ok()?;
+            return apply_book(seg, &symbol, &msg, demand, (ts_ms, received_nanos), feed);
         }
         BybitWsEvent::Kline { symbol, data } => {
             if let Ok(candles) = decode_live_candle(&data) {
                 let provider_symbol = format!("{}:{symbol}", seg.kind.category());
                 for (interval, live) in candles {
-                    candle_batcher.push(
-                        (provider_symbol.clone(), interval, live.bar),
-                        sink,
-                        events,
-                        wake,
-                        generation,
-                    );
+                    feed.candles
+                        .push((provider_symbol.clone(), interval, live.bar));
                 }
             }
         }
@@ -859,6 +594,44 @@ fn handle_bybit_frame(
             }
         }
         BybitWsEvent::Ack | BybitWsEvent::Ignored => {}
+    }
+    None
+}
+fn apply_book(
+    seg: &mut BybitSegmentSocket,
+    symbol: &str,
+    msg: &aeris_bybit_market_adapter::book::BybitBookMessage,
+    demand: &CryptoDemand,
+    (ts_ms, received_nanos): (i64, i64),
+    feed: &mut DirectFeed<'_>,
+) -> Option<String> {
+    let state = seg.books.entry(symbol.to_owned()).or_default();
+    match state.apply(msg) {
+        Ok(true) => {
+            if let Some(inst) = find_bybit_instrument(&demand.books, seg.kind, symbol) {
+                feed.seq = feed.seq.saturating_add(1).max(1);
+                if let Ok(snapshot) = state.to_depth_snapshot(
+                    inst.book_event(feed.generation, feed.seq, received_nanos),
+                    ts_ms,
+                ) {
+                    feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
+                }
+            }
+            if let Some(inst) = find_bybit_instrument(&demand.quotes, seg.kind, symbol) {
+                feed.seq = feed.seq.saturating_add(1).max(1);
+                if let Some(quote) = state.to_top_of_book(
+                    inst.book_event(feed.generation, feed.seq, received_nanos),
+                    ts_ms,
+                ) {
+                    feed.emit(CryptoRealtimeEvent::Quote(feed.generation, quote));
+                }
+            }
+        }
+        Ok(false) => {}
+        Err(_) => {
+            state.reset();
+            return Some(format!("orderbook.200.{symbol}"));
+        }
     }
     None
 }

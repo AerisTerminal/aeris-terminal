@@ -254,88 +254,30 @@ fn timeframe_overlay_uses_the_trigger_left_edge() {
 
 #[test]
 fn timeframe_menu_groups_every_catalog_interval() {
+    use TimeframeMenuGroup::{Days, Hours, Minutes, Months, Seconds, Ticks, Weeks};
     let groups: Vec<TimeframeMenuGroup> = ChartInterval::ALL
         .into_iter()
         .map(timeframe_interval_group)
         .collect();
-    assert_eq!(
-        groups,
-        [
-            TimeframeMenuGroup::Ticks,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Weeks,
-            TimeframeMenuGroup::Weeks,
-            TimeframeMenuGroup::Months,
-            TimeframeMenuGroup::Months,
-            TimeframeMenuGroup::Months,
-            TimeframeMenuGroup::Months,
-        ]
-    );
+    let expected: Vec<_> = [
+        (Ticks, 1),
+        (Seconds, 6),
+        (Minutes, 8),
+        (Hours, 7),
+        (Days, 4),
+        (Weeks, 2),
+        (Months, 4),
+    ]
+    .into_iter()
+    .flat_map(|(group, count)| std::iter::repeat_n(group, count))
+    .collect();
+    assert_eq!(groups, expected);
     let rithmic_groups: Vec<TimeframeMenuGroup> = super::provider_intervals(ProviderId("rithmic"))
         .iter()
         .copied()
         .map(timeframe_interval_group)
         .collect();
-    assert_eq!(
-        rithmic_groups,
-        [
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Seconds,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Minutes,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Hours,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Days,
-            TimeframeMenuGroup::Weeks,
-            TimeframeMenuGroup::Weeks,
-            TimeframeMenuGroup::Months,
-            TimeframeMenuGroup::Months,
-            TimeframeMenuGroup::Months,
-            TimeframeMenuGroup::Months,
-        ]
-    );
+    assert_eq!(rithmic_groups, &expected[1..]);
 }
 
 #[test]
@@ -418,6 +360,10 @@ fn timeframe_menu_uses_dual_group_and_interval_containers() {
             }),
         "a hovered group owns its submenu; the root list does not keep a flyout open"
     );
+    verify_timeframe_flyout();
+}
+
+fn verify_timeframe_flyout() {
     assert!((timeframe_flyout_offset(1) - CHART_CONTEXT_MENU_ROW_HEIGHT).abs() < f32::EPSILON);
     assert!(
         (timeframe_flyout_height(1) - overlay_height(1.0)).abs() < f32::EPSILON,
@@ -573,14 +519,16 @@ mod timeframe_input {
         let (view, cx) = cx.add_window_view(move |window, cx| {
             gpui_base::init(cx);
             let surface = workspace_surface_entity(
-                MarketWorkerStartup {
-                    product,
-                    interval: ChartInterval::Minute1,
-                    restored_viewport: None,
-                    subscription_id: "timeframe_test".into(),
-                    worker_label: "timeframe_test".into(),
-                },
-                worker,
+                (
+                    MarketWorkerStartup {
+                        product,
+                        interval: ChartInterval::Minute1,
+                        restored_viewport: None,
+                        subscription_id: "timeframe_test".into(),
+                        worker_label: "timeframe_test".into(),
+                    },
+                    worker,
+                ),
                 &DesktopLifecycle::new_for_test(),
                 chart_chrome::ChartChromePreferences::default(),
                 WorkspaceSurfaceRestore::default(),
@@ -618,13 +566,7 @@ mod timeframe_input {
     #[gpui::test]
     fn ticket_field_and_chart_menu_edit_one_order_quantity(cx: &mut TestAppContext) {
         let (surface, _requests, _publications, cx) = harness(cx);
-        let (ticket, menu) = cx.read(|cx| {
-            let controls = &surface.read(cx).order_quantity;
-            (
-                controls.ticket_input().clone(),
-                controls.menu_input().clone(),
-            )
-        });
+        let ticket = cx.read(|cx| surface.read(cx).order_quantity.ticket_input().clone());
         let quantity = |text| aeris_desktop::trading::OrderQuantity::parse(text).expect("quantity");
         cx.read(|cx| assert_eq!(ticket.read(cx).value(), "1"));
 
@@ -684,7 +626,18 @@ mod timeframe_input {
                 assert!(surface.order_quantity.ticket_invalid());
             });
         }
+        verify_quantity_menu(&surface, cx);
+    }
 
+    fn verify_quantity_menu(surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext) {
+        let (ticket, menu) = cx.read(|cx| {
+            let controls = &surface.read(cx).order_quantity;
+            (
+                controls.ticket_input().clone(),
+                controls.menu_input().clone(),
+            )
+        });
+        let quantity = |text| aeris_desktop::trading::OrderQuantity::parse(text).expect("quantity");
         cx.update(|window, cx| {
             surface.update(cx, |surface, cx| {
                 surface.toggle_order_quantity_menu(window, cx);
@@ -716,6 +669,15 @@ mod timeframe_input {
             assert_eq!(surface.trading_pnl.order_entry.quantity, quantity("2.5"));
             assert!(!surface.order_quantity.ticket_invalid());
             assert_eq!(ticket.read(cx).value(), "2.5");
+        });
+        // A late submit from the dismissed menu must not change the ticket.
+        cx.update(|window, cx| {
+            menu.update(cx, |input, cx| input.set_value("9", window, cx));
+            surface.update(cx, |surface, cx| {
+                surface.submit_order_quantity_menu(window, cx);
+                assert_eq!(surface.trading_pnl.order_entry.quantity, quantity("2.5"));
+                assert!(!surface.order_quantity.menu_open());
+            });
         });
     }
 
@@ -869,6 +831,15 @@ mod timeframe_input {
         })
     }
 
+    fn committed_interval(sequence: u64) -> PaneProjectionEvent {
+        PaneProjectionEvent::LocalCommandOutcome(
+            aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
+                sequence,
+                succeeded: true,
+            },
+        )
+    }
+
     #[gpui::test]
     fn interval_switch_keeps_order_flow_off_the_superseded_chart(cx: &mut TestAppContext) {
         let product = InstallProviderInstrument {
@@ -901,15 +872,7 @@ mod timeframe_input {
         // covering snapshot arrives; the instrument's tape keeps streaming meanwhile.
         let five_minutes =
             requested_interval_sequence(&surface, &requests, ChartInterval::Minute5, cx);
-        deliver(
-            PaneProjectionEvent::LocalCommandOutcome(
-                aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
-                    sequence: five_minutes,
-                    succeeded: true,
-                },
-            ),
-            cx,
-        );
+        deliver(committed_interval(five_minutes), cx);
         // A rewritten prefix must not invalidate the old chart's resume cursor.
         // The rewrite belongs to the replacement, which has not been drawn yet.
         let mut rewritten = fixture_trade_tape(&product, five_minutes, 2, 5);
@@ -930,15 +893,7 @@ mod timeframe_input {
         deliver(tape_message(old_tape), cx);
         assert_eq!(applied_ordinal(&one_minute, 1, cx), Some(3));
 
-        deliver(
-            PaneProjectionEvent::LocalCommandOutcome(
-                aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
-                    sequence: fifteen_minutes,
-                    succeeded: true,
-                },
-            ),
-            cx,
-        );
+        deliver(committed_interval(fifteen_minutes), cx);
         // Even a higher revision from the retired selection cannot replace the
         // new binding's tape while the old chart is still on screen.
         deliver(
@@ -1423,14 +1378,16 @@ mod timeframe_input {
             )
             .expect("the registry shortcuts bind");
             let terminal = terminal_root(
-                MarketWorkerStartup {
-                    product,
-                    interval: ChartInterval::Minute1,
-                    restored_viewport: None,
-                    subscription_id: "timeframe_test".into(),
-                    worker_label: "timeframe_test".into(),
-                },
-                worker,
+                (
+                    MarketWorkerStartup {
+                        product,
+                        interval: ChartInterval::Minute1,
+                        restored_viewport: None,
+                        subscription_id: "timeframe_test".into(),
+                        worker_label: "timeframe_test".into(),
+                    },
+                    worker,
+                ),
                 factory,
                 &lifecycle,
                 chart_chrome::ChartChromePreferences::default(),
@@ -1622,18 +1579,10 @@ mod timeframe_input {
                 watchlist_entry(watchlist_copy(product, "LAST"), flag),
             ]
         });
-        let (second, last) = cx.read(|cx| {
+        let (first, second, last) = cx.read(|cx| {
             let entries = terminal.read(cx).market_watch.entries();
-            (
-                entries[2].instrument.instrument_id.clone(),
-                entries[3].instrument.instrument_id.clone(),
-            )
-        });
-        let first = cx.read(|cx| {
-            terminal.read(cx).market_watch.entries()[0]
-                .instrument
-                .instrument_id
-                .clone()
+            let id = |i: usize| entries[i].instrument.instrument_id.clone();
+            (id(0), id(2), id(3))
         });
         cx.update(|_, cx| {
             terminal.update(cx, |terminal, cx| {
@@ -1782,9 +1731,10 @@ mod timeframe_input {
         );
     }
 
-    #[gpui::test]
-    fn watchlist_flags_set_recolor_filter_and_clear(cx: &mut TestAppContext) {
-        let (terminal, cx) = terminal_harness(cx);
+    fn install_flag_rows(
+        terminal: &Entity<TerminalApp>,
+        cx: &mut VisualTestContext,
+    ) -> InstallProviderInstrument {
         let first = local_state::fixture_workspace().watchlist_entries[0]
             .instrument
             .clone()
@@ -1810,6 +1760,13 @@ mod timeframe_input {
                 );
             });
         });
+        first
+    }
+
+    #[gpui::test]
+    fn watchlist_flags_set_recolor_filter_and_clear(cx: &mut TestAppContext) {
+        let (terminal, cx) = terminal_harness(cx);
+        let first = install_flag_rows(&terminal, cx);
         let (provider, id) = (first.provider.clone(), first.instrument_id.clone());
 
         cx.update(|window, cx| {
@@ -2178,6 +2135,44 @@ mod timeframe_input {
         assert!(confirming(cx), "trading keys work again once it closes");
     }
 
+    fn verify_saved_cancel_chord(
+        terminal: &Entity<TerminalApp>,
+        rebound: aeris_desktop::command_registry::ShortcutChord,
+        cx: &mut VisualTestContext,
+    ) {
+        use aeris_desktop::command_registry::{CommandId, ShortcutOverride};
+        cx.read(|cx| {
+            let terminal = terminal.read(cx);
+            assert_eq!(terminal.shortcut_editor.recording(), None);
+            assert!(
+                terminal.overlays.is_open(OverlayKind::KeyboardShortcuts),
+                "recording ends with the dialog still open"
+            );
+            assert_eq!(
+                terminal
+                    .chrome
+                    .preferences()
+                    .to_workspace_chrome()
+                    .shortcut_overrides,
+                [aeris_contracts::WorkspaceShortcutOverrideState {
+                    command: "cancel_all".to_string(),
+                    chord: "ctrl-alt-x".to_string(),
+                }],
+                "the change is saved with the workspace chrome"
+            );
+            assert_eq!(
+                terminal
+                    .active_surface()
+                    .read(cx)
+                    .chart_chrome
+                    .shortcut_overrides
+                    .get(CommandId::CancelAll),
+                Some(ShortcutOverride::Chord(rebound)),
+                "every pane's copy of the chrome carries the change"
+            );
+        });
+    }
+
     #[gpui::test]
     fn a_rebound_trading_shortcut_runs_from_its_new_chord_and_text_keys_keep_working(
         cx: &mut TestAppContext,
@@ -2230,36 +2225,7 @@ mod timeframe_input {
         let rebound = ShortcutChord::named("x").ctrl().alt();
         assert_eq!(cancel_override(cx), Some(ShortcutOverride::Chord(rebound)));
         assert!(!confirming(cx), "the recorded chord itself runs nothing");
-        cx.read(|cx| {
-            let terminal = terminal.read(cx);
-            assert_eq!(terminal.shortcut_editor.recording(), None);
-            assert!(
-                terminal.overlays.is_open(OverlayKind::KeyboardShortcuts),
-                "recording ends with the dialog still open"
-            );
-            assert_eq!(
-                terminal
-                    .chrome
-                    .preferences()
-                    .to_workspace_chrome()
-                    .shortcut_overrides,
-                [aeris_contracts::WorkspaceShortcutOverrideState {
-                    command: "cancel_all".to_string(),
-                    chord: "ctrl-alt-x".to_string(),
-                }],
-                "the change is saved with the workspace chrome"
-            );
-            assert_eq!(
-                terminal
-                    .active_surface()
-                    .read(cx)
-                    .chart_chrome
-                    .shortcut_overrides
-                    .get(CommandId::CancelAll),
-                Some(ShortcutOverride::Chord(rebound)),
-                "every pane's copy of the chrome carries the change"
-            );
-        });
+        verify_saved_cancel_chord(&terminal, rebound, cx);
 
         cx.simulate_keystrokes("escape");
         cx.simulate_keystrokes("ctrl-shift-x");
@@ -2781,21 +2747,11 @@ mod timeframe_input {
             "one undo brings back the indicators the template replaced"
         );
     }
-    #[gpui::test]
-    fn volume_dialog_keeps_the_last_valid_preview_while_a_length_is_invalid(
-        cx: &mut TestAppContext,
+    fn preview_invalid_volume_length(
+        surface: &Entity<WorkspaceSurface>,
+        cx: &mut VisualTestContext,
     ) {
-        let (surface, _requests, _publications, cx) = harness(cx);
-        cx.update(|window, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.chart = Some(cx.new(|_| AerisChartView::new()));
-                surface.open_volume_dialog(window, cx);
-                assert!(surface.volume_dialog().is_none());
-            });
-        });
-        open_volume_dialog_on_a_volume_chart(&surface, cx);
-        assert!(cx.debug_bounds("volume_dialog").is_some());
-        let input = volume_length_input(&surface, cx);
+        let input = volume_length_input(surface, cx);
         cx.read(|cx| {
             let dialog = surface.read(cx).volume_dialog().expect("dialog");
             assert_eq!(dialog.draft, VolumeSettings::default());
@@ -2823,6 +2779,23 @@ mod timeframe_input {
             input.update(cx, |input, cx| input.replace_all("0", window, cx));
             surface.update(cx, WorkspaceSurface::apply_volume_dialog);
         });
+    }
+
+    #[gpui::test]
+    fn volume_dialog_keeps_the_last_valid_preview_while_a_length_is_invalid(
+        cx: &mut TestAppContext,
+    ) {
+        let (surface, _requests, _publications, cx) = harness(cx);
+        cx.update(|window, cx| {
+            surface.update(cx, |surface, cx| {
+                surface.chart = Some(cx.new(|_| AerisChartView::new()));
+                surface.open_volume_dialog(window, cx);
+                assert!(surface.volume_dialog().is_none());
+            });
+        });
+        open_volume_dialog_on_a_volume_chart(&surface, cx);
+        assert!(cx.debug_bounds("volume_dialog").is_some());
+        preview_invalid_volume_length(&surface, cx);
         let previewed = VolumeSettings {
             up_color: Some("#123456".to_string()),
             average: VolumeAverageSettings {
@@ -2987,6 +2960,18 @@ mod timeframe_input {
         })
     }
 
+    fn focus_terminal_chrome(terminal: &Entity<TerminalApp>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            terminal
+                .read(cx)
+                .window
+                .chrome_focus()
+                .clone()
+                .focus(window, cx);
+        });
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
     fn the_start_page_is_one_transient_tab_that_a_new_layout_replaces(cx: &mut TestAppContext) {
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
@@ -2997,15 +2982,7 @@ mod timeframe_input {
             })
         };
         let tab_count = |cx: &mut VisualTestContext| cx.read(|cx| terminal.read(cx).tabs.len());
-        cx.update(|window, cx| {
-            terminal
-                .read(cx)
-                .window
-                .chrome_focus()
-                .clone()
-                .focus(window, cx);
-        });
-        cx.run_until_parked();
+        focus_terminal_chrome(&terminal, cx);
         cx.simulate_keystrokes("ctrl-t");
         assert_eq!(page(cx), (true, true), "Ctrl+T shows the start page");
         update_terminal(&terminal, cx, TerminalApp::open_start_page);
@@ -3170,19 +3147,25 @@ mod timeframe_input {
         assert!(!saved_hidden(cx));
     }
 
-    #[gpui::test]
-    fn the_layout_menu_syncs_each_change_between_the_tabs_charts_on_its_own(
-        cx: &mut TestAppContext,
-    ) {
+    struct SplitChartFixture {
+        terminal: Entity<TerminalApp>,
+        first: Entity<WorkspaceSurface>,
+        second: Entity<WorkspaceSurface>,
+        _additions: engine_market_worker::UnstartedWorkspaceAdditions,
+        _publications: aeris_desktop::market_worker::MarketProjectionSender,
+        _requests: mpsc::Receiver<MarketWorkerCommand>,
+    }
+
+    fn split_chart_fixture(cx: &mut TestAppContext) -> (SplitChartFixture, &mut VisualTestContext) {
         let lifecycle = DesktopLifecycle::new_for_test();
-        let (factory, _additions) =
+        let (factory, additions) =
             engine_market_worker::WorkspaceMarketFactory::unstarted(lifecycle.market().clone());
         let product = local_state::fixture_workspace().watchlist_entries[0]
             .instrument
             .clone()
             .expect("default instrument");
-        let (_publications, messages) = market_projection_channel(NonZeroUsize::MIN);
-        let (terminal, _requests, cx) =
+        let (publications, messages) = market_projection_channel(NonZeroUsize::MIN);
+        let (terminal, requests, cx) =
             terminal_harness_with_requests(cx, lifecycle, Some(factory), product, messages);
         let first = cx.read(|cx| terminal.read(cx).active_surface());
         update_terminal(&terminal, cx, |terminal, window, cx| {
@@ -3194,6 +3177,43 @@ mod timeframe_input {
             second.entity_id(),
             "the tab has two charts"
         );
+        (
+            SplitChartFixture {
+                terminal,
+                first,
+                second,
+                _additions: additions,
+                _publications: publications,
+                _requests: requests,
+            },
+            cx,
+        )
+    }
+
+    fn chart_range(
+        surface: &Entity<WorkspaceSurface>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(i64, i64)> {
+        cx.read(|cx| {
+            surface
+                .read(cx)
+                .chart
+                .as_ref()
+                .and_then(|chart| chart.read(cx).visible_time_range_unix_nanos())
+        })
+    }
+
+    #[gpui::test]
+    fn the_layout_menu_syncs_each_change_between_the_tabs_charts_on_its_own(
+        cx: &mut TestAppContext,
+    ) {
+        let (fixture, cx) = split_chart_fixture(cx);
+        let SplitChartFixture {
+            terminal,
+            first,
+            second,
+            ..
+        } = fixture;
         let followed = |cx: &mut VisualTestContext| {
             cx.read(|cx| second.read(cx).chart_pane_controller.pending_interval())
         };
@@ -3247,21 +3267,13 @@ mod timeframe_input {
 
     #[gpui::test]
     fn time_sync_relays_a_change_from_every_pane_of_the_tab(cx: &mut TestAppContext) {
-        let lifecycle = DesktopLifecycle::new_for_test();
-        let (factory, _additions) =
-            engine_market_worker::WorkspaceMarketFactory::unstarted(lifecycle.market().clone());
-        let product = local_state::fixture_workspace().watchlist_entries[0]
-            .instrument
-            .clone()
-            .expect("default instrument");
-        let (_publications, messages) = market_projection_channel(NonZeroUsize::MIN);
-        let (terminal, _requests, cx) =
-            terminal_harness_with_requests(cx, lifecycle, Some(factory), product, messages);
-        let first = cx.read(|cx| terminal.read(cx).active_surface());
-        update_terminal(&terminal, cx, |terminal, window, cx| {
-            terminal.split_pane_horizontal(&SplitPaneHorizontal, window, cx);
-        });
-        let second = cx.read(|cx| terminal.read(cx).active_surface());
+        let (fixture, cx) = split_chart_fixture(cx);
+        let SplitChartFixture {
+            terminal,
+            first,
+            second,
+            ..
+        } = fixture;
         let snapshot = aeris_chart_integration::feed::EmbeddedReplaySource
             .load_snapshot(aeris_chart_integration::feed::LoadEmbeddedReplay { bar_count: 64 })
             .expect("embedded replay");
@@ -3276,15 +3288,7 @@ mod timeframe_input {
             terminal.toggle_active_chart_sync(chart_sync::ChartSyncKind::Time, cx);
             terminal.synchronize_linked_charts(cx);
         });
-        let range = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
-            cx.read(|cx| {
-                surface
-                    .read(cx)
-                    .chart
-                    .as_ref()
-                    .and_then(|chart| chart.read(cx).visible_time_range_unix_nanos())
-            })
-        };
+        let range = chart_range;
         let first_bar = range(&first, cx).expect("the chart shows a range").0 / 1_000_000_000;
         let minute = |bar: i64| first_bar + bar * 60;
         let seconds = |at: i64| f64::from(u32::try_from(at).expect("a 2025 time fits"));
@@ -3296,8 +3300,10 @@ mod timeframe_input {
                        cx: &mut VisualTestContext| {
             cx.update(|_, cx| {
                 surface.update(cx, |surface, _| {
-                    surface.pending_chart_sync_events.push_back(
-                        aeris_chart_integration::ChartSyncEvent {
+                    surface
+                        .sync_outbox
+                        .events
+                        .push_back(aeris_chart_integration::ChartSyncEvent {
                             source: "local".to_string(),
                             revision,
                             kind: aeris_chart_integration::ChartSyncEventKind::VisibleTimeRange {
@@ -3306,8 +3312,7 @@ mod timeframe_input {
                                     to: seconds(to),
                                 },
                             },
-                        },
-                    );
+                        });
                 });
             });
             update_terminal(&terminal, cx, |terminal, _, cx| {
@@ -3336,21 +3341,13 @@ mod timeframe_input {
     fn time_sync_aligns_the_panes_with_the_active_window_when_bars_load_or_sync_turns_on(
         cx: &mut TestAppContext,
     ) {
-        let lifecycle = DesktopLifecycle::new_for_test();
-        let (factory, _additions) =
-            engine_market_worker::WorkspaceMarketFactory::unstarted(lifecycle.market().clone());
-        let product = local_state::fixture_workspace().watchlist_entries[0]
-            .instrument
-            .clone()
-            .expect("default instrument");
-        let (_publications, messages) = market_projection_channel(NonZeroUsize::MIN);
-        let (terminal, _requests, cx) =
-            terminal_harness_with_requests(cx, lifecycle, Some(factory), product, messages);
-        let first = cx.read(|cx| terminal.read(cx).active_surface());
-        update_terminal(&terminal, cx, |terminal, window, cx| {
-            terminal.split_pane_horizontal(&SplitPaneHorizontal, window, cx);
-        });
-        let active = cx.read(|cx| terminal.read(cx).active_surface());
+        let (fixture, cx) = split_chart_fixture(cx);
+        let SplitChartFixture {
+            terminal,
+            first,
+            second: active,
+            ..
+        } = fixture;
         update_terminal(&terminal, cx, |terminal, _, cx| {
             terminal.toggle_active_chart_sync(chart_sync::ChartSyncKind::Time, cx);
         });
@@ -3365,35 +3362,12 @@ mod timeframe_input {
             });
         };
         install(&first, cx);
-        let range = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
-            cx.read(|cx| {
-                surface
-                    .read(cx)
-                    .chart
-                    .as_ref()
-                    .and_then(|chart| chart.read(cx).visible_time_range_unix_nanos())
-            })
-        };
+        let range = chart_range;
         let first_bar = range(&first, cx).expect("the chart shows a range").0 / 1_000_000_000;
         // Moves a chart's window without publishing it, ending past the newest bar so the
         // window carries future whitespace.
-        let show = |surface: &Entity<WorkspaceSurface>,
-                    (from, to): (i64, i64),
-                    cx: &mut VisualTestContext| {
-            let seconds = |bar: i64| {
-                f64::from(u32::try_from(first_bar + bar * 60).expect("a 2025 time fits"))
-            };
-            let kind = aeris_chart_integration::ChartSyncEventKind::VisibleTimeRange {
-                range: aeris_chart_integration::VisibleTimeRangeSync {
-                    from: seconds(from),
-                    to: seconds(to),
-                },
-            };
-            cx.update(|_, cx| {
-                surface.update(cx, |surface, cx| {
-                    assert!(surface.apply_linked_chart_event(&kind, cx));
-                });
-            });
+        let show = |surface: &Entity<WorkspaceSurface>, range, cx: &mut VisualTestContext| {
+            show_chart_range(surface, first_bar, range, cx);
         };
         // The first pass queues the active window; the chart hands it to its pane between
         // passes, and the second relays it.
@@ -3433,6 +3407,27 @@ mod timeframe_input {
             range(&active, cx),
             "turning time sync on aligns the panes at once"
         );
+    }
+
+    fn show_chart_range(
+        surface: &Entity<WorkspaceSurface>,
+        first_bar: i64,
+        (from, to): (i64, i64),
+        cx: &mut VisualTestContext,
+    ) {
+        let seconds =
+            |bar: i64| f64::from(u32::try_from(first_bar + bar * 60).expect("a 2025 time fits"));
+        let kind = aeris_chart_integration::ChartSyncEventKind::VisibleTimeRange {
+            range: aeris_chart_integration::VisibleTimeRangeSync {
+                from: seconds(from),
+                to: seconds(to),
+            },
+        };
+        cx.update(|_, cx| {
+            surface.update(cx, |surface, cx| {
+                assert!(surface.apply_linked_chart_event(&kind, cx));
+            });
+        });
     }
 
     #[gpui::test]
@@ -3601,6 +3596,31 @@ mod timeframe_input {
         assert!(!starred(&first, cx) && !starred(&second, cx));
         assert_eq!(saved(cx), "");
     }
+    fn pane_context_menu(
+        terminal: &Entity<TerminalApp>,
+        surface: &Entity<WorkspaceSurface>,
+        cx: &mut VisualTestContext,
+    ) -> ChartContextMenu {
+        cx.read(|cx| {
+            let workspace = terminal.read(cx).tabs.active();
+            let pane = workspace
+                .panes
+                .iter()
+                .find(|pane| pane.surface.entity_id() == surface.entity_id())
+                .expect("first pane");
+            ChartContextMenu {
+                workspace_id: workspace.id,
+                pane_id: pane.id,
+                position: point(px(20.0), px(20.0)),
+                kind: ChartContextKind::Pane,
+                flyout: PriceAxisMenuFlyout::None,
+                capture_flyout_open: false,
+                copy_price: None,
+                copy_feedback: None,
+            }
+        })
+    }
+
     #[gpui::test]
     fn show_hidden_drawings_is_offered_while_a_drawing_is_hidden_on_its_own(
         cx: &mut TestAppContext,
@@ -3609,19 +3629,7 @@ mod timeframe_input {
         let (terminal, cx) = terminal_harness(cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
-        let menu = cx.read(|cx| {
-            let workspace = terminal.read(cx).tabs.active();
-            ChartContextMenu {
-                workspace_id: workspace.id,
-                pane_id: workspace.panes[0].id,
-                position: point(px(20.0), px(20.0)),
-                kind: ChartContextKind::Pane,
-                flyout: PriceAxisMenuFlyout::None,
-                capture_flyout_open: false,
-                copy_price: None,
-                copy_feedback: None,
-            }
-        });
+        let menu = pane_context_menu(&terminal, &surface, cx);
         let offered = |cx: &mut VisualTestContext| {
             cx.read(|cx| {
                 terminal.read(cx).context_menu_chart_object_flags(&menu, cx)
@@ -3684,26 +3692,13 @@ mod timeframe_input {
 
     #[gpui::test]
     fn apply_to_all_charts_carries_the_footprint_settings_to_every_pane(cx: &mut TestAppContext) {
-        let lifecycle = DesktopLifecycle::new_for_test();
-        let (factory, _additions) =
-            engine_market_worker::WorkspaceMarketFactory::unstarted(lifecycle.market().clone());
-        let product = local_state::fixture_workspace().watchlist_entries[0]
-            .instrument
-            .clone()
-            .expect("default instrument");
-        let (_publications, messages) = market_projection_channel(NonZeroUsize::MIN);
-        let (terminal, _requests, cx) =
-            terminal_harness_with_requests(cx, lifecycle, Some(factory), product, messages);
-        let first = cx.read(|cx| terminal.read(cx).active_surface());
-        update_terminal(&terminal, cx, |terminal, window, cx| {
-            terminal.split_pane_horizontal(&SplitPaneHorizontal, window, cx);
-        });
-        let second = cx.read(|cx| terminal.read(cx).active_surface());
-        assert_ne!(
-            first.entity_id(),
-            second.entity_id(),
-            "the tab has two charts"
-        );
+        let (fixture, cx) = split_chart_fixture(cx);
+        let SplitChartFixture {
+            terminal,
+            first,
+            second,
+            ..
+        } = fixture;
         publish_snapshot(&first, cx);
         publish_snapshot(&second, cx);
         let footprint = |surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext| {
@@ -3715,24 +3710,7 @@ mod timeframe_input {
             })
         };
         let before = footprint(&second, cx);
-        let menu = cx.read(|cx| {
-            let workspace = terminal.read(cx).tabs.active();
-            let pane = workspace
-                .panes
-                .iter()
-                .find(|pane| pane.surface.entity_id() == first.entity_id())
-                .expect("first pane");
-            ChartContextMenu {
-                workspace_id: workspace.id,
-                pane_id: pane.id,
-                position: point(px(20.0), px(20.0)),
-                kind: ChartContextKind::Pane,
-                flyout: PriceAxisMenuFlyout::None,
-                capture_flyout_open: false,
-                copy_price: None,
-                copy_feedback: None,
-            }
-        });
+        let menu = pane_context_menu(&terminal, &first, cx);
         update_terminal(&terminal, cx, |terminal, _, cx| {
             terminal.apply_chart_settings_action(
                 &menu,
@@ -3792,51 +3770,48 @@ mod timeframe_input {
         }
     }
 
-    #[gpui::test]
-    fn the_trade_copier_tab_saves_its_draft_through_the_owner_and_drops_it_when_left(
-        cx: &mut TestAppContext,
+    fn open_owner_tab<'a>(
+        cx: &'a mut TestAppContext,
+        owner: &aeris_trading_runtime::TradingService,
+        subscription: &aeris_trading_runtime::TradingSubscription,
+        account: &aeris_trading::TradingAccountId,
+        tab: accounts_panel::AccountsTab,
+    ) -> (
+        Entity<TerminalApp>,
+        Entity<WorkspaceSurface>,
+        &'a mut VisualTestContext,
     ) {
-        use aeris_trading_runtime::{TradeCopierConfig, TradeCopierTarget};
-        let (owner, root, account, target, _, _) =
-            trading_store::real_owner_fill_fixture_for("hyperliquid");
-        let subscription = owner.subscribe().expect("owner subscription");
         let (terminal, cx) = terminal_harness_with_product(
             cx,
             DesktopLifecycle::new_for_test_with_trading(owner.clone()),
             None,
             aeris_desktop::test_support::fixture_public_crypto(),
         );
-        adopt_trading_until(&terminal, &subscription, |set| set.accounts.len() == 2, cx);
+        adopt_trading_until(&terminal, subscription, |set| set.accounts.len() == 2, cx);
         let surface = cx.read(|cx| terminal.read(cx).active_surface());
         update_terminal(&terminal, cx, |_, _, cx| {
             surface.update(cx, |surface, cx| {
                 surface.select_trading_account(account.clone(), cx);
             });
         });
-        open_accounts_tab(
-            &terminal,
-            &surface,
-            accounts_panel::AccountsTab::TradeCopier,
-            cx,
-        );
-        cx.read(|cx| {
-            let surface = surface.read(cx);
-            let editor = surface.trading_pnl.trade_copier.as_ref();
-            assert_eq!(
-                editor.and_then(|editor| editor.source()),
-                Some(&account),
-                "the section opens on the practice account the pane trades on"
-            );
-        });
+        open_accounts_tab(&terminal, &surface, tab, cx);
+        (terminal, surface, cx)
+    }
 
-        update_terminal(&terminal, cx, |_, window, cx| {
+    fn save_copier_target(
+        terminal: &Entity<TerminalApp>,
+        surface: &Entity<WorkspaceSurface>,
+        target: &aeris_trading::TradingAccountId,
+        cx: &mut VisualTestContext,
+    ) {
+        update_terminal(terminal, cx, |_, window, cx| {
             surface.update(cx, |surface, cx| {
                 surface.add_trade_copier_target(target.clone(), window, cx);
                 let multiplier = surface
                     .trading_pnl
                     .trade_copier
                     .as_ref()
-                    .and_then(|editor| editor.target_multiplier(&target))
+                    .and_then(|editor| editor.target_multiplier(target))
                     .cloned()
                     .expect("the added target row");
                 multiplier.update(cx, |input, input_cx| input.set_value("2", window, input_cx));
@@ -3848,6 +3823,34 @@ mod timeframe_input {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    fn the_trade_copier_tab_saves_its_draft_through_the_owner_and_drops_it_when_left(
+        cx: &mut TestAppContext,
+    ) {
+        use aeris_trading_runtime::{TradeCopierConfig, TradeCopierTarget};
+        let (owner, root, account, target, _, _) =
+            trading_store::real_owner_fill_fixture_for("hyperliquid");
+        let subscription = owner.subscribe().expect("owner subscription");
+        let (terminal, surface, cx) = open_owner_tab(
+            cx,
+            &owner,
+            &subscription,
+            &account,
+            accounts_panel::AccountsTab::TradeCopier,
+        );
+        cx.read(|cx| {
+            let surface = surface.read(cx);
+            let editor = surface.trading_pnl.trade_copier.as_ref();
+            assert_eq!(
+                editor.and_then(|editor| editor.source()),
+                Some(&account),
+                "the section opens on the practice account the pane trades on"
+            );
+        });
+
+        save_copier_target(&terminal, &surface, &target, cx);
         cx.run_until_parked();
         adopt_trading_until(
             &terminal,
@@ -3953,46 +3956,12 @@ mod timeframe_input {
         );
     }
 
-    #[gpui::test]
-    fn the_risk_rules_tab_saves_prop_firm_rules_through_the_owner_and_drops_its_draft_when_left(
-        cx: &mut TestAppContext,
+    fn correct_and_save_risk_rules(
+        terminal: &Entity<TerminalApp>,
+        surface: &Entity<WorkspaceSurface>,
+        cx: &mut VisualTestContext,
     ) {
-        let (owner, root, account, _, _, _) =
-            trading_store::real_owner_fill_fixture_for("hyperliquid");
-        let subscription = owner.subscribe().expect("owner subscription");
-        let (terminal, cx) = terminal_harness_with_product(
-            cx,
-            DesktopLifecycle::new_for_test_with_trading(owner.clone()),
-            None,
-            aeris_desktop::test_support::fixture_public_crypto(),
-        );
-        adopt_trading_until(&terminal, &subscription, |set| set.accounts.len() == 2, cx);
-        let surface = cx.read(|cx| terminal.read(cx).active_surface());
-        update_terminal(&terminal, cx, |_, _, cx| {
-            surface.update(cx, |surface, cx| {
-                surface.select_trading_account(account.clone(), cx);
-            });
-        });
-        open_accounts_tab(
-            &terminal,
-            &surface,
-            accounts_panel::AccountsTab::RiskRules,
-            cx,
-        );
-        assert_eq!(
-            cx.read(|cx| {
-                surface
-                    .read(cx)
-                    .trading_pnl
-                    .risk_rules
-                    .as_ref()
-                    .and_then(|editor| editor.account().cloned())
-            }),
-            Some(account.clone()),
-            "the section opens on the practice account the pane trades on"
-        );
-
-        update_terminal(&terminal, cx, |_, window, cx| {
+        update_terminal(terminal, cx, |_, window, cx| {
             surface.update(cx, |surface, cx| {
                 let editor = surface.trading_pnl.risk_rules.as_ref().expect("editor");
                 let inputs = [
@@ -4023,6 +3992,36 @@ mod timeframe_input {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    fn the_risk_rules_tab_saves_prop_firm_rules_through_the_owner_and_drops_its_draft_when_left(
+        cx: &mut TestAppContext,
+    ) {
+        let (owner, root, account, _, _, _) =
+            trading_store::real_owner_fill_fixture_for("hyperliquid");
+        let subscription = owner.subscribe().expect("owner subscription");
+        let (terminal, surface, cx) = open_owner_tab(
+            cx,
+            &owner,
+            &subscription,
+            &account,
+            accounts_panel::AccountsTab::RiskRules,
+        );
+        assert_eq!(
+            cx.read(|cx| {
+                surface
+                    .read(cx)
+                    .trading_pnl
+                    .risk_rules
+                    .as_ref()
+                    .and_then(|editor| editor.account().cloned())
+            }),
+            Some(account.clone()),
+            "the section opens on the practice account the pane trades on"
+        );
+
+        correct_and_save_risk_rules(&terminal, &surface, cx);
         cx.run_until_parked();
         adopt_trading_until(
             &terminal,
@@ -4173,18 +4172,23 @@ mod timeframe_input {
         );
     }
 
-    #[gpui::test]
-    fn renaming_a_layout_is_validated_and_relabels_every_tab_showing_it(cx: &mut TestAppContext) {
-        let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
-        let first_layout = tab_layouts(&terminal, cx)[0].0;
-        update_terminal(&terminal, cx, |terminal, window, cx| {
+    fn open_duplicate_layout(terminal: &Entity<TerminalApp>, cx: &mut VisualTestContext) -> u64 {
+        let first_layout = tab_layouts(terminal, cx)[0].0;
+        update_terminal(terminal, cx, |terminal, window, cx| {
             terminal.add_workspace("Second", window, cx)
         })
         .expect("a second tab");
-        update_terminal(&terminal, cx, |terminal, window, cx| {
+        update_terminal(terminal, cx, |terminal, window, cx| {
             terminal.open_saved_layout(first_layout, window, cx)
         })
         .expect("the first layout in a third tab");
+        first_layout
+    }
+
+    #[gpui::test]
+    fn renaming_a_layout_is_validated_and_relabels_every_tab_showing_it(cx: &mut TestAppContext) {
+        let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
+        let first_layout = open_duplicate_layout(&terminal, cx);
         let rename = |name: &str, cx: &mut VisualTestContext| {
             update_terminal(&terminal, cx, |terminal, window, cx| {
                 terminal.open_layout_name_dialog(
@@ -4757,47 +4761,43 @@ fn workspace_split_ratio_tracks_the_active_axis_and_clamps_safe_bounds() {
     assert_eq!(
         workspace_split_ratio(
             ChartSplitDirection::Horizontal,
-            350.0,
-            0.0,
-            100.0,
-            0.0,
-            500.0,
-            200.0,
+            gpui::point(px(350.0), px(0.0)),
+            gpui::Bounds::new(
+                gpui::point(px(100.0), px(0.0)),
+                gpui::size(px(500.0), px(200.0))
+            ),
         ),
         Some(0.5)
     );
     assert_eq!(
         workspace_split_ratio(
             ChartSplitDirection::Vertical,
-            0.0,
-            325.0,
-            0.0,
-            25.0,
-            500.0,
-            400.0,
+            gpui::point(px(0.0), px(325.0)),
+            gpui::Bounds::new(
+                gpui::point(px(0.0), px(25.0)),
+                gpui::size(px(500.0), px(400.0))
+            ),
         ),
         Some(0.75)
     );
     let minimum = workspace_split_ratio(
         ChartSplitDirection::Horizontal,
-        -100.0,
-        0.0,
-        0.0,
-        0.0,
-        500.0,
-        200.0,
+        gpui::point(px(-100.0), px(0.0)),
+        gpui::Bounds::new(
+            gpui::point(px(0.0), px(0.0)),
+            gpui::size(px(500.0), px(200.0)),
+        ),
     )
     .expect("finite horizontal bounds produce a ratio");
     assert!((minimum - 0.05).abs() < f64::from(f32::EPSILON));
     assert_eq!(
         workspace_split_ratio(
             ChartSplitDirection::Vertical,
-            0.0,
-            100.0,
-            0.0,
-            0.0,
-            500.0,
-            0.0,
+            gpui::point(px(0.0), px(100.0)),
+            gpui::Bounds::new(
+                gpui::point(px(0.0), px(0.0)),
+                gpui::size(px(500.0), px(0.0))
+            ),
         ),
         None
     );
@@ -5261,39 +5261,28 @@ fn fresh_boot_consumes_saved_symbol_timeframe_layout_and_active_pane() {
     );
     assert_eq!(plan.panes.len(), 2);
 
-    let eth = &plan.panes[0];
-    assert_eq!(eth.workspace_id, 42);
-    assert_eq!(eth.pane_id, 7);
-    assert_eq!(eth.consumer_id, 17);
-    assert_eq!(
-        eth.instrument.as_ref().expect("ETH").instrument_id,
-        "hyperliquid:perp:ETH"
-    );
-    assert_eq!(
-        eth.instrument.as_ref().expect("ETH").display_symbol,
-        "ETH-USDC"
-    );
-    assert_eq!(eth.interval, ChartInterval::Minute5);
-    assert_eq!(eth.restored_viewport, Some((100, 200)));
-    assert_eq!(eth.generation, 6);
-
-    let sol = &plan.panes[1];
-    assert_eq!(sol.workspace_id, 42);
-    assert_eq!(sol.pane_id, 8);
-    assert_eq!(sol.consumer_id, 18);
-    assert_eq!(
-        sol.instrument.as_ref().expect("SOL").instrument_id,
-        "hyperliquid:perp:SOL"
-    );
-    assert_eq!(
-        sol.instrument.as_ref().expect("SOL").display_symbol,
-        "SOL-USDC"
-    );
-    assert_eq!(sol.interval, ChartInterval::Hour1);
-    assert_eq!(sol.restored_viewport, Some((300, 400)));
-    assert_eq!(sol.generation, 6);
-
+    verify_restored_markets(&plan);
     std::fs::remove_dir_all(&directory).expect("workspace boot fixture cleanup");
+}
+
+fn verify_restored_markets(plan: &super::engine_market_worker::RestoredWorkspaceBootPlan) {
+    for (pane, id, symbol, interval, viewport) in [
+        (&plan.panes[0], 7, "ETH", ChartInterval::Minute5, (100, 200)),
+        (&plan.panes[1], 8, "SOL", ChartInterval::Hour1, (300, 400)),
+    ] {
+        assert_eq!(pane.workspace_id, 42);
+        assert_eq!(pane.pane_id, id);
+        assert_eq!(pane.consumer_id, id + 10);
+        let instrument = pane.instrument.as_ref().expect("saved instrument");
+        assert_eq!(
+            instrument.instrument_id,
+            format!("hyperliquid:perp:{symbol}")
+        );
+        assert_eq!(instrument.display_symbol, format!("{symbol}-USDC"));
+        assert_eq!(pane.interval, interval);
+        assert_eq!(pane.restored_viewport, Some(viewport));
+        assert_eq!(pane.generation, 6);
+    }
 }
 
 #[test]
@@ -5957,12 +5946,18 @@ fn capture_chart_submenu_opens_beside_its_row_inside_the_window() {
 
 #[test]
 fn chart_context_remove_actions_use_destructive_color() {
-    assert!(super::ChartContextAction::ClearDrawings.is_destructive());
-    assert!(super::ChartContextAction::ClearIndicators.is_destructive());
-    assert!(!super::ChartContextAction::CopyPrice.is_destructive());
-    assert!(!super::ChartContextAction::Reset.is_destructive());
-    assert!(!super::ChartContextAction::Close.is_destructive());
-    assert!(!super::ChartContextAction::Settings.is_destructive());
+    use super::ChartContextAction as Action;
+    for action in [Action::ClearDrawings, Action::ClearIndicators] {
+        assert!(action.is_destructive());
+    }
+    for action in [
+        Action::CopyPrice,
+        Action::Reset,
+        Action::Close,
+        Action::Settings,
+    ] {
+        assert!(!action.is_destructive());
+    }
     let items = super::chart_context_menu_items(super::ChartContextMenuState {
         pane_count: 1,
         flags: 0,
@@ -5980,6 +5975,16 @@ fn chart_context_remove_actions_use_destructive_color() {
     assert_eq!(items[2].action, super::ChartContextAction::CaptureMenu);
     assert_eq!(items[2].label, "Capture chart");
     assert!(!items[2].enabled);
+    verify_capture_actions();
+    let trash = items
+        .into_iter()
+        .filter(|item| item.action.is_destructive())
+        .map(|item| item.icon)
+        .collect::<Vec<_>>();
+    assert_eq!(trash, [super::HugeIcon::Trash, super::HugeIcon::Trash]);
+}
+
+fn verify_capture_actions() {
     let ready = super::ChartContextMenuState {
         pane_count: 1,
         flags: super::ChartContextMenuState::READY,
@@ -5994,12 +5999,6 @@ fn chart_context_remove_actions_use_destructive_color() {
         ]
     );
     assert!(capture_menu.iter().all(|item| item.enabled));
-    let trash = items
-        .into_iter()
-        .filter(|item| item.action.is_destructive())
-        .map(|item| item.icon)
-        .collect::<Vec<_>>();
-    assert_eq!(trash, [super::HugeIcon::Trash, super::HugeIcon::Trash]);
 }
 
 #[test]
@@ -6138,6 +6137,11 @@ fn price_axis_menu_compacts_labels_and_lines_into_flyouts() {
             "Precision",
         ]
     );
+    verify_axis_labels(state);
+    verify_axis_lines(state);
+}
+
+fn verify_axis_labels(state: PriceAxisMenuState) {
     let labels = price_axis_flyout_rows(PriceAxisMenuFlyout::Labels, state);
     assert_eq!(
         labels
@@ -6167,6 +6171,9 @@ fn price_axis_menu_compacts_labels_and_lines_into_flyouts() {
         .contains(&row.label())
             || !row.enabled()
     }));
+}
+
+fn verify_axis_lines(state: PriceAxisMenuState) {
     let lines = price_axis_flyout_rows(PriceAxisMenuFlyout::Lines, state);
     assert_eq!(
         lines
@@ -6515,8 +6522,7 @@ fn market_summary_accepts_only_current_fenced_canonical_bars() {
             2,
             2,
             SeriesTailOperation::Append,
-            bar(2, 99_000),
-            false,
+            aeris_desktop::test_support::FixtureBar::Closed(bar(2, 99_000)),
         ),
         2,
     );
@@ -6527,8 +6533,7 @@ fn market_summary_accepts_only_current_fenced_canonical_bars() {
             1,
             2,
             SeriesTailOperation::Append,
-            bar(2, 10_500),
-            false,
+            aeris_desktop::test_support::FixtureBar::Closed(bar(2, 10_500)),
         ),
         3,
     );
@@ -6828,8 +6833,7 @@ fn chart_appearance_persists_theme_provenance_and_migrates_flattened_defaults() 
         persisted_chart_appearance, restored_chart_appearance, restored_chart_axis,
     };
     use aeris_chart_integration::{
-        AerisChartTheme, ChartAppearanceColor, ChartAppearanceSettings, ChartAxisAppearance,
-        ChartThemeColors,
+        ChartAppearanceColor, ChartAppearanceSettings, ChartAxisAppearance,
     };
 
     let appearance = ChartAppearanceSettings {
@@ -6863,6 +6867,14 @@ fn chart_appearance_persists_theme_provenance_and_migrates_flattened_defaults() 
 
     // A schema 2 layout flattened theme-following colors into theme defaults; the migration
     // chain restores their provenance before restore reads them plainly.
+    verify_legacy_appearance(persisted);
+}
+
+fn verify_legacy_appearance(persisted: aeris_contracts::WorkspaceChartAppearanceState) {
+    use super::workspace_surface::{restored_chart_appearance, restored_chart_axis};
+    use aeris_chart_integration::{
+        AerisChartTheme, ChartAppearanceColor, ChartAxisAppearance, ChartThemeColors,
+    };
     let mut legacy = persisted;
     legacy.down_color = ChartThemeColors::for_theme(AerisChartTheme::Light)
         .bearish
@@ -6887,7 +6899,7 @@ fn chart_appearance_persists_theme_provenance_and_migrates_flattened_defaults() 
 
     // Axis colors were never flattened; an empty stored axis color follows the theme, and an
     // unset border choice follows the current default (hidden).
-    let mut cleared_axis = migrated.clone();
+    let mut cleared_axis = migrated;
     cleared_axis.axis_border_color.clear();
     cleared_axis.axis_text_color.clear();
     cleared_axis.axis_borders_visible = None;
@@ -6910,7 +6922,7 @@ fn saved_crosshair_style_follows_the_chart_default_unless_the_user_chose_one() {
     assert_eq!(persisted.crosshair_style_custom, Some(false));
 
     // A layout saved before style provenance stored the former dashed default.
-    let mut legacy = persisted.clone();
+    let mut legacy = persisted;
     legacy.crosshair_style = 2;
     legacy.crosshair_style_custom = None;
     let restored = restored_chart_appearance(&legacy).expect("legacy appearance");
@@ -7190,14 +7202,10 @@ impl aeris_trading::market::QuoteInterestSink for ChartFeedSink {
     }
 }
 
-fn attach_chart_test_feed(
-    service: &aeris_trading_runtime::TradingService,
+fn chart_test_route(
     instrument_id: &aeris_instruments::InstrumentId,
-) {
-    use aeris_trading::market::{
-        FeedState, InstrumentSession, InstrumentTerms, MarketFeedEvent, MarketRoute, TradingQuote,
-    };
-    let route = MarketRoute {
+) -> aeris_trading::market::MarketRoute {
+    aeris_trading::market::MarketRoute {
         provider_id: "fixture".into(),
         instrument_id: instrument_id.clone(),
         provider_symbol: "BTC".into(),
@@ -7206,7 +7214,17 @@ fn attach_chart_test_feed(
         entitlement_id: None,
         price_scale: 2,
         quantity_scale: 0,
+    }
+}
+
+fn attach_chart_test_feed(
+    service: &aeris_trading_runtime::TradingService,
+    instrument_id: &aeris_instruments::InstrumentId,
+) {
+    use aeris_trading::market::{
+        FeedState, InstrumentSession, InstrumentTerms, MarketFeedEvent, TradingQuote,
     };
+    let route = chart_test_route(instrument_id);
     let feed = service
         .attach_market_feed(std::sync::Arc::new(ChartFeedSink))
         .expect("fixture market feed");
@@ -7451,10 +7469,7 @@ fn a_pending_bracket_entry_carries_its_stop_and_target_on_the_chart() {
     fixture.finish();
 }
 
-#[test]
-fn trading_projection_baseline_chart_account_and_risk_lock() {
-    use super::{ChartOrderRole, ChartOrderStatus};
-    let fixture = ChartOrderFixture::start("projection-baseline");
+fn place_projection_orders(fixture: &ChartOrderFixture) {
     fixture
         .service
         .place_order(fixture.limit("resting-entry"), false)
@@ -7478,6 +7493,13 @@ fn trading_projection_baseline_chart_account_and_risk_lock() {
             },
         })
         .expect("pending bracket");
+}
+
+#[test]
+fn trading_projection_baseline_chart_account_and_risk_lock() {
+    use super::{ChartOrderRole, ChartOrderStatus};
+    let fixture = ChartOrderFixture::start("projection-baseline");
+    place_projection_orders(&fixture);
     let snapshot = fixture.service.snapshot().expect("owner snapshot");
     let lines = super::chart_working_orders(
         &snapshot,
@@ -7540,17 +7562,19 @@ fn trading_projection_baseline_chart_account_and_risk_lock() {
     fixture.finish();
 }
 
-#[test]
-fn watchlist_activity_covers_open_orders_and_positions_of_the_selected_account_only() {
+fn watchlist_order(
+    id: &str,
+    account: &aeris_trading::TradingAccountId,
+    instrument_id: &str,
+    status: aeris_trading::OrderStatus,
+) -> aeris_trading::Order {
     use aeris_trading::{
-        ClientOrderId, FixedPoint, Order, OrderId, OrderSide, OrderStatus, OrderType, TimeInForce,
-        TradingAccountId, TradingProvenance,
+        ClientOrderId, FixedPoint, Order, OrderId, OrderSide, OrderType, TimeInForce,
+        TradingProvenance,
     };
-    let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
-    let other = TradingAccountId::try_new("aeris-sim-2").expect("account");
     let point = |units, scale| FixedPoint::try_new(units, scale).expect("point");
     let instrument = |id: &str| aeris_instruments::InstrumentId::try_new(id).expect("id");
-    let order = |id: &str, account: &TradingAccountId, instrument_id: &str, status| Order {
+    Order {
         id: OrderId::try_new(id).expect("order id"),
         client_order_id: ClientOrderId::try_new(id).expect("client id"),
         account_id: account.clone(),
@@ -7578,7 +7602,17 @@ fn watchlist_activity_covers_open_orders_and_positions_of_the_selected_account_o
             source_sequence: 1,
             observed_unix_nanos: 1,
         },
-    };
+    }
+}
+
+#[test]
+fn watchlist_activity_covers_open_orders_and_positions_of_the_selected_account_only() {
+    use aeris_trading::{FixedPoint, OrderStatus, TradingAccountId};
+    let account = TradingAccountId::try_new("aeris-sim-1").expect("account");
+    let other = TradingAccountId::try_new("aeris-sim-2").expect("account");
+    let point = |units, scale| FixedPoint::try_new(units, scale).expect("point");
+    let instrument = |id: &str| aeris_instruments::InstrumentId::try_new(id).expect("id");
+    let order = watchlist_order;
     let orders = vec![
         order(
             "working",
@@ -7628,30 +7662,25 @@ fn watchlist_activity_covers_open_orders_and_positions_of_the_selected_account_o
 
 #[test]
 fn desktop_provider_labels_come_from_runtime_descriptors() {
-    assert_eq!(super::ProviderId("rithmic").display(), "Rithmic");
-    assert_eq!(super::ProviderId("hyperliquid").display(), "Hyperliquid");
-    assert_eq!(super::ProviderId("binance").display(), "Binance");
-    assert_eq!(super::ProviderId("bybit").display(), "Bybit");
-    assert_eq!(super::ProviderId("okx").display(), "OKX");
-    assert_eq!(super::ProviderId("coinbase").display(), "Coinbase");
-    assert_eq!(super::ProviderId("crypto_agg").display(), "Aggregated");
+    for (id, label) in [
+        ("rithmic", "Rithmic"),
+        ("hyperliquid", "Hyperliquid"),
+        ("binance", "Binance"),
+        ("bybit", "Bybit"),
+        ("okx", "OKX"),
+        ("coinbase", "Coinbase"),
+        ("crypto_agg", "Aggregated"),
+    ] {
+        let provider = super::ProviderId(id);
+        assert_eq!(provider.display(), label);
+        assert!(super::provider_chart_types(provider).contains(&super::ChartType::Footprint));
+    }
     // Every provider id round-trips; an id the build does not expose maps to none.
     for descriptor in aeris_market_providers::published_provider_descriptors() {
         let provider = super::ProviderId(descriptor.id);
         assert_eq!(super::ProviderId::find(provider.id()), Some(provider));
     }
     assert_eq!(super::ProviderId::find("unregistered_provider"), None);
-    for provider in [
-        super::ProviderId("rithmic"),
-        super::ProviderId("hyperliquid"),
-        super::ProviderId("binance"),
-        super::ProviderId("bybit"),
-        super::ProviderId("okx"),
-        super::ProviderId("coinbase"),
-        super::ProviderId("crypto_agg"),
-    ] {
-        assert!(super::provider_chart_types(provider).contains(&super::ChartType::Footprint));
-    }
     assert!(
         !super::provider_intervals(super::ProviderId("rithmic")).contains(&ChartInterval::Tick100)
     );

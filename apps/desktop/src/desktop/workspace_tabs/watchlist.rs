@@ -226,8 +226,7 @@ impl TerminalApp {
 
     pub(in crate::desktop) fn move_watchlist_drag(
         &mut self,
-        provider: &str,
-        instrument_id: &str,
+        (provider, instrument_id): (&str, &str),
         pointer_y: f32,
         body_top: f32,
         scroll_offset_y: f32,

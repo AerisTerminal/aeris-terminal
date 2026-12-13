@@ -812,7 +812,7 @@ impl TerminalApp {
     }
 
     fn send_trading_hotkey(&self, hotkey: TradingHotkey, cx: &mut Context<Self>) {
-        let surface = self.active_surface().clone();
+        let surface = self.active_surface();
         // Checked at the key: a replay opened after the confirmation never trades.
         if hotkey != TradingHotkey::KillSwitch && surface.read(cx).recording_replay_on() {
             surface.read(cx).refuse_recording_replay_order();
@@ -835,43 +835,7 @@ impl TerminalApp {
         let pane = surface.read(cx).trading_pane_token.clone();
         match hotkey {
             TradingHotkey::BuyMarket | TradingHotkey::SellMarket => {
-                if self.trading_order_entry_locked(cx) {
-                    return;
-                }
-                let (Some(product), Some(side)) = (
-                    self.active_surface().read(cx).product.clone(),
-                    hotkey.side(),
-                ) else {
-                    return;
-                };
-                // The order ticket's template brackets the order; a template that is no longer
-                // saved refuses it rather than sending it unprotected.
-                let template_id = match surface.read(cx).order_template_choice(cx).template_id() {
-                    Ok(template_id) => template_id,
-                    Err(reason) => {
-                        self.lifecycle
-                            .trading_feedback()
-                            .record_for_pane(&pane, Err(reason.to_string()));
-                        return;
-                    }
-                };
-                let (account_id, quantity, order_type, time_in_force) =
-                    self.trading_order_entry(cx);
-                aeris_desktop::trading::dispatch_simulated_selected_order(
-                    self.lifecycle.trading(),
-                    self.lifecycle.trading_feedback(),
-                    &product,
-                    side,
-                    aeris_desktop::trading::SimulatedOrderSelection {
-                        account_key: account_id,
-                        quantity,
-                        order_type,
-                        time_in_force,
-                        template_id,
-                    },
-                    &pane,
-                    cx,
-                );
+                self.send_market_hotkey(hotkey, cx);
             }
             TradingHotkey::CancelAll => {
                 aeris_desktop::trading::cancel_simulated_accounts(
@@ -899,6 +863,45 @@ impl TerminalApp {
                 );
             }
         }
+    }
+    fn send_market_hotkey(&self, hotkey: TradingHotkey, cx: &mut Context<Self>) {
+        let surface = self.active_surface();
+        let pane = surface.read(cx).trading_pane_token.clone();
+        if self.trading_order_entry_locked(cx) {
+            return;
+        }
+        let (Some(product), Some(side)) = (surface.read(cx).product.clone(), hotkey.side()) else {
+            return;
+        };
+        // The order ticket's template brackets the order; a template that is no longer
+        // saved refuses it rather than sending it unprotected.
+        let template_id = match surface.read(cx).order_template_choice(cx).template_id() {
+            Ok(template_id) => template_id,
+            Err(reason) => {
+                self.lifecycle
+                    .trading_feedback()
+                    .record_for_pane(&pane, Err(reason.to_string()));
+                return;
+            }
+        };
+        let (account_id, quantity, order_type, time_in_force) = self.trading_order_entry(cx);
+        aeris_desktop::trading::dispatch_simulated_selected_order(
+            self.lifecycle.trading(),
+            self.lifecycle.trading_feedback(),
+            &product,
+            aeris_desktop::trading::SimulatedOrderSelection {
+                entry: aeris_desktop::trading::OrderEntry {
+                    side,
+                    account_key: account_id,
+                    quantity,
+                    order_type,
+                    time_in_force,
+                },
+                template_id,
+            },
+            &pane,
+            cx,
+        );
     }
 
     /// Sends the confirmed command against the workspace as it is now. Choosing "Don't ask

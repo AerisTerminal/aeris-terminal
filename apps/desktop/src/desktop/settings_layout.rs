@@ -171,6 +171,41 @@ pub(super) struct SettingDropdown<'a, T> {
 }
 
 impl<T: Clone + 'static> SettingDropdown<'_, T> {
+    fn panel(
+        self,
+        app: &Entity<WorkspaceSurface>,
+        choose: impl Fn(&mut WorkspaceSurface, T, &mut Context<WorkspaceSurface>) + Clone + 'static,
+        theme: &AerisTheme,
+    ) -> MenuPanel {
+        let menu = self.menu;
+        MenuPanel::new(
+            SharedString::from(format!("indicator_setting_{menu}_menu")),
+            MenuPlacement::Anchored {
+                side: MenuSide::Below,
+                align: MenuAlign::Stretch,
+            },
+            theme,
+        )
+        .animate_from(PopupAnimationOrigin::TOP_LEFT)
+        .children(self.choices.into_iter().enumerate().map(|(index, choice)| {
+            let pick = app.clone();
+            let choose = choose.clone();
+            let value = choice.value;
+            MenuRow::compact(
+                SharedString::from(format!("indicator_setting_{menu}_{index}")),
+                choice.label,
+                theme,
+            )
+            .checked(choice.selected)
+            .on_click(move |_, _, cx| {
+                pick.update(cx, |surface, surface_cx| {
+                    surface.close_indicator_settings_menu(surface_cx);
+                    choose(surface, value.clone(), surface_cx);
+                });
+            })
+        }))
+    }
+
     /// A secondary trigger as wide as the swatches, showing the current choice and, while open,
     /// its menu. Picking a choice closes the dropdown before `choose` applies it.
     pub(super) fn render(
@@ -212,34 +247,7 @@ impl<T: Clone + 'static> SettingDropdown<'_, T> {
             });
         });
         let menu = self.menu;
-        let panel = open.then(|| {
-            MenuPanel::new(
-                SharedString::from(format!("indicator_setting_{menu}_menu")),
-                MenuPlacement::Anchored {
-                    side: MenuSide::Below,
-                    align: MenuAlign::Stretch,
-                },
-                theme,
-            )
-            .animate_from(PopupAnimationOrigin::TOP_LEFT)
-            .children(self.choices.into_iter().enumerate().map(|(index, choice)| {
-                let pick = app.clone();
-                let choose = choose.clone();
-                let value = choice.value;
-                MenuRow::compact(
-                    SharedString::from(format!("indicator_setting_{menu}_{index}")),
-                    choice.label,
-                    theme,
-                )
-                .checked(choice.selected)
-                .on_click(move |_, _, cx| {
-                    pick.update(cx, |surface, surface_cx| {
-                        surface.close_indicator_settings_menu(surface_cx);
-                        choose(surface, value.clone(), surface_cx);
-                    });
-                })
-            }))
-        });
+        let panel = open.then(|| self.panel(app, choose, theme));
         let dismiss = app.clone();
         div()
             .w(design_rems(SETTINGS_CONTROL_WIDTH))

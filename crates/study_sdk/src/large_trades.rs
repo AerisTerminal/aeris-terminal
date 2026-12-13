@@ -56,8 +56,7 @@ impl TradeCluster {
 fn choice_spec(
     identifier: &str,
     default: &str,
-    label: &str,
-    description: &str,
+    (label, description): (&str, &str),
     group: &str,
     options: &[(&str, &str)],
     visible_when: Option<StudySettingCondition>,
@@ -138,6 +137,7 @@ fn bool_spec(
 pub fn large_trades_setting_specs() -> Vec<StudySettingSpec> {
     let mut specs = filtering_setting_specs();
     specs.extend(presentation_setting_specs());
+    specs.extend(appearance_setting_specs());
     specs
 }
 
@@ -147,8 +147,10 @@ fn filtering_setting_specs() -> Vec<StudySettingSpec> {
         choice_spec(
             LARGE_TRADES_FILTER_MODE_SETTING,
             "adaptive",
-            "Filter Mode",
-            "Adaptive uses rolling volume statistics; Fixed uses an explicit minimum trade volume.",
+            (
+                "Filter Mode",
+                "Adaptive uses rolling volume statistics; Fixed uses an explicit minimum trade volume.",
+            ),
             "Filtering",
             &[("adaptive", "Adaptive"), ("fixed", "Fixed")],
             None,
@@ -156,8 +158,10 @@ fn filtering_setting_specs() -> Vec<StudySettingSpec> {
         choice_spec(
             LARGE_TRADES_INTENSITY_SETTING,
             "normal",
-            "Sensitivity",
-            "How selective the adaptive volume threshold is.",
+            (
+                "Sensitivity",
+                "How selective the adaptive volume threshold is.",
+            ),
             "Filtering",
             &[
                 ("conservative", "Conservative"),
@@ -206,8 +210,10 @@ fn presentation_setting_specs() -> Vec<StudySettingSpec> {
         choice_spec(
             LARGE_TRADES_CLUSTER_MODE_SETTING,
             "per_bar",
-            "Clustering",
-            "Coalesce consecutive prints by bar or millisecond time window.",
+            (
+                "Clustering",
+                "Coalesce consecutive prints by bar or millisecond time window.",
+            ),
             "Clustering",
             &[
                 ("off", "Off"),
@@ -235,8 +241,10 @@ fn presentation_setting_specs() -> Vec<StudySettingSpec> {
         choice_spec(
             LARGE_TRADES_SIZE_SCALE_SETTING,
             "medium",
-            "Bubble Size",
-            "Relative screen-space radius range for displayed prints.",
+            (
+                "Bubble Size",
+                "Relative screen-space radius range for displayed prints.",
+            ),
             "Display",
             &[("small", "Small"), ("medium", "Medium"), ("large", "Large")],
             None,
@@ -261,6 +269,11 @@ fn presentation_setting_specs() -> Vec<StudySettingSpec> {
             "Display",
             None,
         ),
+    ]
+}
+
+fn appearance_setting_specs() -> Vec<StudySettingSpec> {
+    vec![
         int_spec(
             LARGE_TRADES_FILL_OPACITY_SETTING,
             IntRange {
@@ -609,12 +622,9 @@ fn cluster_trades(
 ) -> Vec<TradeCluster> {
     let price_scale = trades_win.price_scale();
     let qty_scale = trades_win.quantity_scale();
-    let cluster_window_ns = options.cluster_window_ns;
     let n = timestamps.len();
     let mut clusters: Vec<TradeCluster> = Vec::new();
     let mut per_bar_map: BTreeMap<usize, usize> = BTreeMap::new();
-    let first_bar_ts = timestamps[0];
-    let last_bar_ts = timestamps[n - 1];
 
     for t in trades_win.iter() {
         let Some(price) = fixed_point_to_f64(t.price, price_scale) else {
@@ -631,10 +641,10 @@ fn cluster_trades(
         } else {
             t.observed_unix_nanos
         };
-        if ts_ns < first_bar_ts {
+        if ts_ns < timestamps[0] {
             continue;
         }
-        let bar_idx = if ts_ns >= last_bar_ts {
+        let bar_idx = if ts_ns >= timestamps[n - 1] {
             n - 1
         } else {
             timestamps
@@ -648,60 +658,32 @@ fn cluster_trades(
             AggressorSide::Unknown => (qty * 0.5, qty * 0.5),
         };
 
-        match options.cluster_mode {
-            "off" => {
-                clusters.push(TradeCluster {
-                    bar_idx,
-                    anchor_ts_ns,
-                    first_ts_ns: ts_ns,
-                    weighted_price_sum: price * qty,
-                    total_vol: qty,
-                    buy_vol: buy_add,
-                    sell_vol: sell_add,
-                });
-            }
-            "time_window" => {
-                if let Some(last) = clusters.last_mut()
-                    && ts_ns.saturating_sub(last.first_ts_ns) <= cluster_window_ns
-                    && last.bar_idx == bar_idx
-                {
-                    last.weighted_price_sum += price * qty;
-                    last.total_vol += qty;
-                    last.buy_vol += buy_add;
-                    last.sell_vol += sell_add;
-                } else {
-                    clusters.push(TradeCluster {
-                        bar_idx,
-                        anchor_ts_ns,
-                        first_ts_ns: ts_ns,
-                        weighted_price_sum: price * qty,
-                        total_vol: qty,
-                        buy_vol: buy_add,
-                        sell_vol: sell_add,
-                    });
-                }
-            }
+        let target = match options.cluster_mode {
+            "off" => None,
+            "time_window" => clusters.last_mut().filter(|last| {
+                last.bar_idx == bar_idx
+                    && ts_ns.saturating_sub(last.first_ts_ns) <= options.cluster_window_ns
+            }),
             _ => {
-                if let Some(&idx) = per_bar_map.get(&bar_idx) {
-                    let c = &mut clusters[idx];
-                    c.weighted_price_sum += price * qty;
-                    c.total_vol += qty;
-                    c.buy_vol += buy_add;
-                    c.sell_vol += sell_add;
-                } else {
-                    let idx = clusters.len();
-                    per_bar_map.insert(bar_idx, idx);
-                    clusters.push(TradeCluster {
-                        bar_idx,
-                        anchor_ts_ns,
-                        first_ts_ns: ts_ns,
-                        weighted_price_sum: price * qty,
-                        total_vol: qty,
-                        buy_vol: buy_add,
-                        sell_vol: sell_add,
-                    });
-                }
+                let idx = *per_bar_map.entry(bar_idx).or_insert(clusters.len());
+                clusters.get_mut(idx)
             }
+        };
+        if let Some(cluster) = target {
+            cluster.weighted_price_sum += price * qty;
+            cluster.total_vol += qty;
+            cluster.buy_vol += buy_add;
+            cluster.sell_vol += sell_add;
+        } else {
+            clusters.push(TradeCluster {
+                bar_idx,
+                anchor_ts_ns,
+                first_ts_ns: ts_ns,
+                weighted_price_sum: price * qty,
+                total_vol: qty,
+                buy_vol: buy_add,
+                sell_vol: sell_add,
+            });
         }
     }
     clusters
@@ -764,14 +746,14 @@ fn draw_bubbles(
     let LargeTradeBubbles {
         accepted,
         theme,
-        style:
-            BubbleStyle {
-                show_volume,
-                fill_alpha,
-                ring_width,
-                split_by_side,
-            },
+        style,
     } = bubbles;
+    let BubbleStyle {
+        show_volume,
+        fill_alpha,
+        ring_width,
+        split_by_side,
+    } = style;
     let bull_fill = with_alpha(theme.bull, fill_alpha);
     let bear_fill = with_alpha(theme.bear, fill_alpha);
     let bull_ring = with_alpha(theme.bull, 235);
@@ -782,76 +764,49 @@ fn draw_bubbles(
         let label = show_volume.then(|| format_compact_volume(cluster.total_vol));
         let is_buy_dominant = cluster.buy_vol >= cluster.sell_vol;
 
+        let (fill, ring) = if is_buy_dominant {
+            (bull_fill, bull_ring)
+        } else {
+            (bear_fill, bear_ring)
+        };
+        let mut circle = StudyCircleObject {
+            center: StudyPoint::new(cluster.anchor_ts_ns, price),
+            radius_px,
+            dx_px: 0.0,
+            dy_px: 0.0,
+            start_angle_rad: 0.0,
+            sweep_angle_rad: core::f64::consts::TAU,
+            fill_color: Some(fill),
+            border_color: (ring_width > 0).then_some(ring),
+            border_width: ring_width,
+            text: label,
+            text_color: None,
+            text_size: StudyTextSize::Small,
+            x_anchor: StudyHorizontalAnchor::Time,
+            text_overflow: StudyTextOverflow::Hide,
+            text_auto_contrast: true,
+        };
         if split_by_side && cluster.buy_vol > 0.0 && cluster.sell_vol > 0.0 {
             let buy_frac = (cluster.buy_vol / cluster.total_vol).clamp(0.0, 1.0);
             let buy_sweep = core::f64::consts::TAU * buy_frac;
             let sell_sweep = core::f64::consts::TAU - buy_sweep;
             let start = -core::f64::consts::FRAC_PI_2;
-
             scene.create_circle(StudyCircleObject {
-                center: StudyPoint::new(cluster.anchor_ts_ns, price),
-                radius_px,
-                dx_px: 0.0,
-                dy_px: 0.0,
                 start_angle_rad: start,
                 sweep_angle_rad: buy_sweep,
                 fill_color: Some(bull_fill),
                 border_color: (ring_width > 0).then_some(bull_ring),
                 border_width: ring_width,
                 text: None,
-                text_color: None,
-                text_size: StudyTextSize::Small,
-                x_anchor: StudyHorizontalAnchor::Time,
-                text_overflow: StudyTextOverflow::Hide,
-                text_auto_contrast: true,
+                ..circle
             })?;
-
-            let dominant_fill = if is_buy_dominant {
-                bull_fill
-            } else {
-                bear_fill
-            };
-            scene.create_circle(StudyCircleObject {
-                center: StudyPoint::new(cluster.anchor_ts_ns, price),
-                radius_px,
-                dx_px: 0.0,
-                dy_px: 0.0,
-                start_angle_rad: start + buy_sweep,
-                sweep_angle_rad: sell_sweep,
-                fill_color: Some(bear_fill),
-                border_color: (ring_width > 0).then_some(bear_ring),
-                border_width: ring_width,
-                text: label,
-                text_color: Some(dominant_fill),
-                text_size: StudyTextSize::Small,
-                x_anchor: StudyHorizontalAnchor::Time,
-                text_overflow: StudyTextOverflow::Hide,
-                text_auto_contrast: true,
-            })?;
-        } else {
-            let (fill, ring) = if is_buy_dominant {
-                (bull_fill, bull_ring)
-            } else {
-                (bear_fill, bear_ring)
-            };
-            scene.create_circle(StudyCircleObject {
-                center: StudyPoint::new(cluster.anchor_ts_ns, price),
-                radius_px,
-                dx_px: 0.0,
-                dy_px: 0.0,
-                start_angle_rad: 0.0,
-                sweep_angle_rad: core::f64::consts::TAU,
-                fill_color: Some(fill),
-                border_color: (ring_width > 0).then_some(ring),
-                border_width: ring_width,
-                text: label,
-                text_color: None,
-                text_size: StudyTextSize::Small,
-                x_anchor: StudyHorizontalAnchor::Time,
-                text_overflow: StudyTextOverflow::Hide,
-                text_auto_contrast: true,
-            })?;
+            circle.start_angle_rad = start + buy_sweep;
+            circle.sweep_angle_rad = sell_sweep;
+            circle.fill_color = Some(bear_fill);
+            circle.border_color = (ring_width > 0).then_some(bear_ring);
+            circle.text_color = Some(fill);
         }
+        scene.create_circle(circle)?;
     }
 
     Ok(())

@@ -262,14 +262,7 @@ pub(super) fn workspace_side_panel(state: WorkspaceSidePanelState<'_>) -> impl I
         watchlist: Some(watchlist),
         theme,
     };
-    let mut dock = div()
-        .id(("workspace_side_panel", workspace_id))
-        .w(px(geometry.total_width))
-        .h_full()
-        .flex_none()
-        .relative()
-        .flex()
-        .overflow_hidden();
+    let mut dock = dock_frame(workspace_id, geometry.total_width);
     for slot in dock_slots(visible, split_ratio) {
         if slot.split_before {
             dock = dock.child(side_panel_split_handle(workspace_id));
@@ -303,6 +296,16 @@ pub(super) fn workspace_side_panel(state: WorkspaceSidePanelState<'_>) -> impl I
         });
     })
     .children((geometry.flexible_count > 0).then(|| side_panel_width_resize_handle(workspace_id)))
+}
+fn dock_frame(workspace_id: u64, width: f32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(("workspace_side_panel", workspace_id))
+        .w(px(width))
+        .h_full()
+        .flex_none()
+        .relative()
+        .flex()
+        .overflow_hidden()
 }
 
 /// Shared header of every docked panel: title, panel-specific actions, then close.

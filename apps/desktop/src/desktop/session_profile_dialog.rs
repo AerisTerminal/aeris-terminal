@@ -215,28 +215,137 @@ fn count_label<T: Copy + ToString>(count: T) -> SharedString {
     count.to_string().into()
 }
 
-fn switch_row(
-    id: &'static str,
-    label: &'static str,
-    description: &'static str,
-    checked: bool,
-    on_change: impl Fn(&mut WorkspaceSurface, bool, &mut Context<WorkspaceSurface>) + 'static,
-    app: &Entity<WorkspaceSurface>,
-    theme: &AerisTheme,
-) -> AnyElement {
-    let update = app.clone();
-    div()
-        .py_1()
-        .child(
-            SwitchRow::new(id, label, checked, theme)
-                .description(description)
-                .on_change(move |checked, _, _, cx| {
-                    update.update(cx, |surface, surface_cx| {
-                        on_change(surface, checked, surface_cx);
-                    });
-                }),
+struct ProfileControls<'a> {
+    app: &'a Entity<WorkspaceSurface>,
+    theme: &'a AerisTheme,
+    open_menu: Option<&'a str>,
+}
+
+impl ProfileControls<'_> {
+    fn switch_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        description: &'static str,
+        checked: bool,
+        on_change: impl Fn(&mut WorkspaceSurface, bool, &mut Context<WorkspaceSurface>) + 'static,
+    ) -> AnyElement {
+        let app = self.app;
+        let theme = self.theme;
+        let update = app.clone();
+        div()
+            .py_1()
+            .child(
+                SwitchRow::new(id, label, checked, theme)
+                    .description(description)
+                    .on_change(move |checked, _, _, cx| {
+                        update.update(cx, |surface, surface_cx| {
+                            on_change(surface, checked, surface_cx);
+                        });
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn numeric_row<T: Clone + 'static>(
+        &self,
+        menu: &'static str,
+        label: &'static str,
+        description: &'static str,
+        choices: Vec<DropdownChoice<T>>,
+        choose: impl Fn(&mut WorkspaceSurface, T, &mut Context<WorkspaceSurface>) + Clone + 'static,
+    ) -> AnyElement {
+        let control = SettingDropdown {
+            menu,
+            label,
+            open_menu: self.open_menu,
+            enabled: true,
+            choices,
+        }
+        .render(self.app, choose, self.theme);
+        setting_row(label, description, control, self.theme)
+    }
+
+    fn calculation_group(&self, volume: SessionVolumeProfileSettings) -> AnyElement {
+        settings_group(
+            tr!(chart_menu::CALCULATION),
+            [
+                self.numeric_row(
+                    "volume_profile_sessions",
+                    tr!(chart_menu::SESSIONS_PER_PROFILE),
+                    tr!(chart_menu::SESSIONS_PER_PROFILE_DESCRIPTION),
+                    numeric_choices(
+                        &SESSIONS_PER_PROFILE,
+                        volume.sessions_per_profile,
+                        count_label,
+                    ),
+                    |surface, sessions, cx| {
+                        surface.edit_volume_profile_draft(
+                            |volume| volume.sessions_per_profile = sessions,
+                            cx,
+                        );
+                    },
+                ),
+                self.numeric_row(
+                    "volume_profile_rows",
+                    tr!(chart_menu::PROFILE_ROWS),
+                    tr!(chart_menu::PROFILE_ROWS_DESCRIPTION),
+                    numeric_choices(&PROFILE_ROW_COUNTS, volume.row_count, count_label),
+                    |surface, rows, cx| {
+                        surface.edit_volume_profile_draft(|volume| volume.row_count = rows, cx);
+                    },
+                ),
+                self.numeric_row(
+                    "volume_profile_value_area",
+                    tr!(chart_menu::VALUE_AREA),
+                    tr!(chart_menu::VALUE_AREA_DESCRIPTION),
+                    numeric_choices(
+                        &VALUE_AREA_PERCENTS,
+                        volume.value_area_percent,
+                        percent_label,
+                    ),
+                    |surface, percent, cx| {
+                        surface.edit_volume_profile_draft(
+                            |volume| volume.value_area_percent = percent,
+                            cx,
+                        );
+                    },
+                ),
+            ],
+            self.theme,
         )
-        .into_any_element()
+    }
+
+    fn display_group(&self, volume: SessionVolumeProfileSettings) -> AnyElement {
+        settings_group(
+            tr!(chart_menu::DISPLAY),
+            [
+                self.switch_row(
+                    "volume_profile_developing",
+                    tr!(chart_menu::SHOW_DEVELOPING),
+                    tr!(chart_menu::SHOW_DEVELOPING_DESCRIPTION),
+                    volume.show_developing,
+                    |surface, shown, cx| {
+                        surface
+                            .edit_volume_profile_draft(|volume| volume.show_developing = shown, cx);
+                    },
+                ),
+                self.switch_row(
+                    "volume_profile_naked_levels",
+                    tr!(chart_menu::EXTEND_NAKED_LEVELS),
+                    tr!(chart_menu::EXTEND_NAKED_LEVELS_DESCRIPTION),
+                    volume.extend_naked_levels,
+                    |surface, extended, cx| {
+                        surface.edit_volume_profile_draft(
+                            |volume| volume.extend_naked_levels = extended,
+                            cx,
+                        );
+                    },
+                ),
+            ],
+            self.theme,
+        )
+    }
 }
 
 fn volume_profile_groups(
@@ -245,120 +354,15 @@ fn volume_profile_groups(
     volume: SessionVolumeProfileSettings,
     theme: &AerisTheme,
 ) -> [AnyElement; 2] {
-    let open_menu = dialog.menu.as_deref();
-    let sessions = SettingDropdown {
-        menu: "volume_profile_sessions",
-        label: tr!(chart_menu::SESSIONS_PER_PROFILE),
-        open_menu,
-        enabled: true,
-        choices: numeric_choices(
-            &SESSIONS_PER_PROFILE,
-            volume.sessions_per_profile,
-            count_label,
-        ),
-    }
-    .render(
+    let controls = ProfileControls {
         app,
-        |surface, sessions, cx| {
-            surface.edit_volume_profile_draft(|volume| volume.sessions_per_profile = sessions, cx);
-        },
         theme,
-    );
-    let rows = SettingDropdown {
-        menu: "volume_profile_rows",
-        label: tr!(chart_menu::PROFILE_ROWS),
-        open_menu,
-        enabled: true,
-        choices: numeric_choices(&PROFILE_ROW_COUNTS, volume.row_count, count_label),
-    }
-    .render(
-        app,
-        |surface, rows, cx| surface.edit_volume_profile_draft(|volume| volume.row_count = rows, cx),
-        theme,
-    );
-    let value_area = SettingDropdown {
-        menu: "volume_profile_value_area",
-        label: tr!(chart_menu::VALUE_AREA),
-        open_menu,
-        enabled: true,
-        choices: numeric_choices(
-            &VALUE_AREA_PERCENTS,
-            volume.value_area_percent,
-            percent_label,
-        ),
-    }
-    .render(
-        app,
-        |surface, percent, cx| {
-            surface.edit_volume_profile_draft(|volume| volume.value_area_percent = percent, cx);
-        },
-        theme,
-    );
+        open_menu: dialog.menu.as_deref(),
+    };
     [
-        settings_group(
-            tr!(chart_menu::CALCULATION),
-            [
-                setting_row(
-                    tr!(chart_menu::SESSIONS_PER_PROFILE),
-                    tr!(chart_menu::SESSIONS_PER_PROFILE_DESCRIPTION),
-                    sessions,
-                    theme,
-                ),
-                setting_row(
-                    tr!(chart_menu::PROFILE_ROWS),
-                    tr!(chart_menu::PROFILE_ROWS_DESCRIPTION),
-                    rows,
-                    theme,
-                ),
-                setting_row(
-                    tr!(chart_menu::VALUE_AREA),
-                    tr!(chart_menu::VALUE_AREA_DESCRIPTION),
-                    value_area,
-                    theme,
-                ),
-            ],
-            theme,
-        ),
-        volume_profile_display_group(app, volume, theme),
+        controls.calculation_group(volume),
+        controls.display_group(volume),
     ]
-}
-
-fn volume_profile_display_group(
-    app: &Entity<WorkspaceSurface>,
-    volume: SessionVolumeProfileSettings,
-    theme: &AerisTheme,
-) -> AnyElement {
-    settings_group(
-        tr!(chart_menu::DISPLAY),
-        [
-            switch_row(
-                "volume_profile_developing",
-                tr!(chart_menu::SHOW_DEVELOPING),
-                tr!(chart_menu::SHOW_DEVELOPING_DESCRIPTION),
-                volume.show_developing,
-                |surface, shown, cx| {
-                    surface.edit_volume_profile_draft(|volume| volume.show_developing = shown, cx);
-                },
-                app,
-                theme,
-            ),
-            switch_row(
-                "volume_profile_naked_levels",
-                tr!(chart_menu::EXTEND_NAKED_LEVELS),
-                tr!(chart_menu::EXTEND_NAKED_LEVELS_DESCRIPTION),
-                volume.extend_naked_levels,
-                |surface, extended, cx| {
-                    surface.edit_volume_profile_draft(
-                        |volume| volume.extend_naked_levels = extended,
-                        cx,
-                    );
-                },
-                app,
-                theme,
-            ),
-        ],
-        theme,
-    )
 }
 
 pub(super) fn session_profile_dialog_layer(

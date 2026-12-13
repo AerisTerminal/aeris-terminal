@@ -159,7 +159,10 @@ fn apply_side(side: &mut BTreeMap<i64, u32>, levels: &[OrderBookLevel], replace:
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "The depth probe intentionally rounds to integer micro-units for its price keys"
+)]
 fn price_key(price: f64) -> i64 {
     (price * 1_000_000.0).round() as i64
 }

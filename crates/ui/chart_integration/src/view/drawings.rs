@@ -289,7 +289,7 @@ impl AerisChartView {
         self.instrument_price_increment
             .filter(|&increment| increment > 0)
             .and_then(|increment| increment.to_f64())
-            .map(|increment| increment / self.price_divisor)
+            .map(|increment| increment / self.divisors.price)
             .filter(|tick| tick.is_finite() && *tick > 0.0)
             .unwrap_or_else(|| price_format_min_move(self.instrument_price_precision))
     }

@@ -38,9 +38,17 @@ pub(super) struct ExecutionOutput {
 }
 type Output = Result<ExecutionOutput, String>;
 
+struct TradeSnapshot {
+    trades: VecDeque<RetainedMarketTrade>,
+    session_generation: u64,
+    source_watermark: u64,
+    price_scale: u8,
+    quantity_scale: u8,
+}
+
 struct LiveInput {
     quote: Option<(TopOfBookQuote, u8, u8)>,
-    trades: Option<(VecDeque<RetainedMarketTrade>, u64, u64, u8, u8)>,
+    trades: Option<TradeSnapshot>,
     depth: Option<(OrderBook, u8, u8)>,
     open_interest: Vec<StudyOpenInterestSample>,
     liquidations: Vec<StudyVenueLiquidations>,
@@ -52,14 +60,12 @@ impl LiveInput {
             quote: value
                 .quote
                 .map(|q| (q.quote.clone(), q.price_scale, q.quantity_scale)),
-            trades: value.trades.map(|t| {
-                (
-                    t.trades.clone(),
-                    t.session_generation,
-                    t.source_watermark,
-                    t.price_scale,
-                    t.quantity_scale,
-                )
+            trades: value.trades.map(|window| TradeSnapshot {
+                trades: window.trades.clone(),
+                session_generation: window.session_generation,
+                source_watermark: window.source_watermark,
+                price_scale: window.price_scale,
+                quantity_scale: window.quantity_scale,
             }),
             depth: value
                 .depth
@@ -75,10 +81,15 @@ impl LiveInput {
                 .quote
                 .as_ref()
                 .map(|(q, p, s)| StudyQuoteView::new(q, *p, *s)),
-            trades: self
-                .trades
-                .as_ref()
-                .map(|(t, g, w, p, s)| StudyTradeWindow::new(t, *g, *w, *p, *s)),
+            trades: self.trades.as_ref().map(|window| {
+                StudyTradeWindow::new(
+                    &window.trades,
+                    window.session_generation,
+                    window.source_watermark,
+                    window.price_scale,
+                    window.quantity_scale,
+                )
+            }),
             depth: self
                 .depth
                 .as_ref()
@@ -203,8 +214,7 @@ impl Executor {
         outputs: Vec<StudyOutputBuffer>,
         style_overlay: StudyStyleOverlay,
         scene: StudySceneState,
-        state: Option<NativeStudyState>,
-        intrabar_state: Option<NativeStudyState>,
+        states: (Option<NativeStudyState>, Option<NativeStudyState>),
     ) -> Output {
         if self.is_busy() {
             return Err(BUSY_DETAIL.into());
@@ -232,8 +242,8 @@ impl Executor {
             outputs,
             style_overlay,
             scene,
-            state,
-            intrabar_state,
+            state: states.0,
+            intrabar_state: states.1,
             reply,
         };
         self.jobs

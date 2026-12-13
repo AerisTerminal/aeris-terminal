@@ -98,6 +98,7 @@ pub enum ReplayEntry {
 
 impl ReplayEntry {
     /// Price from which protection for the entry is measured.
+    #[must_use]
     pub const fn reference_price(self, side: OrderSide, close: FixedPoint) -> FixedPoint {
         match self {
             Self::Market => close,
@@ -1188,7 +1189,7 @@ mod tests {
             2
         );
         replay.cancel(entry).expect("cancel entry");
-        assert!(replay.orders().is_empty());
+        assert_eq!(replay.orders().len(), 0);
         assert!(replay.fills().next().is_none());
     }
 

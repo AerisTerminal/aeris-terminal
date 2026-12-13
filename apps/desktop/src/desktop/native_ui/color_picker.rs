@@ -206,16 +206,8 @@ impl ColorPicker {
     }
 }
 
-impl RenderOnce for ColorPicker {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = self.theme.colors;
-        let theme = self.theme;
-        let animation_id = self.id.clone();
-        let pointer = window.use_keyed_state(
-            ElementId::NamedChild(Arc::new(self.id.clone()), "pointer".into()),
-            cx,
-            |_, _| PickerPointer::default(),
-        );
+impl ColorPicker {
+    fn watch_hex_input(&self, window: &mut Window, cx: &mut App) {
         let typing = window.use_keyed_state(
             ElementId::NamedChild(Arc::new(self.id.clone()), "typing".into()),
             cx,
@@ -232,12 +224,14 @@ impl RenderOnce for ColorPicker {
                 typing.watched = Some((input_id, subscription));
             }
         });
+    }
+    fn selection(&self, pointer: &PickerPointer) -> (String, Hsva) {
+        let colors = self.theme.colors;
         let default = colors.swatch_default;
         let normalized = normalize_hex_color(&self.current).unwrap_or_else(|| default.css_hex());
         // The last picked color is exact while it is still the current value; a hex value alone
         // loses the hue of greys and rounds the handles to 8-bit steps.
         let selected = pointer
-            .read(cx)
             .picked
             .filter(|picked| same_hex_color(&hsva_hex(*picked), &normalized))
             .or_else(|| parse_hex_color(&normalized))
@@ -249,6 +243,22 @@ impl RenderOnce for ColorPicker {
                     default.alpha(),
                 )
             });
+        (normalized, selected)
+    }
+}
+
+impl RenderOnce for ColorPicker {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let colors = self.theme.colors;
+        let theme = self.theme;
+        let animation_id = self.id.clone();
+        let pointer = window.use_keyed_state(
+            ElementId::NamedChild(Arc::new(self.id.clone()), "pointer".into()),
+            cx,
+            |_, _| PickerPointer::default(),
+        );
+        self.watch_hex_input(window, cx);
+        let (normalized, selected) = self.selection(pointer.read(cx));
         let picking = Picking {
             base: selected,
             pointer,
@@ -779,7 +789,7 @@ mod tests {
     impl Render for PickerHarness {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let view = cx.entity();
-            let picks = self.picks.clone();
+            let picks = Rc::clone(&self.picks);
             div().size_full().relative().child(
                 div()
                     .absolute()
@@ -816,7 +826,7 @@ mod tests {
     #[gpui::test]
     fn dragging_on_the_color_field_follows_the_pointer_continuously(cx: &mut TestAppContext) {
         let picks = Rc::new(RefCell::new(Vec::new()));
-        let harness_picks = picks.clone();
+        let harness_picks = Rc::clone(&picks);
         let (_, cx) = cx.add_window_view(move |window, cx| {
             gpui_base::init(cx);
             PickerHarness {
@@ -874,7 +884,7 @@ mod tests {
     #[gpui::test]
     fn a_typed_hex_color_is_selected_once_it_is_complete(cx: &mut TestAppContext) {
         let picks = Rc::new(RefCell::new(Vec::new()));
-        let harness_picks = picks.clone();
+        let harness_picks = Rc::clone(&picks);
         let (harness, cx) = cx.add_window_view(move |window, cx| {
             gpui_base::init(cx);
             PickerHarness {

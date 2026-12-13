@@ -6,16 +6,16 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::Receiver,
     },
     time::{Duration, Instant},
 };
 
 use aeris_coinbase_market_adapter::{
-    COINBASE_WS_URL, CoinbaseBookApplyOutcome, CoinbaseBookState, CoinbaseCatalog,
-    CoinbaseHttpClient, CoinbaseHttpConfig, CoinbaseMarketKind, CoinbaseWsEvent, build_subscribe,
-    build_unsubscribe, coinbase_interval_for_period, decode_l2_events, decode_ws_trades,
-    parse_provider_symbol, parse_ws_frame,
+    COINBASE_WS_URL, CoinbaseBookApplyOutcome, CoinbaseBookState, CoinbaseHttpClient,
+    CoinbaseHttpConfig, CoinbaseMarketKind, CoinbaseWsEvent, build_subscribe, build_unsubscribe,
+    coinbase_interval_for_period, decode_l2_events, decode_ws_trades, parse_provider_symbol,
+    parse_ws_frame,
 };
 use aeris_crypto_common::{CryptoError, CryptoResult, TradeDedupRing};
 use aeris_market_data::BarPeriod;
@@ -23,12 +23,12 @@ use aeris_market_runtime::engine::{
     MarketStream, ProviderCapabilities as EngineProviderCapabilities, StreamRequirements,
 };
 use aeris_market_runtime::{
-    ProviderCatalogRejectionReason, ProviderCatalogSymbol, ProviderConnectionKind,
-    ProviderDailyBarCadence, ProviderFeedLevel, ProviderPresentationDescriptor,
+    ProviderCatalogSymbol, ProviderConnectionKind, ProviderDailyBarCadence, ProviderFeedLevel,
+    ProviderPresentationDescriptor,
     plugin::{
-        AlertDemandUpdate, CalendarBarStamp, CandleDemandPolicy, CatalogPublisher,
+        AlertDemandUpdate, CalendarBarStamp, CandleAdmission, CandleDemandPolicy, CatalogPublisher,
         CatalogSessionBinding, ConcurrencyLimits, DemandFlushPolicy, DepthCapabilities, LiveModel,
-        ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor, ProviderEventSink,
+        ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor,
         ProviderHistoryCapabilities, ProviderRecoveryPolicy, ProviderRuntimeSpec, QuoteCapability,
         ReconnectPolicy, TradeDemandPolicy,
     },
@@ -37,11 +37,11 @@ use aeris_observability::diagnostic;
 use aeris_platform_runtime::{MarketSocket, MarketSocketPoll};
 
 use crate::crypto_runtime::{
-    CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CONNECT_TIMEOUT, CryptoCatalogControl,
-    CryptoCatalogEvent, CryptoDemand, CryptoEventSender, CryptoHistorySource,
-    CryptoInstrumentDemand, CryptoRealtimeControl, CryptoRealtimeEvent, CryptoTradeBatcher,
-    READ_TIMEOUT, SharedCryptoCatalogs, build_install_instrument, crypto_provider_spec, emit_data,
-    emit_lifecycle, next_session_sink, now_unix_nanos, publish_catalog_event, reject_catalog,
+    CONNECT_TIMEOUT, CatalogWorker, CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand,
+    CryptoEventSender, CryptoHistorySource, CryptoInstrument, CryptoInstrumentDemand,
+    CryptoRealtimeControl, CryptoRealtimeEvent, CryptoWorkerConfig, DirectFeed, DirectSockets,
+    READ_TIMEOUT, SharedCryptoCatalogs, SocketStatus, crypto_provider_spec, now_unix_nanos,
+    run_direct,
 };
 
 pub(crate) const COINBASE_PUBLIC_ACCOUNT_ID: &str = "coinbase-public";
@@ -109,7 +109,7 @@ const COINBASE_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     live_model: LiveModel::TradeBuilt,
     calendar_bar_stamp: CalendarBarStamp::TradingDateMidnightUtc,
     overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-    candle_requires_connected: false,
+    candle_admission: CandleAdmission::CurrentGeneration,
     candle_correction_detail: "Coinbase candle replacement requires covering history",
     candle_wire_interval: None,
     candle_demand_policy: CandleDemandPolicy::SessionManaged,
@@ -128,10 +128,12 @@ pub(crate) fn provider_spec(
         COINBASE_DESCRIPTOR,
         CryptoHistorySource::Coinbase(CoinbaseHttpClient::default()),
         realtime_enabled,
-        CATALOG_WORKER_NAME,
-        PROVIDER_WORKER_NAME,
-        "Coinbase live session is recovering",
-        coinbase_interval_for_period,
+        CryptoWorkerConfig {
+            catalog_worker_name: CATALOG_WORKER_NAME,
+            realtime_worker_name: PROVIDER_WORKER_NAME,
+            recovering_detail: "Coinbase live session is recovering",
+            interval_for_period: coinbase_interval_for_period,
+        },
         move |controls, events, ws_gen, stop| {
             run_catalog(controls, events, ws_gen, stop, &shared_catalogs);
         },
@@ -149,7 +151,6 @@ pub(crate) fn coinbase_supported_period(period: BarPeriod) -> Result<(), String>
     crate::resample::supports_or_derives(period, COINBASE_NATIVE_SECONDS)
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_catalog(
     controls: &Receiver<CryptoCatalogControl>,
     events: &CatalogPublisher<CryptoCatalogEvent>,
@@ -157,158 +158,50 @@ fn run_catalog(
     stop: &Arc<AtomicBool>,
     shared_catalogs: &SharedCryptoCatalogs,
 ) {
-    let mut catalog: Option<Arc<CoinbaseCatalog>> = None;
-    let mut fetched_at: Option<Instant> = None;
-    let mut selection_generation: u64 = 0;
-    let mut next_refresh = Instant::now();
+    CatalogWorker {
+        controls,
+        events,
+        ws_generation,
+        stop,
+        provider: "coinbase",
+    }
+    .run(
+        |refresh| {
+            let loaded = shared_catalogs.get_or_fetch_coinbase(refresh)?;
 
-    loop {
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let wait = if catalog.is_none() {
-            CATALOG_POLL_INTERVAL
-        } else {
-            next_refresh
-                .saturating_duration_since(Instant::now())
-                .min(CATALOG_POLL_INTERVAL)
-        };
-        match controls.recv_timeout(wait) {
-            Ok(CryptoCatalogControl::Search(search)) => {
-                if catalog.is_none() {
-                    match shared_catalogs.get_or_fetch_coinbase(false) {
-                        Ok(loaded) => {
-                            catalog = Some(loaded);
-                            fetched_at = Some(Instant::now());
-                            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                        }
-                        Err(_error) => {
-                            if reject_catalog(
-                                events,
-                                search.consumer_id,
-                                "coinbase",
-                                search.search_generation,
-                                ProviderCatalogRejectionReason::SearchRejected,
-                                false,
-                                stop,
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
+            Ok(loaded)
+        },
+        |cat, search, generation| {
+            cat.search(
+                &search.query,
+                usize::try_from(search.maximum_results).unwrap_or(50),
+                search.consumer_id,
+                generation,
+                search.search_generation,
+            )
+        },
+        |cat, select, selection_generation| {
+            let item = cat.get(&select.symbol)?;
+            Some(
+                CryptoInstrument {
+                    instrument_id: item.instrument_id.clone(),
+                    provider_symbol: item.provider_symbol.clone(),
+                    display_symbol: item.display_symbol.clone(),
+                    venue_id: item.kind.exchange_label().to_string(),
+                    quantity_decimals: item.quantity_decimals,
+                    tick_size_fixed: item.tick_size_fixed,
+                    is_spot: item.kind == CoinbaseMarketKind::Spot,
+                    quote_asset: &item.quote_asset,
                 }
-                if let Some(cat) = catalog.as_ref() {
-                    let result = cat.search(
-                        &search.query,
-                        usize::try_from(search.maximum_results).unwrap_or(50),
-                        search.consumer_id,
-                        ws_generation.load(Ordering::Acquire).max(1),
-                        search.search_generation,
-                    );
-                    if publish_catalog_event(
-                        events,
-                        CryptoCatalogEvent::SearchCompleted(result),
-                        stop,
-                    ) {
-                        return;
-                    }
-                }
-            }
-            Ok(CryptoCatalogControl::Select(select)) => {
-                if catalog.is_none() {
-                    match shared_catalogs.get_or_fetch_coinbase(false) {
-                        Ok(loaded) => {
-                            catalog = Some(loaded);
-                            fetched_at = Some(Instant::now());
-                            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                        }
-                        Err(_error) => {
-                            if reject_catalog(
-                                events,
-                                select.consumer_id,
-                                "coinbase",
-                                select.selection_generation,
-                                ProviderCatalogRejectionReason::InstrumentUnavailable,
-                                true,
-                                stop,
-                            ) {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                let Some(item) = catalog.as_ref().and_then(|c| c.get(&select.symbol)) else {
-                    if reject_catalog(
-                        events,
-                        select.consumer_id,
-                        "coinbase",
-                        select.selection_generation,
-                        ProviderCatalogRejectionReason::InstrumentUnavailable,
-                        true,
-                        stop,
-                    ) {
-                        return;
-                    }
-                    continue;
-                };
-                selection_generation = selection_generation.saturating_add(1).max(1);
-                let install = build_install_instrument(
+                .install(
                     "coinbase",
                     COINBASE_PUBLIC_ENTITLEMENT_ID,
                     ws_generation.load(Ordering::Acquire),
                     selection_generation,
-                    item.instrument_id.clone(),
-                    item.provider_symbol.clone(),
-                    item.display_symbol.clone(),
-                    item.kind.exchange_label().to_string(),
-                    item.quantity_decimals,
-                    item.tick_size_fixed,
-                    item.kind == CoinbaseMarketKind::Spot,
-                    &item.quote_asset,
-                );
-                if publish_catalog_event(
-                    events,
-                    CryptoCatalogEvent::SelectionResolved {
-                        consumer_id: select.consumer_id,
-                        command_generation: select.selection_generation,
-                        instrument: install,
-                    },
-                    stop,
-                ) {
-                    return;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-
-        if let Some(at) = fetched_at {
-            next_refresh = next_refresh.max(at + CATALOG_REFRESH_INTERVAL);
-        }
-        if catalog.is_some() && Instant::now() >= next_refresh {
-            match shared_catalogs.get_or_fetch_coinbase(true) {
-                Ok(loaded) => {
-                    catalog = Some(loaded);
-                    fetched_at = Some(Instant::now());
-                    next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                }
-                Err(error) => {
-                    next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                    if publish_catalog_event(
-                        events,
-                        CryptoCatalogEvent::RefreshFailed {
-                            detail: error.into_message(),
-                        },
-                        stop,
-                    ) {
-                        return;
-                    }
-                }
-            }
-        }
-    }
+                ),
+            )
+        },
+    );
 }
 
 struct CoinbaseSocket {
@@ -428,7 +321,6 @@ fn find_coinbase_instrument<'a>(
     })
 }
 
-#[allow(clippy::too_many_lines)]
 fn run_realtime(
     controls: &Receiver<CryptoRealtimeControl>,
     events: &CryptoEventSender,
@@ -436,225 +328,148 @@ fn run_realtime(
     ws_generation: &Arc<AtomicU64>,
     wake: &ProviderCoordinatorWake,
 ) {
-    let mut demand = CryptoDemand::default();
     let mut http_client = CoinbaseHttpClient::default();
-
-    let mut reconnect = None;
-
-    loop {
-        let Some(sink) = next_session_sink(controls, stop, &mut demand, &mut reconnect) else {
-            return;
-        };
-
-        let generation = sink.epoch.get().get();
-        ws_generation.store(generation, Ordering::Release);
-        if !emit_lifecycle(
-            sink,
-            events,
-            CryptoRealtimeEvent::Connecting(generation),
-            wake,
-            stop,
-        ) {
-            return;
+    run_direct(
+        controls,
+        events,
+        stop,
+        ws_generation,
+        wake,
+        |feed, demand| {
+            feed.drive(
+                controls,
+                demand,
+                CoinbaseSession {
+                    ws: CoinbaseSocket::new(),
+                    http_client: &mut http_client,
+                    books: BTreeMap::new(),
+                    trade_dedup: BTreeMap::new(),
+                    backfilled_trades: BTreeSet::new(),
+                    last_ping: Instant::now(),
+                },
+            )
+        },
+    );
+}
+struct CoinbaseSession<'a> {
+    ws: CoinbaseSocket,
+    http_client: &'a mut CoinbaseHttpClient,
+    books: BTreeMap<String, CoinbaseBookState>,
+    trade_dedup: BTreeMap<String, TradeDedupRing<String>>,
+    backfilled_trades: BTreeSet<String>,
+    last_ping: Instant,
+}
+impl DirectSockets for CoinbaseSession<'_> {
+    fn close(&mut self) {
+        self.ws.close();
+    }
+    fn reconcile(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus {
+        let Self { ws, books, .. } = self;
+        let stop = feed.stop;
+        let mut desired_trades = BTreeSet::new();
+        for t in &demand.trades {
+            if let Ok(sym) = parse_provider_symbol(&t.provider_symbol) {
+                desired_trades.insert(sym.product_id);
+            }
         }
-
-        let mut ws = CoinbaseSocket::new();
-        let mut books: BTreeMap<String, CoinbaseBookState> = BTreeMap::new();
-        let mut trade_dedup: BTreeMap<String, TradeDedupRing<String>> = BTreeMap::new();
-        let mut backfilled_trades: BTreeSet<String> = BTreeSet::new();
-        let mut seq: u64 = 0;
-        let mut demand_dirty = true;
-        let mut connected = false;
-        let mut failed = false;
-        let mut trade_batcher = CryptoTradeBatcher::new();
-        let mut last_ping = Instant::now();
-
-        'session: loop {
-            if stop.load(Ordering::Acquire) {
-                trade_batcher.clear();
-                ws.close();
-                return;
+        let mut desired_l2 = BTreeSet::new();
+        for inst in demand.quotes.iter().chain(&demand.books) {
+            if let Ok(sym) = parse_provider_symbol(&inst.provider_symbol) {
+                desired_l2.insert(sym.product_id);
             }
-            while let Ok(ctrl) = controls.try_recv() {
-                match ctrl {
-                    CryptoRealtimeControl::Connect(next) => {
-                        trade_batcher.clear();
-                        ws.close();
-                        reconnect = Some(next);
-                        break 'session;
-                    }
-                    CryptoRealtimeControl::Stop => {
-                        trade_batcher.clear();
-                        ws.close();
-                        break 'session;
-                    }
-                    CryptoRealtimeControl::Subscribe(next) => {
-                        demand = next;
-                        demand_dirty = true;
-                    }
-                }
-            }
-
-            if demand_dirty {
-                let mut desired_trades = BTreeSet::new();
-                for t in &demand.trades {
-                    if let Ok(sym) = parse_provider_symbol(&t.provider_symbol) {
-                        desired_trades.insert(sym.product_id);
-                    }
-                }
-                let mut desired_l2 = BTreeSet::new();
-                for inst in demand.quotes.iter().chain(&demand.books) {
-                    if let Ok(sym) = parse_provider_symbol(&inst.provider_symbol) {
-                        desired_l2.insert(sym.product_id);
-                    }
-                }
-                books.retain(|id, _| desired_l2.contains(id));
-                if ws.reconcile(&desired_trades, &desired_l2, stop).is_err() {
-                    failed = true;
-                    break 'session;
-                }
-                backfill_coinbase_trades(
-                    &demand,
-                    &mut backfilled_trades,
-                    &mut http_client,
-                    &mut trade_dedup,
-                    &mut trade_batcher,
-                    sink,
-                    events,
-                    wake,
-                    stop,
-                    generation,
-                    &mut seq,
-                );
-                demand_dirty = false;
-                if !connected && ws.socket.is_some() {
-                    if !emit_lifecycle(
-                        sink,
-                        events,
-                        CryptoRealtimeEvent::Connected(generation),
-                        wake,
-                        stop,
-                    ) {
-                        trade_batcher.clear();
-                        ws.close();
-                        return;
-                    }
-                    connected = true;
-                }
-            }
-
-            if ws.socket.is_none() {
-                trade_batcher.flush_due(sink, events, wake, generation);
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            if ws.last_activity.elapsed() > SILENCE_TIMEOUT {
-                diagnostic!("Aeris coinbase silent for >45s; reconnecting");
-                failed = true;
-                break 'session;
-            }
-            if last_ping.elapsed() >= PING_INTERVAL {
-                if let Some(sock) = ws.socket.as_mut()
-                    && let Err(err) = sock.send_ping()
-                {
-                    diagnostic!("Aeris coinbase keepalive failed ({err}); reconnecting");
-                    failed = true;
-                    break 'session;
-                }
-                last_ping = Instant::now();
-            }
-
-            let deadline = Instant::now() + READ_TIMEOUT;
-            for _ in 0..32 {
-                let Some(mut sock) = ws.socket.take() else {
-                    break;
-                };
-                let mut resync_products: Vec<String> = Vec::new();
-                let read = sock.read_event_with(deadline, |text| {
-                    ws.last_activity = Instant::now();
-                    resync_products = handle_coinbase_frame(
-                        &mut ws,
-                        text,
-                        &demand,
-                        &mut books,
-                        &mut trade_dedup,
-                        &mut trade_batcher,
-                        sink,
-                        events,
-                        wake,
-                        generation,
-                        &mut seq,
-                    );
-                });
-                ws.socket = Some(sock);
-                if !resync_products.is_empty() && ws.resync_l2(&resync_products).is_err() {
-                    failed = true;
-                    break 'session;
-                }
-                match read {
-                    Ok(MarketSocketPoll::Text) => {}
-                    Ok(MarketSocketPoll::Pong) => {
-                        ws.last_activity = Instant::now();
-                        emit_data(
-                            sink,
-                            events,
-                            CryptoRealtimeEvent::Heartbeat(generation, None),
-                            wake,
-                        );
-                    }
-                    Err(err) if err.is_read_timeout() => break,
-                    Err(err) => {
-                        diagnostic!("Aeris coinbase socket disconnected ({err}); reconnecting");
-                        failed = true;
-                        break 'session;
-                    }
-                }
-            }
-            trade_batcher.flush_due(sink, events, wake, generation);
         }
-
-        trade_batcher.clear();
-        ws.close();
-        if failed {
-            if !emit_lifecycle(
-                sink,
-                events,
-                CryptoRealtimeEvent::Recovering(generation),
-                wake,
-                stop,
-            ) {
-                return;
-            }
-            if !emit_lifecycle(
-                sink,
-                events,
-                CryptoRealtimeEvent::Disconnected(generation),
-                wake,
-                stop,
-            ) {
-                return;
-            }
+        books.retain(|id, _| desired_l2.contains(id));
+        if ws.reconcile(&desired_trades, &desired_l2, stop).is_err() {
+            return SocketStatus::Failed;
+        }
+        backfill_coinbase_trades(
+            demand,
+            &mut self.backfilled_trades,
+            self.http_client,
+            &mut self.trade_dedup,
+            feed,
+        );
+        if ws.socket.is_some() {
+            SocketStatus::Active
+        } else {
+            SocketStatus::Idle
+        }
+    }
+    fn poll(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus {
+        if self.ws.socket.is_none() {
+            return SocketStatus::Idle;
+        }
+        if self.read_frames(demand, feed) {
+            SocketStatus::Active
+        } else {
+            SocketStatus::Failed
         }
     }
 }
+impl CoinbaseSession<'_> {
+    fn read_frames(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> bool {
+        let ws = &mut self.ws;
+        if ws.last_activity.elapsed() > SILENCE_TIMEOUT {
+            diagnostic!("Aeris coinbase silent for >45s; reconnecting");
+            return false;
+        }
+        if self.last_ping.elapsed() >= PING_INTERVAL {
+            if let Some(sock) = ws.socket.as_mut()
+                && let Err(err) = sock.send_ping()
+            {
+                diagnostic!("Aeris coinbase keepalive failed ({err}); reconnecting");
+                return false;
+            }
+            self.last_ping = Instant::now();
+        }
 
-#[allow(clippy::too_many_arguments)]
+        let deadline = Instant::now() + READ_TIMEOUT;
+        for _ in 0..32 {
+            let Some(mut sock) = ws.socket.take() else {
+                break;
+            };
+            let mut resync_products: Vec<String> = Vec::new();
+            let read = sock.read_event_with(deadline, |text| {
+                ws.last_activity = Instant::now();
+                resync_products = handle_coinbase_frame(
+                    ws,
+                    text,
+                    demand,
+                    &mut self.books,
+                    &mut self.trade_dedup,
+                    feed,
+                );
+            });
+            ws.socket = Some(sock);
+            if !resync_products.is_empty() && ws.resync_l2(&resync_products).is_err() {
+                return false;
+            }
+            match read {
+                Ok(MarketSocketPoll::Text) => {}
+                Ok(MarketSocketPoll::Pong) => {
+                    ws.last_activity = Instant::now();
+                    feed.emit(CryptoRealtimeEvent::Heartbeat(feed.generation, None));
+                }
+                Err(err) if err.is_read_timeout() => break,
+                Err(err) => {
+                    diagnostic!("Aeris coinbase socket disconnected ({err}); reconnecting");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
 fn backfill_coinbase_trades(
     demand: &CryptoDemand,
     backfilled: &mut BTreeSet<String>,
     http_client: &mut CoinbaseHttpClient,
     trade_dedup: &mut BTreeMap<String, TradeDedupRing<String>>,
-    trade_batcher: &mut CryptoTradeBatcher,
-    sink: ProviderEventSink,
-    events: &CryptoEventSender,
-    wake: &ProviderCoordinatorWake,
-    stop: &Arc<AtomicBool>,
-    generation: u64,
-    seq: &mut u64,
+    feed: &mut DirectFeed<'_>,
 ) {
     backfilled.retain(|sym| demand.trades.iter().any(|t| t.provider_symbol == *sym));
     for inst in &demand.trades {
-        if stop.load(Ordering::Acquire) {
+        if feed.stop.load(Ordering::Acquire) {
             return;
         }
         if !backfilled.insert(inst.provider_symbol.clone()) {
@@ -664,53 +479,42 @@ fn backfill_coinbase_trades(
             continue;
         };
         let Ok(trades) = http_client.fetch_recent_trades(
-            &sym.product_id,
-            &inst.instrument_id,
-            &inst.entitlement_id,
-            generation,
-            seq,
-            now_unix_nanos(),
-            BACKFILL_TRADE_LIMIT,
+            aeris_coinbase_market_adapter::http::TradeBackfill {
+                product_id: &sym.product_id,
+                instrument_id: &inst.instrument_id,
+                entitlement_id: &inst.entitlement_id,
+                session_generation: feed.generation,
+                next_sequence: &mut feed.seq,
+                received_unix_nanos: now_unix_nanos(),
+                limit: BACKFILL_TRADE_LIMIT,
+            },
             CoinbaseHttpConfig::default(),
-            stop,
+            feed.stop,
         ) else {
             continue;
         };
         let ring = trade_dedup
             .entry(sym.product_id)
             .or_insert_with(|| TradeDedupRing::new(TRADE_DEDUP_CAPACITY));
-        trade_batcher.push_many(
+        feed.trades.push_many(
             trades
                 .into_iter()
                 .filter_map(|(trade_id, trade)| ring.insert(trade_id).then_some(trade)),
-            sink,
-            events,
-            wake,
-            generation,
+            feed.sink,
+            feed.events,
+            feed.wake,
+            feed.generation,
         );
     }
-    trade_batcher.flush_now(sink, events, wake, generation);
+    feed.trades
+        .flush_now(feed.sink, feed.events, feed.wake, feed.generation);
 }
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn handle_coinbase_frame(
+fn check_sequence(
     ws: &mut CoinbaseSocket,
-    text: &str,
-    demand: &CryptoDemand,
     books: &mut BTreeMap<String, CoinbaseBookState>,
-    trade_dedup: &mut BTreeMap<String, TradeDedupRing<String>>,
-    trade_batcher: &mut CryptoTradeBatcher,
-    sink: ProviderEventSink,
-    events: &CryptoEventSender,
-    wake: &ProviderCoordinatorWake,
-    generation: u64,
-    seq: &mut u64,
+    parsed: &CoinbaseWsEvent,
 ) -> Vec<String> {
-    let Ok(parsed) = parse_ws_frame(text) else {
-        return Vec::new();
-    };
-    let received_nanos = now_unix_nanos();
-    let frame_seq = match &parsed {
+    let frame_seq = match parsed {
         CoinbaseWsEvent::Heartbeat { sequence_num }
         | CoinbaseWsEvent::MarketTrades { sequence_num, .. }
         | CoinbaseWsEvent::L2Data { sequence_num, .. } => Some(*sequence_num),
@@ -730,15 +534,26 @@ fn handle_coinbase_frame(
             resync_products.extend(ws.active_l2.iter().cloned());
         }
     }
+    resync_products
+}
+
+fn handle_coinbase_frame(
+    ws: &mut CoinbaseSocket,
+    text: &str,
+    demand: &CryptoDemand,
+    books: &mut BTreeMap<String, CoinbaseBookState>,
+    trade_dedup: &mut BTreeMap<String, TradeDedupRing<String>>,
+    feed: &mut DirectFeed<'_>,
+) -> Vec<String> {
+    let Ok(parsed) = parse_ws_frame(text) else {
+        return Vec::new();
+    };
+    let received_nanos = now_unix_nanos();
+    let mut resync_products = check_sequence(ws, books, &parsed);
 
     match parsed {
         CoinbaseWsEvent::Heartbeat { .. } => {
-            emit_data(
-                sink,
-                events,
-                CryptoRealtimeEvent::Heartbeat(generation, None),
-                wake,
-            );
+            feed.emit(CryptoRealtimeEvent::Heartbeat(feed.generation, None));
         }
         CoinbaseWsEvent::MarketTrades {
             events: raw_events, ..
@@ -749,8 +564,8 @@ fn handle_coinbase_frame(
                     find_coinbase_instrument(&demand.trades, product_id)
                         .map(|inst| (inst.instrument_id.clone(), inst.entitlement_id.clone()))
                 },
-                generation,
-                seq,
+                feed.generation,
+                &mut feed.seq,
                 received_nanos,
             ) else {
                 return resync_products;
@@ -760,7 +575,8 @@ fn handle_coinbase_frame(
                     .entry(product_id)
                     .or_insert_with(|| TradeDedupRing::new(TRADE_DEDUP_CAPACITY));
                 if ring.insert(trade_id) {
-                    trade_batcher.push(trade, sink, events, wake, generation);
+                    feed.trades
+                        .push(trade, feed.sink, feed.events, feed.wake, feed.generation);
                 }
             }
         }
@@ -774,61 +590,59 @@ fn handle_coinbase_frame(
             } else {
                 received_nanos
             };
-            let Ok(messages) = decode_l2_events(&raw_events, fallback_ts) else {
-                return resync_products;
-            };
-            for msg in messages {
-                let product_id = msg.product_id.clone();
-                let state = books.entry(product_id.clone()).or_default();
-                match state.apply(&msg) {
-                    CoinbaseBookApplyOutcome::Updated => {
-                        if let Some(inst) = find_coinbase_instrument(&demand.books, &product_id) {
-                            *seq = seq.saturating_add(1).max(1);
-                            if let Ok(snapshot) = state.to_depth_snapshot(
-                                &inst.instrument_id,
-                                &inst.entitlement_id,
-                                generation,
-                                *seq,
-                                msg.ts_nanos,
-                                received_nanos,
-                            ) {
-                                emit_data(
-                                    sink,
-                                    events,
-                                    CryptoRealtimeEvent::Depth(generation, snapshot),
-                                    wake,
-                                );
-                            }
-                        }
-                        if let Some(inst) = find_coinbase_instrument(&demand.quotes, &product_id) {
-                            *seq = seq.saturating_add(1).max(1);
-                            if let Some(quote) = state.to_top_of_book(
-                                &inst.instrument_id,
-                                &inst.entitlement_id,
-                                generation,
-                                *seq,
-                                msg.ts_nanos,
-                                received_nanos,
-                            ) {
-                                emit_data(
-                                    sink,
-                                    events,
-                                    CryptoRealtimeEvent::Quote(generation, quote),
-                                    wake,
-                                );
-                            }
-                        }
-                    }
-                    CoinbaseBookApplyOutcome::NoChange => {}
-                    CoinbaseBookApplyOutcome::NeedsResync => {
-                        if !resync_products.contains(&product_id) {
-                            resync_products.push(product_id);
-                        }
-                    }
+            if let Ok(messages) = decode_l2_events(&raw_events, fallback_ts) {
+                for msg in messages {
+                    apply_book(
+                        books,
+                        &msg,
+                        demand,
+                        received_nanos,
+                        feed,
+                        &mut resync_products,
+                    );
                 }
             }
         }
         CoinbaseWsEvent::Subscriptions { .. } | CoinbaseWsEvent::Ignored { .. } => {}
     }
     resync_products
+}
+fn apply_book(
+    books: &mut BTreeMap<String, CoinbaseBookState>,
+    msg: &aeris_coinbase_market_adapter::book::CoinbaseBookMessage,
+    demand: &CryptoDemand,
+    received_nanos: i64,
+    feed: &mut DirectFeed<'_>,
+    resync_products: &mut Vec<String>,
+) {
+    let product_id = msg.product_id.clone();
+    let state = books.entry(product_id.clone()).or_default();
+    match state.apply(msg) {
+        CoinbaseBookApplyOutcome::Updated => {
+            if let Some(inst) = find_coinbase_instrument(&demand.books, &product_id) {
+                feed.seq = feed.seq.saturating_add(1).max(1);
+                if let Ok(snapshot) = state.to_depth_snapshot(
+                    inst.book_event(feed.generation, feed.seq, received_nanos),
+                    msg.ts_nanos,
+                ) {
+                    feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
+                }
+            }
+            if let Some(inst) = find_coinbase_instrument(&demand.quotes, &product_id) {
+                feed.seq = feed.seq.saturating_add(1).max(1);
+                if let Some(quote) = state.to_top_of_book(
+                    inst.book_event(feed.generation, feed.seq, received_nanos),
+                    msg.ts_nanos,
+                ) {
+                    feed.emit(CryptoRealtimeEvent::Quote(feed.generation, quote));
+                }
+            }
+        }
+        CoinbaseBookApplyOutcome::NoChange => {}
+        CoinbaseBookApplyOutcome::NeedsResync => {
+            if !resync_products.contains(&product_id) {
+                resync_products.push(product_id);
+            }
+        }
+    }
 }

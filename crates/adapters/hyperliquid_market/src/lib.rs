@@ -29,6 +29,19 @@ mod statistics;
 mod trades;
 mod ws;
 
+/// Canonical market and access scope for events on a wire subscription.
+#[derive(Clone, Copy)]
+pub struct MarketIdentity<'a> {
+    pub instrument_id: &'a str,
+    pub entitlement_id: &'a str,
+}
+
+#[cfg(test)]
+const BTC_PERP: MarketIdentity<'static> = MarketIdentity {
+    instrument_id: "hyperliquid:perp:BTC",
+    entitlement_id: "hyperliquid:public",
+};
+
 pub use book::{
     DecodedBook, MAXIMUM_HYPERLIQUID_BOOK_LEVELS, decode_bbo_quote, decode_book_snapshot,
 };

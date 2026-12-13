@@ -128,26 +128,9 @@ impl TradingCore {
         }
     }
 
-    pub(crate) fn register_verified_terms(
-        &mut self,
+    fn instrument_from_terms(
         terms: InstrumentTerms,
-    ) -> Result<(), MarketConsumerError> {
-        terms.validate()?;
-        let id = terms.route.instrument_id.clone();
-        if self
-            .state
-            .market_routes
-            .get(&id)
-            .is_some_and(|route| route.provider_id != terms.route.provider_id)
-        {
-            return Err(MarketConsumerError::ProviderChanged);
-        }
-        if self.state.instruments.get(&id).is_some_and(|old| {
-            old.contract.provenance.provider_id == terms.route.provider_id
-                && old.contract.provenance.session_generation > terms.session_generation
-        }) {
-            return Ok(());
-        }
+    ) -> Result<(TradingInstrument, MarketRoute), MarketConsumerError> {
         let contract = ContractMetadata {
             tick_size: match terms.price_grid {
                 PriceGrid::Fixed(tick) => Some(tick),
@@ -170,7 +153,7 @@ impl TradingCore {
             },
         };
         let instrument = TradingInstrument {
-            instrument_id: id.clone(),
+            instrument_id: terms.route.instrument_id.clone(),
             price_scale: terms.route.price_scale,
             quantity_scale: terms.route.quantity_scale,
             contract,
@@ -179,34 +162,57 @@ impl TradingCore {
             .contract
             .validate()
             .map_err(|error| MarketConsumerError::InvalidContract(error.to_string()))?;
-        if self.interested_in(&id)
+        Ok((instrument, terms.route))
+    }
+    pub(crate) fn register_verified_terms(
+        &mut self,
+        terms: InstrumentTerms,
+    ) -> Result<(), MarketConsumerError> {
+        terms.validate()?;
+        let id = terms.route.instrument_id.clone();
+        if self
+            .state
+            .market_routes
+            .get(&id)
+            .is_some_and(|route| route.provider_id != terms.route.provider_id)
+        {
+            return Err(MarketConsumerError::ProviderChanged);
+        }
+        if self.state.instruments.get(&id).is_some_and(|old| {
+            old.contract.provenance.provider_id == terms.route.provider_id
+                && old.contract.provenance.session_generation > terms.session_generation
+        }) {
+            return Ok(());
+        }
+        let generation = terms.session_generation;
+        let (instrument, route) = Self::instrument_from_terms(terms)?;
+        let needs_quote = self.interested_in(&id);
+        if needs_quote
             && !self.state.market_routes.contains_key(&id)
             && self.collect_quote_interest(&self.ticket_interest)?.len() == MAXIMUM_QUOTE_INTEREST
         {
             return Err(MarketConsumerError::InterestLimit);
         }
-        let needs_quote = self.interested_in(&id);
         let route_changed = self
             .state
             .market_routes
             .get(&id)
-            .is_some_and(|route| route != &terms.route);
-        let changed = self.state.market_routes.get(&id) != Some(&terms.route)
+            .is_some_and(|current| current != &route);
+        let changed = self.state.market_routes.get(&id) != Some(&route)
             || self.state.instruments.get(&id) != Some(&instrument);
         if changed {
             self.store
-                .put_verified_instrument(&instrument, &terms.route)
+                .put_verified_instrument(&instrument, &route)
                 .map_err(MarketConsumerError::Persistence)?;
             self.state.instruments.insert(id.clone(), instrument);
-            self.state.market_routes.insert(id.clone(), terms.route);
+            self.state.market_routes.insert(id.clone(), route);
         }
         if route_changed {
             self.quote_book.retire_route(&id);
             self.observation_cursors.remove(&id);
         }
         if needs_quote {
-            self.quote_book
-                .set_generation_floor(&id, terms.session_generation);
+            self.quote_book.set_generation_floor(&id, generation);
         }
         // Legacy route-less DAY rows were fenced at startup. Verified Terms
         // establish the missing calendar provenance before any later quote can
@@ -588,10 +594,10 @@ impl TradingCore {
                 }))
     }
 
-    fn plan_market_quote(
-        &mut self,
+    fn observation_instrument(
+        &self,
         observation: &SimulatedMarketObservation,
-    ) -> Result<Vec<Fill>, String> {
+    ) -> Result<TradingInstrument, String> {
         observation
             .provenance
             .validate()
@@ -615,6 +621,32 @@ impl TradingCore {
         // legacy/cache projection must never allow a durable fill to commit and only then turn the
         // command into an error; that produces invisible exposure and encourages repeated clicks.
         self.validate_mark_to_market(observation, &instrument)?;
+        Ok(instrument)
+    }
+    fn candidate_price(
+        &self,
+        order_id: &super::OrderId,
+        original_price: FixedPoint,
+        revision: u32,
+        observation: &SimulatedMarketObservation,
+    ) -> Option<FixedPoint> {
+        // A preceding fill may complete a group and cancel this order. Re-read both
+        // membership and price after its reactions, never execute a stale candidate.
+        let order = self.state.orders.get(order_id)?;
+        if !order.status.is_executable() || !self.quote_order_eligible(order, observation) {
+            return None;
+        }
+        if order.revision == revision {
+            Some(original_price)
+        } else {
+            super::touch_price(order, observation)
+        }
+    }
+    fn plan_market_quote(
+        &mut self,
+        observation: &SimulatedMarketObservation,
+    ) -> Result<Vec<Fill>, String> {
+        let instrument = self.observation_instrument(observation)?;
         let practice_market_open = self.check_practice_market(&instrument).is_ok();
         if practice_market_open {
             self.update_owned_stops(observation, &instrument)?;
@@ -656,20 +688,9 @@ impl TradingCore {
             })
             .collect::<Vec<_>>();
         for (order_id, original_price, revision) in candidates {
-            // A preceding fill may complete a group and cancel this order. Re-read both
-            // membership and price after its reactions, never execute a stale candidate.
-            let Some(order) = self.state.orders.get(&order_id) else {
-                continue;
-            };
-            if !order.status.is_executable() || !self.quote_order_eligible(order, observation) {
-                continue;
-            }
-            let price = if order.revision == revision {
-                Some(original_price)
-            } else {
-                super::touch_price(order, observation)
-            };
-            let Some(price) = price else {
+            let Some(price) =
+                self.candidate_price(&order_id, original_price, revision, observation)
+            else {
                 continue;
             };
             let executed = self.execute_market_fills(

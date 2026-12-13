@@ -322,19 +322,20 @@ mod tests {
 
     #[test]
     fn catalog_rejects_size_precision_beyond_documented_price_grid() {
-        let perp = core_perp_with_quote("BTC", LEGACY_PERP_QUOTE_ASSET, 7).unwrap();
-        let spot = spot_pair("BTC/USDC", 5, (0, 1), 9).unwrap();
+        let perp = core_perp_with_quote("BTC", LEGACY_PERP_QUOTE_ASSET, 7)
+            .expect("core_perp_with_quote should succeed");
+        let spot = spot_pair("BTC/USDC", 5, (0, 1), 9).expect("spot_pair should succeed");
         assert!(perp.validate().is_err());
         assert!(spot.validate().is_err());
         assert!(
             core_perp_with_quote("BTC", LEGACY_PERP_QUOTE_ASSET, 6)
-                .unwrap()
+                .expect("core_perp_with_quote should succeed")
                 .validate()
                 .is_ok()
         );
         assert!(
             spot_pair("BTC/USDC", 5, (0, 1), 8)
-                .unwrap()
+                .expect("spot_pair should succeed")
                 .validate()
                 .is_ok()
         );

@@ -49,15 +49,11 @@ pub(super) fn app_navigation_button(
     )
 }
 
-/// The page menu anchored under the navigation button's click point.
-pub(super) fn app_navigation_layer(
-    terminal: &Entity<TerminalApp>,
-    current: AppView,
+fn navigation_bounds(
     anchor: gpui::Point<Pixels>,
     viewport: gpui::Size<Pixels>,
     theme: &AerisTheme,
-) -> AnyElement {
-    let colors = theme.colors;
+) -> Bounds<Pixels> {
     let panel_size = size(
         px(APP_NAVIGATION_MENU_WIDTH),
         menu_panel_height(
@@ -77,8 +73,21 @@ pub(super) fn app_navigation_layer(
             .min((viewport.width - panel_size.width - margin).max(margin)),
         anchor.y.max(px(header_bottom)) + px(APP_NAVIGATION_MENU_GAP),
     );
-    let animation_origin =
-        PopupAnimationOrigin::from_trigger(anchor, Bounds::new(origin, panel_size));
+    Bounds::new(origin, panel_size)
+}
+
+/// The page menu anchored under the navigation button's click point.
+pub(super) fn app_navigation_layer(
+    terminal: &Entity<TerminalApp>,
+    current: AppView,
+    anchor: gpui::Point<Pixels>,
+    viewport: gpui::Size<Pixels>,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let colors = theme.colors;
+    let bounds = navigation_bounds(anchor, viewport, theme);
+    let origin = bounds.origin;
+    let animation_origin = PopupAnimationOrigin::from_trigger(anchor, bounds);
     let rows = AppView::ALL.into_iter().map(|view| {
         let select_terminal = terminal.clone();
         MenuRow::compact(

@@ -19,7 +19,6 @@ impl<'a> ChromeOverlayHost<'a> {
 }
 
 pub(super) fn chrome_overlay_layer(
-    app_state: &WorkspaceSurface,
     app: &Entity<WorkspaceSurface>,
     host: ChromeOverlayHost<'_>,
     theme: &AerisTheme,
@@ -27,56 +26,32 @@ pub(super) fn chrome_overlay_layer(
     viewport: gpui::Size<Pixels>,
     cx: &App,
 ) -> Option<AnyElement> {
+    let app_state = app.read(cx);
     let overlay = app_state.chrome.overlay()?;
-    let compact_panel = matches!(
-        overlay,
-        ChromeOverlay::Timeframe
-            | ChromeOverlay::QuickTimeframe
-            | ChromeOverlay::ChartType
-            | ChromeOverlay::TimeZone
-    );
-    let anchored_menu = matches!(
-        overlay,
-        ChromeOverlay::Timeframe | ChromeOverlay::ChartType | ChromeOverlay::TimeZone
-    );
-    let quick_timeframe = overlay == ChromeOverlay::QuickTimeframe;
-    // Menu overlays draw their own `MenuPanel` surfaces; the frame only places and animates them.
-    let menu_overlay = matches!(
-        overlay,
-        ChromeOverlay::Timeframe | ChromeOverlay::ChartType | ChromeOverlay::TimeZone
-    );
-    let extent = chrome_menu_extent(viewport, chrome_height);
+    let surface = ChromeOverlaySurface::for_overlay(overlay);
     // The Accounts panel floats over the whole window, centered until it is dragged.
     let floating = (overlay == ChromeOverlay::Accounts)
         .then(|| accounts_panel::accounts_panel_bounds(app_state, viewport));
     let menu_left = compact_menu_left(overlay, app_state, viewport);
     let animation_origin =
         chrome_overlay_animation_origin(overlay, app_state, menu_left, viewport, floating);
-    let phase = app_state.chrome.overlay_phase();
-    let generation = app_state.chrome.overlay_generation();
-    let closing = phase == ChromeOverlayPhase::Closing;
-    let panel = chrome_overlay_content(app_state, app, overlay, host, extent, viewport, theme, cx);
-    let close_app = app.clone();
-    let move_app = app.clone();
-    let panel = chrome_overlay_panel(
-        panel,
-        theme,
-        ChromeOverlayPanelStyle {
-            interval_popup: compact_panel,
-            surface: if menu_overlay {
-                ChromeOverlaySurface::Frameless
-            } else if matches!(
-                overlay,
-                ChromeOverlay::Instrument | ChromeOverlay::Indicator | ChromeOverlay::Accounts
-            ) {
-                ChromeOverlaySurface::Primary
-            } else {
-                ChromeOverlaySurface::Floating
-            },
+    let content = chrome_overlay_content(
+        app,
+        overlay,
+        host,
+        OverlayBounds {
+            chrome_height,
+            viewport,
         },
-        closing,
-        generation,
-        phase,
+        theme,
+        cx,
+    );
+    let panel = chrome_overlay_panel(
+        content,
+        theme,
+        surface,
+        app_state.chrome.overlay_generation(),
+        app_state.chrome.overlay_phase(),
         animation_origin,
     );
     let panel = match floating {
@@ -89,45 +64,56 @@ pub(super) fn chrome_overlay_layer(
         None => panel.into_any_element(),
     };
     Some(
-        div()
-            .id("chrome_overlay_scrim")
-            .absolute()
-            .map(|scrim| match floating {
-                Some(_) => scrim.top_0(),
-                None => scrim.top(px(chrome_height)),
-            })
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .occlude()
-            .flex()
-            .when(anchored_menu, |scrim| {
-                scrim.items_start().justify_start().pl(menu_left)
-            })
-            .when(quick_timeframe, |scrim| {
-                scrim
-                    .items_start()
-                    .justify_center()
-                    .pt(px(QUICK_TIMEFRAME_POPUP_TOP))
-            })
-            .when(
-                !anchored_menu && !quick_timeframe && floating.is_none(),
-                |scrim| scrim.items_center().justify_center(),
-            )
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                close_app.update(cx, |app, app_cx| {
-                    app.close_chrome_overlay(window, app_cx);
-                });
-                cx.stop_propagation();
-            })
-            .on_drag_move::<accounts_panel::AccountsPanelMoveDrag>(move |event, _, cx| {
-                move_app.update(cx, |app, app_cx| {
-                    app.move_accounts_panel(event.event.position, app_cx);
-                });
-            })
+        overlay_scrim(app, surface, floating.is_some(), chrome_height, menu_left)
             .child(panel)
             .into_any_element(),
     )
+}
+
+#[derive(Clone, Copy)]
+struct OverlayBounds {
+    chrome_height: f32,
+    viewport: gpui::Size<Pixels>,
+}
+
+fn overlay_scrim(
+    app: &Entity<WorkspaceSurface>,
+    surface: ChromeOverlaySurface,
+    floating: bool,
+    chrome_height: f32,
+    menu_left: Pixels,
+) -> Stateful<Div> {
+    let close_app = app.clone();
+    let move_app = app.clone();
+    div()
+        .id("chrome_overlay_scrim")
+        .absolute()
+        .top(px(if floating { 0.0 } else { chrome_height }))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .occlude()
+        .flex()
+        .map(|scrim| match surface {
+            ChromeOverlaySurface::Frameless => scrim.items_start().justify_start().pl(menu_left),
+            ChromeOverlaySurface::Floating => scrim
+                .items_start()
+                .justify_center()
+                .pt(px(QUICK_TIMEFRAME_POPUP_TOP)),
+            ChromeOverlaySurface::Primary if floating => scrim,
+            ChromeOverlaySurface::Primary => scrim.items_center().justify_center(),
+        })
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            close_app.update(cx, |app, app_cx| {
+                app.close_chrome_overlay(window, app_cx);
+            });
+            cx.stop_propagation();
+        })
+        .on_drag_move::<accounts_panel::AccountsPanelMoveDrag>(move |event, _, cx| {
+            move_app.update(cx, |app, app_cx| {
+                app.move_accounts_panel(event.event.position, app_cx);
+            });
+        })
 }
 
 fn chrome_overlay_animation_origin(
@@ -244,53 +230,59 @@ pub(super) fn clamp_anchored_menu_left(
     left.min(max_left).max(px(0.0))
 }
 
-#[allow(clippy::too_many_arguments)] // each parameter is a distinct overlay-rendering input (state, host, extent, viewport, theme, context).
-pub(super) fn chrome_overlay_content(
+fn instrument_selector_state(
     app_state: &WorkspaceSurface,
+    host: ChromeOverlayHost<'_>,
+    cx: &App,
+) -> InstrumentSelectorState {
+    InstrumentSelectorState {
+        label: terminal_instrument_label(app_state),
+        message: app_state.symbol_selector_status(),
+        instruments: app_state.instrument_entries(cx),
+        input: app_state.symbol_entry.input().cloned(),
+        availability: InstrumentSelectorAvailability {
+            selection_pending: app_state.market_state.symbol_selection_pending,
+            enabled: true,
+        },
+        provider: app_state.provider,
+        scope: app_state.symbol_entry.browser().scope(),
+        menu: InstrumentSelectorMenu {
+            keyboard_selection: app_state.chrome.selection(),
+            keyboard_active: app_state.chrome.list_keyboard_active(),
+        },
+        scroll: app_state.scrolls.instrument.clone(),
+        target: app_state.symbol_entry.target(),
+        connect_provider: app_state
+            .symbol_entry
+            .browser()
+            .scoped_provider()
+            .filter(|provider| host.connections.data.disconnected(*provider)),
+        provider_menu_open: app_state.chrome.symbol_provider_menu_open(),
+        flyout_provider: app_state.chrome.symbol_scope_flyout_provider(),
+        learned_exchanges: app_state
+            .symbol_entry
+            .browser()
+            .learned_exchanges()
+            .to_vec(),
+        search_categories: app_state.chart_chrome.symbol_search_categories,
+    }
+}
+
+fn chrome_overlay_content(
     app: &Entity<WorkspaceSurface>,
     overlay: ChromeOverlay,
     host: ChromeOverlayHost<'_>,
-    extent: super::chrome_menu::ChromeMenuExtent,
-    viewport: gpui::Size<Pixels>,
+    bounds: OverlayBounds,
     theme: &AerisTheme,
     cx: &App,
 ) -> AnyElement {
-    let pending = app_state.chart_pane_controller.selection_in_progress();
+    let app_state = app.read(cx);
+    let extent = chrome_menu_extent(bounds.viewport, bounds.chrome_height);
     match overlay {
         ChromeOverlay::Instrument => instrument_dialog_content(
             app,
             extent,
-            &InstrumentSelectorState {
-                label: terminal_instrument_label(app_state),
-                message: app_state.symbol_selector_status(),
-                instruments: app_state.instrument_entries(cx),
-                input: app_state.symbol_entry.input().cloned(),
-                availability: InstrumentSelectorAvailability {
-                    selection_pending: app_state.market_state.symbol_selection_pending,
-                    enabled: true,
-                },
-                provider: app_state.provider,
-                scope: app_state.symbol_entry.browser().scope(),
-                menu: InstrumentSelectorMenu {
-                    keyboard_selection: app_state.chrome.selection(),
-                    keyboard_active: app_state.chrome.list_keyboard_active(),
-                },
-                scroll: app_state.scrolls.instrument.clone(),
-                target: app_state.symbol_entry.target(),
-                connect_provider: app_state
-                    .symbol_entry
-                    .browser()
-                    .scoped_provider()
-                    .filter(|provider| host.connections.data.disconnected(*provider)),
-                provider_menu_open: app_state.chrome.symbol_provider_menu_open(),
-                flyout_provider: app_state.chrome.symbol_scope_flyout_provider(),
-                learned_exchanges: app_state
-                    .symbol_entry
-                    .browser()
-                    .learned_exchanges()
-                    .to_vec(),
-                search_categories: app_state.chart_chrome.symbol_search_categories,
-            },
+            &instrument_selector_state(app_state, host, cx),
             theme,
         )
         .into_any_element(),
@@ -312,14 +304,7 @@ pub(super) fn chrome_overlay_content(
         ChromeOverlay::Timeframe => timeframe_overlay_content(
             app,
             app_state.available_intervals(),
-            TimeframeOverlayState {
-                selected: app_state.selected_interval(),
-                flyout: app_state.chrome.timeframe_flyout(),
-                keyboard_selection: app_state.chrome.selection(),
-                keyboard_active: app_state.chrome.timeframe_flyout_keyboard(),
-                pending,
-                favorites: app_state.chart_chrome.timeframe_favorites,
-            },
+            TimeframeOverlayState::of(app_state),
             theme,
         )
         .into_any_element(),
@@ -340,29 +325,30 @@ pub(super) fn chrome_overlay_content(
         ChromeOverlay::TimeZone => {
             time_zone_overlay_content(app_state, app, theme, cx).into_any_element()
         }
-        ChromeOverlay::Accounts => {
-            let store = app_state.lifecycle.trading_store();
-            let working_set = store.as_ref().and_then(|store| store.read(cx).current());
-            accounts_panel::accounts_panel_content(
-                app_state,
-                app,
-                host.connections,
-                working_set,
-                accounts_panel::accounts_panel_size(viewport),
-                theme,
-                cx,
-            )
-            .into_any_element()
-        }
+        ChromeOverlay::Accounts => accounts_panel::accounts_panel_content(
+            app_state,
+            app,
+            host.connections,
+            accounts_panel::accounts_panel_size(bounds.viewport),
+            theme,
+            cx,
+        )
+        .into_any_element(),
     }
 }
 
-/// Chrome overlays are flat surfaces: none casts a shadow. The quick timeframe popup
-/// marks focus with its `ring-primary` input border instead.
-#[derive(Clone, Copy)]
-pub(super) struct ChromeOverlayPanelStyle {
-    interval_popup: bool,
-    surface: ChromeOverlaySurface,
+impl ChromeOverlaySurface {
+    const fn for_overlay(overlay: ChromeOverlay) -> Self {
+        match overlay {
+            ChromeOverlay::Timeframe | ChromeOverlay::ChartType | ChromeOverlay::TimeZone => {
+                Self::Frameless
+            }
+            ChromeOverlay::Instrument | ChromeOverlay::Indicator | ChromeOverlay::Accounts => {
+                Self::Primary
+            }
+            ChromeOverlay::QuickTimeframe => Self::Floating,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -379,8 +365,7 @@ pub(super) enum ChromeOverlaySurface {
 pub(super) fn chrome_overlay_panel(
     content: AnyElement,
     theme: &AerisTheme,
-    style: ChromeOverlayPanelStyle,
-    closing: bool,
+    surface: ChromeOverlaySurface,
     generation: u64,
     phase: ChromeOverlayPhase,
     animation_origin: PopupAnimationOrigin,
@@ -388,21 +373,19 @@ pub(super) fn chrome_overlay_panel(
     let enter_offset = animation_origin.enter_offset();
     // Toolbar dropdowns take the default radius, like every menu.
     let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
-    let frameless = style.surface == ChromeOverlaySurface::Frameless;
+    let closing = phase == ChromeOverlayPhase::Closing;
     div()
         .id("chrome_overlay_panel")
         .relative()
         .flex_none()
-        .map(|panel| match style.surface {
+        .map(|panel| match surface {
             ChromeOverlaySurface::Frameless => panel.max_h_full(),
-            ChromeOverlaySurface::Primary => primary_overlay_surface(panel, theme, radius),
-            ChromeOverlaySurface::Floating => popover_surface(panel, theme, radius),
-        })
-        .when(style.interval_popup && !frameless, |panel| {
-            panel.max_h_full().overflow_y_scroll()
-        })
-        .when(!style.interval_popup, |panel| {
-            panel.max_h_full().overflow_hidden()
+            ChromeOverlaySurface::Primary => primary_overlay_surface(panel, theme, radius)
+                .max_h_full()
+                .overflow_hidden(),
+            ChromeOverlaySurface::Floating => popover_surface(panel, theme, radius)
+                .max_h_full()
+                .overflow_y_scroll(),
         })
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -476,6 +459,19 @@ pub(super) struct TimeframeOverlayState {
     favorites: chart_chrome::TimeframeFavorites,
 }
 
+impl TimeframeOverlayState {
+    fn of(app_state: &WorkspaceSurface) -> Self {
+        Self {
+            selected: app_state.selected_interval(),
+            flyout: app_state.chrome.timeframe_flyout(),
+            keyboard_selection: app_state.chrome.selection(),
+            keyboard_active: app_state.chrome.timeframe_flyout_keyboard(),
+            pending: app_state.chart_pane_controller.selection_in_progress(),
+            favorites: app_state.chart_chrome.timeframe_favorites,
+        }
+    }
+}
+
 pub(super) fn timeframe_overlay_content(
     app: &Entity<WorkspaceSurface>,
     intervals: &[ChartInterval],
@@ -484,25 +480,28 @@ pub(super) fn timeframe_overlay_content(
 ) -> impl IntoElement {
     let colors = theme.colors;
     let groups = timeframe_menu_groups(intervals);
-    let flyout_layout = state.flyout.and_then(|group| {
-        groups.iter().position(|item| *item == group).map(|index| {
-            (
-                group,
-                index,
-                timeframe_group_intervals(group, intervals).len(),
-            )
+    let flyout = state.flyout.and_then(|group| {
+        let index = groups.iter().position(|item| *item == group)?;
+        Some(TimeframeFlyout {
+            group,
+            index,
+            intervals: timeframe_group_intervals(group, intervals),
         })
     });
     let (width, height) = timeframe_overlay_extent(
         groups.len(),
-        flyout_layout.map(|(_, index, count)| (index, count)),
+        flyout
+            .as_ref()
+            .map(|menu| (menu.index, menu.intervals.len())),
     );
+    let selected = intervals
+        .contains(&state.selected)
+        .then_some(state.selected);
     let mut root = MenuPanel::new("timeframe_overlay_root", MenuPlacement::InFlow, theme)
         .width(px(TIMEFRAME_MENU_WIDTH));
     for (index, group) in groups.into_iter().enumerate() {
-        let active_in_group = timeframe_group_intervals(group, intervals)
-            .into_iter()
-            .find(|interval| *interval == state.selected)
+        let active_in_group = selected
+            .filter(|interval| timeframe_interval_group(*interval) == group)
             .map(ChartInterval::label);
         let highlighted = state.flyout == Some(group)
             || (state.flyout.is_none() && state.keyboard_selection == index);
@@ -531,47 +530,44 @@ pub(super) fn timeframe_overlay_content(
             "timeframe_overlay_root_region",
             root,
         ));
-    if let Some((group, index, count)) = flyout_layout {
-        let flyout_height = timeframe_flyout_height(count);
-        let bridge_app = app.clone();
+    if let Some(flyout) = flyout {
         overlay = overlay
-            .child(
-                div()
-                    .id("timeframe_overlay_hover_bridge")
-                    .absolute()
-                    .left(px(TIMEFRAME_MENU_WIDTH))
-                    .top_0()
-                    .bottom_0()
-                    .w(px(TIMEFRAME_FLYOUT_GAP))
-                    .occlude()
-                    .on_hover(move |hovered, window, cx| {
-                        bridge_app.update(cx, |app, app_cx| {
-                            app.hover_timeframe_menu_region(*hovered, window, app_cx);
-                        });
-                    }),
-            )
-            .child(timeframe_flyout_host(
-                app,
-                intervals,
-                state,
-                group,
-                index,
-                flyout_height,
-                theme,
-            ));
+            .child(timeframe_hover_bridge(app))
+            .child(timeframe_flyout_host(app, state, &flyout, theme));
     }
     overlay
 }
 
-fn timeframe_flyout_host(
-    app: &Entity<WorkspaceSurface>,
-    intervals: &[ChartInterval],
-    state: TimeframeOverlayState,
+struct TimeframeFlyout {
     group: TimeframeMenuGroup,
     index: usize,
-    flyout_height: f32,
+    intervals: Vec<ChartInterval>,
+}
+
+fn timeframe_hover_bridge(app: &Entity<WorkspaceSurface>) -> Stateful<Div> {
+    let bridge_app = app.clone();
+    div()
+        .id("timeframe_overlay_hover_bridge")
+        .absolute()
+        .left(px(TIMEFRAME_MENU_WIDTH))
+        .top_0()
+        .bottom_0()
+        .w(px(TIMEFRAME_FLYOUT_GAP))
+        .occlude()
+        .on_hover(move |hovered, window, cx| {
+            bridge_app.update(cx, |app, app_cx| {
+                app.hover_timeframe_menu_region(*hovered, window, app_cx);
+            });
+        })
+}
+
+fn timeframe_flyout_host(
+    app: &Entity<WorkspaceSurface>,
+    state: TimeframeOverlayState,
+    flyout: &TimeframeFlyout,
     theme: &AerisTheme,
 ) -> Stateful<Div> {
+    let flyout_height = timeframe_flyout_height(flyout.intervals.len());
     let animation_origin = PopupAnimationOrigin::new(
         0.0,
         (CHART_CONTEXT_MENU_ROW_HEIGHT / 2.0 / flyout_height).clamp(0.0, 1.0),
@@ -580,48 +576,31 @@ fn timeframe_flyout_host(
         .id("timeframe_overlay_flyout_host")
         .absolute()
         .left(px(TIMEFRAME_MENU_WIDTH + TIMEFRAME_FLYOUT_GAP))
-        .top(px(timeframe_flyout_offset(index)))
+        .top(px(timeframe_flyout_offset(flyout.index)))
         .w(px(TIMEFRAME_FLYOUT_WIDTH))
         .h(px(flyout_height))
         .flex_none()
         .child(animate_popup_from_origin(
-            timeframe_flyout_panel(app, intervals, group, state, theme),
-            ("timeframe_flyout_enter", group as usize),
+            timeframe_flyout_panel(app, flyout, state, theme),
+            ("timeframe_flyout_enter", flyout.group as usize),
             animation_origin,
         ))
 }
 
-pub(super) fn timeframe_flyout_panel(
+fn timeframe_flyout_panel(
     app: &Entity<WorkspaceSurface>,
-    intervals: &[ChartInterval],
-    group: TimeframeMenuGroup,
+    flyout: &TimeframeFlyout,
     state: TimeframeOverlayState,
     theme: &AerisTheme,
 ) -> Stateful<Div> {
-    let selected = state.selected;
-    let keyboard_index = state.keyboard_active.then_some(state.keyboard_selection);
     let mut panel = MenuPanel::new(
-        ("timeframe_overlay_flyout", group as usize),
+        ("timeframe_overlay_flyout", flyout.group as usize),
         MenuPlacement::InFlow,
         theme,
     )
     .width(px(TIMEFRAME_FLYOUT_WIDTH));
-    for (index, interval) in timeframe_group_intervals(group, intervals)
-        .into_iter()
-        .enumerate()
-    {
-        panel = panel.child(timeframe_overlay_row(
-            app,
-            interval,
-            index,
-            TimeframeRowState {
-                active: timeframe_flyout_row_is_active(interval, selected, keyboard_index, index),
-                selected: interval == selected,
-                pending: state.pending,
-            },
-            state.favorites.contains(interval),
-            theme,
-        ));
+    for (index, interval) in flyout.intervals.iter().copied().enumerate() {
+        panel = panel.child(timeframe_overlay_row(app, interval, index, state, theme));
     }
     timeframe_hover_region(app, "timeframe_overlay_flyout_region", panel)
 }
@@ -994,33 +973,35 @@ pub(super) fn timeframe_group_row(
         .child(row)
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct TimeframeRowState {
-    active: bool,
-    selected: bool,
-    pending: bool,
-}
-
-pub(super) fn timeframe_overlay_row(
+fn timeframe_overlay_row(
     app: &Entity<WorkspaceSurface>,
     interval: ChartInterval,
     index: usize,
-    state: TimeframeRowState,
-    favorite: bool,
+    state: TimeframeOverlayState,
     theme: &AerisTheme,
 ) -> impl IntoElement {
     let row_app = app.clone();
     let hover_app = app.clone();
+    let keyboard_index = state.keyboard_active.then_some(state.keyboard_selection);
     MenuRow::compact(
         ("timeframe_overlay_row", index),
         timeframe_menu_row_label(interval),
         theme,
     )
-    .highlighted(state.active)
+    .highlighted(timeframe_flyout_row_is_active(
+        interval,
+        state.selected,
+        keyboard_index,
+        index,
+    ))
     .disabled(state.pending)
-    .checked(state.selected)
+    .checked(interval == state.selected)
     .trailing(timeframe_favorite_star(
-        app, interval, index, favorite, theme,
+        app,
+        interval,
+        index,
+        state.favorites.contains(interval),
+        theme,
     ))
     .on_hover(move |hovered, window, cx| {
         hover_app.update(cx, |app, app_cx| {

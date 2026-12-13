@@ -435,7 +435,7 @@ impl MarketCalendarService {
                     CalendarSource::ContractHours(hours) => Some(hours.as_slice()),
                     _ => None,
                 };
-                let mut emit = |window: SessionWindow| match hours {
+                let emit = |window: SessionWindow| match hours {
                     Some(hours) => split_at_daily_opens(
                         hours,
                         window.open_utc_ms,
@@ -445,40 +445,49 @@ impl MarketCalendarService {
                     ),
                     None => keep(window),
                 };
-                let mut at = start;
-                let mut current: Option<SessionWindow> = None;
-                // Each step moves to a session close; equities report three phases a day.
-                for _ in 0..limit.saturating_mul(8).saturating_add(64) {
-                    let Some(window) = self.session_window(instrument_id, at) else {
-                        break;
-                    };
-                    if window.close_utc_ms <= at || window.open_utc_ms >= to_utc_ms {
-                        break;
-                    }
-                    at = window.close_utc_ms;
-                    current = match current {
-                        Some(day) if day.close_utc_ms == window.open_utc_ms => {
-                            Some(SessionWindow {
-                                open_utc_ms: day.open_utc_ms,
-                                close_utc_ms: window.close_utc_ms,
-                            })
-                        }
-                        Some(day) => {
-                            emit(day);
-                            Some(window)
-                        }
-                        None => Some(window),
-                    };
-                    if at >= to_utc_ms {
-                        break;
-                    }
-                }
-                if let Some(day) = current {
-                    emit(day);
-                }
+                self.visit_open_stretches(instrument_id, start, to_utc_ms, limit, emit);
             }
         }
         sessions.into()
+    }
+
+    fn visit_open_stretches(
+        &self,
+        instrument_id: &str,
+        start: i64,
+        to_utc_ms: i64,
+        limit: usize,
+        mut emit: impl FnMut(SessionWindow),
+    ) {
+        let mut at = start;
+        let mut current: Option<SessionWindow> = None;
+        // Each step moves to a session close; equities report three phases a day.
+        for _ in 0..limit.saturating_mul(8).saturating_add(64) {
+            let Some(window) = self.session_window(instrument_id, at) else {
+                break;
+            };
+            if window.close_utc_ms <= at || window.open_utc_ms >= to_utc_ms {
+                break;
+            }
+            at = window.close_utc_ms;
+            current = match current {
+                Some(day) if day.close_utc_ms == window.open_utc_ms => Some(SessionWindow {
+                    open_utc_ms: day.open_utc_ms,
+                    close_utc_ms: window.close_utc_ms,
+                }),
+                Some(day) => {
+                    emit(day);
+                    Some(window)
+                }
+                None => Some(window),
+            };
+            if at >= to_utc_ms {
+                break;
+            }
+        }
+        if let Some(day) = current {
+            emit(day);
+        }
     }
 }
 
@@ -727,16 +736,7 @@ mod tests {
 
     #[test]
     fn calendar_matrix_cfe_equities_continuous_and_unknown() {
-        let mut calendar = MarketCalendarService::default();
-        calendar.insert(
-            "cfe".into(),
-            CalendarSource::ExchangeRule(ExchangeRule::Cfe),
-        );
-        calendar.insert(
-            "equity".into(),
-            CalendarSource::ExchangeRule(ExchangeRule::UsEquity),
-        );
-        calendar.insert("crypto".into(), CalendarSource::AlwaysOpen);
+        let calendar = matrix_calendar();
         for (instrument, at, phase, window, transition) in [
             (
                 "cfe",
@@ -801,6 +801,20 @@ mod tests {
                 "{instrument} at {at}"
             );
         }
+    }
+
+    fn matrix_calendar() -> MarketCalendarService {
+        let mut calendar = MarketCalendarService::default();
+        calendar.insert(
+            "cfe".into(),
+            CalendarSource::ExchangeRule(ExchangeRule::Cfe),
+        );
+        calendar.insert(
+            "equity".into(),
+            CalendarSource::ExchangeRule(ExchangeRule::UsEquity),
+        );
+        calendar.insert("crypto".into(), CalendarSource::AlwaysOpen);
+        calendar
     }
 
     #[test]

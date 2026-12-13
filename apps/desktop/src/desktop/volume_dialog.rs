@@ -199,38 +199,7 @@ pub(super) fn volume_dialog_layer(
     .title(tr!(panels::INDICATOR_SETTINGS))
     .subtitle(tr!(panels::VOLUME))
     .max_height(px(680.0))
-    .child(settings_groups(
-        [
-            settings_group(
-                tr!(panels::VOLUME_COLUMNS),
-                [
-                    columns_row(app, dialog, theme),
-                    placement_row(app, dialog, theme),
-                ],
-                theme,
-            ),
-            settings_group(
-                tr!(panels::VOLUME_MOVING_AVERAGE),
-                std::iter::once(average_switch_row(app, dialog, theme)).chain(
-                    dialog
-                        .draft
-                        .average
-                        .enabled
-                        .then(|| {
-                            [
-                                average_kind_row(app, dialog, theme),
-                                average_length_row(dialog, theme),
-                                average_color_row(app, dialog, theme),
-                            ]
-                        })
-                        .into_iter()
-                        .flatten(),
-                ),
-                theme,
-            ),
-        ],
-        theme,
-    ))
+    .child(volume_settings(app, dialog, theme))
     .children(dialog.message.as_ref().map(|message| {
         div()
             .text_sm()
@@ -264,4 +233,42 @@ pub(super) fn volume_dialog_layer(
             }),
     )
     .into_any_element()
+}
+fn volume_settings(
+    app: &Entity<WorkspaceSurface>,
+    dialog: &VolumeDialogState,
+    theme: &AerisTheme,
+) -> AnyElement {
+    settings_groups(
+        [
+            settings_group(
+                tr!(panels::VOLUME_COLUMNS),
+                [
+                    columns_row(app, dialog, theme),
+                    placement_row(app, dialog, theme),
+                ],
+                theme,
+            ),
+            settings_group(
+                tr!(panels::VOLUME_MOVING_AVERAGE),
+                std::iter::once(average_switch_row(app, dialog, theme)).chain(
+                    dialog
+                        .draft
+                        .average
+                        .enabled
+                        .then(|| {
+                            [
+                                average_kind_row(app, dialog, theme),
+                                average_length_row(dialog, theme),
+                                average_color_row(app, dialog, theme),
+                            ]
+                        })
+                        .into_iter()
+                        .flatten(),
+                ),
+                theme,
+            ),
+        ],
+        theme,
+    )
 }

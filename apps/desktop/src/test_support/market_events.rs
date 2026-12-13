@@ -23,6 +23,12 @@ pub struct FixtureMarketEvents {
     consumer_id: MarketConsumerId,
 }
 
+#[derive(Clone, Copy)]
+pub enum FixtureBar {
+    Forming(MarketBar),
+    Closed(MarketBar),
+}
+
 /// Validated fixture routing and precision for one canonical bar series.
 pub struct FixtureSeries {
     pub series: BarSeriesKey,
@@ -200,13 +206,16 @@ impl FixtureMarketEvents {
         selection: u64,
         publication_generation: u64,
         operation: SeriesTailOperation,
-        bar: MarketBar,
-        forming: bool,
+        tail: FixtureBar,
     ) -> MarketConsumerEvent {
         route
             .series
             .validate()
             .expect("fixture series identity is valid");
+        let (bar, forming) = match tail {
+            FixtureBar::Forming(bar) => (bar, true),
+            FixtureBar::Closed(bar) => (bar, false),
+        };
         Fenced {
             epoch: self.envelope.epoch,
             value: MarketRuntimeEvent::SeriesUpdate(MarketSeriesUpdate {

@@ -230,7 +230,7 @@ mod tests {
 
     impl Render for BottomTriggerHarness {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let dismissals = self.dismissals.clone();
+            let dismissals = Rc::clone(&self.dismissals);
             div().size_full().relative().child(
                 div()
                     .absolute()
@@ -261,7 +261,7 @@ mod tests {
 
     fn open_harness(cx: &mut TestAppContext) -> (Rc<Cell<usize>>, &mut VisualTestContext) {
         let dismissals = Rc::new(Cell::new(0));
-        let harness_dismissals = dismissals.clone();
+        let harness_dismissals = Rc::clone(&dismissals);
         let (_, cx) = cx.add_window_view(move |_, _| BottomTriggerHarness {
             dismissals: harness_dismissals,
         });

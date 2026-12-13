@@ -86,6 +86,19 @@ impl Default for StudyViewportGeometry {
     }
 }
 
+/// State of the primary bar and its timeline at execution time.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StudyBarMeta {
+    /// `true` when the primary series appended at least one new bar in this wave.
+    pub is_new_bar: bool,
+    /// `true` when the latest primary bar is confirmed (closed / not currently forming).
+    pub is_confirmed_bar: bool,
+    /// Total row count on the primary output timeline.
+    pub bar_count: usize,
+    /// Primary market bar period when dependency 0 is a market series.
+    pub bar_period: Option<BarPeriod>,
+}
+
 /// Deterministic runtime-supplied execution metadata for one study invocation.
 ///
 /// Studies must read bar/session timing from this contract rather than calling
@@ -94,20 +107,27 @@ impl Default for StudyViewportGeometry {
 pub struct StudyExecutionMeta {
     /// `true` during initial or covering historical execution; `false` on live incremental waves.
     pub is_historical: bool,
-    /// `true` when the primary series appended at least one new bar in this wave.
-    pub is_new_bar: bool,
-    /// `true` when the latest primary bar is confirmed (closed / not currently forming).
-    pub is_confirmed_bar: bool,
+    /// Primary bar state, also accessible directly on execution metadata.
+    pub bar: StudyBarMeta,
     /// Deterministic evaluation timestamp in Unix nanoseconds.
     pub evaluation_time_unix_nanos: i64,
-    /// Total row count on the primary output timeline.
-    pub bar_count: usize,
-    /// Primary market bar period when dependency 0 is a market series.
-    pub bar_period: Option<BarPeriod>,
     /// Semantic reason for this execution wave.
     pub update_reason: StudyUpdateReason,
     /// First bar index whose OHLCV/orderflow data changed (`0` on `Full`).
     pub dirty_from: usize,
+}
+
+impl std::ops::Deref for StudyExecutionMeta {
+    type Target = StudyBarMeta;
+    fn deref(&self) -> &Self::Target {
+        &self.bar
+    }
+}
+
+impl std::ops::DerefMut for StudyExecutionMeta {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.bar
+    }
 }
 
 impl StudyExecutionMeta {
@@ -180,7 +200,10 @@ const NANOS_PER_DAY: i64 = SECONDS_PER_DAY * NANOS_PER_SECOND;
 
 /// Converts days since Unix epoch (1970-01-01) to Gregorian `(year, month 1..=12, day 1..=31)`
 /// using Howard Hinnant's civil-from-days algorithm.
-#[allow(clippy::cast_possible_truncation)] // `m` is in `1..=12` and `d` is in `1..=31` by construction.
+#[allow(
+    clippy::cast_possible_truncation,
+    reason = "`m` is in `1..=12` and `d` is in `1..=31` by construction."
+)]
 const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     let z = days_since_epoch + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;

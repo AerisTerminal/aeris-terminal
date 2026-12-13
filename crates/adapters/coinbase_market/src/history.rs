@@ -77,11 +77,13 @@ pub fn fetch(
 
     let page = client.fetch_candles(
         &sym_ref.product_id,
-        series.period,
-        start_secs,
-        end_secs,
-        maximum_bars,
-        now_millis,
+        &crate::http::CandleRequest {
+            period: series.period,
+            start_secs,
+            end_secs,
+            limit: maximum_bars,
+            now_millis,
+        },
         CoinbaseHttpConfig::default(),
         stop,
     )?;
@@ -90,6 +92,13 @@ pub fn fetch(
             "Coinbase history request was cancelled".to_string(),
         ));
     }
+    history_snapshot(page, ranged)
+}
+
+fn history_snapshot(
+    page: crate::candles::CoinbaseCandlePage,
+    ranged: bool,
+) -> CryptoResult<ProviderHistorySnapshot> {
     let price_scale = u8::try_from(NORMALIZED_PRICE_SCALE)
         .map_err(|_| CryptoError::History("Coinbase price scale is invalid".to_string()))?;
     let quantity_scale = u8::try_from(NORMALIZED_QUANTITY_SCALE)

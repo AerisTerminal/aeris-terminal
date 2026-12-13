@@ -330,17 +330,18 @@ impl ThemeColor {
     /// user color choices are stored.
     #[must_use]
     pub fn css_hex(self) -> String {
-        let (red, green, blue, alpha) = (
-            channel_to_u8(self.red),
-            channel_to_u8(self.green),
-            channel_to_u8(self.blue),
-            channel_to_u8(self.alpha),
-        );
+        let [red, green, blue, alpha] = self.rgba_u32().to_be_bytes();
         if alpha == u8::MAX {
             format!("#{red:02X}{green:02X}{blue:02X}")
         } else {
             format!("#{red:02X}{green:02X}{blue:02X}{alpha:02X}")
         }
+    }
+
+    /// Returns a packed `0xRRGGBBAA` value for chart palettes.
+    #[must_use]
+    pub fn rgba_u32(self) -> u32 {
+        (self.rgb_u32() << 8) | u32::from(channel_to_u8(self.alpha))
     }
 
     /// Returns a packed `0xRRGGBB` value for native UI color constructors.

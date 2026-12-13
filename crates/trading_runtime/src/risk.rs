@@ -68,9 +68,9 @@ pub struct EconomicEventRiskRule {
 }
 
 impl EconomicEventRiskRule {
-    fn validate(self) -> Result<(), String> {
+    fn validate(self) -> Result<(), &'static str> {
         if !(30..=86_400).contains(&self.lead_seconds) {
-            return Err("economic event risk lead time must be 30..=86400 seconds".to_string());
+            return Err("economic event risk lead time must be 30..=86400 seconds");
         }
         Ok(())
     }
@@ -98,7 +98,7 @@ pub struct EconomicEventRiskOutcome {
 }
 
 impl EconomicEventRiskTrigger {
-    pub(super) fn validate(&self) -> Result<(), String> {
+    pub(super) fn validate(&self) -> Result<(), &'static str> {
         if self.event_id.trim().is_empty()
             || self.event_id.len() > 256
             || self.title.trim().is_empty()
@@ -110,7 +110,7 @@ impl EconomicEventRiskTrigger {
             || self.source_release_unix_nanos > self.observed_unix_nanos
             || self.observed_unix_nanos <= 0
         {
-            return Err("economic event risk trigger is invalid".to_string());
+            return Err("economic event risk trigger is invalid");
         }
         Ok(())
     }

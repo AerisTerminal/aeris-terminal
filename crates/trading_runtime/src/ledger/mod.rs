@@ -16,6 +16,13 @@ use super::{
 #[cfg(any(test, feature = "test-support"))]
 use super::{SessionAdherenceReview, TradeRoundTrip, TradingSnapshot, round_trip};
 #[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct SnapshotFills {
+    fills: Vec<Fill>,
+    completed: std::collections::BTreeMap<super::FillId, FixedPoint>,
+    realized: std::collections::BTreeMap<super::FillId, FixedPoint>,
+}
+#[cfg(any(test, feature = "test-support"))]
 const SNAPSHOT_TEST_ITEM_LIMIT: usize = 10_000;
 
 /// The durable per-position projection folded from pruned fills: the exact state after every
@@ -126,6 +133,23 @@ impl TradingCore {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    fn snapshot_fills(&self) -> SnapshotFills {
+        let mut rows = SnapshotFills::default();
+        for fill in self.state.fills.iter().rev().take(SNAPSHOT_TEST_ITEM_LIMIT) {
+            rows.fills.push(fill.clone());
+            if let Some(row) = self.state.fill_accounting.get(&fill.id) {
+                if let Some(pnl) = row.cycle_realized {
+                    rows.completed.insert(fill.id.clone(), pnl);
+                }
+                if let Some(pnl) = row.realized_gross {
+                    rows.realized.insert(fill.id.clone(), pnl);
+                }
+            }
+        }
+        rows
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn snapshot(&self) -> Result<TradingSnapshot, String> {
         // Orders are absent from this guard: retention.maximum_orders already bounds them
         // (250,000), and the compatibility snapshot must still succeed beyond 10,000 orders
@@ -136,6 +160,7 @@ impl TradingCore {
         {
             return Err("trading snapshot item limit exceeded".to_string());
         }
+        let fills = self.snapshot_fills();
         Ok(TradingSnapshot {
             revision: self.state.revision,
             market_observation_error: self.market_observation_error.clone(),
@@ -150,40 +175,9 @@ impl TradingCore {
                 .take(SNAPSHOT_TEST_ITEM_LIMIT)
                 .cloned()
                 .collect(),
-            fills: self
-                .state
-                .fills
-                .iter()
-                .rev()
-                .take(SNAPSHOT_TEST_ITEM_LIMIT)
-                .cloned()
-                .collect(),
-            completed_trade_pnl: self
-                .state
-                .fills
-                .iter()
-                .rev()
-                .take(SNAPSHOT_TEST_ITEM_LIMIT)
-                .filter_map(|fill| {
-                    self.state
-                        .fill_accounting
-                        .get(&fill.id)
-                        .and_then(|row| row.cycle_realized.map(|pnl| (fill.id.clone(), pnl)))
-                })
-                .collect(),
-            fill_realized_pnl: self
-                .state
-                .fills
-                .iter()
-                .rev()
-                .take(SNAPSHOT_TEST_ITEM_LIMIT)
-                .filter_map(|fill| {
-                    self.state
-                        .fill_accounting
-                        .get(&fill.id)
-                        .and_then(|row| row.realized_gross.map(|pnl| (fill.id.clone(), pnl)))
-                })
-                .collect(),
+            fills: fills.fills,
+            completed_trade_pnl: fills.completed,
+            fill_realized_pnl: fills.realized,
             round_trips: self.round_trips()?,
             positions: self.state.positions.values().cloned().collect(),
             broker_balances: self.state.broker_balances.clone(),
@@ -480,57 +474,13 @@ impl TradingCore {
                         nonnegative_difference(current_session_pnl, floor)
                     })
                     .transpose()?;
-                let projected_contracts = self.projected_contracts_for_account(
-                    &profile.account_id,
-                    profile.max_contracts.scale(),
-                    None,
-                )?;
-                let target_scale = profile
-                    .max_contracts
-                    .scale()
-                    .max(projected_contracts.scale());
-                let scaled_limit = profile
-                    .max_contracts
-                    .exact_rescale(target_scale)
-                    .map_err(|error| error.to_string())?;
-                let contracts_remaining = remaining_limit(scaled_limit, projected_contracts)?;
-                let consistency = profile
-                    .consistency_max_single_trade_percent
-                    .map(|limit| {
-                        let state = self
-                            .state
-                            .risk_rule_states
-                            .get(&profile.account_id)
-                            .ok_or_else(|| "risk rule state is unavailable".to_string())?;
-                        let (current_percent, additional_profit_required) =
-                            consistency_projection(state, limit)?;
-                        Ok::<_, String>(crate::ConsistencyMeter {
-                            max_single_trade_percent: limit,
-                            current_percent,
-                            additional_profit_required,
-                        })
-                    })
-                    .transpose()?;
+                let contracts_remaining = self.contracts_remaining(profile)?;
+                let consistency = self.consistency_meter(profile)?;
                 let profit_target_remaining = profile
                     .daily_profit_target
                     .map(|target| nonnegative_difference(target, current_session_pnl))
                     .transpose()?;
-                let maximum_drawdown = profile
-                    .maximum_drawdown
-                    .map(|rule| self.maximum_drawdown_standing(&profile.account_id, rule))
-                    .transpose()
-                    .map_err(|error| error.to_string())?
-                    .flatten()
-                    .map(|standing| {
-                        nonnegative_difference(standing.equity, standing.floor).map(|remaining| {
-                            crate::MaximumDrawdownMeter {
-                                peak: standing.peak,
-                                floor: standing.floor,
-                                remaining,
-                            }
-                        })
-                    })
-                    .transpose()?;
+                let maximum_drawdown = self.drawdown_meter(profile)?;
                 Ok(Some(RiskMeter {
                     account_id: profile.account_id.clone(),
                     profile_id: profile.profile_id.clone(),
@@ -553,5 +503,64 @@ impl TradingCore {
             })
             .filter_map(Result::transpose)
             .collect()
+    }
+    fn contracts_remaining(&self, profile: &super::RiskProfile) -> Result<FixedPoint, String> {
+        let projected_contracts = self.projected_contracts_for_account(
+            &profile.account_id,
+            profile.max_contracts.scale(),
+            None,
+        )?;
+        let target_scale = profile
+            .max_contracts
+            .scale()
+            .max(projected_contracts.scale());
+        let scaled_limit = profile
+            .max_contracts
+            .exact_rescale(target_scale)
+            .map_err(|error| error.to_string())?;
+        remaining_limit(scaled_limit, projected_contracts)
+    }
+    fn consistency_meter(
+        &self,
+        profile: &super::RiskProfile,
+    ) -> Result<Option<crate::ConsistencyMeter>, String> {
+        profile
+            .consistency_max_single_trade_percent
+            .map(|limit| {
+                let state = self
+                    .state
+                    .risk_rule_states
+                    .get(&profile.account_id)
+                    .ok_or_else(|| "risk rule state is unavailable".to_string())?;
+                let (current_percent, additional_profit_required) =
+                    consistency_projection(state, limit)?;
+                Ok::<_, String>(crate::ConsistencyMeter {
+                    max_single_trade_percent: limit,
+                    current_percent,
+                    additional_profit_required,
+                })
+            })
+            .transpose()
+    }
+    fn drawdown_meter(
+        &self,
+        profile: &super::RiskProfile,
+    ) -> Result<Option<crate::MaximumDrawdownMeter>, String> {
+        profile
+            .maximum_drawdown
+            .map(|rule| self.maximum_drawdown_standing(&profile.account_id, rule))
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .flatten()
+            .map(|standing| {
+                nonnegative_difference(standing.equity, standing.floor).map(|remaining| {
+                    crate::MaximumDrawdownMeter {
+                        peak: standing.peak,
+                        floor: standing.floor,
+                        remaining,
+                    }
+                })
+            })
+            .transpose()
     }
 }

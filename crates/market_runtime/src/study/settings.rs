@@ -888,6 +888,24 @@ fn validate_setting_presentation(
     validate_setting_value_against_control(&spec.default, &presentation.control)
 }
 
+fn validate_choice_options(options: &[StudySettingChoiceOption]) -> Result<(), StudyRuntimeError> {
+    if options.is_empty() || options.len() > MAXIMUM_STUDY_SETTING_CHOICE_OPTIONS {
+        return Err(StudyRuntimeError::InvalidSettingPresentation);
+    }
+    let mut identifiers = BTreeSet::new();
+    for option in options {
+        if option.identifier.trim().is_empty()
+            || option.identifier.len() > MAXIMUM_STUDY_SETTING_TEXT_BYTES
+            || option.label.trim().is_empty()
+            || option.label.len() > MAXIMUM_STUDY_SETTING_TEXT_BYTES
+            || !identifiers.insert(option.identifier.as_str())
+        {
+            return Err(StudyRuntimeError::InvalidSettingPresentation);
+        }
+    }
+    Ok(())
+}
+
 fn validate_setting_control(
     default: &StudySettingValue,
     control: &StudySettingControl,
@@ -946,21 +964,7 @@ fn validate_setting_control(
             Ok(())
         }
         (StudySettingValue::Choice(_), StudySettingControl::Choice { options }) => {
-            if options.is_empty() || options.len() > MAXIMUM_STUDY_SETTING_CHOICE_OPTIONS {
-                return Err(StudyRuntimeError::InvalidSettingPresentation);
-            }
-            let mut identifiers = BTreeSet::new();
-            for option in options {
-                if option.identifier.trim().is_empty()
-                    || option.identifier.len() > MAXIMUM_STUDY_SETTING_TEXT_BYTES
-                    || option.label.trim().is_empty()
-                    || option.label.len() > MAXIMUM_STUDY_SETTING_TEXT_BYTES
-                    || !identifiers.insert(option.identifier.as_str())
-                {
-                    return Err(StudyRuntimeError::InvalidSettingPresentation);
-                }
-            }
-            Ok(())
+            validate_choice_options(options)
         }
         _ => Err(StudyRuntimeError::InvalidSettingPresentation),
     }
@@ -978,6 +982,29 @@ fn decimal_bounds_invalid(minimum: Option<StudyDecimal>, maximum: Option<StudyDe
         return true;
     };
     minimum > maximum
+}
+
+fn validate_integer_setting_value(
+    value: i64,
+    minimum: Option<i64>,
+    maximum: Option<i64>,
+    step: Option<i64>,
+) -> Result<(), StudyRuntimeError> {
+    if minimum.is_some_and(|minimum| value < minimum)
+        || maximum.is_some_and(|maximum| value > maximum)
+    {
+        return Err(StudyRuntimeError::InvalidSettingValue);
+    }
+    if let Some(step) = step {
+        let origin = minimum.unwrap_or(0);
+        if value
+            .checked_sub(origin)
+            .is_none_or(|delta| step == 0 || delta.checked_rem(step) != Some(0))
+        {
+            return Err(StudyRuntimeError::InvalidSettingValue);
+        }
+    }
+    Ok(())
 }
 
 fn validate_setting_value_against_control(
@@ -1013,10 +1040,9 @@ fn validate_setting_value_against_control(
             Ok(())
         }
         (StudySettingValue::Source(source), StudySettingControl::Source { allow_study_output }) => {
-            if !allow_study_output && matches!(source, StudySource::StudyOutput { .. }) {
-                return Err(StudyRuntimeError::InvalidSettingValue);
-            }
-            Ok(())
+            (*allow_study_output || !matches!(source, StudySource::StudyOutput { .. }))
+                .then_some(())
+                .ok_or(StudyRuntimeError::InvalidSettingValue)
         }
         (
             StudySettingValue::Integer(value),
@@ -1025,23 +1051,7 @@ fn validate_setting_value_against_control(
                 maximum,
                 step,
             },
-        ) => {
-            if minimum.is_some_and(|minimum| *value < minimum)
-                || maximum.is_some_and(|maximum| *value > maximum)
-            {
-                return Err(StudyRuntimeError::InvalidSettingValue);
-            }
-            if let Some(step) = step {
-                let origin = minimum.unwrap_or(0);
-                if value
-                    .checked_sub(origin)
-                    .is_none_or(|delta| delta % step != 0)
-                {
-                    return Err(StudyRuntimeError::InvalidSettingValue);
-                }
-            }
-            Ok(())
-        }
+        ) => validate_integer_setting_value(*value, *minimum, *maximum, *step),
         (
             StudySettingValue::Decimal(value),
             StudySettingControl::Decimal {

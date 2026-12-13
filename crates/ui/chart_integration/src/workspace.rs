@@ -102,13 +102,14 @@ mod tests {
 
     #[test]
     fn native_workspace_preserves_stable_panes_and_nested_direction() {
-        let mut workspace = AerisChartWorkspace::new(41, 4).unwrap();
+        let mut workspace =
+            AerisChartWorkspace::new(41, 4).expect("AerisChartWorkspace::new should succeed");
         workspace
             .split(41, ChartSplitDirection::Horizontal, 42)
-            .unwrap();
+            .expect("split");
         workspace
             .split(42, ChartSplitDirection::Vertical, 43)
-            .unwrap();
+            .expect("split");
         assert_eq!(workspace.layout().leaf_ids(), [41, 42, 43]);
         assert!(matches!(
             workspace.layout(),
@@ -136,7 +137,8 @@ mod tests {
                 b: Box::new(ChartWorkspaceLayout::Cell { id: 11 }),
             }),
         };
-        let restored = AerisChartWorkspace::restore(&layout, 4).unwrap();
+        let restored = AerisChartWorkspace::restore(&layout, 4)
+            .expect("AerisChartWorkspace::restore should succeed");
         assert_eq!(restored.layout(), layout);
         assert_eq!(
             restored.layout().basis_points(),
@@ -146,25 +148,29 @@ mod tests {
 
     #[test]
     fn remove_and_resize_delegate_to_aeris_charts_tree() {
-        let mut workspace = AerisChartWorkspace::new(1, 4).unwrap();
+        let mut workspace =
+            AerisChartWorkspace::new(1, 4).expect("AerisChartWorkspace::new should succeed");
         workspace
             .split(1, ChartSplitDirection::Horizontal, 2)
-            .unwrap();
-        workspace.resize_between(1, 2, 0.7).unwrap();
+            .expect("split");
+        workspace
+            .resize_between(1, 2, 0.7)
+            .expect("resize_between should succeed");
         assert!(matches!(
             workspace.layout(),
             ChartWorkspaceLayout::Split { ratio, .. } if (ratio - 0.7).abs() < 1e-9
         ));
-        workspace.remove(1).unwrap();
+        workspace.remove(1).expect("remove should succeed");
         assert_eq!(workspace.layout(), ChartWorkspaceLayout::Cell { id: 2 });
     }
 
     #[test]
     fn host_preserves_the_product_pane_capacity() {
-        let mut workspace = AerisChartWorkspace::new(1, 2).unwrap();
+        let mut workspace =
+            AerisChartWorkspace::new(1, 2).expect("AerisChartWorkspace::new should succeed");
         workspace
             .split(1, ChartSplitDirection::Horizontal, 2)
-            .unwrap();
+            .expect("split");
         assert_eq!(
             workspace.split(2, ChartSplitDirection::Vertical, 3),
             Err("Aeris Charts workspace is at pane capacity")

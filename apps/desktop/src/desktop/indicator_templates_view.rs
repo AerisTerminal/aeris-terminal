@@ -293,32 +293,40 @@ impl TerminalApp {
         .children(empty)
     }
 
+    fn delete_template_message(&self, index: usize) -> String {
+        let name = self
+            .saved
+            .indicator_templates()
+            .get(index)
+            .map_or_else(String::new, |template| template.name.clone());
+        tr!(chart_menu::DELETE_INDICATOR_TEMPLATE_MESSAGE, name = name)
+    }
+
     /// The open template dialog, if any.
     pub(super) fn indicator_templates_dialog_layer(
         &self,
         terminal: &Entity<Self>,
     ) -> Option<AnyElement> {
         let theme = self.theme;
+        let ui = &self.pages.indicator_templates;
+        if ui.delete_confirmation.is_none() && ui.save_dialog.is_none() {
+            return None;
+        }
         let cancel = terminal.clone();
         let confirm = terminal.clone();
-        let ui = &self.pages.indicator_templates;
+        let dismiss = move |window: &mut Window, cx: &mut App| {
+            cancel.update(cx, |terminal, cx| {
+                terminal.cancel_indicator_template_dialog(window, cx);
+            });
+        };
         if let Some(index) = ui.delete_confirmation {
-            let name = self
-                .saved
-                .indicator_templates()
-                .get(index)
-                .map_or_else(String::new, |template| template.name.clone());
             return Some(
                 ConfirmationDialog::new(
                     "indicator_template_delete_dialog",
                     tr!(chart_menu::DELETE_INDICATOR_TEMPLATE_TITLE),
                     ConfirmationTone::Destructive,
                     &theme,
-                    move |window, cx| {
-                        cancel.update(cx, |terminal, cx| {
-                            terminal.cancel_indicator_template_dialog(window, cx);
-                        });
-                    },
+                    dismiss,
                     move |window, cx| {
                         confirm.update(cx, |terminal, cx| {
                             terminal.delete_indicator_template(window, cx);
@@ -326,10 +334,7 @@ impl TerminalApp {
                     },
                 )
                 .confirm_label(tr!(chart_menu::DELETE))
-                .message(tr!(
-                    chart_menu::DELETE_INDICATOR_TEMPLATE_MESSAGE,
-                    name = name
-                ))
+                .message(self.delete_template_message(index))
                 .into_any_element(),
             );
         }
@@ -340,11 +345,7 @@ impl TerminalApp {
                 tr!(chart_menu::SAVE_INDICATOR_TEMPLATE_TITLE),
                 ConfirmationTone::Positive,
                 &theme,
-                move |window, cx| {
-                    cancel.update(cx, |terminal, cx| {
-                        terminal.cancel_indicator_template_dialog(window, cx);
-                    });
-                },
+                dismiss,
                 move |window, cx| {
                     confirm.update(cx, |terminal, cx| {
                         terminal.save_indicator_template(window, cx);

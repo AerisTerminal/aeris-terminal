@@ -64,7 +64,7 @@ fn fixture_series() -> FixtureSeries {
 }
 
 fn fixture_runtime_bars() -> Result<Arc<[MarketBar]>, Box<dyn Error>> {
-    let mut fixture = FixtureMarketWorker::try_new()?;
+    let mut fixture = FixtureMarketWorker::default();
     let event = fixture.publish_runtime_snapshot(
         2,
         &fixture_series(),
@@ -74,7 +74,7 @@ fn fixture_runtime_bars() -> Result<Arc<[MarketBar]>, Box<dyn Error>> {
     let MarketRuntimeEvent::SeriesSnapshot(publication) = event.value else {
         return Err("fixture did not publish a canonical series snapshot".into());
     };
-    Ok(publication.snapshot.bars.clone())
+    Ok(Arc::clone(&publication.snapshot.bars))
 }
 
 fn fixture_bar_message(
@@ -312,13 +312,19 @@ struct DesktopBurstEvidence {
     accepted_frame_requests_after_completion: usize,
     bounded_backpressure_delivery: bool,
     single_frame_drain_gate: bool,
+    #[serde(flatten)]
+    memory: WorkingSetEvidence,
+    working_set_sampled_growth_bytes: u64,
+    gap_recovery: DesktopGapRecoveryEvidence,
+}
+
+#[derive(Serialize)]
+struct WorkingSetEvidence {
     working_set_baseline_bytes: u64,
     working_set_current_bytes: u64,
     working_set_sampled_high_water_bytes: u64,
-    working_set_sampled_growth_bytes: u64,
     maximum_working_set_growth_bytes: u64,
     working_set_within_bound: bool,
-    gap_recovery: DesktopGapRecoveryEvidence,
 }
 
 #[derive(Serialize)]
@@ -397,11 +403,8 @@ struct DesktopEnduranceEvidence {
     mailbox_high_water_items: usize,
     last_generation: usize,
     stale_or_gapped_publications: u64,
-    working_set_baseline_bytes: u64,
-    working_set_current_bytes: u64,
-    working_set_sampled_high_water_bytes: u64,
-    maximum_working_set_growth_bytes: u64,
-    working_set_within_bound: bool,
+    #[serde(flatten)]
+    memory: WorkingSetEvidence,
     clean_stop: bool,
     /// The synthetic bounds held for the full qualification window. This is a
     /// statement about the mailbox, the frame gate, and the working set under a
@@ -436,10 +439,35 @@ impl ProcessMemoryProbe {
         self.high_water_bytes = self.high_water_bytes.max(self.current_bytes);
         Ok(())
     }
+
+    fn growth(&self) -> u64 {
+        self.high_water_bytes.saturating_sub(self.baseline_bytes)
+    }
+
+    fn within_bound(&self) -> bool {
+        self.growth() <= MAXIMUM_WORKING_SET_GROWTH_BYTES
+    }
+
+    fn evidence(&self) -> WorkingSetEvidence {
+        WorkingSetEvidence {
+            working_set_baseline_bytes: self.baseline_bytes,
+            working_set_current_bytes: self.current_bytes,
+            working_set_sampled_high_water_bytes: self.high_water_bytes,
+            maximum_working_set_growth_bytes: MAXIMUM_WORKING_SET_GROWTH_BYTES,
+            working_set_within_bound: self.within_bound(),
+        }
+    }
 }
 
-fn collect_evidence() -> Result<DesktopBurstEvidence, Box<dyn Error>> {
-    let mut memory = ProcessMemoryProbe::new()?;
+struct BurstDelivery {
+    mailbox_capacity: usize,
+    mailbox_high_water_items: usize,
+    delivered_updates: usize,
+    last_delivered_publication_generation: usize,
+    bounded_backpressure_delivery: bool,
+}
+
+fn deliver_burst(memory: &mut ProcessMemoryProbe) -> Result<BurstDelivery, Box<dyn Error>> {
     let bars = fixture_runtime_bars()?;
     let capacity = NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN);
     let (sender, receiver) = market_projection_channel(capacity);
@@ -485,25 +513,34 @@ fn collect_evidence() -> Result<DesktopBurstEvidence, Box<dyn Error>> {
     let (_, mailbox_capacity) = sender.occupancy();
     let (messages, disconnected) = receiver.drain();
     observe(messages, disconnected)?;
-
-    let (accepted_frame_requests_while_pending, accepted_frame_requests_after_completion) =
-        frame_gate_evidence();
-
     let bounded_backpressure_delivery = mailbox_high_water_items <= mailbox_capacity
         && mailbox_capacity == capacity.get()
         && delivered_updates == BURST_UPDATES
         && last_delivered_publication_generation == BURST_UPDATES;
+    Ok(BurstDelivery {
+        mailbox_capacity,
+        mailbox_high_water_items,
+        delivered_updates,
+        last_delivered_publication_generation,
+        bounded_backpressure_delivery,
+    })
+}
+
+fn collect_evidence() -> Result<DesktopBurstEvidence, Box<dyn Error>> {
+    let mut memory = ProcessMemoryProbe::new()?;
+    let BurstDelivery {
+        mailbox_capacity,
+        mailbox_high_water_items,
+        delivered_updates,
+        last_delivered_publication_generation,
+        bounded_backpressure_delivery,
+    } = deliver_burst(&mut memory)?;
+    let (accepted_frame_requests_while_pending, accepted_frame_requests_after_completion) =
+        frame_gate_evidence();
     let single_frame_drain_gate =
         accepted_frame_requests_while_pending == 1 && accepted_frame_requests_after_completion == 1;
     memory.sample()?;
-    let working_set_within_bound = memory
-        .high_water_bytes
-        .saturating_sub(memory.baseline_bytes)
-        <= MAXIMUM_WORKING_SET_GROWTH_BYTES;
-    let working_set_sampled_growth_bytes = memory
-        .high_water_bytes
-        .saturating_sub(memory.baseline_bytes);
-    if !bounded_backpressure_delivery || !single_frame_drain_gate || !working_set_within_bound {
+    if !bounded_backpressure_delivery || !single_frame_drain_gate || !memory.within_bound() {
         return Err("desktop burst/backpressure contract failed".into());
     }
     let gap_recovery = collect_gap_recovery_evidence()?;
@@ -522,12 +559,8 @@ fn collect_evidence() -> Result<DesktopBurstEvidence, Box<dyn Error>> {
         accepted_frame_requests_after_completion,
         bounded_backpressure_delivery,
         single_frame_drain_gate,
-        working_set_baseline_bytes: memory.baseline_bytes,
-        working_set_current_bytes: memory.current_bytes,
-        working_set_sampled_high_water_bytes: memory.high_water_bytes,
-        working_set_sampled_growth_bytes,
-        maximum_working_set_growth_bytes: MAXIMUM_WORKING_SET_GROWTH_BYTES,
-        working_set_within_bound,
+        memory: memory.evidence(),
+        working_set_sampled_growth_bytes: memory.growth(),
         gap_recovery,
     })
 }
@@ -578,7 +611,7 @@ fn collect_gap_recovery_evidence() -> Result<DesktopGapRecoveryEvidence, Box<dyn
 }
 
 fn collect_chart_ordering_evidence() -> Result<bool, Box<dyn Error>> {
-    let mut fixture = FixtureMarketWorker::try_new()?;
+    let mut fixture = FixtureMarketWorker::default();
     let snapshot = fixture.publish_snapshot(2)?.snapshot;
     let mut model = MarketBarClientModel::new(NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN));
     model.apply_update(ReplayStreamUpdate::Snapshot(snapshot.clone()))?;
@@ -590,7 +623,15 @@ fn collect_chart_ordering_evidence() -> Result<bool, Box<dyn Error>> {
 }
 
 fn collect_generation_fencing_evidence() -> Result<GenerationFencingEvidence, Box<dyn Error>> {
-    let mut fixture = FixtureMarketWorker::try_new()?;
+    Ok(GenerationFencingEvidence {
+        chart: chart_fencing()?,
+        history: history_fencing()?,
+        order_book: order_book_fencing()?,
+    })
+}
+
+fn chart_fencing() -> Result<ChartGenerationFencingEvidence, Box<dyn Error>> {
+    let mut fixture = FixtureMarketWorker::default();
     let stale_snapshot = fixture.publish_snapshot(2)?.snapshot;
     let current_snapshot = fixture.publish_snapshot(2)?.snapshot;
     let mut model = MarketBarClientModel::new(NonZeroUsize::new(32).unwrap_or(NonZeroUsize::MIN));
@@ -607,7 +648,12 @@ fn collect_generation_fencing_evidence() -> Result<GenerationFencingEvidence, Bo
         .apply_update(ReplayStreamUpdate::Snapshot(stale_snapshot))
         .is_err()
         && model.current_generation() == before.as_ref();
+    Ok(ChartGenerationFencingEvidence {
+        stale_chart_snapshot_rejected_without_mutation,
+    })
+}
 
+fn history_fencing() -> Result<HistoryGenerationFencingEvidence, Box<dyn Error>> {
     let source = EmbeddedReplaySource;
     let initial_history = source.load_snapshot(LoadEmbeddedReplay { bar_count: 2 })?;
     let mut history = MarketBarClientModel::new(NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN));
@@ -631,7 +677,13 @@ fn collect_generation_fencing_evidence() -> Result<GenerationFencingEvidence, Bo
                 ResnapshotReason::SequenceGap
             )) && generation.sequence_range().1 == 4
     );
+    Ok(HistoryGenerationFencingEvidence {
+        stale_history_snapshot_rejected,
+        newer_history_snapshot_recovers,
+    })
+}
 
+fn order_book_fencing() -> Result<OrderBookGenerationFencingEvidence, Box<dyn Error>> {
     let maximum_levels = NonZeroUsize::new(8).unwrap_or(NonZeroUsize::MIN);
     let mut mnq_book = OrderBook::new(maximum_levels);
     mnq_book.install_snapshot(match &depth_snapshot_for("mnq", 7, 10) {
@@ -653,19 +705,9 @@ fn collect_generation_fencing_evidence() -> Result<GenerationFencingEvidence, Bo
                 && frame.source_watermark == 1
                 && !frame.rows.is_empty()
         });
-
-    Ok(GenerationFencingEvidence {
-        chart: ChartGenerationFencingEvidence {
-            stale_chart_snapshot_rejected_without_mutation,
-        },
-        history: HistoryGenerationFencingEvidence {
-            stale_history_snapshot_rejected,
-            newer_history_snapshot_recovers,
-        },
-        order_book: OrderBookGenerationFencingEvidence {
-            retired_order_book_selection_ignored_without_mutation,
-            current_order_book_selection_recovers,
-        },
+    Ok(OrderBookGenerationFencingEvidence {
+        retired_order_book_selection_ignored_without_mutation,
+        current_order_book_selection_recovers,
     })
 }
 
@@ -844,7 +886,7 @@ fn endurance_evidence(
     let synthetic_bounds_qualified = completion_state == EnduranceCompletionState::Completed
         && duration == ENDURANCE_QUALIFICATION_DURATION
         && snapshot.elapsed >= ENDURANCE_QUALIFICATION_DURATION
-        && snapshot.working_set_within_bound
+        && snapshot.memory.within_bound()
         && snapshot.clean_stop;
     DesktopEnduranceEvidence {
         schema_version: 2,
@@ -864,11 +906,7 @@ fn endurance_evidence(
         mailbox_high_water_items: snapshot.counters.mailbox_high_water_items,
         last_generation: snapshot.counters.last_generation,
         stale_or_gapped_publications: snapshot.counters.stale_or_gapped_publications,
-        working_set_baseline_bytes: snapshot.memory.baseline_bytes,
-        working_set_current_bytes: snapshot.memory.current_bytes,
-        working_set_sampled_high_water_bytes: snapshot.memory.high_water_bytes,
-        maximum_working_set_growth_bytes: MAXIMUM_WORKING_SET_GROWTH_BYTES,
-        working_set_within_bound: snapshot.working_set_within_bound,
+        memory: snapshot.memory.evidence(),
         clean_stop: snapshot.clean_stop,
         synthetic_bounds_qualified,
         live_market_gate: live_market_gate(),
@@ -890,7 +928,6 @@ struct EnduranceEvidenceSnapshot<'a> {
     counters: &'a EnduranceCounters,
     mailbox_capacity: usize,
     memory: &'a ProcessMemoryProbe,
-    working_set_within_bound: bool,
     clean_stop: bool,
 }
 
@@ -1004,10 +1041,6 @@ fn collect_endurance_with_checkpoints(
         }
         if now >= next_checkpoint {
             checkpoint_sequence = checkpoint_sequence.saturating_add(1);
-            let working_set_within_bound = memory
-                .high_water_bytes
-                .saturating_sub(memory.baseline_bytes)
-                <= MAXIMUM_WORKING_SET_GROWTH_BYTES;
             let evidence = endurance_evidence(
                 EnduranceCompletionState::Incomplete,
                 checkpoint_sequence,
@@ -1017,7 +1050,6 @@ fn collect_endurance_with_checkpoints(
                     counters: &counters,
                     mailbox_capacity: capacity.get(),
                     memory: &memory,
-                    working_set_within_bound,
                     clean_stop: false,
                 },
             );
@@ -1029,15 +1061,11 @@ fn collect_endurance_with_checkpoints(
         }
     }
     memory.sample()?;
-    let working_set_within_bound = memory
-        .high_water_bytes
-        .saturating_sub(memory.baseline_bytes)
-        <= MAXIMUM_WORKING_SET_GROWTH_BYTES;
     let clean_stop = counters.stale_or_gapped_publications == 0
         && counters.mailbox_high_water_items <= capacity.get()
         && counters.last_delivered_generation == counters.last_generation
         && sender.occupancy().0 == 0;
-    if !working_set_within_bound || !clean_stop {
+    if !memory.within_bound() || !clean_stop {
         return Err("desktop endurance bounds or continuity failed".into());
     }
 
@@ -1050,7 +1078,6 @@ fn collect_endurance_with_checkpoints(
             counters: &counters,
             mailbox_capacity: capacity.get(),
             memory: &memory,
-            working_set_within_bound,
             clean_stop,
         },
     ))
@@ -1075,7 +1102,6 @@ pub(crate) fn run_endurance(report_path: &Path, duration: Duration) -> Result<()
             counters: &initial_counters,
             mailbox_capacity: 32,
             memory: &initial_memory,
-            working_set_within_bound: true,
             clean_stop: false,
         },
     );
@@ -1094,7 +1120,7 @@ pub(crate) fn run_endurance(report_path: &Path, duration: Duration) -> Result<()
         report.requested_duration_seconds,
         report.frame_cycles,
         report.updates_published,
-        report.working_set_sampled_high_water_bytes,
+        report.memory.working_set_sampled_high_water_bytes,
         report_path.display()
     );
     Ok(())
@@ -1124,30 +1150,6 @@ mod tests {
         file_sha256_hex, recorded_gate, write_endurance_evidence_atomically,
     };
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-    fn live_gate_report(
-        binary_name: &std::path::Path,
-        outcome: &str,
-        completion_state: &str,
-        provider: &str,
-        revision: &str,
-        recorded_at: u64,
-        binary_sha256: &str,
-    ) -> serde_json::Value {
-        serde_json::json!({
-            "schema_version": 1,
-            "evidence_scope": "engine_live_market_gate",
-            "provider": provider,
-            "outcome": outcome,
-            "completion_state": completion_state,
-            "recorded_at_unix_seconds": recorded_at,
-            "source_revision": revision,
-            "source_clean": true,
-            "binary_path": binary_name,
-            "binary_sha256": binary_sha256,
-            "detail": "fixture"
-        })
-    }
 
     fn write_json(path: &std::path::Path, value: &serde_json::Value) {
         std::fs::write(
@@ -1191,15 +1193,19 @@ mod tests {
         }
 
         fn report(&self, outcome: &str, completion: &str) -> serde_json::Value {
-            live_gate_report(
-                std::path::Path::new("live_market_gate_rithmic.bin"),
-                outcome,
-                completion,
-                "rithmic",
-                &self.source_revision,
-                self.now,
-                &self.binary_sha256,
-            )
+            serde_json::json!({
+                "schema_version": 1,
+                "evidence_scope": "engine_live_market_gate",
+                "provider": "rithmic",
+                "outcome": outcome,
+                "completion_state": completion,
+                "recorded_at_unix_seconds": self.now,
+                "source_revision": self.source_revision,
+                "source_clean": true,
+                "binary_path": "live_market_gate_rithmic.bin",
+                "binary_sha256": self.binary_sha256,
+                "detail": "fixture"
+            })
         }
     }
 
@@ -1282,46 +1288,23 @@ mod tests {
     #[test]
     fn live_gate_rejects_interrupted_stale_or_mismatched_evidence() {
         let fixture = LiveGateFixture::new();
+        let changed = |key: &str, value| {
+            let mut report = fixture.report("passed", "completed");
+            report[key] = value;
+            report
+        };
         for invalid in [
             fixture.report("passed", "incomplete"),
-            // A report pointing at another provider's binary must not pass
-            // for this one, even when every other field is valid.
-            live_gate_report(
-                std::path::Path::new("live_market_gate_hyperliquid.bin"),
-                "passed",
-                "completed",
-                "rithmic",
-                &fixture.source_revision,
-                fixture.now,
-                &fixture.binary_sha256,
+            changed(
+                "binary_path",
+                serde_json::json!("live_market_gate_hyperliquid.bin"),
             ),
-            live_gate_report(
-                std::path::Path::new("live_market_gate_rithmic.bin"),
-                "passed",
-                "completed",
-                "rithmic",
-                &"b".repeat(40),
-                fixture.now,
-                &fixture.binary_sha256,
+            changed("source_revision", serde_json::json!("b".repeat(40))),
+            changed(
+                "recorded_at_unix_seconds",
+                serde_json::json!(fixture.now - super::LIVE_GATE_MAXIMUM_AGE_SECONDS - 1),
             ),
-            live_gate_report(
-                std::path::Path::new("live_market_gate_rithmic.bin"),
-                "passed",
-                "completed",
-                "rithmic",
-                &fixture.source_revision,
-                fixture.now - super::LIVE_GATE_MAXIMUM_AGE_SECONDS - 1,
-                &fixture.binary_sha256,
-            ),
-            live_gate_report(
-                std::path::Path::new("live_market_gate_rithmic.bin"),
-                "passed",
-                "completed",
-                "rithmic",
-                &fixture.source_revision,
-                fixture.now,
-                &"0".repeat(64),
-            ),
+            changed("binary_sha256", serde_json::json!("0".repeat(64))),
         ] {
             write_json(&fixture.report_path, &invalid);
             assert_eq!(
@@ -1399,7 +1382,7 @@ mod tests {
         );
         assert!(evidence.bounded_backpressure_delivery);
         assert!(evidence.single_frame_drain_gate);
-        assert!(evidence.working_set_within_bound);
+        assert!(evidence.memory.working_set_within_bound);
         assert!(evidence.gap_recovery.chart_ordering_fault_rejected);
         assert!(
             evidence
@@ -1516,7 +1499,7 @@ mod tests {
         assert!(evidence.frame_cycles > 1);
         assert_eq!(evidence.stale_or_gapped_publications, 0);
         assert_eq!(evidence.mailbox_high_water_items, 1);
-        assert!(evidence.working_set_within_bound);
+        assert!(evidence.memory.working_set_within_bound);
         assert!(evidence.clean_stop);
         assert_eq!(
             evidence.completion_state,
@@ -1552,7 +1535,6 @@ mod tests {
                 counters: &counters,
                 mailbox_capacity: 32,
                 memory: &memory,
-                working_set_within_bound: true,
                 clean_stop: false,
             },
         );
@@ -1611,7 +1593,6 @@ mod tests {
                 counters: &counters,
                 mailbox_capacity: 32,
                 memory: &memory,
-                working_set_within_bound: true,
                 clean_stop: true,
             },
         );
@@ -1626,7 +1607,6 @@ mod tests {
                 counters: &counters,
                 mailbox_capacity: 32,
                 memory: &memory,
-                working_set_within_bound: true,
                 clean_stop: true,
             },
         );
@@ -1641,7 +1621,6 @@ mod tests {
                 counters: &counters,
                 mailbox_capacity: 32,
                 memory: &memory,
-                working_set_within_bound: true,
                 clean_stop: false,
             },
         );

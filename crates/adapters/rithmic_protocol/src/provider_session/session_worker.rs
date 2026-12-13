@@ -53,36 +53,30 @@ pub(super) fn install_subscriptions(
     let mut refused_order_levels = Vec::new();
     let mut messages_read = 0_usize;
     for instrument in &config.instruments {
-        connection.update_market_data(instrument.as_request())?;
-        if stop.load(Ordering::Acquire) {
-            return Err(RithmicSessionError::Cancelled);
-        }
-        let mut accepted = await_initial_subscription_ack(
-            connection,
-            config.session_limits.response_timeout,
-            InitialSubscriptionAck::MarketData,
-            &mut messages_read,
-            &mut initial_messages,
-        )?;
-        let mut order_book_degraded = false;
-        if !accepted && instrument.order_book && (instrument.trades || instrument.quotes) {
-            diagnostic!(
-                "Aeris Rithmic L2 order-book subscription rejected for {}; degrading gracefully to L1 (trades + BBO)",
-                instrument.descriptor.instrument_id
-            );
-            let mut l1_only = instrument.as_request();
-            l1_only.order_book = false;
-            connection.update_market_data(l1_only)?;
+        let mut subscribe = |request| {
+            connection.update_market_data(request)?;
             if stop.load(Ordering::Acquire) {
                 return Err(RithmicSessionError::Cancelled);
             }
-            accepted = await_initial_subscription_ack(
+            await_initial_subscription_ack(
                 connection,
                 config.session_limits.response_timeout,
                 InitialSubscriptionAck::MarketData,
                 &mut messages_read,
                 &mut initial_messages,
-            )?;
+            )
+        };
+        let mut accepted = subscribe(instrument.as_request())?;
+        let mut order_book_degraded = false;
+        if !accepted && let Some(fallback) = instrument.subscription.level_one_fallback() {
+            diagnostic!(
+                "Aeris Rithmic L2 order-book subscription rejected for {}; degrading gracefully to L1 (trades + BBO)",
+                instrument.descriptor.instrument_id
+            );
+            accepted = subscribe(MarketDataSubscription {
+                subscription: fallback,
+                ..instrument.as_request()
+            })?;
             order_book_degraded = accepted;
         }
         if !accepted {
@@ -240,15 +234,67 @@ pub(super) fn heartbeat_due(
     !initial_messages_pending && state.heartbeat_deadline.is_none() && now >= state.next_heartbeat
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SessionOutput<'a> {
+    pub(super) generation: SessionGeneration,
+    pub(super) emitter: &'a SessionEmitter,
+    pub(super) stop: &'a AtomicBool,
+}
+
+fn read_deadline(
+    state: &DirectSessionState,
+    config: &RithmicProviderConfig,
+    now: Instant,
+) -> Instant {
+    let mut deadline = state.last_message + config.message_silence_timeout;
+    if state.catalog.pending_catalog.is_none() && state.catalog.pending_subscription.is_none() {
+        deadline = deadline.min(now + SESSION_COMMAND_POLL_INTERVAL);
+    } else if let Some(catalog_deadline) = catalog_command_deadline(&state.catalog) {
+        deadline = deadline.min(catalog_deadline);
+    }
+    deadline.min(state.heartbeat_deadline.unwrap_or(state.next_heartbeat))
+}
+
+impl DirectSessionState {
+    fn new(response_timeout: Duration) -> Self {
+        let started = Instant::now();
+        Self {
+            last_message: started,
+            // Take the first RTT sample as soon as buffered subscription messages
+            // are drained. Later heartbeats retain the negotiated provider cadence.
+            next_heartbeat: started,
+            heartbeat_deadline: None,
+            response_timeout,
+            source_ordinal: 0,
+            catalog: CatalogCommandState::default(),
+        }
+    }
+}
+
+fn check_session_deadlines(
+    state: &DirectSessionState,
+    config: &RithmicProviderConfig,
+    now: Instant,
+) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
+    if catalog_command_timed_out(&state.catalog, now) {
+        return Err(session_failure(RithmicSessionError::Deadline));
+    }
+    if let Some(invalidation) = silence_invalidation(state, config, now) {
+        return Err(invalidation);
+    }
+    Ok(())
+}
+
 pub(super) fn collect_market(
     connection: &mut crate::RithmicTickerConnection,
     config: &RithmicProviderConfig,
-    generation: SessionGeneration,
-    stop: &AtomicBool,
+    output: SessionOutput<'_>,
     commands: &Receiver<RithmicSessionCommand>,
-    emitter: &SessionEmitter,
     installed: InstalledSubscriptions,
 ) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation, stop, ..
+    } = output;
     let mut initial_messages = installed.messages;
     let mut canonical = CanonicalSessionState::new(config, generation);
     for instrument_id in &installed.refused_order_levels {
@@ -262,17 +308,7 @@ pub(super) fn collect_market(
     if let Some(fault) = silence_evidence_fault {
         return collect_authorized_silence_evidence(connection, config, stop, fault);
     }
-    let started = Instant::now();
-    let mut state = DirectSessionState {
-        last_message: started,
-        // Take the first RTT sample as soon as buffered subscription messages
-        // are drained. Later heartbeats retain the negotiated provider cadence.
-        next_heartbeat: started,
-        heartbeat_deadline: None,
-        response_timeout: config.session_limits.response_timeout,
-        source_ordinal: 0,
-        catalog: CatalogCommandState::default(),
-    };
+    let mut state = DirectSessionState::new(config.session_limits.response_timeout);
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -281,36 +317,20 @@ pub(super) fn collect_market(
             process_session_commands(
                 connection,
                 commands,
-                generation,
-                emitter,
+                output,
                 &mut state.catalog,
                 &mut canonical,
                 config.session_limits.response_timeout,
             )?;
         }
         let now = Instant::now();
-        if catalog_command_timed_out(&state.catalog, now) {
-            return Err(session_failure(RithmicSessionError::Deadline));
-        }
-        if let Some(invalidation) = silence_invalidation(&state, config, now) {
-            return Err(invalidation);
-        }
+        check_session_deadlines(&state, config, now)?;
         if heartbeat_due(&state, now, !initial_messages.is_empty()) {
             connection.send_heartbeat().map_err(session_failure)?;
             state.heartbeat_deadline = Some(now + config.session_limits.response_timeout);
             state.next_heartbeat = now + heartbeat_interval;
         }
-        let mut deadline = state.last_message + config.message_silence_timeout;
-        if state.catalog.pending_catalog.is_none() && state.catalog.pending_subscription.is_none() {
-            deadline = deadline.min(now + SESSION_COMMAND_POLL_INTERVAL);
-        } else if let Some(catalog_deadline) = catalog_command_deadline(&state.catalog) {
-            deadline = deadline.min(catalog_deadline);
-        }
-        if let Some(pending) = state.heartbeat_deadline {
-            deadline = deadline.min(pending);
-        } else {
-            deadline = deadline.min(state.next_heartbeat);
-        }
+        let deadline = read_deadline(&state, config, now);
         let message = match initial_messages.pop_front() {
             Some(message) => message,
             None => match connection.read_next_until(deadline) {
@@ -325,15 +345,7 @@ pub(super) fn collect_market(
         state.last_message = Instant::now();
         state.source_ordinal = state.source_ordinal.checked_add(1).ok_or_else(malformed)?;
         let kind = message.kind();
-        match handle_session_message(
-            connection,
-            message,
-            generation,
-            emitter,
-            &mut state,
-            &mut canonical,
-            stop,
-        ) {
+        match handle_session_message(connection, message, output, &mut state, &mut canonical) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(failure) => {
@@ -419,121 +431,112 @@ pub(super) fn heartbeat_transport_rtt_nanos(
     Some(u64::try_from(nanos).unwrap_or(u64::MAX).max(1))
 }
 
-#[allow(clippy::too_many_lines)]
-fn handle_session_message(
+fn handle_market_message(
     connection: &mut crate::RithmicTickerConnection,
-    message: RithmicSessionMessage,
-    generation: SessionGeneration,
-    emitter: &SessionEmitter,
+    message: DecodedMarketMessage,
+    output: SessionOutput<'_>,
     state: &mut DirectSessionState,
     canonical: &mut CanonicalSessionState,
-    stop: &AtomicBool,
 ) -> Result<bool, (ProviderInvalidationReason, RetryDisposition)> {
     let response_timeout = state.response_timeout;
-    match message {
-        RithmicSessionMessage::Catalog(message) => {
-            handle_catalog_message(
-                connection,
-                message,
-                generation,
-                emitter,
-                &mut state.catalog,
-                canonical,
-                response_timeout,
-            )?;
+    let SessionOutput {
+        generation,
+        emitter,
+        stop,
+    } = output;
+    // Only a completion for the instrument being added advances its
+    // subscription; any other completion answers an in-session
+    // resnapshot. An unattributed completion is left to the canonical
+    // books to attribute. Accepted or refused, the market data is
+    // installed and the book recovers or disables order-level depth.
+    let completes_pending_snapshot =
+        if let DecodedMarketMessage::DepthByOrderSnapshot(DepthByOrderSnapshotMessage::Complete {
+            identity,
+            ..
+        }) = &message
+            && let Some(plan) = state.catalog.pending_subscription.as_ref()
+            && let SubscriptionPhase::SubscribeDepthSnapshot(index) = plan.phase
+        {
+            let instrument = plan.added.get(index).ok_or_else(malformed)?;
+            identity
+                .as_ref()
+                .is_none_or(|identity| instrument.identity_matches(identity))
+        } else {
+            false
+        };
+    let received_unix_nanos = unix_nanos_now()?;
+    if let Some(event) = canonical.convert(message, state.source_ordinal, received_unix_nanos)?
+        && !emitter.send(ProviderSessionEvent::Market { generation, event })
+    {
+        stop.store(true, Ordering::Release);
+        return Ok(false);
+    }
+    for event in canonical.take_extra_events() {
+        if !emitter.send(ProviderSessionEvent::Market { generation, event }) {
+            stop.store(true, Ordering::Release);
+            return Ok(false);
         }
-        RithmicSessionMessage::Control(DecodedControlMessage::MarketDataSubscription {
-            accepted,
-        }) if state.catalog.pending_subscription.is_some() => {
-            advance_subscription(
-                connection,
-                generation,
-                emitter,
-                SubscriptionAcknowledgement::MarketData(accepted),
-                &mut state.catalog.pending_subscription,
-                canonical,
-                response_timeout,
-            )?;
-        }
-        RithmicSessionMessage::Control(DecodedControlMessage::DepthByOrderSubscription {
-            accepted,
-        }) if state.catalog.pending_subscription.is_some() => {
-            advance_subscription(
-                connection,
-                generation,
-                emitter,
-                SubscriptionAcknowledgement::DepthByOrder(accepted),
-                &mut state.catalog.pending_subscription,
-                canonical,
-                response_timeout,
-            )?;
-        }
-        RithmicSessionMessage::Market(message) => {
-            // Only a completion for the instrument being added advances its
-            // subscription; any other completion answers an in-session
-            // resnapshot. An unattributed completion is left to the canonical
-            // books to attribute. Accepted or refused, the market data is
-            // installed and the book recovers or disables order-level depth.
-            let completes_pending_snapshot = if let DecodedMarketMessage::DepthByOrderSnapshot(
-                DepthByOrderSnapshotMessage::Complete { identity, .. },
-            ) = &message
-                && let Some(plan) = state.catalog.pending_subscription.as_ref()
-                && let SubscriptionPhase::SubscribeDepthSnapshot(index) = plan.phase
-            {
-                let instrument = plan.added.get(index).ok_or_else(malformed)?;
-                identity
-                    .as_ref()
-                    .is_none_or(|identity| instrument.identity_matches(identity))
-            } else {
-                false
+    }
+    for instrument in canonical.take_depth_resnapshots() {
+        connection
+            .request_depth_by_order_snapshot(instrument.depth_snapshot_request())
+            .map_err(session_failure)?;
+    }
+    if completes_pending_snapshot {
+        let complete = {
+            let Some(plan) = state.catalog.pending_subscription.as_mut() else {
+                return Err(malformed());
             };
-            let received_unix_nanos = unix_nanos_now()?;
-            if let Some(event) =
-                canonical.convert(message, state.source_ordinal, received_unix_nanos)?
-                && !emitter.send(ProviderSessionEvent::Market { generation, event })
-            {
-                stop.store(true, Ordering::Release);
-                return Ok(false);
-            }
-            for event in canonical.take_extra_events() {
-                if !emitter.send(ProviderSessionEvent::Market { generation, event }) {
-                    stop.store(true, Ordering::Release);
-                    return Ok(false);
-                }
-            }
-            for instrument in canonical.take_depth_resnapshots() {
-                connection
-                    .request_depth_by_order_snapshot(instrument.depth_snapshot_request())
-                    .map_err(session_failure)?;
-            }
-            if completes_pending_snapshot {
-                let complete = {
-                    let Some(plan) = state.catalog.pending_subscription.as_mut() else {
-                        return Err(malformed());
-                    };
-                    let SubscriptionPhase::SubscribeDepthSnapshot(index) = plan.phase else {
-                        return Err(malformed());
-                    };
-                    advance_added_subscription(
-                        connection,
-                        plan,
-                        index,
-                        canonical,
-                        response_timeout,
-                    )?
-                };
-                if complete {
-                    finish_subscription(
-                        &mut state.catalog.pending_subscription,
-                        generation,
-                        emitter,
-                    )?;
-                }
-            }
+            let SubscriptionPhase::SubscribeDepthSnapshot(index) = plan.phase else {
+                return Err(malformed());
+            };
+            advance_added_subscription(connection, plan, index, canonical, response_timeout)?
+        };
+        if complete {
+            finish_subscription(&mut state.catalog.pending_subscription, generation, emitter)?;
         }
-        RithmicSessionMessage::Control(DecodedControlMessage::Heartbeat {
-            accepted: true, ..
-        }) => {
+    }
+    Ok(true)
+}
+
+fn handle_control_message(
+    connection: &mut crate::RithmicTickerConnection,
+    message: &DecodedControlMessage,
+    output: SessionOutput<'_>,
+    state: &mut DirectSessionState,
+    canonical: &mut CanonicalSessionState,
+) -> Result<bool, (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation,
+        emitter,
+        stop,
+    } = output;
+    match message {
+        DecodedControlMessage::MarketDataSubscription { accepted }
+            if state.catalog.pending_subscription.is_some() =>
+        {
+            advance_subscription(
+                connection,
+                output,
+                SubscriptionAcknowledgement::MarketData(*accepted),
+                &mut state.catalog.pending_subscription,
+                canonical,
+                state.response_timeout,
+            )?;
+        }
+        DecodedControlMessage::DepthByOrderSubscription { accepted }
+            if state.catalog.pending_subscription.is_some() =>
+        {
+            advance_subscription(
+                connection,
+                output,
+                SubscriptionAcknowledgement::DepthByOrder(*accepted),
+                &mut state.catalog.pending_subscription,
+                canonical,
+                state.response_timeout,
+            )?;
+        }
+        DecodedControlMessage::Heartbeat { accepted: true, .. } => {
             let received_at = Instant::now();
             let transport_rtt_nanos = heartbeat_transport_rtt_nanos(state, received_at);
             state.heartbeat_deadline = None;
@@ -546,24 +549,61 @@ fn handle_session_message(
                 return Ok(false);
             }
         }
-        RithmicSessionMessage::Control(DecodedControlMessage::ForcedLogout) => {
+        DecodedControlMessage::ForcedLogout => {
             return Err((
                 ProviderInvalidationReason::SessionReplaced,
                 RetryDisposition::Terminal,
             ));
         }
-        RithmicSessionMessage::Control(
-            DecodedControlMessage::MarketDataSubscription { .. }
-            | DecodedControlMessage::DepthByOrderSubscription { .. }
-            | DecodedControlMessage::Heartbeat {
-                accepted: false, ..
-            }
-            | DecodedControlMessage::Reject
-            | DecodedControlMessage::Logout { .. },
-        ) => {
+
+        DecodedControlMessage::MarketDataSubscription { .. }
+        | DecodedControlMessage::DepthByOrderSubscription { .. }
+        | DecodedControlMessage::Heartbeat {
+            accepted: false, ..
+        }
+        | DecodedControlMessage::Reject
+        | DecodedControlMessage::Logout { .. } => {
             diagnostic!("Aeris Rithmic ignoring out-of-phase control frame during active session");
         }
         _ => return Err(malformed()),
+    }
+    Ok(true)
+}
+
+fn handle_session_message(
+    connection: &mut crate::RithmicTickerConnection,
+    message: RithmicSessionMessage,
+    output: SessionOutput<'_>,
+    state: &mut DirectSessionState,
+    canonical: &mut CanonicalSessionState,
+) -> Result<bool, (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation,
+        emitter,
+        stop,
+    } = output;
+    match message {
+        RithmicSessionMessage::Catalog(message) => {
+            handle_catalog_message(
+                connection,
+                message,
+                output,
+                &mut state.catalog,
+                canonical,
+                state.response_timeout,
+            )?;
+        }
+        RithmicSessionMessage::Market(message) => {
+            if !handle_market_message(connection, message, output, state, canonical)? {
+                return Ok(false);
+            }
+        }
+        RithmicSessionMessage::Control(message) => {
+            if !handle_control_message(connection, &message, output, state, canonical)? {
+                return Ok(false);
+            }
+        }
+        RithmicSessionMessage::History(_) => return Err(malformed()),
     }
     for event in canonical.take_order_level_resets(state.source_ordinal, unix_nanos_now()?)? {
         if !emitter.send(ProviderSessionEvent::Market { generation, event }) {
@@ -574,15 +614,88 @@ fn handle_session_message(
     Ok(true)
 }
 
+fn begin_search(
+    connection: &mut crate::RithmicTickerConnection,
+    request: &super::RithmicSymbolSearch,
+    output: SessionOutput<'_>,
+    state: &mut CatalogCommandState,
+    response_timeout: Duration,
+) -> Result<bool, (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
+    let collector =
+        SymbolSearchCollector::try_new(request.collection_request()).map_err(|_| malformed())?;
+    if let Err(error) = connection.search_symbols(request.protocol_request()) {
+        let rejection = search_command_failure(error)?;
+        if !send_rejection(
+            emitter,
+            session_generation,
+            request.search_generation,
+            rejection,
+        ) {
+            return Err((
+                ProviderInvalidationReason::QueueOverflow,
+                RetryDisposition::Transient,
+            ));
+        }
+        return Ok(false);
+    }
+    state.pending_catalog = Some(PendingCatalogCommand::Search {
+        generation: request.search_generation,
+        collector,
+        deadline: Instant::now() + response_timeout,
+    });
+    Ok(true)
+}
+
+fn begin_product_listing(
+    connection: &mut crate::RithmicTickerConnection,
+    listing: super::RithmicProductListing,
+    output: SessionOutput<'_>,
+    state: &mut CatalogCommandState,
+    response_timeout: Duration,
+) -> Result<bool, (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
+    let collector =
+        ProductCodeCollector::try_new(listing.maximum_results()).map_err(|_| malformed())?;
+    if let Err(error) = connection.list_product_codes() {
+        let rejection = search_command_failure(error)?;
+        if !send_rejection(emitter, session_generation, listing.generation(), rejection) {
+            return Err((
+                ProviderInvalidationReason::QueueOverflow,
+                RetryDisposition::Transient,
+            ));
+        }
+        return Ok(false);
+    }
+    state.pending_catalog = Some(PendingCatalogCommand::Products {
+        generation: listing.generation(),
+        collector,
+        deadline: Instant::now() + response_timeout,
+    });
+    Ok(true)
+}
+
 fn process_session_commands(
     connection: &mut crate::RithmicTickerConnection,
     commands: &Receiver<RithmicSessionCommand>,
-    session_generation: SessionGeneration,
-    emitter: &SessionEmitter,
+    output: SessionOutput<'_>,
     state: &mut CatalogCommandState,
     canonical: &mut CanonicalSessionState,
     response_timeout: Duration,
 ) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
     for _ in 0..SESSION_COMMAND_BATCH {
         let command = match commands.try_recv() {
             Ok(command) => command,
@@ -590,50 +703,14 @@ fn process_session_commands(
         };
         match command {
             RithmicSessionCommand::Search(request) => {
-                let collector = SymbolSearchCollector::try_new(request.collection_request())
-                    .map_err(|_| malformed())?;
-                if let Err(error) = connection.search_symbols(request.protocol_request()) {
-                    let rejection = search_command_failure(error)?;
-                    if !send_rejection(
-                        emitter,
-                        session_generation,
-                        request.search_generation,
-                        rejection,
-                    ) {
-                        return Err((
-                            ProviderInvalidationReason::QueueOverflow,
-                            RetryDisposition::Transient,
-                        ));
-                    }
-                    continue;
+                if begin_search(connection, &request, output, state, response_timeout)? {
+                    return Ok(());
                 }
-                state.pending_catalog = Some(PendingCatalogCommand::Search {
-                    generation: request.search_generation,
-                    collector,
-                    deadline: Instant::now() + response_timeout,
-                });
-                return Ok(());
             }
             RithmicSessionCommand::ListProducts(listing) => {
-                let collector = ProductCodeCollector::try_new(listing.maximum_results())
-                    .map_err(|_| malformed())?;
-                if let Err(error) = connection.list_product_codes() {
-                    let rejection = search_command_failure(error)?;
-                    if !send_rejection(emitter, session_generation, listing.generation(), rejection)
-                    {
-                        return Err((
-                            ProviderInvalidationReason::QueueOverflow,
-                            RetryDisposition::Transient,
-                        ));
-                    }
-                    continue;
+                if begin_product_listing(connection, listing, output, state, response_timeout)? {
+                    return Ok(());
                 }
-                state.pending_catalog = Some(PendingCatalogCommand::Products {
-                    generation: listing.generation(),
-                    collector,
-                    deadline: Instant::now() + response_timeout,
-                });
-                return Ok(());
             }
             RithmicSessionCommand::Select(selection) => {
                 if let Some(reason) = state.selection_rejection(&selection) {
@@ -665,8 +742,7 @@ fn process_session_commands(
                     &instruments,
                     None,
                     canonical,
-                    session_generation,
-                    emitter,
+                    output,
                     response_timeout,
                 )?;
                 return Ok(());
@@ -689,12 +765,16 @@ pub(super) fn search_command_failure(
 fn handle_catalog_message(
     connection: &mut crate::RithmicTickerConnection,
     message: DecodedCatalogMessage,
-    session_generation: SessionGeneration,
-    emitter: &SessionEmitter,
+    output: SessionOutput<'_>,
     state: &mut CatalogCommandState,
     canonical: &mut CanonicalSessionState,
     response_timeout: Duration,
 ) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
     let Some(pending) = state.pending_catalog.as_mut() else {
         diagnostic!("Aeris Rithmic ignoring late catalog frame with no pending catalog command");
         return Ok(());
@@ -704,41 +784,7 @@ fn handle_catalog_message(
             generation,
             collector,
             ..
-        } => match collector.accept(message) {
-            Ok(CollectionProgress::Pending) => Ok(()),
-            Ok(CollectionProgress::Complete(symbols)) => {
-                let search_generation = *generation;
-                state.retain_search(search_generation, &symbols);
-                state.pending_catalog = None;
-                if !emitter.send_catalog(RithmicCatalogEvent::SearchCompleted {
-                    session_generation,
-                    search_generation,
-                    symbols,
-                }) {
-                    return Err((
-                        ProviderInvalidationReason::QueueOverflow,
-                        RetryDisposition::Transient,
-                    ));
-                }
-                Ok(())
-            }
-            Err(CollectorError::Rejected) => {
-                let search_generation = *generation;
-                state.pending_catalog = None;
-                send_rejection(
-                    emitter,
-                    session_generation,
-                    search_generation,
-                    RithmicCatalogRejection::SearchRejected,
-                );
-                Ok(())
-            }
-            Ok(CollectionProgress::Unhandled(_)) => Err(malformed()),
-            Err(error) => {
-                diagnostic!("Aeris Rithmic symbol search response was invalid: {error:?}");
-                Err(malformed())
-            }
-        },
+        } => finish_search(collector.accept(message), *generation, output, state),
         PendingCatalogCommand::Products {
             generation,
             collector,
@@ -750,51 +796,121 @@ fn handle_catalog_message(
             emitter,
             state,
         ),
-        PendingCatalogCommand::Reference { selection, .. } => {
-            let DecodedCatalogMessage::InstrumentReference(reference) = message else {
-                return Err(malformed());
-            };
-            let selection = selection.clone();
+        PendingCatalogCommand::Reference { .. } => finish_reference(
+            connection,
+            message,
+            output,
+            state,
+            canonical,
+            response_timeout,
+        ),
+    }
+}
+
+fn finish_search(
+    result: Result<
+        CollectionProgress<crate::CollectedSymbols, DecodedCatalogMessage>,
+        CollectorError,
+    >,
+    search_generation: NonZeroUsize,
+    output: SessionOutput<'_>,
+    state: &mut CatalogCommandState,
+) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
+    match result {
+        Ok(CollectionProgress::Pending) => Ok(()),
+        Ok(CollectionProgress::Complete(symbols)) => {
+            state.retain_search(search_generation, &symbols);
             state.pending_catalog = None;
-            let Some(reference) = reference else {
-                send_rejection(
-                    emitter,
-                    session_generation,
-                    selection.selection_generation,
-                    RithmicCatalogRejection::InstrumentUnavailable,
-                );
-                return Ok(());
-            };
-            let fallback_class = state.retained_instrument_class(&selection);
-            let instrument =
-                selected_instrument_with_fallback(&selection, reference, fallback_class)?;
-            if selection.mode == RithmicSelectionMode::ReferenceOnly {
-                if !emitter.send_catalog(RithmicCatalogEvent::SelectionInstalled {
-                    session_generation,
-                    selection_generation: selection.selection_generation,
-                    instrument: instrument.descriptor,
-                    entitlement_id: instrument.entitlement_id,
-                }) {
-                    return Err((
-                        ProviderInvalidationReason::QueueOverflow,
-                        RetryDisposition::Transient,
-                    ));
-                }
-                return Ok(());
-            }
-            let target = [instrument];
-            state.pending_subscription = start_subscription_replacement(
-                connection,
-                &target,
-                Some(selection),
-                canonical,
+            if !emitter.send_catalog(RithmicCatalogEvent::SearchCompleted {
                 session_generation,
-                emitter,
-                response_timeout,
-            )?;
+                search_generation,
+                symbols,
+            }) {
+                return Err((
+                    ProviderInvalidationReason::QueueOverflow,
+                    RetryDisposition::Transient,
+                ));
+            }
             Ok(())
         }
+        Err(CollectorError::Rejected) => {
+            state.pending_catalog = None;
+            send_rejection(
+                emitter,
+                session_generation,
+                search_generation,
+                RithmicCatalogRejection::SearchRejected,
+            );
+            Ok(())
+        }
+        Ok(CollectionProgress::Unhandled(_)) => Err(malformed()),
+        Err(error) => {
+            diagnostic!("Aeris Rithmic symbol search response was invalid: {error:?}");
+            Err(malformed())
+        }
     }
+}
+
+fn finish_reference(
+    connection: &mut crate::RithmicTickerConnection,
+    message: DecodedCatalogMessage,
+    output: SessionOutput<'_>,
+    state: &mut CatalogCommandState,
+    canonical: &mut CanonicalSessionState,
+    response_timeout: Duration,
+) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
+    let DecodedCatalogMessage::InstrumentReference(reference) = message else {
+        return Err(malformed());
+    };
+    let Some(PendingCatalogCommand::Reference { selection, .. }) = state.pending_catalog.take()
+    else {
+        return Err(malformed());
+    };
+    let Some(reference) = reference else {
+        send_rejection(
+            emitter,
+            session_generation,
+            selection.selection_generation,
+            RithmicCatalogRejection::InstrumentUnavailable,
+        );
+        return Ok(());
+    };
+    let fallback_class = state.retained_instrument_class(&selection);
+    let instrument = selected_instrument_with_fallback(&selection, reference, fallback_class)?;
+    if selection.mode == RithmicSelectionMode::ReferenceOnly {
+        if !emitter.send_catalog(RithmicCatalogEvent::SelectionInstalled {
+            session_generation,
+            selection_generation: selection.selection_generation,
+            instrument: instrument.descriptor,
+            entitlement_id: instrument.entitlement_id,
+        }) {
+            return Err((
+                ProviderInvalidationReason::QueueOverflow,
+                RetryDisposition::Transient,
+            ));
+        }
+        return Ok(());
+    }
+    let target = [instrument];
+    state.pending_subscription = start_subscription_replacement(
+        connection,
+        &target,
+        Some(selection),
+        canonical,
+        output,
+        response_timeout,
+    )?;
+    Ok(())
 }
 
 fn finish_product_listing(
@@ -846,10 +962,14 @@ fn start_subscription_replacement(
     target: &[RithmicProviderInstrument],
     selection: Option<RithmicInstrumentSelection>,
     canonical: &mut CanonicalSessionState,
-    session_generation: SessionGeneration,
-    emitter: &SessionEmitter,
+    output: SessionOutput<'_>,
     response_timeout: Duration,
 ) -> Result<Option<PendingSubscription>, (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
     validate_provider_instruments(target).map_err(|_| malformed())?;
     let removed = canonical
         .instruments()
@@ -893,13 +1013,17 @@ fn start_subscription_replacement(
 
 fn advance_subscription(
     connection: &mut crate::RithmicTickerConnection,
-    session_generation: SessionGeneration,
-    emitter: &SessionEmitter,
+    output: SessionOutput<'_>,
     acknowledgement: SubscriptionAcknowledgement,
     pending: &mut Option<PendingSubscription>,
     canonical: &mut CanonicalSessionState,
     response_timeout: Duration,
 ) -> Result<(), (ProviderInvalidationReason, RetryDisposition)> {
+    let SessionOutput {
+        generation: session_generation,
+        emitter,
+        ..
+    } = output;
     let complete = {
         let Some(plan) = pending.as_mut() else {
             return Err(malformed());
@@ -921,14 +1045,13 @@ fn advance_subscription(
             SubscriptionAcknowledgement::MarketData(false),
         ) = (plan.phase, acknowledgement)
             && let Some(instrument) = plan.added.get_mut(index)
-            && instrument.order_book
-            && (instrument.trades || instrument.quotes)
+            && let Some(fallback) = instrument.subscription.level_one_fallback()
         {
             diagnostic!(
                 "Aeris Rithmic dynamic L2 order-book subscription rejected for {}; retrying L1-only without dropping session",
                 instrument.descriptor.instrument_id
             );
-            instrument.order_book = false;
+            instrument.subscription = fallback;
             instrument.order_levels = false;
             canonical.refuse_order_levels(&instrument.descriptor.instrument_id);
             connection
@@ -940,84 +1063,85 @@ fn advance_subscription(
         if !acknowledgement.accepted() && !order_levels_refused {
             return Err(refuse_subscription(plan, emitter, session_generation));
         }
-        match (plan.phase, acknowledgement) {
-            (
-                SubscriptionPhase::UnsubscribeMarket(index),
-                SubscriptionAcknowledgement::MarketData(_),
-            ) => {
-                let instrument = plan.removed.get(index).ok_or_else(malformed)?;
-                if instrument.order_levels {
-                    connection
-                        .update_depth_by_order(
-                            instrument.depth_request(SubscriptionAction::Unsubscribe),
-                        )
-                        .map_err(session_failure)?;
-                    plan.phase = SubscriptionPhase::UnsubscribeDepth(index);
-                    plan.deadline = Instant::now() + response_timeout;
-                    false
-                } else {
-                    advance_removed_unsubscribe(
-                        connection,
-                        plan,
-                        index,
-                        canonical,
-                        response_timeout,
-                    )?
-                }
-            }
-            (
-                SubscriptionPhase::UnsubscribeDepth(index),
-                SubscriptionAcknowledgement::DepthByOrder(_),
-            ) => advance_removed_unsubscribe(connection, plan, index, canonical, response_timeout)?,
-            (
-                SubscriptionPhase::SubscribeMarket(index),
-                SubscriptionAcknowledgement::MarketData(_),
-            ) => {
-                let instrument = plan.added.get(index).ok_or_else(malformed)?;
-                if instrument.order_levels {
-                    connection
-                        .update_depth_by_order(
-                            instrument.depth_request(SubscriptionAction::Subscribe),
-                        )
-                        .map_err(session_failure)?;
-                    plan.phase = SubscriptionPhase::SubscribeDepth(index);
-                    plan.deadline = Instant::now() + response_timeout;
-                    false
-                } else {
-                    advance_added_subscription(
-                        connection,
-                        plan,
-                        index,
-                        canonical,
-                        response_timeout,
-                    )?
-                }
-            }
-            (SubscriptionPhase::SubscribeDepth(index), _) if order_levels_refused => {
-                let instrument = plan.added.get(index).ok_or_else(malformed)?;
-                canonical.refuse_order_levels(&instrument.descriptor.instrument_id);
-                advance_added_subscription(connection, plan, index, canonical, response_timeout)?
-            }
-            (
-                SubscriptionPhase::SubscribeDepth(index),
-                SubscriptionAcknowledgement::DepthByOrder(_),
-            ) => {
-                let instrument = plan.added.get(index).ok_or_else(malformed)?;
-                connection
-                    .request_depth_by_order_snapshot(instrument.depth_snapshot_request())
-                    .map_err(session_failure)?;
-                canonical.mark_depth_snapshot_requested(&instrument.descriptor.instrument_id);
-                plan.phase = SubscriptionPhase::SubscribeDepthSnapshot(index);
-                plan.deadline = Instant::now() + response_timeout;
-                false
-            }
-            _ => return Err(malformed()),
-        }
+        apply_subscription_ack(
+            connection,
+            plan,
+            acknowledgement,
+            canonical,
+            response_timeout,
+            order_levels_refused,
+        )?
     };
     if complete {
         finish_subscription(pending, session_generation, emitter)?;
     }
     Ok(())
+}
+
+fn apply_subscription_ack(
+    connection: &mut crate::RithmicTickerConnection,
+    plan: &mut PendingSubscription,
+    acknowledgement: SubscriptionAcknowledgement,
+    canonical: &mut CanonicalSessionState,
+    response_timeout: Duration,
+    order_levels_refused: bool,
+) -> Result<bool, (ProviderInvalidationReason, RetryDisposition)> {
+    Ok(match (plan.phase, acknowledgement) {
+        (
+            SubscriptionPhase::UnsubscribeMarket(index),
+            SubscriptionAcknowledgement::MarketData(_),
+        ) => {
+            let instrument = plan.removed.get(index).ok_or_else(malformed)?;
+            if instrument.order_levels {
+                connection
+                    .update_depth_by_order(
+                        instrument.depth_request(SubscriptionAction::Unsubscribe),
+                    )
+                    .map_err(session_failure)?;
+                plan.phase = SubscriptionPhase::UnsubscribeDepth(index);
+                plan.deadline = Instant::now() + response_timeout;
+                false
+            } else {
+                advance_removed_unsubscribe(connection, plan, index, canonical, response_timeout)?
+            }
+        }
+        (
+            SubscriptionPhase::UnsubscribeDepth(index),
+            SubscriptionAcknowledgement::DepthByOrder(_),
+        ) => advance_removed_unsubscribe(connection, plan, index, canonical, response_timeout)?,
+        (SubscriptionPhase::SubscribeMarket(index), SubscriptionAcknowledgement::MarketData(_)) => {
+            let instrument = plan.added.get(index).ok_or_else(malformed)?;
+            if instrument.order_levels {
+                connection
+                    .update_depth_by_order(instrument.depth_request(SubscriptionAction::Subscribe))
+                    .map_err(session_failure)?;
+                plan.phase = SubscriptionPhase::SubscribeDepth(index);
+                plan.deadline = Instant::now() + response_timeout;
+                false
+            } else {
+                advance_added_subscription(connection, plan, index, canonical, response_timeout)?
+            }
+        }
+        (SubscriptionPhase::SubscribeDepth(index), _) if order_levels_refused => {
+            let instrument = plan.added.get(index).ok_or_else(malformed)?;
+            canonical.refuse_order_levels(&instrument.descriptor.instrument_id);
+            advance_added_subscription(connection, plan, index, canonical, response_timeout)?
+        }
+        (
+            SubscriptionPhase::SubscribeDepth(index),
+            SubscriptionAcknowledgement::DepthByOrder(_),
+        ) => {
+            let instrument = plan.added.get(index).ok_or_else(malformed)?;
+            connection
+                .request_depth_by_order_snapshot(instrument.depth_snapshot_request())
+                .map_err(session_failure)?;
+            canonical.mark_depth_snapshot_requested(&instrument.descriptor.instrument_id);
+            plan.phase = SubscriptionPhase::SubscribeDepthSnapshot(index);
+            plan.deadline = Instant::now() + response_timeout;
+            false
+        }
+        _ => return Err(malformed()),
+    })
 }
 
 /// A refused market-data subscription replaces the session; the pending
@@ -1207,9 +1331,7 @@ fn selected_instrument_with_fallback(
     Ok(RithmicProviderInstrument {
         descriptor,
         entitlement_id: selection.entitlement_id.clone(),
-        trades: selection.subscription.trades,
-        quotes: selection.subscription.quotes,
-        order_book: selection.subscription.order_book,
+        subscription: selection.subscription,
         // A selection installs no order-level demand; realtime demand adds it.
         order_levels: false,
     })
@@ -1282,12 +1404,8 @@ fn subscription_request(
     action: SubscriptionAction,
 ) -> MarketDataSubscription<'_> {
     MarketDataSubscription {
-        symbol: &instrument.descriptor.provider_symbol,
-        exchange: &instrument.descriptor.venue_id,
         action,
-        trades: instrument.trades,
-        quotes: instrument.quotes,
-        order_book: instrument.order_book,
+        ..instrument.as_request()
     }
 }
 

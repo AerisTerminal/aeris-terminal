@@ -1,10 +1,10 @@
 // Deterministic coordinator replay through commands, the real registry, and consumer output.
 use super::{boundary::Boundary, *};
+use crate::engine::fence::{Epoch, ProviderTag};
 use crate::market_service::{
     HistoryRequest, ProviderDemand,
     provider_session::{ProviderEventSink, ProviderSession, ProviderSessionError},
 };
-use crate::engine::fence::{Epoch, ProviderTag};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -126,10 +126,7 @@ impl ReplayHarness {
     }
 }
 
-#[test]
-fn replay_switch_storm() {
-    let mut harness = ReplayHarness::new();
-    let first = harness.boundary.series();
+fn switch_replay_series(harness: &mut ReplayHarness, first: &BarSeriesKey) -> BarSeriesKey {
     let mut second_instrument = instrument();
     second_instrument.instrument_id = "instrument:rithmic:CME:ESU6".into();
     second_instrument.provider_symbol = "ESU6".into();
@@ -140,10 +137,10 @@ fn replay_switch_storm() {
     second.instrument_id = second_instrument.instrument_id;
     second.entitlement_id = second_instrument.entitlement_id;
     for epoch in 1..=50 {
-        let selected = if epoch % 2 == 0 { &second } else { &first };
+        let selected = if epoch % 2 == 0 { &second } else { first };
         harness.run([ReplayStep::Demand(selected.clone(), epoch)]);
         if epoch > 1 {
-            let retired = if epoch % 2 == 0 { &first } else { &second };
+            let retired = if epoch % 2 == 0 { first } else { &second };
             let mut trade = rithmic_trade_for_series(
                 retired,
                 1_000 + epoch,
@@ -155,6 +152,14 @@ fn replay_switch_storm() {
                 .provider_event(RithmicRealtimeEvent::Trade(1, trade));
         }
     }
+    second
+}
+
+#[test]
+fn replay_switch_storm() {
+    let mut harness = ReplayHarness::new();
+    let first = harness.boundary.series();
+    let second = switch_replay_series(&mut harness, &first);
     let requests = harness.requests();
     assert_eq!(
         requests.len(),
@@ -201,10 +206,60 @@ fn replay_switch_storm() {
         _ => true,
     }));
     assert_eq!(
-        harness.transcript.lock().unwrap().connects.len(),
+        harness
+            .transcript
+            .lock()
+            .expect("unpoisoned test lock")
+            .connects
+            .len(),
         1,
         "switching selections must not reconnect the provider"
     );
+}
+
+fn replace_replay_transport(harness: &mut ReplayHarness) {
+    let current = harness.boundary.registry_epoch();
+    harness.boundary.coordinator.handle_bound_provider_event(
+        crate::market_service::provider_event::ProviderEvent {
+            provider: "rithmic",
+            generation: harness
+                .boundary
+                .coordinator
+                .provider_registry
+                .epoch("rithmic")
+                .expect("epoch"),
+            wire_generation: current,
+            kind: crate::market_service::provider_event::ProviderEventKind::TransportReplaced,
+        },
+    );
+    assert_eq!(harness.boundary.registry_epoch(), current + 1);
+    let epoch = harness
+        .boundary
+        .coordinator
+        .provider_registry
+        .epoch("rithmic")
+        .expect("epoch");
+    connect_replay_epoch(harness, epoch, current + 1);
+    harness.boundary.tick();
+}
+fn connect_replay_epoch(
+    harness: &mut ReplayHarness,
+    new_epoch: Epoch<ProviderTag>,
+    wire_generation: u64,
+) {
+    for kind in [
+        crate::market_service::provider_event::ProviderEventKind::Connecting,
+        crate::market_service::provider_event::ProviderEventKind::Connected,
+    ] {
+        harness.boundary.coordinator.handle_bound_provider_event(
+            crate::market_service::provider_event::ProviderEvent {
+                provider: "rithmic",
+                generation: new_epoch,
+                wire_generation,
+                kind,
+            },
+        );
+    }
 }
 
 #[test]
@@ -217,44 +272,7 @@ fn replay_reseed_during_live_flow() {
         ReplayStep::Advance(Duration::from_secs(1)),
     ]);
     harness.boundary.events();
-    let current = harness.boundary.registry_epoch();
-    harness.boundary.coordinator.handle_bound_provider_event(
-        crate::market_service::provider_event::ProviderEvent {
-            provider: "rithmic",
-            generation: harness
-                .boundary
-                .coordinator
-                .provider_registry
-                .epoch("rithmic")
-                .unwrap(),
-            wire_generation: current,
-            kind: crate::market_service::provider_event::ProviderEventKind::TransportReplaced,
-        },
-    );
-    assert_eq!(harness.boundary.registry_epoch(), current + 1);
-    let epoch = harness
-        .boundary
-        .coordinator
-        .provider_registry
-        .epoch("rithmic")
-        .unwrap();
-    harness.boundary.coordinator.handle_bound_provider_event(
-        crate::market_service::provider_event::ProviderEvent {
-            provider: "rithmic",
-            generation: epoch,
-            wire_generation: current + 1,
-            kind: crate::market_service::provider_event::ProviderEventKind::Connecting,
-        },
-    );
-    harness.boundary.coordinator.handle_bound_provider_event(
-        crate::market_service::provider_event::ProviderEvent {
-            provider: "rithmic",
-            generation: epoch,
-            wire_generation: current + 1,
-            kind: crate::market_service::provider_event::ProviderEventKind::Connected,
-        },
-    );
-    harness.boundary.tick();
+    replace_replay_transport(&mut harness);
     harness.run([ReplayStep::Seed(minute_bars(0, 4), minute_bars(4, 1)[0])]);
     harness.run([ReplayStep::Trade(6, 4)]);
     let events = harness.boundary.events();
@@ -277,20 +295,30 @@ fn replay_reseed_during_live_flow() {
         .coordinator
         .series
         .trade_lifecycle(&series)
-        .unwrap();
+        .expect("trade lifecycle");
     assert!(matches!(
         live.state(),
         crate::market_service::lifecycle::SeriesState::Live { .. }
     ));
     assert_eq!(
-        live.trade_model().unwrap().forming_tail_sequence,
         live.trade_model()
-            .unwrap()
+            .expect("trade_model should be present")
+            .forming_tail_sequence,
+        live.trade_model()
+            .expect("trade model")
             .bars
             .last()
             .map(|bar| bar.source_sequence)
     );
-    assert_eq!(harness.transcript.lock().unwrap().connects.len(), 2);
+    assert_eq!(
+        harness
+            .transcript
+            .lock()
+            .expect("unpoisoned test lock")
+            .connects
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -304,7 +332,7 @@ fn replay_stale_epoch_completion() {
         .coordinator
         .provider_registry
         .epoch("rithmic")
-        .unwrap();
+        .expect("epoch");
     harness.boundary.coordinator.handle_bound_provider_event(
         crate::market_service::provider_event::ProviderEvent {
             provider: "rithmic",
@@ -319,21 +347,9 @@ fn replay_stale_epoch_completion() {
         .coordinator
         .provider_registry
         .epoch("rithmic")
-        .unwrap();
+        .expect("epoch");
     assert_ne!(old_epoch, new_epoch);
-    for kind in [
-        crate::market_service::provider_event::ProviderEventKind::Connecting,
-        crate::market_service::provider_event::ProviderEventKind::Connected,
-    ] {
-        harness.boundary.coordinator.handle_bound_provider_event(
-            crate::market_service::provider_event::ProviderEvent {
-                provider: "rithmic",
-                generation: new_epoch,
-                wire_generation: epoch.get().get() + 1,
-                kind,
-            },
-        );
-    }
+    connect_replay_epoch(&mut harness, new_epoch, epoch.get().get() + 1);
     harness.boundary.tick();
     let fresh = harness
         .requests()
@@ -344,56 +360,39 @@ fn replay_stale_epoch_completion() {
         .boundary
         .complete(fresh, minute_bars(0, 3), Some(minute_bars(3, 1)[0]));
     harness.boundary.events();
-    let before = harness
-        .boundary
-        .coordinator
+    let coordinator = &harness.boundary.coordinator;
+    let before = coordinator
         .engine
         .series_snapshot(&harness.boundary.series())
         .expect("new epoch seeded the current series");
-    let drops = harness.boundary.coordinator.provider_epochs.stale_counts();
+    let drops = coordinator.provider_epochs.stale_counts();
     harness
         .boundary
         .complete(stale, minute_bars(1_000, 3), None);
+    let coordinator = &harness.boundary.coordinator;
     assert_eq!(
-        harness
-            .boundary
-            .coordinator
+        coordinator
             .engine
             .series_snapshot(&harness.boundary.series()),
         Some(before)
     );
-    assert_eq!(
-        harness
-            .boundary
-            .coordinator
-            .provider_epochs
-            .stale_counts()
-            .1,
-        drops.1 + 1
-    );
+    assert_eq!(coordinator.provider_epochs.stale_counts().1, drops.1 + 1);
     assert!(!harness.boundary.events().iter().any(|event| matches!(
         event,
         MarketRuntimeEvent::SeriesSnapshot(_) | MarketRuntimeEvent::SeriesUpdate(_)
     )));
 }
 
-#[test]
-fn replay_gap_recovery() {
+fn inject_sequence_gap(harness: &mut ReplayHarness) {
     use crate::market_service::provider_event::{
         ProviderEvent, ProviderEventKind, ProviderFault, ProviderFaultKind,
     };
-    let mut harness = ReplayHarness::new();
-    harness.run([
-        ReplayStep::Demand(harness.boundary.series(), 1),
-        ReplayStep::Seed(minute_bars(0, 3), minute_bars(3, 1)[0]),
-    ]);
-    harness.boundary.events();
     let epoch = harness
         .boundary
         .coordinator
         .provider_registry
         .epoch("rithmic")
-        .unwrap();
+        .expect("epoch");
     harness
         .boundary
         .coordinator
@@ -413,13 +412,24 @@ fn replay_gap_recovery() {
             .coordinator
             .series
             .trade_lifecycle(&harness.boundary.series())
-            .unwrap()
+            .expect("trade lifecycle")
             .state(),
         crate::market_service::lifecycle::SeriesState::Recovering {
             reason: crate::market_service::lifecycle::RecoveryReason::SequenceGap,
             ..
         }
     ));
+}
+
+#[test]
+fn replay_gap_recovery() {
+    let mut harness = ReplayHarness::new();
+    harness.run([
+        ReplayStep::Demand(harness.boundary.series(), 1),
+        ReplayStep::Seed(minute_bars(0, 3), minute_bars(3, 1)[0]),
+    ]);
+    harness.boundary.events();
+    inject_sequence_gap(&mut harness);
     harness.boundary.tick();
     harness.run([ReplayStep::Seed(minute_bars(0, 4), minute_bars(4, 1)[0])]);
     harness
@@ -434,12 +444,12 @@ fn replay_gap_recovery() {
         .coordinator
         .series
         .trade_lifecycle(&series)
-        .unwrap();
+        .expect("trade lifecycle");
     assert!(matches!(
         live.state(),
         crate::market_service::lifecycle::SeriesState::Live { .. }
     ));
-    let model = live.trade_model().unwrap();
+    let model = live.trade_model().expect("trade_model should be present");
     assert_eq!(
         model.forming_tail_sequence,
         model.bars.last().map(|bar| bar.source_sequence)
@@ -486,7 +496,10 @@ fn assert_contiguous_replay_history(events: &[MarketRuntimeEvent]) {
         }
         forming = update.forming;
     }
-    assert!(forming, "the consumer view ends on one forming bar: {view:?}");
+    assert!(
+        forming,
+        "the consumer view ends on one forming bar: {view:?}"
+    );
     assert_eq!(view.len(), 5, "four completed periods and one forming bar");
     assert!(
         view.windows(2)
@@ -507,7 +520,9 @@ fn replay_sanitized_public_fixture() {
     let bars = fixture["candles"].as_array().expect("candle array");
     assert!(
         bars.windows(2)
-            .all(|pair| pair[1]["t"].as_i64().unwrap() - pair[0]["t"].as_i64().unwrap() == 60_000)
+            .all(|pair| pair[1]["t"].as_i64().expect("as i64")
+                - pair[0]["t"].as_i64().expect("as i64")
+                == 60_000)
     );
 }
 
@@ -519,12 +534,12 @@ fn replay_day3_round_trip() {
         (
             SeriesCadence::FixedSeconds,
             259_200,
-            BarPeriod::time(259_200).unwrap(),
+            BarPeriod::time(259_200).expect("valid bar period"),
         ),
         (
             SeriesCadence::SessionDays,
             3,
-            BarPeriod::session(3).unwrap(),
+            BarPeriod::session(3).expect("BarPeriod::session should succeed"),
         ),
     ] {
         let series = SeriesKey {
@@ -546,7 +561,7 @@ fn replay_day3_round_trip() {
 
 fn utc_ms(text: &str) -> i64 {
     chrono::DateTime::parse_from_rfc3339(text)
-        .unwrap()
+        .expect("chrono::DateTime::parse_from_rfc3339 should succeed")
         .timestamp_millis()
 }
 
@@ -575,8 +590,12 @@ fn replay_cme_roll_across_dst() {
             "2026-11-01T23:01:00Z",
         ),
     ] {
-        let prior = calendar.session_window("future", utc_ms(before)).unwrap();
-        let next = calendar.session_window("future", utc_ms(after)).unwrap();
+        let prior = calendar
+            .session_window("future", utc_ms(before))
+            .expect("session window");
+        let next = calendar
+            .session_window("future", utc_ms(after))
+            .expect("session window");
         assert_eq!(prior.open_utc_ms, utc_ms(roll));
         assert_eq!(next.open_utc_ms, utc_ms(roll));
         assert_eq!(
@@ -679,7 +698,15 @@ fn replay_superseded_generations() {
             .select(1, reference, aeris_market_data::ChartInterval::Minute1),
         SelectionOutcome::Failed { .. }
     ));
-    assert_eq!(harness.transcript.lock().unwrap().connects.len(), 1);
+    assert_eq!(
+        harness
+            .transcript
+            .lock()
+            .expect("unpoisoned test lock")
+            .connects
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -704,72 +731,64 @@ fn replay_quote_lease_share_release() {
     use crate::engine::{MarketStream, StreamRequirements};
     let mut harness = ReplayHarness::new();
     let series = harness.boundary.series();
-    let (chart, _) = harness
-        .boundary
-        .coordinator
-        .engine
+    let engine = &mut harness.boundary.coordinator.engine;
+    let (chart, _) = engine
         .acquire_data_lease(&series, StreamRequirements::BARS.with(MarketStream::Quotes))
-        .unwrap();
+        .expect("acquire data lease");
     let key = crate::market_service::InstrumentStreamKey {
         provider: series.provider_id.clone(),
-        instrument: aeris_instruments::InstrumentId::try_new(series.instrument_id.clone()).unwrap(),
+        instrument: aeris_instruments::InstrumentId::try_new(series.instrument_id.clone())
+            .expect("valid instrument id"),
         entitlement: Some(series.entitlement_id.clone()),
     };
-    let trading = harness
-        .boundary
-        .coordinator
-        .engine
+    let trading = engine
         .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
-        .unwrap();
-    let alert = harness
-        .boundary
-        .coordinator
-        .engine
+        .expect("acquire instrument lease");
+    let alert = engine
         .acquire_instrument_lease(&key, StreamRequirements::NONE.with(MarketStream::Quotes))
-        .unwrap();
-    assert_eq!(
+        .expect("acquire instrument lease");
+    assert_eq!(engine.instrument_subscriptions().count(), 1);
+    for lease in [chart, trading] {
+        assert!(engine.release_data_lease(lease));
+        assert_eq!(engine.instrument_subscriptions().count(), 1);
+    }
+    assert!(engine.release_data_lease(alert));
+    assert_eq!(engine.instrument_subscriptions().count(), 0);
+}
+
+fn assert_exhausted_series_live(
+    harness: &ReplayHarness,
+    series: &BarSeriesKey,
+    provider_epoch: Epoch<ProviderTag>,
+) {
+    assert!(
         harness
             .boundary
             .coordinator
-            .engine
-            .instrument_subscriptions()
-            .count(),
-        1
+            .history
+            .coverage(series, provider_epoch)
+            .is_some_and(|coverage| coverage.backwards_exhausted)
     );
-    for lease in [chart, trading] {
-        assert!(
-            harness
-                .boundary
-                .coordinator
-                .engine
-                .release_data_lease(lease)
-        );
-        assert_eq!(
-            harness
-                .boundary
-                .coordinator
-                .engine
-                .instrument_subscriptions()
-                .count(),
-            1
-        );
-    }
+    assert!(harness.boundary.coordinator.engine.has_subscription(series));
     assert!(
         harness
             .boundary
             .coordinator
             .engine
-            .release_data_lease(alert)
+            .series_snapshot(series)
+            .is_some_and(|snapshot| snapshot.bars.len() == 4 && snapshot.forming),
+        "three completed periods and the seeded forming bar stay canonical"
     );
-    assert_eq!(
+    assert!(matches!(
         harness
             .boundary
             .coordinator
-            .engine
-            .instrument_subscriptions()
-            .count(),
-        0
-    );
+            .series
+            .trade_lifecycle(series)
+            .expect("exhausted series lifecycle")
+            .state(),
+        crate::market_service::lifecycle::SeriesState::Live { .. }
+    ));
 }
 
 #[test]
@@ -780,10 +799,10 @@ fn replay_history_exhaustion() {
     let request = harness
         .transcript
         .lock()
-        .unwrap()
+        .expect("unpoisoned test lock")
         .history
         .pop_front()
-        .unwrap();
+        .expect("pop front");
     let provider_epoch = request.ticket.provider;
     harness
         .boundary
@@ -794,7 +813,7 @@ fn replay_history_exhaustion() {
     let older = harness
         .transcript
         .lock()
-        .unwrap()
+        .expect("unpoisoned test lock")
         .history
         .pop_front()
         .expect("older page");
@@ -802,40 +821,7 @@ fn replay_history_exhaustion() {
     harness
         .boundary
         .complete_with_exhaustion(older, Vec::new(), None, true);
-    assert!(
-        harness
-            .boundary
-            .coordinator
-            .history
-            .coverage(&series, provider_epoch)
-            .is_some_and(|coverage| coverage.backwards_exhausted)
-    );
-    assert!(
-        harness
-            .boundary
-            .coordinator
-            .engine
-            .has_subscription(&series)
-    );
-    assert!(
-        harness
-            .boundary
-            .coordinator
-            .engine
-            .series_snapshot(&series)
-            .is_some_and(|snapshot| snapshot.bars.len() == 4 && snapshot.forming),
-        "three completed periods and the seeded forming bar stay canonical"
-    );
-    assert!(matches!(
-        harness
-            .boundary
-            .coordinator
-            .series
-            .trade_lifecycle(&series)
-            .expect("exhausted series lifecycle")
-            .state(),
-        crate::market_service::lifecycle::SeriesState::Live { .. }
-    ));
+    assert_exhausted_series_live(&harness, &series, provider_epoch);
     assert!(harness.requests().is_empty());
     harness
         .boundary
@@ -846,28 +832,33 @@ fn replay_history_exhaustion() {
     );
 }
 
+fn stall_series() -> BarSeriesKey {
+    BarSeriesKey {
+        provider_id: "fixture".into(),
+        instrument_id: "fixture:EURUSD".into(),
+        entitlement_id: "fixture".into(),
+        period: aeris_market_data::BarPeriod::time(60)
+            .expect("aeris_market_data::BarPeriod::time should succeed"),
+        definition_version: 1,
+    }
+}
+
 fn replay_series_stall(
     phase: aeris_instruments::SessionPhase,
 ) -> crate::market_service::lifecycle::SeriesState {
+    use crate::engine::{
+        ProviderGeneration,
+        fence::{DemandTag, EpochSequence},
+    };
     use crate::market_service::{
         clock::{Clock, ScriptedClock},
         history::tracker::{HistoryTicket, LaneKind},
         lifecycle::{EffectBuf, RecoveryReason, SeriesInput, SeriesLifecycle, StepContext},
     };
-    use crate::engine::{
-        ProviderGeneration,
-        fence::{DemandTag, EpochSequence},
-    };
     let clock = Arc::new(ScriptedClock::new(
         utc_ms("2026-10-19T00:30:00Z") * 1_000_000,
     ));
-    let series = BarSeriesKey {
-        provider_id: "fixture".into(),
-        instrument_id: "fixture:EURUSD".into(),
-        entitlement_id: "fixture".into(),
-        period: aeris_market_data::BarPeriod::time(60).unwrap(),
-        definition_version: 1,
-    };
+    let series = stall_series();
     let provider = EpochSequence::<ProviderTag>::default().next();
     let ticket = HistoryTicket {
         series: series.clone(),
@@ -881,7 +872,7 @@ fn replay_series_stall(
         ProviderGeneration(provider.get()),
         "EURUSD",
         "1m",
-        clock.clone(),
+        Arc::<ScriptedClock>::clone(&clock),
     );
     let mut effects = EffectBuf::default();
     for input in [

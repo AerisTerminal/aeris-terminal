@@ -72,8 +72,64 @@ const fn price_scale_mode_code(mode: PriceScaleMode) -> u8 {
         PriceScaleMode::IndexedTo100 => 3,
     }
 }
+const RESTORED_FLAGS: [(u16, PriceAxisMenuAction); 10] = [
+    (
+        PriceAxisMenuState::PRICE_LINE,
+        PriceAxisMenuAction::TogglePriceLine,
+    ),
+    (
+        PriceAxisMenuState::LAST_VALUE,
+        PriceAxisMenuAction::ToggleLastValue,
+    ),
+    (PriceAxisMenuState::TITLE, PriceAxisMenuAction::ToggleTitle),
+    (
+        PriceAxisMenuState::COUNTDOWN,
+        PriceAxisMenuAction::ToggleCountdown,
+    ),
+    (
+        PriceAxisMenuState::INDICATOR_NAMES,
+        PriceAxisMenuAction::ToggleIndicatorNameLabels,
+    ),
+    (
+        PriceAxisMenuState::INDICATOR_VALUES,
+        PriceAxisMenuAction::ToggleIndicatorValueLabels,
+    ),
+    (
+        PriceAxisMenuState::INDICATOR_PRICE_LINES,
+        PriceAxisMenuAction::ToggleIndicatorPriceLines,
+    ),
+    // AUTO_SCALE is deliberately not replayed: the manual price range it implies is
+    // not part of this state, so disabling it on a new chart leaves no range to draw.
+    (
+        PriceAxisMenuState::INVERT_SCALE,
+        PriceAxisMenuAction::ToggleInvertScale,
+    ),
+    (
+        PriceAxisMenuState::BID_ASK,
+        PriceAxisMenuAction::ToggleBidAsk,
+    ),
+    (
+        PriceAxisMenuState::ALIGN_LABELS,
+        PriceAxisMenuAction::ToggleAlignLabels,
+    ),
+];
 
 impl AerisChartView {
+    fn indicator_axis_flags(&self) -> u16 {
+        let mut flags = 0;
+        let chrome = self.engine.indicator_chrome_options();
+        if chrome.name_labels_visible {
+            flags |= PriceAxisMenuState::INDICATOR_NAMES;
+        }
+        if chrome.value_labels_visible {
+            flags |= PriceAxisMenuState::INDICATOR_VALUES;
+        }
+        if chrome.price_lines_visible {
+            flags |= PriceAxisMenuState::INDICATOR_PRICE_LINES;
+        }
+        flags
+    }
+
     /// Reads Aeris Charts-owned Y-axis chrome for the hit-tested price scale.
     #[must_use]
     pub fn price_axis_menu_state(&self, pane: usize, left: bool) -> Option<PriceAxisMenuState> {
@@ -106,16 +162,7 @@ impl AerisChartView {
         if symbol_primary.countdown_visible {
             flags |= PriceAxisMenuState::COUNTDOWN;
         }
-        let chrome = self.engine.indicator_chrome_options();
-        if chrome.name_labels_visible {
-            flags |= PriceAxisMenuState::INDICATOR_NAMES;
-        }
-        if chrome.value_labels_visible {
-            flags |= PriceAxisMenuState::INDICATOR_VALUES;
-        }
-        if chrome.price_lines_visible {
-            flags |= PriceAxisMenuState::INDICATOR_PRICE_LINES;
-        }
+        flags |= self.indicator_axis_flags();
         if self.engine.price_scale_auto_scale_for(pane, target)? {
             flags |= PriceAxisMenuState::AUTO_SCALE;
         }
@@ -158,96 +205,73 @@ impl AerisChartView {
             PriceAxisMenuAction::ToggleIndicatorNameLabels => self.toggle_indicator_name_labels(),
             PriceAxisMenuAction::ToggleIndicatorValueLabels => self.toggle_indicator_value_labels(),
             PriceAxisMenuAction::ToggleIndicatorPriceLines => self.toggle_indicator_price_lines(),
-            _ => {
-                let primary_id = self.primary_series_id_on_scale(pane, target);
-                let symbol_id = if pane == 0 {
-                    primary_id
-                } else {
-                    self.primary_series_id_on_scale(0, PriceScaleTarget::Right)
-                        .or_else(|| self.primary_series_id_on_scale(0, PriceScaleTarget::Left))
-                        .or(primary_id)
-                };
-                match action {
-                    PriceAxisMenuAction::TogglePriceLine => {
-                        primary_id.is_some()
-                            && self
-                                .engine
-                                .toggle_series_chrome(0, SeriesChromeFlag::PriceLine)
-                    }
-                    PriceAxisMenuAction::ToggleLastValue => symbol_id.is_some_and(|id| {
-                        self.engine
-                            .toggle_series_chrome(id, SeriesChromeFlag::LastValue)
-                    }),
-                    PriceAxisMenuAction::ToggleTitle => symbol_id.is_some_and(|id| {
-                        self.engine
-                            .toggle_series_chrome(id, SeriesChromeFlag::Title)
-                    }),
-                    PriceAxisMenuAction::ToggleCountdown => symbol_id.is_some_and(|id| {
-                        self.engine
-                            .toggle_series_chrome(id, SeriesChromeFlag::Countdown)
-                    }),
-                    PriceAxisMenuAction::ToggleBidAsk => symbol_id.is_some_and(|id| {
-                        self.engine
-                            .toggle_series_chrome(id, SeriesChromeFlag::BidAsk)
-                    }),
-                    PriceAxisMenuAction::ToggleAlignLabels => {
-                        primary_id.is_some()
-                            && self.engine.toggle_price_scale_align_labels(pane, target)
-                    }
-                    PriceAxisMenuAction::ToggleAutoScale => {
-                        if primary_id.is_none() {
-                            false
-                        } else {
-                            let enabled =
-                                self.engine.price_scale_auto_scale_for(pane, target) != Some(true);
-                            self.engine
-                                .set_price_scale_auto_scale_for(pane, target, enabled);
-                            true
-                        }
-                    }
-                    PriceAxisMenuAction::ToggleInvertScale => {
-                        if primary_id.is_none() {
-                            false
-                        } else {
-                            let inverted =
-                                self.engine.price_scale_inverted_for(pane, target) != Some(true);
-                            self.engine
-                                .set_price_scale_inverted_for(pane, target, inverted);
-                            true
-                        }
-                    }
-                    PriceAxisMenuAction::SetMode(mode) if mode <= 3 => {
-                        if primary_id.is_none() {
-                            false
-                        } else {
-                            let mode = match mode {
-                                1 => PriceScaleMode::Logarithmic,
-                                2 => PriceScaleMode::Percentage,
-                                3 => PriceScaleMode::IndexedTo100,
-                                _ => PriceScaleMode::Normal,
-                            };
-                            self.engine.set_price_scale_mode_for(pane, target, mode);
-                            true
-                        }
-                    }
-                    PriceAxisMenuAction::SetMode(_) => false,
-                    PriceAxisMenuAction::SetLeft(next_left) => {
-                        primary_id.is_some() && self.move_price_axis(pane, left, next_left)
-                    }
-                    PriceAxisMenuAction::SetPrecision(precision) => {
-                        primary_id.is_some() && self.set_price_precision(precision)
-                    }
-                    PriceAxisMenuAction::ToggleIndicatorNameLabels
-                    | PriceAxisMenuAction::ToggleIndicatorValueLabels
-                    | PriceAxisMenuAction::ToggleIndicatorPriceLines => unreachable!(),
-                }
+            PriceAxisMenuAction::ToggleLastValue => {
+                self.toggle_symbol_flag(pane, target, SeriesChromeFlag::LastValue)
             }
+            PriceAxisMenuAction::ToggleTitle => {
+                self.toggle_symbol_flag(pane, target, SeriesChromeFlag::Title)
+            }
+            PriceAxisMenuAction::ToggleCountdown => {
+                self.toggle_symbol_flag(pane, target, SeriesChromeFlag::Countdown)
+            }
+            PriceAxisMenuAction::ToggleBidAsk => {
+                self.toggle_symbol_flag(pane, target, SeriesChromeFlag::BidAsk)
+            }
+            _ if self.primary_series_id_on_scale(pane, target).is_none() => false,
+            PriceAxisMenuAction::TogglePriceLine => self
+                .engine
+                .toggle_series_chrome(0, SeriesChromeFlag::PriceLine),
+            PriceAxisMenuAction::ToggleAlignLabels => {
+                self.engine.toggle_price_scale_align_labels(pane, target)
+            }
+            PriceAxisMenuAction::ToggleAutoScale => {
+                let enabled = self.engine.price_scale_auto_scale_for(pane, target) != Some(true);
+                self.engine
+                    .set_price_scale_auto_scale_for(pane, target, enabled);
+                true
+            }
+            PriceAxisMenuAction::ToggleInvertScale => {
+                let inverted = self.engine.price_scale_inverted_for(pane, target) != Some(true);
+                self.engine
+                    .set_price_scale_inverted_for(pane, target, inverted);
+                true
+            }
+            PriceAxisMenuAction::SetMode(mode) if mode <= 3 => {
+                let mode = match mode {
+                    1 => PriceScaleMode::Logarithmic,
+                    2 => PriceScaleMode::Percentage,
+                    3 => PriceScaleMode::IndexedTo100,
+                    _ => PriceScaleMode::Normal,
+                };
+                self.engine.set_price_scale_mode_for(pane, target, mode);
+                true
+            }
+            PriceAxisMenuAction::SetMode(_) => false,
+            PriceAxisMenuAction::SetLeft(next_left) => self.move_price_axis(pane, left, next_left),
+            PriceAxisMenuAction::SetPrecision(precision) => self.set_price_precision(precision),
         };
         if applied {
             self.mark_user_state_changed();
             self.invalidate_series_layout();
         }
         applied
+    }
+
+    fn toggle_symbol_flag(
+        &mut self,
+        pane: usize,
+        target: PriceScaleTarget,
+        flag: SeriesChromeFlag,
+    ) -> bool {
+        let primary_id = self.primary_series_id_on_scale(pane, target);
+        let symbol_id = if pane == 0 {
+            primary_id
+        } else {
+            self.primary_series_id_on_scale(0, PriceScaleTarget::Right)
+                .or_else(|| self.primary_series_id_on_scale(0, PriceScaleTarget::Left))
+                .or(primary_id)
+        };
+        symbol_id.is_some_and(|id| self.engine.toggle_series_chrome(id, flag))
     }
 
     /// Restores a previously captured stable price-axis state by replaying the
@@ -271,48 +295,7 @@ impl AerisChartView {
             };
             current_state = next;
         }
-        let flags = [
-            (
-                PriceAxisMenuState::PRICE_LINE,
-                PriceAxisMenuAction::TogglePriceLine,
-            ),
-            (
-                PriceAxisMenuState::LAST_VALUE,
-                PriceAxisMenuAction::ToggleLastValue,
-            ),
-            (PriceAxisMenuState::TITLE, PriceAxisMenuAction::ToggleTitle),
-            (
-                PriceAxisMenuState::COUNTDOWN,
-                PriceAxisMenuAction::ToggleCountdown,
-            ),
-            (
-                PriceAxisMenuState::INDICATOR_NAMES,
-                PriceAxisMenuAction::ToggleIndicatorNameLabels,
-            ),
-            (
-                PriceAxisMenuState::INDICATOR_VALUES,
-                PriceAxisMenuAction::ToggleIndicatorValueLabels,
-            ),
-            (
-                PriceAxisMenuState::INDICATOR_PRICE_LINES,
-                PriceAxisMenuAction::ToggleIndicatorPriceLines,
-            ),
-            // AUTO_SCALE is deliberately not replayed: the manual price range it implies is
-            // not part of this state, so disabling it on a new chart leaves no range to draw.
-            (
-                PriceAxisMenuState::INVERT_SCALE,
-                PriceAxisMenuAction::ToggleInvertScale,
-            ),
-            (
-                PriceAxisMenuState::BID_ASK,
-                PriceAxisMenuAction::ToggleBidAsk,
-            ),
-            (
-                PriceAxisMenuState::ALIGN_LABELS,
-                PriceAxisMenuAction::ToggleAlignLabels,
-            ),
-        ];
-        for (flag, action) in flags {
+        for (flag, action) in RESTORED_FLAGS {
             if current_state.enabled(flag) != desired.enabled(flag) {
                 let _ = self.apply_price_axis_menu_action(0, desired.left, action);
             }

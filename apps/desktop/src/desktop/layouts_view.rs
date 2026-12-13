@@ -582,6 +582,29 @@ impl TerminalApp {
             .collect()
     }
 
+    fn layouts_header(page: &StartPage, theme: &AerisTheme) -> gpui::Div {
+        let colors = theme.colors;
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(platform_font_weight(TypographyRole::Strong))
+                    .text_color(gpui_color(colors.text_default))
+                    .child(tr!(shell::LAYOUTS_HEADING)),
+            )
+            .child(
+                div()
+                    .w(px(START_PAGE_SEARCH_WIDTH))
+                    .h(px(START_PAGE_SEARCH_HEIGHT))
+                    .flex()
+                    .child(Input::new(&page.search).platform(theme).flex_1()),
+            )
+    }
     /// The start page in place of the active workspace, while the placeholder is shown.
     pub(super) fn rendered_start_page(
         &self,
@@ -608,26 +631,7 @@ impl TerminalApp {
             .into_iter()
             .map(|layout| self.layout_card(terminal, layout, &theme))
             .collect::<Vec<_>>();
-        let header = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_4()
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(platform_font_weight(TypographyRole::Strong))
-                    .text_color(gpui_color(colors.text_default))
-                    .child(tr!(shell::LAYOUTS_HEADING)),
-            )
-            .child(
-                div()
-                    .w(px(START_PAGE_SEARCH_WIDTH))
-                    .h(px(START_PAGE_SEARCH_HEIGHT))
-                    .flex()
-                    .child(Input::new(&page.search).platform(&theme).flex_1()),
-            );
+        let header = Self::layouts_header(page, &theme);
         let error = self.notices.workspace_error().map(|error| {
             div()
                 .text_sm()
@@ -812,7 +816,7 @@ impl TerminalApp {
         cx.notify();
     }
 
-    fn layout_menu(&self, terminal: &Entity<Self>, unsaved: bool) -> MenuPanel {
+    fn layout_save_menu(&self, terminal: &Entity<Self>, unsaved: bool) -> MenuPanel {
         let theme = self.theme;
         let active_layout = self.tabs.active().saved_layout_id;
         let autosave = self
@@ -820,16 +824,7 @@ impl TerminalApp {
             .layouts()
             .get(active_layout)
             .is_some_and(|layout| layout.autosave);
-        let action = |id: &'static str,
-                      label: &'static str,
-                      run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
-            let terminal = terminal.clone();
-            MenuRow::compact(id, label, &theme).on_click(move |_, window, cx| {
-                terminal.update(cx, |terminal, cx| run(terminal, window, cx));
-            })
-        };
-        let recent = self.recent_layout_rows(terminal, active_layout);
-        let mut menu = MenuPanel::new(
+        MenuPanel::new(
             "layout_menu_panel",
             MenuPlacement::Anchored {
                 side: MenuSide::Below,
@@ -840,7 +835,8 @@ impl TerminalApp {
         .width(px(LAYOUT_MENU_WIDTH))
         .animate_from(PopupAnimationOrigin::new(1.0, 0.0))
         .child(
-            action(
+            self.layout_action(
+                terminal,
                 "layout_menu_save",
                 tr!(shell::CMD_SAVE_LAYOUT),
                 |terminal, window, cx| {
@@ -852,7 +848,8 @@ impl TerminalApp {
             .disabled(!unsaved),
         )
         .child(
-            action(
+            self.layout_action(
+                terminal,
                 "layout_menu_autosave",
                 tr!(shell::AUTOSAVE),
                 |terminal, window, cx| {
@@ -865,36 +862,63 @@ impl TerminalApp {
         .child(menu_section_heading(tr!(shell::CHART_SYNC), &theme))
         .children(self.chart_sync_rows(terminal))
         .separator()
-        .child(action(
-            "layout_menu_rename",
-            tr!(shell::RENAME_ELLIPSIS),
-            |terminal, window, cx| {
-                let layout_id = terminal.tabs.active().saved_layout_id;
-                terminal.open_layout_name_dialog(LayoutNamePurpose::Rename(layout_id), window, cx);
-            },
-        ))
-        .child(action(
-            "layout_menu_copy",
-            tr!(shell::MAKE_COPY_ELLIPSIS),
-            |terminal, window, cx| {
-                terminal.open_layout_name_dialog(LayoutNamePurpose::Copy, window, cx);
-            },
-        ))
-        .child(action(
-            "layout_menu_create",
-            tr!(shell::CREATE_NEW_LAYOUT_ELLIPSIS),
-            |terminal, window, cx| {
-                terminal.open_layout_name_dialog(LayoutNamePurpose::Create, window, cx);
-            },
-        ))
-        .separator();
+    }
+    fn layout_action(
+        &self,
+        terminal: &Entity<Self>,
+        id: &'static str,
+        label: &'static str,
+        run: fn(&mut Self, &mut Window, &mut Context<Self>),
+    ) -> MenuRow {
+        let terminal = terminal.clone();
+        MenuRow::compact(id, label, &self.theme).on_click(move |_, window, cx| {
+            terminal.update(cx, |terminal, cx| run(terminal, window, cx));
+        })
+    }
+    fn layout_menu(&self, terminal: &Entity<Self>, unsaved: bool) -> MenuPanel {
+        let theme = self.theme;
+        let active_layout = self.tabs.active().saved_layout_id;
+        let recent = self.recent_layout_rows(terminal, active_layout);
+        let mut menu = self
+            .layout_save_menu(terminal, unsaved)
+            .child(self.layout_action(
+                terminal,
+                "layout_menu_rename",
+                tr!(shell::RENAME_ELLIPSIS),
+                |terminal, window, cx| {
+                    let layout_id = terminal.tabs.active().saved_layout_id;
+                    terminal.open_layout_name_dialog(
+                        LayoutNamePurpose::Rename(layout_id),
+                        window,
+                        cx,
+                    );
+                },
+            ))
+            .child(self.layout_action(
+                terminal,
+                "layout_menu_copy",
+                tr!(shell::MAKE_COPY_ELLIPSIS),
+                |terminal, window, cx| {
+                    terminal.open_layout_name_dialog(LayoutNamePurpose::Copy, window, cx);
+                },
+            ))
+            .child(self.layout_action(
+                terminal,
+                "layout_menu_create",
+                tr!(shell::CREATE_NEW_LAYOUT_ELLIPSIS),
+                |terminal, window, cx| {
+                    terminal.open_layout_name_dialog(LayoutNamePurpose::Create, window, cx);
+                },
+            ))
+            .separator();
         if !recent.is_empty() {
             menu = menu
                 .child(menu_section_heading(tr!(shell::RECENTLY_USED), &theme))
                 .children(recent)
                 .separator();
         }
-        menu.child(action(
+        menu.child(self.layout_action(
+            terminal,
             "layout_menu_open",
             tr!(shell::OPEN_LAYOUT_ELLIPSIS),
             |terminal, window, cx| {
@@ -973,13 +997,7 @@ impl TerminalApp {
         )
     }
 
-    fn close_prompt_dialog(
-        &self,
-        terminal: &Entity<Self>,
-        prompt: ClosePrompt,
-        cx: &App,
-    ) -> AnyElement {
-        let theme = self.theme;
+    fn close_prompt_text(&self, prompt: ClosePrompt, cx: &App) -> (String, String) {
         let names = match prompt {
             ClosePrompt::Tab(tab_id) => self
                 .tabs
@@ -988,7 +1006,7 @@ impl TerminalApp {
                 .map_or_default(|workspace| vec![workspace.label.clone()]),
             ClosePrompt::Window => self.unsaved_layout_names(cx),
         };
-        let (title, message) = match names.as_slice() {
+        match names.as_slice() {
             [name] => (
                 tr!(shell::SAVE_CHANGES_TITLE_ONE, name = name),
                 tr!(shell::UNSAVED_CHANGES_ONE).to_string(),
@@ -1004,7 +1022,16 @@ impl TerminalApp {
                         .join(", ")
                 ),
             ),
-        };
+        }
+    }
+    fn close_prompt_dialog(
+        &self,
+        terminal: &Entity<Self>,
+        prompt: ClosePrompt,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let (title, message) = self.close_prompt_text(prompt, cx);
         let dismiss = terminal.clone();
         let cancel = terminal.clone();
         let discard = terminal.clone();

@@ -39,7 +39,7 @@ impl fmt::Debug for PnlPlantRequest<'_> {
 /// Quantities shared by instrument and account P&L updates.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RithmicPositionQuantities {
-    pub net_quantity: Option<i32>,
+    pub net: Option<i32>,
     pub open_position_quantity: Option<u32>,
     pub closed_position_quantity: Option<u32>,
     /// Rithmic's signed buy and sell exposure. Rithmic Test reported a negative
@@ -153,8 +153,8 @@ mod kit {
                     template_id: PNL_UPDATES_REQUEST,
                     user_msg: Vec::new(),
                     request: Some(action.into()),
-                    fcm_id: Some(request.account.fcm_id.to_string()),
-                    ib_id: Some(request.account.ib_id.to_string()),
+                    fcm_id: Some(request.account.fcm.to_string()),
+                    ib_id: Some(request.account.ib.to_string()),
                     account_id: Some(request.account.account_id.to_string()),
                     rms_updates_only: None,
                 }
@@ -165,8 +165,8 @@ mod kit {
                 Ok(rti::RequestPnLPositionSnapshot {
                     template_id: PNL_SNAPSHOT_REQUEST,
                     user_msg: Vec::new(),
-                    fcm_id: Some(account.fcm_id.to_string()),
-                    ib_id: Some(account.ib_id.to_string()),
+                    fcm_id: Some(account.fcm.to_string()),
+                    ib_id: Some(account.ib.to_string()),
                     account_id: Some(account.account_id.to_string()),
                 }
                 .encode_to_vec())
@@ -217,7 +217,7 @@ mod kit {
 
     fn quantities(wire: QuantityWire) -> Result<RithmicPositionQuantities, ProtocolError> {
         Ok(RithmicPositionQuantities {
-            net_quantity: wire.net_quantity,
+            net: wire.net_quantity,
             open_position_quantity: optional_count(
                 "pnl.open_position_quantity",
                 wire.open_position_quantity,
@@ -335,8 +335,8 @@ mod tests {
     use prost::Message as _;
 
     const ACCOUNT: RithmicAccountKey<'static> = RithmicAccountKey {
-        fcm_id: "fixture-fcm",
-        ib_id: "fixture-ib",
+        fcm: "fixture-fcm",
+        ib: "fixture-ib",
         account_id: "fixture-account",
     };
 
@@ -365,7 +365,7 @@ mod tests {
         assert_eq!(request.fcm_id.as_deref(), Some("fixture-fcm"));
 
         let mut unrouted = ACCOUNT;
-        unrouted.ib_id = "";
+        unrouted.ib = "";
         assert_eq!(
             encode(PnlPlantRequest::PositionSnapshot(unrouted)),
             Err(ProtocolError::EmptyField("ib_id"))
@@ -426,7 +426,7 @@ mod tests {
             panic!("instrument PnL decodes");
         };
         assert!(pnl.is_snapshot);
-        assert_eq!(pnl.quantities.net_quantity, Some(-2));
+        assert_eq!(pnl.quantities.net, Some(-2));
         assert_eq!(pnl.quantities.open_position_quantity, Some(2));
         let open = pnl.open_position_pnl.expect("open PnL is present");
         assert_eq!((open.units(), open.scale()), (-12_550, 2));

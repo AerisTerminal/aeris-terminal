@@ -7,42 +7,93 @@ use super::{
     upsert_risk_rule_state,
 };
 
+pub(super) fn insert_fill(
+    transaction: &rusqlite::Transaction<'_>,
+    fill: &Fill,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT INTO fills(id, order_id, account_id, instrument_id, side, price_units,
+                    price_scale, quantity_units, quantity_scale, execution_unix_nanos,
+                    provenance_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            fill.id.as_str(),
+            fill.order_id.as_str(),
+            fill.account_id.as_str(),
+            fill.instrument_id.as_str(),
+            fill.side.as_str(),
+            fill.price.units(),
+            fill.price.scale(),
+            fill.quantity.units(),
+            fill.quantity.scale(),
+            fill.execution_unix_nanos,
+            encode_provenance(&fill.provenance),
+        ],
+    )?;
+    Ok(())
+}
+
+fn update_broker_fill_order(
+    transaction: &rusqlite::Transaction<'_>,
+    order: &super::Order,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "UPDATE orders SET status = ?1, quantity_units = ?2, quantity_scale = ?3,
+                    filled_units = ?4, filled_scale = ?5, provenance_json = ?6,
+                    revision = ?7, updated_unix_nanos = ?8, terminal_unix_nanos = ?9,
+                    triggered_unix_nanos = ?10, expires_at_unix_nanos = ?11
+                    WHERE id = ?12",
+        params![
+            order.status.as_str(),
+            order.quantity.units(),
+            order.quantity.scale(),
+            order.filled_quantity.units(),
+            order.filled_quantity.scale(),
+            encode_provenance(&order.provenance),
+            order.revision,
+            order.updated_unix_nanos,
+            order.terminal_unix_nanos,
+            order.triggered_unix_nanos,
+            order.expires_at_unix_nanos,
+            order.id.as_str(),
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn insert_fill_accounting(
     transaction: &rusqlite::Transaction<'_>,
     fill: &Fill,
     accounting: FillAccounting,
-) -> Result<(), String> {
-    transaction
-        .execute(
-            "INSERT INTO fill_accounting(fill_id,account_id,instrument_id,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT INTO fill_accounting(fill_id,account_id,instrument_id,
             realized_gross_units,realized_gross_scale,commission_units,commission_scale,
             cycle_id,cycle_closed,cycle_realized_units,cycle_realized_scale)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![
-                fill.id.as_str(),
-                fill.account_id.as_str(),
-                fill.instrument_id.as_str(),
-                accounting.realized_gross.map(FixedPoint::units),
-                accounting.realized_gross.map(FixedPoint::scale),
-                accounting.commission.units(),
-                accounting.commission.scale(),
-                accounting.cycle_id,
-                accounting.cycle_closed,
-                accounting.cycle_realized.map(FixedPoint::units),
-                accounting.cycle_realized.map(FixedPoint::scale),
-            ],
-        )
-        .map_err(database_error)?;
+        params![
+            fill.id.as_str(),
+            fill.account_id.as_str(),
+            fill.instrument_id.as_str(),
+            accounting.realized_gross.map(FixedPoint::units),
+            accounting.realized_gross.map(FixedPoint::scale),
+            accounting.commission.units(),
+            accounting.commission.scale(),
+            accounting.cycle_id,
+            accounting.cycle_closed,
+            accounting.cycle_realized.map(FixedPoint::units),
+            accounting.cycle_realized.map(FixedPoint::scale),
+        ],
+    )?;
     Ok(())
 }
 
 pub(super) fn upsert_trade_cycle(
     transaction: &rusqlite::Transaction<'_>,
     cycle: &TradeCycle,
-) -> Result<(), String> {
-    transaction
-        .execute(
-            "INSERT INTO trade_cycles(account_id,instrument_id,cycle_id,peak_quantity_units,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT INTO trade_cycles(account_id,instrument_id,cycle_id,peak_quantity_units,
             peak_quantity_scale,realized_units,realized_scale,
             risk_realized_units,risk_realized_scale,pnl_known)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
@@ -53,32 +104,29 @@ pub(super) fn upsert_trade_cycle(
             risk_realized_units=excluded.risk_realized_units,
             risk_realized_scale=excluded.risk_realized_scale,
             pnl_known=excluded.pnl_known",
+        params![
+            cycle.account_id.as_str(),
+            cycle.instrument_id.as_str(),
+            cycle.cycle_id,
+            cycle.peak_quantity.units(),
+            cycle.peak_quantity.scale(),
+            cycle.realized_pnl.units(),
+            cycle.realized_pnl.scale(),
+            cycle.risk_realized_pnl.units(),
+            cycle.risk_realized_pnl.scale(),
+            cycle.pnl_known,
+        ],
+    )?;
+    if trade_cycle_open_time_present(transaction)? {
+        transaction.execute(
+            "UPDATE trade_cycles SET opened_unix_nanos=?3
+                 WHERE account_id=?1 AND instrument_id=?2",
             params![
                 cycle.account_id.as_str(),
                 cycle.instrument_id.as_str(),
-                cycle.cycle_id,
-                cycle.peak_quantity.units(),
-                cycle.peak_quantity.scale(),
-                cycle.realized_pnl.units(),
-                cycle.realized_pnl.scale(),
-                cycle.risk_realized_pnl.units(),
-                cycle.risk_realized_pnl.scale(),
-                cycle.pnl_known,
+                cycle.opened_unix_nanos,
             ],
-        )
-        .map_err(database_error)?;
-    if trade_cycle_open_time_present(transaction).map_err(database_error)? {
-        transaction
-            .execute(
-                "UPDATE trade_cycles SET opened_unix_nanos=?3
-                 WHERE account_id=?1 AND instrument_id=?2",
-                params![
-                    cycle.account_id.as_str(),
-                    cycle.instrument_id.as_str(),
-                    cycle.opened_unix_nanos,
-                ],
-            )
-            .map_err(database_error)?;
+        )?;
     }
     Ok(())
 }
@@ -134,53 +182,11 @@ impl TradingStore {
         if let Some(broker_order_id) = record.claimed {
             bind_broker_order(&transaction, order, broker_order_id)?;
         }
-        transaction
-            .execute(
-                "UPDATE orders SET status = ?1, quantity_units = ?2, quantity_scale = ?3,
-                    filled_units = ?4, filled_scale = ?5, provenance_json = ?6,
-                    revision = ?7, updated_unix_nanos = ?8, terminal_unix_nanos = ?9,
-                    triggered_unix_nanos = ?10, expires_at_unix_nanos = ?11
-                    WHERE id = ?12",
-                params![
-                    order.status.as_str(),
-                    order.quantity.units(),
-                    order.quantity.scale(),
-                    order.filled_quantity.units(),
-                    order.filled_quantity.scale(),
-                    encode_provenance(&order.provenance),
-                    order.revision,
-                    order.updated_unix_nanos,
-                    order.terminal_unix_nanos,
-                    order.triggered_unix_nanos,
-                    order.expires_at_unix_nanos,
-                    order.id.as_str(),
-                ],
-            )
-            .map_err(database_error)?;
+        update_broker_fill_order(&transaction, order).map_err(database_error)?;
         insert_event_row(&transaction, record.event)?;
         let fill = record.fill;
-        transaction
-            .execute(
-                "INSERT INTO fills(id, order_id, account_id, instrument_id, side, price_units,
-                    price_scale, quantity_units, quantity_scale, execution_unix_nanos,
-                    provenance_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    fill.id.as_str(),
-                    fill.order_id.as_str(),
-                    fill.account_id.as_str(),
-                    fill.instrument_id.as_str(),
-                    fill.side.as_str(),
-                    fill.price.units(),
-                    fill.price.scale(),
-                    fill.quantity.units(),
-                    fill.quantity.scale(),
-                    fill.execution_unix_nanos,
-                    encode_provenance(&fill.provenance),
-                ],
-            )
-            .map_err(database_error)?;
-        insert_fill_accounting(&transaction, fill, record.accounting)?;
+        insert_fill(&transaction, fill).map_err(database_error)?;
+        insert_fill_accounting(&transaction, fill, record.accounting).map_err(database_error)?;
         transaction
             .execute(
                 "INSERT INTO broker_deals(broker_deal_id, fill_id, account_id,
@@ -195,7 +201,7 @@ impl TradingStore {
             .map_err(database_error)?;
         upsert_position(&transaction, record.position)?;
         upsert_position_basis(&transaction, record.position, record.cost_basis)?;
-        upsert_trade_cycle(&transaction, record.trade_cycle)?;
+        upsert_trade_cycle(&transaction, record.trade_cycle).map_err(database_error)?;
         if let Some(rule_state) = record.rule_state {
             upsert_risk_rule_state(&transaction, rule_state)?;
         }
@@ -218,7 +224,7 @@ impl TradingStore {
         let transaction = self.connection.transaction().map_err(database_error)?;
         upsert_position(&transaction, position)?;
         upsert_position_basis(&transaction, position, basis)?;
-        upsert_trade_cycle(&transaction, cycle)?;
+        upsert_trade_cycle(&transaction, cycle).map_err(database_error)?;
         release_bracket_levels(&transaction, released)?;
         StepTx::commit_revision(transaction).map_err(database_error)
     }

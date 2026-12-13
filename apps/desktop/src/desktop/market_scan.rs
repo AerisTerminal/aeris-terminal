@@ -2057,18 +2057,21 @@ mod tests {
         scans.draft.name = "Breakout".to_string();
         assert!(scans.save());
         scans.new_scan();
-        scans.draft.name = " breakout ".to_string();
-        assert!(!scans.save());
-        assert_eq!(
-            scans.status(),
-            Some(&ScanStatus::NameTaken("breakout".to_string()))
-        );
-        scans.draft.name = String::new();
-        assert!(!scans.save());
-        assert_eq!(scans.status(), Some(&ScanStatus::NameMissing));
-        scans.draft.name = "x".repeat(MAXIMUM_SAVED_SCAN_NAME_BYTES + 1);
-        assert!(!scans.save());
-        assert_eq!(scans.status(), Some(&ScanStatus::NameTooLong));
+        for (name, status) in [
+            (
+                " breakout ".to_string(),
+                ScanStatus::NameTaken("breakout".to_string()),
+            ),
+            (String::new(), ScanStatus::NameMissing),
+            (
+                "x".repeat(MAXIMUM_SAVED_SCAN_NAME_BYTES + 1),
+                ScanStatus::NameTooLong,
+            ),
+        ] {
+            scans.draft.name = name;
+            assert!(!scans.save());
+            assert_eq!(scans.status(), Some(&status));
+        }
 
         assert!(scans.select_saved(0));
         scans.draft.name = "Breakout v2".to_string();
@@ -2076,6 +2079,20 @@ mod tests {
         assert_eq!(scans.saved().len(), 1);
         assert_eq!(scans.saved()[0].name, "Breakout v2");
 
+        check_scan_copies(&mut scans);
+        check_confirmed_delete(&mut scans);
+        for index in scans.saved().len()..MAXIMUM_SAVED_SCANS {
+            scans.new_scan();
+            scans.draft.name = format!("Scan {index}");
+            assert!(scans.save());
+        }
+        scans.new_scan();
+        scans.draft.name = "One too many".to_string();
+        assert!(!scans.save());
+        assert_eq!(scans.status(), Some(&ScanStatus::LibraryFull));
+    }
+
+    fn check_scan_copies(scans: &mut MarketScan) {
         assert!(scans.duplicate());
         assert_eq!(scans.saved().len(), 2);
         assert_eq!(scans.selected(), Some(1));
@@ -2090,7 +2107,8 @@ mod tests {
             3,
             "a second copy takes the next free name"
         );
-
+    }
+    fn check_confirmed_delete(scans: &mut MarketScan) {
         assert!(
             !scans.request_delete(),
             "the first delete only asks to confirm"
@@ -2100,16 +2118,6 @@ mod tests {
         assert_eq!(scans.saved().len(), 2);
         assert_eq!(scans.selected(), None);
         assert!(!scans.request_delete(), "nothing is selected");
-
-        for index in scans.saved().len()..MAXIMUM_SAVED_SCANS {
-            scans.new_scan();
-            scans.draft.name = format!("Scan {index}");
-            assert!(scans.save());
-        }
-        scans.new_scan();
-        scans.draft.name = "One too many".to_string();
-        assert!(!scans.save());
-        assert_eq!(scans.status(), Some(&ScanStatus::LibraryFull));
     }
 
     fn scan_match(
@@ -2322,6 +2330,9 @@ mod tests {
             "a completed pass is fenced"
         );
 
+        check_rejected_rescan(scans, start);
+    }
+    fn check_rejected_rescan(mut scans: MarketScan, start: Instant) {
         pass(&mut scans, 5, start);
         assert!(scans.apply_update(publication(5, false, 7), start));
         assert_eq!(

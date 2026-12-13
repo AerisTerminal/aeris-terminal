@@ -22,6 +22,32 @@ pub(crate) struct TradeCycle {
 }
 
 impl TradeCycle {
+    fn for_fill(
+        fill: &Fill,
+        zero: FixedPoint,
+        zero_quantity: FixedPoint,
+        previous_quantity: i64,
+    ) -> Self {
+        Self {
+            account_id: fill.account_id.clone(),
+            instrument_id: fill.instrument_id.clone(),
+            cycle_id: 0,
+            peak_quantity: zero_quantity,
+            realized_pnl: zero,
+            risk_realized_pnl: zero,
+            pnl_known: previous_quantity == 0,
+            opened_unix_nanos: None,
+        }
+    }
+    fn add_realized(
+        &mut self,
+        realized: FixedPoint,
+    ) -> Result<(), aeris_trading::TradingValidationError> {
+        for total in [&mut self.realized_pnl, &mut self.risk_realized_pnl] {
+            *total = total.checked_add(realized.exact_rescale(total.scale())?)?;
+        }
+        Ok(())
+    }
     /// Starts the next round trip with no realized P&L or peak. The open time changes only
     /// when a fill opens a position, so a closed cycle keeps its last one.
     fn restart(
@@ -65,30 +91,30 @@ pub(crate) struct CostBasis {
 
 impl CostBasis {
     /// The basis opened by one fill.
-    pub(crate) fn from_fill(fill: &Fill) -> Result<Self, String> {
+    pub(crate) fn from_fill(fill: &Fill) -> Result<Self, &'static str> {
         Ok(Self {
             units: fill_weight(fill)?,
             scale: fill
                 .price
                 .scale()
                 .checked_add(fill.quantity.scale())
-                .ok_or_else(|| "position cost basis scale overflowed".to_string())?,
+                .ok_or("position cost basis scale overflowed")?,
         })
     }
 
     /// Rescales to another combined scale without rounding; mixed-generation fills with
     /// inexactly convertible scales reject rather than corrupt the basis.
-    pub(crate) fn rescaled(self, target_scale: u8) -> Result<Self, String> {
+    pub(crate) fn rescaled(self, target_scale: u8) -> Result<Self, &'static str> {
         let units = match target_scale.cmp(&self.scale) {
             std::cmp::Ordering::Equal => self.units,
             std::cmp::Ordering::Greater => self
                 .units
                 .checked_mul(power_of_ten(target_scale - self.scale)?)
-                .ok_or_else(|| "position cost basis overflowed".to_string())?,
+                .ok_or("position cost basis overflowed")?,
             std::cmp::Ordering::Less => {
                 let divisor = power_of_ten(self.scale - target_scale)?;
                 if self.units % divisor != 0 {
-                    return Err("position cost basis rescale is inexact".to_string());
+                    return Err("position cost basis rescale is inexact");
                 }
                 self.units / divisor
             }
@@ -100,13 +126,13 @@ impl CostBasis {
     }
 
     /// Adds one same-direction fill's weight.
-    pub(crate) fn added(self, fill: &Fill) -> Result<Self, String> {
+    pub(crate) fn added(self, fill: &Fill) -> Result<Self, &'static str> {
         let fill = Self::from_fill(fill)?.rescaled(self.scale)?;
         Ok(Self {
             units: self
                 .units
                 .checked_add(fill.units)
-                .ok_or_else(|| "position cost basis overflowed".to_string())?,
+                .ok_or("position cost basis overflowed")?,
             scale: self.scale,
         })
     }
@@ -136,15 +162,15 @@ impl CostBasis {
 }
 
 /// The price-times-quantity weight of one fill at its own combined scale.
-fn fill_weight(fill: &Fill) -> Result<i128, String> {
+fn fill_weight(fill: &Fill) -> Result<i128, &'static str> {
     i128::from(fill.price.units())
         .checked_mul(i128::from(fill.quantity.units()))
-        .ok_or_else(|| "position cost basis overflowed".to_string())
+        .ok_or("position cost basis overflowed")
 }
 
-fn power_of_ten(exponent: u8) -> Result<i128, String> {
+fn power_of_ten(exponent: u8) -> Result<i128, &'static str> {
     if exponent > 18 {
-        return Err("position cost basis scale overflowed".to_string());
+        return Err("position cost basis scale overflowed");
     }
     Ok(10_i128.pow(u32::from(exponent)))
 }
@@ -160,17 +186,13 @@ impl TradingCore {
         instrument: &crate::TradingInstrument,
         liquidity: Liquidity,
     ) -> Result<(Position, Option<CostBasis>, FillPolicyUpdate), String> {
-        let previous_basis = self
-            .state
-            .cost_basis
-            .get(&(fill.account_id.clone(), fill.instrument_id.clone()))
-            .copied();
+        let key = (fill.account_id.clone(), fill.instrument_id.clone());
+        let previous_basis = self.state.cost_basis.get(&key).copied();
         let (position, next_basis) =
             crate::next_position(previous, previous_basis, fill, account, instrument)?;
         let zero = FixedPoint::try_new(0, account.currency_scale).map_err(|e| e.to_string())?;
         let zero_quantity =
             FixedPoint::try_new(0, fill.quantity.scale()).map_err(|e| e.to_string())?;
-        let key = (fill.account_id.clone(), fill.instrument_id.clone());
         let previous_quantity = previous.map_or(0, |p| p.net_quantity.units());
         let next_quantity = position.net_quantity.units();
         let realized = subtract_fixed(
@@ -185,35 +207,13 @@ impl TradingCore {
             .trade_cycles
             .get(&key)
             .cloned()
-            .unwrap_or(TradeCycle {
-                account_id: fill.account_id.clone(),
-                instrument_id: fill.instrument_id.clone(),
-                cycle_id: 0,
-                peak_quantity: zero_quantity,
-                realized_pnl: zero,
-                risk_realized_pnl: zero,
-                pnl_known: previous_quantity == 0,
-                opened_unix_nanos: None,
-            });
+            .unwrap_or_else(|| TradeCycle::for_fill(fill, zero, zero_quantity, previous_quantity));
         if previous_quantity == 0 {
             cycle.restart(zero, zero_quantity, true, Some(fill.execution_unix_nanos));
         }
-        cycle.realized_pnl = cycle
-            .realized_pnl
-            .checked_add(
-                realized
-                    .exact_rescale(cycle.realized_pnl.scale())
-                    .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-        cycle.risk_realized_pnl = cycle
-            .risk_realized_pnl
-            .checked_add(
-                realized
-                    .exact_rescale(cycle.risk_realized_pnl.scale())
-                    .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
+        cycle
+            .add_realized(realized)
+            .map_err(|error| error.to_string())?;
         update_peak(&mut cycle, fill, previous_quantity, next_quantity)?;
         let fill_cycle_id = cycle.cycle_id;
         let completed_pnl = (completed && cycle.pnl_known).then_some(cycle.realized_pnl);

@@ -156,9 +156,13 @@ impl WorkspaceLayoutPersistence {
             Arc::new((Mutex::new(None), std::sync::Condvar::new()));
         let latest_requested_generation = Arc::new(AtomicU64::new(layout_generation));
         let worker_latest = Arc::clone(&latest);
-        let worker_result = Arc::clone(&result);
-        let worker_durability = Arc::clone(&durability);
-        let worker_persistence = persistence.clone();
+        let completion = WorkspaceSavePublisher {
+            result: Arc::clone(&result),
+            durability: Arc::clone(&durability),
+            wake: completion_wake,
+        };
+        let path = persistence.workspace_path();
+        let data_root = path.parent().map_or_default(std::path::Path::to_path_buf);
         std::thread::Builder::new()
             .name("aeris-workspace-layout-client".to_string())
             .spawn(move || {
@@ -166,17 +170,11 @@ impl WorkspaceLayoutPersistence {
                     workspace,
                     &worker_latest,
                     &wake_rx,
-                    &worker_result,
-                    &worker_durability,
-                    &worker_persistence,
-                    completion_wake.as_ref(),
+                    &path,
+                    &completion,
                 );
             })
             .map_err(|_| "workspace layout client could not start".to_string())?;
-        let data_root = persistence
-            .workspace_path()
-            .parent()
-            .map_or_default(std::path::Path::to_path_buf);
         Ok(Self {
             data_root,
             latest,
@@ -367,16 +365,36 @@ fn apply_workspace_save(document: &mut WorkspaceState, request: WorkspaceLayoutR
     document.market_recording = request.market_recording;
 }
 
+struct WorkspaceSavePublisher {
+    result: Arc<Mutex<Option<WorkspaceLayoutCompletion>>>,
+    durability: Arc<DurabilitySlot>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl WorkspaceSavePublisher {
+    fn publish(&self, completed: WorkspaceLayoutCompletion) {
+        publish_durability(
+            &self.durability,
+            Some(WorkspaceLayoutDurability {
+                request_generation: completed.request_generation,
+                result: completed.result.as_ref().map(|_| ()).map_err(Clone::clone),
+            }),
+        );
+        *self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(completed);
+        (self.wake)();
+    }
+}
+
 fn run_workspace_layout_persistence(
     mut document: WorkspaceState,
     latest: &Mutex<Option<WorkspaceLayoutRequest>>,
     wake: &Receiver<()>,
-    result: &Mutex<Option<WorkspaceLayoutCompletion>>,
-    durability: &DurabilitySlot,
-    persistence: &aeris_desktop::chart_chrome::DesktopPersistence,
-    completion_wake: &(dyn Fn() + Send + Sync),
+    path: &std::path::Path,
+    completion: &WorkspaceSavePublisher,
 ) {
-    let path = persistence.workspace_path();
     while wake.recv().is_ok() {
         while wake.recv_timeout(Duration::from_millis(100)).is_ok() {}
         let Some(request) = latest
@@ -388,21 +406,10 @@ fn run_workspace_layout_persistence(
         };
         let request_generation = request.layout_generation;
         apply_workspace_save(&mut document, request);
-        let completed = local_state::save_workspace(&document, &path).map(|()| document.clone());
-        publish_durability(
-            durability,
-            Some(WorkspaceLayoutDurability {
-                request_generation,
-                result: completed.as_ref().map(|_| ()).map_err(Clone::clone),
-            }),
-        );
-        *result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WorkspaceLayoutCompletion {
+        completion.publish(WorkspaceLayoutCompletion {
             request_generation,
-            result: completed,
+            result: local_state::save_workspace(&document, path).map(|()| document.clone()),
         });
-        completion_wake();
     }
 }
 
@@ -687,22 +694,8 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn chrome_and_saved_scans_save_through_the_one_workspace_writer() {
-        let root = temporary_workspace_root("chrome-writer");
-        let owner = aeris_desktop::chart_chrome::DesktopPersistence::new(root.clone());
-        let writer = WorkspaceLayoutPersistence::new(
-            local_state::default_workspace(),
-            &owner,
-            Arc::new(|| {}),
-        )
-        .expect("workspace writer starts");
-        let chrome = aeris_desktop::chart_chrome::ChartChromePreferences {
-            chart_type: aeris_chart_integration::ChartType::Line,
-            ..aeris_desktop::chart_chrome::ChartChromePreferences::default()
-        }
-        .to_workspace_chrome();
-        let scan = aeris_contracts::WorkspaceScreenerScanState {
+    fn oversold_scan() -> aeris_contracts::WorkspaceScreenerScanState {
+        aeris_contracts::WorkspaceScreenerScanState {
             name: "Oversold".to_string(),
             interval: "4h".to_string(),
             match_mode: aeris_contracts::WorkspaceScanMatchMode::All as i32,
@@ -727,9 +720,11 @@ mod tests {
                 }),
                 upper: None,
             }],
-        };
+        }
+    }
 
-        let indicator_template = aeris_contracts::WorkspaceIndicatorTemplateState {
+    fn volume_template() -> aeris_contracts::WorkspaceIndicatorTemplateState {
+        aeris_contracts::WorkspaceIndicatorTemplateState {
             name: "Scalping".to_string(),
             indicators: vec![WorkspaceChartIndicatorState {
                 kind: "volume".to_string(),
@@ -739,7 +734,27 @@ mod tests {
             }],
             favorite: true,
             ..aeris_contracts::WorkspaceIndicatorTemplateState::default()
-        };
+        }
+    }
+
+    #[test]
+    fn chrome_and_saved_scans_save_through_the_one_workspace_writer() {
+        let root = temporary_workspace_root("chrome-writer");
+        let owner = aeris_desktop::chart_chrome::DesktopPersistence::new(root.clone());
+        let writer = WorkspaceLayoutPersistence::new(
+            local_state::default_workspace(),
+            &owner,
+            Arc::new(|| {}),
+        )
+        .expect("workspace writer starts");
+        let chrome = aeris_desktop::chart_chrome::ChartChromePreferences {
+            chart_type: aeris_chart_integration::ChartType::Line,
+            ..aeris_desktop::chart_chrome::ChartChromePreferences::default()
+        }
+        .to_workspace_chrome();
+        let scan = oversold_scan();
+
+        let indicator_template = volume_template();
         let market_recording = aeris_contracts::WorkspaceMarketRecordingState {
             instruments: vec![aeris_contracts::WorkspaceRecordedInstrumentState {
                 provider: "provider-a".to_string(),
@@ -774,6 +789,7 @@ mod tests {
         assert!(writer.shutdown_generation_is_current(generation));
 
         let saved = local_state::load_workspace(&owner.workspace_path());
+        assert_eq!(local_state::load_workspace(&owner.workspace_path()), saved);
         assert_eq!(
             saved.chart_chrome,
             Some(chrome),

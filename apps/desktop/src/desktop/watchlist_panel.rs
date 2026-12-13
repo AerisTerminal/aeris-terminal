@@ -40,13 +40,6 @@ pub(super) fn watchlist_side_panel(
     watchlist: WatchlistPanelState,
     theme: &AerisTheme,
 ) -> Div {
-    let WatchlistPanelState {
-        rows,
-        drag,
-        scroll,
-        focus,
-        flags,
-    } = watchlist;
     div()
         .relative()
         .flex()
@@ -58,20 +51,12 @@ pub(super) fn watchlist_side_panel(
             SidePanel::Watchlist,
             app.clone(),
             [
-                watchlist_flag_filter_control(terminal, &flags, theme).into_any_element(),
+                watchlist_flag_filter_control(terminal, &watchlist.flags, theme).into_any_element(),
                 watchlist_add_symbol_control(app, theme).into_any_element(),
             ],
             theme,
         ))
-        .child(watchlist_table(
-            terminal,
-            rows,
-            drag.as_ref(),
-            &flags,
-            &scroll,
-            &focus,
-            theme,
-        ))
+        .child(watchlist_table(terminal, watchlist, theme))
 }
 
 #[derive(Clone)]
@@ -86,30 +71,38 @@ impl Render for WatchlistRowDrag {
     }
 }
 
+fn empty_watchlist(filtered: bool, theme: &AerisTheme) -> Div {
+    let colors = theme.colors;
+    div()
+        .px_3()
+        .py_4()
+        .text_xs()
+        .text_color(gpui_color(colors.text_tertiary))
+        .child(if filtered {
+            tr!(panels::WATCHLIST_NO_SYMBOLS_WITH_FLAG)
+        } else {
+            tr!(panels::WATCHLIST_ADD_HINT)
+        })
+}
 fn watchlist_table(
     terminal: &Entity<TerminalApp>,
-    rows: Vec<WatchlistRow>,
-    watchlist_drag: Option<&WatchlistDragState>,
-    flags: &WatchlistFlagsView,
-    watchlist_scroll: &ScrollHandle,
-    focus: &FocusHandle,
+    watchlist: WatchlistPanelState,
     theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
     let colors = theme.colors;
+    let WatchlistPanelState {
+        rows,
+        drag,
+        scroll,
+        focus,
+        flags,
+    } = watchlist;
+    let watchlist_drag = drag.as_ref();
+    let watchlist_scroll = &scroll;
+    let focus = &focus;
     let mut body = div().flex_1().min_h_0().map(numeric_text);
     if rows.is_empty() {
-        body = body.child(
-            div()
-                .px_3()
-                .py_4()
-                .text_xs()
-                .text_color(gpui_color(colors.text_tertiary))
-                .child(if flags.filter.is_some() {
-                    tr!(panels::WATCHLIST_NO_SYMBOLS_WITH_FLAG)
-                } else {
-                    tr!(panels::WATCHLIST_ADD_HINT)
-                }),
-        );
+        body = body.child(empty_watchlist(flags.filter.is_some(), theme));
     } else {
         for (index, row) in rows.into_iter().enumerate() {
             let picker = flags.picker.as_ref().filter(|picker| {
@@ -147,8 +140,7 @@ fn watchlist_table(
                     let drag = event.drag(cx).clone();
                     move_terminal.update(cx, |terminal, terminal_cx| {
                         terminal.move_watchlist_drag(
-                            &drag.provider,
-                            &drag.instrument_id,
+                            (&drag.provider, &drag.instrument_id),
                             f32::from(event.event.position.y),
                             f32::from(event.bounds.top()),
                             f32::from(move_scroll.offset().y),
@@ -458,12 +450,7 @@ fn interactive_watchlist_row(
 /// The flag at a row's leading edge. An unflagged row shows nothing until the slot is
 /// hovered, then previews the flag in the default color. A left press sets or clears the flag and a right press opens its
 /// color picker; neither reaches the row, so they never select, drag or remove it.
-fn watchlist_flag_slot(
-    terminal: &Entity<TerminalApp>,
-    row: &WatchlistRow,
-    picker: Option<&WatchlistFlagPicker>,
-    theme: &AerisTheme,
-) -> Stateful<Div> {
+fn flag_glyphs(row: &WatchlistRow, theme: &AerisTheme) -> Vec<Div> {
     let colors = theme.colors;
     let glyph = |icon: HugeIcon, color: Hsla| {
         div().absolute().inset_0().flex().items_center().child(
@@ -472,7 +459,7 @@ fn watchlist_flag_slot(
                 .color(color),
         )
     };
-    let glyphs = match &row.flag {
+    match &row.flag {
         Some(flag) => vec![glyph(
             HugeIcon::FlagEdge,
             chart_css_color(flag, colors.accent),
@@ -482,7 +469,15 @@ fn watchlist_flag_slot(
                 .opacity(0.0)
                 .group_hover(WATCHLIST_FLAG_GROUP, |style| style.opacity(1.0)),
         ],
-    };
+    }
+}
+fn watchlist_flag_slot(
+    terminal: &Entity<TerminalApp>,
+    row: &WatchlistRow,
+    picker: Option<&WatchlistFlagPicker>,
+    theme: &AerisTheme,
+) -> Stateful<Div> {
+    let glyphs = flag_glyphs(row, theme);
     let provider = row.instrument.provider.clone();
     let instrument_id = row.instrument.instrument_id.clone();
     let press_terminal = terminal.clone();
@@ -537,27 +532,34 @@ fn watchlist_flag_slot(
     let Some(picker) = picker else {
         return slot;
     };
+    slot.child(gpui::deferred(flag_picker(terminal, row, picker, theme)))
+}
+fn flag_picker(
+    terminal: &Entity<TerminalApp>,
+    row: &WatchlistRow,
+    picker: &WatchlistFlagPicker,
+    theme: &AerisTheme,
+) -> impl IntoElement + use<> {
+    let colors = theme.colors;
     let apply = terminal.clone();
     let dismiss = terminal.clone();
-    slot.child(gpui::deferred(
-        ColorPicker::new(
-            "watchlist_flag_color_picker",
-            row.flag
-                .clone()
-                .unwrap_or_else(|| colors.swatch_default.css_hex()),
-            &picker.input,
-            theme,
-        )
-        .error(picker.error.as_deref())
-        .on_select(move |value, _, cx| {
-            apply.update(cx, |terminal, terminal_cx| {
-                terminal.apply_watchlist_flag_color(&value, terminal_cx);
-            });
-        })
-        .on_dismiss(move |_, cx| {
-            dismiss.update(cx, TerminalApp::close_watchlist_flag_picker);
-        }),
-    ))
+    ColorPicker::new(
+        "watchlist_flag_color_picker",
+        row.flag
+            .clone()
+            .unwrap_or_else(|| colors.swatch_default.css_hex()),
+        &picker.input,
+        theme,
+    )
+    .error(picker.error.as_deref())
+    .on_select(move |value, _, cx| {
+        apply.update(cx, |terminal, terminal_cx| {
+            terminal.apply_watchlist_flag_color(&value, terminal_cx);
+        });
+    })
+    .on_dismiss(move |_, cx| {
+        dismiss.update(cx, TerminalApp::close_watchlist_flag_picker);
+    })
 }
 
 /// The header's flag filter: every row, or only the rows carrying one flag color.

@@ -143,19 +143,23 @@ fn time_replay_message(
         CodeShape::Data => Ok(DecodedHistoryMessage::TimeBar {
             source: HistorySource::Replay,
             bar: time_bar(
-                message.symbol,
-                message.exchange,
-                message.r#type,
+                BarFields {
+                    symbol: message.symbol,
+                    exchange: message.exchange,
+                    bar_type: message.r#type,
+                    prices: [
+                        message.open_price,
+                        message.high_price,
+                        message.low_price,
+                        message.close_price,
+                    ],
+                    trades: message.num_trades,
+                    volume: message.volume,
+                    bid_volume: message.bid_volume,
+                    ask_volume: message.ask_volume,
+                },
                 message.period,
                 message.marker,
-                message.open_price,
-                message.high_price,
-                message.low_price,
-                message.close_price,
-                message.num_trades,
-                message.volume,
-                message.bid_volume,
-                message.ask_volume,
             )?,
         }),
     }
@@ -295,19 +299,23 @@ fn decode_live_time(frame: &[u8]) -> Result<DecodedHistoryMessage, ProtocolError
     Ok(DecodedHistoryMessage::TimeBar {
         source: HistorySource::Live,
         bar: time_bar(
-            message.symbol,
-            message.exchange,
-            message.r#type,
+            BarFields {
+                symbol: message.symbol,
+                exchange: message.exchange,
+                bar_type: message.r#type,
+                prices: [
+                    message.open_price,
+                    message.high_price,
+                    message.low_price,
+                    message.close_price,
+                ],
+                trades: message.num_trades,
+                volume: message.volume,
+                bid_volume: message.bid_volume,
+                ask_volume: message.ask_volume,
+            },
             message.period,
             message.marker,
-            message.open_price,
-            message.high_price,
-            message.low_price,
-            message.close_price,
-            message.num_trades,
-            message.volume,
-            message.bid_volume,
-            message.ask_volume,
         )?,
     })
 }
@@ -342,22 +350,26 @@ fn tick_replay_message(
         CodeShape::Data => Ok(DecodedHistoryMessage::TickBar {
             source: HistorySource::Replay,
             bar: tick_bar(
-                message.symbol,
-                message.exchange,
-                message.r#type,
+                BarFields {
+                    symbol: message.symbol,
+                    exchange: message.exchange,
+                    bar_type: message.r#type,
+                    prices: [
+                        message.open_price,
+                        message.high_price,
+                        message.low_price,
+                        message.close_price,
+                    ],
+                    trades: message.num_trades,
+                    volume: message.volume,
+                    bid_volume: message.bid_volume,
+                    ask_volume: message.ask_volume,
+                },
                 message.sub_type,
                 message.type_specifier,
                 message.data_bar_seq_num,
                 message.data_bar_ssboe,
                 message.data_bar_usecs,
-                message.open_price,
-                message.high_price,
-                message.low_price,
-                message.close_price,
-                message.num_trades,
-                message.volume,
-                message.bid_volume,
-                message.ask_volume,
             )?,
         }),
     }
@@ -372,43 +384,58 @@ fn decode_live_tick(frame: &[u8]) -> Result<DecodedHistoryMessage, ProtocolError
     Ok(DecodedHistoryMessage::TickBar {
         source: HistorySource::Live,
         bar: tick_bar(
-            message.symbol,
-            message.exchange,
-            message.r#type,
+            BarFields {
+                symbol: message.symbol,
+                exchange: message.exchange,
+                bar_type: message.r#type,
+                prices: [
+                    message.open_price,
+                    message.high_price,
+                    message.low_price,
+                    message.close_price,
+                ],
+                trades: message.num_trades,
+                volume: message.volume,
+                bid_volume: message.bid_volume,
+                ask_volume: message.ask_volume,
+            },
             message.sub_type,
             message.type_specifier,
             message.data_bar_seq_num,
             message.data_bar_ssboe,
             message.data_bar_usecs,
-            message.open_price,
-            message.high_price,
-            message.low_price,
-            message.close_price,
-            message.num_trades,
-            message.volume,
-            message.bid_volume,
-            message.ask_volume,
         )?,
     })
 }
 
 #[cfg(rithmic_kit)]
-#[allow(clippy::too_many_arguments)]
-fn time_bar(
+struct BarFields {
     symbol: Option<String>,
     exchange: Option<String>,
     bar_type: Option<i32>,
-    period: Option<String>,
-    marker: Option<i32>,
-    open: Option<f64>,
-    high: Option<f64>,
-    low: Option<f64>,
-    close: Option<f64>,
+    prices: [Option<f64>; 4],
     trades: Option<u64>,
     volume: Option<u64>,
     bid_volume: Option<u64>,
     ask_volume: Option<u64>,
+}
+
+#[cfg(rithmic_kit)]
+fn time_bar(
+    fields: BarFields,
+    period: Option<String>,
+    marker: Option<i32>,
 ) -> Result<DecodedTimeBar, ProtocolError> {
+    let BarFields {
+        symbol,
+        exchange,
+        bar_type,
+        prices,
+        trades,
+        volume,
+        bid_volume,
+        ask_volume,
+    } = fields;
     let bar_type = match bar_type {
         Some(1) => DecodedTimeBarType::Second,
         Some(2) => DecodedTimeBarType::Minute,
@@ -425,7 +452,7 @@ fn time_bar(
         bar_type,
         period: required_string("time_bar.period", period)?,
         marker_seconds,
-        ohlc: ohlc(open, high, low, close)?,
+        ohlc: ohlc(prices)?,
         trades,
         volume,
         bid_volume,
@@ -434,25 +461,24 @@ fn time_bar(
 }
 
 #[cfg(rithmic_kit)]
-#[allow(clippy::too_many_arguments)]
 fn tick_bar(
-    symbol: Option<String>,
-    exchange: Option<String>,
-    bar_type: Option<i32>,
+    fields: BarFields,
     sub_type: Option<i32>,
     type_specifier: Option<String>,
     sequences: Vec<String>,
     seconds: Vec<i32>,
     microseconds: Vec<i32>,
-    open: Option<f64>,
-    high: Option<f64>,
-    low: Option<f64>,
-    close: Option<f64>,
-    trades: Option<u64>,
-    volume: Option<u64>,
-    bid_volume: Option<u64>,
-    ask_volume: Option<u64>,
 ) -> Result<DecodedTickBar, ProtocolError> {
+    let BarFields {
+        symbol,
+        exchange,
+        bar_type,
+        prices,
+        trades,
+        volume,
+        bid_volume,
+        ask_volume,
+    } = fields;
     if bar_type != Some(1) || sub_type != Some(1) {
         return Err(ProtocolError::UnknownEnum("tick_bar.type"));
     }
@@ -483,7 +509,7 @@ fn tick_bar(
         identity: identity(symbol, exchange)?,
         trades_per_bar: required_string("tick_bar.type_specifier", type_specifier)?,
         keys,
-        ohlc: ohlc(open, high, low, close)?,
+        ohlc: ohlc(prices)?,
         trades,
         volume,
         bid_volume,
@@ -492,18 +518,10 @@ fn tick_bar(
 }
 
 #[cfg(rithmic_kit)]
-fn ohlc(
-    open: Option<f64>,
-    high: Option<f64>,
-    low: Option<f64>,
-    close: Option<f64>,
-) -> Result<Ohlc, ProtocolError> {
-    let [open, high, low, close] = [open, high, low, close]
-        .map(|value| value.ok_or(ProtocolError::MissingField("bar.ohlc")))
-        .into_iter()
-        .collect::<Result<Vec<_>, _>>()?
-        .try_into()
-        .map_err(|_| ProtocolError::Decode)?;
+fn ohlc(prices: [Option<f64>; 4]) -> Result<Ohlc, ProtocolError> {
+    let [Some(open), Some(high), Some(low), Some(close)] = prices else {
+        return Err(ProtocolError::MissingField("bar.ohlc"));
+    };
     if [open, high, low, close]
         .into_iter()
         .any(|value| !value.is_finite())
@@ -642,8 +660,7 @@ mod tests {
     use prost::Message;
 
     #[test]
-    fn decodes_live_bars_and_explicit_replay_completion() {
-        let codec = RithmicProtocolCodec;
+    fn decodes_live_bars() {
         let time = rti::TimeBar {
             template_id: 250,
             symbol: Some("ESM7".to_string()),
@@ -665,7 +682,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_history(&time).expect("time bar decodes"),
+            RithmicProtocolCodec::decode_history(&time).expect("time bar decodes"),
             DecodedHistoryMessage::TimeBar {
                 source: HistorySource::Live,
                 bar: DecodedTimeBar {
@@ -698,14 +715,17 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_history(&tick).expect("tick bar decodes"),
+            RithmicProtocolCodec::decode_history(&tick).expect("tick bar decodes"),
             DecodedHistoryMessage::TickBar {
                 source: HistorySource::Live,
                 bar: DecodedTickBar { keys, .. },
             }
                 if keys[0].sequence == "opaque-1"
         ));
+    }
 
+    #[test]
+    fn decodes_explicit_replay_completion() {
         let terminal = rti::ResponseTimeBarReplay {
             template_id: 203,
             rp_code: vec!["0".to_string()],
@@ -713,7 +733,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_history(&terminal).expect("terminal decodes"),
+            RithmicProtocolCodec::decode_history(&terminal).expect("terminal decodes"),
             DecodedHistoryMessage::ReplayComplete {
                 kind: ReplayKind::Time,
                 accepted: true,
@@ -723,7 +743,6 @@ mod tests {
 
     #[test]
     fn invalid_ohlc_and_tick_key_shape_fail_closed() {
-        let codec = RithmicProtocolCodec;
         let invalid = rti::TimeBar {
             template_id: 250,
             symbol: Some("ESM7".to_string()),
@@ -739,7 +758,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_history(&invalid),
+            RithmicProtocolCodec::decode_history(&invalid),
             Err(ProtocolError::InvalidNumber("bar.ohlc"))
         ));
 
@@ -761,7 +780,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_history(&mismatched),
+            RithmicProtocolCodec::decode_history(&mismatched),
             Err(ProtocolError::ParallelFieldLength("tick_bar.keys"))
         ));
 
@@ -772,7 +791,7 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(
-            codec.decode_history(&malformed_rejection),
+            RithmicProtocolCodec::decode_history(&malformed_rejection),
             Err(ProtocolError::ResponseCodeShape)
         ));
 
@@ -783,7 +802,7 @@ mod tests {
         }
         .encode_to_vec();
         assert_eq!(
-            codec.decode_history(&rejection).expect("rejection decodes"),
+            RithmicProtocolCodec::decode_history(&rejection).expect("rejection decodes"),
             DecodedHistoryMessage::ReplayComplete {
                 kind: ReplayKind::Time,
                 accepted: false,
@@ -809,7 +828,6 @@ mod tests {
 
     #[test]
     fn a_replay_over_an_empty_window_completes_while_other_code_seven_refuses() {
-        let codec = RithmicProtocolCodec;
         let terminal = |detail: &str| {
             rti::ResponseTickBarReplay {
                 template_id: 207,
@@ -819,8 +837,7 @@ mod tests {
             .encode_to_vec()
         };
         assert_eq!(
-            codec
-                .decode_history(&terminal("no data"))
+            RithmicProtocolCodec::decode_history(&terminal("no data"))
                 .expect("empty replay decodes"),
             DecodedHistoryMessage::ReplayComplete {
                 kind: ReplayKind::Tick,
@@ -828,8 +845,7 @@ mod tests {
             }
         );
         assert_eq!(
-            codec
-                .decode_history(&terminal("permission denied"))
+            RithmicProtocolCodec::decode_history(&terminal("permission denied"))
                 .expect("refusal decodes"),
             DecodedHistoryMessage::ReplayComplete {
                 kind: ReplayKind::Tick,

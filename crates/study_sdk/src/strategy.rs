@@ -306,7 +306,100 @@ struct StrategyEvalState {
     trades: Vec<StrategyTrade>,
 }
 
+#[derive(Clone, Copy)]
+struct EntryRequest<'a> {
+    id: &'a str,
+    direction: StrategyDirection,
+    raw_qty: f64,
+    oca_group: Option<&'a str>,
+}
+
+impl PendingEntryOrder {
+    fn request(&self) -> EntryRequest<'_> {
+        EntryRequest {
+            id: &self.id,
+            direction: self.direction,
+            raw_qty: self.raw_qty,
+            oca_group: self.oca_group.as_deref(),
+        }
+    }
+}
+
+impl OpenLot {
+    fn effective_stop(&self) -> Option<f64> {
+        match (self.loss_price, self.trail_offset, self.trail_extreme) {
+            (fixed, Some(offset), Some(ext)) if offset.is_finite() && offset > 0.0 => {
+                let prev_trail = match self.direction {
+                    StrategyDirection::Long => ext - offset,
+                    StrategyDirection::Short => ext + offset,
+                };
+                Some(match fixed {
+                    Some(f) => match self.direction {
+                        StrategyDirection::Long => f.max(prev_trail),
+                        StrategyDirection::Short => f.min(prev_trail),
+                    },
+                    None => prev_trail,
+                })
+            }
+            (fixed, _, _) => fixed,
+        }
+    }
+
+    fn advance_stop(&mut self, bar: BarTick) -> Option<f64> {
+        if !self
+            .trail_offset
+            .is_some_and(|offset| offset.is_finite() && offset > 0.0)
+        {
+            return self.loss_price;
+        }
+        let activated = match self.trail_activation_price {
+            None => true,
+            Some(act) => match self.direction {
+                StrategyDirection::Long => bar.high >= act,
+                StrategyDirection::Short => bar.low <= act,
+            },
+        };
+        if !activated {
+            return self.loss_price;
+        }
+        self.trail_activation_price = None;
+        let new_extreme = match (self.direction, self.trail_extreme) {
+            (StrategyDirection::Long, Some(prev)) => prev.max(bar.high),
+            (StrategyDirection::Long, None) => bar.high,
+            (StrategyDirection::Short, Some(prev)) => prev.min(bar.low),
+            (StrategyDirection::Short, None) => bar.low,
+        };
+        self.trail_extreme = Some(new_extreme);
+        self.effective_stop()
+    }
+}
+
 impl StrategyEvalState {
+    fn reverse_lots(
+        &mut self,
+        entry: EntryRequest<'_>,
+        bar: BarTick,
+        fill_raw: f64,
+        config: StrategyConfig,
+    ) {
+        let EntryRequest { id, direction, .. } = entry;
+        let opposite: Vec<OpenLot> = self
+            .open_lots
+            .extract_if(.., |lot| lot.direction != direction)
+            .collect();
+        for old in opposite {
+            let trade = close_lot(
+                old,
+                bar.idx,
+                bar.ts,
+                fill_raw,
+                format!("Reverse:{id}"),
+                config,
+            );
+            self.record_trade(trade);
+        }
+    }
+
     fn new(initial_capital: f64) -> Self {
         Self {
             cash: initial_capital,
@@ -394,17 +487,19 @@ impl StrategyEvalState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn execute_entry_fill(
         &mut self,
-        id: &str,
-        direction: StrategyDirection,
-        raw_qty: f64,
+        entry: EntryRequest<'_>,
         fill_raw: f64,
-        oca_group: Option<&str>,
         bar: BarTick,
         config: StrategyConfig,
     ) -> bool {
+        let EntryRequest {
+            id,
+            direction,
+            raw_qty,
+            oca_group,
+        } = entry;
         if !fill_raw.is_finite() || fill_raw <= 0.0 {
             return false;
         }
@@ -422,21 +517,7 @@ impl StrategyEvalState {
 
         // Reverse opposite-direction lots before opening the new lot.
         if has_opposite {
-            let opposite: Vec<OpenLot> = self
-                .open_lots
-                .extract_if(.., |lot| lot.direction != direction)
-                .collect();
-            for old in opposite {
-                let trade = close_lot(
-                    old,
-                    bar.idx,
-                    bar.ts,
-                    fill_raw,
-                    format!("Reverse:{id}"),
-                    config,
-                );
-                self.record_trade(trade);
-            }
+            self.reverse_lots(entry, bar, fill_raw, config);
         }
 
         let is_buy = direction == StrategyDirection::Long;
@@ -504,11 +585,13 @@ impl StrategyEvalState {
                     oca_group,
                 } => {
                     self.execute_entry_fill(
-                        &id,
-                        direction,
-                        raw_qty,
+                        EntryRequest {
+                            id: &id,
+                            direction,
+                            raw_qty,
+                            oca_group: oca_group.as_deref(),
+                        },
                         open_px,
-                        oca_group.as_deref(),
                         bar,
                         config,
                     );
@@ -546,49 +629,9 @@ impl StrategyEvalState {
                 };
                 limit_hit.then_some(lp)
             }
-            (Some(sp), None) => {
-                // Pure stop entry (respecting gap-through open).
-                match order.direction {
-                    StrategyDirection::Long if bar.high >= sp => {
-                        let px = if bar.open.is_finite() && bar.open > sp {
-                            bar.open
-                        } else {
-                            sp
-                        };
-                        Some(px)
-                    }
-                    StrategyDirection::Short if bar.low <= sp => {
-                        let px = if bar.open.is_finite() && bar.open < sp {
-                            bar.open
-                        } else {
-                            sp
-                        };
-                        Some(px)
-                    }
-                    _ => None,
-                }
-            }
-            (None, Some(lp)) => {
-                // Pure limit entry (respecting favorable gap open).
-                match order.direction {
-                    StrategyDirection::Long if bar.low <= lp => {
-                        let px = if bar.open.is_finite() && bar.open < lp {
-                            bar.open
-                        } else {
-                            lp
-                        };
-                        Some(px)
-                    }
-                    StrategyDirection::Short if bar.high >= lp => {
-                        let px = if bar.open.is_finite() && bar.open > lp {
-                            bar.open
-                        } else {
-                            lp
-                        };
-                        Some(px)
-                    }
-                    _ => None,
-                }
+            (Some(stop), None) => bar.touch_price(stop, order.direction == StrategyDirection::Long),
+            (None, Some(limit)) => {
+                bar.touch_price(limit, order.direction == StrategyDirection::Short)
             }
             (None, None) => None,
         }
@@ -603,15 +646,7 @@ impl StrategyEvalState {
             let fill = Self::try_fill_pending_order(&mut self.pending_orders[idx], bar);
             if let Some(fill_px) = fill {
                 let order = self.pending_orders.remove(idx);
-                let _ = self.execute_entry_fill(
-                    &order.id,
-                    order.direction,
-                    order.raw_qty,
-                    fill_px,
-                    order.oca_group.as_deref(),
-                    bar,
-                    config,
-                );
+                self.execute_entry_fill(order.request(), fill_px, bar, config);
                 // Re-scan from 0 because an OCA cancellation may have removed earlier entries.
                 idx = idx.min(self.pending_orders.len());
             } else {
@@ -629,58 +664,8 @@ impl StrategyEvalState {
         for mut lot in lots {
             // Compute the pre-bar stop level (before this bar's high/low advances any trailing stop)
             // so gap-through open fills only trigger when the open actually gapped past the resting stop.
-            let pre_bar_sl = match (lot.loss_price, lot.trail_offset, lot.trail_extreme) {
-                (fixed, Some(offset), Some(ext)) if offset.is_finite() && offset > 0.0 => {
-                    let prev_trail = match lot.direction {
-                        StrategyDirection::Long => ext - offset,
-                        StrategyDirection::Short => ext + offset,
-                    };
-                    Some(match fixed {
-                        Some(f) => match lot.direction {
-                            StrategyDirection::Long => f.max(prev_trail),
-                            StrategyDirection::Short => f.min(prev_trail),
-                        },
-                        None => prev_trail,
-                    })
-                }
-                (fixed, _, _) => fixed,
-            };
-
-            // Update trailing stop state if configured.
-            let mut effective_sl = lot.loss_price;
-            if let Some(offset) = lot.trail_offset
-                && offset.is_finite()
-                && offset > 0.0
-            {
-                let activated = match lot.trail_activation_price {
-                    None => true,
-                    Some(act) => match lot.direction {
-                        StrategyDirection::Long => bar.high >= act,
-                        StrategyDirection::Short => bar.low <= act,
-                    },
-                };
-                if activated {
-                    lot.trail_activation_price = None;
-                    let new_extreme = match (lot.direction, lot.trail_extreme) {
-                        (StrategyDirection::Long, Some(prev)) => prev.max(bar.high),
-                        (StrategyDirection::Long, None) => bar.high,
-                        (StrategyDirection::Short, Some(prev)) => prev.min(bar.low),
-                        (StrategyDirection::Short, None) => bar.low,
-                    };
-                    lot.trail_extreme = Some(new_extreme);
-                    let trail_sl = match lot.direction {
-                        StrategyDirection::Long => new_extreme - offset,
-                        StrategyDirection::Short => new_extreme + offset,
-                    };
-                    effective_sl = Some(match effective_sl {
-                        Some(fixed_sl) => match lot.direction {
-                            StrategyDirection::Long => fixed_sl.max(trail_sl),
-                            StrategyDirection::Short => fixed_sl.min(trail_sl),
-                        },
-                        None => trail_sl,
-                    });
-                }
-            }
+            let pre_bar_sl = lot.effective_stop();
+            let effective_sl = lot.advance_stop(bar);
 
             let hit_loss = effective_sl.is_some_and(|sl| match lot.direction {
                 StrategyDirection::Long => bar.low <= sl,
@@ -731,26 +716,27 @@ impl StrategyEvalState {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn submit_entry_command(
         &mut self,
-        id: &str,
-        direction: StrategyDirection,
-        raw_qty: f64,
+        entry: EntryRequest<'_>,
         limit_price: Option<f64>,
         stop_price: Option<f64>,
-        oca_group: Option<&str>,
         bar: BarTick,
         config: StrategyConfig,
     ) {
+        let EntryRequest {
+            id,
+            direction,
+            raw_qty,
+            oca_group,
+        } = entry;
         let valid_limit = limit_price.filter(|p| p.is_finite() && *p > 0.0);
         let valid_stop = stop_price.filter(|p| p.is_finite() && *p > 0.0);
 
         if valid_limit.is_none() && valid_stop.is_none() {
             // Market order.
             if config.process_orders_on_close {
-                let _ = self
-                    .execute_entry_fill(id, direction, raw_qty, bar.close, oca_group, bar, config);
+                self.execute_entry_fill(entry, bar.close, bar, config);
             } else {
                 self.pending_next_open
                     .push(DeferredOpenAction::MarketEntry {
@@ -777,19 +763,32 @@ impl StrategyEvalState {
         if config.process_orders_on_close
             && let Some(fill_px) = Self::try_fill_pending_order(&mut order, bar)
         {
-            let _ = self.execute_entry_fill(
-                &order.id,
-                order.direction,
-                order.raw_qty,
-                fill_px,
-                order.oca_group.as_deref(),
-                bar,
-                config,
-            );
+            self.execute_entry_fill(entry, fill_px, bar, config);
             return;
         }
         if self.pending_orders.len() < MAX_PENDING_ORDERS {
             self.pending_orders.push(order);
+        }
+    }
+
+    fn set_exits(
+        &mut self,
+        id: &str,
+        from_entry: &str,
+        profit_price: Option<f64>,
+        loss_price: Option<f64>,
+        trailing: Option<(Option<f64>, Option<f64>)>,
+    ) {
+        for lot in &mut self.open_lots {
+            if from_entry.is_empty() || lot.entry_id == from_entry {
+                lot.profit_price = profit_price;
+                lot.loss_price = loss_price;
+                if let Some((activation, offset)) = trailing {
+                    lot.trail_activation_price = activation;
+                    lot.trail_offset = offset;
+                }
+                lot.exit_id = Some(id.to_owned());
+            }
         }
     }
 
@@ -799,9 +798,6 @@ impl StrategyEvalState {
         bar: BarTick,
         config: StrategyConfig,
     ) {
-        if !bar.close.is_finite() {
-            return;
-        }
         for cmd in cmds {
             match cmd {
                 StrategyCommand::Entry {
@@ -810,49 +806,37 @@ impl StrategyEvalState {
                     qty,
                     limit_price,
                     ..
-                } => self.submit_entry_command(
-                    id,
-                    *direction,
-                    *qty,
-                    *limit_price,
-                    None,
-                    None,
-                    bar,
-                    config,
-                ),
-                StrategyCommand::EntryOrder {
+                }
+                | StrategyCommand::EntryOrder {
                     id,
                     direction,
                     qty,
                     limit_price,
-                    stop_price,
-                    oca_group,
                     ..
-                } => self.submit_entry_command(
-                    id,
-                    *direction,
-                    *qty,
-                    *limit_price,
-                    *stop_price,
-                    oca_group.as_deref(),
-                    bar,
-                    config,
-                ),
+                } => {
+                    let (stop, group) = match cmd {
+                        StrategyCommand::EntryOrder {
+                            stop_price,
+                            oca_group,
+                            ..
+                        } => (*stop_price, oca_group.as_deref()),
+                        _ => (None, None),
+                    };
+                    let entry = EntryRequest {
+                        id,
+                        direction: *direction,
+                        raw_qty: *qty,
+                        oca_group: group,
+                    };
+                    self.submit_entry_command(entry, *limit_price, stop, bar, config);
+                }
                 StrategyCommand::Exit {
                     id,
                     from_entry,
                     profit_price,
                     loss_price,
                     ..
-                } => {
-                    for lot in &mut self.open_lots {
-                        if from_entry.is_empty() || lot.entry_id == *from_entry {
-                            lot.profit_price = *profit_price;
-                            lot.loss_price = *loss_price;
-                            lot.exit_id = Some(id.clone());
-                        }
-                    }
-                }
+                } => self.set_exits(id, from_entry, *profit_price, *loss_price, None),
                 StrategyCommand::ExitTrailing {
                     id,
                     from_entry,
@@ -861,32 +845,15 @@ impl StrategyEvalState {
                     trail_price,
                     trail_offset,
                     ..
-                } => {
-                    for lot in &mut self.open_lots {
-                        if from_entry.is_empty() || lot.entry_id == *from_entry {
-                            lot.profit_price = *profit_price;
-                            lot.loss_price = *loss_price;
-                            lot.trail_activation_price = *trail_price;
-                            lot.trail_offset = *trail_offset;
-                            lot.exit_id = Some(id.clone());
-                        }
-                    }
-                }
-                StrategyCommand::Close { id, .. } => {
-                    if config.process_orders_on_close {
-                        self.close_matching_lots(id, bar.close, bar, config);
-                    } else {
-                        self.pending_next_open
-                            .push(DeferredOpenAction::Close { id: id.clone() });
-                    }
-                }
-                StrategyCommand::CloseAll { .. } => {
-                    if config.process_orders_on_close {
-                        self.close_all_lots(bar.close, bar, config);
-                    } else {
-                        self.pending_next_open.push(DeferredOpenAction::CloseAll);
-                    }
-                }
+                } => self.set_exits(
+                    id,
+                    from_entry,
+                    *profit_price,
+                    *loss_price,
+                    Some((*trail_price, *trail_offset)),
+                ),
+                StrategyCommand::Close { id, .. } => self.submit_close(Some(id), bar, config),
+                StrategyCommand::CloseAll { .. } => self.submit_close(None, bar, config),
                 StrategyCommand::Cancel { id, .. } => {
                     self.pending_orders.retain(|ord| ord.id != *id);
                 }
@@ -894,6 +861,17 @@ impl StrategyEvalState {
                     self.pending_orders.clear();
                 }
             }
+        }
+    }
+
+    fn submit_close(&mut self, id: Option<&str>, bar: BarTick, config: StrategyConfig) {
+        match (config.process_orders_on_close, id) {
+            (true, Some(id)) => self.close_matching_lots(id, bar.close, bar, config),
+            (true, None) => self.close_all_lots(bar.close, bar, config),
+            (false, Some(id)) => self
+                .pending_next_open
+                .push(DeferredOpenAction::Close { id: id.to_owned() }),
+            (false, None) => self.pending_next_open.push(DeferredOpenAction::CloseAll),
         }
     }
 }
@@ -915,13 +893,9 @@ fn estimate_bars_per_year(timestamps_unix_nanos: &[i64]) -> f64 {
     }
     diffs.sort_unstable();
     let median_ns = diffs[diffs.len() / 2];
-    // Bar spacing fits comfortably within f64's 52-bit mantissa (sub-millisecond precision is not
-    // needed to classify a timeframe for annualization).
-    #[allow(clippy::cast_precision_loss)]
-    let median_secs = (median_ns as f64) / 1_000_000_000.0;
-    if !median_secs.is_finite() || median_secs <= 0.0 {
+    let Some(median_secs) = fixed_point_to_f64(median_ns, 9) else {
         return 252.0;
-    }
+    };
     // Daily bars (~18h to 48h): use standard 252 trading days/year.
     if (64_800.0..=172_800.0).contains(&median_secs) {
         return 252.0;
@@ -970,17 +944,89 @@ fn compute_sharpe_and_sortino(equity: &[f64], bars_per_year: f64) -> (f64, f64) 
     (sharpe, sortino)
 }
 
-#[allow(clippy::too_many_arguments)]
+impl BarTick {
+    // Stops and limits use opposite sides of the range. A gap fills at the open.
+    fn touch_price(self, price: f64, above: bool) -> Option<f64> {
+        let touched = if above {
+            self.high >= price
+        } else {
+            self.low <= price
+        };
+        let gap = self.open.is_finite()
+            && if above {
+                self.open > price
+            } else {
+                self.open < price
+            };
+        touched.then_some(if gap { self.open } else { price })
+    }
+
+    fn from_bars(bars: &StudySandboxColumnarBars, i: usize) -> Self {
+        let open = fixed_point_to_f64(bars.open[i], bars.price_scale).unwrap_or(f64::NAN);
+        let high = fixed_point_to_f64(bars.high[i], bars.price_scale).unwrap_or(f64::NAN);
+        let low = fixed_point_to_f64(bars.low[i], bars.price_scale).unwrap_or(f64::NAN);
+        let close = fixed_point_to_f64(bars.close[i], bars.price_scale).unwrap_or(f64::NAN);
+        let ts = bars.timestamps_unix_nanos[i];
+
+        Self {
+            idx: i,
+            ts,
+            open,
+            high,
+            low,
+            close,
+        }
+    }
+}
+
+struct EquityHistory {
+    peak: f64,
+    max_drawdown: f64,
+    max_drawdown_pct: f64,
+    values: Vec<f64>,
+}
+
+impl EquityHistory {
+    fn record(&mut self, equity: f64) {
+        self.values.push(equity);
+        if equity > self.peak {
+            self.peak = equity;
+        }
+        let dd = (self.peak - equity).max(0.0);
+        if dd > self.max_drawdown {
+            self.max_drawdown = dd;
+        }
+        if self.peak > 0.0 {
+            let dd_pct = (dd / self.peak) * 100.0;
+            if dd_pct > self.max_drawdown_pct {
+                self.max_drawdown_pct = dd_pct;
+            }
+        }
+    }
+}
+
+fn average_per_trade(value: f64, count: usize) -> f64 {
+    if count > 0 {
+        value / usize_to_f64(count)
+    } else {
+        0.0
+    }
+}
+
 fn finalize_strategy_report(
     initial_capital: f64,
     buy_and_hold_return_pct: f64,
-    max_drawdown: f64,
-    max_drawdown_pct: f64,
     open_profit: f64,
     bars_per_year: f64,
-    equity_curve: Vec<f64>,
+    history: EquityHistory,
     state: StrategyEvalState,
 ) -> StrategyReport {
+    let EquityHistory {
+        max_drawdown,
+        max_drawdown_pct,
+        values: equity_curve,
+        ..
+    } = history;
     let net_profit = state.realized_net_pnl;
     let net_profit_pct = (net_profit / initial_capital) * 100.0;
     let final_equity = equity_curve
@@ -1006,21 +1052,9 @@ fn finalize_strategy_report(
     } else {
         0.0
     };
-    let avg_win = if winning_trades > 0 {
-        gross_profit / usize_to_f64(winning_trades)
-    } else {
-        0.0
-    };
-    let avg_loss = if losing_trades > 0 {
-        gross_loss / usize_to_f64(losing_trades)
-    } else {
-        0.0
-    };
-    let expectancy = if total_trades > 0 {
-        (gross_profit - gross_loss) / usize_to_f64(total_trades)
-    } else {
-        0.0
-    };
+    let avg_win = average_per_trade(gross_profit, winning_trades);
+    let avg_loss = average_per_trade(gross_loss, losing_trades);
+    let expectancy = average_per_trade(gross_profit - gross_loss, total_trades);
 
     let (sharpe_ratio, sortino_ratio) = compute_sharpe_and_sortino(&equity_curve, bars_per_year);
 
@@ -1053,6 +1087,29 @@ fn finalize_strategy_report(
     }
 }
 
+fn commands_by_bar(
+    commands: &[StrategyCommand],
+    n: usize,
+) -> BTreeMap<usize, Vec<&StrategyCommand>> {
+    let mut by_bar: BTreeMap<usize, Vec<&StrategyCommand>> = BTreeMap::new();
+    for cmd in commands {
+        let bar_idx = match cmd {
+            StrategyCommand::Entry { bar_index, .. }
+            | StrategyCommand::EntryOrder { bar_index, .. }
+            | StrategyCommand::Exit { bar_index, .. }
+            | StrategyCommand::ExitTrailing { bar_index, .. }
+            | StrategyCommand::Close { bar_index, .. }
+            | StrategyCommand::CloseAll { bar_index }
+            | StrategyCommand::Cancel { bar_index, .. }
+            | StrategyCommand::CancelAll { bar_index } => *bar_index,
+        };
+        if bar_idx < n {
+            by_bar.entry(bar_idx).or_default().push(cmd);
+        }
+    }
+    by_bar
+}
+
 /// Evaluates `commands` deterministically bar-by-bar over `bars` and computes a full
 /// [`StrategyReport`].
 #[must_use]
@@ -1075,28 +1132,14 @@ pub fn evaluate_strategy(
         };
     }
 
-    let mut by_bar: BTreeMap<usize, Vec<&StrategyCommand>> = BTreeMap::new();
-    for cmd in commands {
-        let bar_idx = match cmd {
-            StrategyCommand::Entry { bar_index, .. }
-            | StrategyCommand::EntryOrder { bar_index, .. }
-            | StrategyCommand::Exit { bar_index, .. }
-            | StrategyCommand::ExitTrailing { bar_index, .. }
-            | StrategyCommand::Close { bar_index, .. }
-            | StrategyCommand::CloseAll { bar_index }
-            | StrategyCommand::Cancel { bar_index, .. }
-            | StrategyCommand::CancelAll { bar_index } => *bar_index,
-        };
-        if bar_idx < n {
-            by_bar.entry(bar_idx).or_default().push(cmd);
-        }
-    }
-
+    let by_bar = commands_by_bar(commands, n);
     let mut state = StrategyEvalState::new(initial_capital);
-    let mut equity_curve: Vec<f64> = Vec::with_capacity(n);
-    let mut peak_equity = initial_capital;
-    let mut max_dd = 0.0_f64;
-    let mut max_dd_pct = 0.0_f64;
+    let mut history = EquityHistory {
+        peak: initial_capital,
+        max_drawdown: 0.0,
+        max_drawdown_pct: 0.0,
+        values: Vec::with_capacity(n),
+    };
 
     let first_close = fixed_point_to_f64(bars.close[0], bars.price_scale).unwrap_or(0.0);
     let last_close = fixed_point_to_f64(bars.close[n - 1], bars.price_scale).unwrap_or(0.0);
@@ -1107,20 +1150,7 @@ pub fn evaluate_strategy(
     };
 
     for i in 0..n {
-        let open = fixed_point_to_f64(bars.open[i], bars.price_scale).unwrap_or(f64::NAN);
-        let high = fixed_point_to_f64(bars.high[i], bars.price_scale).unwrap_or(f64::NAN);
-        let low = fixed_point_to_f64(bars.low[i], bars.price_scale).unwrap_or(f64::NAN);
-        let close = fixed_point_to_f64(bars.close[i], bars.price_scale).unwrap_or(f64::NAN);
-        let ts = bars.timestamps_unix_nanos[i];
-
-        let bar = BarTick {
-            idx: i,
-            ts,
-            open,
-            high,
-            low,
-            close,
-        };
+        let bar = BarTick::from_bars(bars, i);
         // 1. Fill deferred market orders from prior bar at this bar's open (`process_orders_on_close = false`).
         state.process_deferred_open_actions(bar, config);
         // 2. Check resting limit / stop / stop-limit entries against this bar's range.
@@ -1128,25 +1158,13 @@ pub fn evaluate_strategy(
         // 3. Check protective brackets and trailing stops on open lots.
         state.check_brackets(bar, config);
         // 4. Process commands emitted on this bar.
-        if let Some(cmds) = by_bar.get(&i) {
+        if bar.close.is_finite()
+            && let Some(cmds) = by_bar.get(&i)
+        {
             state.process_commands(cmds, bar, config);
         }
 
-        let equity = state.current_equity_at(close);
-        equity_curve.push(equity);
-        if equity > peak_equity {
-            peak_equity = equity;
-        }
-        let dd = (peak_equity - equity).max(0.0);
-        if dd > max_dd {
-            max_dd = dd;
-        }
-        if peak_equity > 0.0 {
-            let dd_pct = (dd / peak_equity) * 100.0;
-            if dd_pct > max_dd_pct {
-                max_dd_pct = dd_pct;
-            }
-        }
+        history.record(state.current_equity_at(bar.close));
     }
 
     let open_profit = state.open_profit_at(last_close);
@@ -1155,11 +1173,9 @@ pub fn evaluate_strategy(
     finalize_strategy_report(
         initial_capital,
         buy_and_hold_return_pct,
-        max_dd,
-        max_dd_pct,
         open_profit,
         bars_per_year,
-        equity_curve,
+        history,
         state,
     )
 }

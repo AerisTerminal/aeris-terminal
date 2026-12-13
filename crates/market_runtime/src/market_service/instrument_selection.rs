@@ -188,6 +188,10 @@ impl Coordinator<'_> {
             .current_demand(consumer)
             .and_then(|demand| demand.generation)
             .is_some_and(|active| request.generation < active.0.get())
+            || self
+                .pending_selections
+                .get(&consumer)
+                .is_some_and(|(_, old, _)| request.generation <= old.generation)
         {
             self.publish_selection_outcome(
                 consumer,
@@ -198,19 +202,20 @@ impl Coordinator<'_> {
             );
             return Ok(());
         }
-        if let Some((_, old, _)) = self.pending_selections.get(&consumer) {
-            if request.generation <= old.generation {
-                self.publish_selection_outcome(
-                    consumer,
-                    SelectionOutcome::Failed {
-                        generation,
-                        error: SelectionError::Superseded,
-                    },
-                );
-                return Ok(());
-            }
+        if self.pending_selections.contains_key(&consumer) {
             self.retire_pending_selection(consumer)?;
         }
+        self.resolve_admitted_selection(client_id, consumer, generation, request);
+        Ok(())
+    }
+
+    fn resolve_admitted_selection(
+        &mut self,
+        client_id: ClientId,
+        consumer: ConsumerId,
+        generation: super::GenerationId,
+        request: super::SelectionRequest,
+    ) {
         let default = super::descriptors::default_instrument();
         for (pending_consumer, pending_generation, _) in self
             .command_fences
@@ -251,10 +256,9 @@ impl Coordinator<'_> {
                 diagnostic!("Default market contract terms could not be requested: {error}");
             }
             self.publish_selection_outcome(consumer, outcome);
-            return Ok(());
+            return;
         }
         self.dispatch_unresolved_selection(client_id, consumer, generation, request, provider);
-        Ok(())
     }
 
     fn resolve_default_contract_terms(
@@ -277,12 +281,11 @@ impl Coordinator<'_> {
         validate_provider_selection(&selection)?;
         self.providers
             .dispatch_catalog(&provider, ProviderCatalogCommand::Select(selection))?;
-        self.command_fences.record_operation(
+        self.command_fences.record_selection(
             consumer,
             provider,
             super::CommandKind::StartupResolve,
             request.generation,
-            true,
             self.clock.monotonic(),
         );
         Ok(())
@@ -353,12 +356,11 @@ impl Coordinator<'_> {
             });
             match dispatched {
                 Ok(()) => {
-                    self.command_fences.record_operation(
+                    self.command_fences.record_selection(
                         consumer,
                         provider.clone(),
                         super::CommandKind::Selection,
                         request.generation,
-                        true,
                         self.clock.monotonic(),
                     );
                     self.pending_selections
@@ -372,8 +374,19 @@ impl Coordinator<'_> {
                     },
                 ),
             }
-            return;
+        } else {
+            self.search_saved_instrument(client_id, consumer, generation, request, provider);
         }
+    }
+
+    fn search_saved_instrument(
+        &mut self,
+        client_id: ClientId,
+        consumer: ConsumerId,
+        generation: super::GenerationId,
+        request: super::SelectionRequest,
+        provider: String,
+    ) {
         let InstrumentRequest::Ref(reference) = &request.instrument else {
             unreachable!("default resolved before catalog dispatch")
         };
@@ -685,12 +698,11 @@ impl Coordinator<'_> {
         if result.is_ok()
             && let Ok(consumer_id) = id(raw_consumer_id).map(ConsumerId)
         {
-            self.command_fences.record_operation(
+            self.command_fences.record_selection(
                 consumer_id,
                 provider,
                 kind,
                 generation,
-                true,
                 self.clock.monotonic(),
             );
             if let Some(events) = self.events.get_mut(&consumer_id) {
@@ -707,8 +719,7 @@ impl Coordinator<'_> {
         reply: &Reply<()>,
     ) {
         self.dispatch_market_request(
-            client_id,
-            screen.consumer_id,
+            (client_id, screen.consumer_id),
             super::CommandKind::Screen,
             screen.screen_generation,
             ProviderCatalogCommand::Screen(screen),
@@ -723,8 +734,7 @@ impl Coordinator<'_> {
         reply: &Reply<()>,
     ) {
         self.dispatch_market_request(
-            client_id,
-            scan.consumer_id,
+            (client_id, scan.consumer_id),
             super::CommandKind::Scan,
             scan.scan_generation,
             ProviderCatalogCommand::Scan(scan),
@@ -735,8 +745,7 @@ impl Coordinator<'_> {
     /// Dispatches a market screen or scan and fences its answers to this generation.
     fn dispatch_market_request(
         &mut self,
-        client_id: ClientId,
-        raw_consumer_id: u64,
+        (client_id, raw_consumer_id): (ClientId, u64),
         kind: super::CommandKind,
         generation: u64,
         command: ProviderCatalogCommand,
@@ -792,36 +801,8 @@ impl Coordinator<'_> {
             return Err("provider instrument session is stale".to_string());
         }
         let key = (provider.clone(), instrument.instrument_id.clone());
-        if let Some(installed) = self.catalog.get(&key) {
-            if instrument.session_generation < installed.session_generation {
-                return Err("provider instrument session is stale".to_string());
-            }
-            if instrument.session_generation == installed.session_generation
-                && self.provisional_default.as_ref() != Some(&key)
-            {
-                let same_terms = installed.provider_symbol == instrument.provider_symbol
-                    && installed.display_symbol == instrument.display_symbol
-                    && installed.venue_id == instrument.venue_id
-                    && installed.entitlement_id == instrument.entitlement_id
-                    && installed.price_scale == instrument.price_scale
-                    && installed.quantity_scale == instrument.quantity_scale
-                    && installed.price_increment == instrument.price_increment
-                    && installed.contract_metadata == instrument.contract_metadata;
-                if same_terms {
-                    // Selection generations are consumer-local and may arrive out
-                    // of order when multiple panes resolve the same instrument
-                    // concurrently on the same provider session.
-                    return Ok(());
-                }
-                if instrument.selection_generation < installed.selection_generation {
-                    return Err("provider instrument selection is stale".to_string());
-                }
-                if instrument.selection_generation == installed.selection_generation {
-                    return Err("provider instrument selection conflicts".to_string());
-                }
-            }
-        } else if self.catalog.len() >= MAXIMUM_CATALOG_INSTRUMENTS {
-            return Err("provider instrument catalog capacity is exhausted".to_string());
+        if !self.requires_catalog_install(&key, instrument)? {
+            return Ok(());
         }
         // Provider session generation dominates selection generation. Selection
         // counters are consumer/command-local and may restart or overlap across
@@ -866,6 +847,45 @@ impl Coordinator<'_> {
         }
         self.reconcile_order_books();
         Ok(())
+    }
+
+    fn requires_catalog_install(
+        &self,
+        key: &(String, String),
+        instrument: &InstallProviderInstrument,
+    ) -> Result<bool, &'static str> {
+        if let Some(installed) = self.catalog.get(key) {
+            if instrument.session_generation < installed.session_generation {
+                return Err("provider instrument session is stale");
+            }
+            if instrument.session_generation == installed.session_generation
+                && self.provisional_default.as_ref() != Some(key)
+            {
+                let same_terms = installed.provider_symbol == instrument.provider_symbol
+                    && installed.display_symbol == instrument.display_symbol
+                    && installed.venue_id == instrument.venue_id
+                    && installed.entitlement_id == instrument.entitlement_id
+                    && installed.price_scale == instrument.price_scale
+                    && installed.quantity_scale == instrument.quantity_scale
+                    && installed.price_increment == instrument.price_increment
+                    && installed.contract_metadata == instrument.contract_metadata;
+                if same_terms {
+                    // Selection generations are consumer-local and may arrive out
+                    // of order when multiple panes resolve the same instrument
+                    // concurrently on the same provider session.
+                    return Ok(false);
+                }
+                if instrument.selection_generation < installed.selection_generation {
+                    return Err("provider instrument selection is stale");
+                }
+                if instrument.selection_generation == installed.selection_generation {
+                    return Err("provider instrument selection conflicts");
+                }
+            }
+        } else if self.catalog.len() >= MAXIMUM_CATALOG_INSTRUMENTS {
+            return Err("provider instrument catalog capacity is exhausted");
+        }
+        Ok(true)
     }
 
     fn bind_catalog_instrument_session(&self, instrument: &mut InstallProviderInstrument) {
@@ -1105,68 +1125,7 @@ impl Coordinator<'_> {
                 request.generation == result.search_generation && *provider == result.provider
             })
         {
-            if self
-                .command_fences
-                .take(
-                    consumer_id,
-                    &result.provider,
-                    super::CommandKind::Selection,
-                    result.search_generation,
-                )
-                .is_none()
-            {
-                return;
-            }
-            let Some((_, request, _)) = self.pending_selections.get(&consumer_id) else {
-                return;
-            };
-            let InstrumentRequest::Ref(reference) = &request.instrument else {
-                return;
-            };
-            let query = reference
-                .query
-                .as_deref()
-                .unwrap_or_else(|| reference.instrument_id.rsplit(':').next().unwrap_or(""));
-            let normalized = query.strip_prefix('/').unwrap_or(query);
-            let selected = result.instruments.iter().find(|candidate| {
-                [candidate.symbol.as_str(), candidate.display_symbol.as_str()]
-                    .into_iter()
-                    .any(|value| {
-                        value == query || value.strip_prefix('/').unwrap_or(value) == normalized
-                    })
-            });
-            let dispatched = selected
-                .ok_or_else(|| "instrument was not found in provider catalog".to_owned())
-                .and_then(|candidate| {
-                    self.providers.dispatch_catalog(
-                        &result.provider,
-                        ProviderCatalogCommand::Select(SelectProviderInstrument {
-                            consumer_id: result.consumer_id,
-                            selection_generation: result.search_generation,
-                            search_generation: result.search_generation,
-                            startup_resolve: false,
-                            provider: result.provider.clone(),
-                            symbol: candidate.symbol.clone(),
-                            exchange: candidate.exchange.clone(),
-                            entitlement_id: reference.entitlement_id.clone(),
-                        }),
-                    )
-                });
-            match dispatched {
-                Ok(()) => {
-                    self.command_fences.record_operation(
-                        consumer_id,
-                        result.provider,
-                        super::CommandKind::Selection,
-                        result.search_generation,
-                        true,
-                        self.clock.monotonic(),
-                    );
-                }
-                Err(error) => {
-                    self.fail_pending_selection(consumer_id, SelectionError::DemandRejected(error));
-                }
-            }
+            self.select_catalog_match(consumer_id, result);
             return;
         }
         let Some(kind) = self.command_fences.kind_for(
@@ -1190,6 +1149,74 @@ impl Coordinator<'_> {
                 &provider,
                 Some(MarketRuntimeEvent::ProviderInstrumentSearchResult(result)),
             );
+        }
+    }
+
+    fn select_catalog_match(
+        &mut self,
+        consumer_id: ConsumerId,
+        result: crate::ProviderInstrumentSearchResult,
+    ) {
+        if self
+            .command_fences
+            .take(
+                consumer_id,
+                &result.provider,
+                super::CommandKind::Selection,
+                result.search_generation,
+            )
+            .is_none()
+        {
+            return;
+        }
+        let Some((_, request, _)) = self.pending_selections.get(&consumer_id) else {
+            return;
+        };
+        let InstrumentRequest::Ref(reference) = &request.instrument else {
+            return;
+        };
+        let query = reference
+            .query
+            .as_deref()
+            .unwrap_or_else(|| reference.instrument_id.rsplit(':').next().unwrap_or(""));
+        let normalized = query.strip_prefix('/').unwrap_or(query);
+        let selected = result.instruments.iter().find(|candidate| {
+            [candidate.symbol.as_str(), candidate.display_symbol.as_str()]
+                .into_iter()
+                .any(|value| {
+                    value == query || value.strip_prefix('/').unwrap_or(value) == normalized
+                })
+        });
+        let dispatched = selected
+            .ok_or_else(|| "instrument was not found in provider catalog".to_owned())
+            .and_then(|candidate| {
+                self.providers.dispatch_catalog(
+                    &result.provider,
+                    ProviderCatalogCommand::Select(SelectProviderInstrument {
+                        consumer_id: result.consumer_id,
+                        selection_generation: result.search_generation,
+                        search_generation: result.search_generation,
+                        startup_resolve: false,
+                        provider: result.provider.clone(),
+                        symbol: candidate.symbol.clone(),
+                        exchange: candidate.exchange.clone(),
+                        entitlement_id: reference.entitlement_id.clone(),
+                    }),
+                )
+            });
+        match dispatched {
+            Ok(()) => {
+                self.command_fences.record_selection(
+                    consumer_id,
+                    result.provider,
+                    super::CommandKind::Selection,
+                    result.search_generation,
+                    self.clock.monotonic(),
+                );
+            }
+            Err(error) => {
+                self.fail_pending_selection(consumer_id, SelectionError::DemandRejected(error));
+            }
         }
     }
 

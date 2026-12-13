@@ -907,17 +907,21 @@ Chart behavior is owned by Aeris Charts, never re-implemented here:
 
 ## GPUI
 
-GPUI comes only from upstream Zed, `https://github.com/zed-industries/zed`, at one exact
-revision (currently `2a1fed50`), never from crates.io or a fork. `Cargo.toml` names that revision
-twice, on the `gpui` and `gpui_platform` workspace dependencies, and Aeris Charts pins the same
+GPUI comes only from upstream Zed, `https://github.com/zed-industries/gpui`, at one exact
+revision (currently `29358526`), never from crates.io or a fork. `Cargo.toml` names that revision
+on `gpui`, `gpui_platform` and `gpui_sum_tree` (aliased as `sum-tree`), and Aeris Charts pins the same
 revision in `aeris_charts_render_gpui`. Because both repositories name the identical Git source and
 revision, Cargo resolves exactly one GPUI without any `[patch]` table; a mismatch splits GPUI types
 across two sources and fails to compile.
 
+- `standalone_gpui_has_one_locked_source` checks the lockfile against the workspace revision,
+  including the macros and sum tree. Keep the desktop manifest and macOS text features enabled.
+  The vendored GPUI Base is a desktop subset. Reconcile its retained modules against the revision
+  in its package metadata, keeping Aeris input and native bridge customizations.
 - Updating GPUI is its own task, never a side effect of another change. Move Aeris Charts first:
   change its GPUI revisions, run `cargo update -p gpui -p gpui_platform`, adapt to upstream API
   changes, pass its gates (including the GPUI tests and pixel-parity harness) and push it. Then
-  change both revisions here together with the `aeris_charts_*` revisions, run
+  change all three revisions here together with the `aeris_charts_*` revisions, run
   `cargo update -p gpui -p gpui_platform` so the lockfile moves with them, run the full gates and a
   release build that renders correctly on Windows, and build macOS through the preview lane before a
   release.

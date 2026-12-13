@@ -72,7 +72,7 @@ pub use crate::risk::{
     RiskProfile, RiskRuleState, TrailingDrawdownMode,
 };
 pub use crate::round_trip::{TradeLeg, TradeRoundTrip};
-use crate::service::Command;
+use crate::service::{Command, ConfigurationCommand, EntryCommand, OrderChangeCommand};
 use crate::store::{OrderStep, StoredState, TradingStore};
 pub use crate::store::{ReadinessDatabaseCopy, SCHEMA_VERSION, StoreError};
 pub use crate::strategy::{
@@ -248,7 +248,7 @@ pub struct TradingRetention {
     pub maximum_orders: usize,
     pub maximum_fills: usize,
     pub maximum_order_events: usize,
-    pub maximum_user_records_per_kind: usize,
+    pub user_record_limit_per_kind: usize,
 }
 
 impl Default for TradingRetention {
@@ -257,7 +257,7 @@ impl Default for TradingRetention {
             maximum_orders: 250_000,
             maximum_fills: 250_000,
             maximum_order_events: 500_000,
-            maximum_user_records_per_kind: 25_000,
+            user_record_limit_per_kind: 25_000,
         }
     }
 }
@@ -267,7 +267,7 @@ impl TradingRetention {
         if self.maximum_orders < MAXIMUM_OPEN_ORDERS
             || self.maximum_fills == 0
             || self.maximum_order_events == 0
-            || self.maximum_user_records_per_kind == 0
+            || self.user_record_limit_per_kind == 0
         {
             return Err(format!(
                 "trading retention limits must be positive and retain at least {MAXIMUM_OPEN_ORDERS} orders"
@@ -957,7 +957,9 @@ impl TradingService {
     /// # Errors
     /// Returns an error for invalid account data, overload, or a storage failure.
     pub fn register_account(&self, account: TradingAccount) -> Result<(), String> {
-        self.request(|reply| Command::RegisterAccount(account, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterAccount(account, reply))
+        })
     }
 
     /// Installs the simulated fee schedule of one practice account.
@@ -970,7 +972,11 @@ impl TradingService {
         account_id: TradingAccountId,
         schedule: FeeSchedule,
     ) -> Result<(), String> {
-        self.request(|reply| Command::SetFeeSchedule(account_id, schedule, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::SetFeeSchedule(
+                account_id, schedule, reply,
+            ))
+        })
     }
 
     /// Creates one durable simulated account with user-selected opening equity.
@@ -982,7 +988,9 @@ impl TradingService {
         &self,
         account: CreatePracticeAccount,
     ) -> Result<TradingAccount, String> {
-        self.request(|reply| Command::CreatePracticeAccount(account, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::CreatePracticeAccount(account, reply))
+        })
     }
 
     /// Permanently removes one simulated practice account and all of its local trading state.
@@ -998,7 +1006,11 @@ impl TradingService {
         &self,
         account_id: TradingAccountId,
     ) -> Result<TradingAccount, String> {
-        self.request(|reply| Command::DeletePracticeAccount(account_id, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::DeletePracticeAccount(
+                account_id, reply,
+            ))
+        })
     }
 
     /// Adds or replaces provider-sourced contract terms.
@@ -1006,7 +1018,9 @@ impl TradingService {
     /// # Errors
     /// Returns an error for invalid metadata, overload, or a storage failure.
     pub fn register_instrument(&self, instrument: TradingInstrument) -> Result<(), String> {
-        self.request(|reply| Command::RegisterInstrument(instrument, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterInstrument(instrument, reply))
+        })
     }
 
     /// Attaches the single market interest owner, then republishes recovered routes.
@@ -1035,17 +1049,17 @@ impl TradingService {
     /// # Errors
     /// Returns an error for an unavailable quote or rejected order.
     pub fn place_order(&self, order: PlaceOrder, at_touch: bool) -> Result<Order, String> {
-        self.request(|reply| Command::Place(order, at_touch, reply))
+        self.request(|reply| Command::Entry(EntryCommand::Place(order, at_touch, reply)))
     }
 
     #[cfg(test)]
     pub(crate) fn place_order_caller_priced(&self, order: PlaceOrder) -> Result<Order, String> {
-        self.request(|reply| Command::CallerPlace(order, reply))
+        self.request(|reply| Command::Entry(EntryCommand::CallerPlace(order, reply)))
     }
 
     #[cfg(test)]
     pub(crate) fn place_oco_caller_priced(&self, pair: PlaceOco) -> Result<[Order; 2], String> {
-        self.request(|reply| Command::CallerOco(pair, reply))
+        self.request(|reply| Command::Entry(EntryCommand::CallerOco(pair, reply)))
     }
 
     #[cfg(test)]
@@ -1053,7 +1067,7 @@ impl TradingService {
         &self,
         bracket: PlaceInlineBracket,
     ) -> Result<PlacementOutcome, String> {
-        self.request(|reply| Command::CallerInlineBracket(bracket, reply))
+        self.request(|reply| Command::Entry(EntryCommand::CallerInlineBracket(bracket, reply)))
     }
 
     #[cfg(test)]
@@ -1061,12 +1075,12 @@ impl TradingService {
         &self,
         order: PlaceProtection,
     ) -> Result<Order, String> {
-        self.request(|reply| Command::CallerProtective(order, reply))
+        self.request(|reply| Command::Entry(EntryCommand::CallerProtective(order, reply)))
     }
 
     #[cfg(test)]
     pub(crate) fn modify_order_caller_priced(&self, order: ModifyOrder) -> Result<Order, String> {
-        self.request(|reply| Command::CallerModify(order, reply))
+        self.request(|reply| Command::OrderChange(OrderChangeCommand::CallerModify(order, reply)))
     }
 
     /// Submits a template entry using the owner's quote. An order template's entry keeps its
@@ -1076,7 +1090,7 @@ impl TradingService {
     /// # Errors
     /// Returns an error for an unavailable quote or rejected bracket.
     pub fn place_bracket(&self, bracket: PlaceBracket) -> Result<PlacementOutcome, String> {
-        self.request(|reply| Command::PlaceBracket(bracket, reply))
+        self.request(|reply| Command::Entry(EntryCommand::PlaceBracket(bracket, reply)))
     }
 
     /// Submits an inline bracket stamped with the owner's quote. The entry keeps its own order
@@ -1088,7 +1102,7 @@ impl TradingService {
         &self,
         bracket: PlaceInlineBracket,
     ) -> Result<PlacementOutcome, String> {
-        self.request(|reply| Command::PlaceInlineBracket(bracket, reply))
+        self.request(|reply| Command::Entry(EntryCommand::PlaceInlineBracket(bracket, reply)))
     }
     /// Places chart-authored bracket levels using verified instrument terms and the owner quote.
     ///
@@ -1098,7 +1112,7 @@ impl TradingService {
         &self,
         bracket: PlaceChartBracket,
     ) -> Result<PlacementOutcome, String> {
-        self.request(|reply| Command::PlaceChartBracket(bracket, reply))
+        self.request(|reply| Command::Entry(EntryCommand::PlaceChartBracket(bracket, reply)))
     }
 
     /// Submits a protective order using the owner's quote.
@@ -1106,7 +1120,7 @@ impl TradingService {
     /// # Errors
     /// Returns an error for an unavailable quote or invalid protection.
     pub fn place_protective_order(&self, order: PlaceProtection) -> Result<Order, String> {
-        self.request(|reply| Command::PlaceProtective(order, reply))
+        self.request(|reply| Command::Entry(EntryCommand::PlaceProtective(order, reply)))
     }
 
     /// Modifies an order using the owner's quote provenance.
@@ -1114,7 +1128,7 @@ impl TradingService {
     /// # Errors
     /// Returns an error for an unavailable quote or invalid modification.
     pub fn modify_order(&self, order: ModifyOrder) -> Result<Order, String> {
-        self.request(|reply| Command::Modify(order, reply))
+        self.request(|reply| Command::OrderChange(OrderChangeCommand::Modify(order, reply)))
     }
 
     /// Attaches a bounded broker-venue writer under the next session generation, which the
@@ -1171,7 +1185,7 @@ impl TradingService {
     /// Returns an error when the members differ in scope, admission rejects either member,
     /// capacity is exhausted, the owner's quote is unavailable, or persistence fails.
     pub fn place_oco(&self, pair: PlaceOco) -> Result<[Order; 2], String> {
-        self.request(|reply| Command::PlaceOco(pair, reply))
+        self.request(|reply| Command::Entry(EntryCommand::PlaceOco(pair, reply)))
     }
 
     /// Runs the same authoritative pre-trade checks used by order placement.
@@ -1180,7 +1194,7 @@ impl TradingService {
     /// Returns an error when the account is locked, the order violates a rule, or the owner queue
     /// is unavailable.
     pub fn evaluate_risk(&self, order: PlaceOrder) -> Result<RiskEvaluation, String> {
-        self.request(|reply| Command::EvaluateRisk(order, reply))
+        self.request(|reply| Command::Entry(EntryCommand::EvaluateRisk(order, reply)))
     }
 
     /// Checks the revision before reading the owner's verified quote and modifying either venue.
@@ -1191,9 +1205,11 @@ impl TradingService {
         &self,
         command: RevisionedModifyOrder,
     ) -> Result<Order, OrderCommandError> {
-        self.request(|reply| Command::ModifyChecked(command, false, reply))
-            .map_err(OrderCommandError::Other)?
-            .map_err(|current| OrderCommandError::StaleRevision { current })
+        self.request(|reply| {
+            Command::OrderChange(OrderChangeCommand::ModifyChecked(command, false, reply))
+        })
+        .map_err(OrderCommandError::Other)?
+        .map_err(|current| OrderCommandError::StaleRevision { current })
     }
 
     /// Moves a chart entry, staging a crossing limit against the owner's current quote.
@@ -1204,9 +1220,11 @@ impl TradingService {
         &self,
         command: RevisionedModifyOrder,
     ) -> Result<Order, OrderCommandError> {
-        self.request(|reply| Command::ModifyChecked(command, true, reply))
-            .map_err(OrderCommandError::Other)?
-            .map_err(|current| OrderCommandError::StaleRevision { current })
+        self.request(|reply| {
+            Command::OrderChange(OrderChangeCommand::ModifyChecked(command, true, reply))
+        })
+        .map_err(OrderCommandError::Other)?
+        .map_err(|current| OrderCommandError::StaleRevision { current })
     }
 
     /// Moves the stop or a target a pending bracket places once its entry fills.
@@ -1215,7 +1233,9 @@ impl TradingService {
     /// Returns an error when the order is not a planned leg, the price is on the wrong side of
     /// the entry or off the tick grid, the stop would breach a risk limit, or storage fails.
     pub fn move_planned_leg(&self, command: MovePlannedLeg) -> Result<PlannedLeg, String> {
-        self.request(|reply| Command::MovePlannedLeg(command, reply))
+        self.request(|reply| {
+            Command::OrderChange(OrderChangeCommand::MovePlannedLeg(command, reply))
+        })
     }
 
     /// Cancels one working order through the authoritative command path.
@@ -1223,7 +1243,9 @@ impl TradingService {
     /// # Errors
     /// Returns an error when the order is missing, storage fails, or the owner is unavailable.
     pub fn cancel_order(&self, client_order_id: ClientOrderId) -> Result<Order, String> {
-        self.request(|reply| Command::Cancel(client_order_id, reply))
+        self.request(|reply| {
+            Command::OrderChange(OrderChangeCommand::Cancel(client_order_id, reply))
+        })
     }
 
     /// Checks the revision at the trading owner before cancelling either venue.
@@ -1234,9 +1256,11 @@ impl TradingService {
         &self,
         command: RevisionedCancelOrder,
     ) -> Result<Order, OrderCommandError> {
-        self.request(|reply| Command::CancelChecked(command, reply))
-            .map_err(OrderCommandError::Other)?
-            .map_err(|current| OrderCommandError::StaleRevision { current })
+        self.request(|reply| {
+            Command::OrderChange(OrderChangeCommand::CancelChecked(command, reply))
+        })
+        .map_err(OrderCommandError::Other)?
+        .map_err(|current| OrderCommandError::StaleRevision { current })
     }
 
     /// Cancels every working order for one account, or all accounts when no account is supplied.
@@ -1244,7 +1268,7 @@ impl TradingService {
     /// # Errors
     /// Returns an error when cancellation persistence fails or the owner queue is unavailable.
     pub fn cancel_all(&self, account_id: Option<TradingAccountId>) -> Result<Vec<Order>, String> {
-        self.request(|reply| Command::CancelAll(account_id, reply))
+        self.request(|reply| Command::OrderChange(OrderChangeCommand::CancelAll(account_id, reply)))
     }
 
     /// Asks the broker venue to move one level of a bracket it holds for a broker entry. The
@@ -1255,7 +1279,9 @@ impl TradingService {
     /// Returns an error for an unknown entry, a non-broker account, a bracket that does not
     /// hold the level, an unacknowledged entry, a risk refusal, or an unattached broker venue.
     pub fn move_bracket_level(&self, command: MoveBracketLevel) -> Result<(), String> {
-        self.request(|reply| Command::MoveBracketLevel(command, reply))
+        self.request(|reply| {
+            Command::OrderChange(OrderChangeCommand::MoveBracketLevel(command, reply))
+        })
     }
 
     /// Installs a versioned deterministic pre-trade rule profile.
@@ -1263,7 +1289,9 @@ impl TradingService {
     /// # Errors
     /// Returns an error when the profile is invalid, its account is unknown, or storage fails.
     pub fn register_risk_profile(&self, profile: RiskProfile) -> Result<(), String> {
-        self.request(|reply| Command::RegisterRiskProfile(profile, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterRiskProfile(profile, reply))
+        })
     }
 
     /// Installs one revisioned session plan and pre-trade checklist for an account.
@@ -1272,7 +1300,9 @@ impl TradingService {
     /// Returns an error when the plan is invalid, stale, references an unknown account, or fails
     /// to persist.
     pub fn register_session_plan(&self, plan: SessionPlan) -> Result<(), String> {
-        self.request(|reply| Command::RegisterSessionPlan(plan, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterSessionPlan(plan, reply))
+        })
     }
 
     /// Installs one durable bounded multi-account copier configuration.
@@ -1280,7 +1310,9 @@ impl TradingService {
     /// # Errors
     /// Returns an error when accounts, multipliers, target bounds, or persistence are invalid.
     pub fn register_trade_copier(&self, config: TradeCopierConfig) -> Result<(), String> {
-        self.request(|reply| Command::RegisterTradeCopier(config, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterTradeCopier(config, reply))
+        })
     }
 
     /// Adds or replaces one durable local bracket-strategy template.
@@ -1291,7 +1323,11 @@ impl TradingService {
         &self,
         template: BracketStrategyTemplate,
     ) -> Result<(), String> {
-        self.request(|reply| Command::RegisterStrategyTemplate(template, reply))
+        self.request(|reply| {
+            Command::Configuration(ConfigurationCommand::RegisterStrategyTemplate(
+                template, reply,
+            ))
+        })
     }
 
     /// Persists a hard account lock. Every order surface observes the same lock.
@@ -1449,8 +1485,9 @@ impl TradingService {
     /// Fixture shutdown waits for the owner to finish its queued checkpoint, independent of
     /// how long the parallel test scheduler leaves the owner thread unscheduled.
     #[cfg(test)]
-    pub(crate) fn shutdown_after_owner_exit_for_test(&self) -> Result<(), String> {
-        self.shutdown_with_deadline(None)
+    #[track_caller]
+    pub(crate) fn shutdown_for_test(&self, message: &str) {
+        self.shutdown_with_deadline(None).expect(message);
     }
 
     #[cfg(test)]
@@ -1578,7 +1615,7 @@ impl TradingCore {
         let legacy_awaiting = store
             .load_legacy_awaiting_brackets()
             .map_err(StoreError::Other)?;
-        let state = store.load_state().map_err(StoreError::Other)?;
+        let state = store.load_state()?;
         let interest_revision = store.interest_revision().map_err(StoreError::Other)?;
         let recovery_quote_floor = clock.wall_unix_nanos();
         let mut core = Self {
@@ -1625,52 +1662,44 @@ impl TradingCore {
             #[cfg(test)]
             timer_calls: 0,
         };
-        core.repair_loaded_position_projections()
-            .map_err(StoreError::Other)?;
+        core.recover_stored_state(legacy_awaiting)?;
+        Ok(core)
+    }
+
+    fn recover_stored_state(
+        &mut self,
+        legacy_awaiting: Vec<BracketView>,
+    ) -> Result<(), StoreError> {
+        self.repair_loaded_position_projections()?;
         // Recovered groups are verified and their protection coverage repaired before any
         // quote or command arrives.
-        core.verify_recovered_groups().map_err(StoreError::Other)?;
+        self.verify_recovered_groups()?;
         let legacy_ids = legacy_awaiting
             .iter()
             .map(|bracket| bracket.bracket_id.clone())
             .collect::<Vec<_>>();
-        core.convert_awaiting_brackets(legacy_awaiting)
-            .map_err(StoreError::Other)?;
+        self.convert_awaiting_brackets(legacy_awaiting)?;
         let converted = legacy_ids
             .into_iter()
-            .filter(|bracket_id| core.state.order_groups.contains_key(bracket_id))
+            .filter(|bracket_id| self.state.order_groups.contains_key(bracket_id))
             .collect::<Vec<_>>();
-        core.store
-            .delete_legacy_brackets(&converted)
-            .map_err(StoreError::Other)?;
-        let had_legacy_tables = core
-            .store
-            .legacy_protection_tables_present()
-            .map_err(StoreError::Other)?;
-        core.store
-            .complete_post_group_migrations()
-            .map_err(StoreError::Other)?;
-        if had_legacy_tables
-            && !core
-                .store
-                .legacy_protection_tables_present()
-                .map_err(StoreError::Other)?
-        {
+        self.store.delete_legacy_brackets(&converted)?;
+        let had_legacy_tables = self.store.legacy_protection_tables_present()?;
+        self.store.complete_post_group_migrations()?;
+        if had_legacy_tables && !self.store.legacy_protection_tables_present()? {
             // Post-group migrations (V24–V34 + ledger backfill) populated ledger_entries,
             // cost_basis, risk_sessions, and classified risk_locks in SQLite; reload so
             // in-memory state matches the migrated store immediately.
-            core.state = core.store.load_state().map_err(StoreError::Other)?;
-            core.repair_loaded_position_projections()
-                .map_err(StoreError::Other)?;
-            core.verify_recovered_groups().map_err(StoreError::Other)?;
+            self.state = self.store.load_state()?;
+            self.repair_loaded_position_projections()?;
+            self.verify_recovered_groups()?;
         }
-        core.report_interrupted_reverses()
-            .map_err(StoreError::Other)?;
-        core.recover_day_deadlines().map_err(StoreError::Other)?;
+        self.report_interrupted_reverses()?;
+        self.recover_day_deadlines()?;
         // Expire durable DAY deadlines before the service acknowledges startup
         // or accepts a quote. A failed transaction leaves recovery retryable.
-        core.expire_due_day_orders().map_err(StoreError::Other)?;
-        Ok(core)
+        self.expire_due_day_orders()?;
+        Ok(())
     }
 
     /// Runs the bounded retention pass, folding pruned fills and ledger entries into their
@@ -1815,60 +1844,14 @@ impl TradingCore {
             Command::Subscribe(reply) => respond(&reply, self.subscribe()),
             Command::Unsubscribe(id) => self.unsubscribe(id),
             Command::WorkingSet(reply) => respond(&reply, self.current_working_set()),
-            Command::RegisterAccount(account, reply) => {
-                respond(&reply, self.register_account(account));
-            }
-            Command::SetFeeSchedule(account_id, schedule, reply) => {
-                respond(&reply, self.set_fee_schedule(&account_id, schedule));
-            }
-            Command::CreatePracticeAccount(account, reply) => {
-                respond(&reply, self.create_practice_account(&account));
-            }
-            Command::DeletePracticeAccount(account_id, reply) => {
-                respond(&reply, self.delete_practice_account(&account_id));
-            }
-            Command::RegisterInstrument(instrument, reply) => {
-                respond(&reply, self.register_instrument(instrument));
-            }
+            Command::Configuration(command) => self.dispatch_configuration(command),
             Command::AttachMarketFeed(..)
             | Command::SetTicketInterest(..)
             | Command::DrainMarketFeed => self.dispatch_market_command(command),
             #[cfg(test)]
             Command::Observe(..) => self.dispatch_market_command(command),
-            Command::Place(..)
-            | Command::PlaceOco(..)
-            | Command::PlaceBracket(..)
-            | Command::PlaceInlineBracket(..)
-            | Command::PlaceChartBracket(..)
-            | Command::PlaceProtective(..)
-            | Command::EvaluateRisk(..)
-            | Command::Modify(..)
-            | Command::ModifyChecked(..)
-            | Command::MovePlannedLeg(..)
-            | Command::Cancel(..)
-            | Command::CancelChecked(..)
-            | Command::CancelAll(..)
-            | Command::MoveBracketLevel(..) => {
-                self.dispatch_order_command(command);
-            }
-            #[cfg(test)]
-            Command::CallerPlace(..)
-            | Command::CallerOco(..)
-            | Command::CallerInlineBracket(..)
-            | Command::CallerProtective(..)
-            | Command::CallerModify(..) => self.dispatch_order_command(command),
-            Command::RegisterRiskProfile(profile, reply) => {
-                respond(&reply, self.register_risk_profile(profile));
-            }
-            Command::RegisterSessionPlan(plan, reply) => {
-                respond(&reply, self.register_session_plan(plan));
-            }
-            Command::RegisterTradeCopier(config, reply) => {
-                respond(&reply, self.register_trade_copier(config));
-            }
-            Command::RegisterStrategyTemplate(template, reply) => {
-                respond(&reply, self.register_strategy_template(template));
-            }
+            Command::Entry(command) => self.dispatch_entry(command),
+            Command::OrderChange(command) => self.dispatch_order_change(command),
             Command::LockAccount(..)
             | Command::SetRiskSessionBoundary(..)
             | Command::UnlockAccount(..)
@@ -2060,42 +2043,70 @@ impl TradingCore {
             })
     }
 
-    fn dispatch_order_command(&mut self, command: Command) {
+    fn dispatch_configuration(&mut self, command: ConfigurationCommand) {
+        match command {
+            ConfigurationCommand::RegisterAccount(account, reply) => {
+                respond(&reply, self.register_account(account));
+            }
+            ConfigurationCommand::SetFeeSchedule(account_id, schedule, reply) => {
+                respond(&reply, self.set_fee_schedule(&account_id, schedule));
+            }
+            ConfigurationCommand::CreatePracticeAccount(account, reply) => {
+                respond(&reply, self.create_practice_account(&account));
+            }
+            ConfigurationCommand::DeletePracticeAccount(account_id, reply) => {
+                respond(&reply, self.delete_practice_account(&account_id));
+            }
+            ConfigurationCommand::RegisterInstrument(instrument, reply) => {
+                respond(&reply, self.register_instrument(instrument));
+            }
+            ConfigurationCommand::RegisterRiskProfile(profile, reply) => {
+                respond(&reply, self.register_risk_profile(profile));
+            }
+            ConfigurationCommand::RegisterSessionPlan(plan, reply) => {
+                respond(&reply, self.register_session_plan(plan));
+            }
+            ConfigurationCommand::RegisterTradeCopier(config, reply) => {
+                respond(&reply, self.register_trade_copier(config));
+            }
+            ConfigurationCommand::RegisterStrategyTemplate(template, reply) => {
+                respond(&reply, self.register_strategy_template(template));
+            }
+        }
+    }
+
+    fn dispatch_entry(&mut self, command: EntryCommand) {
         match command {
             #[cfg(test)]
-            Command::CallerPlace(order, reply) => respond(&reply, self.place_order(&order)),
+            EntryCommand::CallerPlace(order, reply) => respond(&reply, self.place_order(&order)),
             #[cfg(test)]
-            Command::CallerOco(pair, reply) => respond(&reply, self.place_owned_oco(&pair)),
+            EntryCommand::CallerOco(pair, reply) => respond(&reply, self.place_owned_oco(&pair)),
             #[cfg(test)]
-            Command::CallerInlineBracket(bracket, reply) => {
+            EntryCommand::CallerInlineBracket(bracket, reply) => {
                 respond(
                     &reply,
                     self.place_bracket_with_template(&bracket.entry, &bracket.template),
                 );
             }
             #[cfg(test)]
-            Command::CallerProtective(order, reply) => {
+            EntryCommand::CallerProtective(order, reply) => {
                 respond(&reply, self.place_protective_order(order));
             }
-            #[cfg(test)]
-            Command::CallerModify(order, reply) => {
-                respond(&reply, self.modify_order(order, None, false));
-            }
-            Command::Place(order, at_touch, reply) => {
+            EntryCommand::Place(order, at_touch, reply) => {
                 respond(
                     &reply,
                     self.market_order(order, at_touch)
                         .and_then(|order| self.place_order(&order)),
                 );
             }
-            Command::PlaceOco(pair, reply) => {
+            EntryCommand::PlaceOco(pair, reply) => {
                 let result = self.market_order(pair.first, false).and_then(|first| {
                     self.market_order(pair.second, false)
                         .and_then(|second| self.place_owned_oco(&PlaceOco { first, second }))
                 });
                 respond(&reply, result);
             }
-            Command::PlaceBracket(bracket, reply) => {
+            EntryCommand::PlaceBracket(bracket, reply) => {
                 let at_touch = self.bracket_entry_at_touch(&bracket.template_id, &bracket.entry);
                 respond(
                     &reply,
@@ -2108,47 +2119,55 @@ impl TradingCore {
                         }),
                 );
             }
-            Command::PlaceInlineBracket(bracket, reply) => {
+            EntryCommand::PlaceInlineBracket(bracket, reply) => {
                 respond(&reply, self.place_inline_bracket_from_market(bracket));
             }
-            Command::PlaceChartBracket(bracket, reply) => {
+            EntryCommand::PlaceChartBracket(bracket, reply) => {
                 respond(&reply, self.place_chart_bracket(bracket));
             }
-            Command::PlaceProtective(order, reply) => {
+            EntryCommand::PlaceProtective(order, reply) => {
                 respond(&reply, self.place_protective_from_market(order));
             }
-            Command::EvaluateRisk(order, reply) => {
+            EntryCommand::EvaluateRisk(order, reply) => {
                 let attached_stop = order.stop_price.is_some();
                 respond(
                     &reply,
                     self.evaluate_order_risk(&order, attached_stop, false),
                 );
             }
-            Command::Modify(order, reply) => {
+        }
+    }
+
+    fn dispatch_order_change(&mut self, command: OrderChangeCommand) {
+        match command {
+            #[cfg(test)]
+            OrderChangeCommand::CallerModify(order, reply) => {
+                respond(&reply, self.modify_order(order, None, false));
+            }
+            OrderChangeCommand::Modify(order, reply) => {
                 respond(&reply, self.modify_order_from_market(order));
             }
-            Command::ModifyChecked(command, chart_move, reply) => {
+            OrderChangeCommand::ModifyChecked(command, chart_move, reply) => {
                 respond(
                     &reply,
                     self.modify_order_from_market_checked_internal(command, chart_move),
                 );
             }
-            Command::MovePlannedLeg(command, reply) => {
+            OrderChangeCommand::MovePlannedLeg(command, reply) => {
                 respond(&reply, self.move_planned_leg(&command));
             }
-            Command::Cancel(client_order_id, reply) => {
+            OrderChangeCommand::Cancel(client_order_id, reply) => {
                 respond(&reply, self.cancel_order(&client_order_id));
             }
-            Command::CancelChecked(command, reply) => {
+            OrderChangeCommand::CancelChecked(command, reply) => {
                 respond(&reply, self.cancel_order_checked_internal(&command));
             }
-            Command::CancelAll(account_id, reply) => {
+            OrderChangeCommand::CancelAll(account_id, reply) => {
                 respond(&reply, self.cancel_all(account_id.as_ref()));
             }
-            Command::MoveBracketLevel(command, reply) => {
+            OrderChangeCommand::MoveBracketLevel(command, reply) => {
                 respond(&reply, self.move_bracket_level(&command));
             }
-            _ => {}
         }
     }
 
@@ -2600,24 +2619,20 @@ fn fold_position_checkpoint(
     }))
 }
 
-pub(crate) fn next_position(
-    current: Option<&Position>,
+struct FillBasis {
+    remaining: Option<CostBasis>,
+    closed_quantity: u64,
+    exact_share: Option<i128>,
+}
+
+fn allocate_fill_basis(
     previous_basis: Option<CostBasis>,
+    previous_quantity: i64,
+    next_quantity: i64,
+    signed_fill: i64,
+    same_direction: bool,
     fill: &Fill,
-    account: &TradingAccount,
-    instrument: &TradingInstrument,
-) -> Result<(Position, Option<CostBasis>), String> {
-    let signed_fill = fill
-        .quantity
-        .units()
-        .checked_mul(fill.side.sign())
-        .ok_or_else(|| "position quantity overflowed".to_string())?;
-    let previous_quantity = current.map_or(0, |position| position.net_quantity.units());
-    let next_quantity = previous_quantity
-        .checked_add(signed_fill)
-        .ok_or_else(|| "position quantity overflowed".to_string())?;
-    let same_direction =
-        previous_quantity == 0 || previous_quantity.signum() == signed_fill.signum();
+) -> Result<FillBasis, String> {
     let combined_scale = fill
         .price
         .scale()
@@ -2664,6 +2679,40 @@ pub(crate) fn next_position(
             scale: combined_scale,
         })
     };
+    Ok(FillBasis {
+        remaining: next_basis,
+        closed_quantity,
+        exact_share,
+    })
+}
+
+pub(crate) fn next_position(
+    current: Option<&Position>,
+    previous_basis: Option<CostBasis>,
+    fill: &Fill,
+    account: &TradingAccount,
+    instrument: &TradingInstrument,
+) -> Result<(Position, Option<CostBasis>), String> {
+    let signed_fill = fill
+        .quantity
+        .units()
+        .checked_mul(fill.side.sign())
+        .ok_or_else(|| "position quantity overflowed".to_string())?;
+    let previous_quantity = current.map_or(0, |position| position.net_quantity.units());
+    let next_quantity = previous_quantity
+        .checked_add(signed_fill)
+        .ok_or_else(|| "position quantity overflowed".to_string())?;
+    let same_direction =
+        previous_quantity == 0 || previous_quantity.signum() == signed_fill.signum();
+    let basis = allocate_fill_basis(
+        previous_basis,
+        previous_quantity,
+        next_quantity,
+        signed_fill,
+        same_direction,
+        fill,
+    )?;
+    let next_basis = basis.remaining;
     let average_entry_price = next_average_entry(
         current,
         next_basis,
@@ -2678,8 +2727,7 @@ pub(crate) fn next_position(
     );
     let realized_change = realized_change(
         current,
-        exact_share,
-        closed_quantity,
+        &basis,
         previous_quantity,
         fill,
         account,
@@ -2750,18 +2798,18 @@ fn next_average_entry(
 /// else the legacy rounded-average computation a defensive pre-basis row keeps.
 fn realized_change(
     current: Option<&Position>,
-    exact_share: Option<i128>,
-    closed_quantity: u64,
+    basis: &FillBasis,
     previous_quantity: i64,
     fill: &Fill,
     account: &TradingAccount,
     instrument: &TradingInstrument,
 ) -> Result<FixedPoint, String> {
+    let closed_quantity = basis.closed_quantity;
     let zero = FixedPoint::try_new(0, account.currency_scale).map_err(|error| error.to_string())?;
     if closed_quantity == 0 {
         return Ok(zero);
     }
-    if let Some(share) = exact_share {
+    if let Some(share) = basis.exact_share {
         let point_value = instrument
             .contract
             .point_value

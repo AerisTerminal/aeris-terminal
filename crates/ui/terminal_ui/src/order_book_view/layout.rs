@@ -157,6 +157,18 @@ pub(super) fn effective_tick_size(
     base_tick.checked_mul(multiplier).filter(|t| *t > 0)
 }
 
+fn initial_ask_rows(frame: &OrderBookFrame, ask_start: i64, tick: i64) -> Option<usize> {
+    let Some(ask) = display_best_ask(frame) else {
+        return Some(1);
+    };
+    let start = ceil_price_to_tick(ask.price, tick)?;
+    if start < ask_start {
+        return None;
+    }
+    let distance = start.checked_sub(ask_start)?;
+    Some(usize::try_from(distance / tick).ok()?.saturating_add(1))
+}
+
 /// Builds a fresh static price grid centered on `frame`'s inside market at `tick`.
 pub(super) fn build_static_price_grid(
     frame: &OrderBookFrame,
@@ -169,19 +181,7 @@ pub(super) fn build_static_price_grid(
     let ask_start = anchor_bid.checked_add(tick)?;
 
     let mut bid_rows = 1usize;
-    let mut ask_rows = 1usize;
-
-    if let Some(best_ask) = display_best_ask(frame).map(|level| level.price) {
-        let best_ask = ceil_price_to_tick(best_ask, tick)?;
-        if best_ask < ask_start {
-            return None;
-        }
-        ask_rows = ask_rows.max(
-            usize::try_from((best_ask - ask_start) / tick)
-                .ok()?
-                .saturating_add(1),
-        );
-    }
+    let mut ask_rows = initial_ask_rows(frame, ask_start, tick)?;
     for level in frame.rows.iter().filter_map(|row| row.bid.as_ref()) {
         let price = floor_price_to_tick(level.price, tick)?;
         if price <= anchor_bid {

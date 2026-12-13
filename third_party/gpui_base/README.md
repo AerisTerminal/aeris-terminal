@@ -43,18 +43,15 @@ The GPUI Component ecosystem follows the same layering idea as [shadcn](https://
 
 For example, `Button::new("save")` has no padding, background, radius, or size by default. Being unstyled is an explicit API contract, not a missing feature.
 
-## Installation
+## Aeris integration
 
-To follow the repository's development branch, use a Git dependency instead:
-
-```toml
-[dependencies]
-gpui-base = { git = "https://github.com/longbridge/gpui-component" }
-gpui = { git = "https://github.com/zed-industries/zed" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
-```
-
-`gpui-base` uses the same GPUI version as the repository. If Cargo reports incompatible GPUI types, check whether your application is pulling GPUI from a different revision.
+Aeris vendors the desktop behavior subset of [GPUI Kit](https://github.com/longbridge/gpui-kit/tree/1bc793c775fe7be41c5c796076630fc7ee3aae85/crates/base).
+The workspace supplies standalone GPUI and its sum tree at the exact revision shared with
+Aeris Charts. The input editor keeps the Aeris single-selection state, display map, undo
+history and native bridges. It uses the upstream Unicode boundary and mask algorithms.
+Buttons, switches and scrollbars use the standalone GPUI backend. The optional alternative
+backend, full editor, component gallery and upstream observation framework are omitted.
+The sections below describe upstream capabilities, some outside this subset.
 
 ### Optional Features
 

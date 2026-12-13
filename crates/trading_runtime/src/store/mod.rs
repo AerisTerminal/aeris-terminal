@@ -437,6 +437,11 @@ impl TradingStore {
 
 impl TradingStore {
     pub(super) fn checkpoint_for_shutdown(&self) -> Result<(), String> {
+        // SQLite reports -1 frame counts for a private in-memory or temporary
+        // database. There is no durable WAL to truncate in either case.
+        if self.connection.path() == Some("") {
+            return Ok(());
+        }
         let (busy, _, _) = self
             .connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
@@ -456,33 +461,15 @@ impl TradingStore {
 }
 
 impl TradingStore {
-    pub(super) fn load_state(&mut self) -> Result<StoredState, String> {
-        let revision = self.metadata("revision")?;
-        let next_sequence = self.metadata("next_sequence")?;
-        let accounts = self.load_accounts()?;
-        let instruments = self.load_instruments()?;
-        let market_routes = self.load_market_routes()?;
-        let orders = self.load_orders()?;
-        let order_events = self.load_events()?;
-        let fills = self.load_fills()?;
-        let fill_accounting = self.load_fill_accounting()?;
-        let trade_cycles = self.load_trade_cycles()?;
-        let positions = self.load_positions()?;
-        let ledger_tables = self.ledger_tables_present()?;
-        let cost_basis = if ledger_tables {
-            self.load_cost_basis()?
+    pub(super) fn load_state(&mut self) -> Result<StoredState, StoreError> {
+        let (cost_basis, ledger_entries, fee_schedules) = if self.ledger_tables_present()? {
+            (
+                self.load_cost_basis()?,
+                self.load_ledger_entries()?,
+                self.load_fee_schedules()?,
+            )
         } else {
-            BTreeMap::new()
-        };
-        let ledger_entries = if ledger_tables {
-            self.load_ledger_entries()?
-        } else {
-            Vec::new()
-        };
-        let fee_schedules = if ledger_tables {
-            self.load_fee_schedules()?
-        } else {
-            BTreeMap::new()
+            Default::default()
         };
         let (position_checkpoints, ledger_checkpoints, equity_rings) =
             if self.checkpoint_tables_present()? {
@@ -492,30 +479,8 @@ impl TradingStore {
                     ledger::load_equity_rings(&self.connection)?,
                 )
             } else {
-                (BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+                Default::default()
             };
-        let broker_order_ids = self.load_broker_order_ids()?;
-        let broker_brackets = self.load_broker_brackets()?;
-        let venue_generation = self.metadata("venue_generation")?;
-        let broker_balances = self.load_broker_balances()?;
-        let unresolved_contracts = self.load_unresolved_contracts()?;
-        let risk_profiles = self.load_risk_profiles()?;
-        let risk_locks = self.load_risk_locks()?;
-        let risk_rule_states = self.load_risk_rule_states()?;
-        // A gated pre-group store stops at V23 and has no risk_sessions table yet; its
-        // sessions are seeded from the profiles once the post-group chain lands.
-        let risk_sessions = if self.risk_sessions_table_present()? {
-            self.load_risk_sessions()?
-        } else {
-            BTreeMap::new()
-        };
-        let session_plans = self.load_session_plans()?;
-        let discipline_states = self.load_discipline_states()?;
-        let trade_copiers = self.load_trade_copiers()?;
-        let strategy_templates = self.load_strategy_templates()?;
-        let order_templates = self
-            .load_order_templates()
-            .map_err(|error| error.to_string())?;
         let order_groups = self.load_order_groups()?;
         let active_group_ids = order_groups
             .iter()
@@ -523,36 +488,41 @@ impl TradingStore {
             .map(|(id, _)| id.clone())
             .collect();
         Ok(StoredState {
-            revision,
-            next_sequence,
-            accounts,
-            instruments,
-            market_routes,
-            orders: crate::book::OrderBook::from_stored(orders, broker_order_ids),
-            order_events,
-            fills,
-            fill_accounting,
-            trade_cycles,
-            positions,
+            revision: self.metadata("revision")?,
+            next_sequence: self.metadata("next_sequence")?,
+            accounts: self.load_accounts()?,
+            instruments: self.load_instruments()?,
+            market_routes: self.load_market_routes()?,
+            orders: crate::book::OrderBook::from_stored(
+                self.load_orders()?,
+                self.load_broker_order_ids()?,
+            ),
+            order_events: self.load_events()?,
+            fills: self.load_fills()?,
+            fill_accounting: self.load_fill_accounting()?,
+            trade_cycles: self.load_trade_cycles()?,
+            positions: self.load_positions()?,
             cost_basis,
             ledger_entries,
             fee_schedules,
             position_checkpoints,
             ledger_checkpoints,
             equity_rings,
-            broker_brackets,
-            venue_generation,
-            broker_balances,
-            unresolved_contracts,
-            risk_profiles,
-            risk_locks,
-            risk_rule_states,
-            risk_sessions,
-            session_plans,
-            discipline_states,
-            trade_copiers,
-            strategy_templates,
-            order_templates,
+            broker_brackets: self.load_broker_brackets()?,
+            venue_generation: self.metadata("venue_generation")?,
+            broker_balances: self.load_broker_balances()?,
+            unresolved_contracts: self.load_unresolved_contracts()?,
+            risk_profiles: self.load_risk_profiles()?,
+            risk_locks: self.load_risk_locks()?,
+            risk_rule_states: self.load_risk_rule_states()?,
+            risk_sessions: self.load_risk_sessions()?,
+            session_plans: self.load_session_plans()?,
+            discipline_states: self.load_discipline_states()?,
+            trade_copiers: self.load_trade_copiers()?,
+            strategy_templates: self.load_strategy_templates()?,
+            order_templates: self
+                .load_order_templates()
+                .map_err(|error| error.to_string())?,
             order_groups,
             active_group_ids,
         })
@@ -822,8 +792,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn v22_group_schema_migration_preserves_existing_order_and_legacy_bracket() {
+    fn v22_awaiting_bracket_fixture() -> Connection {
         let connection = Connection::open_in_memory().expect("fixture");
         connection
             .pragma_update(None, "foreign_keys", "ON")
@@ -844,6 +813,12 @@ mod tests {
                     VALUES ('client','{}','client','[]','awaiting_entry');",
             )
             .expect("previous schema facts");
+        connection
+    }
+
+    #[test]
+    fn v22_group_schema_migration_preserves_existing_order_and_legacy_bracket() {
+        let connection = v22_awaiting_bracket_fixture();
         let mut store = TradingStore {
             connection,
             retention: TradingRetention::default(),
@@ -947,6 +922,43 @@ mod tests {
         );
     }
 
+    fn assert_migrated_cash_balance(store: &TradingStore) {
+        assert_eq!(
+            migrated_ledger_entries(store, "cash"),
+            vec![
+                (
+                    "migration-deposit-cash".to_string(),
+                    "deposit".to_string(),
+                    1_000_000,
+                    2,
+                    None,
+                    1
+                ),
+                (
+                    "migration-pnl-fill-exit".to_string(),
+                    "realized_pnl".to_string(),
+                    300,
+                    2,
+                    Some("fill-exit".to_string()),
+                    20
+                ),
+            ]
+        );
+        assert_eq!(migrated_ledger_entries(store, "flat"), Vec::new());
+        // The computed balance matches the pre-migration balance: starting equity plus the
+        // recorded realized total.
+        let balance: i64 = store
+            .connection
+            .query_row(
+                "SELECT COALESCE(SUM(amount_units), 0) FROM ledger_entries
+                 WHERE account_id = 'cash'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("balance");
+        assert_eq!(balance, 1_000_300);
+    }
+
     #[test]
     fn v23_ledger_backfill_preserves_balances_and_positions() {
         // VAL-TRD-056: a funded fixture migrates to a ledger whose computed balance matches
@@ -975,40 +987,7 @@ mod tests {
             .expect("version");
         assert_eq!(version, SCHEMA_VERSION);
 
-        assert_eq!(
-            migrated_ledger_entries(&store, "cash"),
-            vec![
-                (
-                    "migration-deposit-cash".to_string(),
-                    "deposit".to_string(),
-                    1_000_000,
-                    2,
-                    None,
-                    1
-                ),
-                (
-                    "migration-pnl-fill-exit".to_string(),
-                    "realized_pnl".to_string(),
-                    300,
-                    2,
-                    Some("fill-exit".to_string()),
-                    20
-                ),
-            ]
-        );
-        assert_eq!(migrated_ledger_entries(&store, "flat"), Vec::new());
-        // The computed balance matches the pre-migration balance: starting equity plus the
-        // recorded realized total.
-        let balance: i64 = store
-            .connection
-            .query_row(
-                "SELECT COALESCE(SUM(amount_units), 0) FROM ledger_entries
-                 WHERE account_id = 'cash'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("balance");
-        assert_eq!(balance, 1_000_300);
+        assert_migrated_cash_balance(&store);
         // Positions keep their exact values and gain the exact integer cost basis:
         // average price times open quantity.
         assert_eq!(
@@ -1126,10 +1105,9 @@ mod tests {
             .expect("fixture history");
     }
 
-    fn migrated_ledger_entries(
-        store: &TradingStore,
-        account: &str,
-    ) -> Vec<(String, String, i64, i64, Option<String>, i64)> {
+    type MigratedLedgerEntry = (String, String, i64, i64, Option<String>, i64);
+
+    fn migrated_ledger_entries(store: &TradingStore, account: &str) -> Vec<MigratedLedgerEntry> {
         let mut statement = store
             .connection
             .prepare(
@@ -1197,8 +1175,8 @@ mod tests {
         store.put_instrument(&instrument).expect("instrument");
         let key = (account.id.clone(), instrument.instrument_id.clone());
         let position = Position {
-            account_id: account.id.clone(),
-            instrument_id: instrument.instrument_id.clone(),
+            account_id: account.id,
+            instrument_id: instrument.instrument_id,
             net_quantity: FixedPoint::try_new(3, 0).expect("quantity"),
             average_entry_price: Some(FixedPoint::try_new(10_002, 2).expect("average")),
             realized_pnl: FixedPoint::try_new(0, 2).expect("realized"),
@@ -1300,8 +1278,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn v20_route_and_fill_fixture_backfills_v21_accounting() {
+    fn v20_accounting_fixture() -> PathBuf {
         let path = temporary_database("v20-accounting");
         let connection = Connection::open(&path).expect("fixture");
         create_schema_at(&connection, 20);
@@ -1326,6 +1303,12 @@ mod tests {
             )
             .expect("v20 fixture rows");
         drop(connection);
+        path
+    }
+
+    #[test]
+    fn v20_route_and_fill_fixture_backfills_v21_accounting() {
+        let path = v20_accounting_fixture();
         let store = TradingStore::open(&path, TradingRetention::default()).expect("migrate v20");
         let accounting: (i64, i64, i64) = store
             .connection
@@ -1381,8 +1364,7 @@ mod tests {
         fs::remove_dir_all(path.parent().expect("parent")).expect("fixture cleanup");
     }
 
-    #[test]
-    fn v21_lifecycle_fixture_migrates_to_v22_without_losing_events_or_orders() {
+    fn v21_lifecycle_fixture() -> PathBuf {
         let path = temporary_database("v21-lifecycle");
         let connection = Connection::open(&path).expect("fixture");
         create_schema_at(&connection, 21);
@@ -1410,6 +1392,12 @@ mod tests {
             )
             .expect("fixture facts");
         drop(connection);
+        path
+    }
+
+    #[test]
+    fn v21_lifecycle_fixture_migrates_to_v22_without_losing_events_or_orders() {
+        let path = v21_lifecycle_fixture();
 
         let store = TradingStore::open(&path, TradingRetention::default()).expect("migration");
         let version: u32 = store
@@ -1430,6 +1418,29 @@ mod tests {
             (revision, accepted, updated, terminal),
             (1, 200, 200, Some(250))
         );
+        assert_migrated_lifecycle_events(&store);
+        for table in ["orders", "order_events"] {
+            let count: u32 = store
+                .connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("row count");
+            assert_eq!(count, if table == "orders" { 3 } else { 5 });
+        }
+        let backup = path.parent().expect("parent").join("backups");
+        assert!(backup.read_dir().expect("backups").any(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with("trading-v21-")
+        }));
+        drop(store);
+        fs::remove_dir_all(path.parent().expect("parent")).expect("fixture cleanup");
+    }
+
+    fn assert_migrated_lifecycle_events(store: &TradingStore) {
         let events: Vec<(String, Option<String>, Option<String>)> = store
             .connection
             .prepare("SELECT detail, reason_code, reason_json FROM order_events WHERE detail IS NOT NULL ORDER BY sequence")
@@ -1459,30 +1470,10 @@ mod tests {
                 ),
             ]
         );
-        assert_migrated_event_reasons(&store);
-        for table in ["orders", "order_events"] {
-            let count: u32 = store
-                .connection
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .expect("row count");
-            assert_eq!(count, if table == "orders" { 3 } else { 5 });
-        }
-        let backup = path.parent().expect("parent").join("backups");
-        assert!(backup.read_dir().expect("backups").any(|entry| {
-            entry
-                .expect("entry")
-                .file_name()
-                .to_string_lossy()
-                .starts_with("trading-v21-")
-        }));
-        drop(store);
-        fs::remove_dir_all(path.parent().expect("parent")).expect("fixture cleanup");
+        assert_migrated_event_reasons(store);
     }
 
-    #[test]
-    fn v26_risk_state_migrates_to_v27_sessions_and_lock_kinds() {
+    fn v26_risk_fixture() -> PathBuf {
         let path = temporary_database("v26-risk-sessions");
         let connection = Connection::open(&path).expect("fixture");
         create_schema_at(&connection, 26);
@@ -1506,6 +1497,12 @@ mod tests {
             )
             .expect("fixture facts");
         drop(connection);
+        path
+    }
+
+    #[test]
+    fn v26_risk_state_migrates_to_v27_sessions_and_lock_kinds() {
+        let path = v26_risk_fixture();
 
         let store = TradingStore::open(&path, TradingRetention::default()).expect("migration");
         let version: u32 = store
@@ -1564,8 +1561,7 @@ mod tests {
         fs::remove_dir_all(path.parent().expect("parent")).expect("fixture cleanup");
     }
 
-    #[test]
-    fn v33_risk_profiles_migrate_to_v34_without_prop_firm_rules_and_then_store_them() {
+    fn v33_profile_fixture() -> PathBuf {
         let path = temporary_database("v33-prop-firm-rules");
         let connection = Connection::open(&path).expect("fixture");
         create_schema_at(&connection, 33);
@@ -1587,6 +1583,12 @@ mod tests {
             )
             .expect("fixture facts");
         drop(connection);
+        path
+    }
+
+    #[test]
+    fn v33_risk_profiles_migrate_to_v34_without_prop_firm_rules_and_then_store_them() {
+        let path = v33_profile_fixture();
 
         let mut store = TradingStore::open(&path, TradingRetention::default()).expect("migration");
         let version: u32 = store
@@ -2094,6 +2096,16 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_checkpoint_accepts_an_in_memory_store_without_a_wal() {
+        let store = TradingStore::open(
+            std::path::Path::new(":memory:"),
+            TradingRetention::default(),
+        )
+        .expect("in-memory store opens");
+        store.checkpoint_for_shutdown().expect("no WAL to truncate");
+    }
+
+    #[test]
     fn shutdown_checkpoint_truncates_wal() {
         let path = temporary_database("checkpoint");
         let store =
@@ -2156,8 +2168,7 @@ mod tests {
         assert_eq!(restored.instrument_class, InstrumentClass::Future);
     }
 
-    #[test]
-    fn current_schema_migrates_historical_order_fill_progress() {
+    fn historical_fill_fixture() -> Connection {
         let connection = Connection::open_in_memory().expect("in-memory database");
         connection
             .execute_batch(INITIAL_SCHEMA)
@@ -2197,6 +2208,12 @@ mod tests {
                     5000, 2, 4, 0, 1, '{}');",
             )
             .expect("historical fill");
+        connection
+    }
+
+    #[test]
+    fn current_schema_migrates_historical_order_fill_progress() {
+        let connection = historical_fill_fixture();
 
         let mut store = TradingStore {
             connection,
@@ -2240,8 +2257,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn migration_v18_preserves_v17_rows_and_adds_empty_broker_tables() {
+    fn v17_broker_upgrade_fixture() -> Connection {
         let connection = Connection::open_in_memory().expect("in-memory database");
         connection
             .execute_batch(INITIAL_SCHEMA)
@@ -2292,6 +2308,12 @@ mod tests {
                     VALUES ('note','record',1,1,'{}');",
             )
             .expect("v17 rows");
+        connection
+    }
+
+    #[test]
+    fn migration_v18_preserves_v17_rows_and_adds_empty_broker_tables() {
+        let connection = v17_broker_upgrade_fixture();
         let mut store = TradingStore {
             connection,
             retention: TradingRetention::default(),
@@ -2361,8 +2383,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn broker_history_cascades_with_retired_orders_and_account() {
+    fn current_store_with_foreign_keys() -> TradingStore {
         let connection = Connection::open_in_memory().expect("in-memory database");
         connection
             .pragma_update(None, "foreign_keys", "ON")
@@ -2375,6 +2396,12 @@ mod tests {
         store
             .complete_post_group_migrations()
             .expect("post-group migrations complete");
+        store
+    }
+
+    #[test]
+    fn broker_history_cascades_with_retired_orders_and_account() {
+        let store = current_store_with_foreign_keys();
         store
             .connection
             .execute_batch(

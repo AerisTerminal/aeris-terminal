@@ -710,8 +710,7 @@ fn note(text: impl Into<SharedString>, color: ThemeColor) -> AnyElement {
 fn account_menu(
     app: &Entity<WorkspaceSurface>,
     id: &'static str,
-    trigger: Button,
-    open: bool,
+    (trigger, open): (Button, bool),
     choices: Vec<(TradingAccountId, String, bool)>,
     choose: fn(
         &mut WorkspaceSurface,
@@ -807,8 +806,7 @@ fn source_dropdown(
     account_menu(
         app,
         "trade_copier_source",
-        trigger,
-        open,
+        (trigger, open),
         choices,
         WorkspaceSurface::choose_trade_copier_source,
         theme,
@@ -994,8 +992,7 @@ fn add_target_row(
         account_menu(
             app,
             "trade_copier_add_target",
-            trigger,
-            open,
+            (trigger, open),
             choices,
             WorkspaceSurface::add_trade_copier_target,
             theme,

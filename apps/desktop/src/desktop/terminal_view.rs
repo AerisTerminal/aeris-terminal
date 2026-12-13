@@ -132,38 +132,12 @@ impl TerminalApp {
             | CommandId::ChartArea
             | CommandId::ChartBaseline
             | CommandId::ChartHeikinAshi
-            | CommandId::ChartFootprint => {
-                let chart_type = match command {
-                    CommandId::ChartCandles => ChartType::Candles,
-                    CommandId::ChartBars => ChartType::Bars,
-                    CommandId::ChartLine => ChartType::Line,
-                    CommandId::ChartArea => ChartType::Area,
-                    CommandId::ChartBaseline => ChartType::Baseline,
-                    CommandId::ChartHeikinAshi => ChartType::HeikinAshi,
-                    CommandId::ChartFootprint => ChartType::Footprint,
-                    _ => unreachable!(),
-                };
-                surface.update(cx, |surface, surface_cx| {
-                    surface.set_chart_type(chart_type, surface_cx);
-                });
-            }
-            CommandId::Interval1Minute
+            | CommandId::ChartFootprint
+            | CommandId::Interval1Minute
             | CommandId::Interval5Minutes
             | CommandId::Interval15Minutes
             | CommandId::Interval1Hour
-            | CommandId::Interval1Day => {
-                let interval = match command {
-                    CommandId::Interval1Minute => ChartInterval::Minute1,
-                    CommandId::Interval5Minutes => ChartInterval::Minute5,
-                    CommandId::Interval15Minutes => ChartInterval::Minute15,
-                    CommandId::Interval1Hour => ChartInterval::Hour1,
-                    CommandId::Interval1Day => ChartInterval::Day1,
-                    _ => unreachable!(),
-                };
-                surface.update(cx, |surface, surface_cx| {
-                    surface.select_interval(interval, surface_cx);
-                });
-            }
+            | CommandId::Interval1Day => self.apply_chart_command(command, cx),
             CommandId::ToggleFullscreen => {
                 window.toggle_fullscreen();
                 self.window.chrome_focus().focus(window, cx);
@@ -203,18 +177,53 @@ impl TerminalApp {
             | CommandId::SellMarket
             | CommandId::CancelAll
             | CommandId::FlattenAccount
-            | CommandId::KillSwitch => {
-                let hotkey = match command {
-                    CommandId::BuyMarket => TradingHotkey::BuyMarket,
-                    CommandId::SellMarket => TradingHotkey::SellMarket,
-                    CommandId::CancelAll => TradingHotkey::CancelAll,
-                    CommandId::FlattenAccount => TradingHotkey::FlattenAccount,
-                    _ => TradingHotkey::KillSwitch,
-                };
-                self.window.chrome_focus().focus(window, cx);
-                self.run_trading_hotkey(hotkey, window, cx);
-            }
+            | CommandId::KillSwitch => self.run_trading_command(command, window, cx),
         }
+    }
+    fn run_trading_command(
+        &mut self,
+        command: CommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hotkey = match command {
+            CommandId::BuyMarket => TradingHotkey::BuyMarket,
+            CommandId::SellMarket => TradingHotkey::SellMarket,
+            CommandId::CancelAll => TradingHotkey::CancelAll,
+            CommandId::FlattenAccount => TradingHotkey::FlattenAccount,
+            CommandId::KillSwitch => TradingHotkey::KillSwitch,
+            _ => unreachable!("only trading commands are routed here"),
+        };
+        self.window.chrome_focus().focus(window, cx);
+        self.run_trading_hotkey(hotkey, window, cx);
+    }
+    fn apply_chart_command(&self, command: CommandId, cx: &mut Context<Self>) {
+        let surface = self.active_surface();
+        surface.update(cx, |surface, cx| match command {
+            CommandId::ChartCandles => surface.set_chart_type(ChartType::Candles, cx),
+            CommandId::ChartBars => surface.set_chart_type(ChartType::Bars, cx),
+            CommandId::ChartLine => surface.set_chart_type(ChartType::Line, cx),
+            CommandId::ChartArea => surface.set_chart_type(ChartType::Area, cx),
+            CommandId::ChartBaseline => surface.set_chart_type(ChartType::Baseline, cx),
+            CommandId::ChartHeikinAshi => surface.set_chart_type(ChartType::HeikinAshi, cx),
+            CommandId::ChartFootprint => surface.set_chart_type(ChartType::Footprint, cx),
+            CommandId::Interval1Minute => {
+                surface.select_interval(ChartInterval::Minute1, cx);
+            }
+            CommandId::Interval5Minutes => {
+                surface.select_interval(ChartInterval::Minute5, cx);
+            }
+            CommandId::Interval15Minutes => {
+                surface.select_interval(ChartInterval::Minute15, cx);
+            }
+            CommandId::Interval1Hour => {
+                surface.select_interval(ChartInterval::Hour1, cx);
+            }
+            CommandId::Interval1Day => {
+                surface.select_interval(ChartInterval::Day1, cx);
+            }
+            _ => unreachable!("only chart commands are routed here"),
+        });
     }
 
     pub(super) fn execute_command_palette_query(
@@ -293,20 +302,6 @@ impl TerminalApp {
         if self.study_editor.is_some() {
             self.sync_strategy_tester_charts(true, cx);
         }
-    }
-
-    fn rendered_command_palette(&self, terminal: &Entity<Self>, cx: &App) -> Option<AnyElement> {
-        self.overlays.command_palette_selection().map(|selection| {
-            command_palette_layer(
-                terminal,
-                self.overlays.command_palette_input(),
-                selection,
-                self.overlays.command_palette_message().map(str::to_string),
-                &self.chrome.preferences().shortcut_overrides,
-                &self.theme,
-                cx,
-            )
-        })
     }
 
     fn rendered_title_bar(&self, terminal: &Entity<Self>, window: &Window, cx: &App) -> AnyElement {
@@ -397,7 +392,6 @@ impl TerminalApp {
         cx: &App,
     ) -> Option<AnyElement> {
         chrome_overlay_layer(
-            active.read(cx),
             active,
             ChromeOverlayHost {
                 connections: accounts_panel::ConnectionsView {
@@ -662,7 +656,6 @@ impl TerminalApp {
         if let Some(start_page) = self.rendered_start_page(terminal, cx) {
             return self.rendered_start_page_view(terminal, start_page, window, cx);
         }
-        let terminal = terminal.clone();
         let pane_count = self.tabs.active().panes.len();
         let active = self.active_surface();
         let workspace = active.read(cx);
@@ -679,74 +672,35 @@ impl TerminalApp {
         // slides; its animation redraws this view every frame, so the anchor follows it.
         let title_bar_row_height = placement.row_height(self.window.title_bar().visibility_at(now));
         let overlay =
-            self.rendered_chrome_overlay(&terminal, &active, title_bar_row_height, window, cx);
+            self.rendered_chrome_overlay(terminal, &active, title_bar_row_height, window, cx);
         let (context_menu, settings_menu) = self.chart_surface_menus(
-            &terminal,
+            terminal,
             pane_count,
             chart_has_market_data,
             window.viewport_size(),
             cx,
         );
-        let platform_menu = self.platform_menu_overlay(&terminal, window.viewport_size(), cx);
-        let drawing_tool_menu = self.drawing_tool_menu_overlay(&terminal, window, cx);
+        let drawing_tool_menu = self.drawing_tool_menu_overlay(terminal, window, cx);
         let chart_top = if self.window.chart_fullscreen() {
             title_bar_row_height
         } else {
             title_bar_row_height + chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP
         };
-        let drawing_favorites = self.drawing_favorites_overlay(&terminal, chart_top, window, cx);
-        let drawing_context = self.drawing_context_overlay(&terminal, chart_top, window, cx);
-        let dialogs = self.terminal_dialog_layers(&terminal, window.viewport_size(), cx);
+        let drawing_favorites = self.drawing_favorites_overlay(terminal, chart_top, window, cx);
+        let drawing_context = self.drawing_context_overlay(terminal, chart_top, window, cx);
+        let dialogs = self.terminal_dialog_layers(terminal, window.viewport_size(), cx);
         let (title_bar, frameless_reveal_zone) =
-            self.rendered_title_bars(&terminal, window, placement, now, cx);
-        let header = self.rendered_header(&terminal, &active, cx);
-        let bottom_panel = self.rendered_bottom_panel(&terminal, &active, cx);
-        let market = self.rendered_market_area(&terminal, &active, cx);
+            self.rendered_title_bars(terminal, window, placement, now, cx);
         let fullscreen_hint = fullscreen_hint_layer(self.window.fullscreen_hint(), &self.theme);
-        let shell_menus = self.shell_menu_overlays(&terminal, window.viewport_size(), cx);
-        if self.window.chart_fullscreen() {
-            // Every chart in the workspace layout fills the window below the title bar and
-            // its tabs; a pane maximized with Alt+click stays the only one shown, exactly as
-            // in the docked workspace.
-            let workspace = self.tabs.active();
-            let toaster = self.notices.toaster();
-            let charts = workspace_pane_grid(
-                &terminal,
-                workspace,
-                PanelEdges::default(),
-                toaster,
-                &self.theme,
-                cx,
-            );
-            return self
-                .page_root()
-                .children(title_bar)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .bg(gpui_color(self.theme.colors.surface_backdrop))
-                        .child(charts),
-                )
-                .children(drawing_favorites)
-                .children(drawing_context)
-                .children(fullscreen_hint)
-                .children(overlay)
-                .children(frameless_reveal_zone)
-                .children(context_menu)
-                .children(settings_menu)
-                .children(drawing_tool_menu)
-                .children(dialogs);
-        }
+        let fullscreen = self.window.chart_fullscreen();
+        let body = if fullscreen {
+            self.fullscreen_charts(terminal, cx)
+        } else {
+            self.docked_workspace(terminal, &active, cx)
+        };
         self.page_root()
             .children(title_bar)
-            .child(
-                self.terminal_page_body()
-                    .child(header)
-                    .child(div().flex_1().min_h_0().overflow_hidden().child(market))
-                    .child(bottom_panel),
-            )
+            .child(body)
             .children(drawing_favorites)
             .children(drawing_context)
             .children(fullscreen_hint)
@@ -755,9 +709,46 @@ impl TerminalApp {
             .children(context_menu)
             .children(settings_menu)
             .children(drawing_tool_menu)
-            .children(platform_menu)
-            .children(shell_menus)
+            .when(!fullscreen, |root| {
+                root.children(self.platform_menu_overlay(terminal, window.viewport_size(), cx))
+                    .children(self.shell_menu_overlays(terminal, window.viewport_size(), cx))
+            })
             .children(dialogs)
+    }
+    fn docked_workspace(
+        &self,
+        terminal: &Entity<Self>,
+        active: &Entity<WorkspaceSurface>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let header = self.rendered_header(terminal, active, cx);
+        let bottom_panel = self.rendered_bottom_panel(terminal, active, cx);
+        let market = self.rendered_market_area(terminal, active, cx);
+        self.terminal_page_body()
+            .child(header)
+            .child(div().flex_1().min_h_0().overflow_hidden().child(market))
+            .child(bottom_panel)
+    }
+    fn fullscreen_charts(&self, terminal: &Entity<Self>, cx: &mut Context<Self>) -> Div {
+        // Every chart in the workspace layout fills the window below the title bar and
+        // its tabs; a pane maximized with Alt+click stays the only one shown, exactly as
+        // in the docked workspace.
+        let workspace = self.tabs.active();
+        let toaster = self.notices.toaster();
+        let charts = workspace_pane_grid(
+            terminal,
+            workspace,
+            PanelEdges::default(),
+            toaster,
+            &self.theme,
+            cx,
+        );
+        div()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(gpui_color(self.theme.colors.surface_backdrop))
+            .child(charts)
     }
 
     /// The terminal page's window-level dialogs in paint order. Chart-only fullscreen draws the
@@ -1202,6 +1193,20 @@ fn workspace_tab_surface_colors(theme: &AerisTheme) -> (ThemeColor, ThemeColor) 
     )
 }
 
+fn tab_chrome(state: &WorkspaceTabRenderState, tab_id: u64, width: f32) -> Tab {
+    let theme = state.theme;
+    let (resting_fill, selected_fill) = workspace_tab_surface_colors(&theme);
+    Tab::new(("workspace_tab", tab_id), &theme)
+        .chrome(resting_fill, selected_fill)
+        .selected(Some(state.index) == state.active)
+        .min_w(px(width))
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .text_sm()
+}
 fn workspace_tab(
     terminal: &Entity<TerminalApp>,
     workspace: &WorkspaceTab,
@@ -1214,7 +1219,6 @@ fn workspace_tab(
     let drag_enabled = state.drag_enabled;
     let theme = state.theme;
     let tab_id = workspace.id;
-    let selected = Some(index) == state.active;
     let select_terminal = terminal.clone();
     let key_terminal = terminal.clone();
     let middle_click_terminal = terminal.clone();
@@ -1222,17 +1226,7 @@ fn workspace_tab(
     let drag = WorkspaceTabDrag { tab_id };
     let tab_focus = workspace.focus.clone();
     let mouse_focus = workspace.focus.clone();
-    let (resting_fill, selected_fill) = workspace_tab_surface_colors(&theme);
-    Tab::new(("workspace_tab", tab_id), &theme)
-        .chrome(resting_fill, selected_fill)
-        .selected(selected)
-        .min_w(px(width))
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .text_sm()
+    tab_chrome(state, tab_id, width)
         .track_focus(&tab_focus)
         .aria_label(aria_label)
         .aria_position_in_set(index + 1)
@@ -1278,17 +1272,26 @@ fn workspace_tab(
         .into_any_element()
 }
 
-pub(super) fn workspace_tab_strip(
-    terminal: &Entity<TerminalApp>,
-    state: &WorkspaceTabBarState<'_>,
-    window: &Window,
-    cx: &App,
-) -> impl IntoElement + use<> {
-    let workspaces = state.workspaces;
-    let enabled = state.enabled;
+fn workspace_tab_list() -> gpui::Stateful<Div> {
+    div()
+        .id("workspace_tab_list")
+        .h_full()
+        .min_w_0()
+        .flex_none()
+        .flex()
+        .items_end()
+        .gap(px(tab_strip::WORKSPACE_TAB_GAP))
+        .pl(px(tab_strip::WORKSPACE_TAB_STRIP_PADDING_LEFT))
+        .overflow_x_hidden()
+        .role(Role::TabList)
+        .aria_label(tr!(panels::WORKSPACES))
+        .aria_orientation(Orientation::Horizontal)
+        .tab_group()
+}
+fn workspace_tab_visuals(state: &WorkspaceTabBarState<'_>, cx: &App) -> Vec<WorkspaceTabVisual> {
     let theme = state.theme;
-    let close_drag_enabled = workspace_tab_close_drag_enabled(workspaces.len());
-    let visuals: Vec<_> = workspaces
+    state
+        .workspaces
         .iter()
         .enumerate()
         .map(|(index, workspace)| {
@@ -1300,7 +1303,43 @@ pub(super) fn workspace_tab_strip(
             };
             workspace_tab_content(workspace, page, unsaved, state.market_summaries, &theme, cx)
         })
-        .collect();
+        .collect()
+}
+type WorkspaceTabVisual = (String, String, Div, Option<String>);
+fn draggable_tab_list(
+    terminal: &Entity<TerminalApp>,
+    drag_widths: Vec<f32>,
+) -> gpui::Stateful<Div> {
+    let move_terminal = terminal.clone();
+    let end_terminal = terminal.clone();
+    workspace_tab_list()
+        .on_drag_move::<WorkspaceTabDrag>(move |event, _, cx| {
+            let tab_id = event.drag(cx).tab_id;
+            move_terminal.update(cx, |terminal, cx| {
+                terminal.move_workspace_drag(
+                    tab_id,
+                    f32::from(event.event.position.x),
+                    f32::from(event.bounds.left()),
+                    &drag_widths,
+                    cx,
+                );
+            });
+        })
+        .on_drop(move |_: &WorkspaceTabDrag, window, cx| {
+            end_terminal.update(cx, |terminal, cx| terminal.end_workspace_drag(window, cx));
+        })
+}
+pub(super) fn workspace_tab_strip(
+    terminal: &Entity<TerminalApp>,
+    state: &WorkspaceTabBarState<'_>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let workspaces = state.workspaces;
+    let enabled = state.enabled;
+    let theme = state.theme;
+    let close_drag_enabled = workspace_tab_close_drag_enabled(workspaces.len());
+    let visuals = workspace_tab_visuals(state, cx);
     let tab_widths = workspace_tab_widths(
         &visuals,
         state.unsaved,
@@ -1333,38 +1372,8 @@ pub(super) fn workspace_tab_strip(
                 tab_widths[index],
             )
         });
-    let move_terminal = terminal.clone();
-    let end_terminal = terminal.clone();
     let add_enabled = enabled && workspaces.len() < MAXIMUM_OPEN_WORKSPACES;
-    div()
-        .id("workspace_tab_list")
-        .h_full()
-        .min_w_0()
-        .flex_none()
-        .flex()
-        .items_end()
-        .gap(px(tab_strip::WORKSPACE_TAB_GAP))
-        .pl(px(tab_strip::WORKSPACE_TAB_STRIP_PADDING_LEFT))
-        .overflow_x_hidden()
-        .role(Role::TabList)
-        .aria_label(tr!(panels::WORKSPACES))
-        .aria_orientation(Orientation::Horizontal)
-        .tab_group()
-        .on_drag_move::<WorkspaceTabDrag>(move |event, _, cx| {
-            let tab_id = event.drag(cx).tab_id;
-            move_terminal.update(cx, |terminal, cx| {
-                terminal.move_workspace_drag(
-                    tab_id,
-                    f32::from(event.event.position.x),
-                    f32::from(event.bounds.left()),
-                    &drag_widths,
-                    cx,
-                );
-            });
-        })
-        .on_drop(move |_: &WorkspaceTabDrag, window, cx| {
-            end_terminal.update(cx, |terminal, cx| terminal.end_workspace_drag(window, cx));
-        })
+    draggable_tab_list(terminal, drag_widths)
         .children(enabled.then_some(tabs).into_iter().flatten())
         .children(
             state
@@ -1455,8 +1464,7 @@ fn start_page_tab(terminal: &Entity<TerminalApp>, shown: bool, theme: &AerisThem
 }
 
 pub(super) fn terminal_root(
-    bootstrap: MarketWorkerStartup,
-    market_worker: MarketDataWorker,
+    market: (MarketWorkerStartup, MarketDataWorker),
     workspace_factory: Option<engine_market_worker::WorkspaceMarketFactory>,
     lifecycle: &DesktopLifecycle,
     chart_chrome: chart_chrome::ChartChromePreferences,
@@ -1464,8 +1472,7 @@ pub(super) fn terminal_root(
     cx: &mut App,
 ) -> Entity<TerminalApp> {
     let surface = workspace_surface_entity(
-        bootstrap,
-        market_worker,
+        market,
         lifecycle,
         chart_chrome,
         WorkspaceSurfaceRestore::default(),
@@ -1501,11 +1508,13 @@ pub(super) fn terminal_root(
             workspace_factory,
             workspace_shell: WorkspaceShellKind::Window,
             chart_chrome,
-            chart_settings_templates: Vec::new(),
+            templates: saved_workspace::SavedWorkspaceTemplates {
+                chart_settings: Vec::new(),
+                drawings: Vec::new(),
+                drawing_tool_defaults: Vec::new(),
+                indicators: Vec::new(),
+            },
             watchlist_entries: Vec::new(),
-            drawing_templates: Vec::new(),
-            drawing_tool_defaults: Vec::new(),
-            indicator_templates: Vec::new(),
             saved_layouts: Vec::new(),
             workspace_notice: None,
             restore_outcome: local_state::RestoreOutcome::Restored,
@@ -1525,11 +1534,8 @@ pub(super) struct TerminalShellInit {
     pub(super) workspace_factory: Option<engine_market_worker::WorkspaceMarketFactory>,
     pub(super) workspace_shell: WorkspaceShellKind,
     pub(super) chart_chrome: chart_chrome::ChartChromePreferences,
-    pub(super) chart_settings_templates: Vec<WorkspaceChartSettingsTemplateState>,
+    pub(super) templates: saved_workspace::SavedWorkspaceTemplates,
     pub(super) watchlist_entries: Vec<WorkspaceWatchlistEntryState>,
-    pub(super) drawing_templates: Vec<WorkspaceDrawingTemplateState>,
-    pub(super) drawing_tool_defaults: Vec<WorkspaceDrawingToolDefaultState>,
-    pub(super) indicator_templates: Vec<WorkspaceIndicatorTemplateState>,
     /// A tab showing no layout of this library is given a new one.
     pub(super) saved_layouts: Vec<WorkspaceSavedLayoutState>,
     pub(super) workspace_notice: Option<String>,
@@ -1606,6 +1612,7 @@ pub(super) fn restored_workspace_shell_plan(
 }
 
 pub(super) struct WorkspaceTabsRestore<'a> {
+    pub(super) chart_chrome: chart_chrome::ChartChromePreferences,
     pub(super) state: &'a WorkspaceState,
     pub(super) notice: Option<String>,
     pub(super) restore_outcome: local_state::RestoreOutcome,
@@ -1634,8 +1641,7 @@ pub(super) fn restored_workspace_tab(
             id: pane.pane_id,
             consumer_id: pane.consumer_id,
             surface: workspace_surface_entity(
-                pane.startup,
-                pane.worker,
+                (pane.startup, pane.worker),
                 lifecycle,
                 chart_chrome,
                 WorkspaceSurfaceRestore {
@@ -1691,10 +1697,10 @@ pub(super) fn workspace_tabs_root(
     restored: WorkspaceTabsRestore<'_>,
     workspace_factory: engine_market_worker::WorkspaceMarketFactory,
     lifecycle: &DesktopLifecycle,
-    chart_chrome: chart_chrome::ChartChromePreferences,
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<TerminalApp> {
+    let chart_chrome = restored.chart_chrome;
     let plan = restored_workspace_shell_plan(restored.state);
     let workspaces = plan
         .workspace_tabs
@@ -1711,11 +1717,13 @@ pub(super) fn workspace_tabs_root(
             workspace_factory: Some(workspace_factory),
             workspace_shell: WorkspaceShellKind::Tabs,
             chart_chrome,
-            chart_settings_templates: restored.state.chart_settings_templates.clone(),
+            templates: saved_workspace::SavedWorkspaceTemplates {
+                chart_settings: restored.state.chart_settings_templates.clone(),
+                drawings: restored.state.drawing_templates.clone(),
+                drawing_tool_defaults: restored.state.drawing_tool_defaults.clone(),
+                indicators: restored.state.indicator_templates.clone(),
+            },
             watchlist_entries: restored.state.watchlist_entries.clone(),
-            drawing_templates: restored.state.drawing_templates.clone(),
-            drawing_tool_defaults: restored.state.drawing_tool_defaults.clone(),
-            indicator_templates: restored.state.indicator_templates.clone(),
             saved_layouts: restored.state.saved_layouts.clone(),
             workspace_notice: restored.notice,
             restore_outcome: restored.restore_outcome,
@@ -1782,15 +1790,14 @@ mod tests {
     fn a_tab_on_another_page_names_that_page_without_a_change() {
         use super::super::market_screener::AppView;
         let theme = AerisTheme::dark();
-        for page in [AppView::Screener] {
-            let (label, aria_label, _, change) = workspace_tab_page_content(page, true, &theme);
-            assert_eq!(label, page.label());
-            assert_eq!(
-                aria_label,
-                workspace_tab_aria_label(page.label(), true, None)
-            );
-            assert_eq!(change, None);
-        }
+        let page = AppView::Screener;
+        let (label, aria_label, _, change) = workspace_tab_page_content(page, true, &theme);
+        assert_eq!(label, page.label());
+        assert_eq!(
+            aria_label,
+            workspace_tab_aria_label(page.label(), true, None)
+        );
+        assert_eq!(change, None);
     }
 
     #[test]

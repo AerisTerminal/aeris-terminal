@@ -536,86 +536,30 @@ pub(super) fn header_controls(
     // previously let the flex item collapse to zero even on wide windows.
     let connection = header_connection_presentation(&state);
     let timeframe_strip = timeframe_strip(app, &state);
-    let market_controls = div()
-        .h_full()
-        .min_w_0()
-        .flex_1()
-        .flex()
-        .items_center()
-        .gap_2()
-        .overflow_x_hidden()
-        .child(connection_status_indicator(connection, &state.theme))
-        .child(instrument_selector(
-            app.clone(),
-            &InstrumentSelectorState {
-                label: state.instrument_label,
-                message: String::new(),
-                instruments: state.instruments,
-                input: state.symbol_input,
-                availability: InstrumentSelectorAvailability {
-                    selection_pending: state.pending.symbol_selection,
-                    enabled: state.controls.enabled(HeaderControls::INSTRUMENT),
-                },
-                provider: state.provider,
-                scope: SymbolSearchScope::All,
-                menu: InstrumentSelectorMenu {
-                    keyboard_selection: 0,
-                    keyboard_active: false,
-                },
-                scroll: state.instrument_scroll,
-                target: SymbolSelectionTarget::Chart,
-                // The header trigger never renders the menu body that uses these.
-                connect_provider: None,
-                provider_menu_open: false,
-                flyout_provider: None,
-                learned_exchanges: Vec::new(),
-                search_categories: aeris_market_runtime::InstrumentSearchCategories::ALL,
-            },
-            &state.theme,
-        ))
-        .child(header_divider(&state.theme))
-        .child(timeframe_strip)
-        .child(header_divider(&state.theme))
-        .child(chart_type_selector(
-            app.clone(),
-            state.chart_type,
-            state.controls.enabled(HeaderControls::CHART_TYPE),
-            &state.theme,
-        ))
-        .child(header_divider(&state.theme))
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .child(indicator_selector(
-                    app.clone(),
-                    state.indicator_input,
-                    state.controls.enabled(HeaderControls::INDICATOR),
-                    &state.theme,
-                ))
-                .child(menus.indicator_templates),
-        )
-        .child(header_divider(&state.theme))
-        .child(chart_history_control(
-            app.clone(),
-            ChartHistoryControl::Undo,
-            state.chart_history,
-            &state.theme,
-        ))
-        .child(chart_history_control(
-            app.clone(),
-            ChartHistoryControl::Redo,
-            state.chart_history,
-            &state.theme,
-        ))
-        .child(header_divider(&state.theme))
-        .child(super::bar_replay::bar_replay_header_control(
-            app,
-            state.bar_replay_phase,
-            state.controls.enabled(HeaderControls::CHART_TYPE) && !state.recording_replay,
-            &state.theme,
-        ));
+    let instrument = InstrumentSelectorState {
+        label: state.instrument_label,
+        message: String::new(),
+        instruments: state.instruments,
+        input: state.symbol_input,
+        availability: InstrumentSelectorAvailability {
+            selection_pending: state.pending.symbol_selection,
+            enabled: state.controls.enabled(HeaderControls::INSTRUMENT),
+        },
+        provider: state.provider,
+        scope: SymbolSearchScope::All,
+        menu: InstrumentSelectorMenu {
+            keyboard_selection: 0,
+            keyboard_active: false,
+        },
+        scroll: state.instrument_scroll,
+        target: SymbolSelectionTarget::Chart,
+        // The header trigger never renders the menu body that uses these.
+        connect_provider: None,
+        provider_menu_open: false,
+        flyout_provider: None,
+        learned_exchanges: Vec::new(),
+        search_categories: aeris_market_runtime::InstrumentSearchCategories::ALL,
+    };
     let accounts = accounts_selector(app.clone(), state.account_label, &state.theme);
     let time_zone = time_zone_selector(
         app.clone(),
@@ -623,6 +567,38 @@ pub(super) fn header_controls(
         &state.time_zone_id,
         &state.theme,
     );
+    header_track()
+        .child(
+            market_controls(app, connection, &instrument, timeframe_strip, &state.theme)
+                .child(chart_type_selector(
+                    app.clone(),
+                    state.chart_type,
+                    state.controls.enabled(HeaderControls::CHART_TYPE),
+                    &state.theme,
+                ))
+                .child(header_divider(&state.theme))
+                .child(indicator_controls(
+                    app,
+                    state.indicator_input,
+                    state.controls.enabled(HeaderControls::INDICATOR),
+                    menus.indicator_templates,
+                    &state.theme,
+                ))
+                .child(header_divider(&state.theme))
+                .children(history_controls(app, state.chart_history, &state.theme))
+                .child(header_divider(&state.theme))
+                .child(super::bar_replay::bar_replay_header_control(
+                    app,
+                    state.bar_replay_phase,
+                    state.controls.enabled(HeaderControls::CHART_TYPE) && !state.recording_replay,
+                    &state.theme,
+                )),
+        )
+        .child(menus.layout)
+        .child(accounts)
+        .child(time_zone)
+}
+fn header_track() -> Div {
     div()
         .w_full()
         .h_full()
@@ -630,10 +606,51 @@ pub(super) fn header_controls(
         .flex_1()
         .flex()
         .items_center()
-        .child(market_controls)
-        .child(menus.layout)
-        .child(accounts)
-        .child(time_zone)
+}
+fn market_controls(
+    app: &Entity<WorkspaceSurface>,
+    connection: ConnectionPresentation,
+    instrument: &InstrumentSelectorState,
+    timeframe_strip: Div,
+    theme: &AerisTheme,
+) -> Div {
+    div()
+        .h_full()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .items_center()
+        .gap_2()
+        .overflow_x_hidden()
+        .child(connection_status_indicator(connection, theme))
+        .child(instrument_selector(app.clone(), instrument, theme))
+        .child(header_divider(theme))
+        .child(timeframe_strip)
+        .child(header_divider(theme))
+}
+fn history_controls(
+    app: &Entity<WorkspaceSurface>,
+    history: ChartHistoryState,
+    theme: &AerisTheme,
+) -> impl Iterator<Item = AnyElement> + use<> {
+    let app = app.clone();
+    let undo = chart_history_control(app.clone(), ChartHistoryControl::Undo, history, theme);
+    let redo = chart_history_control(app, ChartHistoryControl::Redo, history, theme);
+    [undo.into_any_element(), redo.into_any_element()].into_iter()
+}
+fn indicator_controls(
+    app: &Entity<WorkspaceSurface>,
+    input: Entity<InputState>,
+    enabled: bool,
+    templates: AnyElement,
+    theme: &AerisTheme,
+) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .child(indicator_selector(app.clone(), input, enabled, theme))
+        .child(templates)
 }
 
 /// The vertical rule between the header's chart control groups.
@@ -948,116 +965,7 @@ pub(super) fn connection_status_indicator(
     let pill_bg = (presentation.pill_bg)(theme);
     let pill_text = (presentation.pill_text)(theme);
     let pill_label = SharedString::from(presentation.pill_label);
-    let headline = SharedString::from(presentation.headline);
-    let countdown_summary = presentation.countdown_summary.map(SharedString::from);
-    let timeline = presentation.timeline;
-    let provider = SharedString::from(presentation.provider);
-    let status = SharedString::from(presentation.status);
-    let latency = SharedString::from(presentation.latency);
-    let market_rows: Vec<(&'static str, SharedString)> = presentation
-        .market_rows
-        .into_iter()
-        .map(|(label, value)| (label, SharedString::from(value)))
-        .collect();
-    let tooltip = TooltipSpec::rich(
-        move |theme| {
-            let dot_color = (presentation.color)(theme);
-            let halo_color = (presentation.pill_bg)(theme);
-            let headline_color = (presentation.pill_text)(theme);
-            let feed_dot_color = (presentation.feed_color)(theme);
-            div()
-                .w(px(268.0))
-                .flex()
-                .flex_col()
-                .gap_2()
-                // Headline: status halo dot + active phase / feed state + countdown summary
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .size(px(14.0))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(gpui_color(halo_color))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .size(px(6.0))
-                                                .rounded_full()
-                                                .bg(gpui_color(dot_color)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(gpui_color(headline_color))
-                                        .child(headline.clone()),
-                                ),
-                        )
-                        .when_some(countdown_summary.clone(), |col, summary| {
-                            col.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(gpui_color(theme.colors.text_secondary))
-                                    .child(summary),
-                            )
-                        }),
-                )
-                // Visual segmented session timeline bar with current-time marker
-                .when_some(timeline.clone(), |col, bar| {
-                    col.child(session_timeline_element(&bar, theme))
-                })
-                // Divider before provider/latency telemetry
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(1.0))
-                        .bg(gpui_color(theme.colors.border_divider)),
-                )
-                // Provider, transport status, RTT latency, and session details
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(connection_tooltip_row(
-                            tr!(shell::CONNECTION_PROVIDER),
-                            provider.clone(),
-                            false,
-                            theme,
-                        ))
-                        .child(connection_tooltip_status_row(
-                            tr!(shell::CONNECTION_STATUS),
-                            status.clone(),
-                            feed_dot_color,
-                            theme,
-                        ))
-                        .child(connection_tooltip_row(
-                            tr!(shell::CONNECTION_LATENCY),
-                            latency.clone(),
-                            true,
-                            theme,
-                        ))
-                        .children(market_rows.iter().map(|(label, value)| {
-                            connection_tooltip_row(label, value.clone(), false, theme)
-                        })),
-                )
-                .into_any_element()
-        },
-        theme,
-    )
-    .show_delay(TOOLTIP_OPEN_DELAY);
+    let tooltip = connection_tooltip(presentation, theme);
     with_tooltip(
         ("connection_status", usize::MAX),
         div()
@@ -1088,6 +996,107 @@ pub(super) fn connection_status_indicator(
         &tooltip,
     )
 }
+fn connection_headline(presentation: &ConnectionPresentation, theme: &AerisTheme) -> Div {
+    let headline = SharedString::from(presentation.headline);
+    let countdown_summary = presentation
+        .countdown_summary
+        .clone()
+        .map(SharedString::from);
+    let dot_color = (presentation.color)(theme);
+    let halo_color = (presentation.pill_bg)(theme);
+    let headline_color = (presentation.pill_text)(theme);
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .size(px(14.0))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(gpui_color(halo_color))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().size(px(6.0)).rounded_full().bg(gpui_color(dot_color))),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(gpui_color(headline_color))
+                        .child(headline),
+                ),
+        )
+        .when_some(countdown_summary, |col, summary| {
+            col.child(
+                div()
+                    .text_xs()
+                    .text_color(gpui_color(theme.colors.text_secondary))
+                    .child(summary),
+            )
+        })
+}
+fn connection_tooltip(presentation: ConnectionPresentation, theme: &AerisTheme) -> TooltipSpec {
+    TooltipSpec::rich(
+        move |theme| {
+            let feed_dot_color = (presentation.feed_color)(theme);
+            div()
+                .w(px(268.0))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(connection_headline(&presentation, theme))
+                // Visual segmented session timeline bar with current-time marker
+                .when_some(presentation.timeline.clone(), |col, bar| {
+                    col.child(session_timeline_element(&bar, theme))
+                })
+                // Divider before provider/latency telemetry
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(1.0))
+                        .bg(gpui_color(theme.colors.border_divider)),
+                )
+                // Provider, transport status, RTT latency, and session details
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(connection_tooltip_row(
+                            tr!(shell::CONNECTION_PROVIDER),
+                            presentation.provider.into(),
+                            false,
+                            theme,
+                        ))
+                        .child(connection_tooltip_status_row(
+                            tr!(shell::CONNECTION_STATUS),
+                            presentation.status.into(),
+                            feed_dot_color,
+                            theme,
+                        ))
+                        .child(connection_tooltip_row(
+                            tr!(shell::CONNECTION_LATENCY),
+                            presentation.latency.clone().into(),
+                            true,
+                            theme,
+                        ))
+                        .children(presentation.market_rows.iter().map(|(label, value)| {
+                            connection_tooltip_row(label, value.clone().into(), false, theme)
+                        })),
+                )
+                .into_any_element()
+        },
+        theme,
+    )
+    .show_delay(TOOLTIP_OPEN_DELAY)
+}
 
 fn session_timeline_element(
     timeline: &SessionTimelineView,
@@ -1096,8 +1105,13 @@ fn session_timeline_element(
     let start_label = SharedString::from(timeline.start_label.clone());
     let end_label = SharedString::from(timeline.end_label.clone());
     let time_zone = SharedString::from(timeline.time_zone.clone());
-    let segments = timeline.segments.clone();
-    let marker_ratio = timeline.marker_ratio;
+    let time_label = |label: SharedString| {
+        div()
+            .map(numeric_text)
+            .text_size(px(10.0))
+            .text_color(gpui_color(theme.colors.text_tertiary))
+            .child(label)
+    };
     div()
         .w_full()
         .flex()
@@ -1117,7 +1131,7 @@ fn session_timeline_element(
                         .flex()
                         .items_center()
                         .gap(px(2.0))
-                        .children(segments.into_iter().map(|(width_frac, tone)| {
+                        .children(timeline.segments.iter().map(|&(width_frac, tone)| {
                             div()
                                 .h_full()
                                 .w(relative(width_frac))
@@ -1125,7 +1139,7 @@ fn session_timeline_element(
                                 .bg(gpui_color(tone.color(theme)))
                         })),
                 )
-                .when_some(marker_ratio, |bar, ratio| {
+                .when_some(timeline.marker_ratio, |bar, ratio| {
                     bar.child(
                         div()
                             .absolute()
@@ -1144,26 +1158,14 @@ fn session_timeline_element(
                 .flex()
                 .items_center()
                 .justify_between()
-                .child(
-                    div()
-                        .map(numeric_text)
-                        .text_size(px(10.0))
-                        .text_color(gpui_color(theme.colors.text_tertiary))
-                        .child(start_label),
-                )
+                .child(time_label(start_label))
                 .child(
                     div()
                         .text_size(px(10.0))
                         .text_color(gpui_color(theme.colors.text_tertiary))
                         .child(time_zone),
                 )
-                .child(
-                    div()
-                        .map(numeric_text)
-                        .text_size(px(10.0))
-                        .text_color(gpui_color(theme.colors.text_tertiary))
-                        .child(end_label),
-                ),
+                .child(time_label(end_label)),
         )
 }
 
@@ -1875,9 +1877,11 @@ impl SessionTimelineTone {
     }
 }
 
+type TimelineSegments = Vec<(f32, SessionTimelineTone)>;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct SessionTimelineView {
-    pub(super) segments: Vec<(f32, SessionTimelineTone)>,
+    pub(super) segments: TimelineSegments,
     pub(super) marker_ratio: Option<f32>,
     pub(super) start_label: String,
     pub(super) end_label: String,
@@ -1977,24 +1981,76 @@ fn market_countdown_summary(status: &MarketSessionStatus, now_unix_nanos: i64) -
     }
 }
 
+const DAY_NANOS: i64 = 24 * 3_600 * 1_000_000_000;
+
+// Convert only a bounded offset, never a Unix timestamp, into a UI coordinate.
+fn timeline_fraction(offset: i64) -> Option<f32> {
+    use num_traits::ToPrimitive as _;
+    if !(0..=DAY_NANOS).contains(&offset) {
+        return None;
+    }
+    (offset.to_f64()? / DAY_NANOS.to_f64()?).to_f32()
+}
+
+fn timeline_segments(
+    start: i64,
+    end: i64,
+    phase: MarketSessionPhase,
+) -> Option<(i64, TimelineSegments)> {
+    const FUTURES_THRESHOLD_NANOS: i64 = 20 * 3_600 * 1_000_000_000;
+    let session_len = end.saturating_sub(start).min(DAY_NANOS);
+    let fraction = timeline_fraction(session_len)?;
+    let active_tone = match phase {
+        MarketSessionPhase::Regular | MarketSessionPhase::AlwaysOpen => SessionTimelineTone::Active,
+        MarketSessionPhase::PreMarket | MarketSessionPhase::Overnight => {
+            SessionTimelineTone::Extended
+        }
+        MarketSessionPhase::PostMarket => SessionTimelineTone::Post,
+        MarketSessionPhase::Closed | MarketSessionPhase::Unknown => SessionTimelineTone::Offline,
+    };
+    if session_len >= FUTURES_THRESHOLD_NANOS {
+        let active_frac = fraction.clamp(0.05, 1.0);
+        let break_frac = (1.0 - active_frac).max(0.0);
+        let mut segments = vec![(active_frac, active_tone)];
+        if break_frac >= 0.01 {
+            segments.push((break_frac, SessionTimelineTone::Offline));
+        }
+        return Some((start, segments));
+    }
+    // Standard exchange day (e.g. equities): anchor a 24h window around the session midpoint
+    // so pre-market, regular, post-market, and offline spans read clearly left-to-right.
+    let midpoint = start.saturating_add(session_len / 2);
+    let window_start = midpoint.saturating_sub(DAY_NANOS / 2);
+    let active_frac = fraction.clamp(0.10, 0.80);
+    let side_frac = (1.0 - active_frac) * 0.5;
+    let pre_offline = (side_frac * 0.55).max(0.04);
+    let pre_ext = (side_frac - pre_offline).max(0.04);
+    let post_ext = (side_frac * 0.45).max(0.04);
+    let post_offline = (side_frac - post_ext).max(0.04);
+    let segments = vec![
+        (pre_offline, SessionTimelineTone::Offline),
+        (pre_ext, SessionTimelineTone::Extended),
+        (active_frac, active_tone),
+        (post_ext, SessionTimelineTone::Post),
+        (post_offline, SessionTimelineTone::Offline),
+    ];
+    Some((window_start, segments))
+}
+
 fn build_session_timeline(
     status: &MarketSessionStatus,
     time_zone: &str,
     now_unix_nanos: i64,
 ) -> Option<SessionTimelineView> {
-    const DAY_NANOS: i64 = 24 * 3_600 * 1_000_000_000;
-    const FUTURES_THRESHOLD_NANOS: i64 = 20 * 3_600 * 1_000_000_000;
-
     let wall = |nanos: i64| {
         AerisChartView::time_zone_wall_time_label(time_zone, nanos.div_euclid(1_000_000_000))
             .unwrap_or_else(|| "--:--".to_string())
     };
 
     if status.phase == MarketSessionPhase::AlwaysOpen {
-        let ratio = (now_unix_nanos.rem_euclid(DAY_NANOS) as f64 / DAY_NANOS as f64) as f32;
         return Some(SessionTimelineView {
             segments: vec![(1.0, SessionTimelineTone::Active)],
-            marker_ratio: Some(ratio.clamp(0.0, 1.0)),
+            marker_ratio: timeline_fraction(now_unix_nanos.rem_euclid(DAY_NANOS)),
             start_label: "00:00".to_string(),
             end_label: "24:00".to_string(),
             time_zone: time_zone.to_string(),
@@ -2006,63 +2062,10 @@ fn build_session_timeline(
         .zip(status.session_end_unix_nanos)
         && end > start
     {
-        let session_len = (end - start).min(DAY_NANOS);
-        let active_tone = match status.phase {
-            MarketSessionPhase::Regular | MarketSessionPhase::AlwaysOpen => {
-                SessionTimelineTone::Active
-            }
-            MarketSessionPhase::PreMarket | MarketSessionPhase::Overnight => {
-                SessionTimelineTone::Extended
-            }
-            MarketSessionPhase::PostMarket => SessionTimelineTone::Post,
-            MarketSessionPhase::Closed | MarketSessionPhase::Unknown => {
-                SessionTimelineTone::Offline
-            }
-        };
-        if session_len >= FUTURES_THRESHOLD_NANOS {
-            let active_frac = (session_len as f64 / DAY_NANOS as f64).clamp(0.05, 1.0) as f32;
-            let break_frac = (1.0 - active_frac).max(0.0);
-            let mut segments = vec![(active_frac, active_tone)];
-            if break_frac >= 0.01 {
-                segments.push((break_frac, SessionTimelineTone::Offline));
-            }
-            let marker_ratio = if now_unix_nanos >= start && now_unix_nanos <= start + DAY_NANOS {
-                Some(((now_unix_nanos - start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0) as f32)
-            } else {
-                None
-            };
-            return Some(SessionTimelineView {
-                segments,
-                marker_ratio,
-                start_label: wall(start),
-                end_label: wall(end),
-                time_zone: time_zone.to_string(),
-            });
-        }
-        // Standard exchange day (e.g. equities): anchor a 24h window around the session midpoint
-        // so pre-market, regular, post-market, and offline spans read clearly left-to-right.
-        let midpoint = start.saturating_add(session_len / 2);
-        let window_start = midpoint.saturating_sub(DAY_NANOS / 2);
-        let active_frac = (session_len as f64 / DAY_NANOS as f64).clamp(0.10, 0.80) as f32;
-        let side_frac = (1.0 - active_frac) * 0.5;
-        let pre_offline = (side_frac * 0.55).max(0.04);
-        let pre_ext = (side_frac - pre_offline).max(0.04);
-        let post_ext = (side_frac * 0.45).max(0.04);
-        let post_offline = (side_frac - post_ext).max(0.04);
-        let segments = vec![
-            (pre_offline, SessionTimelineTone::Offline),
-            (pre_ext, SessionTimelineTone::Extended),
-            (active_frac, active_tone),
-            (post_ext, SessionTimelineTone::Post),
-            (post_offline, SessionTimelineTone::Offline),
-        ];
-        let marker_ratio = if now_unix_nanos >= window_start
-            && now_unix_nanos <= window_start + DAY_NANOS
-        {
-            Some(((now_unix_nanos - window_start) as f64 / DAY_NANOS as f64).clamp(0.0, 1.0) as f32)
-        } else {
-            None
-        };
+        let (window_start, segments) = timeline_segments(start, end, status.phase)?;
+        let marker_ratio = now_unix_nanos
+            .checked_sub(window_start)
+            .and_then(timeline_fraction);
         return Some(SessionTimelineView {
             segments,
             marker_ratio,
@@ -2245,6 +2248,16 @@ mod tests {
     use super::{FeedConnectionState, ProviderId, attribution_for_session, bleed_edge_colors};
 
     #[test]
+    fn timeline_marker_stays_inside_one_day() {
+        use super::{DAY_NANOS, timeline_fraction};
+        assert_eq!(timeline_fraction(-1), None);
+        assert_eq!(timeline_fraction(0), Some(0.0));
+        assert_eq!(timeline_fraction(DAY_NANOS / 2), Some(0.5));
+        assert_eq!(timeline_fraction(DAY_NANOS), Some(1.0));
+        assert_eq!(timeline_fraction(DAY_NANOS + 1), None);
+    }
+
+    #[test]
     fn transparent_texels_take_their_visible_neighbours_color() {
         // A white opaque texel, a transparent edge texel beside it and a far transparent one.
         let mut pixels = vec![255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -2272,24 +2285,25 @@ mod tests {
         let attributed = presentations
             .iter()
             .find(|p| p.attribution.is_some())
-            .unwrap();
+            .expect("matching entry");
         let public = presentations
             .iter()
             .find(|p| p.attribution.is_none())
-            .unwrap();
+            .expect("matching entry");
         for state in [
             FeedConnectionState::Authenticating,
             FeedConnectionState::Streaming,
             FeedConnectionState::Recovering,
         ] {
             let attribution =
-                attribution_for_session(presentations, ProviderId(attributed.id), state).unwrap();
+                attribution_for_session(presentations, ProviderId(attributed.id), state)
+                    .expect("attribution_for_session should be present");
             assert_eq!(attribution.notices.len(), 3);
             assert!(
                 super::assets::ExchangeLogo::for_logo_key(attribution.market_data_logo_key)
                     .is_some()
             );
-            assert!(!attribution.market_data_label.is_empty());
+            assert_ne!(attribution.market_data_label, "");
             assert!(
                 super::assets::AttributionMark::for_key(attribution.powered_by_mark_key).is_some()
             );
@@ -2304,6 +2318,13 @@ mod tests {
                 attribution_for_session(presentations, ProviderId(attributed.id), state).is_none()
             );
         }
+        assert_fixture_attribution(attributed);
+        assert_attribution_assets(attributed);
+    }
+
+    fn assert_fixture_attribution(
+        attributed: &aeris_market_runtime::ProviderPresentationDescriptor,
+    ) {
         let fixture = aeris_market_runtime::ProviderPresentationDescriptor {
             id: "fixture",
             attribution: None,
@@ -2336,13 +2357,21 @@ mod tests {
             ),
             Some(fixture_attribution)
         );
+    }
+
+    fn assert_attribution_assets(
+        attributed: &aeris_market_runtime::ProviderPresentationDescriptor,
+    ) {
         let logo = super::assets::ExchangeLogo::for_logo_key(
-            attributed.attribution.unwrap().market_data_logo_key,
+            attributed
+                .attribution
+                .expect("attributed.attribution should be present")
+                .market_data_logo_key,
         )
-        .unwrap();
+        .expect("super::assets::ExchangeLogo::for_logo_key should be present");
         assert!(
             gpui::AssetSource::load(&super::assets::AerisAssets, &logo.path())
-                .unwrap()
+                .expect("gpui::AssetSource::load should succeed")
                 .is_some()
         );
         for mode in [
@@ -2350,13 +2379,16 @@ mod tests {
             aeris_design_system::ThemeMode::Dark,
         ] {
             let mark = super::assets::AttributionMark::for_key(
-                attributed.attribution.unwrap().powered_by_mark_key,
+                attributed
+                    .attribution
+                    .expect("attributed.attribution should be present")
+                    .powered_by_mark_key,
             )
-            .unwrap();
+            .expect("super::assets::AttributionMark::for_key should be present");
             for density in super::assets::MarkDensity::ALL {
                 assert!(
                     gpui::AssetSource::load(&super::assets::AerisAssets, &mark.path(mode, density))
-                        .unwrap()
+                        .expect("gpui::AssetSource::load should succeed")
                         .is_some()
                 );
             }

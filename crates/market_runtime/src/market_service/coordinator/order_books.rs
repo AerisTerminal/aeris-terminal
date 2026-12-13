@@ -37,8 +37,7 @@ impl OrderBookDemand {
 }
 
 impl Coordinator<'_> {
-    pub(in super::super) fn reconcile_order_books(&mut self) {
-        let demand = self.required_order_book_identities();
+    fn retain_demanded_quotes(&self) {
         let mut retained_keys = self
             .engine
             .instrument_subscriptions()
@@ -62,30 +61,33 @@ impl Coordinator<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(&retained_keys);
-        let required = self
-            .catalog
-            .values()
-            .filter(|instrument| {
-                demand.required.contains(&(
-                    instrument.provider.clone(),
-                    instrument.instrument_id.clone(),
-                    instrument.entitlement_id.clone(),
-                ))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+    }
+
+    pub(in super::super) fn reconcile_order_books(&mut self) {
+        let demand = self.required_order_book_identities();
+        self.retain_demanded_quotes();
         self.order_books.retain(|identity, book| {
-            required.iter().any(|instrument| {
-                (
-                    instrument.provider.clone(),
-                    instrument.instrument_id.clone(),
-                ) == *identity
-                    && instrument.entitlement_id == book.instrument.entitlement_id
+            self.catalog.get(identity).is_some_and(|instrument| {
+                instrument.entitlement_id == book.instrument.entitlement_id
                     && instrument.price_scale == book.instrument.price_scale
                     && instrument.quantity_scale == book.instrument.quantity_scale
                     && instrument.provider_symbol == book.instrument.provider_symbol
+                    && demand.required.contains(&(
+                        identity.0.clone(),
+                        identity.1.clone(),
+                        instrument.entitlement_id.clone(),
+                    ))
             })
         });
+        let required = demand
+            .required
+            .iter()
+            .filter_map(|(provider, id, entitlement)| {
+                self.catalog
+                    .get(&(provider.clone(), id.clone()))
+                    .filter(|instrument| &instrument.entitlement_id == entitlement)
+                    .cloned()
+            });
         for instrument in required {
             let identity = (
                 instrument.provider.clone(),
@@ -140,7 +142,7 @@ impl Coordinator<'_> {
                 (
                     series.provider_id.clone(),
                     series.instrument_id.clone(),
-                    series.entitlement_id.clone(),
+                    series.entitlement_id,
                 ),
                 subscription.streams,
             );

@@ -550,7 +550,7 @@ mod tests {
             change(&mut refused);
             assert_eq!(refused.validate(), Err(expected));
         }
-        let mut far = valid.clone();
+        let mut far = valid;
         far.targets[1].offset = MAXIMUM_ORDER_TEMPLATE_TICKS + 1;
         assert_eq!(far.validate(), Err(OrderTemplateInvalid::TargetOffset));
         // 32, 32 and 33 of 98: the nearer shares need 33 + 33 + 34 percent, leaving none.

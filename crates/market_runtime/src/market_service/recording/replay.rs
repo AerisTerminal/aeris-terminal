@@ -18,6 +18,7 @@
 
 use super::RecordedInstrument;
 use super::reader::{self, CursorItem, HistoryWindow, RecordedSession, ReplayEvent, SessionCursor};
+use crate::engine::StreamRequirements;
 use crate::engine::fence::{Epoch, ProviderTag};
 use crate::market_service::clock::Clock;
 use crate::market_service::provider_session::{
@@ -507,27 +508,25 @@ impl crate::market_service::MarketService {
     }
 }
 
-/// Recorded streams one replay instrument delivers.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(in crate::market_service) struct ReplayStreams {
-    trades: bool,
-    quotes: bool,
-    depth: bool,
-}
-
-fn replay_demand(demand: &ProviderDemand) -> BTreeMap<String, ReplayStreams> {
+fn replay_demand(demand: &ProviderDemand) -> BTreeMap<String, StreamRequirements> {
     demand
         .instruments
         .iter()
         .filter_map(|requested| {
-            let streams = ReplayStreams {
-                trades: requested.streams.contains(MarketStream::Bars)
-                    || requested.streams.contains(MarketStream::Trades)
-                    || requested.streams.contains(MarketStream::Depth),
-                quotes: requested.streams.contains(MarketStream::Quotes),
-                depth: requested.streams.contains(MarketStream::Depth),
-            };
-            (streams != ReplayStreams::default())
+            let demand = requested.streams;
+            let mut streams = StreamRequirements::NONE;
+            if demand.contains(MarketStream::Bars)
+                || demand.contains(MarketStream::Trades)
+                || demand.contains(MarketStream::Depth)
+            {
+                streams = streams.with(MarketStream::Trades);
+            }
+            for stream in [MarketStream::Quotes, MarketStream::Depth] {
+                if demand.contains(stream) {
+                    streams = streams.with(stream);
+                }
+            }
+            (streams != StreamRequirements::NONE)
                 .then(|| (requested.instrument.instrument_id.clone(), streams))
         })
         .collect()
@@ -536,7 +535,7 @@ fn replay_demand(demand: &ProviderDemand) -> BTreeMap<String, ReplayStreams> {
 pub(in crate::market_service) enum WorkerMessage {
     Connect(ProviderEventSink),
     Rebind(ProviderEventSink),
-    Subscribe(BTreeMap<String, ReplayStreams>),
+    Subscribe(BTreeMap<String, StreamRequirements>),
     Stop,
     Wake,
 }
@@ -802,7 +801,7 @@ struct ReplayWorker {
     wire_generation: u64,
     /// The next source session reported as replacing the bound one, and when.
     replacing: Option<(u64, Instant)>,
-    demand: BTreeMap<String, ReplayStreams>,
+    demand: BTreeMap<String, StreamRequirements>,
     cursors: BTreeMap<RecordingReplayId, PlayCursor>,
     outgoing: VecDeque<ProviderEvent>,
     seeks_seen: u64,
@@ -1042,9 +1041,9 @@ impl ReplayWorker {
             return;
         };
         let wanted = match &event {
-            ReplayEvent::Trade(_) => streams.trades,
-            ReplayEvent::Quote(_) => streams.quotes,
-            ReplayEvent::Depth(_) => streams.depth,
+            ReplayEvent::Trade(_) => streams.contains(MarketStream::Trades),
+            ReplayEvent::Quote(_) => streams.contains(MarketStream::Quotes),
+            ReplayEvent::Depth(_) => streams.contains(MarketStream::Depth),
         };
         let Some(cursor) = self.cursors.get_mut(&view.id).filter(|_| wanted) else {
             return;
@@ -1141,7 +1140,7 @@ mod tests {
                 seconds.map(trade_at).collect(),
             );
             let clock = Arc::new(ScriptedClock::new(at(1_000)));
-            let recording = Arc::new(MarketRecording::new(clock.clone()));
+            let recording = Arc::new(MarketRecording::new(Arc::<ScriptedClock>::clone(&clock)));
             recording
                 .configure(MarketRecordingSettings {
                     data_root: directory.0.clone(),
@@ -1149,7 +1148,10 @@ mod tests {
                     capacity_bytes: DEFAULT_RECORDING_CAPACITY_BYTES,
                 })
                 .expect("recording configures");
-            let replays = Arc::new(RecordingReplays::new(Arc::clone(&recording), clock.clone()));
+            let replays = Arc::new(RecordingReplays::new(
+                Arc::clone(&recording),
+                Arc::<ScriptedClock>::clone(&clock),
+            ));
             let (controls, messages) = mpsc::sync_channel(WORKER_QUEUE_CAPACITY);
             replays.attach_worker(controls);
             let (events_tx, events) = mpsc::sync_channel(REALTIME_CAPACITY);
@@ -1195,11 +1197,10 @@ mod tests {
             self.worker.apply(WorkerMessage::Connect(sink));
             self.worker.apply(WorkerMessage::Subscribe(BTreeMap::from([(
                 symbol.to_owned(),
-                ReplayStreams {
-                    trades: true,
-                    quotes: true,
-                    depth: true,
-                },
+                StreamRequirements::NONE
+                    .with(MarketStream::Trades)
+                    .with(MarketStream::Quotes)
+                    .with(MarketStream::Depth),
             )])));
             sink
         }
@@ -1314,6 +1315,34 @@ mod tests {
         assert_eq!(multipliers, [1, 2, 5, 10, 50, 100]);
     }
 
+    fn assert_ended_replay(harness: &mut Harness, id: RecordingReplayId) {
+        let ended = harness.replays.statuses()[0].clone();
+        assert_eq!(ended.playback, RecordingReplayPlayback::Ended);
+        assert_eq!(ended.clock_unix_nanos, at(9));
+        let resumed = harness.control(id, RecordingReplayControl::Play);
+        assert_eq!(
+            resumed.playback,
+            RecordingReplayPlayback::Ended,
+            "only a seek resumes"
+        );
+        harness.advance(60);
+        assert_eq!(harness.step(), []);
+
+        let rewound = harness.control(id, RecordingReplayControl::Seek { unix_nanos: at(0) });
+        assert_eq!(rewound.playback, RecordingReplayPlayback::Paused);
+        harness.replays.close(id).expect("replay closes");
+        assert_eq!(
+            harness.replays.close(id),
+            Err(RecordingReplayError::UnknownReplay)
+        );
+        assert!(harness.worker.cursors.contains_key(&id));
+        harness.step();
+        assert!(
+            harness.worker.cursors.is_empty(),
+            "a closed replay is forgotten"
+        );
+    }
+
     #[test]
     fn playback_follows_the_clock_pauses_and_ends_at_the_last_event() {
         let mut harness = Harness::new("replay-playback", 0..10);
@@ -1358,34 +1387,7 @@ mod tests {
         harness.control(status.id, RecordingReplayControl::Play);
         harness.advance(3);
         assert_eq!(harness.step(), trades(sink.epoch, 1, 8..=9, 8));
-        let ended = harness.replays.statuses()[0].clone();
-        assert_eq!(ended.playback, RecordingReplayPlayback::Ended);
-        assert_eq!(ended.clock_unix_nanos, at(9));
-        let resumed = harness.control(status.id, RecordingReplayControl::Play);
-        assert_eq!(
-            resumed.playback,
-            RecordingReplayPlayback::Ended,
-            "only a seek resumes"
-        );
-        harness.advance(60);
-        assert_eq!(harness.step(), []);
-
-        let rewound = harness.control(
-            status.id,
-            RecordingReplayControl::Seek { unix_nanos: at(0) },
-        );
-        assert_eq!(rewound.playback, RecordingReplayPlayback::Paused);
-        harness.replays.close(status.id).expect("replay closes");
-        assert_eq!(
-            harness.replays.close(status.id),
-            Err(RecordingReplayError::UnknownReplay)
-        );
-        assert!(harness.worker.cursors.contains_key(&status.id));
-        harness.step();
-        assert!(
-            harness.worker.cursors.is_empty(),
-            "a closed replay is forgotten"
-        );
+        assert_ended_replay(&mut harness, status.id);
     }
 
     #[test]

@@ -20,10 +20,10 @@ pub use super::provider_session::{
 };
 pub use super::reconnect::{Backoff, Jitter, ReconnectPolicy, RetryClass, RetryDecision};
 pub use super::{
-    ActiveWorkerGuard, AlertDemandUpdate, COMMAND_CAPACITY, CandleDemandPolicy, CatalogPublisher,
-    CatalogSessionBinding, ConcurrencyLimits, DemandFlushPolicy, DepthCapabilities,
-    DisplayDepthRequest, HistoryRequest, HistorySnapshot, HistorySource, LiveModel,
-    ProviderCapabilities, ProviderCatalogChannel, ProviderCatalogChannelImpl,
+    ActiveWorkerGuard, AlertDemandUpdate, COMMAND_CAPACITY, CandleAdmission, CandleDemandPolicy,
+    CatalogPublisher, CatalogSessionBinding, ConcurrencyLimits, DemandFlushPolicy,
+    DepthCapabilities, DisplayDepthRequest, HistoryRequest, HistorySnapshot, HistorySource,
+    LiveModel, ProviderCapabilities, ProviderCatalogChannel, ProviderCatalogChannelImpl,
     ProviderCatalogChannels, ProviderCatalogCommand, ProviderCatalogEvent, ProviderCoordinatorWake,
     ProviderDemand, ProviderDescriptor, ProviderDisplayDepthChannels, ProviderDisplayDepthEvent,
     ProviderHistoryCapabilities, ProviderInstrumentDemand, ProviderRealtimeChannels,

@@ -87,11 +87,8 @@ fn write_v19_priced_fixture(path: &std::path::Path, only_awaiting: bool, shape: 
         price_scale,
         quantity_scale,
         two_quantity,
-        one_quantity,
         entry,
-        stop,
-        target,
-        protect,
+        ..
     } = *shape;
     let connection = Connection::open(path).expect("fixture database");
     crate::store::create_schema_at(&connection, 19);
@@ -134,10 +131,28 @@ fn write_v19_priced_fixture(path: &std::path::Path, only_awaiting: bool, shape: 
                  stop_client_order_id,target_client_order_ids_json,status)
              VALUES ('nogrid-entry','{nogrid_template}','nogrid-entry',NULL,'[]','awaiting_entry');"
         ));
-        let active_template = template_json("legacy-active", 8, 8);
-        let done_template = template_json("legacy-done", 8, 8);
-        let dead_template = template_json("legacy-dead", 8, 8);
-        batches.push(format!(
+        batches.push(v19_bracket_orders(shape, provenance));
+    }
+    connection
+        .execute_batch(&batches.concat())
+        .expect("fixture rows");
+}
+fn v19_bracket_orders(shape: &V19FixtureShape, provenance: &str) -> String {
+    let V19FixtureShape {
+        instrument,
+        price_scale,
+        quantity_scale,
+        two_quantity,
+        one_quantity,
+        entry,
+        stop,
+        target,
+        protect,
+    } = *shape;
+    let active_template = template_json("legacy-active", 8, 8);
+    let done_template = template_json("legacy-done", 8, 8);
+    let dead_template = template_json("legacy-dead", 8, 8);
+    format!(
             "INSERT INTO orders(id,client_order_id,account_id,instrument_id,side,order_type,
                  time_in_force,quantity_units,quantity_scale,filled_units,filled_scale,
                  limit_units,limit_scale,stop_units,stop_scale,status,submitted_unix_nanos,
@@ -167,11 +182,7 @@ fn write_v19_priced_fixture(path: &std::path::Path, only_awaiting: bool, shape: 
                  stop_client_order_id,target_client_order_ids_json,status)
              VALUES ('done-entry','{done_template}','done-entry','done-stop','[]','completed'),
                     ('dead-entry','{dead_template}','dead-entry',NULL,'[]','cancelled');"
-        ));
-    }
-    connection
-        .execute_batch(&batches.concat())
-        .expect("fixture rows");
+        )
 }
 
 /// Writes the VAL-TRD-050/051 desktop fixture: a V19 store with awaiting, active, completed and
@@ -326,6 +337,9 @@ fn assert_converted_held_legs(snapshot: &TradingSnapshot) {
     ];
     expected.sort_unstable();
     assert_eq!(planned, expected, "held legs project as planned legs");
+    assert_legacy_bracket_views(snapshot);
+}
+fn assert_legacy_bracket_views(snapshot: &TradingSnapshot) {
     assert!(
         snapshot.managed_brackets.iter().any(|bracket| {
             bracket.bracket_id == "awaiting-entry"
@@ -418,9 +432,7 @@ fn v19_awaiting_brackets_convert_exactly_at_startup() {
         OrderStatus::Working,
         "an unpriceable bracket never changes its entry"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 
     assert_v19_backup(&directory);
     assert_migrated_rows(&path);
@@ -442,9 +454,7 @@ fn v19_awaiting_brackets_convert_exactly_at_startup() {
         },
         "reopening the converted database changes nothing"
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -502,7 +512,5 @@ fn failed_awaiting_conversion_rolls_back_and_retries_on_next_start() {
         "the retry converts the bracket"
     );
     assert_eq!(snapshot.recovery_notices, []);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }

@@ -164,6 +164,17 @@ impl RiskRulesProblem {
     }
 }
 
+fn consistency_limit(draft: &RiskRulesDraft) -> Result<Option<u8>, RiskRulesProblem> {
+    let consistency = draft.text(RuleField::ConsistencyPercent);
+    Ok(if consistency.is_empty() {
+        None
+    } else {
+        Some(
+            parse_percent(consistency)
+                .ok_or(RiskRulesProblem::Field(RuleField::ConsistencyPercent))?,
+        )
+    })
+}
 /// The profile the editor's fields describe, checked by the owner's own validation so the
 /// editor refuses what the owner would; the owner stays the authority on save. A revision
 /// keeps the saved profile's identity, session start and the rules this section does not
@@ -193,15 +204,7 @@ fn draft_profile(
     let max_contracts = parse_positive_decimal(draft.text(RuleField::MaximumContracts))
         .ok_or(RiskRulesProblem::Field(RuleField::MaximumContracts))?;
     let trailing_drawdown = optional_money(RuleField::TrailingDrawdown)?;
-    let consistency = draft.text(RuleField::ConsistencyPercent);
-    let consistency_max_single_trade_percent = if consistency.is_empty() {
-        None
-    } else {
-        Some(
-            parse_percent(consistency)
-                .ok_or(RiskRulesProblem::Field(RuleField::ConsistencyPercent))?,
-        )
-    };
+    let consistency_max_single_trade_percent = consistency_limit(draft)?;
     let daily_profit_target = optional_money(RuleField::ProfitTarget)?;
     let floor_stops_at = optional_money(RuleField::FloorStop)?;
     let maximum_drawdown = match (optional_money(RuleField::MaximumDrawdown)?, floor_stops_at) {
@@ -670,29 +673,7 @@ pub(super) fn risk_rules_groups(
         return vec![settings_group(tr!(risk_rules::HEADING), rows, theme)];
     };
     let saved = saved_profile(profiles, &account.id);
-    let status = match saved {
-        None => tr!(risk_rules::STATUS_NOT_SAVED),
-        Some(profile) if profile.enabled => tr!(risk_rules::STATUS_ENABLED),
-        Some(_) => tr!(risk_rules::STATUS_DISABLED),
-    };
-    let toggle = app.clone();
-    rows.push(described_setting_row(
-        tr!(risk_rules::ENABLED_LABEL),
-        [SharedString::from(status)],
-        Switch::new(
-            "risk_rules_enabled",
-            tr!(risk_rules::ENABLED_LABEL),
-            editor.enabled,
-            theme,
-        )
-        .on_change(move |on, _, _, cx| {
-            toggle.update(cx, |surface, surface_cx| {
-                surface.set_risk_rules_enabled(on, surface_cx);
-            });
-        })
-        .into_any_element(),
-        theme,
-    ));
+    rows.push(enabled_row(app, editor, saved, theme));
     let mut drawdown = drawdown_rows(app, editor, theme);
     drawdown.extend(save_rows(app, editor, account, saved, theme, cx));
     vec![
@@ -709,6 +690,36 @@ pub(super) fn risk_rules_groups(
             theme,
         ),
     ]
+}
+fn enabled_row(
+    app: &Entity<WorkspaceSurface>,
+    editor: &RiskRulesEditor,
+    saved: Option<&RiskProfile>,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let status = match saved {
+        None => tr!(risk_rules::STATUS_NOT_SAVED),
+        Some(profile) if profile.enabled => tr!(risk_rules::STATUS_ENABLED),
+        Some(_) => tr!(risk_rules::STATUS_DISABLED),
+    };
+    let toggle = app.clone();
+    described_setting_row(
+        tr!(risk_rules::ENABLED_LABEL),
+        [SharedString::from(status)],
+        Switch::new(
+            "risk_rules_enabled",
+            tr!(risk_rules::ENABLED_LABEL),
+            editor.enabled,
+            theme,
+        )
+        .on_change(move |on, _, _, cx| {
+            toggle.update(cx, |surface, surface_cx| {
+                surface.set_risk_rules_enabled(on, surface_cx);
+            });
+        })
+        .into_any_element(),
+        theme,
+    )
 }
 
 fn field_row(
@@ -871,8 +882,7 @@ fn choice_menu<T: Clone + 'static>(
     app: &Entity<WorkspaceSurface>,
     editor: &RiskRulesEditor,
     menu: RiskRulesMenu,
-    current: String,
-    choices: Vec<(T, String, bool)>,
+    (current, choices): (String, Vec<(T, String, bool)>),
     choose: fn(&mut WorkspaceSurface, T, &mut Window, &mut Context<WorkspaceSurface>),
     theme: &AerisTheme,
 ) -> AnyElement {
@@ -964,8 +974,7 @@ fn account_dropdown(
         app,
         editor,
         RiskRulesMenu::Account,
-        current,
-        choices,
+        (current, choices),
         WorkspaceSurface::choose_risk_rules_account,
         theme,
     )
@@ -1002,8 +1011,7 @@ fn mode_dropdown(
         app,
         editor,
         menu,
-        mode_label(current).to_string(),
-        choices,
+        (mode_label(current).to_string(), choices),
         choose,
         theme,
     )

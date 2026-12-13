@@ -115,9 +115,7 @@ fn order_templates_are_bounded_and_never_evicted() {
             .expect_err("reserved identity")
             .contains("reserved for order templates")
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -132,22 +130,18 @@ fn saved_and_removed_order_templates_survive_a_restart() {
         .remove_order_template(removed.template_id.clone())
         .expect("removed");
     assert_eq!(
-        service.remove_order_template(removed.template_id.clone()),
+        service.remove_order_template(removed.template_id),
         Err(OrderTemplateError::UnknownTemplate)
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 
     let restarted = start_service(&directory);
     assert_eq!(published(&restarted), vec![kept.clone()]);
     assert_eq!(
-        restarted.save_order_template(kept.clone()),
+        restarted.save_order_template(kept),
         Err(OrderTemplateError::RevisionMustAdvance { current: 1 })
     );
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -214,9 +208,7 @@ fn an_order_template_places_its_bracket_and_removing_it_keeps_the_group() {
             .is_err(),
         "a removed template places nothing"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 /// The percent twin of [`two_target`] on the fixture's 0.25 grid: from a 100.00 entry,
@@ -290,15 +282,11 @@ fn a_percent_template_survives_a_restart_and_places_ticks_of_its_entry() {
     resting.entry.time_in_force = TimeInForce::GoodTillCancelled;
     resting.entry.limit_price = Some(price(9_900));
     service.place_bracket(resting).expect("placed");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 
     let restarted = start_service(&directory);
     assert_eq!(published(&restarted), vec![template]);
-    restarted
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -328,7 +316,5 @@ fn an_order_template_entry_keeps_its_own_resting_price() {
         .expect("entry order");
     assert_eq!(entry.limit_price, Some(price(9_900)));
     assert_eq!(entry.status, OrderStatus::Working);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }

@@ -16,7 +16,7 @@ pub(super) struct MaximumDrawdownStanding {
 }
 
 impl TradingCore {
-    pub(super) fn register_risk_profile(&mut self, profile: RiskProfile) -> Result<(), String> {
+    fn validate_profile_registration(&self, profile: &RiskProfile) -> Result<(), String> {
         if profile
             .economic_event_rule
             .is_some_and(|rule| rule.action == EconomicEventRiskAction::Flatten)
@@ -57,6 +57,10 @@ impl TradingCore {
                     .into(),
             );
         }
+        Ok(())
+    }
+    pub(super) fn register_risk_profile(&mut self, profile: RiskProfile) -> Result<(), String> {
+        self.validate_profile_registration(&profile)?;
         let zero = FixedPoint::try_new(0, profile.daily_loss_limit.scale())
             .map_err(|error| error.to_string())?;
         // An unreachable broker account starts its peak at zero; the live check raises it.
@@ -381,10 +385,7 @@ impl TradingCore {
         current_session_pnl: FixedPoint,
         persist_locks: bool,
     ) -> Result<(), String> {
-        let loss = current_session_pnl.units().unsigned_abs();
-        if current_session_pnl.units() < 0
-            && loss >= profile.daily_loss_limit.units().unsigned_abs()
-        {
+        if daily_loss_reached(profile, current_session_pnl) {
             if persist_locks {
                 self.lock_account(
                     command.account_id.clone(),
@@ -457,12 +458,12 @@ impl TradingCore {
         )
     }
 
-    pub(super) fn projected_contracts_for_account(
+    fn contract_scale(
         &self,
         account_id: &TradingAccountId,
         quantity_scale: u8,
         command: Option<&PlaceOrder>,
-    ) -> Result<FixedPoint, String> {
+    ) -> u8 {
         let mut effective_scale = quantity_scale;
         for position in self
             .state
@@ -483,6 +484,15 @@ impl TradingCore {
         if let Some(command) = command {
             effective_scale = effective_scale.max(command.quantity.scale());
         }
+        effective_scale
+    }
+    pub(super) fn projected_contracts_for_account(
+        &self,
+        account_id: &TradingAccountId,
+        quantity_scale: u8,
+        command: Option<&PlaceOrder>,
+    ) -> Result<FixedPoint, String> {
+        let effective_scale = self.contract_scale(account_id, quantity_scale, command);
         let mut scenarios = BTreeMap::<InstrumentId, (i128, i128, i128)>::new();
         for position in self
             .state
@@ -818,6 +828,36 @@ impl TradingCore {
         self.bump_revision()
     }
 
+    fn rolled_rule_state(&self, rolled: &RiskSession) -> Result<Option<RiskRuleState>, String> {
+        let Some(profile) = self.state.risk_profiles.get(&rolled.account_id) else {
+            return Ok(None);
+        };
+        let Some(state) = self.state.risk_rule_states.get(&rolled.account_id) else {
+            return Ok(None);
+        };
+        // A broker account whose open P&L is unknown keeps its previous peak.
+        let mut reset = state.clone();
+        if let Some(current) = self.session_pnl_for(profile, rolled)? {
+            if current.units() > 0 {
+                reset.peak_session_pnl = current;
+            } else {
+                reset.peak_session_pnl =
+                    FixedPoint::try_new(0, current.scale()).map_err(|error| error.to_string())?;
+            }
+        }
+        // The maximum drawdown's peak never resets: the boundary equity only
+        // raises it, which is the only move an end-of-day peak makes.
+        if profile.enabled
+            && profile.maximum_drawdown.is_some()
+            && let Some(equity) = self.account_equity(&rolled.account_id)
+            && reset
+                .equity_peak
+                .is_none_or(|peak| equity.units() > peak.units())
+        {
+            reset.equity_peak = Some(equity);
+        }
+        Ok(Some(reset))
+    }
     /// Rolls every due risk session at its boundary: re-baselines the daily meters, resets
     /// the session trailing peak, raises the maximum-drawdown peak to the boundary equity,
     /// releases the daily-meter and profit-target locks, and records the boundary equity
@@ -844,37 +884,7 @@ impl TradingCore {
                 session_start_unix_nanos: session.boundary.session_start_containing(now),
                 session_start_realized_pnl: self.session_rollover_baseline(&session)?,
             };
-            let profile = self.state.risk_profiles.get(&session.account_id).cloned();
-            let rule_state = match (
-                &profile,
-                self.state.risk_rule_states.get(&session.account_id),
-            ) {
-                (Some(profile), Some(state)) => {
-                    // A broker account whose open P&L is unknown keeps its previous peak.
-                    let mut reset = state.clone();
-                    if let Some(current) = self.session_pnl_for(profile, &rolled)? {
-                        if current.units() > 0 {
-                            reset.peak_session_pnl = current;
-                        } else {
-                            reset.peak_session_pnl = FixedPoint::try_new(0, current.scale())
-                                .map_err(|error| error.to_string())?;
-                        }
-                    }
-                    // The maximum drawdown's peak never resets: the boundary equity only
-                    // raises it, which is the only move an end-of-day peak makes.
-                    if profile.enabled
-                        && profile.maximum_drawdown.is_some()
-                        && let Some(equity) = self.account_equity(&session.account_id)
-                        && reset
-                            .equity_peak
-                            .is_none_or(|peak| equity.units() > peak.units())
-                    {
-                        reset.equity_peak = Some(equity);
-                    }
-                    Some(reset)
-                }
-                _ => None,
-            };
+            let rule_state = self.rolled_rule_state(&rolled)?;
             let released = self
                 .state
                 .risk_locks
@@ -883,7 +893,7 @@ impl TradingCore {
                 .map_or_default(|lock| vec![lock.account_id.clone()]);
             // The boundary equity sample belongs to profiled simulated accounts; it commits
             // inside the same transaction as the session row.
-            let sample = if profile.is_some()
+            let sample = if self.state.risk_profiles.contains_key(&session.account_id)
                 && crate::is_simulated(&self.state.accounts, &session.account_id)
             {
                 self.account_equity(&session.account_id)
@@ -907,7 +917,7 @@ impl TradingCore {
             if let Some(state) = rule_state {
                 self.state
                     .risk_rule_states
-                    .insert(session.account_id.clone(), state);
+                    .insert(session.account_id, state);
             }
             for account_id in &released {
                 self.state.risk_locks.remove(account_id);
@@ -942,14 +952,16 @@ impl TradingCore {
     }
 }
 
+fn daily_loss_reached(profile: &RiskProfile, current: FixedPoint) -> bool {
+    current.units() < 0
+        && current.units().unsigned_abs() >= profile.daily_loss_limit.units().unsigned_abs()
+}
 /// The daily rule the live session P&L breaches: the loss limit or the profit target.
 fn session_pnl_breach(
     profile: &RiskProfile,
     current: FixedPoint,
 ) -> Option<(RiskLockKind, String)> {
-    if current.units() < 0
-        && current.units().unsigned_abs() >= profile.daily_loss_limit.units().unsigned_abs()
-    {
+    if daily_loss_reached(profile, current) {
         return Some((
             RiskLockKind::DailyLossLimit,
             "daily loss limit reached".to_string(),

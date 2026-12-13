@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
+
+use num_traits::ToPrimitive as _;
 
 use aeris_market_data::AggressorTradeVolumes;
 
@@ -202,8 +204,19 @@ pub(super) fn percentile_90_quantity(values: &mut [i64]) -> i64 {
 
 /// Asymmetric EMA smoother for depth-bar reference scaling: responds promptly to real liquidity
 /// expansion (`alpha_up = 0.25`) and decays smoothly (`alpha_down = 0.08`) to stop flicker.
-pub(super) fn smooth_reference_max(current: f64, sample: i64) -> f64 {
-    let target = (sample.max(0)) as f64;
+pub(super) fn smooth_reference_max(reference: &Cell<f64>, sample: i64) -> i64 {
+    let current = reference.get();
+    let target = sample
+        .max(0)
+        .to_f64()
+        .expect("every i64 fits the f64 range");
+    let next = smooth_reference(current, target);
+    reference.set(next);
+    // The largest i64 rounds to 2^63 in f64. Saturate the display scale at that boundary.
+    next.round().to_i64().unwrap_or(i64::MAX).max(sample.min(1))
+}
+
+fn smooth_reference(current: f64, target: f64) -> f64 {
     if target <= 0.0 {
         return current * 0.92;
     }

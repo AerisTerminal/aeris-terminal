@@ -47,7 +47,7 @@ impl TerminalApp {
         });
         let panel = &mut self.pages.bottom_panel;
         panel.account_menu_open = false;
-        panel.report = Some(ReportDialog {
+        panel.report.dialog = Some(ReportDialog {
             period: ReportPeriod::default(),
             account: panel.account_filter().clone(),
             account_menu_open: false,
@@ -59,7 +59,7 @@ impl TerminalApp {
     }
 
     fn close_trading_report_dialog(&mut self, cx: &mut Context<Self>) {
-        if self.pages.bottom_panel.report.take().is_some() {
+        if self.pages.bottom_panel.report.dialog.take().is_some() {
             cx.notify();
         }
     }
@@ -69,7 +69,7 @@ impl TerminalApp {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut ReportDialog),
     ) {
-        if let Some(dialog) = self.pages.bottom_panel.report.as_mut() {
+        if let Some(dialog) = self.pages.bottom_panel.report.dialog.as_mut() {
             change(dialog);
             cx.notify();
         }
@@ -89,71 +89,18 @@ impl TerminalApp {
     }
 
     fn generate_trading_report(&mut self, cx: &mut Context<Self>) {
-        let Some(dialog) = self.pages.bottom_panel.report.as_ref() else {
+        let Some(dialog) = self.pages.bottom_panel.report.dialog.as_ref() else {
             return;
         };
-        let period = dialog.period;
-        let account = dialog.account.clone();
-        let from = dialog.from.read(cx).value().to_string();
-        let to = dialog.to.read(cx).value().to_string();
-        if self.pages.bottom_panel.report_running {
-            self.update_trading_report_dialog(cx, |dialog| {
-                dialog.problem = Some(RUNNING_PROBLEM.get());
-            });
-            return;
-        }
-        let zone = self.trading_report_zone(cx);
-        let now = self.lifecycle.clock().wall_unix_nanos();
-        let span = match resolve_span(
-            period,
-            &CustomDates {
-                from: &from,
-                to: &to,
-            },
-            now,
-            zone,
-        ) {
-            Ok(span) => span,
+        let request = match self.report_request(dialog, cx) {
+            Ok(request) => request,
             Err(problem) => {
-                self.update_trading_report_dialog(cx, |dialog| {
-                    dialog.problem = Some(problem.message());
-                });
+                self.update_trading_report_dialog(cx, |dialog| dialog.problem = Some(problem));
                 return;
             }
         };
-        let accounts = self
-            .pages
-            .bottom_panel
-            .report_accounts()
-            .iter()
-            .filter(|candidate| account.includes(&candidate.id))
-            .cloned()
-            .collect::<Vec<_>>();
-        if accounts.is_empty() {
-            self.update_trading_report_dialog(cx, |dialog| {
-                dialog.problem = Some(NO_ACCOUNT_PROBLEM.get());
-            });
-            return;
-        }
-        let scope = match account {
-            TradeHistoryAccountFilter::All => tr!(panels::REPORT_ALL_ACCOUNTS).to_string(),
-            TradeHistoryAccountFilter::Account(_) => accounts
-                .first()
-                .map_or_default(|account| account.display_name.clone()),
-        };
-        let request = ReportRequest {
-            accounts,
-            instruments: self.pages.bottom_panel.report_instruments(),
-            zone,
-            span,
-            period,
-            scope,
-            generated_unix_nanos: now,
-            directory: self.lifecycle.persistence().reports_directory(),
-            theme: self.theme,
-        };
-        self.pages.bottom_panel.report = None;
-        self.pages.bottom_panel.report_running = true;
+        self.pages.bottom_panel.report.dialog = None;
+        self.pages.bottom_panel.report.running = true;
         let service = self.lifecycle.trading().clone();
         cx.spawn(async move |terminal, cx| {
             let result = cx
@@ -163,13 +110,67 @@ impl TerminalApp {
             // A retired terminal has no notice center left to show the outcome.
             terminal
                 .update(cx, |terminal, terminal_cx| {
-                    terminal.pages.bottom_panel.report_running = false;
+                    terminal.pages.bottom_panel.report.running = false;
                     terminal.post_trading_report_notice(result, terminal_cx);
                 })
                 .unwrap_or(());
         })
         .detach();
         cx.notify();
+    }
+
+    fn report_request(
+        &self,
+        dialog: &ReportDialog,
+        cx: &App,
+    ) -> Result<ReportRequest, &'static str> {
+        if self.pages.bottom_panel.report.running {
+            return Err(RUNNING_PROBLEM.get());
+        }
+        let period = dialog.period;
+        let account = &dialog.account;
+        let from = dialog.from.read(cx).value().to_string();
+        let to = dialog.to.read(cx).value().to_string();
+        let zone = self.trading_report_zone(cx);
+        let now = self.lifecycle.clock().wall_unix_nanos();
+        let span = resolve_span(
+            period,
+            &CustomDates {
+                from: &from,
+                to: &to,
+            },
+            now,
+            zone,
+        )
+        .map_err(super::period::PeriodProblem::message)?;
+        let accounts = self
+            .pages
+            .bottom_panel
+            .report_accounts()
+            .iter()
+            .filter(|candidate| account.includes(&candidate.id))
+            .cloned()
+            .collect::<Vec<_>>();
+        if accounts.is_empty() {
+            return Err(NO_ACCOUNT_PROBLEM.get());
+        }
+        let scope = match account {
+            TradeHistoryAccountFilter::All => tr!(panels::REPORT_ALL_ACCOUNTS).to_string(),
+            TradeHistoryAccountFilter::Account(_) => accounts
+                .first()
+                .map_or_default(|account| account.display_name.clone()),
+        };
+        Ok(ReportRequest {
+            accounts,
+            instruments: self.pages.bottom_panel.report_instruments(),
+            zone,
+            span,
+            period,
+            scope,
+            generated_unix_nanos: now,
+            directory: self.lifecycle.persistence().reports_directory(),
+            theme: self.theme,
+        })
     }
 
     fn post_trading_report_notice(
@@ -245,7 +246,7 @@ impl TerminalApp {
         terminal: &Entity<Self>,
         cx: &App,
     ) -> Option<AnyElement> {
-        let dialog = self.pages.bottom_panel.report.as_ref()?;
+        let dialog = self.pages.bottom_panel.report.dialog.as_ref()?;
         let theme = self.theme;
         let colors = theme.colors;
         let accounts = self.pages.bottom_panel.report_accounts();
@@ -270,27 +271,7 @@ impl TerminalApp {
                 &theme,
             ))
             .when(dialog.period == ReportPeriod::Custom, |body| {
-                body.child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(
-                            report_field(
-                                tr!(panels::REPORT_FIRST_DAY),
-                                Input::new(&dialog.from).platform(&theme),
-                                &theme,
-                            )
-                            .flex_1(),
-                        )
-                        .child(
-                            report_field(
-                                tr!(panels::REPORT_LAST_DAY),
-                                Input::new(&dialog.to).platform(&theme),
-                                &theme,
-                            )
-                            .flex_1(),
-                        ),
-                )
+                body.child(custom_dates(dialog, &theme))
             })
             .child(report_field(
                 tr!(panels::REPORT_ACCOUNTS),
@@ -321,7 +302,7 @@ impl TerminalApp {
                 Button::new("trading_report_generate", &theme)
                     .variant(ButtonVariant::Accent)
                     .label(tr!(panels::REPORT_GENERATE))
-                    .disabled(self.pages.bottom_panel.report_running)
+                    .disabled(self.pages.bottom_panel.report.running)
                     .on_press(move |_, _, cx| {
                         generate.update(cx, TerminalApp::generate_trading_report);
                     }),
@@ -377,6 +358,17 @@ fn report_period_choices(
         )
 }
 
+fn custom_dates(dialog: &ReportDialog, theme: &AerisTheme) -> Div {
+    let date = |label, input: &Entity<InputState>| {
+        report_field(label, Input::new(input).platform(theme), theme).flex_1()
+    };
+    div()
+        .flex()
+        .gap_2()
+        .child(date(tr!(panels::REPORT_FIRST_DAY), &dialog.from))
+        .child(date(tr!(panels::REPORT_LAST_DAY), &dialog.to))
+}
+
 fn report_account_picker(
     terminal: &Entity<TerminalApp>,
     dialog: &ReportDialog,
@@ -406,47 +398,9 @@ fn report_account_picker(
                 });
             });
         });
-    let menu = dialog.account_menu_open.then(|| {
-        let choices = std::iter::once((
-            TradeHistoryAccountFilter::All,
-            tr!(panels::REPORT_ALL_ACCOUNTS).to_string(),
-        ))
-        .chain(accounts.iter().map(|account| {
-            (
-                TradeHistoryAccountFilter::Account(account.id.as_str().to_string()),
-                account.display_name.clone(),
-            )
-        }));
-        let mut menu = MenuPanel::new(
-            "trading_report_account_menu",
-            MenuPlacement::Anchored {
-                side: MenuSide::Below,
-                align: MenuAlign::Start,
-            },
-            theme,
-        )
-        .width(px(ACCOUNT_MENU_WIDTH))
-        .max_height(px(ACCOUNT_MENU_MAX_HEIGHT));
-        for (index, (choice, name)) in choices.enumerate() {
-            let select = terminal.clone();
-            let checked = dialog.account == choice;
-            menu = menu.child(
-                MenuRow::compact(("trading_report_account_choice", index), name, theme)
-                    .checked(checked)
-                    .on_click(move |_, _, cx| {
-                        let choice = choice.clone();
-                        select.update(cx, |terminal, terminal_cx| {
-                            terminal.update_trading_report_dialog(terminal_cx, |dialog| {
-                                dialog.account = choice;
-                                dialog.account_menu_open = false;
-                                dialog.problem = None;
-                            });
-                        });
-                    }),
-            );
-        }
-        menu
-    });
+    let menu = dialog
+        .account_menu_open
+        .then(|| report_account_menu(terminal, dialog, accounts, theme));
     MenuAnchor::new("trading_report_account_anchor", trigger)
         .menu(menu)
         .on_dismiss(move |_, cx| {
@@ -456,4 +410,51 @@ fn report_account_picker(
                 });
             });
         })
+}
+
+fn report_account_menu(
+    terminal: &Entity<TerminalApp>,
+    dialog: &ReportDialog,
+    accounts: &[aeris_trading::TradingAccount],
+    theme: &AerisTheme,
+) -> MenuPanel {
+    let choices = std::iter::once((
+        TradeHistoryAccountFilter::All,
+        tr!(panels::REPORT_ALL_ACCOUNTS).to_string(),
+    ))
+    .chain(accounts.iter().map(|account| {
+        (
+            TradeHistoryAccountFilter::Account(account.id.as_str().to_string()),
+            account.display_name.clone(),
+        )
+    }));
+    let mut menu = MenuPanel::new(
+        "trading_report_account_menu",
+        MenuPlacement::Anchored {
+            side: MenuSide::Below,
+            align: MenuAlign::Start,
+        },
+        theme,
+    )
+    .width(px(ACCOUNT_MENU_WIDTH))
+    .max_height(px(ACCOUNT_MENU_MAX_HEIGHT));
+    for (index, (choice, name)) in choices.enumerate() {
+        let select = terminal.clone();
+        let checked = dialog.account == choice;
+        menu = menu.child(
+            MenuRow::compact(("trading_report_account_choice", index), name, theme)
+                .checked(checked)
+                .on_click(move |_, _, cx| {
+                    let choice = choice.clone();
+                    select.update(cx, |terminal, terminal_cx| {
+                        terminal.update_trading_report_dialog(terminal_cx, |dialog| {
+                            dialog.account = choice;
+                            dialog.account_menu_open = false;
+                            dialog.problem = None;
+                        });
+                    });
+                }),
+        );
+    }
+    menu
 }

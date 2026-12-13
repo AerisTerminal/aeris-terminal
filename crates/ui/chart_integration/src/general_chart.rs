@@ -8,7 +8,9 @@ use aeris_charts_engine::{
 use aeris_charts_render::draw_list::Prim;
 use aeris_charts_render_gpui::backend::measure_text;
 use aeris_charts_render_gpui::input::{GpuiChartInput, install_text_metrics};
-use aeris_charts_render_gpui::{AerisViewport, GpuiChartRenderer, PreparedAerisFrame};
+use aeris_charts_render_gpui::{
+    GpuiChartRenderer, GpuiFrameMetrics, PreparedAerisFrame, backend::PrepaintedChart,
+};
 use aeris_design_system::{
     AerisTheme, ThemeMode, TypographyRole, platform_numeric_font_stack, platform_typography,
 };
@@ -37,13 +39,14 @@ pub struct GeneralCurveChart {
     axis_prims: Vec<Prim>,
     built_for: (f32, f32, f32),
     dirty: bool,
+    planned_frame: Option<(GpuiFrameMetrics, f32)>,
 }
 
 impl GeneralCurveChart {
     /// Creates a new General Charts curve view for the supplied data and theme.
     #[must_use]
-    pub fn new(spec: &GeneralCurveSpec, theme: AerisTheme) -> Self {
-        let engine = build_general_engine(spec, &theme, 480.0, 160.0, 1.0);
+    pub fn new(spec: &GeneralCurveSpec, theme: &AerisTheme) -> Self {
+        let engine = build_general_engine(spec, theme, 480.0, 160.0, 1.0);
         Self {
             engine,
             renderer: GpuiChartRenderer::new(),
@@ -52,11 +55,12 @@ impl GeneralCurveChart {
             axis_prims: Vec::new(),
             built_for: (0.0, 0.0, 0.0),
             dirty: true,
+            planned_frame: None,
         }
     }
 
     /// Replaces the plotted curve data while keeping the view alive.
-    pub fn set_data(&mut self, spec: &GeneralCurveSpec, theme: AerisTheme) {
+    pub fn set_data(&mut self, spec: &GeneralCurveSpec, theme: &AerisTheme) {
         let (w, h, dpr) = if self.built_for.0 > 0.0 && self.built_for.1 > 0.0 {
             (
                 f64::from(self.built_for.0),
@@ -66,12 +70,12 @@ impl GeneralCurveChart {
         } else {
             (480.0, 160.0, 1.0)
         };
-        self.engine = build_general_engine(spec, &theme, w, h, dpr);
+        self.engine = build_general_engine(spec, theme, w, h, dpr);
         self.dirty = true;
     }
 
     /// Updates the chart theme in place.
-    pub fn set_theme(&mut self, theme: AerisTheme) {
+    pub fn set_theme(&mut self, theme: &AerisTheme) {
         let mode = match theme.mode {
             ThemeMode::Light => ChartTheme::Light,
             ThemeMode::Dark => ChartTheme::Dark,
@@ -92,20 +96,23 @@ impl GeneralCurveChart {
         cx.notify();
     }
 
-    fn prepare_and_paint(
+    fn prepaint(
         &mut self,
         bounds: Bounds<gpui::Pixels>,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Option<PrepaintedChart> {
         let width: f32 = bounds.size.width.into();
         let height: f32 = bounds.size.height.into();
         let scale_factor = window.scale_factor();
         if width <= 2.0 || height <= 2.0 {
-            return;
+            return None;
         }
+        self.input.set_canvas_bounds(bounds);
         install_text_metrics(&mut self.engine, window);
-        self.input.prepare_frame(&mut self.engine);
+        self.dirty |= self
+            .input
+            .prepare_frame_with_motion(&mut self.engine, cx.reduce_motion());
         let dimensions = (width, height, scale_factor);
         let dimensions_changed = self.built_for != dimensions;
         if dimensions_changed {
@@ -116,6 +123,7 @@ impl GeneralCurveChart {
             self.renderer.invalidate_caches();
         }
         if self.dirty || dimensions_changed {
+            self.planned_frame = None;
             let layout = self.engine.options.get().layout.clone();
             let typography = platform_typography();
             let font_size = layout.font_size.to_f32().unwrap_or(11.0);
@@ -137,34 +145,43 @@ impl GeneralCurveChart {
                 .build_axis_primitives_into(&axis, &mut self.axis_prims);
             self.dirty = false;
         }
-        let viewport = AerisViewport::from_bounds(
-            bounds.origin.x.into(),
-            bounds.origin.y.into(),
-            width,
-            height,
-        );
         let prepared = PreparedAerisFrame::from_engine(&self.frame, &self.engine)
             .with_axis(&self.axis_prims, &[]);
-        let _ = self
-            .renderer
-            .paint_frame(&prepared, viewport, scale_factor, window, cx);
+        crate::view::prepaint_chart(
+            &mut self.renderer,
+            &mut self.planned_frame,
+            &prepared,
+            bounds,
+            window,
+            cx,
+        )
     }
 }
 
 impl Render for GeneralCurveChart {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        let prepaint = entity.clone();
         div()
             .size_full()
             .overflow_hidden()
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, cx| {
-                        entity.update(cx, |view, cx| {
-                            view.prepare_and_paint(bounds, window, cx);
-                        });
+                    move |bounds, window, cx| {
+                        prepaint.update(cx, |view, cx| view.prepaint(bounds, window, cx))
+                    },
+                    move |_, frame, window, cx| {
+                        if let Some(frame) = frame {
+                            entity.update(cx, |view, cx| {
+                                view.planned_frame = Some(crate::view::submit_chart(
+                                    &mut view.renderer,
+                                    frame,
+                                    window,
+                                    cx,
+                                ));
+                            });
+                        }
                     },
                 )
                 .size_full(),
@@ -254,7 +271,10 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::cast_precision_loss)] // text lengths in this fixture are tiny and exact in f64.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "text lengths in this fixture are tiny and exact in f64."
+    )]
     fn general_curve_chart_emits_area_and_line_primitives() {
         let spec = GeneralCurveSpec {
             series_title: "Equity".to_string(),

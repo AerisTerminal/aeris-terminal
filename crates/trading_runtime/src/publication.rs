@@ -464,26 +464,12 @@ impl crate::TradingCore {
         })
     }
 
-    /// Builds the working set from the open-order index, active groups, open positions and the
-    /// newest fills window only; its cost is independent of the durable history depth.
-    fn working_set(&self) -> Result<WorkingSet, String> {
-        let mut fills = self
-            .state
-            .fills
-            .iter()
-            .rev()
-            .take(WORKING_SET_FILL_LIMIT)
-            .cloned()
-            .collect::<Vec<_>>();
-        fills.reverse();
-        let orders = self.state.orders.open_orders().cloned().collect::<Vec<_>>();
-        let positions = self
-            .state
-            .positions
-            .values()
-            .filter(|position| position.net_quantity.units() != 0)
-            .cloned()
-            .collect::<Vec<_>>();
+    fn working_instruments(
+        &self,
+        orders: &[Order],
+        positions: &[Position],
+        fills: &[Fill],
+    ) -> Vec<TradingInstrument> {
         let instrument_ids = orders
             .iter()
             .map(|order| &order.instrument_id)
@@ -496,13 +482,13 @@ impl crate::TradingCore {
                     .map(|dispatch| &dispatch.instrument_id),
             )
             .collect::<BTreeSet<&InstrumentId>>();
-        let WorkingGroupViews {
-            groups: order_groups,
-            brackets: managed_brackets,
-            planned_legs,
-            protections: protective_orders,
-        } = self.working_set_group_views()?;
-        let order_feed_states = orders
+        instrument_ids
+            .into_iter()
+            .filter_map(|id| self.state.instruments.get(id).cloned())
+            .collect()
+    }
+    fn order_feed_states(&self, orders: &[Order]) -> Vec<OrderFeedStatus> {
+        orders
             .iter()
             .map(|order| OrderFeedStatus {
                 order_id: order.id.clone(),
@@ -510,14 +496,39 @@ impl crate::TradingCore {
                     .quote_book
                     .feed_state(&order.instrument_id, &self.state.market_routes),
             })
-            .collect();
+            .collect()
+    }
+    fn recent_fills(&self) -> Vec<Fill> {
+        let start = self
+            .state
+            .fills
+            .len()
+            .saturating_sub(WORKING_SET_FILL_LIMIT);
+        self.state.fills.range(start..).cloned().collect()
+    }
+    /// Builds the working set from the open-order index, active groups, open positions and the
+    /// newest fills window only; its cost is independent of the durable history depth.
+    fn working_set(&self) -> Result<WorkingSet, String> {
+        let fills = self.recent_fills();
+        let orders = self.state.orders.open_orders().cloned().collect::<Vec<_>>();
+        let positions = self
+            .state
+            .positions
+            .values()
+            .filter(|position| position.net_quantity.units() != 0)
+            .cloned()
+            .collect::<Vec<_>>();
+        let WorkingGroupViews {
+            groups: order_groups,
+            brackets: managed_brackets,
+            planned_legs,
+            protections: protective_orders,
+        } = self.working_set_group_views()?;
         Ok(WorkingSet {
             revision: self.state.revision,
             accounts: self.state.accounts.values().cloned().collect(),
-            instruments: instrument_ids
-                .into_iter()
-                .filter_map(|id| self.state.instruments.get(id).cloned())
-                .collect(),
+            instruments: self.working_instruments(&orders, &positions, &fills),
+            order_feed_states: self.order_feed_states(&orders),
             orders,
             order_events: self
                 .state
@@ -527,7 +538,6 @@ impl crate::TradingCore {
                 .take(WORKING_SET_EVENT_LIMIT)
                 .cloned()
                 .collect(),
-            order_feed_states,
             order_groups,
             positions,
             fills,

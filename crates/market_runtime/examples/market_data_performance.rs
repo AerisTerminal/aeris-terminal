@@ -2,7 +2,7 @@
 use aeris_market_data::{BarPeriod, BarSeriesKey, MarketBar};
 use aeris_market_runtime::engine::{
     ClientId, ConsumerId, ConsumerIdentity, EngineError, GenerationId, MarketEngine,
-    MarketEngineConfig, ProviderCapabilities, ProviderConfig, ProviderGeneration,
+    MarketEngineConfig, ProviderCapabilities, ProviderConfig, ProviderGeneration, SeriesScales,
     StreamRequirements, Viewport, WorkspaceId,
 };
 use serde_json::{Value, json};
@@ -53,9 +53,9 @@ fn configured_engine(
 ) -> Result<(MarketEngine, Vec<BarSeriesKey>)> {
     let maximum_bars = series_count * 4096;
     let mut engine = MarketEngine::new(MarketEngineConfig {
-        maximum_consumers: bound(consumers)?,
-        maximum_series: bound(series_count)?,
-        maximum_bars: bound(maximum_bars)?,
+        consumers: bound(consumers)?,
+        series: bound(series_count)?,
+        bars: bound(maximum_bars)?,
     });
     engine.register_provider(
         "synthetic".into(),
@@ -95,7 +95,13 @@ fn configured_engine(
         )?;
     }
     for key in &keys {
-        engine.install_realtime(GENERATION, key, 2, 0, vec![bar(1, 0)?], true)?;
+        engine.install_realtime(
+            GENERATION,
+            key,
+            SeriesScales::new(2, 0),
+            vec![bar(1, 0)?],
+            true,
+        )?;
     }
     assert_eq!(engine.metrics().active_subscriptions, series_count);
     assert!(matches!(
@@ -111,6 +117,33 @@ fn configured_engine(
     ));
 
     Ok((engine, keys))
+}
+
+fn switch_profile_demand(
+    engine: &mut MarketEngine,
+    keys: &[BarSeriesKey],
+    generations: &mut [usize],
+    operation: usize,
+) -> Result<()> {
+    let consumer = (operation / 100) % generations.len();
+    generations[consumer] += 1;
+    let id = ConsumerId(identity(consumer + 1)?);
+    let generation = GenerationId(identity(generations[consumer])?);
+    black_box(engine.set_series_demand(
+        id,
+        generation,
+        &keys[(consumer + generations[consumer]) % keys.len()],
+    )?);
+    engine.set_viewport(
+        id,
+        generation,
+        Viewport::try_new(1_700_000_000_000_000_000, 1_800_000_000_000_000_000)?,
+    )?;
+    assert!(matches!(
+        engine.set_viewport(id, GenerationId(NonZeroU64::MIN), Viewport::try_new(1, 2)?),
+        Err(EngineError::StaleConsumerGeneration { .. })
+    ));
+    Ok(())
 }
 
 fn profile(consumers: usize, series_count: usize) -> Result<Value> {
@@ -131,30 +164,12 @@ fn profile(consumers: usize, series_count: usize) -> Result<Value> {
         black_box(engine.install_realtime_tail(
             GENERATION,
             &keys[index],
-            2,
-            0,
+            SeriesScales::new(2, 0),
             bar(sequence, operation)?,
             true,
         )?);
         if operation % 100 == 0 {
-            let consumer = (operation / 100) % consumers;
-            generations[consumer] += 1;
-            let id = ConsumerId(identity(consumer + 1)?);
-            let generation = GenerationId(identity(generations[consumer])?);
-            black_box(engine.set_series_demand(
-                id,
-                generation,
-                &keys[(consumer + generations[consumer]) % series_count],
-            )?);
-            engine.set_viewport(
-                id,
-                generation,
-                Viewport::try_new(1_700_000_000_000_000_000, 1_800_000_000_000_000_000)?,
-            )?;
-            assert!(matches!(
-                engine.set_viewport(id, GenerationId(NonZeroU64::MIN), Viewport::try_new(1, 2)?),
-                Err(EngineError::StaleConsumerGeneration { .. })
-            ));
+            switch_profile_demand(&mut engine, &keys, &mut generations, operation)?;
         }
         if operation >= WARM_UP {
             samples.push(u64::try_from(started.elapsed().as_nanos())?);
@@ -171,8 +186,7 @@ fn profile(consumers: usize, series_count: usize) -> Result<Value> {
             .install_realtime_tail(
                 ProviderGeneration(identity(2)?),
                 &keys[0],
-                2,
-                0,
+                SeriesScales::new(2, 0),
                 bar(1, 0)?,
                 true
             )
@@ -217,7 +231,13 @@ fn snapshot_publish_profile() -> Result<Value> {
     let started = Instant::now();
     for trade in 0..TRADES_PER_SECOND {
         let tail = bar(u64::try_from(HISTORY_BARS + 1)?, trade)?;
-        black_box(engine.install_realtime_tail(GENERATION, &key, 2, 0, tail, true)?);
+        black_box(engine.install_realtime_tail(
+            GENERATION,
+            &key,
+            SeriesScales::new(2, 0),
+            tail,
+            true,
+        )?);
         if trade % (TRADES_PER_SECOND * PUBLISH_INTERVAL_MS / 1_000) == 0 {
             let publish_start = Instant::now();
             let snapshot = engine
@@ -250,9 +270,9 @@ fn snapshot_publish_profile() -> Result<Value> {
 
 fn large_history_engine() -> Result<(MarketEngine, BarSeriesKey)> {
     let mut engine = MarketEngine::new(MarketEngineConfig {
-        maximum_consumers: bound(1)?,
-        maximum_series: bound(1)?,
-        maximum_bars: bound(HISTORY_BARS + 2)?,
+        consumers: bound(1)?,
+        series: bound(1)?,
+        bars: bound(HISTORY_BARS + 2)?,
     });
     engine.register_provider(
         "synthetic".into(),
@@ -302,8 +322,7 @@ fn tail_publish_profile(completed_bars: usize) -> Result<Value> {
         engine.install_realtime_tail(
             GENERATION,
             &key,
-            2,
-            0,
+            SeriesScales::new(2, 0),
             bar(u64::try_from(completed_bars + 1)?, trade)?,
             true,
         )?;
@@ -358,8 +377,7 @@ fn segmented_study_profile() -> Result<Value> {
         engine.install_realtime_tail(
             GENERATION,
             &key,
-            2,
-            0,
+            SeriesScales::new(2, 0),
             bar(u64::try_from(HISTORY_BARS + 1)?, tick)?,
             true,
         )?;

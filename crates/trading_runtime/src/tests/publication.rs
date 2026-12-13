@@ -78,9 +78,7 @@ fn write_load_fixture_with_shape(
     service
         .register_instrument(shape.instrument.clone())
         .expect("fixture instrument");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("boot stops");
+    service.shutdown_for_test("boot stops");
     let instrument_id = shape.instrument.instrument_id.as_str().to_string();
     let connection = rusqlite::Connection::open(&path).expect("fixture database");
     let transaction = connection
@@ -118,6 +116,84 @@ fn generate_gui_load_fixture_for_validation() {
     println!("generated GUI load fixture at {}", path.display());
 }
 
+fn write_load_position(
+    transaction: &rusqlite::Transaction<'_>,
+    instrument_id: &str,
+    fills: usize,
+    shape: &LoadFixtureShape,
+    sequence: i64,
+) {
+    // Alternating equal fills net one long quantity with zero realized P&L.
+    assert_eq!(fills % 2, 1, "the fixture nets exactly one long quantity");
+    let last_fill_at = i64::try_from(fills - 1).expect("fill index") * 10 + 15;
+    transaction
+        .execute(
+            "INSERT INTO positions(account_id, instrument_id, net_units, net_scale,
+                    average_units, average_scale, realized_units, realized_scale,
+                    unrealized_units, unrealized_scale, last_fill_unix_nanos)
+                 VALUES ('aeris-sim-1', ?1, ?2, ?3, ?4, ?5, 0, 2, 0, 2, ?6)",
+            rusqlite::params![
+                instrument_id,
+                shape.quantity_units,
+                shape.instrument.quantity_scale,
+                shape.fill_price_units,
+                shape.instrument.price_scale,
+                last_fill_at
+            ],
+        )
+        .expect("fixture position");
+    transaction
+        .execute(
+            "UPDATE metadata SET value = ?1 WHERE key = 'next_sequence'",
+            [sequence],
+        )
+        .expect("fixture sequence");
+}
+fn write_load_fill(
+    statements: (&mut rusqlite::Statement<'_>, &mut rusqlite::Statement<'_>),
+    instrument_id: &str,
+    index: usize,
+    order_id: &str,
+    submitted: i64,
+    shape: &LoadFixtureShape,
+) {
+    let (fill_statement, accounting_statement) = statements;
+    let fill_id = format!("load-fill-{index}");
+    fill_statement
+        .execute(rusqlite::params![
+            fill_id,
+            order_id,
+            instrument_id,
+            if index.is_multiple_of(2) {
+                "buy"
+            } else {
+                "sell"
+            },
+            submitted + 5,
+            FIXTURE_PROVENANCE,
+            shape.fill_price_units,
+            shape.instrument.price_scale,
+            shape.quantity_units,
+            shape.instrument.quantity_scale,
+        ])
+        .expect("fixture fill");
+    accounting_statement
+        .execute(rusqlite::params![fill_id, instrument_id])
+        .expect("fixture accounting");
+}
+fn fixture_status(index: usize, terminal: usize, open: usize, has_fill: bool) -> &'static str {
+    let is_open = index >= terminal;
+    if is_open && index >= terminal + open - 2 {
+        "inactive"
+    } else if is_open {
+        "working"
+    } else if has_fill {
+        "filled"
+    } else {
+        "cancelled"
+    }
+}
+
 /// Writes the order, event, fill and position rows for the load fixture in one transaction.
 fn write_load_rows(
     transaction: &rusqlite::Transaction<'_>,
@@ -128,105 +204,57 @@ fn write_load_rows(
     shape: &LoadFixtureShape,
 ) {
     let mut sequence = 1_i64;
-    {
-        let (
-            mut order_statement,
-            mut event_statement,
-            mut fill_statement,
-            mut accounting_statement,
-        ) = load_fixture_statements(transaction);
-        for index in 0..(terminal + open) {
-            let is_open = index >= terminal;
-            let has_fill = index < fills;
-            let status = if is_open && index >= terminal + open - 2 {
-                "inactive"
-            } else if is_open {
-                "working"
-            } else if has_fill {
-                "filled"
-            } else {
-                "cancelled"
-            };
-            let submitted = i64::try_from(index).expect("index") * 10 + 10;
-            let order_id = format!("load-order-{index}");
-            order_statement
-                .execute(rusqlite::params![
-                    order_id,
-                    format!("load-client-{index}"),
-                    instrument_id,
-                    if is_open { "gtc" } else { "day" },
-                    status,
-                    submitted,
-                    if has_fill { shape.quantity_units } else { 0 },
-                    if is_open { None } else { Some(submitted + 1) },
-                    FIXTURE_PROVENANCE,
-                    shape.quantity_units,
-                    shape.instrument.quantity_scale,
-                    if is_open {
-                        shape.limit_price_units
-                    } else {
-                        shape.fill_price_units
-                    },
-                    shape.instrument.price_scale,
-                ])
-                .expect("fixture order");
-            event_statement
-                .execute(rusqlite::params![
-                    format!("load-event-{index}"),
-                    order_id,
-                    sequence,
-                    submitted,
-                    FIXTURE_PROVENANCE,
-                ])
-                .expect("fixture event");
-            sequence += 1;
-            if has_fill {
-                let fill_id = format!("load-fill-{index}");
-                fill_statement
-                    .execute(rusqlite::params![
-                        fill_id,
-                        order_id,
-                        instrument_id,
-                        if index % 2 == 0 { "buy" } else { "sell" },
-                        submitted + 5,
-                        FIXTURE_PROVENANCE,
-                        shape.fill_price_units,
-                        shape.instrument.price_scale,
-                        shape.quantity_units,
-                        shape.instrument.quantity_scale,
-                    ])
-                    .expect("fixture fill");
-                accounting_statement
-                    .execute(rusqlite::params![fill_id, instrument_id])
-                    .expect("fixture accounting");
-            }
+    let (mut order_statement, mut event_statement, mut fill_statement, mut accounting_statement) =
+        load_fixture_statements(transaction);
+    for index in 0..(terminal + open) {
+        let is_open = index >= terminal;
+        let has_fill = index < fills;
+        let status = fixture_status(index, terminal, open, has_fill);
+        let submitted = i64::try_from(index).expect("index") * 10 + 10;
+        let order_id = format!("load-order-{index}");
+        order_statement
+            .execute(rusqlite::params![
+                order_id,
+                format!("load-client-{index}"),
+                instrument_id,
+                if is_open { "gtc" } else { "day" },
+                status,
+                submitted,
+                if has_fill { shape.quantity_units } else { 0 },
+                if is_open { None } else { Some(submitted + 1) },
+                FIXTURE_PROVENANCE,
+                shape.quantity_units,
+                shape.instrument.quantity_scale,
+                if is_open {
+                    shape.limit_price_units
+                } else {
+                    shape.fill_price_units
+                },
+                shape.instrument.price_scale,
+            ])
+            .expect("fixture order");
+        event_statement
+            .execute(rusqlite::params![
+                format!("load-event-{index}"),
+                order_id,
+                sequence,
+                submitted,
+                FIXTURE_PROVENANCE,
+            ])
+            .expect("fixture event");
+        sequence += 1;
+        if has_fill {
+            write_load_fill(
+                (&mut fill_statement, &mut accounting_statement),
+                instrument_id,
+                index,
+                &order_id,
+                submitted,
+                shape,
+            );
         }
-        // Alternating equal fills net one long quantity with zero realized P&L.
-        assert_eq!(fills % 2, 1, "the fixture nets exactly one long quantity");
-        let last_fill_at = i64::try_from(fills - 1).expect("fill index") * 10 + 15;
-        transaction
-            .execute(
-                "INSERT INTO positions(account_id, instrument_id, net_units, net_scale,
-                    average_units, average_scale, realized_units, realized_scale,
-                    unrealized_units, unrealized_scale, last_fill_unix_nanos)
-                 VALUES ('aeris-sim-1', ?1, ?2, ?3, ?4, ?5, 0, 2, 0, 2, ?6)",
-                rusqlite::params![
-                    instrument_id,
-                    shape.quantity_units,
-                    shape.instrument.quantity_scale,
-                    shape.fill_price_units,
-                    shape.instrument.price_scale,
-                    last_fill_at
-                ],
-            )
-            .expect("fixture position");
-        transaction
-            .execute(
-                "UPDATE metadata SET value = ?1 WHERE key = 'next_sequence'",
-                [sequence],
-            )
-            .expect("fixture sequence");
     }
+    write_load_position(transaction, instrument_id, fills, shape, sequence);
 }
 
 /// Prepares the four insert statements the load fixture reuses across 50,100 rows.
@@ -312,9 +340,7 @@ fn desktop_load_fixture_recovers_btc_position_and_working_limit() {
             .count(),
         1
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -372,9 +398,7 @@ fn working_set_and_snapshot_stay_bounded_at_50000_orders() {
         snapshot.orders.len(),
         LOAD_TERMINAL_ORDERS + LOAD_OPEN_ORDERS
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -423,9 +447,7 @@ fn working_set_fields_match_snapshot_projection() {
     assert_eq!(working.managed_brackets, snapshot.managed_brackets);
     assert_eq!(working.planned_legs, snapshot.planned_legs);
     assert_eq!(working.protective_orders, snapshot.protective_orders);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -444,9 +466,7 @@ fn working_set_includes_registered_ticket_terms_without_an_order() {
     assert_eq!(working.orders.len(), 0);
     assert_eq!(working.positions.len(), 0);
     assert_eq!(working.instruments, vec![instrument]);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -475,9 +495,7 @@ fn working_set_keeps_terms_for_a_closed_positions_recent_fills() {
     assert_eq!(working.orders.len(), 0);
     assert_eq!(working.fills.len(), 2);
     assert_eq!(working.instruments, vec![instrument]);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -529,9 +547,7 @@ fn working_set_active_bracket_and_protection_match_snapshot() {
     assert_eq!(retired.order_groups.len(), 0);
     assert_eq!(retired.managed_brackets.len(), 0);
     assert_eq!(retired.planned_legs.len(), 0);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -561,9 +577,7 @@ fn working_set_windows_respect_bounds() {
             .order_id
     );
     assert!(working.round_trips.len() <= WORKING_SET_FILL_LIMIT + working.positions.len());
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -631,9 +645,7 @@ fn history_pages_return_every_order_exactly_once_in_order() {
             .is_err(),
         "the reader connection is read-only"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -680,9 +692,7 @@ fn desktop_history_pages_start_at_recent_orders_and_advance_older_without_duplic
                 .expect("second first")
                 .submitted_unix_nanos
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 fn assert_page_carries_its_instruments(page: &crate::TradeHistoryPage) {
@@ -702,6 +712,52 @@ fn assert_page_carries_its_instruments(page: &crate::TradeHistoryPage) {
         "a page carries the terms of exactly the instruments its trades reference"
     );
     assert_eq!(carried.len(), referenced.len(), "each instrument once");
+}
+
+fn assert_history_matches_owner(
+    service: &TradingService,
+    first: &crate::TradeHistoryPage,
+    second: &crate::TradeHistoryPage,
+) {
+    let owner = service.snapshot().expect("owner round trips");
+    for historical in first.trades.iter().chain(&second.trades) {
+        let owner_trade = owner
+            .round_trips
+            .iter()
+            .find(|trade| trade.exit_fill_id == historical.exit_fill_id)
+            .expect("owner has each closed exit");
+        assert_eq!(
+            historical.final_pnl, owner_trade.final_pnl,
+            "every historical P&L matches the owner's projection"
+        );
+    }
+    let working = service
+        .subscribe()
+        .expect("subscription")
+        .try_recv()
+        .expect("initial event")
+        .event
+        .working_set;
+    let recent = working
+        .round_trips
+        .iter()
+        .filter(|trade| trade.closed)
+        .collect::<Vec<_>>();
+    for (index, trade) in recent.into_iter().enumerate() {
+        let history = first
+            .trades
+            .iter()
+            .chain(&second.trades)
+            .find(|candidate| candidate.exit_fill_id == trade.exit_fill_id)
+            .expect("history head");
+        assert_eq!(
+            history.final_pnl, trade.final_pnl,
+            "owner and history agree on P&L"
+        );
+        if index < 100 {
+            assert_eq!(history, trade, "the newest trades agree with the live head");
+        }
+    }
 }
 
 #[test]
@@ -763,54 +819,12 @@ fn closed_trade_history_pages_are_bounded_disjoint_and_match_owner_pnl() {
             .all(|trade| trade.closed
                 && trade.final_pnl == Some(FixedPoint::try_new(125, 2).expect("pnl")))
     );
-    let owner = service.snapshot().expect("owner round trips");
-    for historical in first.trades.iter().chain(&second.trades) {
-        let owner_trade = owner
-            .round_trips
-            .iter()
-            .find(|trade| trade.exit_fill_id == historical.exit_fill_id)
-            .expect("owner has each closed exit");
-        assert_eq!(
-            historical.final_pnl, owner_trade.final_pnl,
-            "every historical P&L matches the owner's projection"
-        );
-    }
-    let working = service
-        .subscribe()
-        .expect("subscription")
-        .try_recv()
-        .expect("initial event")
-        .event
-        .working_set;
-    let recent = working
-        .round_trips
-        .iter()
-        .filter(|trade| trade.closed)
-        .collect::<Vec<_>>();
-    for (index, trade) in recent.into_iter().enumerate() {
-        let history = first
-            .trades
-            .iter()
-            .chain(&second.trades)
-            .find(|candidate| candidate.exit_fill_id == trade.exit_fill_id)
-            .expect("history head");
-        assert_eq!(
-            history.final_pnl, trade.final_pnl,
-            "owner and history agree on P&L"
-        );
-        if index < 100 {
-            assert_eq!(history, trade, "the newest trades agree with the live head");
-        }
-    }
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    assert_history_matches_owner(&service, &first, &second);
+    service.shutdown_for_test("shutdown");
 }
 
-#[test]
-fn trade_history_ties_and_unknown_pnl_keep_every_closed_exit() {
-    let directory = TestDirectory::new("trade-history-ties");
-    let path = config(&directory).database_path;
+fn seed_tied_trades(directory: &TestDirectory) {
+    let path = config(directory).database_path;
     write_load_fixture(&path, 7, 0, 7);
     let database = rusqlite::Connection::open(&path).expect("fixture database");
     database
@@ -828,7 +842,12 @@ fn trade_history_ties_and_unknown_pnl_keep_every_closed_exit() {
     database
         .execute("UPDATE fills SET execution_unix_nanos = 100", [])
         .expect("tie every fill time");
-    drop(database);
+}
+
+#[test]
+fn trade_history_ties_and_unknown_pnl_keep_every_closed_exit() {
+    let directory = TestDirectory::new("trade-history-ties");
+    seed_tied_trades(&directory);
     let service = load_service(&directory);
     let account_id = TradingAccountId::try_new("aeris-sim-1").expect("account");
     let mut after = None;
@@ -880,38 +899,10 @@ fn trade_history_ties_and_unknown_pnl_keep_every_closed_exit() {
             .trades,
         Vec::new()
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
-fn write_legacy_partial_exit_fixture(path: &std::path::Path) {
-    std::fs::create_dir_all(path.parent().expect("fixture directory")).expect("directory");
-    let database = rusqlite::Connection::open(path).expect("legacy database");
-    create_schema_at(&database, 20);
-    let instrument = instrument();
-    let contract =
-        crate::store::encode_contract_for_test(&instrument.contract).expect("contract encoding");
-    database
-        .execute(
-            "INSERT INTO accounts(id, display_name, environment, currency, currency_scale,
-                starting_equity_units, starting_equity_scale)
-             VALUES ('aeris-sim-1', 'SIM legacy practice', 'simulated', 'USD', 2, 1000000, 2)",
-            [],
-        )
-        .expect("account");
-    database
-        .execute(
-            "INSERT INTO instruments(id, price_scale, quantity_scale, contract_json)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                instrument.instrument_id.as_str(),
-                instrument.price_scale,
-                instrument.quantity_scale,
-                contract
-            ],
-        )
-        .expect("instrument");
+fn insert_legacy_partial_fills(database: &rusqlite::Connection, instrument: &TradingInstrument) {
     for (id, side, quantity, time) in [("entry", "buy", 2, 10_i64), ("partial", "sell", 1, 20)] {
         database
             .execute(
@@ -948,6 +939,36 @@ fn write_legacy_partial_exit_fixture(path: &std::path::Path) {
             )
             .expect("legacy fill");
     }
+}
+
+fn write_legacy_partial_exit_fixture(path: &std::path::Path) {
+    std::fs::create_dir_all(path.parent().expect("fixture directory")).expect("directory");
+    let database = rusqlite::Connection::open(path).expect("legacy database");
+    create_schema_at(&database, 20);
+    let instrument = instrument();
+    let contract =
+        crate::store::encode_contract_for_test(&instrument.contract).expect("contract encoding");
+    database
+        .execute(
+            "INSERT INTO accounts(id, display_name, environment, currency, currency_scale,
+                starting_equity_units, starting_equity_scale)
+             VALUES ('aeris-sim-1', 'SIM legacy practice', 'simulated', 'USD', 2, 1000000, 2)",
+            [],
+        )
+        .expect("account");
+    database
+        .execute(
+            "INSERT INTO instruments(id, price_scale, quantity_scale, contract_json)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                instrument.instrument_id.as_str(),
+                instrument.price_scale,
+                instrument.quantity_scale,
+                contract
+            ],
+        )
+        .expect("instrument");
+    insert_legacy_partial_fills(&database, &instrument);
     database
         .execute(
             "INSERT INTO positions(account_id, instrument_id, net_units, net_scale,
@@ -1000,9 +1021,7 @@ fn migrated_legacy_partial_exit_matches_owner_with_unknown_pnl() {
         .expect("historical partial exit");
     assert_eq!(page.trades, vec![exit.clone()]);
     assert!(page.next.is_none());
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -1027,9 +1046,7 @@ fn an_idle_runtime_publishes_nothing() {
             .is_none(),
         "an idle runtime publishes nothing"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -1092,9 +1109,7 @@ fn mark_publications_coalesce_and_carry_the_latest_unrealized() {
         last.event.working_set.positions[0].unrealized_pnl,
         "the burst moved the mark"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -1156,9 +1171,7 @@ fn mark_only_change_keeps_non_mark_fields() {
         before.market_observation_error,
         after.market_observation_error
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -1200,9 +1213,7 @@ fn every_revision_changing_step_is_published() {
     assert_eq!(cancelled.event.cause, TradingEventCause::Command);
     assert!(cancelled.event.revision > revision);
     assert_eq!(cancelled.event.working_set.orders.len(), 0);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -1249,9 +1260,7 @@ fn a_lagging_subscriber_resynchronizes_with_an_exact_working_set() {
         .recv_timeout(Duration::from_secs(5))
         .expect("publication resumes after resync");
     assert!(!next.lagged);
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -1285,9 +1294,7 @@ fn lagged_resync_carries_new_fields() {
         working.market_observation_error,
         snapshot.market_observation_error
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -1309,7 +1316,5 @@ fn a_ninth_subscription_is_refused() {
     drop(subscriptions);
     service.status().expect("unsubscribe drains");
     service.subscribe().expect("a freed slot subscribes again");
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }

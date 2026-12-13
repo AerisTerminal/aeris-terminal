@@ -1,10 +1,9 @@
 //! Publications.
 
 use super::{
-    ChartInterval, InstallProviderInstrument, LocalCommandOutcome, MarketDemandErrorScope,
-    MarketRecoveryFailure, MarketRuntimeEvent, MarketService, PaneProjectionEvent,
-    ReplayRecoveryCommand, WorkerEndpoint, chart_demand_streams, demand_error,
-    replay_runtime_snapshot, series_key,
+    EndpointRecord, LocalCommandOutcome, MarketDemandErrorScope, MarketRecoveryFailure,
+    MarketRuntimeEvent, MarketService, PaneProjectionEvent, ReplayRecoveryCommand, WorkerEndpoint,
+    chart_demand_streams, demand_error, replay_runtime_snapshot, series_key,
 };
 use aeris_localization::{tr, workspace};
 use aeris_observability::diagnostic;
@@ -28,12 +27,18 @@ pub(super) fn dispatch_native_price_alert(trigger: &super::MarketPriceAlertTrigg
 pub(super) fn send_recovery(
     market: &MarketService,
     client_id: u64,
-    product: &InstallProviderInstrument,
-    interval: ChartInterval,
-    endpoint: &mut WorkerEndpoint,
+    record: &mut EndpointRecord,
+    selection_generation: Option<u64>,
     command: ReplayRecoveryCommand,
 ) -> Result<(), String> {
-    let series = series_key(product, interval)?;
+    let endpoint = &mut record.endpoint;
+    let Some(command) =
+        super::selection_commands::fence_recovery_command(endpoint, selection_generation, command)?
+    else {
+        return Ok(());
+    };
+    let product = &record.product;
+    let series = series_key(product, record.interval)?;
     if let Some(previous) = endpoint.pending_recovery {
         endpoint
             .messages

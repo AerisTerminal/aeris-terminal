@@ -55,8 +55,7 @@ pub struct DecodedBook {
 pub fn decode_book_snapshot(
     payload: &serde_json::value::RawValue,
     wire_coin: &str,
-    instrument_id: &str,
-    entitlement_id: &str,
+    identity: crate::MarketIdentity<'_>,
     session_generation: u64,
     source_sequence: u64,
     received_unix_nanos: i64,
@@ -93,8 +92,8 @@ pub fn decode_book_snapshot(
     let snapshot = DepthSnapshot {
         metadata: EventMetadata {
             provider_id: "hyperliquid".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
+            instrument_id: identity.instrument_id.to_string(),
+            entitlement_id: identity.entitlement_id.to_string(),
             source_sequence,
             session_generation,
             timestamps: QualifiedTimestamp {
@@ -152,8 +151,7 @@ fn decode_side(levels: &[WireLevel], is_bid: bool) -> Result<Vec<DepthLevel>, St
 pub fn decode_bbo_quote(
     payload: &serde_json::value::RawValue,
     wire_coin: &str,
-    instrument_id: &str,
-    entitlement_id: &str,
+    identity: crate::MarketIdentity<'_>,
     session_generation: u64,
     source_sequence: u64,
     received_unix_nanos: i64,
@@ -176,8 +174,8 @@ pub fn decode_bbo_quote(
     let quote = TopOfBookQuote {
         metadata: EventMetadata {
             provider_id: "hyperliquid".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
+            instrument_id: identity.instrument_id.to_string(),
+            entitlement_id: identity.entitlement_id.to_string(),
             source_sequence,
             session_generation,
             timestamps: QualifiedTimestamp {
@@ -234,8 +232,7 @@ mod tests {
         let first = decode_book_snapshot(
             &raw(&book()),
             "BTC",
-            "hyperliquid:perp:BTC",
-            "hyperliquid:public",
+            crate::BTC_PERP,
             4,
             9,
             1_700_000_000_001_000_000,
@@ -250,8 +247,7 @@ mod tests {
         let second = decode_book_snapshot(
             &raw(&newer),
             "BTC",
-            "hyperliquid:perp:BTC",
-            "hyperliquid:public",
+            crate::BTC_PERP,
             4,
             10,
             1_700_000_000_101_000_000,
@@ -266,16 +262,8 @@ mod tests {
             "coin": "BTC", "time": 1_700_000_000_000_i64,
             "levels": [[], [{"px": "1.0", "sz": "1.0", "n": 1}]],
         });
-        let decoded = decode_book_snapshot(
-            &raw(&one_sided),
-            "BTC",
-            "hyperliquid:perp:BTC",
-            "hyperliquid:public",
-            1,
-            1,
-            2,
-        )
-        .expect("one-sided");
+        let decoded = decode_book_snapshot(&raw(&one_sided), "BTC", crate::BTC_PERP, 1, 1, 2)
+            .expect("one-sided");
         assert_eq!(decoded.snapshot.bids, [] as [DepthLevel; 0]);
         assert_eq!(decoded.snapshot.asks.len(), 1);
     }
@@ -285,15 +273,7 @@ mod tests {
         // Documented channel form: the whole `WsBbo` object with a
         // two-element `bbo` array, `null` for a missing side.
         let decode = |value: serde_json::Value| {
-            decode_bbo_quote(
-                &raw(&value),
-                "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
-                1,
-                2,
-                3,
-            )
+            decode_bbo_quote(&raw(&value), "BTC", crate::BTC_PERP, 1, 2, 3)
         };
         let quote = decode(json!({
             "coin": "BTC", "time": 1_700_000_000_000_i64,
@@ -330,18 +310,7 @@ mod tests {
     fn crossed_misordered_and_overdeep_books_fail_closed() {
         let mut crossed = book();
         crossed["levels"][1][0]["px"] = json!("66000.0");
-        assert!(
-            decode_book_snapshot(
-                &raw(&crossed),
-                "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
-                1,
-                1,
-                2
-            )
-            .is_err()
-        );
+        assert!(decode_book_snapshot(&raw(&crossed), "BTC", crate::BTC_PERP, 1, 1, 2).is_err());
         let deep = json!({
             "coin": "BTC", "time": 1_i64,
             "levels": [
@@ -350,17 +319,6 @@ mod tests {
                 [],
             ],
         });
-        assert!(
-            decode_book_snapshot(
-                &raw(&deep),
-                "BTC",
-                "hyperliquid:perp:BTC",
-                "hyperliquid:public",
-                1,
-                1,
-                2
-            )
-            .is_err()
-        );
+        assert!(decode_book_snapshot(&raw(&deep), "BTC", crate::BTC_PERP, 1, 1, 2).is_err());
     }
 }

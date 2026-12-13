@@ -30,7 +30,7 @@ impl Boundary {
             1_800_000_000_000_000_000,
         ));
         let (coordinator, history, provider_events, provider_requests) = scripted_rithmic_coordinator(
-            clock.clone(),
+            Arc::<crate::market_service::clock::ScriptedClock>::clone(&clock),
         );
         let (commands, command_receiver) = std::sync::mpsc::sync_channel(32);
         let mut boundary = Self {
@@ -469,12 +469,11 @@ fn catalog_symbol_selection_commits_only_after_its_fenced_resolution() {
         streams: StreamRequirements::BARS,
         viewport: None,
     };
-    boundary.coordinator.command_fences.record_operation(
+    boundary.coordinator.command_fences.record_selection(
         boundary.consumer,
         selected.provider.clone(),
         super::super::super::CommandKind::Selection,
         request.generation,
-        true,
         boundary.coordinator.clock.monotonic(),
     );
     boundary.coordinator.pending_selections.insert(

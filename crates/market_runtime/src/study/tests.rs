@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::{
     EngineError, MarketEngineConfig, MarketStream, ProviderCapabilities, ProviderConfig,
-    ProviderGeneration,
+    ProviderGeneration, SeriesScales,
 };
 use aeris_market_data::{
     AggressorSide, BarPeriod, DepthLevel, DepthSnapshot, EventMetadata, MarketBar, OrderBook,
@@ -17,7 +17,7 @@ fn bound(value: usize) -> NonZeroUsize {
 
 fn config(maximum_studies: usize) -> StudyRuntimeConfig {
     StudyRuntimeConfig {
-        maximum_studies: bound(maximum_studies),
+        study_capacity: bound(maximum_studies),
         maximum_dependencies_per_study: bound(8),
         maximum_outputs_per_study: bound(8),
         maximum_points_per_output: bound(64),
@@ -43,9 +43,9 @@ fn series_period(instrument: &str, seconds: u32) -> BarSeriesKey {
 
 fn engine(maximum_series: usize) -> MarketEngine {
     let mut engine = MarketEngine::new(MarketEngineConfig {
-        maximum_consumers: bound(4),
-        maximum_series: bound(maximum_series),
-        maximum_bars: bound(maximum_series.saturating_mul(64).max(1)),
+        consumers: bound(4),
+        series: bound(maximum_series),
+        bars: bound(maximum_series.saturating_mul(64).max(1)),
     });
     engine
         .register_provider(
@@ -107,8 +107,7 @@ fn segmented_study_bounds_equal_full_snapshot_for_covering_and_live_tail() {
             .install_realtime_tail(
                 ProviderGeneration(NonZeroU64::MIN),
                 &source,
-                2,
-                0,
+                SeriesScales::new(2, 0),
                 bar(
                     index,
                     (i64::try_from(index).expect("small index") - 1) * 60,
@@ -517,6 +516,16 @@ fn committed_shared_state_executions(runtime: &StudyRuntime, study_id: StudyInst
         .expect("committed shared transactional state lock")
 }
 
+fn assert_shared_bar_lease(engine: &MarketEngine, source: &BarSeriesKey) {
+    assert_eq!(engine.data_lease_count(), 1);
+    assert_eq!(
+        engine
+            .subscription_status(source)
+            .map(|status| (status.consumer_count, status.streams)),
+        Some((0, StreamRequirements::BARS))
+    );
+}
+
 #[test]
 #[ignore = "explicit release soak qualification for sustained trusted-native tail work"]
 fn concurrent_native_study_tail_soak_keeps_state_output_and_demand_bounded() {
@@ -545,13 +554,7 @@ fn concurrent_native_study_tail_soak_keeps_state_output_and_demand_bounded() {
         .reconcile_market_leases(&mut engine)
         .expect("shared study market lease reconciles");
     assert_eq!(lease_changes.len(), 1);
-    assert_eq!(engine.data_lease_count(), 1);
-    assert_eq!(
-        engine
-            .subscription_status(&source)
-            .map(|status| (status.consumer_count, status.streams)),
-        Some((0, StreamRequirements::BARS))
-    );
+    assert_shared_bar_lease(&engine, &source);
 
     for study in &studies {
         runtime
@@ -575,13 +578,7 @@ fn concurrent_native_study_tail_soak_keeps_state_output_and_demand_bounded() {
     assert_eq!(runtime.output_points, expected_points);
     assert_eq!(runtime.state_bytes, expected_state_bytes);
     assert_eq!(runtime.market_requirements().len(), 1);
-    assert_eq!(engine.data_lease_count(), 1);
-    assert_eq!(
-        engine
-            .subscription_status(&source)
-            .map(|status| (status.consumer_count, status.streams)),
-        Some((0, StreamRequirements::BARS))
-    );
+    assert_shared_bar_lease(&engine, &source);
     for study in studies {
         let state = committed_test_state(&mut runtime, study);
         assert_eq!(state.executions, TAIL_ITERATIONS + 1);
@@ -662,48 +659,20 @@ fn native_study_reinitialize_and_historical_repair_soak_keeps_accounting_bounded
 fn native_non_bar_burst_soak_keeps_output_and_demand_bounded() {
     const EVENTS: u32 = 50_000;
 
-    let mut runtime = StudyRuntime::new(config(4));
-    let mut engine = engine(1);
-    let source = series("ES");
-    engine
-        .install_history(ProviderGeneration(NonZeroU64::MIN), &source, 2, 0, bars())
-        .expect("canonical history installs");
-    let streams = StreamRequirements::BARS
-        .with(MarketStream::Trades)
-        .with(MarketStream::Quotes)
-        .with(MarketStream::Depth);
-    let definition = definition(
+    let (mut runtime, engine, study) = microstructure_study(
         "live_microstructure_soak",
-        vec![market(source, streams)],
-        1,
+        series("ES"),
+        bars(),
         StudyInvalidationPolicy::FromFirstChanged,
     );
-    let study = runtime
-        .register_native_for_consumer(
-            ConsumerId(NonZeroU64::MIN),
-            NativeStudyRegistration {
-                settings: StudySettings::defaults(&definition.settings).expect("defaults"),
-                definition,
-                program: NativeStudyProgram::stateless(calculate_live_microstructure),
-            },
-        )
-        .expect("microstructure soak study registers");
     let live = live_microstructure_fixture();
-    let first_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_one, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let first_live = live.with_quote(&live.quote_one);
     let mut initial_lookup = |_input: &StudyMarketInput| Some(first_live);
     runtime
         .execute_ready_with_live(&engine, study, &mut initial_lookup)
         .expect("initial microstructure execution succeeds");
 
-    let second_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_two, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let second_live = live.with_quote(&live.quote_two);
     for index in 0..EVENTS {
         let current_live = if index % 2 == 0 {
             second_live
@@ -840,6 +809,45 @@ struct LiveMicrostructureFixture {
     quote_two: TopOfBookQuote,
 }
 
+impl LiveMicrostructureFixture {
+    fn with_quote<'a>(&'a self, quote: &'a TopOfBookQuote) -> StudyLiveMarketData<'a> {
+        StudyLiveMarketData::new(
+            Some(StudyQuoteView::new(quote, 2, 0)),
+            Some(StudyTradeWindow::new(&self.trades, 1, 2, 2, 0)),
+            Some(StudyDepthView::new(&self.book, 2, 0)),
+        )
+    }
+}
+
+fn microstructure_study(
+    identifier: &str,
+    source: BarSeriesKey,
+    history: Vec<MarketBar>,
+    invalidation: StudyInvalidationPolicy,
+) -> (StudyRuntime, MarketEngine, StudyInstanceId) {
+    let mut runtime = StudyRuntime::new(config(4));
+    let mut engine = engine(1);
+    engine
+        .install_history(ProviderGeneration(NonZeroU64::MIN), &source, 2, 0, history)
+        .expect("canonical history installs");
+    let streams = StreamRequirements::BARS
+        .with(MarketStream::Trades)
+        .with(MarketStream::Quotes)
+        .with(MarketStream::Depth);
+    let definition = definition(identifier, vec![market(source, streams)], 1, invalidation);
+    let study = runtime
+        .register_native_for_consumer(
+            ConsumerId(NonZeroU64::MIN),
+            NativeStudyRegistration {
+                settings: StudySettings::defaults(&definition.settings).expect("defaults"),
+                definition,
+                program: NativeStudyProgram::stateless(calculate_live_microstructure),
+            },
+        )
+        .expect("microstructure study registers");
+    (runtime, engine, study)
+}
+
 fn live_microstructure_fixture() -> LiveMicrostructureFixture {
     let mut book = OrderBook::new(bound(8));
     book.install_snapshot(&DepthSnapshot {
@@ -889,7 +897,7 @@ fn live_microstructure_fixture() -> LiveMicrostructureFixture {
             quantity: Some(2),
             order_count: None,
         }),
-        ..quote_one.clone()
+        ..quote_one
     };
     LiveMicrostructureFixture {
         book,
@@ -1079,7 +1087,7 @@ struct LargeHistoryFixture {
 
 fn large_history_fixture() -> LargeHistoryFixture {
     let mut runtime = StudyRuntime::new(StudyRuntimeConfig {
-        maximum_studies: bound(2),
+        study_capacity: bound(2),
         maximum_dependencies_per_study: bound(2),
         maximum_outputs_per_study: bound(LARGE_OUTPUT_COUNT),
         maximum_points_per_output: bound(LARGE_HISTORY_ROWS + 1),
@@ -1130,6 +1138,18 @@ struct MtfFixture {
     output: StudyOutputId,
 }
 
+fn minute_history() -> Vec<MarketBar> {
+    (0..7)
+        .map(|index| {
+            bar(
+                u64::try_from(index + 1).expect("small sequence"),
+                i64::from(index) * 60,
+                10_000 + i64::from(index) * 100,
+            )
+        })
+        .collect()
+}
+
 fn mtf_fixture() -> MtfFixture {
     let mut runtime = StudyRuntime::new(config(4));
     let mut engine = engine(2);
@@ -1137,21 +1157,7 @@ fn mtf_fixture() -> MtfFixture {
     let primary = series_period("ES-1m", 60);
     let secondary = series_period("ES-5m", 300);
     engine
-        .install_history(
-            provider_generation,
-            &primary,
-            2,
-            3,
-            (0..7)
-                .map(|index| {
-                    bar(
-                        u64::try_from(index + 1).expect("small sequence"),
-                        i64::from(index) * 60,
-                        10_000 + i64::from(index) * 100,
-                    )
-                })
-                .collect(),
-        )
+        .install_history(provider_generation, &primary, 2, 3, minute_history())
         .expect("primary history installs");
     engine
         .install_history(
@@ -1342,40 +1348,14 @@ fn native_execution_composes_market_and_study_outputs_in_dependency_order() {
 
 #[test]
 fn non_bar_live_change_recomputes_the_containing_tail_row_from_borrowed_market_state() {
-    let mut runtime = StudyRuntime::new(config(4));
-    let mut engine = engine(1);
-    let source = series("ES");
-    engine
-        .install_history(ProviderGeneration(NonZeroU64::MIN), &source, 2, 0, bars())
-        .expect("canonical history installs");
-    let streams = StreamRequirements::BARS
-        .with(MarketStream::Trades)
-        .with(MarketStream::Quotes)
-        .with(MarketStream::Depth);
-    let definition = definition(
+    let (mut runtime, engine, study) = microstructure_study(
         "live_microstructure",
-        vec![market(source.clone(), streams)],
-        1,
+        series("ES"),
+        bars(),
         StudyInvalidationPolicy::FromFirstChanged,
     );
-    let study = runtime
-        .register_native_for_consumer(
-            ConsumerId(NonZeroU64::MIN),
-            NativeStudyRegistration {
-                settings: StudySettings::defaults(&definition.settings).expect("defaults"),
-                definition,
-                program: NativeStudyProgram::stateless(calculate_live_microstructure),
-            },
-        )
-        .expect("study registers");
-
     let live = live_microstructure_fixture();
-
-    let first_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_one, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let first_live = live.with_quote(&live.quote_one);
     let mut first_lookup = |_input: &StudyMarketInput| Some(first_live);
     assert!(
         runtime
@@ -1390,11 +1370,7 @@ fn non_bar_live_change_recomputes_the_containing_tail_row_from_borrowed_market_s
         &[Some(108.0), Some(108.0)]
     );
 
-    let second_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_two, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let second_live = live.with_quote(&live.quote_two);
     let mut second_lookup = |_input: &StudyMarketInput| Some(second_live);
     let batch = runtime
         .execute_live_non_bar_change_with_live(
@@ -1424,64 +1400,40 @@ fn non_bar_live_change_recomputes_the_containing_tail_row_from_borrowed_market_s
     );
 }
 
+fn quote_change(sequence: u64, offset_seconds: i64) -> StudyNonBarChange<'static> {
+    StudyNonBarChange {
+        provider_id: "provider",
+        instrument_id: "ES",
+        entitlement_id: "entitlement",
+        stream: MarketStream::Quotes,
+        observed_unix_nanos: event_metadata(sequence, offset_seconds)
+            .timestamps
+            .exchange_unix_nanos
+            .expect("exchange timestamp"),
+    }
+}
+
 #[test]
 fn non_bar_change_updates_only_its_containing_row_and_ignores_outside_coverage() {
-    let mut runtime = StudyRuntime::new(config(4));
-    let mut engine = engine(1);
-    let source = series("ES");
-    engine
-        .install_history(ProviderGeneration(NonZeroU64::MIN), &source, 2, 0, bars())
-        .expect("canonical history installs");
-    let streams = StreamRequirements::BARS
-        .with(MarketStream::Trades)
-        .with(MarketStream::Quotes)
-        .with(MarketStream::Depth);
-    let definition = definition(
+    let (mut runtime, engine, study) = microstructure_study(
         "live_microstructure_exact_row",
-        vec![market(source, streams)],
-        1,
+        series("ES"),
+        bars(),
         StudyInvalidationPolicy::SameRange,
     );
-    let study = runtime
-        .register_native_for_consumer(
-            ConsumerId(NonZeroU64::MIN),
-            NativeStudyRegistration {
-                settings: StudySettings::defaults(&definition.settings).expect("defaults"),
-                definition,
-                program: NativeStudyProgram::stateless(calculate_live_microstructure),
-            },
-        )
-        .expect("study registers");
     let live = live_microstructure_fixture();
-    let first_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_one, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let first_live = live.with_quote(&live.quote_one);
     let mut initial_lookup = |_input: &StudyMarketInput| Some(first_live);
     runtime
         .execute_ready_with_live(&engine, study, &mut initial_lookup)
         .expect("initial execution succeeds");
 
-    let second_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_two, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let second_live = live.with_quote(&live.quote_two);
     let mut changed_lookup = |_input: &StudyMarketInput| Some(second_live);
     let changed = runtime
         .execute_live_non_bar_change_with_live(
             &engine,
-            StudyNonBarChange {
-                provider_id: "provider",
-                instrument_id: "ES",
-                entitlement_id: "entitlement",
-                stream: MarketStream::Quotes,
-                observed_unix_nanos: event_metadata(4, 30)
-                    .timestamps
-                    .exchange_unix_nanos
-                    .expect("exchange timestamp"),
-            },
+            quote_change(4, 30),
             &mut changed_lookup,
             &mut |_| true,
         )
@@ -1501,16 +1453,7 @@ fn non_bar_change_updates_only_its_containing_row_and_ignores_outside_coverage()
         let ignored = runtime
             .execute_live_non_bar_change_with_live(
                 &engine,
-                StudyNonBarChange {
-                    provider_id: "provider",
-                    instrument_id: "ES",
-                    entitlement_id: "entitlement",
-                    stream: MarketStream::Quotes,
-                    observed_unix_nanos: event_metadata(5, offset_seconds)
-                        .timestamps
-                        .exchange_unix_nanos
-                        .expect("exchange timestamp"),
-                },
+                quote_change(5, offset_seconds),
                 &mut lookup,
                 &mut |_| true,
             )
@@ -1529,44 +1472,14 @@ fn non_bar_change_updates_only_its_containing_row_and_ignores_outside_coverage()
 
 #[test]
 fn non_bar_change_inside_fixed_time_history_gap_is_ignored() {
-    let mut runtime = StudyRuntime::new(config(4));
-    let mut engine = engine(1);
-    let source = series("ES-GAP");
-    engine
-        .install_history(
-            ProviderGeneration(NonZeroU64::MIN),
-            &source,
-            2,
-            0,
-            vec![bar(1, 0, 10_500), bar(2, 180, 12_000)],
-        )
-        .expect("gapped canonical history installs");
-    let streams = StreamRequirements::BARS
-        .with(MarketStream::Trades)
-        .with(MarketStream::Quotes)
-        .with(MarketStream::Depth);
-    let definition = definition(
+    let (mut runtime, engine, study) = microstructure_study(
         "live_microstructure_internal_gap",
-        vec![market(source, streams)],
-        1,
+        series("ES-GAP"),
+        vec![bar(1, 0, 10_500), bar(2, 180, 12_000)],
         StudyInvalidationPolicy::SameRange,
     );
-    let study = runtime
-        .register_native_for_consumer(
-            ConsumerId(NonZeroU64::MIN),
-            NativeStudyRegistration {
-                settings: StudySettings::defaults(&definition.settings).expect("defaults"),
-                definition,
-                program: NativeStudyProgram::stateless(calculate_live_microstructure),
-            },
-        )
-        .expect("study registers");
     let live = live_microstructure_fixture();
-    let first_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_one, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let first_live = live.with_quote(&live.quote_one);
     let mut initial_lookup = |_input: &StudyMarketInput| Some(first_live);
     runtime
         .execute_ready_with_live(&engine, study, &mut initial_lookup)
@@ -1576,11 +1489,7 @@ fn non_bar_change_inside_fixed_time_history_gap_is_ignored() {
         .expect("initial output")
         .clone();
 
-    let second_live = StudyLiveMarketData::new(
-        Some(StudyQuoteView::new(&live.quote_two, 2, 0)),
-        Some(StudyTradeWindow::new(&live.trades, 1, 2, 2, 0)),
-        Some(StudyDepthView::new(&live.book, 2, 0)),
-    );
+    let second_live = live.with_quote(&live.quote_two);
     let mut gap_lookup = |_input: &StudyMarketInput| Some(second_live);
     let gap_change = runtime
         .execute_live_non_bar_change_with_live(
@@ -1668,7 +1577,7 @@ fn ranged_history_change_reuses_state_and_recomputes_only_repaired_rows() {
     repaired[1].high = 11_750;
     let changed_timestamp = repaired[1].exchange_timestamp_unix_nanos;
     engine
-        .replace_covering_history(generation, &source, 2, 0, repaired, true)
+        .replace_covering_history(generation, &source, SeriesScales::new(2, 0), repaired, true)
         .expect("history repair installs");
     let mut no_live_market = |_input: &StudyMarketInput| None;
     let batch = runtime
@@ -1797,6 +1706,30 @@ fn native_reinitialization_rejects_output_interface_changes_and_dependency_cycle
     );
 }
 
+fn apply_chain_tail(fixture: &mut NativeChainFixture, tail: MarketBar) {
+    fixture
+        .engine
+        .install_realtime_tail(
+            fixture.provider_generation,
+            &fixture.source,
+            SeriesScales::new(2, 3),
+            tail,
+            true,
+        )
+        .expect("canonical tail installs");
+    assert_eq!(
+        fixture
+            .runtime
+            .execute_live_market_change(
+                &fixture.engine,
+                &fixture.source,
+                tail.exchange_timestamp_unix_nanos,
+            )
+            .expect("tail recalculates"),
+        vec![fixture.producer, fixture.consumer]
+    );
+}
+
 #[test]
 fn live_append_and_revision_recompute_only_timestamp_mapped_rows_through_the_dag() {
     let mut fixture = native_chain(3);
@@ -1811,28 +1744,7 @@ fn live_append_and_revision_recompute_only_timestamp_mapped_rows_through_the_dag
         close: 11_500,
         volume: 1_750,
     };
-    fixture
-        .engine
-        .install_realtime_tail(
-            fixture.provider_generation,
-            &fixture.source,
-            2,
-            3,
-            appended,
-            true,
-        )
-        .expect("canonical append installs");
-    assert_eq!(
-        fixture
-            .runtime
-            .execute_live_market_change(
-                &fixture.engine,
-                &fixture.source,
-                appended.exchange_timestamp_unix_nanos,
-            )
-            .expect("append recalculates"),
-        vec![fixture.producer, fixture.consumer]
-    );
+    apply_chain_tail(&mut fixture, appended);
     let producer_id = fixture.producer.output(0);
     let consumer_id = fixture.consumer.output(0);
     assert_eq!(
@@ -1857,28 +1769,7 @@ fn live_append_and_revision_recompute_only_timestamp_mapped_rows_through_the_dag
         high: 12_250,
         ..appended
     };
-    fixture
-        .engine
-        .install_realtime_tail(
-            fixture.provider_generation,
-            &fixture.source,
-            2,
-            3,
-            revised,
-            true,
-        )
-        .expect("canonical revision installs");
-    assert_eq!(
-        fixture
-            .runtime
-            .execute_live_market_change(
-                &fixture.engine,
-                &fixture.source,
-                revised.exchange_timestamp_unix_nanos,
-            )
-            .expect("revision recalculates"),
-        vec![fixture.producer, fixture.consumer]
-    );
+    apply_chain_tail(&mut fixture, revised);
     assert_eq!(
         fixture
             .runtime
@@ -1945,7 +1836,13 @@ fn failing_studies_do_not_starve_independent_work_or_advance_dependents() {
     let revised = bar(3, 120, 12_000);
     fixture
         .engine
-        .install_realtime_tail(fixture.generation, &fixture.source, 2, 3, revised, true)
+        .install_realtime_tail(
+            fixture.generation,
+            &fixture.source,
+            SeriesScales::new(2, 3),
+            revised,
+            true,
+        )
         .expect("canonical append installs");
     let mut no_live_market = |_input: &StudyMarketInput| None;
     let batch = fixture
@@ -1990,6 +1887,34 @@ fn failing_studies_do_not_starve_independent_work_or_advance_dependents() {
     assert_eq!(independent_output.value(2), Some(Some(48_000.0)));
 }
 
+fn apply_large_history_tail(fixture: &mut LargeHistoryFixture, tail: MarketBar) {
+    fixture
+        .engine
+        .install_realtime_tail(
+            fixture.generation,
+            &fixture.source,
+            SeriesScales::new(2, 0),
+            tail,
+            true,
+        )
+        .expect("large-history tail installs");
+    assert_eq!(
+        fixture
+            .runtime
+            .execute_live_market_change(
+                &fixture.engine,
+                &fixture.source,
+                tail.exchange_timestamp_unix_nanos,
+            )
+            .expect("large-history tail executes"),
+        vec![fixture.study]
+    );
+    assert_eq!(
+        fixture.runtime.last_output_preparation_work_rows,
+        LARGE_OUTPUT_COUNT
+    );
+}
+
 #[test]
 fn large_history_tail_execution_preparation_is_bounded_by_dirty_rows_and_outputs() {
     let mut fixture = large_history_fixture();
@@ -2011,25 +1936,7 @@ fn large_history_tail_execution_preparation_is_bounded_by_dirty_rows_and_outputs
         i64::try_from(LARGE_HISTORY_ROWS).expect("append offset") * 60,
         fixture.last_history_bar.close + 250,
     );
-    fixture
-        .engine
-        .install_realtime_tail(fixture.generation, &fixture.source, 2, 0, appended, true)
-        .expect("large-history append installs");
-    assert_eq!(
-        fixture
-            .runtime
-            .execute_live_market_change(
-                &fixture.engine,
-                &fixture.source,
-                appended.exchange_timestamp_unix_nanos,
-            )
-            .expect("large-history append executes"),
-        vec![fixture.study]
-    );
-    assert_eq!(
-        fixture.runtime.last_output_preparation_work_rows,
-        LARGE_OUTPUT_COUNT
-    );
+    apply_large_history_tail(&mut fixture, appended);
     assert_eq!(
         before_append.value(LARGE_HISTORY_ROWS - 1),
         Some(old_tail),
@@ -2053,25 +1960,7 @@ fn large_history_tail_execution_preparation_is_bounded_by_dirty_rows_and_outputs
         high: appended.high + 500,
         ..appended
     };
-    fixture
-        .engine
-        .install_realtime_tail(fixture.generation, &fixture.source, 2, 0, revised, true)
-        .expect("large-history tail revision installs");
-    assert_eq!(
-        fixture
-            .runtime
-            .execute_live_market_change(
-                &fixture.engine,
-                &fixture.source,
-                revised.exchange_timestamp_unix_nanos,
-            )
-            .expect("large-history tail revision executes"),
-        vec![fixture.study]
-    );
-    assert_eq!(
-        fixture.runtime.last_output_preparation_work_rows,
-        LARGE_OUTPUT_COUNT
-    );
+    apply_large_history_tail(&mut fixture, revised);
     assert_eq!(before_revision.len(), LARGE_HISTORY_ROWS + 1);
     assert_eq!(
         before_revision.value(LARGE_HISTORY_ROWS),
@@ -2092,9 +1981,9 @@ fn large_history_tail_execution_preparation_is_bounded_by_dirty_rows_and_outputs
     );
 }
 
-#[test]
-fn output_primary_mtf_incremental_mapping_does_not_materialize_large_timestamps() {
-    let mut fixture = large_history_fixture();
+fn install_large_mtf_consumer(
+    fixture: &mut LargeHistoryFixture,
+) -> (BarSeriesKey, StudyInstanceId) {
     let secondary = series_period("ES-LARGE-5M", 300);
     let secondary_start = i64::try_from(LARGE_HISTORY_ROWS - 6).expect("secondary start") * 60;
     fixture
@@ -2133,6 +2022,46 @@ fn output_primary_mtf_incremental_mapping_does_not_materialize_large_timestamps(
         .runtime
         .execute_ready(&fixture.engine, consumer)
         .expect("output-primary consumer covering execution succeeds");
+    (secondary, consumer)
+}
+
+fn revise_large_secondary(
+    fixture: &mut LargeHistoryFixture,
+    secondary: &BarSeriesKey,
+    consumer: StudyInstanceId,
+) {
+    let secondary_tail = bar(
+        2,
+        i64::try_from(LARGE_HISTORY_ROWS - 1).expect("secondary tail offset") * 60,
+        21_000,
+    );
+    fixture
+        .engine
+        .install_realtime_tail(
+            fixture.generation,
+            secondary,
+            SeriesScales::new(2, 0),
+            secondary_tail,
+            true,
+        )
+        .expect("secondary tail installs");
+    assert_eq!(
+        fixture
+            .runtime
+            .execute_live_market_change(
+                &fixture.engine,
+                secondary,
+                secondary_tail.exchange_timestamp_unix_nanos,
+            )
+            .expect("secondary output-primary change executes"),
+        vec![consumer]
+    );
+}
+
+#[test]
+fn output_primary_mtf_incremental_mapping_does_not_materialize_large_timestamps() {
+    let mut fixture = large_history_fixture();
+    let (secondary, consumer) = install_large_mtf_consumer(&mut fixture);
 
     let producer_output = fixture
         .runtime
@@ -2149,26 +2078,7 @@ fn output_primary_mtf_incremental_mapping_does_not_materialize_large_timestamps(
         .clone();
     assert_eq!(committed_consumer.len(), LARGE_HISTORY_ROWS);
 
-    let secondary_tail = bar(
-        2,
-        i64::try_from(LARGE_HISTORY_ROWS - 1).expect("secondary tail offset") * 60,
-        21_000,
-    );
-    fixture
-        .engine
-        .install_realtime_tail(fixture.generation, &secondary, 2, 0, secondary_tail, true)
-        .expect("secondary tail installs");
-    assert_eq!(
-        fixture
-            .runtime
-            .execute_live_market_change(
-                &fixture.engine,
-                &secondary,
-                secondary_tail.exchange_timestamp_unix_nanos,
-            )
-            .expect("secondary output-primary change executes"),
-        vec![consumer]
-    );
+    revise_large_secondary(&mut fixture, &secondary, consumer);
     assert_eq!(
         fixture.runtime.last_output_preparation_work_rows, 1,
         "only the mapped primary tail row is prepared"
@@ -2198,6 +2108,30 @@ fn output_primary_mtf_incremental_mapping_does_not_materialize_large_timestamps(
     assert!(current_consumer.generation() > committed_consumer.generation());
 }
 
+fn apply_secondary_tail(fixture: &mut MtfFixture, tail: MarketBar) {
+    fixture
+        .engine
+        .install_realtime_tail(
+            fixture.provider_generation,
+            &fixture.secondary,
+            SeriesScales::new(2, 3),
+            tail,
+            true,
+        )
+        .expect("secondary tail installs");
+    assert_eq!(
+        fixture
+            .runtime
+            .execute_live_market_change(
+                &fixture.engine,
+                &fixture.secondary,
+                tail.exchange_timestamp_unix_nanos,
+            )
+            .expect("secondary tail recalculates"),
+        vec![fixture.study]
+    );
+}
+
 #[test]
 fn secondary_timeframe_changes_map_to_primary_rows_by_timestamp_not_row_index() {
     let mut fixture = mtf_fixture();
@@ -2211,28 +2145,7 @@ fn secondary_timeframe_changes_map_to_primary_rows_by_timestamp_not_row_index() 
     );
 
     let secondary_append = bar(2, 300, 21_000);
-    fixture
-        .engine
-        .install_realtime_tail(
-            fixture.provider_generation,
-            &fixture.secondary,
-            2,
-            3,
-            secondary_append,
-            true,
-        )
-        .expect("secondary append installs");
-    assert_eq!(
-        fixture
-            .runtime
-            .execute_live_market_change(
-                &fixture.engine,
-                &fixture.secondary,
-                secondary_append.exchange_timestamp_unix_nanos,
-            )
-            .expect("secondary append recalculates"),
-        vec![fixture.study]
-    );
+    apply_secondary_tail(&mut fixture, secondary_append);
     assert_eq!(
         fixture
             .runtime
@@ -2257,25 +2170,7 @@ fn secondary_timeframe_changes_map_to_primary_rows_by_timestamp_not_row_index() 
         open: 22_000,
         ..secondary_append
     };
-    fixture
-        .engine
-        .install_realtime_tail(
-            fixture.provider_generation,
-            &fixture.secondary,
-            2,
-            3,
-            secondary_revision,
-            true,
-        )
-        .expect("secondary revision installs");
-    fixture
-        .runtime
-        .execute_live_market_change(
-            &fixture.engine,
-            &fixture.secondary,
-            secondary_revision.exchange_timestamp_unix_nanos,
-        )
-        .expect("secondary revision recalculates");
+    apply_secondary_tail(&mut fixture, secondary_revision);
     assert_eq!(
         fixture
             .runtime
@@ -2304,17 +2199,21 @@ fn slow_native_calculation_cannot_commit_late_or_start_replacement_workers_and_r
     fixture
         .runtime
         .execute_ready(&fixture.engine, fixture.producer)
-        .unwrap();
+        .expect("execute ready");
     let output = StudyOutputId {
         study_id: fixture.producer,
         output_index: 0,
     };
-    let committed = fixture.runtime.output_series(output).unwrap().clone();
+    let committed = fixture
+        .runtime
+        .output_series(output)
+        .expect("study output series")
+        .clone();
     fixture
         .runtime
         .studies
         .get_mut(&fixture.producer)
-        .unwrap()
+        .expect("expected mutable entry")
         .program = Some(NativeStudyProgram::stateless(delayed));
     fixture
         .runtime
@@ -2345,7 +2244,7 @@ fn slow_native_calculation_cannot_commit_late_or_start_replacement_workers_and_r
         .runtime
         .studies
         .get_mut(&fixture.producer)
-        .unwrap()
+        .expect("expected mutable entry")
         .program = Some(NativeStudyProgram::stateless(calculate_scaled_close));
     fixture.runtime.begin_turn();
     assert!(
@@ -2639,7 +2538,7 @@ fn state_growth_beyond_limit_is_transactional() {
 #[test]
 fn state_memory_bounds_and_removal_accounting_are_enforced() {
     let mut runtime = StudyRuntime::new(StudyRuntimeConfig {
-        maximum_studies: bound(4),
+        study_capacity: bound(4),
         maximum_dependencies_per_study: bound(2),
         maximum_outputs_per_study: bound(2),
         maximum_points_per_output: bound(64),
@@ -2821,7 +2720,7 @@ fn subtree_checkpoint_restores_state_outputs_without_rewinding_generation() {
 #[test]
 fn native_outputs_obey_per_output_and_global_point_bounds() {
     let mut runtime = StudyRuntime::new(StudyRuntimeConfig {
-        maximum_studies: bound(2),
+        study_capacity: bound(2),
         maximum_dependencies_per_study: bound(2),
         maximum_outputs_per_study: bound(2),
         maximum_points_per_output: bound(1),
@@ -2926,6 +2825,26 @@ fn study_input_requirements_include_transitive_trade_and_depth_bindings() {
     assert!(!requirements.contains(MarketStream::Quotes));
 }
 
+fn assert_shared_streams(engine: &MarketEngine, source: &BarSeriesKey, shared: StreamRequirements) {
+    assert_eq!(
+        engine
+            .subscription_status(source)
+            .map(|status| status.consumer_count),
+        Some(0)
+    );
+    assert_eq!(
+        engine
+            .subscription_status(source)
+            .map(|status| status.streams),
+        Some(shared)
+    );
+}
+
+fn assert_no_study_leases(engine: &MarketEngine, source: &BarSeriesKey) {
+    assert_eq!(engine.data_lease_count(), 0);
+    assert!(!engine.has_subscription(source));
+}
+
 #[test]
 fn study_market_dependencies_reconcile_to_one_engine_lease_per_series() {
     let mut runtime = StudyRuntime::new(config(8));
@@ -2960,18 +2879,7 @@ fn study_market_dependencies_reconcile_to_one_engine_lease_per_series() {
     let shared = StreamRequirements::BARS.with(MarketStream::Trades);
     assert_eq!(engine.data_lease_count(), 1);
     assert_eq!(engine.data_lease(lease_id), Some((&source, shared)));
-    assert_eq!(
-        engine
-            .subscription_status(&source)
-            .map(|status| status.consumer_count),
-        Some(0)
-    );
-    assert_eq!(
-        engine
-            .subscription_status(&source)
-            .map(|status| status.streams),
-        Some(shared)
-    );
+    assert_shared_streams(&engine, &source, shared);
 
     assert_eq!(
         runtime.remove_subtree(pressure).expect("pressure removes"),
@@ -2998,8 +2906,7 @@ fn study_market_dependencies_reconcile_to_one_engine_lease_per_series() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].lease_id, lease_id);
     assert_eq!(changes[0].kind, StudyMarketLeaseChangeKind::Released);
-    assert_eq!(engine.data_lease_count(), 0);
-    assert!(!engine.has_subscription(&source));
+    assert_no_study_leases(&engine, &source);
 }
 
 #[test]
@@ -3368,10 +3275,19 @@ fn removing_a_source_removes_its_downstream_subtree_and_releases_demand() {
     assert!(requirements.contains_key(&nq));
 }
 
+fn es_bar_definition(identifier: &str, output_count: usize) -> StudyDefinition {
+    definition(
+        identifier,
+        vec![market(series("ES"), StreamRequirements::BARS)],
+        output_count,
+        StudyInvalidationPolicy::SameRange,
+    )
+}
+
 #[test]
 fn runtime_enforces_instance_dependency_and_output_bounds() {
     let mut runtime = StudyRuntime::new(StudyRuntimeConfig {
-        maximum_studies: bound(1),
+        study_capacity: bound(1),
         maximum_dependencies_per_study: bound(1),
         maximum_outputs_per_study: bound(1),
         maximum_points_per_output: bound(64),
@@ -3380,12 +3296,7 @@ fn runtime_enforces_instance_dependency_and_output_bounds() {
         maximum_total_state_bytes: bound(64),
     });
     runtime
-        .register(definition(
-            "one",
-            vec![market(series("ES"), StreamRequirements::BARS)],
-            1,
-            StudyInvalidationPolicy::SameRange,
-        ))
+        .register(es_bar_definition("one", 1))
         .expect("first study fits");
     assert_eq!(
         runtime
@@ -3400,7 +3311,7 @@ fn runtime_enforces_instance_dependency_and_output_bounds() {
     );
 
     let runtime = StudyRuntime::new(StudyRuntimeConfig {
-        maximum_studies: bound(4),
+        study_capacity: bound(4),
         maximum_dependencies_per_study: bound(1),
         maximum_outputs_per_study: bound(1),
         maximum_points_per_output: bound(64),
@@ -3427,15 +3338,7 @@ fn runtime_enforces_instance_dependency_and_output_bounds() {
     );
     assert_eq!(
         runtime
-            .validate_definition(
-                None,
-                &definition(
-                    "too_many_outputs",
-                    vec![market(series("ES"), StreamRequirements::BARS)],
-                    2,
-                    StudyInvalidationPolicy::SameRange,
-                )
-            )
+            .validate_definition(None, &es_bar_definition("too_many_outputs", 2))
             .expect_err("output bound"),
         StudyRuntimeError::TooManyOutputs { maximum: 1 }
     );
@@ -3444,12 +3347,7 @@ fn runtime_enforces_instance_dependency_and_output_bounds() {
 #[test]
 fn output_presentation_metadata_is_bounded_nonempty_and_uniquely_identified() {
     let runtime = StudyRuntime::new(config(4));
-    let mut missing = definition(
-        "missing_output",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut missing = es_bar_definition("missing_output", 1);
     missing.outputs.clear();
     assert_eq!(
         runtime
@@ -3458,12 +3356,7 @@ fn output_presentation_metadata_is_bounded_nonempty_and_uniquely_identified() {
         StudyRuntimeError::MissingOutput
     );
 
-    let mut duplicate = definition(
-        "duplicate_output",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        2,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut duplicate = es_bar_definition("duplicate_output", 2);
     duplicate.outputs[1].identifier = duplicate.outputs[0].identifier.clone();
     assert_eq!(
         runtime
@@ -3472,12 +3365,7 @@ fn output_presentation_metadata_is_bounded_nonempty_and_uniquely_identified() {
         StudyRuntimeError::DuplicateOutputIdentifier
     );
 
-    let mut empty_title = definition(
-        "empty_title",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut empty_title = es_bar_definition("empty_title", 1);
     empty_title.outputs[0].title.clear();
     assert_eq!(
         runtime
@@ -3486,12 +3374,7 @@ fn output_presentation_metadata_is_bounded_nonempty_and_uniquely_identified() {
         StudyRuntimeError::InvalidOutputTitle
     );
 
-    let mut empty_legend_label = definition(
-        "empty_legend_label",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut empty_legend_label = es_bar_definition("empty_legend_label", 1);
     empty_legend_label.outputs[0].legend_label = Some("   ".to_string());
     assert_eq!(
         runtime
@@ -3500,12 +3383,7 @@ fn output_presentation_metadata_is_bounded_nonempty_and_uniquely_identified() {
         StudyRuntimeError::InvalidOutputTitle
     );
 
-    let mut long_legend_label = definition(
-        "long_legend_label",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut long_legend_label = es_bar_definition("long_legend_label", 1);
     long_legend_label.outputs[0].legend_label =
         Some("x".repeat(MAXIMUM_STUDY_IDENTIFIER_BYTES + 1));
     assert_eq!(
@@ -3522,12 +3400,7 @@ fn output_presentation_metadata_is_bounded_nonempty_and_uniquely_identified() {
 fn output_presentation_semantics_are_validated_before_registration() {
     let runtime = StudyRuntime::new(config(4));
 
-    let mut reversed_threshold = definition(
-        "reversed_threshold",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut reversed_threshold = es_bar_definition("reversed_threshold", 1);
     reversed_threshold.outputs[0].threshold_region = Some(StudyThresholdRegion {
         lower: StudyDecimal {
             mantissa: 70,
@@ -3545,12 +3418,7 @@ fn output_presentation_semantics_are_validated_before_registration() {
         StudyRuntimeError::InvalidOutputPresentation
     );
 
-    let mut threshold_histogram = definition(
-        "threshold_histogram",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut threshold_histogram = es_bar_definition("threshold_histogram", 1);
     threshold_histogram.outputs[0].plot = StudyPlotKind::Histogram;
     threshold_histogram.outputs[0].threshold_region = Some(StudyThresholdRegion {
         lower: StudyDecimal {
@@ -3569,12 +3437,7 @@ fn output_presentation_semantics_are_validated_before_registration() {
         StudyRuntimeError::InvalidOutputPresentation
     );
 
-    let mut momentum_line = definition(
-        "momentum_line",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut momentum_line = es_bar_definition("momentum_line", 1);
     momentum_line.outputs[0].point_style = StudyPointStyle::MomentumHistogram;
     assert_eq!(
         runtime
@@ -3583,12 +3446,7 @@ fn output_presentation_semantics_are_validated_before_registration() {
         StudyRuntimeError::InvalidOutputPresentation
     );
 
-    let mut valid = definition(
-        "valid_richer_output",
-        vec![market(series("ES"), StreamRequirements::BARS)],
-        1,
-        StudyInvalidationPolicy::SameRange,
-    );
+    let mut valid = es_bar_definition("valid_richer_output", 1);
     valid.outputs[0].threshold_region = Some(StudyThresholdRegion {
         lower: StudyDecimal {
             mantissa: 30,
@@ -3605,7 +3463,7 @@ fn output_presentation_semantics_are_validated_before_registration() {
 }
 
 #[test]
-fn semantic_settings_validate_and_round_trip_labels_and_resource_resolution() {
+fn semantic_colors_and_sources_round_trip() {
     let color = StudyColor::parse_hex("#1e90ff").expect("opaque hex parses");
     assert_eq!(color, StudyColor::rgb(0x1e, 0x90, 0xff));
     assert_eq!(color.to_hex(), "#1e90ff");
@@ -3615,6 +3473,26 @@ fn semantic_settings_validate_and_round_trip_labels_and_resource_resolution() {
     assert_eq!(translucent.a, 0x80);
     assert_eq!(translucent.to_hex(), "#1e90ff80");
     assert!(StudyColor::parse_hex("#12345").is_none());
+    let source = StudySource::parse_label("study:3:ema").expect("study output source parses");
+    assert_eq!(source.to_label(), "study:3:ema");
+    assert_eq!(StudySource::parse_label("hlc3"), Some(StudySource::Hlc3));
+}
+
+#[test]
+fn session_labels_observe_market_boundaries() {
+    let session =
+        StudySession::parse_label("09:30-16:00 America/New_York").expect("session parses");
+    assert_eq!(session.start_minute, 9 * 60 + 30);
+    assert_eq!(session.end_minute, 16 * 60);
+    assert!(session.contains_minute(10 * 60));
+    assert!(!session.contains_minute(16 * 60));
+    assert_eq!(session.to_label(), "09:30-16:00 America/New_York");
+    assert!(StudySession::parse_label("09:30-16:00 Mars/Olympus").is_none());
+}
+
+#[test]
+fn semantic_settings_validate_and_round_trip_labels_and_resource_resolution() {
+    let color = StudyColor::parse_hex("#1e90ff").expect("opaque hex parses");
 
     let tf_chart = StudyTimeframe::parse_label("").expect("empty is current chart");
     assert_eq!(tf_chart, StudyTimeframe::CurrentChart);
@@ -3624,17 +3502,6 @@ fn semantic_settings_validate_and_round_trip_labels_and_resource_resolution() {
 
     let session =
         StudySession::parse_label("09:30-16:00 America/New_York").expect("session parses");
-    assert_eq!(session.start_minute, 9 * 60 + 30);
-    assert_eq!(session.end_minute, 16 * 60);
-    assert!(session.contains_minute(10 * 60));
-    assert!(!session.contains_minute(16 * 60));
-    assert_eq!(session.to_label(), "09:30-16:00 America/New_York");
-    assert!(StudySession::parse_label("09:30-16:00 Mars/Olympus").is_none());
-
-    let source = StudySource::parse_label("study:3:ema").expect("study output source parses");
-    assert_eq!(source.to_label(), "study:3:ema");
-    assert_eq!(StudySource::parse_label("hlc3"), Some(StudySource::Hlc3));
-
     let specs = vec![
         StudySettingSpec::new("line_color", StudySettingValue::Color(color)),
         StudySettingSpec::new(
@@ -3691,6 +3558,66 @@ fn semantic_settings_validate_and_round_trip_labels_and_resource_resolution() {
     assert_eq!(resolved.series.period, BarPeriod::Session { days: 1 });
 }
 
+fn intrabar_probe(primary: &BarSeriesKey) -> NativeStudyRegistration {
+    NativeStudyRegistration {
+        definition: definition(
+            "phase_i_probe",
+            vec![market(primary.clone(), StreamRequirements::BARS)],
+            2,
+            StudyInvalidationPolicy::FromFirstChanged,
+        ),
+        settings: StudySettings::default(),
+        program: NativeStudyProgram::stateless(|context| {
+            let meta = context.meta();
+            let chart = context.chart_context();
+            let intrabar = context
+                .intrabar_state_mut::<u32>()
+                .ok_or_else(|| "intrabar state missing".to_string())?;
+            *intrabar += 1;
+            let ticks = f64::from(*intrabar);
+            let visible_flag = if chart.visible_bar_count == Some(10) {
+                1.0
+            } else {
+                0.0
+            };
+            let end = context.timestamps().len();
+            for row in context.dirty_range().start..end {
+                context.output(0).expect("output should be present").set(
+                    row,
+                    Some(if meta.is_historical { 100.0 } else { 200.0 } + visible_flag),
+                )?;
+                context
+                    .output(1)
+                    .expect("output should be present")
+                    .set(row, Some(ticks))?;
+            }
+            Ok(())
+        })
+        .with_intrabar_state(|_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>())))
+        .with_chart_context(),
+    }
+}
+
+fn install_primary_bars(
+    runtime: &mut StudyRuntime,
+    engine: &mut MarketEngine,
+    primary: &BarSeriesKey,
+) {
+    runtime
+        .reconcile_market_leases(engine)
+        .expect("leases install");
+    engine
+        .install_history(ProviderGeneration(NonZeroU64::MIN), primary, 2, 3, bars())
+        .expect("primary installs");
+}
+
+fn output_values(runtime: &StudyRuntime, output: StudyOutputId) -> &[Option<f64>] {
+    runtime
+        .output_series(output)
+        .expect("study output series")
+        .values()
+}
+
 #[test]
 fn execution_meta_chart_context_and_intrabar_state_track_live_updates() {
     let mut runtime = StudyRuntime::new(config(8));
@@ -3699,51 +3626,10 @@ fn execution_meta_chart_context_and_intrabar_state_track_live_updates() {
     let primary = series("ES");
 
     let study_id = runtime
-        .register_native_for_consumer(
-            owner,
-            NativeStudyRegistration {
-                definition: definition(
-                    "phase_i_probe",
-                    vec![market(primary.clone(), StreamRequirements::BARS)],
-                    2,
-                    StudyInvalidationPolicy::FromFirstChanged,
-                ),
-                settings: StudySettings::default(),
-                program: NativeStudyProgram::stateless(|context| {
-                    let meta = context.meta();
-                    let chart = context.chart_context();
-                    let intrabar = context
-                        .intrabar_state_mut::<u32>()
-                        .ok_or_else(|| "intrabar state missing".to_string())?;
-                    *intrabar += 1;
-                    let ticks = f64::from(*intrabar);
-                    let visible_flag = if chart.visible_bar_count == Some(10) {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let end = context.timestamps().len();
-                    for row in context.dirty_range().start..end {
-                        context.output(0).unwrap().set(
-                            row,
-                            Some(if meta.is_historical { 100.0 } else { 200.0 } + visible_flag),
-                        )?;
-                        context.output(1).unwrap().set(row, Some(ticks))?;
-                    }
-                    Ok(())
-                })
-                .with_intrabar_state(|_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>())))
-                .with_chart_context(),
-            },
-        )
+        .register_native_for_consumer(owner, intrabar_probe(&primary))
         .expect("phase I study registers");
 
-    runtime
-        .reconcile_market_leases(&mut engine)
-        .expect("leases install");
-    engine
-        .install_history(ProviderGeneration(NonZeroU64::MIN), &primary, 2, 3, bars())
-        .expect("primary installs");
+    install_primary_bars(&mut runtime, &mut engine, &primary);
 
     let notified = runtime.set_chart_context(
         owner,
@@ -3762,11 +3648,11 @@ fn execution_meta_chart_context_and_intrabar_state_track_live_updates() {
             .expect("covering runs")
     );
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values(),
+        output_values(&runtime, study_id.output(0)),
         &[Some(101.0), Some(101.0)]
     );
     assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values(),
+        output_values(&runtime, study_id.output(1)),
         &[Some(1.0), Some(1.0)]
     );
 
@@ -3776,8 +3662,7 @@ fn execution_meta_chart_context_and_intrabar_state_track_live_updates() {
         .install_realtime_tail(
             ProviderGeneration(NonZeroU64::MIN),
             &primary,
-            2,
-            3,
+            SeriesScales::new(2, 3),
             live_bar,
             true,
         )
@@ -3785,18 +3670,11 @@ fn execution_meta_chart_context_and_intrabar_state_track_live_updates() {
     runtime
         .execute_live_market_change(&engine, &primary, live_ts)
         .expect("live execution runs");
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
-        Some(201.0)
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values()[2],
-        Some(2.0)
-    );
+    assert_eq!(output_values(&runtime, study_id.output(0))[2], Some(201.0));
+    assert_eq!(output_values(&runtime, study_id.output(1))[2], Some(2.0));
 }
 
-#[test]
-fn non_repainting_mtf_alignment_and_intrabar_range_helpers_prevent_lookahead() {
+fn alignment_inputs() -> (StudyRuntime, MarketEngine, StudyInstanceId) {
     let mut runtime = StudyRuntime::new(config(8));
     let mut engine = engine(4);
     let primary = series("ES");
@@ -3813,12 +3691,7 @@ fn non_repainting_mtf_alignment_and_intrabar_range_helpers_prevent_lookahead() {
             StudyInvalidationPolicy::SameRange,
         ))
         .expect("study registers");
-    runtime
-        .reconcile_market_leases(&mut engine)
-        .expect("leases install");
-    engine
-        .install_history(ProviderGeneration(NonZeroU64::MIN), &primary, 2, 3, bars())
-        .expect("primary installs");
+    install_primary_bars(&mut runtime, &mut engine, &primary);
     engine
         .install_history(
             ProviderGeneration(NonZeroU64::MIN),
@@ -3828,6 +3701,12 @@ fn non_repainting_mtf_alignment_and_intrabar_range_helpers_prevent_lookahead() {
             vec![bar(1, 0, 10_200), bar(2, 300, 10_700)],
         )
         .expect("htf installs");
+    (runtime, engine, study_id)
+}
+
+#[test]
+fn non_repainting_mtf_alignment_and_intrabar_range_helpers_prevent_lookahead() {
+    let (runtime, engine, study_id) = alignment_inputs();
 
     let htf_view = runtime
         .market_input(&engine, study_id, 1)
@@ -3885,18 +3764,21 @@ fn calculate_phase_fgj_probe(context: &mut StudyExecutionContext<'_>) -> Result<
         let color = if row % 2 == 0 { green } else { red };
         let offset = f64::from(u32::try_from(row).unwrap_or(0));
         {
-            let out0 = context.output(0).unwrap();
+            let out0 = context.output(0).expect("output should be present");
             out0.set(row, Some(100.0 + offset))?;
             out0.set_point_color(row, Some(color))?;
         }
-        context.output(1).unwrap().set(row, Some(10.0))?;
+        context
+            .output(1)
+            .expect("output should be present")
+            .set(row, Some(10.0))?;
         context.set_bar_color(row, Some(color))?;
         context.set_background_color(row, Some(StudyColor::rgba(0, 0, 255, 24)))?;
     }
     if dirty.start == 0 {
         populate_phase_fgj_scene_and_overlays(context, &timestamps, green, red)?;
     }
-    let tail_ts = *timestamps.last().unwrap();
+    let tail_ts = *timestamps.last().expect("nonempty test sequence");
     context.emit_alert(StudyAlertEvent {
         condition_id: "breakout".to_string(),
         message: "Price crossed pivot".to_string(),
@@ -3959,74 +3841,27 @@ fn populate_phase_fgj_scene_and_overlays(
         context
             .scene_mut()
             .create_table(StudyTablePosition::BottomRight, 2, 1, Some(green), 1)?;
-    context.scene_mut().set_table_cell(
-        table,
-        0,
-        0,
-        StudyTableCell {
-            text: "ADR".to_string(),
-            text_color: Some(green),
-            background_color: None,
-            align: StudyTextAlign::Left,
-            ..StudyTableCell::default()
-        },
-    )?;
-    context.scene_mut().set_table_cell(
-        table,
-        1,
-        0,
-        StudyTableCell {
-            text: "2.4%".to_string(),
-            text_color: None,
-            background_color: None,
-            align: StudyTextAlign::Right,
-            ..StudyTableCell::default()
-        },
-    )?;
+    for (column, text, text_color, align) in [
+        (0, "ADR", Some(green), StudyTextAlign::Left),
+        (1, "2.4%", None, StudyTextAlign::Right),
+    ] {
+        context.scene_mut().set_table_cell(
+            table,
+            column,
+            0,
+            StudyTableCell {
+                text: text.to_string(),
+                text_color,
+                background_color: None,
+                align,
+                ..StudyTableCell::default()
+            },
+        )?;
+    }
     Ok(())
 }
 
-#[test]
-fn generalized_styles_transactional_scene_tables_and_deduplicated_alerts_commit_and_rollback() {
-    let mut runtime = StudyRuntime::new(config(8));
-    let mut engine = engine(2);
-    let owner = ConsumerId(NonZeroU64::MIN);
-    let source = series("ES");
-
-    let mut def = definition(
-        "phase_fgj_probe",
-        vec![market(source.clone(), StreamRequirements::BARS)],
-        2,
-        StudyInvalidationPolicy::FromFirstChanged,
-    );
-    def.outputs[0].plot = StudyPlotKind::StepLine;
-    def.outputs[0].point_style = StudyPointStyle::PerPoint;
-    def.outputs[1].plot = StudyPlotKind::Columns;
-
-    let study_id = runtime
-        .register_native_for_consumer(
-            owner,
-            NativeStudyRegistration {
-                definition: def,
-                settings: StudySettings::default(),
-                program: NativeStudyProgram::stateless(calculate_phase_fgj_probe),
-            },
-        )
-        .expect("phase F/G/J study registers");
-
-    runtime
-        .reconcile_market_leases(&mut engine)
-        .expect("lease installs");
-    engine
-        .install_history(ProviderGeneration(NonZeroU64::MIN), &source, 2, 3, bars())
-        .expect("history installs");
-
-    assert!(
-        runtime
-            .execute_ready(&engine, study_id)
-            .expect("covering executes")
-    );
-
+fn assert_committed_scene(runtime: &mut StudyRuntime, study_id: StudyInstanceId) {
     let out0 = runtime.output_series(study_id.output(0)).expect("out0");
     assert_eq!(out0.point_color(0), Some(StudyColor::rgb(0x22, 0xc5, 0x5e)));
     assert_eq!(out0.point_color(1), Some(StudyColor::rgb(0xef, 0x44, 0x44)));
@@ -4045,12 +3880,86 @@ fn generalized_styles_transactional_scene_tables_and_deduplicated_alerts_commit_
             .all(|d| matches!(d, StudySceneDelta::Create { .. }))
     );
     assert_eq!(runtime.take_triggered_alerts(study_id).len(), 2);
+}
+
+fn scene_probe(source: &BarSeriesKey) -> NativeStudyRegistration {
+    let mut def = definition(
+        "phase_fgj_probe",
+        vec![market(source.clone(), StreamRequirements::BARS)],
+        2,
+        StudyInvalidationPolicy::FromFirstChanged,
+    );
+    def.outputs[0].plot = StudyPlotKind::StepLine;
+    def.outputs[0].point_style = StudyPointStyle::PerPoint;
+    def.outputs[1].plot = StudyPlotKind::Columns;
+    NativeStudyRegistration {
+        definition: def,
+        settings: StudySettings::default(),
+        program: NativeStudyProgram::stateless(calculate_phase_fgj_probe),
+    }
+}
+
+fn assert_failed_scene_rolls_back(
+    runtime: &mut StudyRuntime,
+    engine: &MarketEngine,
+    study_id: StudyInstanceId,
+) {
+    runtime
+        .studies
+        .get_mut(&study_id)
+        .expect("expected mutable entry")
+        .program = Some(NativeStudyProgram::stateless(|ctx| {
+        ctx.scene_mut().clear();
+        ctx.emit_alert(StudyAlertEvent {
+            condition_id: "should_rollback".to_string(),
+            message: "rollback".to_string(),
+            bar_timestamp_unix_nanos: 0,
+            frequency: StudyAlertFrequency::EveryTick,
+        })?;
+        Err("boom".to_string())
+    }));
+    assert!(runtime.execute_ready(engine, study_id).is_err());
+    assert_eq!(runtime.scene(study_id).expect("scene preserved").len(), 4);
+    assert_eq!(runtime.take_triggered_alerts(study_id), Vec::new());
+}
+
+#[test]
+fn generalized_styles_transactional_scene_tables_and_deduplicated_alerts_commit_and_rollback() {
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(2);
+    let owner = ConsumerId(NonZeroU64::MIN);
+    let source = series("ES");
+
+    let study_id = runtime
+        .register_native_for_consumer(owner, scene_probe(&source))
+        .expect("phase F/G/J study registers");
+
+    runtime
+        .reconcile_market_leases(&mut engine)
+        .expect("lease installs");
+    engine
+        .install_history(ProviderGeneration(NonZeroU64::MIN), &source, 2, 3, bars())
+        .expect("history installs");
+
+    assert!(
+        runtime
+            .execute_ready(&engine, study_id)
+            .expect("covering executes")
+    );
+
+    assert_committed_scene(&mut runtime, study_id);
 
     let forming_bar = bar(3, 120, 10_800);
     let forming_ts = forming_bar.exchange_timestamp_unix_nanos;
     let generation = ProviderGeneration(NonZeroU64::MIN);
     engine
-        .install_realtime_tail(generation, &source, 2, 3, forming_bar, true)
+        .install_realtime_tail(
+            generation,
+            &source,
+            SeriesScales::new(2, 3),
+            forming_bar,
+            true,
+        )
         .expect("forming bar installs");
     runtime
         .execute_live_market_change(&engine, &source, forming_ts)
@@ -4065,27 +3974,20 @@ fn generalized_styles_transactional_scene_tables_and_deduplicated_alerts_commit_
         ..forming_bar
     };
     engine
-        .install_realtime_tail(generation, &source, 2, 3, revised_bar, true)
+        .install_realtime_tail(
+            generation,
+            &source,
+            SeriesScales::new(2, 3),
+            revised_bar,
+            true,
+        )
         .expect("tail revision installs");
     runtime
         .execute_live_market_change(&engine, &source, forming_ts)
         .expect("live revision executes");
     assert_eq!(runtime.take_triggered_alerts(study_id), Vec::new());
 
-    runtime.studies.get_mut(&study_id).unwrap().program =
-        Some(NativeStudyProgram::stateless(|ctx| {
-            ctx.scene_mut().clear();
-            ctx.emit_alert(StudyAlertEvent {
-                condition_id: "should_rollback".to_string(),
-                message: "rollback".to_string(),
-                bar_timestamp_unix_nanos: 0,
-                frequency: StudyAlertFrequency::EveryTick,
-            })?;
-            Err("boom".to_string())
-        }));
-    assert!(runtime.execute_ready(&engine, study_id).is_err());
-    assert_eq!(runtime.scene(study_id).expect("scene preserved").len(), 4);
-    assert_eq!(runtime.take_triggered_alerts(study_id), Vec::new());
+    assert_failed_scene_rolls_back(&mut runtime, &engine, study_id);
 }
 
 #[test]
@@ -4159,32 +4061,26 @@ fn pure_non_bar_event_timeline_enforces_ordering_coalescing_retention_and_chart_
     assert_eq!(chart_vals, vec![Some(20.0), Some(21.0), Some(22.0)]);
 }
 
-#[test]
-#[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
-fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static EXEC_COUNT: AtomicUsize = AtomicUsize::new(0);
-    fn count_close(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String> {
-        EXEC_COUNT.fetch_add(1, Ordering::SeqCst);
-        let (inputs, outputs) = ctx.split();
-        let Some(StudyInputSeries::Market(market)) = inputs.input(0) else {
-            return Err("missing market".to_string());
-        };
-        let close = market.field(StudyBarField::Close);
-        let dirty = inputs.dirty_range();
-        let end = dirty.end_exclusive.unwrap_or(close.len()).min(close.len());
-        for i in dirty.start..end {
-            outputs[0].set(i, close.value(i).map(|v| v as f64))?;
-        }
-        Ok(())
+fn copy_close(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String> {
+    let (inputs, outputs) = ctx.split();
+    let Some(StudyInputSeries::Market(market)) = inputs.input(0) else {
+        return Err("missing market".to_string());
+    };
+    let close = market.field(StudyBarField::Close);
+    let dirty = inputs.dirty_range();
+    let end = dirty.end_exclusive.unwrap_or(close.len()).min(close.len());
+    for row in dirty.start..end {
+        outputs[0].set(
+            row,
+            close
+                .value(row)
+                .map(|v| f64::from(i32::try_from(v).expect("fixture close fits i32"))),
+        )?;
     }
+    Ok(())
+}
 
-    EXEC_COUNT.store(0, Ordering::SeqCst);
-    let mut runtime = StudyRuntime::new(config(8));
-    let mut engine = engine(2);
-    let owner = ConsumerId(NonZeroU64::MIN);
-    let source = series("ES");
+fn cadence_definition(source: &BarSeriesKey) -> StudyDefinition {
     let mut def = definition(
         "cadence_probe",
         vec![market(source.clone(), StreamRequirements::BARS)],
@@ -4212,26 +4108,89 @@ fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
         ],
     };
     def.settings.push(mode_spec);
+    def
+}
+
+fn seed_cadence_history(
+    engine: &mut MarketEngine,
+    source: &BarSeriesKey,
+    gen1: ProviderGeneration,
+) {
+    engine
+        .install_history(gen1, source, 2, 0, vec![bar(1, 60, 100)])
+        .expect("install history 1");
+    engine
+        .install_realtime_tail(
+            gen1,
+            source,
+            SeriesScales::new(2, 0),
+            bar(2, 120, 105),
+            true,
+        )
+        .expect("install forming 120s");
+}
+
+fn register_cadence_probe(
+    runtime: &mut StudyRuntime,
+    owner: ConsumerId,
+    def: &StudyDefinition,
+    program: NativeStudyProgram,
+) -> StudyInstanceId {
     let settings = StudySettings::defaults(&def.settings).expect("settings");
-    let study_id = runtime
+    runtime
         .register_native_for_consumer(
             owner,
             NativeStudyRegistration {
                 definition: def.clone(),
                 settings,
-                program: NativeStudyProgram::stateless(count_close)
-                    .with_update_cadence(StudyUpdateCadence::OnBarClose),
+                program: program.with_update_cadence(StudyUpdateCadence::OnBarClose),
             },
         )
-        .expect("register");
+        .expect("register")
+}
+
+fn roll_cadence_bar(engine: &mut MarketEngine, gen1: ProviderGeneration, source: &BarSeriesKey) {
+    engine
+        .install_realtime_tail(
+            gen1,
+            source,
+            SeriesScales::new(2, 0),
+            bar(2, 120, 109),
+            false,
+        )
+        .expect("close 120s");
+    engine
+        .install_realtime_tail(
+            gen1,
+            source,
+            SeriesScales::new(2, 0),
+            bar(3, 180, 112),
+            true,
+        )
+        .expect("open 180s");
+}
+
+#[test]
+fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static EXEC_COUNT: AtomicUsize = AtomicUsize::new(0);
+    fn count_close(ctx: &mut StudyExecutionContext<'_>) -> Result<(), String> {
+        EXEC_COUNT.fetch_add(1, Ordering::SeqCst);
+        copy_close(ctx)
+    }
+
+    EXEC_COUNT.store(0, Ordering::SeqCst);
+    let mut runtime = StudyRuntime::new(config(8));
+    let mut engine = engine(2);
+    let owner = ConsumerId(NonZeroU64::MIN);
+    let source = series("ES");
+    let def = cadence_definition(&source);
+    let program = || NativeStudyProgram::stateless(count_close);
+    let study_id = register_cadence_probe(&mut runtime, owner, &def, program());
     let _ = runtime.reconcile_market_leases(&mut engine).expect("lease");
     let gen1 = ProviderGeneration(NonZeroU64::MIN);
-    engine
-        .install_history(gen1, &source, 2, 0, vec![bar(1, 60, 100)])
-        .expect("install history 1");
-    engine
-        .install_realtime_tail(gen1, &source, 2, 0, bar(2, 120, 105), true)
-        .expect("install forming 120s");
+    seed_cadence_history(&mut engine, &source, gen1);
 
     // 1. Covering history wave ALWAYS executes and seeds the bar marker `(2, 120s)`.
     assert!(runtime.execute_ready(&engine, study_id).expect("covering"));
@@ -4240,7 +4199,13 @@ fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
     // 2. Live intrabar forming-bar ticks at `t = 120s` MUST be skipped under `OnBarClose`.
     let ts_120 = (1_700_000_000 + 120) * 1_000_000_000;
     engine
-        .install_realtime_tail(gen1, &source, 2, 0, bar(2, 120, 108), true)
+        .install_realtime_tail(
+            gen1,
+            &source,
+            SeriesScales::new(2, 0),
+            bar(2, 120, 108),
+            true,
+        )
         .expect("install tick 1");
     let executed = runtime
         .execute_live_market_change(&engine, &source, ts_120)
@@ -4251,12 +4216,7 @@ fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
     // 3. When bar `120s` closes at `109` and new bar `180s` opens at `112`, `OnBarClose` executes
     //    immediately and updates BOTH row 1 (`109.0`) and row 2 (`112.0`).
     let ts_180 = (1_700_000_000 + 180) * 1_000_000_000;
-    engine
-        .install_realtime_tail(gen1, &source, 2, 0, bar(2, 120, 109), false)
-        .expect("close 120s");
-    engine
-        .install_realtime_tail(gen1, &source, 2, 0, bar(3, 180, 112), true)
-        .expect("open 180s");
+    roll_cadence_bar(&mut engine, gen1, &source);
     let executed = runtime
         .execute_live_market_change(&engine, &source, ts_180)
         .expect("bar close + new bar");
@@ -4270,6 +4230,30 @@ fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
         .expect("output");
     assert_eq!(out.values(), &[Some(100.0), Some(109.0), Some(112.0)]);
 
+    verify_tick_override(&mut runtime, &engine, study_id, owner, def, program());
+    engine
+        .install_realtime_tail(
+            gen1,
+            &source,
+            SeriesScales::new(2, 0),
+            bar(3, 180, 119),
+            true,
+        )
+        .expect("install intrabar override");
+    let executed = runtime
+        .execute_live_market_change(&engine, &source, ts_180)
+        .expect("intrabar with every_tick override");
+    assert_eq!(executed, vec![study_id]);
+}
+
+fn verify_tick_override(
+    runtime: &mut StudyRuntime,
+    engine: &MarketEngine,
+    study_id: StudyInstanceId,
+    owner: ConsumerId,
+    def: StudyDefinition,
+    program: NativeStudyProgram,
+) {
     // 4. Overriding `__update_mode` to `"every_tick"` via settings re-enables intrabar updates!
     let tick_settings = StudySettings::with_overrides(
         &def.settings,
@@ -4286,27 +4270,60 @@ fn on_bar_close_and_update_mode_override_gate_live_intrabar_ticks_cleanly() {
             NativeStudyRegistration {
                 definition: def,
                 settings: tick_settings,
-                program: NativeStudyProgram::stateless(count_close)
-                    .with_update_cadence(StudyUpdateCadence::OnBarClose),
+                program: program.with_update_cadence(StudyUpdateCadence::OnBarClose),
             },
         )
         .expect("reinit");
     assert!(
         runtime
-            .execute_ready(&engine, study_id)
+            .execute_ready(engine, study_id)
             .expect("covering after reinit")
     );
-    engine
-        .install_realtime_tail(gen1, &source, 2, 0, bar(3, 180, 119), true)
-        .expect("install intrabar override");
-    let executed = runtime
-        .execute_live_market_change(&engine, &source, ts_180)
-        .expect("intrabar with every_tick override");
-    assert_eq!(executed, vec![study_id]);
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "test row index is small and exact in f64."
+)]
+fn bar_close_alert_probe(source: &BarSeriesKey) -> NativeStudyRegistration {
+    NativeStudyRegistration {
+        definition: definition(
+            "bar_close_alert_probe",
+            vec![market(source.clone(), StreamRequirements::BARS)],
+            1,
+            StudyInvalidationPolicy::FromFirstChanged,
+        ),
+        settings: StudySettings::default(),
+        program: NativeStudyProgram::stateless(|ctx| {
+            let ts = ctx.timestamps().to_vec();
+            let start = ctx.dirty_range().start;
+            for (row, &bar_ts) in ts.iter().enumerate().skip(start) {
+                ctx.output(0)
+                    .expect("output should be present")
+                    .set(row, Some(row as f64))?;
+                ctx.emit_alert(StudyAlertEvent {
+                    condition_id: "bar_closed".to_string(),
+                    message: format!("closed at {row}"),
+                    bar_timestamp_unix_nanos: bar_ts,
+                    frequency: StudyAlertFrequency::OncePerBarClose,
+                })?;
+            }
+            // Also emit an alert for the previous bar whenever we are on a new forming bar.
+            if ts.len() >= 2 {
+                let prev = ts.len() - 2;
+                ctx.emit_alert(StudyAlertEvent {
+                    condition_id: "bar_closed".to_string(),
+                    message: format!("prev closed at {prev}"),
+                    bar_timestamp_unix_nanos: ts[prev],
+                    frequency: StudyAlertFrequency::OncePerBarClose,
+                })?;
+            }
+            Ok(())
+        }),
+    }
 }
 
 #[test]
-#[allow(clippy::cast_precision_loss)] // test row index is small and exact in f64.
 fn once_per_bar_close_gates_per_alert_timestamp_even_while_newer_bar_is_forming() {
     let mut runtime = StudyRuntime::new(config(8));
     let mut engine = engine(2);
@@ -4315,42 +4332,7 @@ fn once_per_bar_close_gates_per_alert_timestamp_even_while_newer_bar_is_forming(
     let gen1 = ProviderGeneration(NonZeroU64::MIN);
 
     let study_id = runtime
-        .register_native_for_consumer(
-            owner,
-            NativeStudyRegistration {
-                definition: definition(
-                    "bar_close_alert_probe",
-                    vec![market(source.clone(), StreamRequirements::BARS)],
-                    1,
-                    StudyInvalidationPolicy::FromFirstChanged,
-                ),
-                settings: StudySettings::default(),
-                program: NativeStudyProgram::stateless(|ctx| {
-                    let ts = ctx.timestamps().to_vec();
-                    let start = ctx.dirty_range().start;
-                    for (row, &bar_ts) in ts.iter().enumerate().skip(start) {
-                        ctx.output(0).unwrap().set(row, Some(row as f64))?;
-                        ctx.emit_alert(StudyAlertEvent {
-                            condition_id: "bar_closed".to_string(),
-                            message: format!("closed at {row}"),
-                            bar_timestamp_unix_nanos: bar_ts,
-                            frequency: StudyAlertFrequency::OncePerBarClose,
-                        })?;
-                    }
-                    // Also emit an alert for the previous bar whenever we are on a new forming bar.
-                    if ts.len() >= 2 {
-                        let prev = ts.len() - 2;
-                        ctx.emit_alert(StudyAlertEvent {
-                            condition_id: "bar_closed".to_string(),
-                            message: format!("prev closed at {prev}"),
-                            bar_timestamp_unix_nanos: ts[prev],
-                            frequency: StudyAlertFrequency::OncePerBarClose,
-                        })?;
-                    }
-                    Ok(())
-                }),
-            },
-        )
+        .register_native_for_consumer(owner, bar_close_alert_probe(&source))
         .expect("register");
     runtime.reconcile_market_leases(&mut engine).expect("lease");
     engine
@@ -4364,7 +4346,7 @@ fn once_per_bar_close_gates_per_alert_timestamp_even_while_newer_bar_is_forming(
     let bar3 = bar(3, 120, 10_500);
     let ts3 = bar3.exchange_timestamp_unix_nanos;
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, bar3, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), bar3, true)
         .expect("bar 3 forming");
     runtime
         .execute_live_market_change(&engine, &source, ts3)
@@ -4380,7 +4362,7 @@ fn once_per_bar_close_gates_per_alert_timestamp_even_while_newer_bar_is_forming(
     let bar4 = bar(4, 180, 10_600);
     let ts4 = bar4.exchange_timestamp_unix_nanos;
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, bar4, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), bar4, true)
         .expect("bar 4 forming");
     runtime
         .execute_live_market_change(&engine, &source, ts4)
@@ -4390,17 +4372,11 @@ fn once_per_bar_close_gates_per_alert_timestamp_even_while_newer_bar_is_forming(
     assert_eq!(alerts[0].bar_timestamp_unix_nanos, ts3);
 }
 
-#[test]
-#[allow(clippy::too_many_lines)]
-fn calendar_htf_periods_prevent_lookahead_under_confirmed_only() {
+fn calendar_inputs(jan1_secs: i64, day_secs: i64) -> (StudyRuntime, MarketEngine, StudyInstanceId) {
     let mut runtime = StudyRuntime::new(config(8));
     let mut engine = engine(4);
     let primary = series("ES");
     let gen1 = ProviderGeneration(NonZeroU64::MIN);
-
-    // Session (Daily): 2026-01-01 00:00 UTC and 2026-01-02 00:00 UTC
-    let jan1_secs: i64 = 1_767_225_600;
-    let day_secs: i64 = 86_400;
     let ns = |secs: i64| secs * 1_000_000_000;
 
     let mut daily = series("ES");
@@ -4412,7 +4388,7 @@ fn calendar_htf_periods_prevent_lookahead_under_confirmed_only() {
         .register(definition(
             "calendar_htf_probe",
             vec![
-                market(primary.clone(), StreamRequirements::BARS),
+                market(primary, StreamRequirements::BARS),
                 market(daily.clone(), StreamRequirements::BARS),
                 market(monthly.clone(), StreamRequirements::BARS),
             ],
@@ -4460,7 +4436,16 @@ fn calendar_htf_periods_prevent_lookahead_under_confirmed_only() {
             ],
         )
         .expect("monthly installs");
+    (runtime, engine, study_id)
+}
 
+#[test]
+fn calendar_htf_periods_prevent_lookahead_under_confirmed_only() {
+    // Session (Daily): 2026-01-01 00:00 UTC and 2026-01-02 00:00 UTC
+    let jan1_secs: i64 = 1_767_225_600;
+    let day_secs: i64 = 86_400;
+    let ns = |secs: i64| secs * 1_000_000_000;
+    let (runtime, engine, study_id) = calendar_inputs(jan1_secs, day_secs);
     let daily_view = runtime
         .market_input(&engine, study_id, 1)
         .expect("valid")
@@ -4532,8 +4517,45 @@ fn calendar_htf_periods_prevent_lookahead_under_confirmed_only() {
     );
 }
 
+fn variable_state_probe(source: &BarSeriesKey) -> NativeStudyRegistration {
+    NativeStudyRegistration {
+        definition: definition(
+            "var_vs_varip_probe",
+            vec![market(source.clone(), StreamRequirements::BARS)],
+            2,
+            StudyInvalidationPolicy::FromFirstChanged,
+        ),
+        settings: StudySettings::default(),
+        program: NativeStudyProgram::stateful(
+            |ctx| {
+                let var_count = ctx
+                    .state_mut::<u32>()
+                    .expect("ctx.state_mut:: should be present");
+                *var_count += 1;
+                let v = f64::from(*var_count);
+                let varip_count = ctx
+                    .intrabar_state_mut::<u32>()
+                    .expect("ctx.intrabar_state_mut:: should be present");
+                *varip_count += 1;
+                let vp = f64::from(*varip_count);
+                let last = ctx.timestamps().len() - 1;
+                for row in ctx.dirty_range().start..=last {
+                    ctx.output(0)
+                        .expect("output should be present")
+                        .set(row, Some(v))?;
+                    ctx.output(1)
+                        .expect("output should be present")
+                        .set(row, Some(vp))?;
+                }
+                Ok(())
+            },
+            |_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>())),
+        )
+        .with_intrabar_state(|_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>()))),
+    }
+}
+
 #[test]
-#[allow(clippy::too_many_lines)]
 fn var_state_rolls_back_on_forming_bar_ticks_while_varip_persists() {
     let mut runtime = StudyRuntime::new(config(8));
     let mut engine = engine(2);
@@ -4542,49 +4564,17 @@ fn var_state_rolls_back_on_forming_bar_ticks_while_varip_persists() {
     let gen1 = ProviderGeneration(NonZeroU64::MIN);
 
     let study_id = runtime
-        .register_native_for_consumer(
-            owner,
-            NativeStudyRegistration {
-                definition: definition(
-                    "var_vs_varip_probe",
-                    vec![market(source.clone(), StreamRequirements::BARS)],
-                    2,
-                    StudyInvalidationPolicy::FromFirstChanged,
-                ),
-                settings: StudySettings::default(),
-                program: NativeStudyProgram::stateful(
-                    |ctx| {
-                        let var_count = ctx.state_mut::<u32>().unwrap();
-                        *var_count += 1;
-                        let v = f64::from(*var_count);
-                        let varip_count = ctx.intrabar_state_mut::<u32>().unwrap();
-                        *varip_count += 1;
-                        let vp = f64::from(*varip_count);
-                        let last = ctx.timestamps().len() - 1;
-                        for row in ctx.dirty_range().start..=last {
-                            ctx.output(0).unwrap().set(row, Some(v))?;
-                            ctx.output(1).unwrap().set(row, Some(vp))?;
-                        }
-                        Ok(())
-                    },
-                    |_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>())),
-                )
-                .with_intrabar_state(|_| Ok(NativeStudyState::new(0u32, |_| size_of::<u32>()))),
-            },
-        )
+        .register_native_for_consumer(owner, variable_state_probe(&source))
         .expect("register");
-    runtime.reconcile_market_leases(&mut engine).expect("lease");
-    engine
-        .install_history(gen1, &source, 2, 3, bars())
-        .expect("history");
+    install_primary_bars(&mut runtime, &mut engine, &source);
     assert!(runtime.execute_ready(&engine, study_id).expect("covering"));
     // Covering pass on closed bars: var=1, varip=1.
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values(),
+        output_values(&runtime, study_id.output(0)),
         &[Some(1.0), Some(1.0)]
     );
     assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values(),
+        output_values(&runtime, study_id.output(1)),
         &[Some(1.0), Some(1.0)]
     );
 
@@ -4592,19 +4582,13 @@ fn var_state_rolls_back_on_forming_bar_ticks_while_varip_persists() {
     let b3 = bar(3, 120, 10_500);
     let ts3 = b3.exchange_timestamp_unix_nanos;
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, b3, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), b3, true)
         .expect("tick 1");
     runtime
         .execute_live_market_change(&engine, &source, ts3)
         .expect("exec tick 1");
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
-        Some(2.0)
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values()[2],
-        Some(2.0)
-    );
+    assert_eq!(output_values(&runtime, study_id.output(0))[2], Some(2.0));
+    assert_eq!(output_values(&runtime, study_id.output(1))[2], Some(2.0));
 
     // Tick 2 on same forming bar 3: var rolls back to 1 -> 2; varip keeps 2 -> 3!
     let b3_tick2 = MarketBar {
@@ -4612,55 +4596,45 @@ fn var_state_rolls_back_on_forming_bar_ticks_while_varip_persists() {
         ..b3
     };
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, b3_tick2, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), b3_tick2, true)
         .expect("tick 2");
     runtime
         .execute_live_market_change(&engine, &source, ts3)
         .expect("exec tick 2");
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        output_values(&runtime, study_id.output(0))[2],
         Some(2.0),
         "var must roll back to last confirmed state across forming-bar ticks"
     );
     assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values()[2],
+        output_values(&runtime, study_id.output(1))[2],
         Some(3.0),
         "varip must persist across forming-bar ticks"
     );
 
     // Bar 3 closes (forming = false): var commits 1 -> 2 permanently.
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, b3_tick2, false)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), b3_tick2, false)
         .expect("close bar 3");
     runtime
         .execute_live_market_change(&engine, &source, ts3)
         .expect("exec close bar 3");
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
-        Some(2.0)
-    );
+    assert_eq!(output_values(&runtime, study_id.output(0))[2], Some(2.0));
 
     // Bar 4 opens: var starts from committed 2 -> 3!
     let b4 = bar(4, 180, 10_700);
     let ts4 = b4.exchange_timestamp_unix_nanos;
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, b4, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), b4, true)
         .expect("bar 4");
     runtime
         .execute_live_market_change(&engine, &source, ts4)
         .expect("exec bar 4");
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[3],
-        Some(3.0)
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values()[3],
-        Some(5.0)
-    );
+    assert_eq!(output_values(&runtime, study_id.output(0))[3], Some(3.0));
+    assert_eq!(output_values(&runtime, study_id.output(1))[3], Some(5.0));
 }
 
 #[test]
-#[allow(clippy::cast_precision_loss)] // test close price is small and exact in f64.
 fn throttled_cadence_schedules_and_flushes_trailing_update() {
     let mut runtime = StudyRuntime::new(config(8));
     let mut engine = engine(2);
@@ -4679,20 +4653,8 @@ fn throttled_cadence_schedules_and_flushes_trailing_update() {
                     StudyInvalidationPolicy::FromFirstChanged,
                 ),
                 settings: StudySettings::default(),
-                program: NativeStudyProgram::stateless(|ctx| {
-                    let (inputs, outputs) = ctx.split();
-                    let Some(StudyInputSeries::Market(market)) = inputs.input(0) else {
-                        return Err("missing market".to_string());
-                    };
-                    let close = market.field(StudyBarField::Close);
-                    let dirty = inputs.dirty_range();
-                    let end = dirty.end_exclusive.unwrap_or(close.len()).min(close.len());
-                    for row in dirty.start..end {
-                        outputs[0].set(row, close.value(row).map(|v| v as f64))?;
-                    }
-                    Ok(())
-                })
-                .with_update_cadence(StudyUpdateCadence::ThrottledMs(500)),
+                program: NativeStudyProgram::stateless(copy_close)
+                    .with_update_cadence(StudyUpdateCadence::ThrottledMs(500)),
             },
         )
         .expect("register");
@@ -4706,7 +4668,7 @@ fn throttled_cadence_schedules_and_flushes_trailing_update() {
     let b3 = bar(3, 120, 10_500);
     let ts3 = b3.exchange_timestamp_unix_nanos;
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, b3, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), b3, true)
         .expect("tick 1");
     let first = runtime
         .execute_live_market_change(&engine, &source, ts3)
@@ -4721,7 +4683,7 @@ fn throttled_cadence_schedules_and_flushes_trailing_update() {
         ..b3
     };
     engine
-        .install_realtime_tail(gen1, &source, 2, 3, b3_v2, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(2, 3), b3_v2, true)
         .expect("tick 2");
     let suppressed = runtime
         .execute_live_market_change(&engine, &source, ts3)
@@ -4731,7 +4693,7 @@ fn throttled_cadence_schedules_and_flushes_trailing_update() {
         .next_throttle_flush_deadline()
         .expect("trailing flush deadline must be scheduled");
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        output_values(&runtime, study_id.output(0))[2],
         Some(10_500.0)
     );
 
@@ -4743,7 +4705,7 @@ fn throttled_cadence_schedules_and_flushes_trailing_update() {
     assert_eq!(batch.executed, vec![study_id]);
     assert!(runtime.next_throttle_flush_deadline().is_none());
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        output_values(&runtime, study_id.output(0))[2],
         Some(10_999.0)
     );
 }
@@ -4838,15 +4800,15 @@ fn state_probe_after_full_run() -> StateProbeFixture {
     // Initial load => Full, dirty_from = 0, acc = 1.
     assert!(runtime.execute_ready(&engine, study_id).expect("full run"));
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values(),
+        output_values(&runtime, study_id.output(0)),
         &[Some(0.0), Some(0.0)]
     );
     assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values(),
+        output_values(&runtime, study_id.output(1)),
         &[Some(0.0), Some(0.0)]
     );
     assert_eq!(
-        runtime.output_series(study_id.output(2)).unwrap().values(),
+        output_values(&runtime, study_id.output(2)),
         &[Some(1.0), Some(1.0)]
     );
     StateProbeFixture {
@@ -4856,6 +4818,28 @@ fn state_probe_after_full_run() -> StateProbeFixture {
         source,
         generation,
         study_id,
+    }
+}
+
+fn updated_viewport() -> StudyChartContext {
+    StudyChartContext {
+        visible_start_unix_nanos: Some(0),
+        visible_end_unix_nanos: Some(1_000_000_000_000_000_000),
+        visible_bar_count: Some(3),
+        viewport: Some(StudyViewportGeometry {
+            pane_width_px: 900.0,
+            pane_height_px: 450.0,
+            dpr: 2.0,
+            price_min: 95.0,
+            price_max: 110.0,
+            is_log_scale: true,
+            bar_spacing_px: 8.0,
+            ..Default::default()
+        }),
+        theme: Some(StudyThemePalette {
+            is_dark: false,
+            ..Default::default()
+        }),
     }
 }
 
@@ -4874,26 +4858,20 @@ fn update_reason_dirty_from_and_viewport_state_preservation_work() {
     let b3 = bar(3, 120, 10_200);
     let ts3 = b3.exchange_timestamp_unix_nanos;
     engine
-        .install_realtime_tail(gen1, &source, 1, 3, b3, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(1, 3), b3, true)
         .expect("bar 3");
     assert_eq!(
         runtime
             .execute_live_market_change(&engine, &source, ts3)
-            .unwrap(),
+            .expect("execute live market change"),
         vec![study_id]
     );
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        output_values(&runtime, study_id.output(0))[2],
         Some(reason_value(StudyUpdateReason::BarClose))
     );
-    assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values()[2],
-        Some(2.0)
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(2)).unwrap().values()[2],
-        Some(2.0)
-    );
+    assert_eq!(output_values(&runtime, study_id.output(1))[2], Some(2.0));
+    assert_eq!(output_values(&runtime, study_id.output(2))[2], Some(2.0));
 
     // 3. Subsequent tick on same forming bar 3 => Tick, state increments -> acc = 3.
     let b3_tick = MarketBar {
@@ -4902,64 +4880,50 @@ fn update_reason_dirty_from_and_viewport_state_preservation_work() {
         ..b3
     };
     engine
-        .install_realtime_tail(gen1, &source, 1, 3, b3_tick, true)
+        .install_realtime_tail(gen1, &source, SeriesScales::new(1, 3), b3_tick, true)
         .expect("bar 3 tick");
     assert_eq!(
         runtime
             .execute_live_market_change(&engine, &source, ts3)
-            .unwrap(),
+            .expect("execute live market change"),
         vec![study_id]
     );
     assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[2],
+        output_values(&runtime, study_id.output(0))[2],
         Some(reason_value(StudyUpdateReason::Tick))
     );
-    assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values()[2],
-        Some(2.0)
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(2)).unwrap().values()[2],
-        Some(3.0)
-    );
+    assert_eq!(output_values(&runtime, study_id.output(1))[2], Some(2.0));
+    assert_eq!(output_values(&runtime, study_id.output(2))[2], Some(3.0));
 
     // 4. Viewport/Theme change => Viewport, dirty_from = 3 (len), state persists -> acc = 4, historical outputs preserved!
-    let notified = runtime.set_chart_context(
-        owner,
-        StudyChartContext {
-            visible_start_unix_nanos: Some(0),
-            visible_end_unix_nanos: Some(1_000_000_000_000_000_000),
-            visible_bar_count: Some(3),
-            viewport: Some(StudyViewportGeometry {
-                pane_width_px: 900.0,
-                pane_height_px: 450.0,
-                dpr: 2.0,
-                price_min: 95.0,
-                price_max: 110.0,
-                is_log_scale: true,
-                bar_spacing_px: 8.0,
-                ..Default::default()
-            }),
-            theme: Some(StudyThemePalette {
-                is_dark: false,
-                ..Default::default()
-            }),
-        },
-    );
+    let notified = runtime.set_chart_context(owner, updated_viewport());
     assert_eq!(notified, vec![study_id]);
     let mut no_live = |_: &StudyMarketInput| None;
     let vp_exec = runtime
         .execute_viewport_change_subtree_with_live(&engine, study_id, &mut no_live)
         .expect("viewport exec");
     assert_eq!(vp_exec, vec![study_id]);
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[0],
-        Some(0.0)
+    assert_eq!(output_values(&runtime, study_id.output(0))[0], Some(0.0));
+    assert_eq!(output_values(&runtime, study_id.output(2))[2], Some(4.0));
+}
+
+fn assert_state_probe_execution(
+    runtime: &mut StudyRuntime,
+    engine: &MarketEngine,
+    study_id: StudyInstanceId,
+    reason: StudyUpdateReason,
+    value: f64,
+) {
+    assert!(
+        runtime
+            .execute_ready(engine, study_id)
+            .expect("state probe executes")
     );
     assert_eq!(
-        runtime.output_series(study_id.output(2)).unwrap().values()[2],
-        Some(4.0)
+        output_values(runtime, study_id.output(0))[0],
+        Some(reason_value(reason))
     );
+    assert_eq!(output_values(runtime, study_id.output(2))[0], Some(value));
 }
 
 #[test]
@@ -4983,23 +4947,14 @@ fn input_reinitialization_preserves_state_and_recompile_or_symbol_change_resets_
             state_probe_registration(source.clone(), STATE_PROBE_DIGEST_V1, 10.0),
         )
         .expect("input reinit");
-    assert!(
-        runtime
-            .execute_ready(&engine, study_id)
-            .expect("input exec")
+    assert_state_probe_execution(
+        &mut runtime,
+        &engine,
+        study_id,
+        StudyUpdateReason::Input,
+        20.0,
     );
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[0],
-        Some(reason_value(StudyUpdateReason::Input))
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(1)).unwrap().values()[0],
-        Some(0.0)
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(2)).unwrap().values()[0],
-        Some(20.0)
-    );
+    assert_eq!(output_values(&runtime, study_id.output(1))[0], Some(0.0));
 
     // 2. Recompile (different program_digest) => Full (0), state resets cleanly -> acc = 1 * 10 = 10!
     runtime
@@ -5009,18 +4964,12 @@ fn input_reinitialization_preserves_state_and_recompile_or_symbol_change_resets_
             state_probe_registration(source, STATE_PROBE_DIGEST_V2, 10.0),
         )
         .expect("recompile reinit");
-    assert!(
-        runtime
-            .execute_ready(&engine, study_id)
-            .expect("recompile exec")
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[0],
-        Some(reason_value(StudyUpdateReason::Full))
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(2)).unwrap().values()[0],
-        Some(10.0)
+    assert_state_probe_execution(
+        &mut runtime,
+        &engine,
+        study_id,
+        StudyUpdateReason::Full,
+        10.0,
     );
 
     // 3. Symbol change (different dependency key even with same digest) => Full (0), state resets!
@@ -5043,17 +4992,11 @@ fn input_reinitialization_preserves_state_and_recompile_or_symbol_change_resets_
     runtime
         .reconcile_market_leases(&mut engine)
         .expect("other leases");
-    assert!(
-        runtime
-            .execute_ready(&engine, study_id)
-            .expect("symbol exec")
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(0)).unwrap().values()[0],
-        Some(reason_value(StudyUpdateReason::Full))
-    );
-    assert_eq!(
-        runtime.output_series(study_id.output(2)).unwrap().values()[0],
-        Some(3.0)
+    assert_state_probe_execution(
+        &mut runtime,
+        &engine,
+        study_id,
+        StudyUpdateReason::Full,
+        3.0,
     );
 }

@@ -114,12 +114,40 @@ impl CheckboxRow {
     }
 }
 
+fn checkbox_mark(theme: &AerisTheme, ink: CheckboxInk, radius: gpui::Pixels) -> gpui::Div {
+    let (box_size, tick_size) = (16.0, 12.0);
+    div()
+        .flex_none()
+        .size(design_rems(box_size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius)
+        .border(platform_border_width(theme))
+        .border_color(gpui_color(ink.border))
+        .bg(gpui_color(ink.fill))
+        .when_some(ink.hover_fill, |check_box, hover_fill| {
+            let hover_border = ink.hover_border;
+            check_box.group_hover(CHECKBOX_GROUP, move |style| {
+                let style = style.bg(gpui_color(hover_fill));
+                match hover_border {
+                    Some(border) => style.border_color(gpui_color(border)),
+                    None => style,
+                }
+            })
+        })
+        .children(ink.tick.map(|tick| {
+            Icon::new(UiIcon::Tick.path())
+                .with_size(px(tick_size))
+                .color(gpui_color(tick))
+        }))
+}
+
 impl RenderOnce for CheckboxRow {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let ink = checkbox_ink(&self.theme, self.checked, self.disabled);
         let checked = self.checked;
         let disabled = self.disabled;
-        let (box_size, tick_size) = (16.0, 12.0);
         let label_color = ink.label;
         let focus_ring = self.theme.colors.ring_primary;
         let focus_handle = window
@@ -127,31 +155,7 @@ impl RenderOnce for CheckboxRow {
             .read(cx)
             .clone();
         let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
-        let check_box = div()
-            .flex_none()
-            .size(design_rems(box_size))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(radius)
-            .border(platform_border_width(&self.theme))
-            .border_color(gpui_color(ink.border))
-            .bg(gpui_color(ink.fill))
-            .when_some(ink.hover_fill, |check_box, hover_fill| {
-                let hover_border = ink.hover_border;
-                check_box.group_hover(CHECKBOX_GROUP, move |style| {
-                    let style = style.bg(gpui_color(hover_fill));
-                    match hover_border {
-                        Some(border) => style.border_color(gpui_color(border)),
-                        None => style,
-                    }
-                })
-            })
-            .children(ink.tick.map(|tick| {
-                Icon::new(UiIcon::Tick.path())
-                    .with_size(px(tick_size))
-                    .color(gpui_color(tick))
-            }));
+        let check_box = checkbox_mark(&self.theme, ink, radius);
         div()
             .id(self.id)
             .group(CHECKBOX_GROUP)

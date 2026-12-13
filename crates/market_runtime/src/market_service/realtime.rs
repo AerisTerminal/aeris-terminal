@@ -20,6 +20,12 @@ use crate::study::StudyNonBarChange;
 use crate::study::{StudyMarketInput, StudyTradeWindow};
 use aeris_observability::diagnostic;
 
+struct ProviderRecovery {
+    detail: &'static str,
+    provider_detail: Option<String>,
+    recovery_reason: Option<RecoveryReason>,
+}
+
 pub(in crate::market_service) fn enqueue_bar_transition(
     queue: &mut VecDeque<MarketBar>,
     bar: MarketBar,
@@ -406,6 +412,68 @@ impl Coordinator<'_> {
         }
     }
 
+    fn install_display_snapshot(
+        &mut self,
+        provider: &str,
+        provider_generation: u64,
+        display_generation: u64,
+        snapshot: DepthSnapshot,
+    ) {
+        let current = self.display_generations.get(provider).copied().unwrap_or(0);
+        if display_generation < current {
+            return;
+        }
+        let Some(current_generation) = self
+            .engine
+            .provider_status(provider)
+            .and_then(|status| status.generation)
+        else {
+            return;
+        };
+        if current_generation.0.get() != provider_generation
+            || snapshot.metadata.provider_id != provider
+            || snapshot.metadata.session_generation != provider_generation
+        {
+            return;
+        }
+        let instrument_id = snapshot.metadata.instrument_id.clone();
+        let key = (provider.to_owned(), instrument_id.clone());
+        let Some(order_book) = self.order_books.get(&key) else {
+            return;
+        };
+        if order_book.instrument.entitlement_id != snapshot.metadata.entitlement_id {
+            return;
+        }
+        // A full display queue may coalesce its reset. A validated
+        // snapshot carries the same generation boundary itself.
+        if display_generation > current {
+            self.display_generations
+                .insert(provider.into(), display_generation);
+            self.clear_provider_display_depth(provider);
+        }
+        let source_sequence = snapshot.metadata.source_sequence;
+        if self.display_depth.get(&key).is_some_and(|current| {
+            (
+                current.provider_generation,
+                current.display_generation,
+                current.source_sequence,
+            ) >= (provider_generation, display_generation, source_sequence)
+        }) {
+            return;
+        }
+        self.display_depth.insert(
+            key,
+            crate::MarketDisplayDepth {
+                provider_generation,
+                display_generation,
+                source_sequence,
+                bids: snapshot.bids,
+                asks: snapshot.asks,
+            },
+        );
+        self.broadcast_order_book(provider, &instrument_id);
+    }
+
     pub(super) fn handle_provider_display_depth(
         &mut self,
         provider: &str,
@@ -425,65 +493,12 @@ impl Coordinator<'_> {
                 display_generation,
                 snapshot,
             } => {
-                let current = self.display_generations.get(provider).copied().unwrap_or(0);
-                if display_generation < current {
-                    return;
-                }
-                let Some(current_generation) = self
-                    .engine
-                    .provider_status(provider)
-                    .and_then(|status| status.generation)
-                else {
-                    return;
-                };
-                if current_generation.0.get() != provider_generation
-                    || snapshot.metadata.provider_id != provider
-                    || snapshot.metadata.session_generation != provider_generation
-                {
-                    return;
-                }
-                let instrument_id = snapshot.metadata.instrument_id.clone();
-                let Some(order_book) = self
-                    .order_books
-                    .get(&(provider.to_string(), instrument_id.clone()))
-                else {
-                    return;
-                };
-                if order_book.instrument.entitlement_id != snapshot.metadata.entitlement_id {
-                    return;
-                }
-                // A full display queue may coalesce its reset. A validated
-                // snapshot carries the same generation boundary itself.
-                if display_generation > current {
-                    self.display_generations
-                        .insert(provider.into(), display_generation);
-                    self.clear_provider_display_depth(provider);
-                }
-                let source_sequence = snapshot.metadata.source_sequence;
-                if self
-                    .display_depth
-                    .get(&(provider.into(), instrument_id.clone()))
-                    .is_some_and(|current| {
-                        current.provider_generation > provider_generation
-                            || (current.provider_generation == provider_generation
-                                && (current.display_generation > display_generation
-                                    || (current.display_generation == display_generation
-                                        && current.source_sequence >= source_sequence)))
-                    })
-                {
-                    return;
-                }
-                self.display_depth.insert(
-                    (provider.into(), instrument_id.clone()),
-                    crate::MarketDisplayDepth {
-                        provider_generation,
-                        display_generation,
-                        source_sequence,
-                        bids: snapshot.bids,
-                        asks: snapshot.asks,
-                    },
+                self.install_display_snapshot(
+                    provider,
+                    provider_generation,
+                    display_generation,
+                    snapshot,
                 );
-                self.broadcast_order_book(provider, &instrument_id);
             }
         }
     }
@@ -501,7 +516,7 @@ impl Coordinator<'_> {
             && self
                 .series
                 .trade(series)
-                .is_some_and(|model| model.live_only)
+                .is_some_and(super::TradeModel::is_live_only)
         {
             // The first live-only bars open the canonical series; a recovered
             // covering history merges into them instead of replacing them.
@@ -511,8 +526,7 @@ impl Coordinator<'_> {
                 .install_realtime(
                     generation,
                     series,
-                    price_scale,
-                    quantity_scale,
+                    crate::engine::SeriesScales::new(price_scale, quantity_scale),
                     std::mem::take(&mut bars),
                     true,
                 )
@@ -535,8 +549,7 @@ impl Coordinator<'_> {
             let publications = match self.engine.install_realtime_tail(
                 generation,
                 series,
-                price_scale,
-                quantity_scale,
+                crate::engine::SeriesScales::new(price_scale, quantity_scale),
                 bar,
                 true,
             ) {
@@ -588,6 +601,26 @@ impl Coordinator<'_> {
         super::providers::rithmic::rithmic_wire(&self.provider_demand(super::RITHMIC_DESCRIPTOR.id))
     }
 
+    fn mark_order_level_demand(
+        &self,
+        provider_id: &str,
+        instruments: &mut BTreeMap<String, ProviderInstrumentDemand>,
+    ) {
+        for entry in instruments.values_mut() {
+            entry.order_levels = entry.streams.contains(MarketStream::OrderLevels)
+                && self
+                    .order_books
+                    .get(&(
+                        provider_id.to_string(),
+                        entry.instrument.instrument_id.clone(),
+                    ))
+                    .is_some_and(|book| {
+                        book.instrument.entitlement_id == entry.instrument.entitlement_id
+                            && book.order_level_subscription() == OrderLevelSubscription::Admitted
+                    });
+        }
+    }
+
     pub(super) fn provider_demand(&self, provider_id: &str) -> ProviderDemand {
         let mut instruments = BTreeMap::<String, ProviderInstrumentDemand>::new();
         let mut candle_series = Vec::new();
@@ -633,19 +666,7 @@ impl Coordinator<'_> {
         let mut missing_catalog = missing_series_catalog;
         self.merge_instrument_subscriptions(provider_id, &mut instruments, &mut missing_catalog);
         self.mark_display_depth_demand(provider_id, &mut instruments);
-        for entry in instruments.values_mut() {
-            entry.order_levels = entry.streams.contains(MarketStream::OrderLevels)
-                && self
-                    .order_books
-                    .get(&(
-                        provider_id.to_string(),
-                        entry.instrument.instrument_id.clone(),
-                    ))
-                    .is_some_and(|book| {
-                        book.instrument.entitlement_id == entry.instrument.entitlement_id
-                            && book.order_level_subscription() == OrderLevelSubscription::Admitted
-                    });
-        }
+        self.mark_order_level_demand(provider_id, &mut instruments);
         ProviderDemand {
             instruments: instruments.into_values().collect(),
             candle_series,
@@ -939,57 +960,27 @@ impl Coordinator<'_> {
         });
     }
 
-    pub(super) fn handle_bound_provider_event(&mut self, event: ProviderEvent) {
-        if !self
-            .provider_epochs
-            .accepts(event.provider, event.generation)
-        {
-            self.provider_epochs.drop_event();
-            return;
-        }
-        if matches!(event.kind, ProviderEventKind::TransportReplaced) {
-            match self.provider_registry.rebind(event.provider) {
-                Ok(Some(epoch)) => {
-                    self.history.cancel_provider(event.provider);
-                    self.provider_epochs
-                        .bind_wire(event.provider, epoch, event.wire_generation);
-                    self.session_mut(event.provider).accepted = None;
-                    self.session_mut(event.provider).pending = None;
-                    let demand = self.provider_demand(event.provider);
-                    if !demand.instruments.is_empty() || !demand.candle_series.is_empty() {
-                        match self.provider_registry.apply_demand(event.provider, &demand) {
-                            Ok(true) => self.session_mut(event.provider).accepted = Some(demand),
-                            Ok(false) => self.session_mut(event.provider).pending = Some(demand),
-                            Err(_) => self.control_retry = true,
-                        }
+    fn rebind_transport(&mut self, provider: &'static str, wire_generation: u64) {
+        match self.provider_registry.rebind(provider) {
+            Ok(Some(epoch)) => {
+                self.history.cancel_provider(provider);
+                self.provider_epochs
+                    .bind_wire(provider, epoch, wire_generation);
+                self.session_mut(provider).accepted = None;
+                self.session_mut(provider).pending = None;
+                let demand = self.provider_demand(provider);
+                if !demand.instruments.is_empty() || !demand.candle_series.is_empty() {
+                    match self.provider_registry.apply_demand(provider, &demand) {
+                        Ok(true) => self.session_mut(provider).accepted = Some(demand),
+                        Ok(false) => self.session_mut(provider).pending = Some(demand),
+                        Err(_) => self.control_retry = true,
                     }
                 }
-                _ => self.control_retry = true,
             }
-            return;
+            _ => self.control_retry = true,
         }
-        if self
-            .provider_epochs
-            .current(event.provider, event.wire_generation)
-            .is_none()
-        {
-            self.provider_epochs
-                .bind_wire(event.provider, event.generation, event.wire_generation);
-        }
-        if self
-            .provider_registry
-            .adapter_retries_transport(event.provider)
-        {
-            if matches!(event.kind, ProviderEventKind::Connected) {
-                self.provider_registry.connected(
-                    event.provider,
-                    event.generation,
-                    self.clock.monotonic(),
-                );
-            }
-            self.dispatch_provider_event(event);
-            return;
-        }
+    }
+    fn update_registry_state(&mut self, event: &ProviderEvent) {
         match &event.kind {
             ProviderEventKind::Connected => self.provider_registry.connected(
                 event.provider,
@@ -1029,6 +1020,43 @@ impl Coordinator<'_> {
         {
             self.session_mut(event.provider).accepted = None;
         }
+    }
+
+    pub(super) fn handle_bound_provider_event(&mut self, event: ProviderEvent) {
+        if !self
+            .provider_epochs
+            .accepts(event.provider, event.generation)
+        {
+            self.provider_epochs.drop_event();
+            return;
+        }
+        if matches!(event.kind, ProviderEventKind::TransportReplaced) {
+            self.rebind_transport(event.provider, event.wire_generation);
+            return;
+        }
+        if self
+            .provider_epochs
+            .current(event.provider, event.wire_generation)
+            .is_none()
+        {
+            self.provider_epochs
+                .bind_wire(event.provider, event.generation, event.wire_generation);
+        }
+        if self
+            .provider_registry
+            .adapter_retries_transport(event.provider)
+        {
+            if matches!(event.kind, ProviderEventKind::Connected) {
+                self.provider_registry.connected(
+                    event.provider,
+                    event.generation,
+                    self.clock.monotonic(),
+                );
+            }
+            self.dispatch_provider_event(event);
+            return;
+        }
+        self.update_registry_state(&event);
         self.dispatch_provider_event(event);
     }
 
@@ -1048,25 +1076,18 @@ impl Coordinator<'_> {
         let Some(descriptor) = self.providers.descriptor(provider) else {
             return;
         };
+        let model = descriptor.capabilities.live_model;
         let feed_state = trading_feed_state(&kind);
         match kind {
             ProviderEventKind::TransportReplaced => unreachable!("handled before dispatch"),
             ProviderEventKind::Connecting => {
-                self.begin_lifecycle_session(
-                    provider,
-                    generation,
-                    descriptor.capabilities.live_model,
-                );
+                self.begin_lifecycle_session(provider, generation, model);
             }
             ProviderEventKind::Connected => {
                 self.provider_connected(provider, generation, descriptor);
             }
             ProviderEventKind::Heartbeat(_) => {
-                self.mark_lifecycle_online(
-                    provider,
-                    generation,
-                    descriptor.capabilities.live_model,
-                );
+                self.mark_lifecycle_online(provider, generation, model);
             }
             ProviderEventKind::Recovering {
                 detail,
@@ -1075,10 +1096,12 @@ impl Coordinator<'_> {
             } => self.handle_provider_recovering_event(
                 provider,
                 generation,
-                descriptor.capabilities.live_model,
-                detail,
-                provider_detail,
-                recovery_reason,
+                model,
+                ProviderRecovery {
+                    detail,
+                    provider_detail,
+                    recovery_reason,
+                },
             ),
             ProviderEventKind::Failed(detail) => {
                 self.mark_lifecycle_failed(provider, generation, &detail);
@@ -1087,12 +1110,7 @@ impl Coordinator<'_> {
                 self.handle_provider_disconnected(provider, generation, descriptor, &reason);
             }
             ProviderEventKind::Trades(batch) => {
-                self.accept_provider_trades(
-                    provider,
-                    generation,
-                    descriptor.capabilities.live_model,
-                    &batch,
-                );
+                self.accept_provider_trades(provider, generation, model, &batch);
             }
             ProviderEventKind::Quote(quote) => self.provider_quote(provider, generation, &quote),
             ProviderEventKind::Depth(depth) => self.provider_depth(provider, generation, &depth),
@@ -1128,10 +1146,13 @@ impl Coordinator<'_> {
         provider: &str,
         generation: u64,
         model: super::LiveModel,
-        detail: &'static str,
-        provider_detail: Option<String>,
-        recovery_reason: Option<RecoveryReason>,
+        recovery: ProviderRecovery,
     ) {
+        let ProviderRecovery {
+            detail,
+            provider_detail,
+            recovery_reason,
+        } = recovery;
         diagnostic!(
             "Aeris market {provider} entering recovery at generation {generation}: {detail}"
         );
@@ -1324,7 +1345,9 @@ impl Coordinator<'_> {
             .filter(|(series, live)| {
                 series.provider_id == provider
                     && live.generation == generation
-                    && (!descriptor.capabilities.candle_requires_connected || live.connected)
+                    && (descriptor.capabilities.candle_admission
+                        == super::CandleAdmission::CurrentGeneration
+                        || live.connected)
                     && live.matches_candle_symbol(symbol)
             })
             .map(|(series, _)| series.clone())
@@ -1368,6 +1391,56 @@ impl Coordinator<'_> {
         }
     }
 
+    fn disconnect_trade_series(
+        &mut self,
+        provider: &str,
+        generation: u64,
+        descriptor: super::ProviderDescriptor,
+        reason: &ProviderDisconnect,
+    ) {
+        self.session_mut(provider).accepted = None;
+        self.session_mut(provider).pending = None;
+        let (detail, auto_recover, failed) = match reason {
+            ProviderDisconnect::SequenceGap {
+                detail,
+                auto_recover,
+            } => {
+                self.recover_trade_sequence_gaps(provider, generation, detail);
+                (*detail, *auto_recover, false)
+            }
+            ProviderDisconnect::Recover {
+                detail,
+                auto_recover,
+                ..
+            } => (*detail, *auto_recover, false),
+            ProviderDisconnect::Fail {
+                detail,
+                auto_recover,
+            } => (*detail, *auto_recover, true),
+        };
+        if failed {
+            self.mark_lifecycle_failed(provider, generation, detail);
+        } else {
+            self.mark_lifecycle_recovering(
+                provider,
+                generation,
+                descriptor.capabilities.live_model,
+                detail,
+            );
+        }
+        if auto_recover
+            && descriptor.capabilities.recovery_policy
+                == super::ProviderRecoveryPolicy::CoordinatorReissuesDemand
+            && (self
+                .series
+                .trade_keys()
+                .any(|series| series.provider_id == provider)
+                || self.price_alerts.has_active_provider(provider))
+        {
+            let _ = self.send_immediate_demand(descriptor.id);
+        }
+    }
+
     fn handle_provider_disconnected(
         &mut self,
         provider: &str,
@@ -1406,60 +1479,15 @@ impl Coordinator<'_> {
         );
         match descriptor.capabilities.live_model {
             super::LiveModel::TradeBuilt => {
-                self.session_mut(provider).accepted = None;
-                self.session_mut(provider).pending = None;
-                let (detail, auto_recover, failed) = match reason {
-                    ProviderDisconnect::SequenceGap {
-                        detail,
-                        auto_recover,
-                    } => {
-                        self.recover_trade_sequence_gaps(provider, generation, detail);
-                        (*detail, *auto_recover, false)
-                    }
-                    ProviderDisconnect::Recover {
-                        detail,
-                        auto_recover,
-                        ..
-                    } => (*detail, *auto_recover, false),
-                    ProviderDisconnect::Fail {
-                        detail,
-                        auto_recover,
-                    } => (*detail, *auto_recover, true),
-                };
-                if failed {
-                    self.mark_lifecycle_failed(provider, generation, detail);
-                } else {
-                    self.mark_lifecycle_recovering(
-                        provider,
-                        generation,
-                        descriptor.capabilities.live_model,
-                        detail,
-                    );
-                }
-                if auto_recover
-                    && descriptor.capabilities.recovery_policy
-                        == super::ProviderRecoveryPolicy::CoordinatorReissuesDemand
-                    && (self
-                        .series
-                        .trade_keys()
-                        .any(|series| series.provider_id == provider)
-                        || self.price_alerts.has_active_provider(provider))
-                {
-                    let _ = self.send_immediate_demand(descriptor.id);
-                }
+                self.disconnect_trade_series(provider, generation, descriptor, reason);
             }
             super::LiveModel::ProviderCandles => {
                 self.session_mut(provider).engaged = false;
-                let detail = match reason {
-                    ProviderDisconnect::Recover { detail, .. }
-                    | ProviderDisconnect::Fail { detail, .. }
-                    | ProviderDisconnect::SequenceGap { detail, .. } => *detail,
-                };
                 self.mark_lifecycle_recovering(
                     provider,
                     generation,
                     descriptor.capabilities.live_model,
-                    detail,
+                    disconnect_detail,
                 );
             }
         }
@@ -1764,6 +1792,23 @@ impl Coordinator<'_> {
         }
     }
 
+    fn needs_trading_quote(&self, key: &super::InstrumentStreamKey, entitlement_id: &str) -> bool {
+        self.engine
+            .instrument_subscriptions()
+            .any(|(leased, _)| &leased == key)
+            || (self.trading_feed.attached()
+                && self
+                    .engine
+                    .subscriptions()
+                    .into_iter()
+                    .any(|(series, status)| {
+                        status.streams.contains(MarketStream::Quotes)
+                            && series.provider_id == key.provider
+                            && series.instrument_id == key.instrument.as_str()
+                            && series.entitlement_id == entitlement_id
+                    }))
+    }
+
     fn update_trading_quote(
         &mut self,
         provider: &str,
@@ -1785,22 +1830,7 @@ impl Coordinator<'_> {
                 instrument: instrument_id.clone(),
                 entitlement: Some(entitlement_id.to_string()),
             };
-            if self
-                .engine
-                .instrument_subscriptions()
-                .any(|(leased, _)| leased == key)
-                || (self.trading_feed.attached()
-                    && self
-                        .engine
-                        .subscriptions()
-                        .into_iter()
-                        .any(|(series, status)| {
-                            status.streams.contains(MarketStream::Quotes)
-                                && series.provider_id == provider
-                                && series.instrument_id == instrument_id.as_str()
-                                && series.entitlement_id == entitlement_id
-                        }))
-            {
+            if self.needs_trading_quote(&key, entitlement_id) {
                 let route = aeris_trading::market::MarketRoute {
                     provider_id: provider.to_string(),
                     instrument_id,
@@ -1845,6 +1875,37 @@ impl Coordinator<'_> {
         }
     }
 
+    fn recover_stalled_series(
+        &mut self,
+        series: &BarSeriesKey,
+        generation: ProviderGeneration,
+        candle: bool,
+    ) {
+        if candle {
+            self.recover_candle_series_for_reason(
+                series,
+                generation,
+                RecoveryReason::StalledWhileOpen,
+                "Live candle series stalled while the market was open",
+            );
+            if let Some(live) = self.series.candle_mut(series)
+                && live.awaiting_history()
+            {
+                live.quiet_stall_recoveries = live.quiet_stall_recoveries.saturating_add(1);
+            }
+        } else {
+            self.recover_lifecycle_series(
+                series,
+                generation,
+                FailureStage::Publication,
+                "Live trade series stalled while the market was open",
+            );
+            if let Some(model) = self.series.trade_mut(series) {
+                model.quiet_stall_recoveries = model.quiet_stall_recoveries.saturating_add(1);
+            }
+        }
+    }
+
     pub(super) fn recover_stalled_live_series(&mut self) {
         self.refresh_candle_session_phases();
         let now = self.clock.monotonic();
@@ -1858,7 +1919,7 @@ impl Coordinator<'_> {
                 // recovery must not reseed it back to a loading series.
                 (live.connected
                     && live.history_ready()
-                    && !model.live_only
+                    && !model.is_live_only()
                     && now.saturating_duration_since(progress)
                         >= super::watchdog::OPEN_STALL_THRESHOLD)
                     .then(|| (series.clone(), live.generation, progress, false))
@@ -1903,30 +1964,7 @@ impl Coordinator<'_> {
                 self.calendar.phase(&series.instrument_id, at)
             });
             if super::watchdog::stalled(now, last_progress, provider_health, phase, true, true) {
-                if candle {
-                    self.recover_candle_series_for_reason(
-                        &series,
-                        generation,
-                        RecoveryReason::StalledWhileOpen,
-                        "Live candle series stalled while the market was open",
-                    );
-                    if let Some(live) = self.series.candle_mut(&series)
-                        && live.awaiting_history()
-                    {
-                        live.quiet_stall_recoveries = live.quiet_stall_recoveries.saturating_add(1);
-                    }
-                } else {
-                    self.recover_lifecycle_series(
-                        &series,
-                        generation,
-                        FailureStage::Publication,
-                        "Live trade series stalled while the market was open",
-                    );
-                    if let Some(model) = self.series.trade_mut(&series) {
-                        model.quiet_stall_recoveries =
-                            model.quiet_stall_recoveries.saturating_add(1);
-                    }
-                }
+                self.recover_stalled_series(&series, generation, candle);
             }
         }
     }
@@ -1990,7 +2028,7 @@ impl Coordinator<'_> {
             if self
                 .series
                 .trade(series)
-                .is_some_and(|model| model.live_only)
+                .is_some_and(super::TradeModel::is_live_only)
             {
                 // The trade stream keeps the series live; covering history
                 // still has an armed probe, so the unavailable notice remains
@@ -2631,7 +2669,7 @@ mod tests {
             InstallProviderInstrument {
                 provider: series.provider_id.clone(),
                 instrument_id: label.into(),
-                entitlement_id: series.entitlement_id.clone(),
+                entitlement_id: series.entitlement_id,
                 session_generation: 1,
                 ..Default::default()
             },
@@ -2799,6 +2837,36 @@ mod tests {
         }
     }
 
+    fn assert_ladder_generation_fence(book: &ProviderOrderBook, input: &StudyMarketInput) {
+        let current = book
+            .study_live_market_data(input, 1)
+            .expect("matching instrument exposes current live state");
+        assert!(current.quote().is_some());
+        assert!(current.trades().is_some_and(|trades| !trades.is_empty()));
+        assert!(current.depth().is_some());
+
+        let newer_generation = book
+            .study_live_market_data(input, 2)
+            .expect("instrument identity still matches");
+        assert!(newer_generation.quote().is_none());
+        assert!(newer_generation.trades().is_none());
+        assert!(newer_generation.depth().is_none());
+    }
+    fn restore_ladder_market(book: &mut ProviderOrderBook, input: &StudyMarketInput) {
+        assert!(book.install_top_of_book(&ladder_quote(2, 1)));
+        assert!(book.accept_recent_trade(&ladder_trade(2, 2, 4, 20_025, 7, AggressorSide::Sell,)));
+        assert!(matches!(
+            book.book.install_snapshot(&ladder_depth(2, 3)),
+            Ok(OrderBookApplyOutcome::Published)
+        ));
+        let restored = book
+            .study_live_market_data(input, 2)
+            .expect("new generation exposes fresh live state");
+        assert!(restored.quote().is_some());
+        assert!(restored.trades().is_some_and(|trades| !trades.is_empty()));
+        assert!(restored.depth().is_some());
+    }
+
     #[test]
     fn study_live_market_views_are_generation_fenced_and_invalidated_for_recovery() {
         let mut book = ProviderOrderBook::new(ladder_instrument(1), false);
@@ -2809,19 +2877,7 @@ mod tests {
             Ok(OrderBookApplyOutcome::Published)
         ));
         let input = ladder_study_input();
-        let current = book
-            .study_live_market_data(&input, 1)
-            .expect("matching instrument exposes current live state");
-        assert!(current.quote().is_some());
-        assert!(current.trades().is_some_and(|trades| !trades.is_empty()));
-        assert!(current.depth().is_some());
-
-        let newer_generation = book
-            .study_live_market_data(&input, 2)
-            .expect("instrument identity still matches");
-        assert!(newer_generation.quote().is_none());
-        assert!(newer_generation.trades().is_none());
-        assert!(newer_generation.depth().is_none());
+        assert_ladder_generation_fence(&book, &input);
 
         book.update_instrument(ladder_instrument(2));
         let replaced_session = book
@@ -2835,18 +2891,7 @@ mod tests {
         );
         assert!(replaced_session.depth().is_none());
 
-        assert!(book.install_top_of_book(&ladder_quote(2, 1)));
-        assert!(book.accept_recent_trade(&ladder_trade(2, 2, 4, 20_025, 7, AggressorSide::Sell,)));
-        assert!(matches!(
-            book.book.install_snapshot(&ladder_depth(2, 3)),
-            Ok(OrderBookApplyOutcome::Published)
-        ));
-        let restored = book
-            .study_live_market_data(&input, 2)
-            .expect("new generation exposes fresh live state");
-        assert!(restored.quote().is_some());
-        assert!(restored.trades().is_some_and(|trades| !trades.is_empty()));
-        assert!(restored.depth().is_some());
+        restore_ladder_market(&mut book, &input);
 
         assert!(book.invalidate_live_market(2));
         let recovering = book
@@ -2857,10 +2902,7 @@ mod tests {
         assert!(recovering.depth().is_none());
     }
 
-    #[test]
-    fn recent_ladder_trades_are_side_aware_deduped_retained_and_session_fenced() {
-        let mut book = ProviderOrderBook::new(ladder_instrument(1), false);
-        let start = 1_000_000_000_i64;
+    fn assert_trade_deduplication(book: &mut ProviderOrderBook, start: i64) {
         assert!(book.accept_recent_trade(&ladder_trade(
             1,
             1,
@@ -2909,7 +2951,14 @@ mod tests {
             book.traded_volumes.get(&20_000).copied(),
             Some(AggressorTradeVolumes { buy: 4, sell: 3 })
         );
-        assert_unknown_trade_is_exactly_retained(&book);
+        assert_unknown_trade_is_exactly_retained(book);
+    }
+
+    #[test]
+    fn recent_ladder_trades_are_side_aware_deduped_retained_and_session_fenced() {
+        let mut book = ProviderOrderBook::new(ladder_instrument(1), false);
+        let start = 1_000_000_000_i64;
+        assert_trade_deduplication(&mut book, start);
 
         assert!(
             book.prune_recent_trades(

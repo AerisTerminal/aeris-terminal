@@ -322,7 +322,6 @@ pub(crate) fn admit(
     instrument: &TradingInstrument,
     command: &PlaceOrder,
     route: VenueRoute,
-    additional_open_orders: usize,
     staged_instruments: &[InstrumentId],
     risk: AdmissionRisk,
 ) -> Result<Vec<RiskWarning>, String> {
@@ -334,7 +333,7 @@ pub(crate) fn admit(
         command,
         owner.client_order_id_limit(route),
         owner.state.orders.open_count(),
-        additional_open_orders,
+        staged_instruments.len(),
     )
     .map_err(|reason| owner.admission_detail(command, reason))?;
     BuyingPower::check(command);
@@ -762,43 +761,49 @@ impl TradingCore {
         let mut dispatches = Vec::new();
         if let Some(copier) = copier {
             for target in copier.targets.into_iter().filter(|target| target.enabled) {
-                let client_id =
-                    mirrored_client_order_id(&command.client_order_id, &target.account_id);
-                let mirrored_client_order_id = client_id
-                    .as_ref()
-                    .map_or_else(|_| String::new(), |id| id.as_str().to_string());
-                let quantity = multiply_quantity(command.quantity, target.quantity_multiplier);
-                let mirrored_quantity = quantity.as_ref().ok().copied();
-                let result = client_id.and_then(|client_order_id| {
-                    let quantity = quantity?;
-                    self.stage_single_order(
-                        &mut step,
-                        PlaceOrder {
-                            client_order_id,
-                            account_id: target.account_id.clone(),
-                            quantity,
-                            ..command.clone()
-                        },
-                        true,
-                    )
-                });
-                let dispatch = TradeCopyDispatch {
-                    source_account_id: command.account_id.clone(),
-                    source_client_order_id: command.client_order_id.as_str().to_string(),
-                    instrument_id: command.instrument_id.clone(),
-                    side: command.side,
-                    quantity: mirrored_quantity,
-                    target_account_id: target.account_id,
-                    mirrored_client_order_id,
-                    accepted: result.is_ok(),
-                    detail: result.as_ref().err().cloned(),
-                };
-                dispatches.push(dispatch);
+                dispatches.push(self.stage_copy(&mut step, command, target));
             }
         }
         self.commit_order_step_with_taker_fills(step, dispatches, source, None)
     }
 
+    fn stage_copy(
+        &mut self,
+        step: &mut OrderStep,
+        command: &PlaceOrder,
+        target: crate::copier::TradeCopierTarget,
+    ) -> TradeCopyDispatch {
+        let client_id = mirrored_client_order_id(&command.client_order_id, &target.account_id);
+        let mirrored_client_order_id = client_id
+            .as_ref()
+            .map_or_else(|_| String::new(), |id| id.as_str().to_string());
+        let quantity = multiply_quantity(command.quantity, target.quantity_multiplier);
+        let mirrored_quantity = quantity.as_ref().ok().copied();
+        let result = client_id.and_then(|client_order_id| {
+            let quantity = quantity?;
+            self.stage_single_order(
+                step,
+                PlaceOrder {
+                    client_order_id,
+                    account_id: target.account_id.clone(),
+                    quantity,
+                    ..command.clone()
+                },
+                true,
+            )
+        });
+        TradeCopyDispatch {
+            source_account_id: command.account_id.clone(),
+            source_client_order_id: command.client_order_id.as_str().to_string(),
+            instrument_id: command.instrument_id.clone(),
+            side: command.side,
+            quantity: mirrored_quantity,
+            target_account_id: target.account_id,
+            mirrored_client_order_id,
+            accepted: result.is_ok(),
+            detail: result.err(),
+        }
+    }
     /// Compose an acceptance or amendment and its immediate fills on a private projection.
     /// The same fact writer used for quote execution commits the entire step once.
     pub(super) fn commit_order_step_with_taker_fills(
@@ -1032,7 +1037,6 @@ impl TradingCore {
             &instrument,
             &command,
             VenueRoute::Simulated,
-            staged_instruments.len(),
             staged_instruments,
             risk,
         )?;
@@ -1044,31 +1048,8 @@ impl TradingCore {
         } else {
             None
         };
-        let order = Order {
-            id: OrderId::try_new(format!("sim-order-{sequence}"))
-                .map_err(|error| error.to_string())?,
-            client_order_id: command.client_order_id,
-            account_id: command.account_id,
-            instrument_id: command.instrument_id,
-            side: command.side,
-            order_type: command.order_type,
-            time_in_force: command.time_in_force,
-            quantity: command.quantity,
-            filled_quantity: FixedPoint::try_new(0, command.quantity.scale())
-                .map_err(|error| error.to_string())?,
-            limit_price: command.limit_price,
-            stop_price: command.stop_price,
-            status: OrderStatus::Working,
-            submitted_unix_nanos: command.submitted_unix_nanos,
-            revision: 0,
-            accepted_unix_nanos: 0,
-            updated_unix_nanos: 0,
-            eligible_after_unix_nanos: 0,
-            triggered_unix_nanos: None,
-            expires_at_unix_nanos,
-            terminal_unix_nanos: None,
-            provenance: command.provenance.clone(),
-        };
+        let order = Self::simulated_order(command, sequence, expires_at_unix_nanos)
+            .map_err(|error| error.to_string())?;
         let order = crate::book::lifecycle::accept(order, self.command_now)
             .map_err(|error| error.to_string())?;
         order.validate().map_err(|error| error.to_string())?;
@@ -1080,16 +1061,45 @@ impl TradingCore {
             kind: OrderEventKind::Accepted,
             reason: (!risk_warnings.is_empty())
                 .then_some(aeris_trading::OrderEventReason::RiskWarning),
-            event_unix_nanos: command.submitted_unix_nanos,
+            event_unix_nanos: order.submitted_unix_nanos,
             detail: Some(order_acceptance_detail(&risk_warnings)),
             note: (!risk_warnings.is_empty())
-                .then(|| aeris_trading::OrderEventNote::RiskWarnings(risk_warnings.clone())),
-            provenance: command.provenance,
+                .then_some(aeris_trading::OrderEventNote::RiskWarnings(risk_warnings)),
+            provenance: order.provenance.clone(),
         };
         event.validate().map_err(|error| error.to_string())?;
         Ok((order, event))
     }
 
+    fn simulated_order(
+        command: PlaceOrder,
+        sequence: u64,
+        expires_at_unix_nanos: Option<i64>,
+    ) -> Result<Order, aeris_trading::TradingValidationError> {
+        Ok(Order {
+            id: OrderId::try_new(format!("sim-order-{sequence}"))?,
+            client_order_id: command.client_order_id,
+            account_id: command.account_id,
+            instrument_id: command.instrument_id,
+            side: command.side,
+            order_type: command.order_type,
+            time_in_force: command.time_in_force,
+            quantity: command.quantity,
+            filled_quantity: FixedPoint::try_new(0, command.quantity.scale())?,
+            limit_price: command.limit_price,
+            stop_price: command.stop_price,
+            status: OrderStatus::Working,
+            submitted_unix_nanos: command.submitted_unix_nanos,
+            revision: 0,
+            accepted_unix_nanos: 0,
+            updated_unix_nanos: 0,
+            eligible_after_unix_nanos: 0,
+            triggered_unix_nanos: None,
+            expires_at_unix_nanos,
+            terminal_unix_nanos: None,
+            provenance: command.provenance,
+        })
+    }
     /// The session close a simulated DAY order accepted now expires at, from the owner's
     /// verified session for the instrument. Placement and amendment both use this deadline.
     pub(crate) fn simulated_day_deadline(

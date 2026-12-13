@@ -270,6 +270,15 @@ pub struct VerifiedTokens {
     pub id_token_exp: u64,
 }
 
+/// Browser transaction values bound to one authorization code.
+pub(super) struct CodeExchange<'a> {
+    pub client_id: &'a str,
+    pub redirect_uri: &'a str,
+    pub code: &'a str,
+    pub code_verifier: &'a str,
+    pub expected_nonce: &'a str,
+}
+
 /// Exchanges one authorization code and validates the ID token.
 ///
 /// Posts to the discovered token endpoint, verifies the RS256 ID-token
@@ -280,15 +289,18 @@ pub struct VerifiedTokens {
 ///
 /// Returns a redacted actionable error when the exchange, signature, or
 /// claims fail. Raw provider payloads never enter the detail.
-pub fn exchange_code(
+pub(super) fn exchange_code(
     endpoints: &OidcEndpoints,
     agent: &ureq::Agent,
-    client_id: &str,
-    redirect_uri: &str,
-    code: &str,
-    code_verifier: &str,
-    expected_nonce: &str,
+    request: &CodeExchange<'_>,
 ) -> Result<VerifiedTokens, String> {
+    let CodeExchange {
+        client_id,
+        redirect_uri,
+        code,
+        code_verifier,
+        expected_nonce,
+    } = *request;
     let body = Zeroizing::new(format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
         url_encode(code),

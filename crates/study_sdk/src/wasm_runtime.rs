@@ -30,6 +30,7 @@ use crate::{
 };
 use chrono::{Datelike, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
+use num_traits::ToPrimitive;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
@@ -437,10 +438,43 @@ pub struct WasmFootprintSoa {
     pub sell_vols: Vec<f64>,
 }
 
+/// Bitset of optional market-stream and rendering capabilities declared or used by a study.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct StudyCapabilities(u8);
+
+impl StudyCapabilities {
+    pub const ORDER_FLOW: u8 = 1 << 0;
+    pub const FOOTPRINT: u8 = 1 << 1;
+    pub const QUOTES_DEPTH: u8 = 1 << 2;
+    pub const OPEN_INTEREST: u8 = 1 << 3;
+    pub const LIQUIDATIONS: u8 = 1 << 4;
+    pub const VIEWPORT: u8 = 1 << 5;
+    pub const PER_POINT_COLORS: u8 = 1 << 6;
+
+    #[must_use]
+    pub const fn has(self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    pub fn set(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    pub fn set_if(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.set(flag);
+        }
+    }
+
+    #[must_use]
+    pub const fn requires_trades(self) -> bool {
+        self.has(Self::ORDER_FLOW | Self::FOOTPRINT | Self::LIQUIDATIONS)
+    }
+}
+
 /// Complete host runtime bridge configuration for wrapping a [`CompiledWasmStudy`] into a
 /// [`NativeStudyProgram`].
 #[derive(Clone)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct WasmStudyRuntimeSpec {
     pub output_count: usize,
     pub param_identifiers: Vec<String>,
@@ -450,12 +484,7 @@ pub struct WasmStudyRuntimeSpec {
     pub source_dep_indices: Vec<(usize, usize)>,
     pub sessions: Vec<StudySession>,
     pub timezone_override: Option<String>,
-    pub include_order_flow: bool,
-    pub include_footprint: bool,
-    pub include_quotes_depth: bool,
-    pub include_open_interest: bool,
-    pub include_liquidations: bool,
-    pub uses_viewport: bool,
+    pub capabilities: StudyCapabilities,
     pub program_digest: Option<[u8; 32]>,
     pub update_cadence: StudyUpdateCadence,
     pub optional_secondary_inputs: bool,
@@ -477,12 +506,7 @@ impl Default for WasmStudyRuntimeSpec {
             source_dep_indices: Vec::new(),
             sessions: Vec::new(),
             timezone_override: None,
-            include_order_flow: false,
-            include_footprint: false,
-            include_quotes_depth: false,
-            include_open_interest: false,
-            include_liquidations: false,
-            uses_viewport: false,
+            capabilities: StudyCapabilities::default(),
             program_digest: None,
             update_cadence: StudyUpdateCadence::EveryTick,
             optional_secondary_inputs: true,
@@ -507,13 +531,20 @@ pub struct WasmVenueLiquidationColumns {
     pub short_contracts: Vec<f64>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WaveSource {
+    #[default]
+    Historical,
+    Realtime,
+}
+
 /// Read-only instrument and execution metadata passed into a sandboxed WASM study.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WasmStudyMeta {
     pub timeframe_seconds: u32,
     pub price_scale: u8,
     pub quantity_scale: u8,
-    pub is_realtime: bool,
+    pub source: WaveSource,
     pub is_confirmed_bar: bool,
     pub is_new_bar: bool,
     pub symbol: String,
@@ -568,6 +599,7 @@ struct SandboxStoreState {
 /// Reuses one `wasmi::Store` and one fixed 32-`f64` output scratch slot across live ticks while
 /// strictly resetting per-step instruction fuel and enforcing linear memory ceilings.
 type OnBarTypedFunc = wasmi::TypedFunc<(u32, u32, f64, f64, f64, f64, f64, i64, u32, u32), i32>;
+type MultiOutputFunc = wasmi::TypedFunc<(u32, u32, u32, u32), i32>;
 
 pub struct WasmIncrementalInstance {
     store: Store<SandboxStoreState>,
@@ -607,19 +639,26 @@ fn wasm_host_state_clone(state: &WasmHostTransactionState) -> WasmHostTransactio
     state.clone()
 }
 
-// Signature is fixed by `aeris_market_runtime::study::NativeStudyStateFactory`; this factory
-// never fails but must still return `Result` to match that function-pointer type.
-#[allow(clippy::unnecessary_wraps)]
-fn wasm_host_state_factory(
-    _settings: &crate::StudySettings,
-) -> Result<aeris_market_runtime::study::NativeStudyState, String> {
-    Ok(
-        aeris_market_runtime::study::NativeStudyState::new_transactional(
-            WasmHostTransactionState::default(),
-            wasm_host_state_runtime_bytes,
-            wasm_host_state_clone,
-        ),
+fn wasm_host_state() -> aeris_market_runtime::study::NativeStudyState {
+    aeris_market_runtime::study::NativeStudyState::new_transactional(
+        WasmHostTransactionState::default(),
+        wasm_host_state_runtime_bytes,
+        wasm_host_state_clone,
     )
+}
+
+/// One incremental input with the guest's bar-local lifecycle flags.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WasmBarStep {
+    pub bar_index: usize,
+    pub is_new_bar: bool,
+    pub is_confirmed: bool,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub volume: f64,
+    pub timestamp_ns: i64,
 }
 
 impl WasmIncrementalInstance {
@@ -628,20 +667,22 @@ impl WasmIncrementalInstance {
     ///
     /// # Errors
     /// Returns [`WasmSandboxError`] on fuel exhaustion, trap, guest error, or invalid output.
-    #[allow(clippy::too_many_arguments)]
     pub fn step_bar(
         &mut self,
-        bar_index: usize,
-        is_new_bar: bool,
-        is_confirmed: bool,
-        open: f64,
-        high: f64,
-        low: f64,
-        close: f64,
-        volume: f64,
-        timestamp_ns: i64,
+        step: WasmBarStep,
         output_count: usize,
     ) -> Result<(Vec<Option<f64>>, u64), WasmSandboxError> {
+        let WasmBarStep {
+            bar_index,
+            is_new_bar,
+            is_confirmed,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            timestamp_ns,
+        } = step;
         let count = output_count.clamp(1, 32);
         let initial_fuel = self.limits.max_instruction_fuel;
         self.store
@@ -777,7 +818,7 @@ pub struct WasmRunInstance {
     alloc_scratch_fn: Option<wasmi::TypedFunc<u32, u32>>,
     begin_wave_fn: Option<wasmi::TypedFunc<(), ()>>,
     single_fn: wasmi::TypedFunc<(u32, u32, u32), i32>,
-    multi_fn: Option<wasmi::TypedFunc<(u32, u32, u32, u32), i32>>,
+    multi_fn: Option<MultiOutputFunc>,
     limits: StudySandboxLimits,
     transaction_generation: u64,
 }
@@ -812,16 +853,11 @@ fn wasm_run_state_clone(state: &WasmRunTransactionState) -> WasmRunTransactionSt
     state.clone()
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn wasm_run_state_factory(
-    _settings: &crate::StudySettings,
-) -> Result<aeris_market_runtime::study::NativeStudyState, String> {
-    Ok(
-        aeris_market_runtime::study::NativeStudyState::new_transactional(
-            WasmRunTransactionState::default(),
-            wasm_run_state_runtime_bytes,
-            wasm_run_state_clone,
-        ),
+fn wasm_run_state() -> aeris_market_runtime::study::NativeStudyState {
+    aeris_market_runtime::study::NativeStudyState::new_transactional(
+        WasmRunTransactionState::default(),
+        wasm_run_state_runtime_bytes,
+        wasm_run_state_clone,
     )
 }
 
@@ -838,6 +874,86 @@ impl fmt::Debug for CompiledWasmStudy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledWasmStudy").finish_non_exhaustive()
     }
+}
+
+/// Typed study parameters shared by single-chart execution and scans.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WasmParameters<'a> {
+    pub numeric: &'a [f64],
+    pub strings: &'a [(usize, String)],
+}
+
+/// Borrowed inputs for one calculation. Nothing here outlives the host call.
+#[derive(Clone, Copy, Debug)]
+pub struct WasmWave<'a> {
+    pub bars: &'a StudySandboxColumnarBars,
+    pub output_count: usize,
+    pub meta: &'a WasmStudyMeta,
+    pub params: WasmParameters<'a>,
+    pub secondaries: &'a [WasmAlignedSecondary],
+    pub order_flow: Option<&'a WasmOrderFlowColumns>,
+    pub liquidations: &'a [WasmVenueLiquidationColumns],
+    pub viewport: Option<(usize, usize)>,
+    pub extras: Option<&'a WasmExecutionExtras>,
+}
+
+impl<'a> WasmWave<'a> {
+    #[must_use]
+    pub fn new(
+        bars: &'a StudySandboxColumnarBars,
+        output_count: usize,
+        meta: &'a WasmStudyMeta,
+    ) -> Self {
+        Self {
+            bars,
+            output_count,
+            meta,
+            params: WasmParameters::default(),
+            secondaries: &[],
+            order_flow: None,
+            liquidations: &[],
+            viewport: None,
+            extras: None,
+        }
+    }
+
+    fn validate(&self, limits: StudySandboxLimits) -> Result<(), WasmSandboxError> {
+        let bars = self.bars;
+        if !bars.is_consistent() {
+            return Err(WasmSandboxError::InconsistentInputBars);
+        }
+        let bar_count = bars.len();
+        if bar_count > limits.max_output_points {
+            return Err(WasmSandboxError::InputTooLarge {
+                maximum: limits.max_output_points,
+                actual: bar_count,
+            });
+        }
+        Ok(())
+    }
+
+    fn empty_result(&self) -> WasmMultiExecutionResult {
+        let count = self.output_count.clamp(1, 32);
+        WasmMultiExecutionResult {
+            outputs: vec![Vec::new(); count],
+            scene_bytes: Vec::new(),
+            fuel_consumed: 0,
+            elapsed_micros: 0,
+            alerts: Vec::new(),
+            logs: Vec::new(),
+            scene_object_count: 0,
+            strategy_report: None,
+        }
+    }
+}
+
+struct GuestBuffers {
+    bars_ptr: u32,
+    out_ptr: u32,
+    bar_count: u32,
+    output_count: u32,
+    out_byte_len: usize,
+    total_out_values: usize,
 }
 
 impl CompiledWasmStudy {
@@ -1057,137 +1173,22 @@ impl CompiledWasmStudy {
             .unwrap_or(60),
             price_scale: bars.price_scale,
             quantity_scale: bars.quantity_scale,
-            is_realtime: false,
+            source: WaveSource::Historical,
             is_confirmed_bar: true,
             is_new_bar: false,
             symbol: String::new(),
             update_reason: StudyUpdateReason::Full,
             dirty_from: 0,
         };
-        self.execute_columnar_with_meta(bars, output_count, params, viewport, &meta, limits)
-    }
-
-    /// Executes a single- or multi-output sandboxed study with parameters, visible chart viewport
-    /// range, and full instrument/execution metadata (`timestamps_unix_nanos`, `syminfo`).
-    ///
-    /// # Errors
-    /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
-    /// violation, guest trap, guest error code, or non-finite infinite output.
-    pub fn execute_columnar_with_meta(
-        &self,
-        bars: &StudySandboxColumnarBars,
-        output_count: usize,
-        params: &[f64],
-        viewport: Option<(usize, usize)>,
-        meta: &WasmStudyMeta,
-        limits: StudySandboxLimits,
-    ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
-        self.execute_columnar_with_typed_params(
-            bars,
-            output_count,
-            params,
-            &[],
-            viewport,
-            meta,
-            limits,
-        )
-    }
-
-    /// Executes a single- or multi-output sandboxed study with numeric + UTF-8 string parameters,
-    /// visible chart viewport range, and full instrument/execution metadata.
-    ///
-    /// # Errors
-    /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
-    /// violation, guest trap, guest error code, or non-finite infinite output.
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_columnar_with_typed_params(
-        &self,
-        bars: &StudySandboxColumnarBars,
-        output_count: usize,
-        params: &[f64],
-        str_params: &[(usize, String)],
-        viewport: Option<(usize, usize)>,
-        meta: &WasmStudyMeta,
-        limits: StudySandboxLimits,
-    ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
-        self.execute_columnar_extended(
-            bars,
-            output_count,
-            params,
-            str_params,
-            &[],
-            None,
-            viewport,
-            meta,
-            limits,
-        )
-    }
-
-    /// Executes a sandboxed study with full typed parameters, aligned secondary (MTF / multi-symbol)
-    /// series, optional per-bar order-flow columns, viewport range, and instrument metadata.
-    ///
-    /// # Errors
-    /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
-    /// violation, guest trap, guest error code, or non-finite infinite output.
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_columnar_extended(
-        &self,
-        bars: &StudySandboxColumnarBars,
-        output_count: usize,
-        params: &[f64],
-        str_params: &[(usize, String)],
-        secondaries: &[WasmAlignedSecondary],
-        order_flow: Option<&WasmOrderFlowColumns>,
-        viewport: Option<(usize, usize)>,
-        meta: &WasmStudyMeta,
-        limits: StudySandboxLimits,
-    ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
-        self.execute_columnar_extended_with_liquidations(
-            bars,
-            output_count,
-            params,
-            str_params,
-            secondaries,
-            order_flow,
-            &[],
-            viewport,
-            meta,
-            limits,
-        )
-    }
-
-    /// Executes a sandboxed study with full typed parameters, aligned secondary series,
-    /// optional per-bar order-flow columns, optional multi-venue liquidation columns, viewport,
-    /// and instrument metadata.
-    ///
-    /// # Errors
-    /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
-    /// violation, guest trap, guest error code, or non-finite infinite output.
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_columnar_extended_with_liquidations(
-        &self,
-        bars: &StudySandboxColumnarBars,
-        output_count: usize,
-        params: &[f64],
-        str_params: &[(usize, String)],
-        secondaries: &[WasmAlignedSecondary],
-        order_flow: Option<&WasmOrderFlowColumns>,
-        liquidations: &[WasmVenueLiquidationColumns],
-        viewport: Option<(usize, usize)>,
-        meta: &WasmStudyMeta,
-        limits: StudySandboxLimits,
-    ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
         self.execute_columnar_complete(
-            bars,
-            output_count,
-            params,
-            str_params,
-            secondaries,
-            order_flow,
-            liquidations,
-            viewport,
-            meta,
-            None,
+            WasmWave {
+                params: WasmParameters {
+                    numeric: params,
+                    strings: &[],
+                },
+                viewport,
+                ..WasmWave::new(bars, output_count, &meta)
+            },
             limits,
         )
     }
@@ -1242,57 +1243,17 @@ impl CompiledWasmStudy {
     /// # Errors
     /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
     /// violation, guest trap, guest error code, or non-finite infinite output.
-    #[allow(clippy::too_many_arguments)]
     pub fn execute_columnar_complete(
         &self,
-        bars: &StudySandboxColumnarBars,
-        output_count: usize,
-        params: &[f64],
-        str_params: &[(usize, String)],
-        secondaries: &[WasmAlignedSecondary],
-        order_flow: Option<&WasmOrderFlowColumns>,
-        liquidations: &[WasmVenueLiquidationColumns],
-        viewport: Option<(usize, usize)>,
-        meta: &WasmStudyMeta,
-        extras: Option<&WasmExecutionExtras>,
+        wave: WasmWave<'_>,
         limits: StudySandboxLimits,
     ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
-        let count = output_count.clamp(1, 32);
-        if !bars.is_consistent() {
-            return Err(WasmSandboxError::InconsistentInputBars);
+        wave.validate(limits)?;
+        if wave.bars.is_empty() {
+            return Ok(wave.empty_result());
         }
-        let bar_count = bars.len();
-        if bar_count == 0 {
-            return Ok(WasmMultiExecutionResult {
-                outputs: vec![Vec::new(); count],
-                scene_bytes: Vec::new(),
-                fuel_consumed: 0,
-                elapsed_micros: 0,
-                alerts: Vec::new(),
-                logs: Vec::new(),
-                scene_object_count: 0,
-                strategy_report: None,
-            });
-        }
-        if bar_count > limits.max_output_points {
-            return Err(WasmSandboxError::InputTooLarge {
-                maximum: limits.max_output_points,
-                actual: bar_count,
-            });
-        }
-        let mut run_instance = self.instantiate_run(limits)?;
-        run_instance.execute_wave(
-            bars,
-            count,
-            params,
-            str_params,
-            secondaries,
-            order_flow,
-            liquidations,
-            viewport,
-            meta,
-            extras,
-        )
+        self.instantiate_run(limits)?
+            .execute_validated_wave(&wave, Instant::now())
     }
 }
 
@@ -1309,45 +1270,25 @@ impl WasmRunInstance {
     /// # Errors
     /// Returns [`WasmSandboxError`] on inconsistent input, fuel exhaustion, memory ceiling
     /// violation, guest trap, guest error code, or non-finite output.
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
     pub fn execute_wave(
         &mut self,
-        bars: &StudySandboxColumnarBars,
-        output_count: usize,
-        params: &[f64],
-        str_params: &[(usize, String)],
-        secondaries: &[WasmAlignedSecondary],
-        order_flow: Option<&WasmOrderFlowColumns>,
-        liquidations: &[WasmVenueLiquidationColumns],
-        viewport: Option<(usize, usize)>,
-        meta: &WasmStudyMeta,
-        extras: Option<&WasmExecutionExtras>,
+        wave: WasmWave<'_>,
     ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
         let started_at = Instant::now();
-        let count = output_count.clamp(1, 32);
-        if !bars.is_consistent() {
-            return Err(WasmSandboxError::InconsistentInputBars);
+        wave.validate(self.limits)?;
+        if wave.bars.is_empty() {
+            return Ok(wave.empty_result());
         }
-        let bar_count = bars.len();
-        if bar_count == 0 {
-            return Ok(WasmMultiExecutionResult {
-                outputs: vec![Vec::new(); count],
-                scene_bytes: Vec::new(),
-                fuel_consumed: 0,
-                elapsed_micros: 0,
-                alerts: Vec::new(),
-                logs: Vec::new(),
-                scene_object_count: 0,
-                strategy_report: None,
-            });
-        }
-        if bar_count > self.limits.max_output_points {
-            return Err(WasmSandboxError::InputTooLarge {
-                maximum: self.limits.max_output_points,
-                actual: bar_count,
-            });
-        }
+        self.execute_validated_wave(&wave, started_at)
+    }
+
+    fn execute_validated_wave(
+        &mut self,
+        wave: &WasmWave<'_>,
+        started_at: Instant,
+    ) -> Result<WasmMultiExecutionResult, WasmSandboxError> {
+        let bars = wave.bars;
+        let extras = wave.extras;
         self.store
             .set_fuel(self.limits.max_instruction_fuel)
             .map_err(|err| classify_wasmi_error(&err, true))?;
@@ -1357,10 +1298,65 @@ impl WasmRunInstance {
                 .call(&mut self.store, ())
                 .map_err(|err| classify_wasmi_error(&err, false))?;
         }
+        self.install_wave_inputs(wave)?;
+        self.install_market_columns(wave)?;
+        let buffers = self.prepare_guest_buffers(bars, wave.output_count.clamp(1, 32))?;
+        let outputs = self.calculate_outputs(&buffers)?;
+        let scene_bytes = read_wasm_scene_buffer(self.instance, &mut self.store, self.memory)?;
+        let base_strategy_cfg = extras
+            .and_then(|ext| ext.strategy_config)
+            .unwrap_or_default();
+        let tick_size = extras
+            .and_then(|ext| ext.syminfo_ext.as_ref())
+            .map(|s| s.mintick)
+            .filter(|&t| t.is_finite() && t > 0.0)
+            .unwrap_or_else(|| 10_f64.powi(-i32::from(bars.price_scale)));
+        let eff_strategy_cfg = crate::strategy::StrategyConfig {
+            tick_size,
+            ..base_strategy_cfg
+        };
+        let (alerts, logs, scene_object_count, strategy_report) = if scene_bytes.is_empty() {
+            (Vec::new(), Vec::new(), 0, None)
+        } else {
+            let decoded =
+                decode_wasm_scene_commands_with_config(&scene_bytes, bars, eff_strategy_cfg);
+            (
+                decoded.alerts,
+                decoded.logs,
+                decoded.objects.len(),
+                decoded.strategy_report,
+            )
+        };
+
+        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
+        let fuel_consumed = initial_fuel.saturating_sub(remaining_fuel);
+        let elapsed_micros = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(WasmMultiExecutionResult {
+            outputs,
+            scene_bytes,
+            fuel_consumed,
+            elapsed_micros,
+            alerts,
+            logs,
+            scene_object_count,
+            strategy_report,
+        })
+    }
+
+    fn install_wave_inputs(&mut self, wave: &WasmWave<'_>) -> Result<(), WasmSandboxError> {
+        let WasmWave {
+            bars,
+            params,
+            viewport,
+            meta,
+            extras,
+            ..
+        } = *wave;
+        let bar_count = bars.len();
         let xfer_alloc = self.alloc_scratch_fn.unwrap_or(self.alloc_fn);
         let instance = self.instance;
         let memory = self.memory;
-        apply_wasm_params(instance, &mut self.store, params)?;
+        apply_wasm_params(instance, &mut self.store, params.numeric)?;
         if let Some(ext) = extras {
             apply_wasm_param_names(
                 instance,
@@ -1370,7 +1366,13 @@ impl WasmRunInstance {
                 &ext.param_names,
             )?;
         }
-        apply_wasm_str_params(instance, &mut self.store, memory, xfer_alloc, str_params)?;
+        apply_wasm_str_params(
+            instance,
+            &mut self.store,
+            memory,
+            xfer_alloc,
+            params.strings,
+        )?;
         apply_wasm_viewport(instance, &mut self.store, viewport, bar_count)?;
         apply_wasm_timestamps(
             instance,
@@ -1387,6 +1389,22 @@ impl WasmRunInstance {
             &mut self.store,
             extras.and_then(|ext| ext.viewport_geometry),
         )?;
+        Ok(())
+    }
+
+    fn install_market_columns(&mut self, wave: &WasmWave<'_>) -> Result<(), WasmSandboxError> {
+        let WasmWave {
+            bars,
+            secondaries,
+            order_flow,
+            liquidations,
+            extras,
+            ..
+        } = *wave;
+        let bar_count = bars.len();
+        let xfer_alloc = self.alloc_scratch_fn.unwrap_or(self.alloc_fn);
+        let instance = self.instance;
+        let memory = self.memory;
         apply_wasm_secondaries(
             instance,
             &mut self.store,
@@ -1419,16 +1437,36 @@ impl WasmRunInstance {
             )?;
         }
         if let Some(ext) = extras {
-            apply_wasm_extras(
-                instance,
-                &mut self.store,
-                memory,
-                xfer_alloc,
-                &bars.timestamps_unix_nanos,
-                ext,
+            let len = bars.timestamps_unix_nanos.len();
+            self.set_raw_secondaries(ext, len)?;
+            self.set_intrabar_series(ext, len)?;
+            self.set_source_series(ext)?;
+            self.set_symbol_info(ext)?;
+            self.set_time_context(ext, &bars.timestamps_unix_nanos)?;
+            self.set_book_snapshot(ext)?;
+            self.set_trade_rows(
+                WASM_EXPORT_SET_RECENT_TRADES,
+                ext.recent_trades.as_deref(),
+                MAX_WASM_RECENT_TRADES,
             )?;
+            self.set_trade_rows(
+                WASM_EXPORT_SET_TAPE_PROFILE,
+                ext.tape_profile.as_deref(),
+                MAX_WASM_TAPE_LEVELS,
+            )?;
+            self.set_open_interest(ext, len)?;
         }
+        Ok(())
+    }
 
+    fn prepare_guest_buffers(
+        &mut self,
+        bars: &StudySandboxColumnarBars,
+        count: usize,
+    ) -> Result<GuestBuffers, WasmSandboxError> {
+        let bar_count = bars.len();
+        let xfer_alloc = self.alloc_scratch_fn.unwrap_or(self.alloc_fn);
+        let memory = self.memory;
         let input_bytes = pack_columnar_ohlcv_f64(bars);
         let total_out_values =
             bar_count
@@ -1469,7 +1507,29 @@ impl WasmRunInstance {
         memory
             .write(&mut self.store, out_ptr as usize, &nan_fill)
             .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+        Ok(GuestBuffers {
+            bars_ptr,
+            out_ptr,
+            bar_count: bar_count_u32,
+            output_count: out_count_u32,
+            out_byte_len,
+            total_out_values,
+        })
+    }
 
+    fn calculate_outputs(
+        &mut self,
+        buffers: &GuestBuffers,
+    ) -> Result<Vec<Vec<Option<f64>>>, WasmSandboxError> {
+        let GuestBuffers {
+            bars_ptr,
+            out_ptr,
+            bar_count: bar_count_u32,
+            output_count: out_count_u32,
+            out_byte_len,
+            total_out_values,
+        } = *buffers;
+        let memory = self.memory;
         let status = if let Some(multi) = self.multi_fn {
             multi
                 .call(
@@ -1492,48 +1552,10 @@ impl WasmRunInstance {
             .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
         let flat = decode_output_f64_values(&raw_output, total_out_values)?;
         let outputs: Vec<Vec<Option<f64>>> = flat
-            .chunks_exact(bar_count)
+            .chunks_exact(bar_count_u32 as usize)
             .map(<[Option<f64>]>::to_vec)
             .collect();
-        let scene_bytes = read_wasm_scene_buffer(instance, &mut self.store, memory)?;
-        let base_strategy_cfg = extras
-            .and_then(|ext| ext.strategy_config)
-            .unwrap_or_default();
-        let tick_size = extras
-            .and_then(|ext| ext.syminfo_ext.as_ref())
-            .map(|s| s.mintick)
-            .filter(|&t| t.is_finite() && t > 0.0)
-            .unwrap_or_else(|| 10_f64.powi(-i32::from(bars.price_scale)));
-        let eff_strategy_cfg = crate::strategy::StrategyConfig {
-            tick_size,
-            ..base_strategy_cfg
-        };
-        let (alerts, logs, scene_object_count, strategy_report) = if scene_bytes.is_empty() {
-            (Vec::new(), Vec::new(), 0, None)
-        } else {
-            let decoded =
-                decode_wasm_scene_commands_with_config(&scene_bytes, bars, eff_strategy_cfg);
-            (
-                decoded.alerts,
-                decoded.logs,
-                decoded.objects.len(),
-                decoded.strategy_report,
-            )
-        };
-
-        let remaining_fuel = self.store.get_fuel().unwrap_or(0);
-        let fuel_consumed = initial_fuel.saturating_sub(remaining_fuel);
-        let elapsed_micros = u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX);
-        Ok(WasmMultiExecutionResult {
-            outputs,
-            scene_bytes,
-            fuel_consumed,
-            elapsed_micros,
-            alerts,
-            logs,
-            scene_object_count,
-            strategy_report,
-        })
+        Ok(outputs)
     }
 }
 
@@ -1576,94 +1598,12 @@ impl CompiledWasmStudy {
         levels: Vec<StudyLevelSpec>,
         limits: StudySandboxLimits,
     ) -> NativeStudyProgram {
-        self.into_native_program_with_spec_and_telemetry(
-            output_count,
-            param_identifiers,
-            fills,
-            levels,
-            limits,
-            None,
-        )
-    }
-
-    /// Wraps a multi-output sandboxed WebAssembly module with optional telemetry sink so the
-    /// Study Editor Console can observe live execution fuel, duration, scene counts, and `log_*`
-    /// output from the running chart instance.
-    #[must_use]
-    pub fn into_native_program_with_spec_and_telemetry(
-        self,
-        output_count: usize,
-        param_identifiers: Vec<String>,
-        fills: Vec<StudyFillSpec>,
-        levels: Vec<StudyLevelSpec>,
-        limits: StudySandboxLimits,
-        telemetry_sink: Option<WasmStudyTelemetrySink>,
-    ) -> NativeStudyProgram {
-        self.into_native_program_full(
-            output_count,
-            param_identifiers,
-            Vec::new(),
-            false,
-            fills,
-            levels,
-            limits,
-            telemetry_sink,
-        )
-    }
-
-    /// Full WASM study program bridge supporting secondary MTF / multi-symbol market dependencies,
-    /// per-bar order-flow columns, typed parameters, fills, levels, and live telemetry.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn into_native_program_full(
-        self,
-        output_count: usize,
-        param_identifiers: Vec<String>,
-        secondary_specs: Vec<WasmSecondaryRequestSpec>,
-        include_order_flow: bool,
-        fills: Vec<StudyFillSpec>,
-        levels: Vec<StudyLevelSpec>,
-        limits: StudySandboxLimits,
-        telemetry_sink: Option<WasmStudyTelemetrySink>,
-    ) -> NativeStudyProgram {
-        self.into_native_program_full_with_liquidations(
-            output_count,
-            param_identifiers,
-            secondary_specs,
-            include_order_flow,
-            false,
-            fills,
-            levels,
-            limits,
-            telemetry_sink,
-        )
-    }
-
-    /// Full WASM study program bridge including optional multi-venue liquidation columns.
-    #[must_use]
-    #[allow(clippy::too_many_arguments)]
-    pub fn into_native_program_full_with_liquidations(
-        self,
-        output_count: usize,
-        param_identifiers: Vec<String>,
-        secondary_specs: Vec<WasmSecondaryRequestSpec>,
-        include_order_flow: bool,
-        include_liquidations: bool,
-        fills: Vec<StudyFillSpec>,
-        levels: Vec<StudyLevelSpec>,
-        limits: StudySandboxLimits,
-        telemetry_sink: Option<WasmStudyTelemetrySink>,
-    ) -> NativeStudyProgram {
         self.into_native_program_with_runtime_spec(WasmStudyRuntimeSpec {
             output_count,
             param_identifiers,
-            secondary_specs,
-            include_order_flow,
-            include_liquidations,
             fills: fills.into_iter().map(|f| (f, None)).collect(),
             levels,
             limits,
-            telemetry_sink,
             ..WasmStudyRuntimeSpec::default()
         })
     }
@@ -1672,693 +1612,28 @@ impl CompiledWasmStudy {
     /// chaining, authoritative `syminfo.*`, IANA DST calendar/sessions, BBO + L2 depth, Open
     /// Interest, Order Flow, Multi-Venue Liquidations, update cadence, gradient fills, and candles.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn into_native_program_with_runtime_spec(
         self,
         spec: WasmStudyRuntimeSpec,
     ) -> NativeStudyProgram {
         let compiled = self;
-        let count = spec.output_count.clamp(1, 32);
-        let limits = spec.limits;
         let update_cadence = spec.update_cadence;
         let optional_secondary_inputs = spec.optional_secondary_inputs;
-        let uses_viewport = spec.uses_viewport;
-        // Hot execution cache synchronized by `transaction_generation` against the authoritative
-        // `WasmHostTransactionState` owned by `StudyRuntime` (via `wasm_host_state_factory`).
-        let persistent_instance: Arc<Mutex<Option<WasmIncrementalInstance>>> =
-            Arc::new(Mutex::new(None));
-        // Persistent sandbox instance for `run(ctx)` indicators (`aeris_study_calculate*`),
-        // synchronized by `WasmRunTransactionState` in `intrabar_state`.
-        let persistent_run_instance: Arc<Mutex<Option<WasmRunInstance>>> =
-            Arc::new(Mutex::new(None));
+        let uses_viewport = spec.capabilities.has(StudyCapabilities::VIEWPORT);
         let program_digest = Some(spec.program_digest.unwrap_or(compiled.program_digest));
-
+        let runtime = NativeWasmProgram {
+            compiled,
+            spec,
+            incremental: Mutex::new(None),
+            run: Mutex::new(None),
+        };
         let mut program = NativeStudyProgram::dynamic(Arc::new(
             move |context: &mut StudyExecutionContext<'_>| {
-                let mut tx_state = context
-                    .state_mut::<WasmHostTransactionState>()
-                    .cloned()
-                    .unwrap_or_default();
-                let mut tx_run = context
-                    .intrabar_state_mut::<WasmRunTransactionState>()
-                    .cloned()
-                    .unwrap_or_default();
-                let Some(StudyInputSeries::Market(market)) = context.input(0) else {
-                    return Err("sandboxed study requires primary market bar input".to_string());
-                };
-                let bars = market.bars();
-                let bar_count = bars.len();
-                if bar_count == 0 {
-                    return Ok(());
-                }
-                let exec_meta = context.meta();
-                let series_key = market.series();
-                let timeframe_seconds = bar_period_to_seconds(series_key.period);
-                let symbol = series_key.instrument_id.clone();
-                let dirty = context.dirty_range();
-                let dirty_start = dirty.start.min(bar_count);
-                let dirty_end = dirty.end_exclusive.unwrap_or(bar_count).min(bar_count);
-                let start = bar_count.saturating_sub(limits.max_output_points);
-                let slice_len = bar_count - start;
-                if dirty_start == 0 {
-                    tx_state.keyed_scene_ids.clear();
-                }
-
-                let mut params = Vec::with_capacity(spec.param_identifiers.len());
-                let mut str_params = Vec::new();
-                for (idx, id) in spec.param_identifiers.iter().enumerate() {
-                    match context.settings().get(id) {
-                        Some(StudySettingValue::Integer(v)) => {
-                            params.push(fixed_point_to_f64(*v, 0).unwrap_or(f64::NAN));
-                        }
-                        Some(StudySettingValue::Decimal(d) | StudySettingValue::Price(d)) => {
-                            params
-                                .push(fixed_point_to_f64(d.mantissa, d.scale).unwrap_or(f64::NAN));
-                        }
-                        Some(StudySettingValue::Boolean(b)) => {
-                            params.push(if *b { 1.0 } else { 0.0 });
-                        }
-                        Some(StudySettingValue::Color(c)) => {
-                            params.push(f64::from(c.to_rgba_u32()));
-                        }
-                        Some(StudySettingValue::Source(src)) => {
-                            let code = match src {
-                                StudySource::Open => 0.0,
-                                StudySource::High => 1.0,
-                                StudySource::Low => 2.0,
-                                StudySource::Close => 3.0,
-                                StudySource::Hl2 => 4.0,
-                                StudySource::Hlc3 => 5.0,
-                                StudySource::Ohlc4 => 6.0,
-                                StudySource::Volume => 7.0,
-                                StudySource::StudyOutput { .. } => 8.0,
-                            };
-                            params.push(code);
-                        }
-                        Some(StudySettingValue::Choice(choice)) => {
-                            params.push(f64::NAN);
-                            str_params.push((idx, choice.clone()));
-                        }
-                        Some(StudySettingValue::Text(text)) => {
-                            params.push(f64::NAN);
-                            str_params.push((idx, text.clone()));
-                        }
-                        Some(StudySettingValue::Timeframe(tf)) => {
-                            let secs = match tf {
-                                crate::StudyTimeframe::CurrentChart => timeframe_seconds,
-                                crate::StudyTimeframe::Period(p) => bar_period_to_seconds(*p),
-                            };
-                            params.push(f64::from(secs));
-                            str_params.push((idx, tf.to_label()));
-                        }
-                        Some(StudySettingValue::Session(sess)) => {
-                            params.push(f64::from(sess.start_minute));
-                            str_params.push((idx, sess.to_label()));
-                        }
-                        Some(StudySettingValue::Symbol(sym)) => {
-                            params.push(f64::NAN);
-                            str_params.push((idx, sym.to_label()));
-                        }
-                        Some(StudySettingValue::Timestamp(ts)) => {
-                            #[allow(clippy::cast_precision_loss)]
-                            let ts_f64 = *ts as f64;
-                            params.push(ts_f64);
-                        }
-                        None => params.push(f64::NAN),
-                    }
-                }
-
-                // Clamp to the newest `limits.max_output_points` bars if the input window is larger.
-                let build_columnar =
-                    |ctx: &StudyExecutionContext<'_>, start: usize, end: usize, len: usize| {
-                        let Some(StudyInputSeries::Market(market)) = ctx.input(0) else {
-                            return StudySandboxColumnarBars {
-                                price_scale: 0,
-                                quantity_scale: 0,
-                                timestamps_unix_nanos: Vec::new(),
-                                open: Vec::new(),
-                                high: Vec::new(),
-                                low: Vec::new(),
-                                close: Vec::new(),
-                                volume: Vec::new(),
-                            };
-                        };
-                        let bars = market.bars();
-                        let mut columnar = StudySandboxColumnarBars {
-                            price_scale: bars.price_scale(),
-                            quantity_scale: bars.quantity_scale(),
-                            timestamps_unix_nanos: Vec::with_capacity(len),
-                            open: Vec::with_capacity(len),
-                            high: Vec::with_capacity(len),
-                            low: Vec::with_capacity(len),
-                            close: Vec::with_capacity(len),
-                            volume: Vec::with_capacity(len),
-                        };
-                        for idx in start..end {
-                            if let Some(bar) = bars.get(idx) {
-                                columnar
-                                    .timestamps_unix_nanos
-                                    .push(bar.exchange_timestamp_unix_nanos);
-                                columnar.open.push(bar.open);
-                                columnar.high.push(bar.high);
-                                columnar.low.push(bar.low);
-                                columnar.close.push(bar.close);
-                                columnar.volume.push(bar.volume);
-                            }
-                        }
-                        columnar
-                    };
-                let inferred_timeframe_seconds = if timeframe_seconds > 0 {
-                    timeframe_seconds
-                } else {
-                    let mut sample_ts = [0_i64; 16];
-                    let mut sample_len = 0usize;
-                    for idx in start..bar_count.min(start.saturating_add(sample_ts.len())) {
-                        if let Some(bar) = bars.get(idx) {
-                            sample_ts[sample_len] = bar.exchange_timestamp_unix_nanos;
-                            sample_len += 1;
-                        }
-                    }
-                    u32::try_from(estimate_bar_step_ns(&sample_ts[..sample_len]) / 1_000_000_000)
-                        .unwrap_or(60)
-                };
-                let wasm_meta = WasmStudyMeta {
-                    timeframe_seconds: inferred_timeframe_seconds,
-                    price_scale: bars.price_scale(),
-                    quantity_scale: bars.quantity_scale(),
-                    is_realtime: exec_meta.is_realtime(),
-                    is_confirmed_bar: exec_meta.is_confirmed_bar,
-                    is_new_bar: exec_meta.is_new_bar,
-                    symbol: symbol.clone(),
-                    update_reason: exec_meta.update_reason,
-                    dirty_from: exec_meta.dirty_from.saturating_sub(start),
-                };
-                let prev_oi_total = tx_state.last_oi_bucket_total;
-                let prev_liq_total = tx_state.last_liq_bucket_total;
-                if compiled.supports_incremental()
-                    && spec.secondary_specs.is_empty()
-                    && spec.ltf_count == 0
-                    && spec.source_dep_indices.is_empty()
-                    && !spec.include_order_flow
-                    && !spec.include_quotes_depth
-                    && !spec.include_open_interest
-                    && !spec.include_liquidations
-                {
-                    let started_at = Instant::now();
-                    let mut guard = persistent_instance
-                        .lock()
-                        .map_err(|_| "incremental wasm store lock poisoned".to_string())?;
-                    let is_fresh_tx = dirty_start == 0 || tx_state.generation == 0;
-                    let needs_restore = !is_fresh_tx
-                        && guard.as_ref().is_none_or(|inst| {
-                            inst.transaction_generation != tx_state.generation
-                                || bar_count < inst.last_bar_count
-                        });
-                    if is_fresh_tx {
-                        *guard = Some(
-                            compiled
-                                .instantiate_incremental(&params, &str_params, &wasm_meta, limits)
-                                .map_err(|err| err.to_string())?,
-                        );
-                        tx_state.last_bar_count = 0;
-                    } else if needs_restore {
-                        let mut restored = compiled
-                            .instantiate_incremental(&params, &str_params, &wasm_meta, limits)
-                            .map_err(|err| err.to_string())?;
-                        if tx_state.memory_total_bytes > 0 {
-                            restored
-                                .restore_memory_trimmed(
-                                    tx_state.memory_total_bytes,
-                                    &tx_state.memory_prefix,
-                                )
-                                .map_err(|err| err.to_string())?;
-                        }
-                        restored.last_bar_count = tx_state.last_bar_count;
-                        restored.transaction_generation = tx_state.generation;
-                        *guard = Some(restored);
-                    }
-                    let Some(inst) = guard.as_mut() else {
-                        return Err("incremental wasm instance unavailable".to_string());
-                    };
-                    let write_from = if is_fresh_tx {
-                        start
-                    } else {
-                        dirty_start.max(start)
-                    };
-                    let write_to = dirty_end.min(bar_count);
-                    let price_scale = bars.price_scale();
-                    let quantity_scale = bars.quantity_scale();
-                    let dirty_bars: Vec<_> = (write_from..write_to)
-                        .filter_map(|row| bars.get(row).copied().map(|bar| (row, bar)))
-                        .collect();
-                    let mut total_fuel = 0_u64;
-                    let mut step_outputs: Vec<(usize, Vec<Option<f64>>)> =
-                        Vec::with_capacity(dirty_bars.len());
-                    for (row, bar) in dirty_bars {
-                        let local = row - start;
-                        let open = fixed_point_to_f64(bar.open, price_scale).unwrap_or(f64::NAN);
-                        let high = fixed_point_to_f64(bar.high, price_scale).unwrap_or(f64::NAN);
-                        let low = fixed_point_to_f64(bar.low, price_scale).unwrap_or(f64::NAN);
-                        let close = fixed_point_to_f64(bar.close, price_scale).unwrap_or(f64::NAN);
-                        let volume =
-                            fixed_point_to_f64(bar.volume, quantity_scale).unwrap_or(f64::NAN);
-                        let ts = bar.exchange_timestamp_unix_nanos;
-                        let is_last = row + 1 == bar_count;
-                        let is_new = row >= inst.last_bar_count;
-                        let is_conf = !is_last || exec_meta.is_confirmed_bar;
-                        match inst.step_bar(
-                            local, is_new, is_conf, open, high, low, close, volume, ts, count,
-                        ) {
-                            Ok((vals, fuel)) => {
-                                total_fuel = total_fuel.saturating_add(fuel);
-                                step_outputs.push((row, vals));
-                            }
-                            Err(err) => {
-                                let detail = err.to_string();
-                                if let Some(sink) = &spec.telemetry_sink
-                                    && let Ok(mut t) = sink.lock()
-                                {
-                                    *t = Some(WasmStudyTelemetry {
-                                        fuel_consumed: total_fuel,
-                                        fuel_limit: limits.max_instruction_fuel,
-                                        elapsed_micros: u64::try_from(
-                                            started_at.elapsed().as_micros(),
-                                        )
-                                        .unwrap_or(u64::MAX),
-                                        bar_count: slice_len,
-                                        scene_object_count: 0,
-                                        alert_count: 0,
-                                        logs: vec![WasmStudyLogEntry {
-                                            level: WasmStudyLogLevel::Error,
-                                            message: detail.clone(),
-                                        }],
-                                        strategy_report: None,
-                                    });
-                                }
-                                *guard = None;
-                                return Err(detail);
-                            }
-                        }
-                    }
-                    inst.last_bar_count = bar_count;
-                    let scene_bytes = inst.read_scene_bytes().unwrap_or_default();
-                    let (mem_total, mem_prefix) = inst.snapshot_memory_trimmed();
-                    let next_gen = tx_state.generation.wrapping_add(1).max(1);
-                    inst.transaction_generation = next_gen;
-                    drop(guard);
-
-                    for (row, vals) in step_outputs {
-                        for (out_idx, val) in vals.into_iter().enumerate() {
-                            if let Some(output) = context.output(out_idx)
-                                && let Err(err) = output.set(row, val)
-                            {
-                                if let Ok(mut g) = persistent_instance.lock() {
-                                    *g = None;
-                                }
-                                return Err(err);
-                            }
-                        }
-                    }
-
-                    let mut scene_objs = 0usize;
-                    let mut alert_count = 0usize;
-                    let mut logs = Vec::new();
-                    let mut strategy_report = None;
-                    if !scene_bytes.is_empty() {
-                        let columnar = build_columnar(context, start, bar_count, slice_len);
-                        let mut decoded = decode_wasm_scene_commands_with_config(
-                            &scene_bytes,
-                            &columnar,
-                            spec.strategy_config,
-                        );
-                        scene_objs = decoded.objects.len();
-                        alert_count = decoded.alerts.len();
-                        logs = std::mem::take(&mut decoded.logs);
-                        strategy_report = decoded.strategy_report.take();
-                        if let Err(err) = apply_decoded_wasm_scene(
-                            context,
-                            decoded,
-                            start,
-                            write_from,
-                            write_to,
-                            &mut tx_state.keyed_scene_ids,
-                        ) {
-                            if let Ok(mut g) = persistent_instance.lock() {
-                                *g = None;
-                            }
-                            return Err(err);
-                        }
-                    }
-                    if let Err(err) =
-                        apply_static_spec_styles(context, dirty_start, dirty_end, bar_count, &spec)
-                    {
-                        if let Ok(mut g) = persistent_instance.lock() {
-                            *g = None;
-                        }
-                        return Err(err);
-                    }
-                    tx_state.generation = next_gen;
-                    tx_state.last_bar_count = bar_count;
-                    tx_state.memory_total_bytes = mem_total;
-                    tx_state.memory_prefix = mem_prefix;
-                    if let Some(state_slot) = context.state_mut::<WasmHostTransactionState>() {
-                        *state_slot = tx_state;
-                    }
-                    if let Some(sink) = &spec.telemetry_sink
-                        && let Ok(mut t) = sink.lock()
-                    {
-                        *t = Some(WasmStudyTelemetry {
-                            fuel_consumed: total_fuel,
-                            fuel_limit: limits.max_instruction_fuel,
-                            elapsed_micros: u64::try_from(started_at.elapsed().as_micros())
-                                .unwrap_or(u64::MAX),
-                            bar_count: write_to.saturating_sub(write_from),
-                            scene_object_count: scene_objs,
-                            alert_count,
-                            logs,
-                            strategy_report,
-                        });
-                    }
-                    return Ok(());
-                }
-
-                let columnar = build_columnar(context, start, bar_count, slice_len);
-                let viewport = resolve_visible_bar_range(
-                    &columnar.timestamps_unix_nanos,
-                    context.chart_context().visible_start_unix_nanos,
-                    context.chart_context().visible_end_unix_nanos,
-                );
-
-                let mut secondaries =
-                    Vec::with_capacity(spec.secondary_specs.len().min(MAX_WASM_SECONDARY_SERIES));
-                let mut raw_secondaries =
-                    Vec::with_capacity(spec.secondary_specs.len().min(MAX_WASM_SECONDARY_SERIES));
-                for (slot_idx, req) in spec
-                    .secondary_specs
-                    .iter()
-                    .take(MAX_WASM_SECONDARY_SERIES)
-                    .enumerate()
-                {
-                    if let Some(StudyInputSeries::Market(sec_market)) = context.input(slot_idx + 1)
-                    {
-                        let req_ctx = StudyRequestContext {
-                            confirmation: req.confirmation,
-                            gaps: req.gaps,
-                        };
-                        secondaries.push(align_secondary_market_to_primary(
-                            &columnar.timestamps_unix_nanos,
-                            sec_market,
-                            req_ctx,
-                        ));
-                        raw_secondaries.push(build_raw_secondary_series(
-                            &columnar.timestamps_unix_nanos,
-                            sec_market,
-                            req_ctx,
-                            limits.max_output_points,
-                        ));
-                    } else {
-                        secondaries.push(WasmAlignedSecondary {
-                            open: vec![f64::NAN; slice_len],
-                            high: vec![f64::NAN; slice_len],
-                            low: vec![f64::NAN; slice_len],
-                            close: vec![f64::NAN; slice_len],
-                            volume: vec![f64::NAN; slice_len],
-                        });
-                        raw_secondaries.push(WasmRawSecondarySeries {
-                            primary_to_secondary: vec![-1; slice_len],
-                            ..WasmRawSecondarySeries::default()
-                        });
-                    }
-                }
-
-                let ltf_base = 1 + spec.secondary_specs.len().min(MAX_WASM_SECONDARY_SERIES);
-                let mut intrabar_series =
-                    Vec::with_capacity(spec.ltf_count.min(MAX_WASM_LTF_SERIES));
-                for ltf_idx in 0..spec.ltf_count.min(MAX_WASM_LTF_SERIES) {
-                    if let Some(StudyInputSeries::Market(ltf_market)) =
-                        context.input(ltf_base + ltf_idx)
-                    {
-                        intrabar_series.push(build_intrabar_series(
-                            &columnar.timestamps_unix_nanos,
-                            ltf_market,
-                            limits.max_output_points,
-                        ));
-                    } else {
-                        intrabar_series.push(WasmIntrabarSeries {
-                            spans: vec![(0, 0); slice_len],
-                            ..WasmIntrabarSeries::default()
-                        });
-                    }
-                }
-
-                let mut source_series = Vec::with_capacity(spec.source_dep_indices.len());
-                for &(param_idx, dep_input_idx) in &spec.source_dep_indices {
-                    if let Some(StudyInputSeries::Output(upstream)) = context.input(dep_input_idx) {
-                        let mut vals = vec![f64::NAN; slice_len];
-                        let up_ts = upstream.timestamps();
-                        let up_vals = upstream.values();
-                        for (local_i, &ts) in columnar.timestamps_unix_nanos.iter().enumerate() {
-                            if let Ok(pos) = up_ts.binary_search(&ts) {
-                                vals[local_i] =
-                                    up_vals.get(pos).copied().flatten().unwrap_or(f64::NAN);
-                            }
-                        }
-                        source_series.push((param_idx, vals));
-                    }
-                }
-
-                let live_primary = context.live_market(0);
-                let syminfo_ext = build_extended_syminfo(
-                    live_primary.and_then(
-                        aeris_market_runtime::study::StudyLiveMarketData::instrument_meta,
-                    ),
-                    series_key,
-                    columnar.price_scale,
-                    spec.timezone_override.as_deref(),
-                );
-                let live_trades =
-                    live_primary.and_then(aeris_market_runtime::study::StudyLiveMarketData::trades);
-                let order_flow = spec
-                    .include_order_flow
-                    .then(|| aggregate_order_flow_columns(&columnar, live_trades));
-                let recent_trades = spec
-                    .include_order_flow
-                    .then(|| build_recent_trades_snapshot(live_trades));
-                let tape_profile = spec
-                    .include_order_flow
-                    .then(|| build_tape_profile_snapshot(live_trades));
-                let book_snapshot = spec
-                    .include_quotes_depth
-                    .then(|| build_book_snapshot(live_primary.as_ref()));
-                let mut oi_bucket_total = 0usize;
-                let open_interest = spec.include_open_interest.then(|| {
-                    let samples = live_primary.map_or(
-                        &[][..],
-                        aeris_market_runtime::study::StudyLiveMarketData::open_interest,
-                    );
-                    oi_bucket_total = samples.len();
-                    align_open_interest_to_primary(&columnar.timestamps_unix_nanos, samples)
-                });
-                tx_state.last_oi_bucket_total = oi_bucket_total;
-                let mut liq_bucket_total = 0usize;
-                let liquidations: Vec<WasmVenueLiquidationColumns> = if spec.include_liquidations {
-                    let raw_venues = live_primary.map_or(
-                        &[][..],
-                        aeris_market_runtime::study::StudyLiveMarketData::liquidations,
-                    );
-                    liq_bucket_total = raw_venues.iter().map(|v| v.samples.len()).sum();
-                    align_venue_liquidations_to_primary(&columnar.timestamps_unix_nanos, raw_venues)
-                } else {
-                    Vec::new()
-                };
-                tx_state.last_liq_bucket_total = liq_bucket_total;
-
-                let is_full_reset = exec_meta.update_reason
-                    == aeris_market_runtime::study::StudyUpdateReason::Full
-                    || tx_run.generation == 0
-                    || tx_run.series_key.as_ref() != Some(series_key);
-                if is_full_reset {
-                    if tx_run.series_key.as_ref() != Some(series_key)
-                        || exec_meta.update_reason
-                            == aeris_market_runtime::study::StudyUpdateReason::Full
-                    {
-                        tx_run.footprint_cache.clear();
-                    }
-                    tx_run.series_key = Some(series_key.clone());
-                }
-                let footprint = spec.include_footprint.then(|| {
-                    aggregate_footprint_soa(
-                        &columnar,
-                        live_trades,
-                        &mut tx_run.footprint_cache,
-                        syminfo_ext.mintick,
-                        limits.max_output_points,
-                    )
-                });
-                let chart_ctx = context.chart_context();
-
-                let extras = WasmExecutionExtras {
-                    param_names: spec.param_identifiers.clone(),
-                    raw_secondaries,
-                    intrabar_series,
-                    source_series,
-                    syminfo_ext: Some(syminfo_ext),
-                    sessions: spec.sessions.clone(),
-                    book_snapshot,
-                    recent_trades,
-                    tape_profile,
-                    open_interest,
-                    strategy_config: Some(spec.strategy_config),
-                    theme: chart_ctx.theme,
-                    viewport_geometry: chart_ctx.viewport,
-                    footprint,
-                };
-                let exec_started = Instant::now();
-                let mut run_guard = persistent_run_instance
-                    .lock()
-                    .map_err(|_| "wasm study run store lock poisoned".to_string())?;
-                if is_full_reset {
-                    *run_guard = Some(
-                        compiled
-                            .instantiate_run(limits)
-                            .map_err(|e| e.to_string())?,
-                    );
-                } else if run_guard
-                    .as_ref()
-                    .is_none_or(|inst| inst.transaction_generation != tx_run.generation)
-                {
-                    let mut restored = compiled
-                        .instantiate_run(limits)
-                        .map_err(|e| e.to_string())?;
-                    if tx_run.memory_total_bytes > 0 {
-                        restore_memory_trimmed(
-                            restored.memory,
-                            &mut restored.store,
-                            tx_run.memory_total_bytes,
-                            &tx_run.memory_prefix,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    }
-                    restored.transaction_generation = tx_run.generation;
-                    *run_guard = Some(restored);
-                }
-                let Some(run_inst) = run_guard.as_mut() else {
-                    return Err("wasm study run instance unavailable".to_string());
-                };
-                let result = match run_inst.execute_wave(
-                    &columnar,
-                    count,
-                    &params,
-                    &str_params,
-                    &secondaries,
-                    order_flow.as_ref(),
-                    &liquidations,
-                    viewport,
-                    &wasm_meta,
-                    Some(&extras),
-                ) {
-                    Ok(res) => {
-                        let (mem_total, mem_prefix) =
-                            snapshot_memory_trimmed(run_inst.memory, &run_inst.store);
-                        let next_gen = tx_run.generation.wrapping_add(1).max(1);
-                        run_inst.transaction_generation = next_gen;
-                        tx_run.generation = next_gen;
-                        tx_run.memory_total_bytes = mem_total;
-                        tx_run.memory_prefix = mem_prefix;
-                        drop(run_guard);
-                        res
-                    }
-                    Err(err) => {
-                        *run_guard = None;
-                        drop(run_guard);
-                        let detail = err.to_string();
-                        if let Some(sink) = &spec.telemetry_sink
-                            && let Ok(mut guard) = sink.lock()
-                        {
-                            let fuel_consumed = if matches!(err, WasmSandboxError::FuelExhausted) {
-                                limits.max_instruction_fuel
-                            } else {
-                                0
-                            };
-                            *guard = Some(WasmStudyTelemetry {
-                                fuel_consumed,
-                                fuel_limit: limits.max_instruction_fuel,
-                                elapsed_micros: u64::try_from(exec_started.elapsed().as_micros())
-                                    .unwrap_or(u64::MAX),
-                                bar_count: slice_len,
-                                scene_object_count: 0,
-                                alert_count: 0,
-                                logs: vec![WasmStudyLogEntry {
-                                    level: WasmStudyLogLevel::Error,
-                                    message: detail.clone(),
-                                }],
-                                strategy_report: None,
-                            });
-                        }
-                        return Err(detail);
-                    }
-                };
-
-                let write_from = if (spec.include_liquidations
-                    && liq_bucket_total != prev_liq_total)
-                    || (spec.include_open_interest && oi_bucket_total != prev_oi_total)
-                {
-                    start
-                } else {
-                    dirty_start.max(start)
-                };
-                let write_to = dirty_end.min(bar_count);
-                for (out_idx, series) in result.outputs.into_iter().enumerate() {
-                    let Some(output) = context.output(out_idx) else {
-                        break;
-                    };
-                    for row in write_from..write_to {
-                        if let Some(&value) = series.get(row - start) {
-                            output.set(row, value)?;
-                        }
-                    }
-                }
-                if !result.scene_bytes.is_empty() {
-                    let decoded = decode_wasm_scene_commands_with_config(
-                        &result.scene_bytes,
-                        &columnar,
-                        spec.strategy_config,
-                    );
-                    apply_decoded_wasm_scene(
-                        context,
-                        decoded,
-                        start,
-                        write_from,
-                        write_to,
-                        &mut tx_state.keyed_scene_ids,
-                    )?;
-                }
-                apply_static_spec_styles(context, dirty_start, dirty_end, bar_count, &spec)?;
-                if let Some(state_slot) = context.state_mut::<WasmHostTransactionState>() {
-                    *state_slot = tx_state;
-                }
-                if let Some(run_slot) = context.intrabar_state_mut::<WasmRunTransactionState>() {
-                    *run_slot = tx_run;
-                }
-                if let Some(sink) = &spec.telemetry_sink
-                    && let Ok(mut guard) = sink.lock()
-                {
-                    *guard = Some(WasmStudyTelemetry {
-                        fuel_consumed: result.fuel_consumed,
-                        fuel_limit: limits.max_instruction_fuel,
-                        elapsed_micros: result.elapsed_micros,
-                        bar_count: slice_len,
-                        scene_object_count: result.scene_object_count,
-                        alert_count: result.alerts.len(),
-                        logs: result.logs,
-                        strategy_report: result.strategy_report,
-                    });
-                }
-                Ok(())
+                runtime.execute(context).map_err(WaveError::into_message)
             },
         ))
-        .with_state(wasm_host_state_factory)
-        .with_intrabar_state(wasm_run_state_factory)
+        .with_state(|_| Ok(wasm_host_state()))
+        .with_intrabar_state(|_| Ok(wasm_run_state()))
         .with_update_cadence(update_cadence);
         if let Some(digest) = program_digest {
             program = program.with_program_digest(digest);
@@ -2370,6 +1645,875 @@ impl CompiledWasmStudy {
             program = program.with_chart_context();
         }
         program
+    }
+}
+
+struct NativeWasmProgram {
+    compiled: CompiledWasmStudy,
+    spec: WasmStudyRuntimeSpec,
+    incremental: Mutex<Option<WasmIncrementalInstance>>,
+    run: Mutex<Option<WasmRunInstance>>,
+}
+
+struct StudyWave<'a> {
+    program: &'a NativeWasmProgram,
+    meta: WasmStudyMeta,
+    params: Vec<f64>,
+    str_params: Vec<(usize, String)>,
+    start: usize,
+    bar_count: usize,
+    dirty_start: usize,
+    dirty_end: usize,
+}
+
+#[derive(Debug)]
+enum WaveError {
+    Host(String),
+    Sandbox(WasmSandboxError),
+    MissingPrimary,
+}
+impl WaveError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Host(detail) => detail,
+            Self::Sandbox(error) => error.to_string(),
+            Self::MissingPrimary => "sandboxed study requires primary market bar input".to_string(),
+        }
+    }
+}
+impl From<String> for WaveError {
+    fn from(detail: String) -> Self {
+        Self::Host(detail)
+    }
+}
+impl From<WasmSandboxError> for WaveError {
+    fn from(error: WasmSandboxError) -> Self {
+        Self::Sandbox(error)
+    }
+}
+
+impl NativeWasmProgram {
+    fn prepare(
+        &self,
+        context: &StudyExecutionContext<'_>,
+        market: &crate::StudyMarketSeries,
+    ) -> StudyWave<'_> {
+        let limits = self.spec.limits;
+        let bars = market.bars();
+        let bar_count = bars.len();
+        let exec_meta = context.meta();
+        let series_key = market.series();
+        let timeframe_seconds = bar_period_to_seconds(series_key.period);
+        let symbol = series_key.instrument_id.clone();
+        let dirty = context.dirty_range();
+        let dirty_start = dirty.start.min(bar_count);
+        let dirty_end = dirty.end_exclusive.unwrap_or(bar_count).min(bar_count);
+        let start = bar_count.saturating_sub(limits.max_output_points);
+        let inferred_timeframe_seconds = if timeframe_seconds > 0 {
+            timeframe_seconds
+        } else {
+            let mut sample_ts = [0_i64; 16];
+            let mut sample_len = 0usize;
+            for idx in start..bar_count.min(start.saturating_add(sample_ts.len())) {
+                if let Some(bar) = bars.get(idx) {
+                    sample_ts[sample_len] = bar.exchange_timestamp_unix_nanos;
+                    sample_len += 1;
+                }
+            }
+            u32::try_from(estimate_bar_step_ns(&sample_ts[..sample_len]) / 1_000_000_000)
+                .unwrap_or(60)
+        };
+        let wasm_meta = WasmStudyMeta {
+            timeframe_seconds: inferred_timeframe_seconds,
+            price_scale: bars.price_scale(),
+            quantity_scale: bars.quantity_scale(),
+            source: if exec_meta.is_realtime() {
+                WaveSource::Realtime
+            } else {
+                WaveSource::Historical
+            },
+            is_confirmed_bar: exec_meta.is_confirmed_bar,
+            is_new_bar: exec_meta.is_new_bar,
+            symbol,
+            update_reason: exec_meta.update_reason,
+            dirty_from: exec_meta.dirty_from.saturating_sub(start),
+        };
+        let (params, str_params) = self.parameters(context, timeframe_seconds);
+        StudyWave {
+            program: self,
+            meta: wasm_meta,
+            params,
+            str_params,
+            start,
+            bar_count,
+            dirty_start,
+            dirty_end,
+        }
+    }
+
+    fn parameters(
+        &self,
+        context: &StudyExecutionContext<'_>,
+        timeframe_seconds: u32,
+    ) -> (Vec<f64>, Vec<(usize, String)>) {
+        let spec = &self.spec;
+        let mut params = Vec::with_capacity(spec.param_identifiers.len());
+        let mut str_params = Vec::new();
+        for (idx, id) in spec.param_identifiers.iter().enumerate() {
+            match context.settings().get(id) {
+                Some(StudySettingValue::Integer(v)) => {
+                    params.push(fixed_point_to_f64(*v, 0).unwrap_or(f64::NAN));
+                }
+                Some(StudySettingValue::Decimal(d) | StudySettingValue::Price(d)) => {
+                    params.push(fixed_point_to_f64(d.mantissa, d.scale).unwrap_or(f64::NAN));
+                }
+                Some(StudySettingValue::Boolean(b)) => {
+                    params.push(if *b { 1.0 } else { 0.0 });
+                }
+                Some(StudySettingValue::Color(c)) => {
+                    params.push(f64::from(c.to_rgba_u32()));
+                }
+                Some(StudySettingValue::Source(src)) => {
+                    params.push(source_code(src));
+                }
+                Some(StudySettingValue::Text(text) | StudySettingValue::Choice(text)) => {
+                    params.push(f64::NAN);
+                    str_params.push((idx, text.clone()));
+                }
+                Some(StudySettingValue::Timeframe(tf)) => {
+                    let secs = match tf {
+                        crate::StudyTimeframe::CurrentChart => timeframe_seconds,
+                        crate::StudyTimeframe::Period(p) => bar_period_to_seconds(*p),
+                    };
+                    params.push(f64::from(secs));
+                    str_params.push((idx, tf.to_label()));
+                }
+                Some(StudySettingValue::Session(sess)) => {
+                    params.push(f64::from(sess.start_minute));
+                    str_params.push((idx, sess.to_label()));
+                }
+                Some(StudySettingValue::Symbol(sym)) => {
+                    params.push(f64::NAN);
+                    str_params.push((idx, sym.to_label()));
+                }
+                Some(StudySettingValue::Timestamp(ts)) => {
+                    params.push(fixed_point_to_f64(*ts, 0).unwrap_or(f64::NAN));
+                }
+                None => params.push(f64::NAN),
+            }
+        }
+        (params, str_params)
+    }
+
+    fn execute(&self, context: &mut StudyExecutionContext<'_>) -> Result<(), WaveError> {
+        let mut tx_state = context
+            .state_mut::<WasmHostTransactionState>()
+            .cloned()
+            .unwrap_or_default();
+        let market = StudyWave::primary(context)?;
+        if market.bars().is_empty() {
+            return Ok(());
+        }
+        let wave = self.prepare(context, market);
+        if wave.dirty_start == 0 {
+            tx_state.keyed_scene_ids.clear();
+        }
+        let spec = &self.spec;
+        if self.compiled.supports_incremental()
+            && spec.secondary_specs.is_empty()
+            && spec.ltf_count == 0
+            && spec.source_dep_indices.is_empty()
+            && !spec.capabilities.has(StudyCapabilities::ORDER_FLOW)
+            && !spec.capabilities.has(StudyCapabilities::QUOTES_DEPTH)
+            && !spec.capabilities.has(StudyCapabilities::OPEN_INTEREST)
+            && !spec.capabilities.has(StudyCapabilities::LIQUIDATIONS)
+        {
+            wave.incremental(context, tx_state)
+        } else {
+            wave.run(context, tx_state)
+        }
+    }
+}
+
+fn source_code(src: &StudySource) -> f64 {
+    match src {
+        StudySource::Open => 0.0,
+        StudySource::High => 1.0,
+        StudySource::Low => 2.0,
+        StudySource::Close => 3.0,
+        StudySource::Hl2 => 4.0,
+        StudySource::Hlc3 => 5.0,
+        StudySource::Ohlc4 => 6.0,
+        StudySource::Volume => 7.0,
+        StudySource::StudyOutput { .. } => 8.0,
+    }
+}
+
+fn build_columnar(
+    market: &crate::StudyMarketSeries,
+    start: usize,
+    end: usize,
+) -> StudySandboxColumnarBars {
+    let len = end - start;
+    let bars = market.bars();
+    let mut columnar = StudySandboxColumnarBars {
+        price_scale: bars.price_scale(),
+        quantity_scale: bars.quantity_scale(),
+        timestamps_unix_nanos: Vec::with_capacity(len),
+        open: Vec::with_capacity(len),
+        high: Vec::with_capacity(len),
+        low: Vec::with_capacity(len),
+        close: Vec::with_capacity(len),
+        volume: Vec::with_capacity(len),
+    };
+    for idx in start..end {
+        if let Some(bar) = bars.get(idx) {
+            columnar
+                .timestamps_unix_nanos
+                .push(bar.exchange_timestamp_unix_nanos);
+            columnar.open.push(bar.open);
+            columnar.high.push(bar.high);
+            columnar.low.push(bar.low);
+            columnar.close.push(bar.close);
+            columnar.volume.push(bar.volume);
+        }
+    }
+    columnar
+}
+
+struct StepResults {
+    rows: Vec<(usize, Vec<Option<f64>>)>,
+    fuel: u64,
+    scene: Vec<u8>,
+}
+
+impl StudyWave<'_> {
+    fn primary<'a>(
+        context: &'a StudyExecutionContext<'_>,
+    ) -> Result<&'a crate::StudyMarketSeries, WaveError> {
+        match context.input(0) {
+            Some(StudyInputSeries::Market(market)) => Ok(market),
+            _ => Err(WaveError::MissingPrimary),
+        }
+    }
+
+    fn report_failure(&self, started_at: Instant, total_fuel: u64, detail: &str) {
+        let spec = &self.program.spec;
+        let limits = spec.limits;
+        let slice_len = self.bar_count - self.start;
+        if let Some(sink) = &spec.telemetry_sink
+            && let Ok(mut t) = sink.lock()
+        {
+            *t = Some(WasmStudyTelemetry {
+                fuel_consumed: total_fuel,
+                fuel_limit: limits.max_instruction_fuel,
+                elapsed_micros: u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                bar_count: slice_len,
+                scene_object_count: 0,
+                alert_count: 0,
+                logs: vec![WasmStudyLogEntry {
+                    level: WasmStudyLogLevel::Error,
+                    message: detail.to_owned(),
+                }],
+                strategy_report: None,
+            });
+        }
+    }
+
+    fn restore_incremental(
+        &self,
+        slot: &mut Option<WasmIncrementalInstance>,
+        tx_state: &mut WasmHostTransactionState,
+    ) -> Result<bool, WaveError> {
+        let compiled = &self.program.compiled;
+        let limits = self.program.spec.limits;
+        let dirty_start = self.dirty_start;
+        let bar_count = self.bar_count;
+        let is_fresh_tx = dirty_start == 0 || tx_state.generation == 0;
+        let needs_restore = !is_fresh_tx
+            && slot.as_ref().is_none_or(|inst| {
+                inst.transaction_generation != tx_state.generation
+                    || bar_count < inst.last_bar_count
+            });
+        if is_fresh_tx {
+            *slot = Some(compiled.instantiate_incremental(
+                &self.params,
+                &self.str_params,
+                &self.meta,
+                limits,
+            )?);
+            tx_state.last_bar_count = 0;
+        } else if needs_restore {
+            let mut restored = compiled.instantiate_incremental(
+                &self.params,
+                &self.str_params,
+                &self.meta,
+                limits,
+            )?;
+            if tx_state.memory_total_bytes > 0 {
+                restored
+                    .restore_memory_trimmed(tx_state.memory_total_bytes, &tx_state.memory_prefix)?;
+            }
+            restored.last_bar_count = tx_state.last_bar_count;
+            restored.transaction_generation = tx_state.generation;
+            *slot = Some(restored);
+        }
+        Ok(is_fresh_tx)
+    }
+
+    fn step_rows(
+        &self,
+        market: &crate::StudyMarketSeries,
+        inst: &mut WasmIncrementalInstance,
+        write_from: usize,
+        results: &mut StepResults,
+    ) -> Result<(), WasmSandboxError> {
+        let bars = market.bars();
+        let start = self.start;
+        let bar_count = self.bar_count;
+        let count = self.program.spec.output_count.clamp(1, 32);
+        let price_scale = bars.price_scale();
+        let quantity_scale = bars.quantity_scale();
+        for row in write_from..self.dirty_end {
+            let Some(bar) = bars.get(row) else {
+                continue;
+            };
+            let local = row - start;
+            let open = fixed_point_to_f64(bar.open, price_scale).unwrap_or(f64::NAN);
+            let high = fixed_point_to_f64(bar.high, price_scale).unwrap_or(f64::NAN);
+            let low = fixed_point_to_f64(bar.low, price_scale).unwrap_or(f64::NAN);
+            let close = fixed_point_to_f64(bar.close, price_scale).unwrap_or(f64::NAN);
+            let volume = fixed_point_to_f64(bar.volume, quantity_scale).unwrap_or(f64::NAN);
+            let ts = bar.exchange_timestamp_unix_nanos;
+            let is_last = row + 1 == bar_count;
+            let is_new = row >= inst.last_bar_count;
+            let is_conf = !is_last || self.meta.is_confirmed_bar;
+            let (vals, fuel) = inst.step_bar(
+                WasmBarStep {
+                    bar_index: local,
+                    is_new_bar: is_new,
+                    is_confirmed: is_conf,
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume,
+                    timestamp_ns: ts,
+                },
+                count,
+            )?;
+            results.fuel = results.fuel.saturating_add(fuel);
+            results.rows.push((row, vals));
+        }
+        Ok(())
+    }
+
+    fn incremental(
+        &self,
+        context: &mut StudyExecutionContext<'_>,
+        mut tx_state: WasmHostTransactionState,
+    ) -> Result<(), WaveError> {
+        let persistent_instance = &self.program.incremental;
+        let started_at = Instant::now();
+        let mut guard = persistent_instance
+            .lock()
+            .map_err(|_| "incremental wasm store lock poisoned".to_string())?;
+        let is_fresh_tx = self.restore_incremental(&mut guard, &mut tx_state)?;
+        let Some(inst) = guard.as_mut() else {
+            return Err("incremental wasm instance unavailable".to_string().into());
+        };
+        let write_from = if is_fresh_tx {
+            self.start
+        } else {
+            self.dirty_start.max(self.start)
+        };
+        let mut results = StepResults {
+            rows: Vec::with_capacity(self.dirty_end.saturating_sub(write_from)),
+            fuel: 0,
+            scene: Vec::new(),
+        };
+        if let Err(error) = self.step_rows(Self::primary(context)?, inst, write_from, &mut results)
+        {
+            self.report_failure(started_at, results.fuel, &error.to_string());
+            *guard = None;
+            return Err(error.into());
+        }
+        inst.last_bar_count = self.bar_count;
+        results.scene = inst.read_scene_bytes().unwrap_or_default();
+        (tx_state.memory_total_bytes, tx_state.memory_prefix) = inst.snapshot_memory_trimmed();
+        tx_state.generation = tx_state.generation.wrapping_add(1).max(1);
+        tx_state.last_bar_count = self.bar_count;
+        inst.transaction_generation = tx_state.generation;
+        drop(guard);
+        let result = self.publish_steps(context, tx_state, results, write_from, started_at);
+        if result.is_err()
+            && let Ok(mut slot) = persistent_instance.lock()
+        {
+            *slot = None;
+        }
+        result
+    }
+
+    fn publish_steps(
+        &self,
+        context: &mut StudyExecutionContext<'_>,
+        mut tx_state: WasmHostTransactionState,
+        results: StepResults,
+        write_from: usize,
+        started_at: Instant,
+    ) -> Result<(), WaveError> {
+        let spec = &self.program.spec;
+        let StepResults {
+            rows: step_outputs,
+            fuel: total_fuel,
+            scene: scene_bytes,
+        } = results;
+        let start = self.start;
+        let write_to = self.dirty_end;
+        for (row, vals) in step_outputs {
+            for (out_idx, val) in vals.into_iter().enumerate() {
+                if let Some(output) = context.output(out_idx) {
+                    output.set(row, val)?;
+                }
+            }
+        }
+        let mut scene_objs = 0usize;
+        let mut alert_count = 0usize;
+        let mut logs = Vec::new();
+        let mut strategy_report = None;
+        if !scene_bytes.is_empty() {
+            let columnar = build_columnar(Self::primary(context)?, start, self.bar_count);
+            let mut decoded = decode_wasm_scene_commands_with_config(
+                &scene_bytes,
+                &columnar,
+                spec.strategy_config,
+            );
+            scene_objs = decoded.objects.len();
+            alert_count = decoded.alerts.len();
+            logs = std::mem::take(&mut decoded.logs);
+            strategy_report = decoded.strategy_report.take();
+            apply_decoded_wasm_scene(
+                context,
+                decoded,
+                start,
+                write_from,
+                write_to,
+                &mut tx_state.keyed_scene_ids,
+            )?;
+        }
+        apply_static_spec_styles(
+            context,
+            self.dirty_start,
+            self.dirty_end,
+            self.bar_count,
+            spec,
+        )?;
+        if let Some(state_slot) = context.state_mut::<WasmHostTransactionState>() {
+            *state_slot = tx_state;
+        }
+        if let Some(sink) = &spec.telemetry_sink
+            && let Ok(mut t) = sink.lock()
+        {
+            *t = Some(WasmStudyTelemetry {
+                fuel_consumed: total_fuel,
+                fuel_limit: spec.limits.max_instruction_fuel,
+                elapsed_micros: u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX),
+                bar_count: write_to.saturating_sub(write_from),
+                scene_object_count: scene_objs,
+                alert_count,
+                logs,
+                strategy_report,
+            });
+        }
+        Ok(())
+    }
+
+    fn secondaries(
+        &self,
+        context: &StudyExecutionContext<'_>,
+        columnar: &StudySandboxColumnarBars,
+        extras: &mut WasmExecutionExtras,
+    ) -> Vec<WasmAlignedSecondary> {
+        let spec = &self.program.spec;
+        let limits = spec.limits;
+        let slice_len = columnar.len();
+        let mut secondaries =
+            Vec::with_capacity(spec.secondary_specs.len().min(MAX_WASM_SECONDARY_SERIES));
+        let mut raw_secondaries =
+            Vec::with_capacity(spec.secondary_specs.len().min(MAX_WASM_SECONDARY_SERIES));
+        for (slot_idx, req) in spec
+            .secondary_specs
+            .iter()
+            .take(MAX_WASM_SECONDARY_SERIES)
+            .enumerate()
+        {
+            if let Some(StudyInputSeries::Market(sec_market)) = context.input(slot_idx + 1) {
+                let req_ctx = StudyRequestContext {
+                    confirmation: req.confirmation,
+                    gaps: req.gaps,
+                };
+                secondaries.push(align_secondary_market_to_primary(
+                    &columnar.timestamps_unix_nanos,
+                    sec_market,
+                    req_ctx,
+                ));
+                raw_secondaries.push(build_raw_secondary_series(
+                    &columnar.timestamps_unix_nanos,
+                    sec_market,
+                    req_ctx,
+                    limits.max_output_points,
+                ));
+            } else {
+                secondaries.push(WasmAlignedSecondary {
+                    open: vec![f64::NAN; slice_len],
+                    high: vec![f64::NAN; slice_len],
+                    low: vec![f64::NAN; slice_len],
+                    close: vec![f64::NAN; slice_len],
+                    volume: vec![f64::NAN; slice_len],
+                });
+                raw_secondaries.push(WasmRawSecondarySeries {
+                    primary_to_secondary: vec![-1; slice_len],
+                    ..WasmRawSecondarySeries::default()
+                });
+            }
+        }
+        extras.raw_secondaries = raw_secondaries;
+        secondaries
+    }
+
+    fn dependencies(
+        &self,
+        context: &StudyExecutionContext<'_>,
+        columnar: &StudySandboxColumnarBars,
+        extras: &mut WasmExecutionExtras,
+    ) {
+        let spec = &self.program.spec;
+        let limits = spec.limits;
+        let slice_len = columnar.len();
+        let ltf_base = 1 + spec.secondary_specs.len().min(MAX_WASM_SECONDARY_SERIES);
+        let mut intrabar_series = Vec::with_capacity(spec.ltf_count.min(MAX_WASM_LTF_SERIES));
+        for ltf_idx in 0..spec.ltf_count.min(MAX_WASM_LTF_SERIES) {
+            if let Some(StudyInputSeries::Market(ltf_market)) = context.input(ltf_base + ltf_idx) {
+                intrabar_series.push(build_intrabar_series(
+                    &columnar.timestamps_unix_nanos,
+                    ltf_market,
+                    limits.max_output_points,
+                ));
+            } else {
+                intrabar_series.push(WasmIntrabarSeries {
+                    spans: vec![(0, 0); slice_len],
+                    ..WasmIntrabarSeries::default()
+                });
+            }
+        }
+
+        let mut source_series = Vec::with_capacity(spec.source_dep_indices.len());
+        for &(param_idx, dep_input_idx) in &spec.source_dep_indices {
+            if let Some(StudyInputSeries::Output(upstream)) = context.input(dep_input_idx) {
+                let mut vals = vec![f64::NAN; slice_len];
+                let up_ts = upstream.timestamps();
+                let up_vals = upstream.values();
+                for (local_i, &ts) in columnar.timestamps_unix_nanos.iter().enumerate() {
+                    if let Ok(pos) = up_ts.binary_search(&ts) {
+                        vals[local_i] = up_vals.get(pos).copied().flatten().unwrap_or(f64::NAN);
+                    }
+                }
+                source_series.push((param_idx, vals));
+            }
+        }
+        extras.intrabar_series = intrabar_series;
+        extras.source_series = source_series;
+    }
+
+    fn derivatives(
+        &self,
+        context: &StudyExecutionContext<'_>,
+        columnar: &StudySandboxColumnarBars,
+        extras: &mut WasmExecutionExtras,
+        tx_state: &mut WasmHostTransactionState,
+    ) -> Vec<WasmVenueLiquidationColumns> {
+        let spec = &self.program.spec;
+        let live_primary = context.live_market(0);
+        let mut oi_bucket_total = 0usize;
+        let open_interest = spec
+            .capabilities
+            .has(StudyCapabilities::OPEN_INTEREST)
+            .then(|| {
+                let samples = live_primary.map_or(
+                    &[][..],
+                    aeris_market_runtime::study::StudyLiveMarketData::open_interest,
+                );
+                oi_bucket_total = samples.len();
+                align_open_interest_to_primary(&columnar.timestamps_unix_nanos, samples)
+            });
+        tx_state.last_oi_bucket_total = oi_bucket_total;
+        let mut liq_bucket_total = 0usize;
+        let liquidations: Vec<WasmVenueLiquidationColumns> =
+            if spec.capabilities.has(StudyCapabilities::LIQUIDATIONS) {
+                let raw_venues = live_primary.map_or(
+                    &[][..],
+                    aeris_market_runtime::study::StudyLiveMarketData::liquidations,
+                );
+                liq_bucket_total = raw_venues.iter().map(|v| v.samples.len()).sum();
+                align_venue_liquidations_to_primary(&columnar.timestamps_unix_nanos, raw_venues)
+            } else {
+                Vec::new()
+            };
+        tx_state.last_liq_bucket_total = liq_bucket_total;
+        extras.open_interest = open_interest;
+        liquidations
+    }
+
+    fn live_inputs(
+        &self,
+        context: &StudyExecutionContext<'_>,
+        columnar: &StudySandboxColumnarBars,
+        series_key: &BarSeriesKey,
+        tx_run: &mut WasmRunTransactionState,
+        extras: &mut WasmExecutionExtras,
+    ) -> Option<WasmOrderFlowColumns> {
+        let spec = &self.program.spec;
+        let limits = spec.limits;
+        let live_primary = context.live_market(0);
+        let syminfo_ext = build_extended_syminfo(
+            live_primary
+                .and_then(aeris_market_runtime::study::StudyLiveMarketData::instrument_meta),
+            series_key,
+            columnar.price_scale,
+            spec.timezone_override.as_deref(),
+        );
+        let live_trades =
+            live_primary.and_then(aeris_market_runtime::study::StudyLiveMarketData::trades);
+        let order_flow = spec
+            .capabilities
+            .has(StudyCapabilities::ORDER_FLOW)
+            .then(|| aggregate_order_flow_columns(columnar, live_trades));
+        let recent_trades = spec
+            .capabilities
+            .has(StudyCapabilities::ORDER_FLOW)
+            .then(|| build_recent_trades_snapshot(live_trades));
+        let tape_profile = spec
+            .capabilities
+            .has(StudyCapabilities::ORDER_FLOW)
+            .then(|| build_tape_profile_snapshot(live_trades));
+        let book_snapshot = spec
+            .capabilities
+            .has(StudyCapabilities::QUOTES_DEPTH)
+            .then(|| build_book_snapshot(live_primary.as_ref()));
+        let footprint = spec
+            .capabilities
+            .has(StudyCapabilities::FOOTPRINT)
+            .then(|| {
+                aggregate_footprint_soa(
+                    columnar,
+                    live_trades,
+                    &mut tx_run.footprint_cache,
+                    syminfo_ext.mintick,
+                    limits.max_output_points,
+                )
+            });
+        extras.syminfo_ext = Some(syminfo_ext);
+        extras.footprint = footprint;
+        extras.recent_trades = recent_trades;
+        extras.tape_profile = tape_profile;
+        extras.book_snapshot = book_snapshot;
+        order_flow
+    }
+
+    fn run(
+        &self,
+        context: &mut StudyExecutionContext<'_>,
+        mut tx_state: WasmHostTransactionState,
+    ) -> Result<(), WaveError> {
+        let spec = &self.program.spec;
+        let mut tx_run = context
+            .intrabar_state_mut::<WasmRunTransactionState>()
+            .cloned()
+            .unwrap_or_default();
+        let market = Self::primary(context)?;
+        let series_key = market.series();
+        let columnar = build_columnar(market, self.start, self.bar_count);
+        let viewport = resolve_visible_bar_range(
+            &columnar.timestamps_unix_nanos,
+            context.chart_context().visible_start_unix_nanos,
+            context.chart_context().visible_end_unix_nanos,
+        );
+        let reset = self.meta.update_reason == StudyUpdateReason::Full
+            || tx_run.series_key.as_ref() != Some(series_key);
+        if reset {
+            tx_run.footprint_cache.clear();
+        }
+        let is_full_reset = reset || tx_run.generation == 0;
+        if is_full_reset {
+            tx_run.series_key = Some(series_key.clone());
+        }
+        let chart_ctx = context.chart_context();
+        let mut extras = WasmExecutionExtras {
+            param_names: spec.param_identifiers.clone(),
+            sessions: spec.sessions.clone(),
+            strategy_config: Some(spec.strategy_config),
+            theme: chart_ctx.theme,
+            viewport_geometry: chart_ctx.viewport,
+            ..WasmExecutionExtras::default()
+        };
+        let secondaries = self.secondaries(context, &columnar, &mut extras);
+        self.dependencies(context, &columnar, &mut extras);
+        let order_flow = self.live_inputs(context, &columnar, series_key, &mut tx_run, &mut extras);
+        let prev_oi_total = tx_state.last_oi_bucket_total;
+        let prev_liq_total = tx_state.last_liq_bucket_total;
+        let liquidations = self.derivatives(context, &columnar, &mut extras, &mut tx_state);
+        let wave = WasmWave {
+            bars: &columnar,
+            output_count: spec.output_count.clamp(1, 32),
+            params: WasmParameters {
+                numeric: &self.params,
+                strings: &self.str_params,
+            },
+            secondaries: &secondaries,
+            order_flow: order_flow.as_ref(),
+            liquidations: &liquidations,
+            viewport,
+            meta: &self.meta,
+            extras: Some(&extras),
+        };
+        let result = self.execute_run(wave, is_full_reset, &mut tx_run)?;
+        let write_from = if (spec.capabilities.has(StudyCapabilities::LIQUIDATIONS)
+            && tx_state.last_liq_bucket_total != prev_liq_total)
+            || (spec.capabilities.has(StudyCapabilities::OPEN_INTEREST)
+                && tx_state.last_oi_bucket_total != prev_oi_total)
+        {
+            self.start
+        } else {
+            self.dirty_start.max(self.start)
+        };
+        self.publish_run(context, tx_state, tx_run, result, (&columnar, write_from))
+    }
+
+    fn execute_run(
+        &self,
+        wave: WasmWave<'_>,
+        is_full_reset: bool,
+        tx_run: &mut WasmRunTransactionState,
+    ) -> Result<WasmMultiExecutionResult, WaveError> {
+        let compiled = &self.program.compiled;
+        let limits = self.program.spec.limits;
+        let persistent_run_instance = &self.program.run;
+        let exec_started = Instant::now();
+        let mut run_guard = persistent_run_instance
+            .lock()
+            .map_err(|_| "wasm study run store lock poisoned".to_string())?;
+        if is_full_reset {
+            *run_guard = Some(compiled.instantiate_run(limits)?);
+        } else if run_guard
+            .as_ref()
+            .is_none_or(|inst| inst.transaction_generation != tx_run.generation)
+        {
+            let mut restored = compiled.instantiate_run(limits)?;
+            if tx_run.memory_total_bytes > 0 {
+                restore_memory_trimmed(
+                    restored.memory,
+                    &mut restored.store,
+                    tx_run.memory_total_bytes,
+                    &tx_run.memory_prefix,
+                )?;
+            }
+            restored.transaction_generation = tx_run.generation;
+            *run_guard = Some(restored);
+        }
+        let Some(run_inst) = run_guard.as_mut() else {
+            return Err("wasm study run instance unavailable".to_string().into());
+        };
+        match run_inst.execute_wave(wave) {
+            Ok(res) => {
+                let (mem_total, mem_prefix) =
+                    snapshot_memory_trimmed(run_inst.memory, &run_inst.store);
+                let next_gen = tx_run.generation.wrapping_add(1).max(1);
+                run_inst.transaction_generation = next_gen;
+                tx_run.generation = next_gen;
+                tx_run.memory_total_bytes = mem_total;
+                tx_run.memory_prefix = mem_prefix;
+                drop(run_guard);
+                Ok(res)
+            }
+            Err(err) => {
+                *run_guard = None;
+                drop(run_guard);
+                let fuel_consumed = if matches!(err, WasmSandboxError::FuelExhausted) {
+                    limits.max_instruction_fuel
+                } else {
+                    0
+                };
+                self.report_failure(exec_started, fuel_consumed, &err.to_string());
+                Err(err.into())
+            }
+        }
+    }
+
+    fn publish_run(
+        &self,
+        context: &mut StudyExecutionContext<'_>,
+        mut tx_state: WasmHostTransactionState,
+        tx_run: WasmRunTransactionState,
+        result: WasmMultiExecutionResult,
+        window: (&StudySandboxColumnarBars, usize),
+    ) -> Result<(), WaveError> {
+        let (columnar, write_from) = window;
+        let spec = &self.program.spec;
+        let start = self.start;
+        let write_to = self.dirty_end;
+        for (out_idx, series) in result.outputs.into_iter().enumerate() {
+            let Some(output) = context.output(out_idx) else {
+                break;
+            };
+            for row in write_from..write_to {
+                if let Some(&value) = series.get(row - start) {
+                    output.set(row, value)?;
+                }
+            }
+        }
+        if !result.scene_bytes.is_empty() {
+            let decoded = decode_wasm_scene_commands_with_config(
+                &result.scene_bytes,
+                columnar,
+                spec.strategy_config,
+            );
+            apply_decoded_wasm_scene(
+                context,
+                decoded,
+                start,
+                write_from,
+                write_to,
+                &mut tx_state.keyed_scene_ids,
+            )?;
+        }
+        apply_static_spec_styles(
+            context,
+            self.dirty_start,
+            self.dirty_end,
+            self.bar_count,
+            spec,
+        )?;
+        if let Some(state_slot) = context.state_mut::<WasmHostTransactionState>() {
+            *state_slot = tx_state;
+        }
+        if let Some(run_slot) = context.intrabar_state_mut::<WasmRunTransactionState>() {
+            *run_slot = tx_run;
+        }
+        if let Some(sink) = &spec.telemetry_sink
+            && let Ok(mut guard) = sink.lock()
+        {
+            *guard = Some(WasmStudyTelemetry {
+                fuel_consumed: result.fuel_consumed,
+                fuel_limit: spec.limits.max_instruction_fuel,
+                elapsed_micros: result.elapsed_micros,
+                bar_count: columnar.len(),
+                scene_object_count: result.scene_object_count,
+                alert_count: result.alerts.len(),
+                logs: result.logs,
+                strategy_report: result.strategy_report,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -2520,7 +2664,7 @@ fn apply_wasm_meta(
         return Ok(());
     };
     let mut flags = 0_u32;
-    if meta.is_realtime {
+    if meta.source == WaveSource::Realtime {
         flags |= META_FLAG_REALTIME;
     }
     if meta.is_confirmed_bar {
@@ -2565,6 +2709,16 @@ fn write_guest_slice(
     if bytes.is_empty() {
         return Ok(0);
     }
+    allocate_guest_slice(store, memory, alloc_fn, bytes)
+}
+
+// Some guest setters require a valid allocation even for an empty column.
+fn allocate_guest_slice(
+    store: &mut Store<SandboxStoreState>,
+    memory: wasmi::Memory,
+    alloc_fn: wasmi::TypedFunc<u32, u32>,
+    bytes: &[u8],
+) -> Result<u32, WasmSandboxError> {
     let len_u32 = u32::try_from(bytes.len()).map_err(|_| WasmSandboxError::AllocationFailed {
         requested_bytes: bytes.len(),
     })?;
@@ -2709,55 +2863,7 @@ fn aggregate_footprint_soa(
     };
 
     if let Some(window) = trades {
-        let mut live_bars: BTreeMap<usize, BTreeMap<i64, (i64, i64)>> = BTreeMap::new();
-        let first_ts = timestamps[0];
-        for sample in window.iter() {
-            let sample_ts = sample.exchange_timestamp_unix_nanos;
-            if sample_ts < first_ts {
-                continue;
-            }
-            let Some(bar_idx) = timestamps
-                .partition_point(|&t| t <= sample_ts)
-                .checked_sub(1)
-            else {
-                continue;
-            };
-            if bar_idx >= n {
-                continue;
-            }
-            let bins = live_bars.entry(bar_idx).or_default();
-            let entry =
-                if bins.len() < MAX_FOOTPRINT_LEVELS_PER_BAR || bins.contains_key(&sample.price) {
-                    Some(bins.entry(sample.price).or_insert((0, 0)))
-                } else {
-                    None
-                };
-            if let Some(e) = entry {
-                match sample.aggressor {
-                    AggressorSide::Buy => e.0 = e.0.saturating_add(sample.quantity.max(0)),
-                    AggressorSide::Sell => e.1 = e.1.saturating_add(sample.quantity.max(0)),
-                    AggressorSide::Unknown => {}
-                }
-            }
-        }
-        for (bar_idx, bins) in live_bars {
-            if bins.is_empty() {
-                continue;
-            }
-            let levels = bins
-                .into_iter()
-                .map(|(px, (b, s))| (px, b, s))
-                .collect::<Vec<_>>();
-            cache.insert(timestamps[bar_idx], (default_step, levels));
-        }
-        let max_cached = max_bars.max(1);
-        while cache.len() > max_cached {
-            if let Some(oldest_ts) = cache.keys().next().copied() {
-                cache.remove(&oldest_ts);
-            } else {
-                break;
-            }
-        }
+        update_footprint_cache(timestamps, window, cache, default_step, max_bars);
     }
 
     let mut bar_offsets = Vec::with_capacity(n + 1);
@@ -2792,6 +2898,65 @@ fn aggregate_footprint_soa(
         prices,
         buy_vols,
         sell_vols,
+    }
+}
+
+type PriceBins = BTreeMap<i64, (i64, i64)>;
+
+fn record_level(bins: &mut PriceBins, sample: &crate::StudyTradeSample, capacity: usize) {
+    if bins.len() >= capacity && !bins.contains_key(&sample.price) {
+        return;
+    }
+    let (buy, sell) = bins.entry(sample.price).or_default();
+    let quantity = sample.quantity.max(0);
+    match sample.aggressor {
+        AggressorSide::Buy => *buy = buy.saturating_add(quantity),
+        AggressorSide::Sell => *sell = sell.saturating_add(quantity),
+        AggressorSide::Unknown => {}
+    }
+}
+
+fn update_footprint_cache(
+    timestamps: &[i64],
+    window: crate::StudyTradeWindow<'_>,
+    cache: &mut FootprintCache,
+    default_step: f64,
+    max_bars: usize,
+) {
+    let mut live_bars: BTreeMap<usize, PriceBins> = BTreeMap::new();
+    let Some(&first_ts) = timestamps.first() else {
+        return;
+    };
+    for sample in window.iter() {
+        let sample_ts = sample.exchange_timestamp_unix_nanos;
+        if sample_ts < first_ts {
+            continue;
+        }
+        let Some(bar_idx) = timestamps
+            .partition_point(|&t| t <= sample_ts)
+            .checked_sub(1)
+        else {
+            continue;
+        };
+        record_level(
+            live_bars.entry(bar_idx).or_default(),
+            &sample,
+            MAX_FOOTPRINT_LEVELS_PER_BAR,
+        );
+    }
+    for (bar_idx, bins) in live_bars {
+        if bins.is_empty() {
+            continue;
+        }
+        let levels = bins
+            .into_iter()
+            .map(|(px, (b, s))| (px, b, s))
+            .collect::<Vec<_>>();
+        cache.insert(timestamps[bar_idx], (default_step, levels));
+    }
+    let max_cached = max_bars.max(1);
+    while cache.len() > max_cached {
+        cache.pop_first();
     }
 }
 
@@ -2913,32 +3078,38 @@ fn align_secondary_market_to_primary(
 /// window, and falls back to standard OHLCV intrabar close-location polarity for historical bars
 /// outside the live trade window so CVD and Bar Delta remain populated across full chart history.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn aggregate_order_flow_columns(
     bars: &StudySandboxColumnarBars,
     trades: Option<crate::StudyTradeWindow<'_>>,
 ) -> WasmOrderFlowColumns {
     let timestamps = &bars.timestamps_unix_nanos;
     let n = timestamps.len();
-    let mut buy_vol = vec![0.0; n];
-    let mut sell_vol = vec![0.0; n];
-    let mut delta = vec![0.0; n];
-    let mut trade_count = vec![0.0; n];
-    let mut poc = vec![f64::NAN; n];
-    let mut min_delta = vec![0.0; n];
-    let mut max_delta = vec![0.0; n];
-    let mut vah = vec![f64::NAN; n];
-    let mut val = vec![f64::NAN; n];
-    let mut buy_imbalances = vec![0.0; n];
-    let mut sell_imbalances = vec![0.0; n];
-
+    let mut columns = WasmOrderFlowColumns {
+        buy_vol: vec![0.0; n],
+        sell_vol: vec![0.0; n],
+        delta: vec![0.0; n],
+        trade_count: vec![0.0; n],
+        poc: vec![f64::NAN; n],
+        min_delta: vec![0.0; n],
+        max_delta: vec![0.0; n],
+        vah: vec![f64::NAN; n],
+        val: vec![f64::NAN; n],
+        buy_imbalances: vec![0.0; n],
+        sell_imbalances: vec![0.0; n],
+    };
     if let Some(window) = trades {
+        columns.aggregate_prints(timestamps, window);
+    }
+    columns.complete_history(bars);
+    columns
+}
+
+impl WasmOrderFlowColumns {
+    fn aggregate_prints(&mut self, timestamps: &[i64], window: crate::StudyTradeWindow<'_>) {
         let p_scale = window.price_scale();
         let q_scale = window.quantity_scale();
         // (buy_qty_raw, sell_qty_raw) per price level per bar
-        let mut per_bar_bins: BTreeMap<usize, BTreeMap<i64, (i64, i64)>> = BTreeMap::new();
-        let mut running_delta = vec![0.0; n];
-        let mut seen_bar = vec![false; n];
+        let mut per_bar_bins: BTreeMap<usize, PriceBins> = BTreeMap::new();
         for sample in window.iter() {
             let idx = timestamps
                 .partition_point(|&t| t <= sample.observed_unix_nanos)
@@ -2946,152 +3117,140 @@ pub fn aggregate_order_flow_columns(
             let Some(bar_idx) = idx else {
                 continue;
             };
-            if bar_idx >= n {
-                continue;
-            }
             let qty = fixed_point_to_f64(sample.quantity, q_scale).unwrap_or(0.0);
             let bins = per_bar_bins.entry(bar_idx).or_default();
-            let entry = if bins.len() < 256 || bins.contains_key(&sample.price) {
-                Some(bins.entry(sample.price).or_insert((0, 0)))
-            } else {
-                None
-            };
+            record_level(bins, &sample, 256);
+            // Track the running delta in the output buffer until its extrema are known.
             match sample.aggressor {
                 AggressorSide::Buy => {
-                    buy_vol[bar_idx] += qty;
-                    running_delta[bar_idx] += qty;
-                    if let Some(e) = entry {
-                        e.0 = e.0.saturating_add(sample.quantity.max(0));
-                    }
+                    self.buy_vol[bar_idx] += qty;
+                    self.delta[bar_idx] += qty;
                 }
                 AggressorSide::Sell => {
-                    sell_vol[bar_idx] += qty;
-                    running_delta[bar_idx] -= qty;
-                    if let Some(e) = entry {
-                        e.1 = e.1.saturating_add(sample.quantity.max(0));
-                    }
+                    self.sell_vol[bar_idx] += qty;
+                    self.delta[bar_idx] -= qty;
                 }
                 AggressorSide::Unknown => {}
             }
-            if seen_bar[bar_idx] {
-                min_delta[bar_idx] = f64::min(min_delta[bar_idx], running_delta[bar_idx]);
-                max_delta[bar_idx] = f64::max(max_delta[bar_idx], running_delta[bar_idx]);
+            if self.trade_count[bar_idx] == 0.0 {
+                self.min_delta[bar_idx] = self.delta[bar_idx];
+                self.max_delta[bar_idx] = self.delta[bar_idx];
             } else {
-                seen_bar[bar_idx] = true;
-                min_delta[bar_idx] = running_delta[bar_idx];
-                max_delta[bar_idx] = running_delta[bar_idx];
+                self.min_delta[bar_idx] = f64::min(self.min_delta[bar_idx], self.delta[bar_idx]);
+                self.max_delta[bar_idx] = f64::max(self.max_delta[bar_idx], self.delta[bar_idx]);
             }
-            trade_count[bar_idx] += 1.0;
+            self.trade_count[bar_idx] += 1.0;
         }
         for (bar_idx, bins) in per_bar_bins {
-            let levels: Vec<(i64, i64, i64)> =
-                bins.into_iter().map(|(px, (b, s))| (px, b, s)).collect();
-            if levels.is_empty() {
-                continue;
-            }
-            let mut best_pos = 0usize;
-            let mut best_tot = -1_i64;
-            let mut total_vol: i128 = 0;
-            for (pos, &(_, b, s)) in levels.iter().enumerate() {
-                let tot = b.saturating_add(s);
-                total_vol += i128::from(tot);
-                if tot > best_tot {
-                    best_tot = tot;
-                    best_pos = pos;
-                }
-            }
-            poc[bar_idx] = fixed_point_to_f64(levels[best_pos].0, p_scale).unwrap_or(f64::NAN);
+            self.apply_price_bins(bar_idx, bins, p_scale);
+        }
+    }
 
-            // 70% Value Area expansion around POC
-            let target = (total_vol * 70) / 100;
-            let mut va_vol = i128::from(best_tot.max(0));
-            let mut lo = best_pos;
-            let mut hi = best_pos;
-            while va_vol < target && (lo > 0 || hi + 1 < levels.len()) {
-                let down_vol = if lo > 0 {
-                    i128::from(levels[lo - 1].1.saturating_add(levels[lo - 1].2))
-                } else {
-                    -1
-                };
-                let up_vol = if hi + 1 < levels.len() {
-                    i128::from(levels[hi + 1].1.saturating_add(levels[hi + 1].2))
-                } else {
-                    -1
-                };
-                if up_vol >= down_vol && up_vol >= 0 {
-                    hi += 1;
-                    va_vol += up_vol;
-                } else if down_vol >= 0 {
-                    lo -= 1;
-                    va_vol += down_vol;
-                } else {
-                    break;
-                }
+    fn apply_price_bins(&mut self, bar_idx: usize, bins: PriceBins, p_scale: u8) {
+        let levels: Vec<(i64, i64, i64)> =
+            bins.into_iter().map(|(px, (b, s))| (px, b, s)).collect();
+        if levels.is_empty() {
+            return;
+        }
+        let mut best_pos = 0usize;
+        let mut best_tot = -1_i64;
+        let mut total_vol: i128 = 0;
+        for (pos, &(_, b, s)) in levels.iter().enumerate() {
+            let tot = b.saturating_add(s);
+            total_vol += i128::from(tot);
+            if tot > best_tot {
+                best_tot = tot;
+                best_pos = pos;
             }
-            val[bar_idx] = fixed_point_to_f64(levels[lo].0, p_scale).unwrap_or(f64::NAN);
-            vah[bar_idx] = fixed_point_to_f64(levels[hi].0, p_scale).unwrap_or(f64::NAN);
+        }
+        self.poc[bar_idx] = fixed_point_to_f64(levels[best_pos].0, p_scale).unwrap_or(f64::NAN);
+        let (lo, hi) = value_area(&levels, best_pos, best_tot, total_vol);
+        self.val[bar_idx] = fixed_point_to_f64(levels[lo].0, p_scale).unwrap_or(f64::NAN);
+        self.vah[bar_idx] = fixed_point_to_f64(levels[hi].0, p_scale).unwrap_or(f64::NAN);
 
-            // 300% diagonal buy/sell imbalance counts
-            for pair in levels.windows(2) {
-                let lower = pair[0];
-                let upper = pair[1];
-                if upper.1 > 0 && i128::from(upper.1) >= i128::from(lower.2).saturating_mul(3) {
-                    buy_imbalances[bar_idx] += 1.0;
-                }
-                if lower.2 > 0 && i128::from(lower.2) >= i128::from(upper.1).saturating_mul(3) {
-                    sell_imbalances[bar_idx] += 1.0;
-                }
+        // 300% diagonal buy/sell imbalance counts
+        for pair in levels.windows(2) {
+            let lower = pair[0];
+            let upper = pair[1];
+            if upper.1 > 0 && i128::from(upper.1) >= i128::from(lower.2).saturating_mul(3) {
+                self.buy_imbalances[bar_idx] += 1.0;
+            }
+            if lower.2 > 0 && i128::from(lower.2) >= i128::from(upper.1).saturating_mul(3) {
+                self.sell_imbalances[bar_idx] += 1.0;
             }
         }
     }
 
-    // For historical bars with no retained live trade prints, estimate buy/sell split from
-    // intrabar OHLCV close-location polarity so historical delta & CVD are never flat zero.
-    for i in 0..n {
-        if trade_count[i] == 0.0 {
-            let vol = fixed_point_to_f64(bars.volume[i], bars.quantity_scale).unwrap_or(0.0);
-            if vol > 0.0 {
-                let open = fixed_point_to_f64(bars.open[i], bars.price_scale).unwrap_or(0.0);
-                let high = fixed_point_to_f64(bars.high[i], bars.price_scale).unwrap_or(0.0);
-                let low = fixed_point_to_f64(bars.low[i], bars.price_scale).unwrap_or(0.0);
-                let close = fixed_point_to_f64(bars.close[i], bars.price_scale).unwrap_or(0.0);
-                let range = high - low;
-                let buy_ratio = if range > 0.0 {
-                    ((close - low) / range).clamp(0.0, 1.0)
-                } else if close > open {
-                    1.0
-                } else if close < open {
-                    0.0
-                } else {
-                    0.5
-                };
-                buy_vol[i] = vol * buy_ratio;
-                sell_vol[i] = vol - buy_vol[i];
-                let bar_d = buy_vol[i] - sell_vol[i];
-                min_delta[i] = bar_d.min(0.0);
-                max_delta[i] = bar_d.max(0.0);
-                let mid = (high + low + close) / 3.0;
-                poc[i] = mid;
-                vah[i] = mid + range * 0.35;
-                val[i] = mid - range * 0.35;
+    fn complete_history(&mut self, bars: &StudySandboxColumnarBars) {
+        // For historical bars with no retained live trade prints, estimate buy/sell split from
+        // intrabar OHLCV close-location polarity so historical delta & CVD are never flat zero.
+        for i in 0..bars.len() {
+            if self.trade_count[i] == 0.0 {
+                let vol = fixed_point_to_f64(bars.volume[i], bars.quantity_scale).unwrap_or(0.0);
+                if vol > 0.0 {
+                    let open = fixed_point_to_f64(bars.open[i], bars.price_scale).unwrap_or(0.0);
+                    let high = fixed_point_to_f64(bars.high[i], bars.price_scale).unwrap_or(0.0);
+                    let low = fixed_point_to_f64(bars.low[i], bars.price_scale).unwrap_or(0.0);
+                    let close = fixed_point_to_f64(bars.close[i], bars.price_scale).unwrap_or(0.0);
+                    let range = high - low;
+                    let buy_ratio = if range > 0.0 {
+                        ((close - low) / range).clamp(0.0, 1.0)
+                    } else if close > open {
+                        1.0
+                    } else if close < open {
+                        0.0
+                    } else {
+                        0.5
+                    };
+                    self.buy_vol[i] = vol * buy_ratio;
+                    self.sell_vol[i] = vol - self.buy_vol[i];
+                    let bar_d = self.buy_vol[i] - self.sell_vol[i];
+                    self.min_delta[i] = bar_d.min(0.0);
+                    self.max_delta[i] = bar_d.max(0.0);
+                    let mid = (high + low + close) / 3.0;
+                    self.poc[i] = mid;
+                    self.vah[i] = mid + range * 0.35;
+                    self.val[i] = mid - range * 0.35;
+                }
             }
+            self.delta[i] = self.buy_vol[i] - self.sell_vol[i];
         }
-        delta[i] = buy_vol[i] - sell_vol[i];
     }
+}
 
-    WasmOrderFlowColumns {
-        buy_vol,
-        sell_vol,
-        delta,
-        trade_count,
-        poc,
-        min_delta,
-        max_delta,
-        vah,
-        val,
-        buy_imbalances,
-        sell_imbalances,
+fn value_area(
+    levels: &[(i64, i64, i64)],
+    best_pos: usize,
+    best_tot: i64,
+    total_vol: i128,
+) -> (usize, usize) {
+    // 70% Value Area expansion around POC
+    let target = (total_vol * 70) / 100;
+    let mut va_vol = i128::from(best_tot.max(0));
+    let mut lo = best_pos;
+    let mut hi = best_pos;
+    while va_vol < target && (lo > 0 || hi + 1 < levels.len()) {
+        let down_vol = if lo > 0 {
+            i128::from(levels[lo - 1].1.saturating_add(levels[lo - 1].2))
+        } else {
+            -1
+        };
+        let up_vol = if hi + 1 < levels.len() {
+            i128::from(levels[hi + 1].1.saturating_add(levels[hi + 1].2))
+        } else {
+            -1
+        };
+        if up_vol >= down_vol && up_vol >= 0 {
+            hi += 1;
+            va_vol += up_vol;
+        } else if down_vol >= 0 {
+            lo -= 1;
+            va_vol += down_vol;
+        } else {
+            break;
+        }
     }
+    (lo, hi)
 }
 
 fn pack_five_f64_columns(
@@ -3367,7 +3526,6 @@ fn build_extended_syminfo(
 /// Packs up to [`MAX_WASM_RECENT_TRADES`] newest live trade prints into a flat stride-4 `f64`
 /// buffer (`[time_ms, price, qty, side]`, newest print at index `0`) for `super::tape::*`.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn build_recent_trades_snapshot(trades: Option<crate::StudyTradeWindow<'_>>) -> Vec<f64> {
     let Some(window) = trades else {
         return Vec::new();
@@ -3379,13 +3537,13 @@ pub fn build_recent_trades_snapshot(trades: Option<crate::StudyTradeWindow<'_>>)
     let mut collected: Vec<(f64, f64, f64, f64)> =
         Vec::with_capacity(total.saturating_sub(skip).min(MAX_WASM_RECENT_TRADES));
     for sample in window.iter().skip(skip) {
-        let (Some(price), Some(qty)) = (
+        let (Some(price), Some(qty), Some(time_ms)) = (
             fixed_point_to_f64(sample.price, p_scale),
             fixed_point_to_f64(sample.quantity, q_scale),
+            (sample.observed_unix_nanos / 1_000_000).to_f64(),
         ) else {
             continue;
         };
-        let time_ms = (sample.observed_unix_nanos / 1_000_000) as f64;
         let side = match sample.aggressor {
             AggressorSide::Buy => 1.0,
             AggressorSide::Sell => -1.0,
@@ -3454,6 +3612,15 @@ pub fn build_tape_profile_snapshot(trades: Option<crate::StudyTradeWindow<'_>>) 
         return packed;
     }
 
+    coalesce_tape_levels(exact, min_raw, max_raw, p_scale)
+}
+
+fn coalesce_tape_levels(
+    exact: BTreeMap<i64, (f64, f64, f64)>,
+    min_raw: i64,
+    max_raw: i64,
+    p_scale: u8,
+) -> Vec<f64> {
     // Coalesce into MAX_WASM_TAPE_LEVELS uniform buckets spanning [min_raw, max_raw].
     let span = u128::from(max_raw.abs_diff(min_raw)).max(1);
     let bucket_count = MAX_WASM_TAPE_LEVELS;
@@ -3517,26 +3684,14 @@ fn build_book_snapshot(live: Option<&crate::StudyLiveMarketData<'_>>) -> WasmBoo
     if let Some(depth) = live.depth() {
         let p_scale = depth.price_scale();
         let q_scale = depth.quantity_scale();
-        snap.bids = depth
-            .bids()
-            .take(MAX_WASM_BOOK_LEVELS)
-            .map(|lvl| {
-                (
-                    fixed_point_to_f64(lvl.price, p_scale).unwrap_or(f64::NAN),
-                    fixed_point_to_f64(lvl.quantity, q_scale).unwrap_or(f64::NAN),
-                )
-            })
-            .collect();
-        snap.asks = depth
-            .asks()
-            .take(MAX_WASM_BOOK_LEVELS)
-            .map(|lvl| {
-                (
-                    fixed_point_to_f64(lvl.price, p_scale).unwrap_or(f64::NAN),
-                    fixed_point_to_f64(lvl.quantity, q_scale).unwrap_or(f64::NAN),
-                )
-            })
-            .collect();
+        let pack = |lvl: crate::DepthLevel| {
+            (
+                fixed_point_to_f64(lvl.price, p_scale).unwrap_or(f64::NAN),
+                fixed_point_to_f64(lvl.quantity, q_scale).unwrap_or(f64::NAN),
+            )
+        };
+        snap.bids = depth.bids().take(MAX_WASM_BOOK_LEVELS).map(pack).collect();
+        snap.asks = depth.asks().take(MAX_WASM_BOOK_LEVELS).map(pack).collect();
         if !snap.bid_price.is_finite()
             && let Some(&(px, qty)) = snap.bids.first()
         {
@@ -3642,430 +3797,359 @@ fn apply_wasm_param_names(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
-fn apply_wasm_extras(
-    instance: wasmi::Instance,
-    store: &mut Store<SandboxStoreState>,
-    memory: wasmi::Memory,
-    alloc_fn: wasmi::TypedFunc<u32, u32>,
-    primary_timestamps: &[i64],
-    extras: &WasmExecutionExtras,
-) -> Result<(), WasmSandboxError> {
-    let prim_len = primary_timestamps.len();
-    let prim_len_u32 = u32::try_from(prim_len).unwrap_or(0);
-
-    // 1. Unexpanded native secondary bars + alignment index map
-    if !extras.raw_secondaries.is_empty()
-        && let Ok(set_raw_fn) = instance.get_typed_func::<(u32, u32, u32, u32, u32, u32), ()>(
-            &*store,
-            WASM_EXPORT_SET_SECONDARY_RAW,
+impl WasmRunInstance {
+    fn write_input(&mut self, bytes: &[u8]) -> Result<u32, WasmSandboxError> {
+        allocate_guest_slice(
+            &mut self.store,
+            self.memory,
+            self.alloc_scratch_fn.unwrap_or(self.alloc_fn),
+            bytes,
         )
-    {
-        for (slot, raw) in extras
-            .raw_secondaries
-            .iter()
-            .take(MAX_WASM_SECONDARY_SERIES)
-            .enumerate()
+    }
+
+    fn set_raw_secondaries(
+        &mut self,
+        extras: &WasmExecutionExtras,
+        prim_len: usize,
+    ) -> Result<(), WasmSandboxError> {
+        let prim_len_u32 = u32::try_from(prim_len).unwrap_or(0);
+        if !extras.raw_secondaries.is_empty()
+            && let Ok(set_raw_fn) = self
+                .instance
+                .get_typed_func::<(u32, u32, u32, u32, u32, u32), ()>(
+                    &self.store,
+                    WASM_EXPORT_SET_SECONDARY_RAW,
+                )
         {
-            let sec_len = raw.close.len();
-            if sec_len == 0 {
-                continue;
-            }
-            let bars_bytes = pack_five_f64_columns(
-                &raw.open,
-                &raw.high,
-                &raw.low,
-                &raw.close,
-                &raw.volume,
-                sec_len,
-            );
-            let bars_ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(bars_bytes.len()).unwrap_or(0),
-                bars_bytes.len(),
-            )?;
-            memory
-                .write(&mut *store, bars_ptr as usize, &bars_bytes)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+            for (slot, raw) in extras
+                .raw_secondaries
+                .iter()
+                .take(MAX_WASM_SECONDARY_SERIES)
+                .enumerate()
+            {
+                let sec_len = raw.close.len();
+                if sec_len == 0 {
+                    continue;
+                }
+                let bars_bytes = pack_five_f64_columns(
+                    &raw.open,
+                    &raw.high,
+                    &raw.low,
+                    &raw.close,
+                    &raw.volume,
+                    sec_len,
+                );
+                let bars_ptr = self.write_input(&bars_bytes)?;
 
-            let mut ts_bytes = Vec::with_capacity(sec_len * size_of::<i64>());
-            for &ts in &raw.timestamps_unix_nanos {
-                ts_bytes.extend_from_slice(&ts.to_le_bytes());
-            }
-            let ts_ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(ts_bytes.len()).unwrap_or(0),
-                ts_bytes.len(),
-            )?;
-            memory
-                .write(&mut *store, ts_ptr as usize, &ts_bytes)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+                let mut ts_bytes = Vec::with_capacity(sec_len * size_of::<i64>());
+                for &ts in &raw.timestamps_unix_nanos {
+                    ts_bytes.extend_from_slice(&ts.to_le_bytes());
+                }
+                let ts_ptr = self.write_input(&ts_bytes)?;
 
-            let mut align_bytes = Vec::with_capacity(prim_len * size_of::<i32>());
-            for i in 0..prim_len {
-                let m = raw.primary_to_secondary.get(i).copied().unwrap_or(-1);
-                align_bytes.extend_from_slice(&m.to_le_bytes());
-            }
-            let align_ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(align_bytes.len()).unwrap_or(0),
-                align_bytes.len(),
-            )?;
-            memory
-                .write(&mut *store, align_ptr as usize, &align_bytes)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
+                let mut align_bytes = Vec::with_capacity(prim_len * size_of::<i32>());
+                for i in 0..prim_len {
+                    let m = raw.primary_to_secondary.get(i).copied().unwrap_or(-1);
+                    align_bytes.extend_from_slice(&m.to_le_bytes());
+                }
+                let align_ptr = self.write_input(&align_bytes)?;
 
-            set_raw_fn
-                .call(
-                    &mut *store,
-                    (
-                        u32::try_from(slot).unwrap_or(0),
-                        bars_ptr,
-                        u32::try_from(sec_len).unwrap_or(0),
-                        ts_ptr,
-                        align_ptr,
-                        prim_len_u32,
-                    ),
-                )
-                .map_err(|err| classify_wasmi_error(&err, false))?;
+                set_raw_fn
+                    .call(
+                        &mut self.store,
+                        (
+                            u32::try_from(slot).unwrap_or(0),
+                            bars_ptr,
+                            u32::try_from(sec_len).unwrap_or(0),
+                            ts_ptr,
+                            align_ptr,
+                            prim_len_u32,
+                        ),
+                    )
+                    .map_err(|err| classify_wasmi_error(&err, false))?;
+            }
         }
+        Ok(())
     }
 
-    // 2. Lower-timeframe intrabar sub-slices
-    if !extras.intrabar_series.is_empty()
-        && let Ok(set_ltf_fn) = instance
-            .get_typed_func::<(u32, u32, u32, u32, u32), ()>(&*store, WASM_EXPORT_SET_LTF_SERIES)
-    {
-        for (slot, ltf) in extras
-            .intrabar_series
-            .iter()
-            .take(MAX_WASM_LTF_SERIES)
-            .enumerate()
+    fn set_intrabar_series(
+        &mut self,
+        extras: &WasmExecutionExtras,
+        prim_len: usize,
+    ) -> Result<(), WasmSandboxError> {
+        let prim_len_u32 = u32::try_from(prim_len).unwrap_or(0);
+        if !extras.intrabar_series.is_empty()
+            && let Ok(set_ltf_fn) = self
+                .instance
+                .get_typed_func::<(u32, u32, u32, u32, u32), ()>(
+                    &self.store,
+                    WASM_EXPORT_SET_LTF_SERIES,
+                )
         {
-            let ltf_len = ltf.close.len();
-            if ltf_len == 0 {
-                continue;
+            for (slot, ltf) in extras
+                .intrabar_series
+                .iter()
+                .take(MAX_WASM_LTF_SERIES)
+                .enumerate()
+            {
+                let ltf_len = ltf.close.len();
+                if ltf_len == 0 {
+                    continue;
+                }
+                let bars_bytes = pack_five_f64_columns(
+                    &ltf.open,
+                    &ltf.high,
+                    &ltf.low,
+                    &ltf.close,
+                    &ltf.volume,
+                    ltf_len,
+                );
+                let bars_ptr = self.write_input(&bars_bytes)?;
+
+                let mut spans_bytes = Vec::with_capacity(prim_len * 2 * size_of::<u32>());
+                for i in 0..prim_len {
+                    let (s, c) = ltf.spans.get(i).copied().unwrap_or((0, 0));
+                    spans_bytes.extend_from_slice(&s.to_le_bytes());
+                    spans_bytes.extend_from_slice(&c.to_le_bytes());
+                }
+                let spans_ptr = self.write_input(&spans_bytes)?;
+
+                set_ltf_fn
+                    .call(
+                        &mut self.store,
+                        (
+                            u32::try_from(slot).unwrap_or(0),
+                            bars_ptr,
+                            u32::try_from(ltf_len).unwrap_or(0),
+                            spans_ptr,
+                            prim_len_u32,
+                        ),
+                    )
+                    .map_err(|err| classify_wasmi_error(&err, false))?;
             }
-            let bars_bytes = pack_five_f64_columns(
-                &ltf.open,
-                &ltf.high,
-                &ltf.low,
-                &ltf.close,
-                &ltf.volume,
-                ltf_len,
+        }
+        Ok(())
+    }
+
+    fn set_source_series(&mut self, extras: &WasmExecutionExtras) -> Result<(), WasmSandboxError> {
+        if !extras.source_series.is_empty()
+            && let Ok(set_src_fn) = self
+                .instance
+                .get_typed_func::<(u32, u32, u32), ()>(&self.store, WASM_EXPORT_SET_SOURCE_SERIES)
+        {
+            for (param_idx, values) in &extras.source_series {
+                if values.is_empty() {
+                    continue;
+                }
+                let mut raw = Vec::with_capacity(values.len() * size_of::<f64>());
+                for &v in values {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                let ptr = self.write_input(&raw)?;
+                set_src_fn
+                    .call(
+                        &mut self.store,
+                        (
+                            u32::try_from(*param_idx).unwrap_or(0),
+                            ptr,
+                            u32::try_from(values.len()).unwrap_or(0),
+                        ),
+                    )
+                    .map_err(|err| classify_wasmi_error(&err, false))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_symbol_info(&mut self, extras: &WasmExecutionExtras) -> Result<(), WasmSandboxError> {
+        if let Some(sym) = &extras.syminfo_ext
+            && let Ok(set_sym_fn) = self
+                .instance
+                .get_typed_func::<(f64, f64, f64, u32, u32), ()>(
+                    &self.store,
+                    WASM_EXPORT_SET_SYMINFO_EXT,
+                )
+        {
+            let packed = format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                sym.provider_id,
+                sym.venue,
+                sym.display_symbol,
+                sym.currency,
+                sym.asset_class,
+                sym.contract_expiry,
+                sym.timezone,
             );
-            let bars_ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(bars_bytes.len()).unwrap_or(0),
-                bars_bytes.len(),
-            )?;
-            memory
-                .write(&mut *store, bars_ptr as usize, &bars_bytes)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-
-            let mut spans_bytes = Vec::with_capacity(prim_len * 2 * size_of::<u32>());
-            for i in 0..prim_len {
-                let (s, c) = ltf.spans.get(i).copied().unwrap_or((0, 0));
-                spans_bytes.extend_from_slice(&s.to_le_bytes());
-                spans_bytes.extend_from_slice(&c.to_le_bytes());
-            }
-            let spans_ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(spans_bytes.len()).unwrap_or(0),
-                spans_bytes.len(),
-            )?;
-            memory
-                .write(&mut *store, spans_ptr as usize, &spans_bytes)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-
-            set_ltf_fn
+            let bytes = packed.as_bytes();
+            let len_u32 = u32::try_from(bytes.len()).unwrap_or(0);
+            let ptr = self.write_input(bytes)?;
+            set_sym_fn
                 .call(
-                    &mut *store,
+                    &mut self.store,
+                    (sym.mintick, sym.point_value, sym.lot_size, ptr, len_u32),
+                )
+                .map_err(|err| classify_wasmi_error(&err, false))?;
+        }
+        Ok(())
+    }
+
+    fn set_time_context(
+        &mut self,
+        extras: &WasmExecutionExtras,
+        primary_timestamps: &[i64],
+    ) -> Result<(), WasmSandboxError> {
+        let prim_len = primary_timestamps.len();
+        let prim_len_u32 = u32::try_from(prim_len).unwrap_or(0);
+        if prim_len > 0
+            && let Ok(set_tc_fn) = self
+                .instance
+                .get_typed_func::<(u32, u32, u32), ()>(&self.store, WASM_EXPORT_SET_TIME_CONTEXT)
+        {
+            let tz: Tz = extras
+                .syminfo_ext
+                .as_ref()
+                .and_then(|s| s.timezone.parse::<Tz>().ok())
+                .unwrap_or(Tz::UTC);
+            let mut civil_bytes = Vec::with_capacity(prim_len * size_of::<u64>());
+            let mut mask_bytes = Vec::with_capacity(prim_len);
+            for &ts_ns in primary_timestamps {
+                let secs = ts_ns.div_euclid(1_000_000_000);
+                let nsecs = u32::try_from(ts_ns.rem_euclid(1_000_000_000)).unwrap_or(0);
+                let utc_dt = Utc
+                    .timestamp_opt(secs, nsecs)
+                    .single()
+                    .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
+                let local = utc_dt.with_timezone(&tz);
+                let year = u64::try_from(local.year().clamp(0, 65_535)).unwrap_or(1970);
+                let month = u64::from(local.month());
+                let day = u64::from(local.day());
+                let hour = u64::from(local.hour());
+                let minute = u64::from(local.minute());
+                let second = u64::from(local.second());
+                let weekday = u64::from(local.weekday().number_from_monday());
+                let packed = (year << 48)
+                    | (month << 40)
+                    | (day << 32)
+                    | (hour << 24)
+                    | (minute << 16)
+                    | (second << 8)
+                    | weekday;
+                civil_bytes.extend_from_slice(&packed.to_le_bytes());
+
+                let min_of_day = u16::try_from(local.hour() * 60 + local.minute()).unwrap_or(0);
+                let mut mask = 0_u8;
+                for (bit, sess) in extras.sessions.iter().take(MAX_WASM_SESSIONS).enumerate() {
+                    if sess.contains_minute(min_of_day) {
+                        mask |= 1_u8 << bit;
+                    }
+                }
+                mask_bytes.push(mask);
+            }
+            let civil_ptr = self.write_input(&civil_bytes)?;
+            let mask_ptr = self.write_input(&mask_bytes)?;
+            set_tc_fn
+                .call(&mut self.store, (civil_ptr, mask_ptr, prim_len_u32))
+                .map_err(|err| classify_wasmi_error(&err, false))?;
+        }
+        Ok(())
+    }
+
+    fn set_book_snapshot(&mut self, extras: &WasmExecutionExtras) -> Result<(), WasmSandboxError> {
+        if let Some(book) = &extras.book_snapshot
+            && let Ok(set_book_fn) = self
+                .instance
+                .get_typed_func::<(f64, f64, f64, f64, u32, u32), ()>(
+                    &self.store,
+                    WASM_EXPORT_SET_BOOK_SNAPSHOT,
+                )
+        {
+            let level_count = book
+                .bids
+                .len()
+                .max(book.asks.len())
+                .min(MAX_WASM_BOOK_LEVELS);
+            let (levels_ptr, level_count_u32) = if level_count > 0 {
+                let mut raw = Vec::with_capacity(level_count * 4 * size_of::<f64>());
+                for i in 0..level_count {
+                    let (bp, bq) = book.bids.get(i).copied().unwrap_or((f64::NAN, 0.0));
+                    let (ap, aq) = book.asks.get(i).copied().unwrap_or((f64::NAN, 0.0));
+                    raw.extend_from_slice(&bp.to_le_bytes());
+                    raw.extend_from_slice(&bq.to_le_bytes());
+                    raw.extend_from_slice(&ap.to_le_bytes());
+                    raw.extend_from_slice(&aq.to_le_bytes());
+                }
+                let ptr = self.write_input(&raw)?;
+                (ptr, u32::try_from(level_count).unwrap_or(0))
+            } else {
+                (0, 0)
+            };
+            set_book_fn
+                .call(
+                    &mut self.store,
                     (
-                        u32::try_from(slot).unwrap_or(0),
-                        bars_ptr,
-                        u32::try_from(ltf_len).unwrap_or(0),
-                        spans_ptr,
-                        prim_len_u32,
+                        book.bid_price,
+                        book.bid_qty,
+                        book.ask_price,
+                        book.ask_qty,
+                        levels_ptr,
+                        level_count_u32,
                     ),
                 )
                 .map_err(|err| classify_wasmi_error(&err, false))?;
         }
+        Ok(())
     }
 
-    // 3. Study-on-study upstream output series
-    if !extras.source_series.is_empty()
-        && let Ok(set_src_fn) =
-            instance.get_typed_func::<(u32, u32, u32), ()>(&*store, WASM_EXPORT_SET_SOURCE_SERIES)
-    {
-        for (param_idx, values) in &extras.source_series {
-            if values.is_empty() {
-                continue;
-            }
-            let mut raw = Vec::with_capacity(values.len() * size_of::<f64>());
-            for &v in values {
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
-            let ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(raw.len()).unwrap_or(0),
-                raw.len(),
-            )?;
-            memory
-                .write(&mut *store, ptr as usize, &raw)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-            set_src_fn
-                .call(
-                    &mut *store,
-                    (
-                        u32::try_from(*param_idx).unwrap_or(0),
-                        ptr,
-                        u32::try_from(values.len()).unwrap_or(0),
-                    ),
-                )
-                .map_err(|err| classify_wasmi_error(&err, false))?;
-        }
-    }
-
-    // 4. Authoritative syminfo.* metadata
-    if let Some(sym) = &extras.syminfo_ext
-        && let Ok(set_sym_fn) = instance
-            .get_typed_func::<(f64, f64, f64, u32, u32), ()>(&*store, WASM_EXPORT_SET_SYMINFO_EXT)
-    {
-        let packed = format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            sym.provider_id,
-            sym.venue,
-            sym.display_symbol,
-            sym.currency,
-            sym.asset_class,
-            sym.contract_expiry,
-            sym.timezone,
-        );
-        let bytes = packed.as_bytes();
-        let len_u32 = u32::try_from(bytes.len()).unwrap_or(0);
-        let ptr = alloc_guest(store, alloc_fn, len_u32, bytes.len())?;
-        memory
-            .write(&mut *store, ptr as usize, bytes)
-            .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-        set_sym_fn
-            .call(
-                &mut *store,
-                (sym.mintick, sym.point_value, sym.lot_size, ptr, len_u32),
-            )
-            .map_err(|err| classify_wasmi_error(&err, false))?;
-    }
-
-    // 5. IANA DST-aware civil calendar & session bitmasks
-    if prim_len > 0
-        && let Ok(set_tc_fn) =
-            instance.get_typed_func::<(u32, u32, u32), ()>(&*store, WASM_EXPORT_SET_TIME_CONTEXT)
-    {
-        let tz: Tz = extras
-            .syminfo_ext
-            .as_ref()
-            .and_then(|s| s.timezone.parse::<Tz>().ok())
-            .unwrap_or(Tz::UTC);
-        let mut civil_bytes = Vec::with_capacity(prim_len * size_of::<u64>());
-        let mut mask_bytes = Vec::with_capacity(prim_len);
-        for &ts_ns in primary_timestamps {
-            let secs = ts_ns.div_euclid(1_000_000_000);
-            let nsecs = u32::try_from(ts_ns.rem_euclid(1_000_000_000)).unwrap_or(0);
-            let utc_dt = Utc
-                .timestamp_opt(secs, nsecs)
-                .single()
-                .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
-            let local = utc_dt.with_timezone(&tz);
-            let year = u64::try_from(local.year().clamp(0, 65_535)).unwrap_or(1970);
-            let month = u64::from(local.month());
-            let day = u64::from(local.day());
-            let hour = u64::from(local.hour());
-            let minute = u64::from(local.minute());
-            let second = u64::from(local.second());
-            let weekday = u64::from(local.weekday().number_from_monday());
-            let packed = (year << 48)
-                | (month << 40)
-                | (day << 32)
-                | (hour << 24)
-                | (minute << 16)
-                | (second << 8)
-                | weekday;
-            civil_bytes.extend_from_slice(&packed.to_le_bytes());
-
-            let min_of_day = u16::try_from(local.hour() * 60 + local.minute()).unwrap_or(0);
-            let mut mask = 0_u8;
-            for (bit, sess) in extras.sessions.iter().take(MAX_WASM_SESSIONS).enumerate() {
-                if sess.contains_minute(min_of_day) {
-                    mask |= 1_u8 << bit;
+    fn set_open_interest(
+        &mut self,
+        extras: &WasmExecutionExtras,
+        prim_len: usize,
+    ) -> Result<(), WasmSandboxError> {
+        let prim_len_u32 = u32::try_from(prim_len).unwrap_or(0);
+        if let Some(oi) = &extras.open_interest
+            && prim_len > 0
+            && let Ok(set_oi_fn) = self
+                .instance
+                .get_typed_func::<(u32, u32), ()>(&self.store, WASM_EXPORT_SET_OPEN_INTEREST)
+        {
+            let mut raw = Vec::with_capacity(prim_len * 4 * size_of::<f64>());
+            for col in [&oi.open, &oi.high, &oi.low, &oi.close] {
+                for i in 0..prim_len {
+                    let v = col.get(i).copied().unwrap_or(f64::NAN);
+                    raw.extend_from_slice(&v.to_le_bytes());
                 }
             }
-            mask_bytes.push(mask);
+            let ptr = self.write_input(&raw)?;
+            set_oi_fn
+                .call(&mut self.store, (ptr, prim_len_u32))
+                .map_err(|err| classify_wasmi_error(&err, false))?;
         }
-        let civil_ptr = alloc_guest(
-            store,
-            alloc_fn,
-            u32::try_from(civil_bytes.len()).unwrap_or(0),
-            civil_bytes.len(),
-        )?;
-        memory
-            .write(&mut *store, civil_ptr as usize, &civil_bytes)
-            .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-        let mask_ptr = alloc_guest(
-            store,
-            alloc_fn,
-            u32::try_from(mask_bytes.len()).unwrap_or(0),
-            mask_bytes.len(),
-        )?;
-        memory
-            .write(&mut *store, mask_ptr as usize, &mask_bytes)
-            .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-        set_tc_fn
-            .call(&mut *store, (civil_ptr, mask_ptr, prim_len_u32))
-            .map_err(|err| classify_wasmi_error(&err, false))?;
+        Ok(())
     }
 
-    // 6. Live BBO + L2 Order Book Snapshot
-    if let Some(book) = &extras.book_snapshot
-        && let Ok(set_book_fn) = instance.get_typed_func::<(f64, f64, f64, f64, u32, u32), ()>(
-            &*store,
-            WASM_EXPORT_SET_BOOK_SNAPSHOT,
-        )
-    {
-        let level_count = book
-            .bids
-            .len()
-            .max(book.asks.len())
-            .min(MAX_WASM_BOOK_LEVELS);
-        let (levels_ptr, level_count_u32) = if level_count > 0 {
-            let mut raw = Vec::with_capacity(level_count * 4 * size_of::<f64>());
-            for i in 0..level_count {
-                let (bp, bq) = book.bids.get(i).copied().unwrap_or((f64::NAN, 0.0));
-                let (ap, aq) = book.asks.get(i).copied().unwrap_or((f64::NAN, 0.0));
-                raw.extend_from_slice(&bp.to_le_bytes());
-                raw.extend_from_slice(&bq.to_le_bytes());
-                raw.extend_from_slice(&ap.to_le_bytes());
-                raw.extend_from_slice(&aq.to_le_bytes());
-            }
-            let ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(raw.len()).unwrap_or(0),
-                raw.len(),
-            )?;
-            memory
-                .write(&mut *store, ptr as usize, &raw)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-            (ptr, u32::try_from(level_count).unwrap_or(0))
-        } else {
-            (0, 0)
-        };
-        set_book_fn
-            .call(
-                &mut *store,
-                (
-                    book.bid_price,
-                    book.bid_qty,
-                    book.ask_price,
-                    book.ask_qty,
-                    levels_ptr,
-                    level_count_u32,
-                ),
-            )
-            .map_err(|err| classify_wasmi_error(&err, false))?;
-    }
-
-    // 6b. Live Recent Trade Prints (Time & Sales tape)
-    if let Some(trades) = &extras.recent_trades
-        && let Ok(set_trades_fn) =
-            instance.get_typed_func::<(u32, u32), ()>(&*store, WASM_EXPORT_SET_RECENT_TRADES)
-    {
-        let trade_count = (trades.len() / 4).min(MAX_WASM_RECENT_TRADES);
-        let (trades_ptr, trade_count_u32) = if trade_count > 0 {
-            let mut raw = Vec::with_capacity(trade_count * 4 * size_of::<f64>());
-            for &val in trades.iter().take(trade_count * 4) {
-                raw.extend_from_slice(&val.to_le_bytes());
-            }
-            let ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(raw.len()).unwrap_or(0),
-                raw.len(),
-            )?;
-            memory
-                .write(&mut *store, ptr as usize, &raw)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-            (ptr, u32::try_from(trade_count).unwrap_or(0))
-        } else {
-            (0, 0)
-        };
-        set_trades_fn
-            .call(&mut *store, (trades_ptr, trade_count_u32))
-            .map_err(|err| classify_wasmi_error(&err, false))?;
-    }
-
-    // 6c. Full-window price-aggregated Live Tape Profile
-    if let Some(levels) = &extras.tape_profile
-        && let Ok(set_profile_fn) =
-            instance.get_typed_func::<(u32, u32), ()>(&*store, WASM_EXPORT_SET_TAPE_PROFILE)
-    {
-        let level_count = (levels.len() / 4).min(MAX_WASM_TAPE_LEVELS);
-        let (levels_ptr, level_count_u32) = if level_count > 0 {
-            let mut raw = Vec::with_capacity(level_count * 4 * size_of::<f64>());
-            for &val in levels.iter().take(level_count * 4) {
-                raw.extend_from_slice(&val.to_le_bytes());
-            }
-            let ptr = alloc_guest(
-                store,
-                alloc_fn,
-                u32::try_from(raw.len()).unwrap_or(0),
-                raw.len(),
-            )?;
-            memory
-                .write(&mut *store, ptr as usize, &raw)
-                .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-            (ptr, u32::try_from(level_count).unwrap_or(0))
-        } else {
-            (0, 0)
-        };
-        set_profile_fn
-            .call(&mut *store, (levels_ptr, level_count_u32))
-            .map_err(|err| classify_wasmi_error(&err, false))?;
-    }
-
-    // 7. Open Interest OHLC
-    if let Some(oi) = &extras.open_interest
-        && prim_len > 0
-        && let Ok(set_oi_fn) =
-            instance.get_typed_func::<(u32, u32), ()>(&*store, WASM_EXPORT_SET_OPEN_INTEREST)
-    {
-        let mut raw = Vec::with_capacity(prim_len * 4 * size_of::<f64>());
-        for col in [&oi.open, &oi.high, &oi.low, &oi.close] {
-            for i in 0..prim_len {
-                let v = col.get(i).copied().unwrap_or(f64::NAN);
-                raw.extend_from_slice(&v.to_le_bytes());
-            }
+    fn set_trade_rows(
+        &mut self,
+        export: &str,
+        values: Option<&[f64]>,
+        maximum: usize,
+    ) -> Result<(), WasmSandboxError> {
+        if let Some(values) = values
+            && let Ok(set_rows) = self
+                .instance
+                .get_typed_func::<(u32, u32), ()>(&self.store, export)
+        {
+            let count = (values.len() / 4).min(maximum);
+            let ptr = if count == 0 {
+                0
+            } else {
+                self.write_input(&pack_f64_slice_le(&values[..count * 4]))?
+            };
+            set_rows
+                .call(&mut self.store, (ptr, u32::try_from(count).unwrap_or(0)))
+                .map_err(|err| classify_wasmi_error(&err, false))?;
         }
-        let ptr = alloc_guest(
-            store,
-            alloc_fn,
-            u32::try_from(raw.len()).unwrap_or(0),
-            raw.len(),
-        )?;
-        memory
-            .write(&mut *store, ptr as usize, &raw)
-            .map_err(|_| WasmSandboxError::MemoryAccessOutOfBounds)?;
-        set_oi_fn
-            .call(&mut *store, (ptr, prim_len_u32))
-            .map_err(|err| classify_wasmi_error(&err, false))?;
+        Ok(())
     }
-
-    Ok(())
 }
 
 /// Aligns venue-attributed bar liquidation samples to `primary_timestamps` (`[t_i, t_{i+1})`).
@@ -4277,35 +4361,36 @@ fn estimate_bar_step_ns(timestamps: &[i64]) -> i64 {
     deltas[count / 2].max(1_000_000_000)
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
 fn bar_coord_to_unix_nanos(timestamps: &[i64], step_ns: i64, bar_coord: f64) -> Option<i64> {
     if timestamps.is_empty() || !bar_coord.is_finite() {
         return None;
     }
     let last_idx = timestamps.len() - 1;
-    if bar_coord <= 0.0 {
-        let offset = (bar_coord * (step_ns as f64)).round();
-        return offset
-            .is_finite()
-            .then_some(timestamps[0].saturating_add(offset as i64));
+    let last = last_idx.to_f64()?;
+    let (base, distance, spacing) = if bar_coord <= 0.0 {
+        (timestamps[0], bar_coord, step_ns)
+    } else if bar_coord >= last {
+        (timestamps[last_idx], bar_coord - last, step_ns)
+    } else {
+        let idx = bar_coord.floor().to_usize()?;
+        let start = timestamps[idx];
+        (
+            start,
+            bar_coord.fract(),
+            timestamps[idx + 1].saturating_sub(start),
+        )
+    };
+    let delta = (distance * spacing.to_f64()?).round();
+    if !delta.is_finite() {
+        return None;
     }
-    let last_f = last_idx as f64;
-    if bar_coord >= last_f {
-        let offset = ((bar_coord - last_f) * (step_ns as f64)).round();
-        return offset
-            .is_finite()
-            .then_some(timestamps[last_idx].saturating_add(offset as i64));
-    }
-    let idx = bar_coord.floor() as usize;
-    let frac = bar_coord - (idx as f64);
-    let t0 = timestamps[idx];
-    let t1 = timestamps[(idx + 1).min(last_idx)];
-    let delta = ((t1.saturating_sub(t0) as f64) * frac).round();
-    delta.is_finite().then_some(t0.saturating_add(delta as i64))
+    // Extrapolation saturates the offset before adding the base timestamp.
+    let offset = delta.to_i64().unwrap_or(if delta.is_sign_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    });
+    Some(base.saturating_add(offset))
 }
 
 const fn unpack_study_color(rgba: u32) -> StudyColor {
@@ -4321,7 +4406,6 @@ const fn decode_horizontal_anchor(code: u8) -> StudyHorizontalAnchor {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn decode_scene_x_coord(
     timestamps: &[i64],
     step_ns: i64,
@@ -4334,11 +4418,10 @@ fn decode_scene_x_coord(
     match anchor {
         StudyHorizontalAnchor::Time => bar_coord_to_unix_nanos(timestamps, step_ns, raw_x),
         StudyHorizontalAnchor::LeftEdgePx | StudyHorizontalAnchor::RightEdgePx => {
-            let scaled = (raw_x * STUDY_EDGE_PX_SCALE).round();
-            if !scaled.is_finite() || scaled.abs() > (MAXIMUM_STUDY_EDGE_MILLIPX as f64) {
-                return None;
-            }
-            Some(scaled as i64)
+            let scaled = (raw_x * STUDY_EDGE_PX_SCALE).round().to_i64()?;
+            (-MAXIMUM_STUDY_EDGE_MILLIPX..=MAXIMUM_STUDY_EDGE_MILLIPX)
+                .contains(&scaled)
+                .then_some(scaled)
         }
     }
 }
@@ -4471,6 +4554,7 @@ impl<'a> SceneCursor<'a> {
     }
 }
 
+#[derive(Default)]
 struct DecodedWasmScene {
     objects: Vec<StudySceneObject>,
     /// Optional stable key hash per object in `objects` (matching length or `None` for positional).
@@ -4492,69 +4576,73 @@ struct DecodedWasmScene {
     strategy_report: Option<crate::strategy::StrategyReport>,
 }
 
-fn push_scene_object(
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    obj: StudySceneObject,
-) {
-    let key = pending_key.take();
-    if objects.len() < MAXIMUM_STUDY_SCENE_OBJECTS {
-        objects.push(obj);
-        object_keys.push(key);
-    }
+struct SceneDecoder<'a> {
+    bars: &'a StudySandboxColumnarBars,
+    step_ns: i64,
+    scene: DecodedWasmScene,
+    pending_key: Option<u64>,
+    pending_anchor: StudyHorizontalAnchor,
+    pending_box_text_ctrl: Option<(StudyTextOverflow, i32, bool)>,
+    pending_poly_fill: Option<StudyColor>,
+    line_obj_indices: Vec<usize>,
+    tables: BTreeMap<(u8, u16, u16), StudyTableObject>,
+    strategy_commands: Vec<crate::strategy::StrategyCommand>,
+    commands_truncated: bool,
 }
 
-fn decode_box_ex_cmd(
-    cursor: &mut SceneCursor<'_>,
-    timestamps: &[i64],
-    step_ns: i64,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    pending_anchor: &mut StudyHorizontalAnchor,
-) -> bool {
-    let x_anchor = std::mem::take(pending_anchor);
-    let (
-        Some(x1),
-        Some(top),
-        Some(x2),
-        Some(bot),
-        Some(border),
-        Some(fill),
-        Some(bw),
-        Some(bstyle),
-        Some(text_rgba),
-        Some(text),
-    ) = (
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.u32(),
-        cursor.u32(),
-        cursor.u8(),
-        cursor.u8(),
-        cursor.u32(),
-        cursor.text(),
-    )
-    else {
-        *pending_key = None;
-        return false;
-    };
-    if top.is_finite()
-        && bot.is_finite()
-        && let (Some(t1), Some(t2)) = (
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
+impl SceneDecoder<'_> {
+    fn push_object(&mut self, object: StudySceneObject) {
+        let key = self.pending_key.take();
+        if self.scene.objects.len() < MAXIMUM_STUDY_SCENE_OBJECTS {
+            self.scene.objects.push(object);
+            self.scene.object_keys.push(key);
+        }
+    }
+
+    fn x_coord(&self, anchor: StudyHorizontalAnchor, value: f64) -> Option<i64> {
+        decode_scene_x_coord(
+            &self.bars.timestamps_unix_nanos,
+            self.step_ns,
+            anchor,
+            value,
         )
-    {
-        let has_text = !text.is_empty();
-        push_scene_object(
-            objects,
-            object_keys,
-            pending_key,
-            StudySceneObject::Box(StudyBoxObject {
+    }
+
+    fn decode_box_ex_cmd(&mut self, cursor: &mut SceneCursor<'_>) -> bool {
+        let x_anchor = std::mem::take(&mut self.pending_anchor);
+        let (
+            Some(x1),
+            Some(top),
+            Some(x2),
+            Some(bot),
+            Some(border),
+            Some(fill),
+            Some(bw),
+            Some(bstyle),
+            Some(text_rgba),
+            Some(text),
+        ) = (
+            cursor.f64(),
+            cursor.f64(),
+            cursor.f64(),
+            cursor.f64(),
+            cursor.u32(),
+            cursor.u32(),
+            cursor.u8(),
+            cursor.u8(),
+            cursor.u32(),
+            cursor.text(),
+        )
+        else {
+            self.pending_key = None;
+            return false;
+        };
+        if top.is_finite()
+            && bot.is_finite()
+            && let (Some(t1), Some(t2)) = (self.x_coord(x_anchor, x1), self.x_coord(x_anchor, x2))
+        {
+            let has_text = !text.is_empty();
+            self.push_object(StudySceneObject::Box(StudyBoxObject {
                 top_left: StudyPoint::new(t1, top),
                 bottom_right: StudyPoint::new(t2, bot),
                 border_color: unpack_study_color(border),
@@ -4572,77 +4660,39 @@ fn decode_box_ex_cmd(
                 text_padding_millipx: 4_000,
                 text_auto_contrast: false,
                 x_anchor,
-            }),
-        );
-    } else {
-        *pending_key = None;
+            }));
+        } else {
+            self.pending_key = None;
+        }
+        true
     }
-    true
-}
 
-#[allow(clippy::too_many_arguments)]
-fn decode_box_v2_cmd(
-    cursor: &mut SceneCursor<'_>,
-    timestamps: &[i64],
-    step_ns: i64,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    pending_anchor: &mut StudyHorizontalAnchor,
-    pending_text_ctrl: &mut Option<(StudyTextOverflow, i32, bool)>,
-) -> bool {
-    let x_anchor = std::mem::take(pending_anchor);
-    let (text_overflow, text_padding_millipx, text_auto_contrast) = pending_text_ctrl
-        .take()
-        .unwrap_or((StudyTextOverflow::Visible, 4_000, false));
-    let (
-        Some(x1),
-        Some(top),
-        Some(x2),
-        Some(bot),
-        Some(border),
-        Some(fill),
-        Some(bw),
-        Some(bstyle),
-        Some(extend),
-        Some(text_rgba),
-        Some(halign),
-        Some(valign),
-        Some(tsize),
-        Some(text),
-    ) = (
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.u32(),
-        cursor.u32(),
-        cursor.u8(),
-        cursor.u8(),
-        cursor.u8(),
-        cursor.u32(),
-        cursor.u8(),
-        cursor.u8(),
-        cursor.u8(),
-        cursor.text(),
-    )
-    else {
-        *pending_key = None;
-        return false;
-    };
-    if top.is_finite()
-        && bot.is_finite()
-        && let (Some(t1), Some(t2)) = (
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
-        )
-    {
-        let has_text = !text.is_empty();
-        push_scene_object(
-            objects,
-            object_keys,
-            pending_key,
-            StudySceneObject::Box(StudyBoxObject {
+    fn decode_box_v2_cmd(&mut self, cursor: &mut SceneCursor<'_>) -> Option<()> {
+        let x_anchor = std::mem::take(&mut self.pending_anchor);
+        let (text_overflow, text_padding_millipx, text_auto_contrast) = self
+            .pending_box_text_ctrl
+            .take()
+            .unwrap_or((StudyTextOverflow::Visible, 4_000, false));
+        let x1 = cursor.f64()?;
+        let top = cursor.f64()?;
+        let x2 = cursor.f64()?;
+        let bot = cursor.f64()?;
+        let border = cursor.u32()?;
+        let fill = cursor.u32()?;
+        let bw = cursor.u8()?;
+        let bstyle = cursor.u8()?;
+        let extend = cursor.u8()?;
+        let text_rgba = cursor.u32()?;
+        let halign = cursor.u8()?;
+        let valign = cursor.u8()?;
+        let tsize = cursor.u8()?;
+        let text = cursor.text()?;
+        if top.is_finite()
+            && bot.is_finite()
+            && let (Some(t1), Some(t2)) = (self.x_coord(x_anchor, x1), self.x_coord(x_anchor, x2))
+        {
+            let has_text = !text.is_empty();
+            self.push_object(StudySceneObject::Box(StudyBoxObject {
                 top_left: StudyPoint::new(t1, top),
                 bottom_right: StudyPoint::new(t2, bot),
                 border_color: unpack_study_color(border),
@@ -4660,61 +4710,51 @@ fn decode_box_v2_cmd(
                 text_padding_millipx,
                 text_auto_contrast,
                 x_anchor,
-            }),
-        );
-    } else {
-        *pending_key = None;
+            }));
+        } else {
+            self.pending_key = None;
+        }
+        Some(())
     }
-    true
-}
 
-fn decode_plot_shape_cmd(
-    cursor: &mut SceneCursor<'_>,
-    bars: &StudySandboxColumnarBars,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    v2: bool,
-) -> bool {
-    let (Some(bar_idx), Some(location), Some(explicit_price), Some(shape)) =
-        (cursor.u32(), cursor.u8(), cursor.f64(), cursor.u8())
-    else {
-        *pending_key = None;
-        return false;
-    };
-    let size = if v2 {
-        let Some(sz) = cursor.u8() else {
-            *pending_key = None;
+    fn decode_plot_shape_cmd(&mut self, cursor: &mut SceneCursor<'_>, v2: bool) -> bool {
+        let bars = self.bars;
+        let (Some(bar_idx), Some(location), Some(explicit_price), Some(shape)) =
+            (cursor.u32(), cursor.u8(), cursor.f64(), cursor.u8())
+        else {
+            self.pending_key = None;
             return false;
         };
-        decode_text_size(sz)
-    } else {
-        StudyTextSize::Normal
-    };
-    let (Some(color), Some(text_color), Some(text)) = (cursor.u32(), cursor.u32(), cursor.text())
-    else {
-        *pending_key = None;
-        return false;
-    };
-    let idx = bar_idx as usize;
-    if let Some(&ts) = bars.timestamps_unix_nanos.get(idx) {
-        let price = match location {
-            0 => bars
-                .high
-                .get(idx)
-                .and_then(|&h| fixed_point_to_f64(h, bars.price_scale)),
-            1 => bars
-                .low
-                .get(idx)
-                .and_then(|&l| fixed_point_to_f64(l, bars.price_scale)),
-            _ => explicit_price.is_finite().then_some(explicit_price),
+        let size = if v2 {
+            let Some(sz) = cursor.u8() else {
+                self.pending_key = None;
+                return false;
+            };
+            decode_text_size(sz)
+        } else {
+            StudyTextSize::Normal
         };
-        if let Some(y) = price {
-            push_scene_object(
-                objects,
-                object_keys,
-                pending_key,
-                StudySceneObject::Label(StudyLabelObject {
+        let (Some(color), Some(text_color), Some(text)) =
+            (cursor.u32(), cursor.u32(), cursor.text())
+        else {
+            self.pending_key = None;
+            return false;
+        };
+        let idx = bar_idx as usize;
+        if let Some(&ts) = bars.timestamps_unix_nanos.get(idx) {
+            let price = match location {
+                0 => bars
+                    .high
+                    .get(idx)
+                    .and_then(|&h| fixed_point_to_f64(h, bars.price_scale)),
+                1 => bars
+                    .low
+                    .get(idx)
+                    .and_then(|&l| fixed_point_to_f64(l, bars.price_scale)),
+                _ => explicit_price.is_finite().then_some(explicit_price),
+            };
+            if let Some(y) = price {
+                self.push_object(StudySceneObject::Label(StudyLabelObject {
                     point: StudyPoint::new(ts, y),
                     text,
                     style: decode_label_style(shape),
@@ -4722,13 +4762,13 @@ fn decode_plot_shape_cmd(
                     color: unpack_study_color(color),
                     text_color: unpack_study_color(text_color),
                     x_anchor: StudyHorizontalAnchor::Time,
-                }),
-            );
-            return true;
+                }));
+                return true;
+            }
         }
+        self.pending_key = None;
+        true
     }
-    *pending_key = None;
-    true
 }
 
 const fn decode_alert_frequency(code: u8) -> StudyAlertFrequency {
@@ -4801,40 +4841,26 @@ fn decode_log_cmd(cursor: &mut SceneCursor<'_>, logs: &mut Vec<WasmStudyLogEntry
     true
 }
 
-fn decode_box_cmd(
-    cursor: &mut SceneCursor<'_>,
-    timestamps: &[i64],
-    step_ns: i64,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    pending_anchor: &mut StudyHorizontalAnchor,
-) -> bool {
-    let x_anchor = std::mem::take(pending_anchor);
-    let (Some(x1), Some(top), Some(x2), Some(bot), Some(border), Some(fill), Some(bw)) = (
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.u32(),
-        cursor.u32(),
-        cursor.u8(),
-    ) else {
-        *pending_key = None;
-        return false;
-    };
-    if top.is_finite()
-        && bot.is_finite()
-        && let (Some(t1), Some(t2)) = (
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
-        )
-    {
-        push_scene_object(
-            objects,
-            object_keys,
-            pending_key,
-            StudySceneObject::Box(StudyBoxObject {
+impl SceneDecoder<'_> {
+    fn decode_box_cmd(&mut self, cursor: &mut SceneCursor<'_>) -> bool {
+        let x_anchor = std::mem::take(&mut self.pending_anchor);
+        let (Some(x1), Some(top), Some(x2), Some(bot), Some(border), Some(fill), Some(bw)) = (
+            cursor.f64(),
+            cursor.f64(),
+            cursor.f64(),
+            cursor.f64(),
+            cursor.u32(),
+            cursor.u32(),
+            cursor.u8(),
+        ) else {
+            self.pending_key = None;
+            return false;
+        };
+        if top.is_finite()
+            && bot.is_finite()
+            && let (Some(t1), Some(t2)) = (self.x_coord(x_anchor, x1), self.x_coord(x_anchor, x2))
+        {
+            self.push_object(StudySceneObject::Box(StudyBoxObject {
                 top_left: StudyPoint::new(t1, top),
                 bottom_right: StudyPoint::new(t2, bot),
                 border_color: unpack_study_color(border),
@@ -4851,59 +4877,43 @@ fn decode_box_cmd(
                 text_padding_millipx: 4_000,
                 text_auto_contrast: false,
                 x_anchor,
-            }),
-        );
-    } else {
-        *pending_key = None;
+            }));
+        } else {
+            self.pending_key = None;
+        }
+        true
     }
-    true
-}
 
-fn decode_line_cmd(
-    cursor: &mut SceneCursor<'_>,
-    timestamps: &[i64],
-    step_ns: i64,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    pending_anchor: &mut StudyHorizontalAnchor,
-) -> bool {
-    let x_anchor = std::mem::take(pending_anchor);
-    let (
-        Some(x1),
-        Some(y1),
-        Some(x2),
-        Some(y2),
-        Some(color),
-        Some(width),
-        Some(style),
-        Some(extend),
-    ) = (
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.u32(),
-        cursor.u8(),
-        cursor.u8(),
-        cursor.u8(),
-    )
-    else {
-        *pending_key = None;
-        return false;
-    };
-    if y1.is_finite()
-        && y2.is_finite()
-        && let (Some(t1), Some(t2)) = (
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x1),
-            decode_scene_x_coord(timestamps, step_ns, x_anchor, x2),
+    fn decode_line_cmd(&mut self, cursor: &mut SceneCursor<'_>) -> bool {
+        let x_anchor = std::mem::take(&mut self.pending_anchor);
+        let (
+            Some(x1),
+            Some(y1),
+            Some(x2),
+            Some(y2),
+            Some(color),
+            Some(width),
+            Some(style),
+            Some(extend),
+        ) = (
+            cursor.f64(),
+            cursor.f64(),
+            cursor.f64(),
+            cursor.f64(),
+            cursor.u32(),
+            cursor.u8(),
+            cursor.u8(),
+            cursor.u8(),
         )
-    {
-        push_scene_object(
-            objects,
-            object_keys,
-            pending_key,
-            StudySceneObject::Line(StudyLineObject {
+        else {
+            self.pending_key = None;
+            return false;
+        };
+        if y1.is_finite()
+            && y2.is_finite()
+            && let (Some(t1), Some(t2)) = (self.x_coord(x_anchor, x1), self.x_coord(x_anchor, x2))
+        {
+            self.push_object(StudySceneObject::Line(StudyLineObject {
                 start: StudyPoint::new(t1, y1),
                 end: StudyPoint::new(t2, y2),
                 color: unpack_study_color(color),
@@ -4911,52 +4921,37 @@ fn decode_line_cmd(
                 style: decode_line_style(style),
                 extend: decode_line_extend(extend),
                 x_anchor,
-            }),
-        );
-    } else {
-        *pending_key = None;
+            }));
+        } else {
+            self.pending_key = None;
+        }
+        true
     }
-    true
-}
 
-#[allow(clippy::too_many_arguments)]
-fn decode_polyline_cmd(
-    cursor: &mut SceneCursor<'_>,
-    timestamps: &[i64],
-    step_ns: i64,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    pending_anchor: &mut StudyHorizontalAnchor,
-    pending_poly_fill: &mut Option<StudyColor>,
-) -> bool {
-    let x_anchor = std::mem::take(pending_anchor);
-    let fill_color = pending_poly_fill.take();
-    let (Some(count), Some(color), Some(width), Some(closed)) =
-        (cursor.u16(), cursor.u32(), cursor.u8(), cursor.u8())
-    else {
-        *pending_key = None;
-        return false;
-    };
-    let count = usize::from(count).min(MAXIMUM_STUDY_POLYLINE_POINTS);
-    let mut pts = Vec::with_capacity(count);
-    for _ in 0..count {
-        let (Some(x), Some(y)) = (cursor.f64(), cursor.f64()) else {
-            *pending_key = None;
+    fn decode_polyline_cmd(&mut self, cursor: &mut SceneCursor<'_>) -> bool {
+        let x_anchor = std::mem::take(&mut self.pending_anchor);
+        let fill_color = self.pending_poly_fill.take();
+        let (Some(count), Some(color), Some(width), Some(closed)) =
+            (cursor.u16(), cursor.u32(), cursor.u8(), cursor.u8())
+        else {
+            self.pending_key = None;
             return false;
         };
-        if y.is_finite()
-            && let Some(t) = decode_scene_x_coord(timestamps, step_ns, x_anchor, x)
-        {
-            pts.push(StudyPoint::new(t, y));
+        let count = usize::from(count).min(MAXIMUM_STUDY_POLYLINE_POINTS);
+        let mut pts = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (Some(x), Some(y)) = (cursor.f64(), cursor.f64()) else {
+                self.pending_key = None;
+                return false;
+            };
+            if y.is_finite()
+                && let Some(t) = self.x_coord(x_anchor, x)
+            {
+                pts.push(StudyPoint::new(t, y));
+            }
         }
-    }
-    if pts.len() >= 2 {
-        push_scene_object(
-            objects,
-            object_keys,
-            pending_key,
-            StudySceneObject::Polyline(StudyPolylineObject {
+        if pts.len() >= 2 {
+            self.push_object(StudySceneObject::Polyline(StudyPolylineObject {
                 points: pts,
                 color: unpack_study_color(color),
                 width: width.max(1),
@@ -4964,100 +4959,50 @@ fn decode_polyline_cmd(
                 fill_color,
                 closed: closed != 0,
                 x_anchor,
-            }),
-        );
-    } else {
-        *pending_key = None;
-    }
-    true
-}
-
-fn decode_circle_cmd(
-    cursor: &mut SceneCursor<'_>,
-    timestamps: &[i64],
-    step_ns: i64,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    pending_anchor: &mut StudyHorizontalAnchor,
-) -> bool {
-    let x_anchor = std::mem::take(pending_anchor);
-    let (
-        Some(x),
-        Some(y),
-        Some(radius_px),
-        Some(horizontal_offset_px),
-        Some(vertical_offset_px),
-        Some(start_angle_rad),
-        Some(sweep_angle_rad),
-        Some(has_fill),
-        Some(fill_rgba),
-        Some(has_border),
-        Some(border_rgba),
-        Some(border_width),
-        Some(text),
-        Some(text_size_code),
-        Some(has_text_color),
-        Some(text_rgba),
-        Some(text_overflow_code),
-        Some(text_auto_contrast),
-    ) = (
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.f64(),
-        cursor.u8(),
-        cursor.u32(),
-        cursor.u8(),
-        cursor.u32(),
-        cursor.u8(),
-        cursor.text(),
-        cursor.u8(),
-        cursor.u8(),
-        cursor.u32(),
-        cursor.u8(),
-        cursor.u8(),
-    )
-    else {
-        *pending_key = None;
-        return false;
-    };
-    let Some(x_coord) = decode_scene_x_coord(timestamps, step_ns, x_anchor, x) else {
-        *pending_key = None;
-        return true;
-    };
-    if !y.is_finite()
-        || !radius_px.is_finite()
-        || radius_px < 0.0
-        || !horizontal_offset_px.is_finite()
-        || !vertical_offset_px.is_finite()
-        || !start_angle_rad.is_finite()
-        || !sweep_angle_rad.is_finite()
-    {
-        *pending_key = None;
-        return true;
-    }
-    let trimmed_text = if text.is_empty() {
-        None
-    } else {
-        let mut t = text;
-        if t.len() > MAXIMUM_STUDY_SCENE_TEXT_BYTES {
-            let mut end = MAXIMUM_STUDY_SCENE_TEXT_BYTES;
-            while end > 0 && !t.is_char_boundary(end) {
-                end -= 1;
-            }
-            t.truncate(end);
+            }));
+        } else {
+            self.pending_key = None;
         }
-        Some(t)
-    };
-    push_scene_object(
-        objects,
-        object_keys,
-        pending_key,
-        StudySceneObject::Circle(crate::StudyCircleObject {
+        true
+    }
+
+    fn decode_circle_cmd(&mut self, cursor: &mut SceneCursor<'_>) -> Option<()> {
+        let x_anchor = std::mem::take(&mut self.pending_anchor);
+        let x = cursor.f64()?;
+        let y = cursor.f64()?;
+        let radius_px = cursor.f64()?;
+        let horizontal_offset_px = cursor.f64()?;
+        let vertical_offset_px = cursor.f64()?;
+        let start_angle_rad = cursor.f64()?;
+        let sweep_angle_rad = cursor.f64()?;
+        let has_fill = cursor.u8()?;
+        let fill_rgba = cursor.u32()?;
+        let has_border = cursor.u8()?;
+        let border_rgba = cursor.u32()?;
+        let border_width = cursor.u8()?;
+        let text = cursor.text()?;
+        let text_size_code = cursor.u8()?;
+        let has_text_color = cursor.u8()?;
+        let text_rgba = cursor.u32()?;
+        let text_overflow_code = cursor.u8()?;
+        let text_auto_contrast = cursor.u8()?;
+        let Some(x_coord) = self.x_coord(x_anchor, x) else {
+            self.pending_key = None;
+            return Some(());
+        };
+        if !y.is_finite()
+            || !radius_px.is_finite()
+            || radius_px < 0.0
+            || !horizontal_offset_px.is_finite()
+            || !vertical_offset_px.is_finite()
+            || !start_angle_rad.is_finite()
+            || !sweep_angle_rad.is_finite()
+        {
+            self.pending_key = None;
+            return Some(());
+        }
+        let trimmed_text = bounded_circle_text(text);
+        self.push_object(StudySceneObject::Circle(crate::StudyCircleObject {
             center: StudyPoint::new(x_coord, y),
             radius_px: radius_px.min(256.0),
             dx_px: horizontal_offset_px,
@@ -5073,54 +5018,39 @@ fn decode_circle_cmd(
             x_anchor,
             text_overflow: decode_text_overflow(text_overflow_code),
             text_auto_contrast: text_auto_contrast != 0,
-        }),
-    );
-    true
-}
+        }));
+        Some(())
+    }
 
-#[allow(clippy::too_many_arguments)]
-fn decode_label_cmd(
-    cursor: &mut SceneCursor<'_>,
-    timestamps: &[i64],
-    step_ns: i64,
-    objects: &mut Vec<StudySceneObject>,
-    object_keys: &mut Vec<Option<u64>>,
-    pending_key: &mut Option<u64>,
-    pending_anchor: &mut StudyHorizontalAnchor,
-    v2: bool,
-) -> bool {
-    let x_anchor = std::mem::take(pending_anchor);
-    let (Some(x), Some(y), Some(bg), Some(fg), Some(style)) = (
-        cursor.f64(),
-        cursor.f64(),
-        cursor.u32(),
-        cursor.u32(),
-        cursor.u8(),
-    ) else {
-        *pending_key = None;
-        return false;
-    };
-    let size = if v2 {
-        let Some(sz) = cursor.u8() else {
-            *pending_key = None;
+    fn decode_label_cmd(&mut self, cursor: &mut SceneCursor<'_>, v2: bool) -> bool {
+        let x_anchor = std::mem::take(&mut self.pending_anchor);
+        let (Some(x), Some(y), Some(bg), Some(fg), Some(style)) = (
+            cursor.f64(),
+            cursor.f64(),
+            cursor.u32(),
+            cursor.u32(),
+            cursor.u8(),
+        ) else {
+            self.pending_key = None;
             return false;
         };
-        decode_text_size(sz)
-    } else {
-        StudyTextSize::Normal
-    };
-    let Some(text) = cursor.text() else {
-        *pending_key = None;
-        return false;
-    };
-    if y.is_finite()
-        && let Some(t) = decode_scene_x_coord(timestamps, step_ns, x_anchor, x)
-    {
-        push_scene_object(
-            objects,
-            object_keys,
-            pending_key,
-            StudySceneObject::Label(StudyLabelObject {
+        let size = if v2 {
+            let Some(sz) = cursor.u8() else {
+                self.pending_key = None;
+                return false;
+            };
+            decode_text_size(sz)
+        } else {
+            StudyTextSize::Normal
+        };
+        let Some(text) = cursor.text() else {
+            self.pending_key = None;
+            return false;
+        };
+        if y.is_finite()
+            && let Some(t) = self.x_coord(x_anchor, x)
+        {
+            self.push_object(StudySceneObject::Label(StudyLabelObject {
                 point: StudyPoint::new(t, y),
                 text,
                 style: decode_label_style(style),
@@ -5128,12 +5058,20 @@ fn decode_label_cmd(
                 color: unpack_study_color(bg),
                 text_color: unpack_study_color(fg),
                 x_anchor,
-            }),
-        );
-    } else {
-        *pending_key = None;
+            }));
+        } else {
+            self.pending_key = None;
+        }
+        true
     }
-    true
+}
+
+fn bounded_circle_text(mut text: String) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    text.truncate(text.floor_char_boundary(MAXIMUM_STUDY_SCENE_TEXT_BYTES));
+    Some(text)
 }
 
 fn decode_table_cell_cmd(
@@ -5219,499 +5157,313 @@ pub fn decode_scene_objects(
         .objects
 }
 
-#[allow(clippy::too_many_lines)]
 fn decode_wasm_scene_commands_with_config(
     bytes: &[u8],
     bars: &StudySandboxColumnarBars,
     strategy_config: crate::strategy::StrategyConfig,
 ) -> DecodedWasmScene {
-    let timestamps = &bars.timestamps_unix_nanos;
-    let step_ns = estimate_bar_step_ns(timestamps);
+    let mut decoder = SceneDecoder {
+        bars,
+        step_ns: estimate_bar_step_ns(&bars.timestamps_unix_nanos),
+        scene: DecodedWasmScene::default(),
+        pending_key: None,
+        pending_anchor: StudyHorizontalAnchor::Time,
+        pending_box_text_ctrl: None,
+        pending_poly_fill: None,
+        line_obj_indices: Vec::new(),
+        tables: BTreeMap::new(),
+        strategy_commands: Vec::new(),
+        commands_truncated: false,
+    };
     let mut cursor = SceneCursor { bytes, pos: 0 };
-    let mut objects: Vec<StudySceneObject> = Vec::new();
-    let mut object_keys: Vec<Option<u64>> = Vec::new();
-    let mut pending_key: Option<u64> = None;
-    let mut pending_anchor = StudyHorizontalAnchor::Time;
-    let mut pending_box_text_ctrl: Option<(StudyTextOverflow, i32, bool)> = None;
-    let mut pending_poly_fill: Option<StudyColor> = None;
-    let mut deleted_keys: Vec<u64> = Vec::new();
-    let mut line_obj_indices: Vec<usize> = Vec::new();
-    let mut line_fills: Vec<(usize, usize, StudyColor)> = Vec::new();
-    let mut tables: BTreeMap<(u8, u16, u16), StudyTableObject> = BTreeMap::new();
-    let mut bar_colors: Vec<(usize, StudyColor)> = Vec::new();
-    let mut bg_colors: Vec<(usize, StudyColor)> = Vec::new();
-    let mut plot_colors: Vec<(usize, usize, StudyColor)> = Vec::new();
-    let mut fill_bar_colors: Vec<(usize, usize, StudyColor)> = Vec::new();
-    let mut candles: Vec<(usize, bool, StudyCandleBar)> = Vec::new();
-    let mut alerts: Vec<StudyAlertEvent> = Vec::new();
-    let mut logs: Vec<WasmStudyLogEntry> = Vec::new();
-    let mut strategy_commands: Vec<crate::strategy::StrategyCommand> = Vec::new();
-    let mut commands_truncated = false;
-
     while let Some(op) = cursor.u8() {
-        let ok = match op {
-            OP_KEYED_PREFIX => {
-                if let Some(k) = cursor.u64() {
-                    pending_key = Some(k);
-                    true
-                } else {
-                    false
-                }
-            }
-            OP_ANCHOR_PREFIX => {
-                if let Some(code) = cursor.u8() {
-                    pending_anchor = decode_horizontal_anchor(code);
-                    true
-                } else {
-                    false
-                }
-            }
-            OP_BOX_TEXT_CTRL_PREFIX => {
-                if let (Some(overflow), Some(padding), Some(auto_contrast)) =
-                    (cursor.u8(), cursor.u32(), cursor.u8())
-                {
-                    pending_box_text_ctrl = Some((
-                        decode_text_overflow(overflow),
-                        padding.cast_signed().max(0),
-                        auto_contrast != 0,
-                    ));
-                    true
-                } else {
-                    false
-                }
-            }
-            OP_POLYLINE_FILL_PREFIX => {
-                if let Some(rgba) = cursor.u32() {
-                    pending_poly_fill = Some(unpack_study_color(rgba));
-                    true
-                } else {
-                    false
-                }
-            }
-            OP_DELETE_KEYED => {
-                pending_anchor = StudyHorizontalAnchor::Time;
-                pending_box_text_ctrl = None;
-                pending_poly_fill = None;
-                if let Some(k) = cursor.u64() {
-                    deleted_keys.push(k);
-                    true
-                } else {
-                    false
-                }
-            }
-            OP_BOX => {
-                pending_box_text_ctrl = None;
-                decode_box_cmd(
-                    &mut cursor,
-                    timestamps,
-                    step_ns,
-                    &mut objects,
-                    &mut object_keys,
-                    &mut pending_key,
-                    &mut pending_anchor,
-                )
-            }
-            OP_BOX_EX => {
-                pending_box_text_ctrl = None;
-                decode_box_ex_cmd(
-                    &mut cursor,
-                    timestamps,
-                    step_ns,
-                    &mut objects,
-                    &mut object_keys,
-                    &mut pending_key,
-                    &mut pending_anchor,
-                )
-            }
-            OP_BOX_V2 => decode_box_v2_cmd(
-                &mut cursor,
-                timestamps,
-                step_ns,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                &mut pending_anchor,
-                &mut pending_box_text_ctrl,
-            ),
-            OP_LINE => {
-                let prev_len = objects.len();
-                let res = decode_line_cmd(
-                    &mut cursor,
-                    timestamps,
-                    step_ns,
-                    &mut objects,
-                    &mut object_keys,
-                    &mut pending_key,
-                    &mut pending_anchor,
-                );
-                if res && objects.len() > prev_len {
-                    line_obj_indices.push(prev_len);
-                }
-                res
-            }
-            OP_LINE_FILL => {
-                pending_anchor = StudyHorizontalAnchor::Time;
-                match (cursor.u32(), cursor.u32(), cursor.u32()) {
-                    (Some(a), Some(b), Some(color)) => {
-                        if let (Some(&idx_a), Some(&idx_b)) = (
-                            line_obj_indices.get(a as usize),
-                            line_obj_indices.get(b as usize),
-                        ) && idx_a != idx_b
-                        {
-                            line_fills.push((idx_a, idx_b, unpack_study_color(color)));
-                        }
-                        true
-                    }
-                    _ => false,
-                }
-            }
-            OP_POLYLINE => decode_polyline_cmd(
-                &mut cursor,
-                timestamps,
-                step_ns,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                &mut pending_anchor,
-                &mut pending_poly_fill,
-            ),
-            OP_CIRCLE_V1 => decode_circle_cmd(
-                &mut cursor,
-                timestamps,
-                step_ns,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                &mut pending_anchor,
-            ),
-            OP_LABEL => decode_label_cmd(
-                &mut cursor,
-                timestamps,
-                step_ns,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                &mut pending_anchor,
-                false,
-            ),
-            OP_LABEL_V2 => decode_label_cmd(
-                &mut cursor,
-                timestamps,
-                step_ns,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                &mut pending_anchor,
-                true,
-            ),
-            OP_PLOT_SHAPE => decode_plot_shape_cmd(
-                &mut cursor,
-                bars,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                false,
-            ),
-            OP_PLOT_SHAPE_V2 => decode_plot_shape_cmd(
-                &mut cursor,
-                bars,
-                &mut objects,
-                &mut object_keys,
-                &mut pending_key,
-                true,
-            ),
-            OP_TABLE_CELL => decode_table_cell_cmd(&mut cursor, &mut tables, false),
-            OP_TABLE_CELL_V2 => decode_table_cell_cmd(&mut cursor, &mut tables, true),
-            OP_BAR_COLOR => match (cursor.u32(), cursor.u32()) {
-                (Some(idx), Some(color)) => {
-                    bar_colors.push((idx as usize, unpack_study_color(color)));
-                    true
-                }
-                _ => false,
-            },
-            OP_BG_COLOR => match (cursor.u32(), cursor.u32()) {
-                (Some(idx), Some(color)) => {
-                    bg_colors.push((idx as usize, unpack_study_color(color)));
-                    true
-                }
-                _ => false,
-            },
-            OP_PLOT_COLOR => match (cursor.u8(), cursor.u32(), cursor.u32()) {
-                (Some(out_idx), Some(bar_idx), Some(color)) => {
-                    plot_colors.push((
-                        usize::from(out_idx),
-                        bar_idx as usize,
-                        unpack_study_color(color),
-                    ));
-                    true
-                }
-                _ => false,
-            },
-            OP_FILL_COLOR => match (cursor.u8(), cursor.u32(), cursor.u32()) {
-                (Some(fill_idx), Some(bar_idx), Some(color)) => {
-                    fill_bar_colors.push((
-                        usize::from(fill_idx),
-                        bar_idx as usize,
-                        unpack_study_color(color),
-                    ));
-                    true
-                }
-                _ => false,
-            },
-            OP_PLOT_CANDLE => match (
-                cursor.u32(),
-                cursor.u8(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.u32(),
-                cursor.u32(),
-                cursor.u32(),
-            ) {
-                (
-                    Some(bar_idx),
-                    Some(as_bars),
-                    Some(o),
-                    Some(h),
-                    Some(l),
-                    Some(c),
-                    Some(body_c),
-                    Some(wick_c),
-                    Some(border_c),
-                ) => {
-                    if o.is_finite()
-                        && h.is_finite()
-                        && l.is_finite()
-                        && c.is_finite()
-                        && let Some(&ts) = timestamps.get(bar_idx as usize)
-                    {
-                        candles.push((
-                            bar_idx as usize,
-                            as_bars != 0,
-                            StudyCandleBar {
-                                timestamp_unix_nanos: ts,
-                                open: o,
-                                high: h,
-                                low: l,
-                                close: c,
-                                body_color: ((body_c & 0xFF) != 0)
-                                    .then(|| unpack_study_color(body_c)),
-                                wick_color: ((wick_c & 0xFF) != 0)
-                                    .then(|| unpack_study_color(wick_c)),
-                                border_color: ((border_c & 0xFF) != 0)
-                                    .then(|| unpack_study_color(border_c)),
-                            },
-                        ));
-                    }
-                    true
-                }
-                _ => false,
-            },
-            OP_ALERT => decode_alert_cmd(&mut cursor, timestamps, &mut alerts),
-            OP_LOG => decode_log_cmd(&mut cursor, &mut logs),
-            OP_STRATEGY_ENTRY => match (
-                cursor.u32(),
-                cursor.u8(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.text(),
-            ) {
-                (Some(bar_idx), Some(dir), Some(qty), Some(limit), Some(id)) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        let direction = if dir == 0 {
-                            crate::strategy::StrategyDirection::Long
-                        } else {
-                            crate::strategy::StrategyDirection::Short
-                        };
-                        strategy_commands.push(crate::strategy::StrategyCommand::Entry {
-                            bar_index: bar_idx as usize,
-                            id,
-                            direction,
-                            qty,
-                            limit_price: limit.is_finite().then_some(limit),
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                _ => false,
-            },
-            OP_STRATEGY_EXIT => match (
-                cursor.u32(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.text(),
-                cursor.text(),
-            ) {
-                (Some(bar_idx), Some(tp), Some(sl), Some(id), Some(from_entry)) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        strategy_commands.push(crate::strategy::StrategyCommand::Exit {
-                            bar_index: bar_idx as usize,
-                            id,
-                            from_entry,
-                            profit_price: tp.is_finite().then_some(tp),
-                            loss_price: sl.is_finite().then_some(sl),
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                _ => false,
-            },
-            OP_STRATEGY_CLOSE => match (cursor.u32(), cursor.text()) {
-                (Some(bar_idx), Some(id)) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        strategy_commands.push(crate::strategy::StrategyCommand::Close {
-                            bar_index: bar_idx as usize,
-                            id,
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                _ => false,
-            },
-            OP_STRATEGY_CLOSE_ALL => match cursor.u32() {
-                Some(bar_idx) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        strategy_commands.push(crate::strategy::StrategyCommand::CloseAll {
-                            bar_index: bar_idx as usize,
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                None => false,
-            },
-            OP_STRATEGY_ENTRY_EX => match (
-                cursor.u32(),
-                cursor.u8(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.text(),
-                cursor.text(),
-            ) {
-                (
-                    Some(bar_idx),
-                    Some(dir),
-                    Some(qty),
-                    Some(limit),
-                    Some(stop),
-                    Some(id),
-                    Some(oca),
-                ) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        let direction = if dir == 0 {
-                            crate::strategy::StrategyDirection::Long
-                        } else {
-                            crate::strategy::StrategyDirection::Short
-                        };
-                        strategy_commands.push(crate::strategy::StrategyCommand::EntryOrder {
-                            bar_index: bar_idx as usize,
-                            id,
-                            direction,
-                            qty,
-                            limit_price: limit.is_finite().then_some(limit),
-                            stop_price: stop.is_finite().then_some(stop),
-                            oca_group: (!oca.is_empty()).then_some(oca),
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                _ => false,
-            },
-            OP_STRATEGY_EXIT_TRAILING => match (
-                cursor.u32(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.f64(),
-                cursor.text(),
-                cursor.text(),
-            ) {
-                (
-                    Some(bar_idx),
-                    Some(tp),
-                    Some(sl),
-                    Some(trail_price),
-                    Some(trail_offset),
-                    Some(id),
-                    Some(from_entry),
-                ) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        strategy_commands.push(crate::strategy::StrategyCommand::ExitTrailing {
-                            bar_index: bar_idx as usize,
-                            id,
-                            from_entry,
-                            profit_price: tp.is_finite().then_some(tp),
-                            loss_price: sl.is_finite().then_some(sl),
-                            trail_price: trail_price.is_finite().then_some(trail_price),
-                            trail_offset: trail_offset.is_finite().then_some(trail_offset),
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                _ => false,
-            },
-            OP_STRATEGY_CANCEL => match (cursor.u32(), cursor.text()) {
-                (Some(bar_idx), Some(id)) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        strategy_commands.push(crate::strategy::StrategyCommand::Cancel {
-                            bar_index: bar_idx as usize,
-                            id,
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                _ => false,
-            },
-            OP_STRATEGY_CANCEL_ALL => match cursor.u32() {
-                Some(bar_idx) => {
-                    if strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
-                        strategy_commands.push(crate::strategy::StrategyCommand::CancelAll {
-                            bar_index: bar_idx as usize,
-                        });
-                    } else {
-                        commands_truncated = true;
-                    }
-                    true
-                }
-                None => false,
-            },
-            _ => false,
-        };
-        if !matches!(
-            op,
-            OP_KEYED_PREFIX | OP_ANCHOR_PREFIX | OP_BOX_TEXT_CTRL_PREFIX | OP_POLYLINE_FILL_PREFIX
-        ) {
-            pending_anchor = StudyHorizontalAnchor::Time;
-        }
-        if !ok {
+        if !decoder.decode_command(op, &mut cursor) {
             break;
         }
     }
+    decoder.finish(strategy_config)
+}
 
-    // Auto-emit crisp chart entry/exit markers for strategy trades when room remains in scene.
-    let strategy_report = if strategy_commands.is_empty() {
-        None
+impl SceneDecoder<'_> {
+    fn decode_command(&mut self, op: u8, cursor: &mut SceneCursor<'_>) -> bool {
+        let ok = match op {
+            OP_KEYED_PREFIX
+            | OP_ANCHOR_PREFIX
+            | OP_BOX_TEXT_CTRL_PREFIX
+            | OP_POLYLINE_FILL_PREFIX => return self.prefix(op, cursor).is_some(),
+            OP_DELETE_KEYED => {
+                self.pending_box_text_ctrl = None;
+                self.pending_poly_fill = None;
+                let Some(key) = cursor.u64() else {
+                    return false;
+                };
+                self.scene.deleted_keys.push(key);
+                true
+            }
+            OP_BOX | OP_BOX_EX => {
+                self.pending_box_text_ctrl = None;
+                if op == OP_BOX {
+                    self.decode_box_cmd(cursor)
+                } else {
+                    self.decode_box_ex_cmd(cursor)
+                }
+            }
+            OP_BOX_V2 => self.decode_box_v2_cmd(cursor).is_some(),
+            OP_LINE => {
+                let before = self.scene.objects.len();
+                let decoded = self.decode_line_cmd(cursor);
+                if decoded && self.scene.objects.len() > before {
+                    self.line_obj_indices.push(before);
+                }
+                decoded
+            }
+            OP_LINE_FILL => self.line_fill(cursor).is_some(),
+            OP_POLYLINE => self.decode_polyline_cmd(cursor),
+            OP_CIRCLE_V1 => self.decode_circle_cmd(cursor).is_some(),
+            OP_LABEL | OP_LABEL_V2 => self.decode_label_cmd(cursor, op == OP_LABEL_V2),
+            OP_PLOT_SHAPE | OP_PLOT_SHAPE_V2 => {
+                self.decode_plot_shape_cmd(cursor, op == OP_PLOT_SHAPE_V2)
+            }
+            OP_TABLE_CELL | OP_TABLE_CELL_V2 => {
+                decode_table_cell_cmd(cursor, &mut self.tables, op == OP_TABLE_CELL_V2)
+            }
+            OP_BAR_COLOR | OP_BG_COLOR | OP_PLOT_COLOR | OP_FILL_COLOR => {
+                self.color(op, cursor).is_some()
+            }
+            OP_PLOT_CANDLE => self.candle(cursor).is_some(),
+            OP_ALERT => decode_alert_cmd(
+                cursor,
+                &self.bars.timestamps_unix_nanos,
+                &mut self.scene.alerts,
+            ),
+            OP_LOG => decode_log_cmd(cursor, &mut self.scene.logs),
+            _ => self.strategy_command(op, cursor).is_some(),
+        };
+        self.pending_anchor = StudyHorizontalAnchor::Time;
+        ok
+    }
+
+    fn prefix(&mut self, op: u8, cursor: &mut SceneCursor<'_>) -> Option<()> {
+        match op {
+            OP_KEYED_PREFIX => self.pending_key = Some(cursor.u64()?),
+            OP_ANCHOR_PREFIX => self.pending_anchor = decode_horizontal_anchor(cursor.u8()?),
+            OP_BOX_TEXT_CTRL_PREFIX => {
+                self.pending_box_text_ctrl = Some((
+                    decode_text_overflow(cursor.u8()?),
+                    cursor.u32()?.cast_signed().max(0),
+                    cursor.u8()? != 0,
+                ));
+            }
+            OP_POLYLINE_FILL_PREFIX => {
+                self.pending_poly_fill = Some(unpack_study_color(cursor.u32()?));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn line_fill(&mut self, cursor: &mut SceneCursor<'_>) -> Option<()> {
+        let a = cursor.u32()? as usize;
+        let b = cursor.u32()? as usize;
+        let color = cursor.u32()?;
+        if let (Some(&first), Some(&second)) =
+            (self.line_obj_indices.get(a), self.line_obj_indices.get(b))
+            && first != second
+        {
+            self.scene
+                .line_fills
+                .push((first, second, unpack_study_color(color)));
+        }
+        Some(())
+    }
+
+    fn color(&mut self, op: u8, cursor: &mut SceneCursor<'_>) -> Option<()> {
+        match op {
+            OP_BAR_COLOR | OP_BG_COLOR => {
+                let colors = if op == OP_BAR_COLOR {
+                    &mut self.scene.bar_colors
+                } else {
+                    &mut self.scene.bg_colors
+                };
+                colors.push((cursor.u32()? as usize, unpack_study_color(cursor.u32()?)));
+            }
+            OP_PLOT_COLOR | OP_FILL_COLOR => {
+                let colors = if op == OP_PLOT_COLOR {
+                    &mut self.scene.plot_colors
+                } else {
+                    &mut self.scene.fill_bar_colors
+                };
+                colors.push((
+                    usize::from(cursor.u8()?),
+                    cursor.u32()? as usize,
+                    unpack_study_color(cursor.u32()?),
+                ));
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn candle(&mut self, cursor: &mut SceneCursor<'_>) -> Option<()> {
+        let bar_idx = cursor.u32()?;
+        let as_bars = cursor.u8()?;
+        let o = cursor.f64()?;
+        let h = cursor.f64()?;
+        let l = cursor.f64()?;
+        let c = cursor.f64()?;
+        let body_c = cursor.u32()?;
+        let wick_c = cursor.u32()?;
+        let border_c = cursor.u32()?;
+        if o.is_finite()
+            && h.is_finite()
+            && l.is_finite()
+            && c.is_finite()
+            && let Some(&ts) = self.bars.timestamps_unix_nanos.get(bar_idx as usize)
+        {
+            self.scene.candles.push((
+                bar_idx as usize,
+                as_bars != 0,
+                StudyCandleBar {
+                    timestamp_unix_nanos: ts,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c,
+                    body_color: ((body_c & 0xFF) != 0).then(|| unpack_study_color(body_c)),
+                    wick_color: ((wick_c & 0xFF) != 0).then(|| unpack_study_color(wick_c)),
+                    border_color: ((border_c & 0xFF) != 0).then(|| unpack_study_color(border_c)),
+                },
+            ));
+        }
+        Some(())
+    }
+
+    fn strategy_command(&mut self, op: u8, cursor: &mut SceneCursor<'_>) -> Option<()> {
+        use crate::strategy::StrategyCommand;
+        let command = match op {
+            OP_STRATEGY_ENTRY | OP_STRATEGY_ENTRY_EX => {
+                read_strategy_entry(cursor, op == OP_STRATEGY_ENTRY_EX)?
+            }
+            OP_STRATEGY_EXIT | OP_STRATEGY_EXIT_TRAILING => {
+                read_strategy_exit(cursor, op == OP_STRATEGY_EXIT_TRAILING)?
+            }
+            OP_STRATEGY_CLOSE => StrategyCommand::Close {
+                bar_index: cursor.u32()? as usize,
+                id: cursor.text()?,
+            },
+            OP_STRATEGY_CLOSE_ALL => StrategyCommand::CloseAll {
+                bar_index: cursor.u32()? as usize,
+            },
+            OP_STRATEGY_CANCEL => StrategyCommand::Cancel {
+                bar_index: cursor.u32()? as usize,
+                id: cursor.text()?,
+            },
+            OP_STRATEGY_CANCEL_ALL => StrategyCommand::CancelAll {
+                bar_index: cursor.u32()? as usize,
+            },
+            _ => return None,
+        };
+        if self.strategy_commands.len() < crate::strategy::MAX_STRATEGY_TRADES * 2 {
+            self.strategy_commands.push(command);
+        } else {
+            self.commands_truncated = true;
+        }
+        Some(())
+    }
+
+    fn finish(mut self, config: crate::strategy::StrategyConfig) -> DecodedWasmScene {
+        if !self.strategy_commands.is_empty() {
+            let mut report =
+                crate::strategy::evaluate_strategy(self.bars, &self.strategy_commands, config);
+            report.commands_truncated = self.commands_truncated;
+            self.scene.add_strategy_markers(&report);
+            self.scene.strategy_report = Some(report);
+        }
+        for table in self.tables.into_values() {
+            if self.scene.objects.len() < MAXIMUM_STUDY_SCENE_OBJECTS {
+                self.scene.objects.push(StudySceneObject::Table(table));
+                self.scene.object_keys.push(None);
+            }
+        }
+        self.scene
+    }
+}
+
+fn read_strategy_entry(
+    cursor: &mut SceneCursor<'_>,
+    extended: bool,
+) -> Option<crate::strategy::StrategyCommand> {
+    use crate::strategy::{StrategyCommand, StrategyDirection};
+    let bar_index = cursor.u32()? as usize;
+    let direction = if cursor.u8()? == 0 {
+        StrategyDirection::Long
     } else {
-        let mut report =
-            crate::strategy::evaluate_strategy(bars, &strategy_commands, strategy_config);
-        report.commands_truncated = commands_truncated;
+        StrategyDirection::Short
+    };
+    let qty = cursor.f64()?;
+    let limit = cursor.f64()?;
+    let limit_price = limit.is_finite().then_some(limit);
+    if extended {
+        let stop = cursor.f64()?;
+        let id = cursor.text()?;
+        let oca = cursor.text()?;
+        Some(StrategyCommand::EntryOrder {
+            bar_index,
+            id,
+            direction,
+            qty,
+            limit_price,
+            stop_price: stop.is_finite().then_some(stop),
+            oca_group: (!oca.is_empty()).then_some(oca),
+        })
+    } else {
+        Some(StrategyCommand::Entry {
+            bar_index,
+            id: cursor.text()?,
+            direction,
+            qty,
+            limit_price,
+        })
+    }
+}
+
+fn read_strategy_exit(
+    cursor: &mut SceneCursor<'_>,
+    trailing: bool,
+) -> Option<crate::strategy::StrategyCommand> {
+    use crate::strategy::StrategyCommand;
+    let bar_index = cursor.u32()? as usize;
+    let tp = cursor.f64()?;
+    let sl = cursor.f64()?;
+    let profit_price = tp.is_finite().then_some(tp);
+    let loss_price = sl.is_finite().then_some(sl);
+    if trailing {
+        let trail_price = cursor.f64()?;
+        let trail_offset = cursor.f64()?;
+        Some(StrategyCommand::ExitTrailing {
+            bar_index,
+            id: cursor.text()?,
+            from_entry: cursor.text()?,
+            profit_price,
+            loss_price,
+            trail_price: trail_price.is_finite().then_some(trail_price),
+            trail_offset: trail_offset.is_finite().then_some(trail_offset),
+        })
+    } else {
+        Some(StrategyCommand::Exit {
+            bar_index,
+            id: cursor.text()?,
+            from_entry: cursor.text()?,
+            profit_price,
+            loss_price,
+        })
+    }
+}
+
+impl DecodedWasmScene {
+    fn add_strategy_markers(&mut self, report: &crate::strategy::StrategyReport) {
         for trade in report.trades.iter().rev().take(128).rev() {
-            if objects.len() + 2 > MAXIMUM_STUDY_SCENE_OBJECTS {
+            if self.objects.len() + 2 > MAXIMUM_STUDY_SCENE_OBJECTS {
                 break;
             }
             let (entry_style, entry_color, entry_label) = match trade.direction {
@@ -5726,7 +5478,7 @@ fn decode_wasm_scene_commands_with_config(
                     format!("S {}", trade.entry_id),
                 ),
             };
-            objects.push(StudySceneObject::Label(StudyLabelObject {
+            self.objects.push(StudySceneObject::Label(StudyLabelObject {
                 point: StudyPoint::new(trade.entry_timestamp_ns, trade.entry_price),
                 text: entry_label,
                 style: entry_style,
@@ -5735,13 +5487,13 @@ fn decode_wasm_scene_commands_with_config(
                 text_color: StudyColor::rgb(255, 255, 255),
                 x_anchor: StudyHorizontalAnchor::Time,
             }));
-            object_keys.push(None);
+            self.object_keys.push(None);
             let exit_color = if trade.net_pnl >= 0.0 {
                 StudyColor::rgb(34, 197, 94)
             } else {
                 StudyColor::rgb(239, 68, 68)
             };
-            objects.push(StudySceneObject::Label(StudyLabelObject {
+            self.objects.push(StudySceneObject::Label(StudyLabelObject {
                 point: StudyPoint::new(trade.exit_timestamp_ns, trade.exit_price),
                 text: format!("{:+.2}", trade.net_pnl),
                 style: StudyLabelStyle::LabelDown,
@@ -5750,30 +5502,8 @@ fn decode_wasm_scene_commands_with_config(
                 text_color: StudyColor::rgb(255, 255, 255),
                 x_anchor: StudyHorizontalAnchor::Time,
             }));
-            object_keys.push(None);
+            self.object_keys.push(None);
         }
-        Some(report)
-    };
-
-    for table in tables.into_values() {
-        if objects.len() < MAXIMUM_STUDY_SCENE_OBJECTS {
-            objects.push(StudySceneObject::Table(table));
-            object_keys.push(None);
-        }
-    }
-    DecodedWasmScene {
-        objects,
-        object_keys,
-        deleted_keys,
-        line_fills,
-        bar_colors,
-        bg_colors,
-        plot_colors,
-        fill_bar_colors,
-        candles,
-        alerts,
-        logs,
-        strategy_report,
     }
 }
 
@@ -5851,7 +5581,6 @@ fn reconcile_wasm_scene(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_decoded_wasm_scene(
     context: &mut StudyExecutionContext<'_>,
     decoded: DecodedWasmScene,
@@ -6009,6 +5738,20 @@ fn classify_wasmi_error(err: &wasmi::Error, is_instantiation: bool) -> WasmSandb
 mod tests {
     use super::*;
     use crate::toolchain::{PreviewFixturePreset, StudyPreviewFixture};
+
+    #[test]
+    fn scene_time_interpolates_and_saturates_finite_offsets() {
+        let time = |coord| bar_coord_to_unix_nanos(&[-5, 10, 30], 10, coord);
+        assert_eq!(time(-0.5), Some(-10));
+        assert_eq!(time(0.5), Some(3));
+        assert_eq!(time(1.5), Some(20));
+        assert_eq!(time(2.5), Some(35));
+        assert_eq!(time(-1.0e30), Some(i64::MIN));
+        assert_eq!(time(1.0e30), Some(i64::MAX));
+        assert_eq!(time(f64::MAX), None);
+        assert_eq!(time(f64::NAN), None);
+        assert_eq!(bar_coord_to_unix_nanos(&[], 10, 0.0), None);
+    }
 
     /// Valid ABI v1 module that computes `(high + low) / 2.0` (HL2 midpoint) for every bar.
     const VALID_HL2_WAT: &str = r#"
@@ -6220,9 +5963,17 @@ mod tests {
             buf.push(OP_ALERT);
             buf.extend_from_slice(&(i % 3).to_le_bytes());
             buf.push((i % 3) as u8);
-            buf.extend_from_slice(&u16::try_from(cond.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(
+                &u16::try_from(cond.len())
+                    .expect("fixture fits u16")
+                    .to_le_bytes(),
+            );
             buf.extend_from_slice(cond.as_bytes());
-            buf.extend_from_slice(&u16::try_from(msg.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(
+                &u16::try_from(msg.len())
+                    .expect("fixture fits u16")
+                    .to_le_bytes(),
+            );
             buf.extend_from_slice(msg.as_bytes());
         }
 
@@ -6230,7 +5981,11 @@ mod tests {
         for (level, text) in [(0_u8, "hello"), (1_u8, "careful"), (2_u8, "boom")] {
             buf.push(OP_LOG);
             buf.push(level);
-            buf.extend_from_slice(&u16::try_from(text.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(
+                &u16::try_from(text.len())
+                    .expect("fixture fits u16")
+                    .to_le_bytes(),
+            );
             buf.extend_from_slice(text.as_bytes());
         }
 
@@ -6268,20 +6023,7 @@ mod tests {
             close: vec![10100, 10200, 10300],
             volume: vec![10, 20, 30],
         };
-        let mut buf = Vec::new();
-        // OP_BOX_EX with text & dashed border
-        buf.push(OP_BOX_EX);
-        buf.extend_from_slice(&0.0_f64.to_le_bytes());
-        buf.extend_from_slice(&105.0_f64.to_le_bytes());
-        buf.extend_from_slice(&2.0_f64.to_le_bytes());
-        buf.extend_from_slice(&100.0_f64.to_le_bytes());
-        buf.extend_from_slice(&0x22c5_5eff_u32.to_le_bytes());
-        buf.extend_from_slice(&0x22c5_5e40_u32.to_le_bytes());
-        buf.push(1);
-        buf.push(1); // dashed
-        buf.extend_from_slice(&0xffff_ffff_u32.to_le_bytes());
-        buf.extend_from_slice(&3_u16.to_le_bytes());
-        buf.extend_from_slice(b"FVG");
+        let mut buf = dashed_box_command();
 
         // Two OP_LINEs + OP_LINE_FILL between them
         for y in [105.0_f64, 100.0_f64] {
@@ -6343,6 +6085,52 @@ mod tests {
         }
     }
 
+    fn dashed_box_command() -> Vec<u8> {
+        let mut buf = Vec::new();
+        // OP_BOX_EX with text & dashed border
+        buf.push(OP_BOX_EX);
+        buf.extend_from_slice(&0.0_f64.to_le_bytes());
+        buf.extend_from_slice(&105.0_f64.to_le_bytes());
+        buf.extend_from_slice(&2.0_f64.to_le_bytes());
+        buf.extend_from_slice(&100.0_f64.to_le_bytes());
+        buf.extend_from_slice(&0x22c5_5eff_u32.to_le_bytes());
+        buf.extend_from_slice(&0x22c5_5e40_u32.to_le_bytes());
+        buf.push(1);
+        buf.push(1); // dashed
+        buf.extend_from_slice(&0xffff_ffff_u32.to_le_bytes());
+        buf.extend_from_slice(&3_u16.to_le_bytes());
+        buf.extend_from_slice(b"FVG");
+        buf
+    }
+
+    #[test]
+    fn truncated_box_does_not_consume_a_previous_object_or_publish_a_partial_one() {
+        let bars = StudySandboxColumnarBars {
+            price_scale: 2,
+            quantity_scale: 0,
+            timestamps_unix_nanos: vec![1_000_000_000_i64, 2_000_000_000, 3_000_000_000],
+            open: vec![10000, 10100, 10200],
+            high: vec![10500, 10600, 10700],
+            low: vec![9900, 10000, 10100],
+            close: vec![10100, 10200, 10300],
+            volume: vec![10, 20, 30],
+        };
+        let command = dashed_box_command();
+        for end in 0..command.len() {
+            let mut bytes = command.clone();
+            bytes.push(OP_KEYED_PREFIX);
+            bytes.extend_from_slice(&17_u64.to_le_bytes());
+            bytes.extend_from_slice(&command[..end]);
+            let decoded = decode_wasm_scene_commands_with_config(
+                &bytes,
+                &bars,
+                crate::strategy::StrategyConfig::default(),
+            );
+            assert_eq!(decoded.objects.len(), 1, "truncation at byte {end}");
+            assert_eq!(decoded.object_keys, [None]);
+        }
+    }
+
     #[test]
     fn incremental_wasm_host_transaction_rolls_back_memory_on_failure_and_restores() {
         // Minimal WAT module exporting `aeris_study_on_bar` that increments an i32 counter in
@@ -6382,24 +6170,29 @@ mod tests {
             .expect("instantiates");
 
         // Step 1 succeeds: counter becomes 1.
-        let (v1, _) = inst
-            .step_bar(0, true, true, 10.0, 11.0, 9.0, 10.5, 1.0, 100, 1)
-            .expect("step 1");
+        let step = |bar_index, timestamp_ns| WasmBarStep {
+            bar_index,
+            timestamp_ns,
+            is_new_bar: true,
+            is_confirmed: true,
+            open: 10.0,
+            high: 11.0,
+            low: 9.0,
+            close: 10.5,
+            volume: 1.0,
+        };
+        let (v1, _) = inst.step_bar(step(0, 100), 1).expect("step 1");
         assert_eq!(v1, vec![Some(1.0)]);
         let (total, prefix) = inst.snapshot_memory_trimmed();
 
         // Step 2 mutates linear memory to 2.
-        let (v2, _) = inst
-            .step_bar(1, true, true, 10.0, 11.0, 9.0, 10.5, 1.0, 200, 1)
-            .expect("step 2");
+        let (v2, _) = inst.step_bar(step(1, 200), 1).expect("step 2");
         assert_eq!(v2, vec![Some(2.0)]);
 
         // Host transaction rollback restores linear memory back to snapshot (counter = 1).
         inst.restore_memory_trimmed(total, &prefix)
             .expect("restores snapshot");
-        let (v3, _) = inst
-            .step_bar(1, true, true, 10.0, 11.0, 9.0, 10.5, 1.0, 200, 1)
-            .expect("step after rollback");
+        let (v3, _) = inst.step_bar(step(1, 200), 1).expect("step after rollback");
         assert_eq!(v3, vec![Some(2.0)]);
     }
 
@@ -6415,29 +6208,7 @@ mod tests {
             close: vec![10_100, 10_200],
             volume: vec![10, 20],
         };
-        let mut buf = Vec::new();
-        // 1. Right-edge clamped BoxZone with box text control prefix (0px .. 64.5px from right price axis)
-        buf.push(OP_ANCHOR_PREFIX);
-        buf.push(2); // RightEdgePx
-        buf.push(OP_BOX_TEXT_CTRL_PREFIX);
-        buf.push(1); // StudyTextOverflow::Hide
-        buf.extend_from_slice(&4_000_i32.to_le_bytes());
-        buf.push(0); // auto_contrast = false
-        buf.push(OP_BOX_V2);
-        buf.extend_from_slice(&0.0_f64.to_le_bytes());
-        buf.extend_from_slice(&102.0_f64.to_le_bytes());
-        buf.extend_from_slice(&64.5_f64.to_le_bytes());
-        buf.extend_from_slice(&100.0_f64.to_le_bytes());
-        buf.extend_from_slice(&0x00E5_FFFF_u32.to_le_bytes());
-        buf.extend_from_slice(&0x00E5_FF88_u32.to_le_bytes());
-        buf.push(1);
-        buf.push(0);
-        buf.push(0);
-        buf.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
-        buf.push(1);
-        buf.push(1);
-        buf.push(2);
-        buf.extend_from_slice(&0_u16.to_le_bytes());
+        let mut buf = right_edge_box_command();
 
         // 2. Left-edge clamped Polyline (0px .. 90px from left edge)
         buf.push(OP_ANCHOR_PREFIX);
@@ -6493,5 +6264,33 @@ mod tests {
             }
             other => panic!("expected time-anchored line, got {other:?}"),
         }
+    }
+
+    fn right_edge_box_command() -> Vec<u8> {
+        // 1. Right-edge clamped BoxZone with box text control prefix (0px .. 64.5px from right price axis)
+        let mut buf = vec![
+            OP_ANCHOR_PREFIX,
+            2, // RightEdgePx
+            OP_BOX_TEXT_CTRL_PREFIX,
+            1, // StudyTextOverflow::Hide
+        ];
+        buf.extend_from_slice(&4_000_i32.to_le_bytes());
+        buf.push(0); // auto_contrast = false
+        buf.push(OP_BOX_V2);
+        buf.extend_from_slice(&0.0_f64.to_le_bytes());
+        buf.extend_from_slice(&102.0_f64.to_le_bytes());
+        buf.extend_from_slice(&64.5_f64.to_le_bytes());
+        buf.extend_from_slice(&100.0_f64.to_le_bytes());
+        buf.extend_from_slice(&0x00E5_FFFF_u32.to_le_bytes());
+        buf.extend_from_slice(&0x00E5_FF88_u32.to_le_bytes());
+        buf.push(1);
+        buf.push(0);
+        buf.push(0);
+        buf.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
+        buf.push(1);
+        buf.push(1);
+        buf.push(2);
+        buf.extend_from_slice(&0_u16.to_le_bytes());
+        buf
     }
 }

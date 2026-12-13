@@ -180,11 +180,14 @@ pub struct TooltipSpec {
     placement: TooltipPlacement,
 }
 
+type TooltipLabel = Arc<dyn Fn(&App) -> SharedString>;
+type TooltipBody = Arc<dyn Fn(&AerisTheme) -> AnyElement>;
+
 #[derive(Clone)]
 enum TooltipContent {
     Static(SharedString),
-    Dynamic(Arc<dyn Fn(&App) -> SharedString>),
-    Rich(Arc<dyn Fn(&AerisTheme) -> AnyElement>),
+    Dynamic(TooltipLabel),
+    Rich(TooltipBody),
 }
 
 impl TooltipSpec {
@@ -363,7 +366,7 @@ where
     let state = window.use_keyed_state(id, cx, |_, _| TooltipState::default());
     let (visibility, trigger_bounds) = {
         let state = state.read(cx);
-        (state.visibility(), state.trigger_bounds.clone())
+        (state.visibility(), Rc::clone(&state.trigger_bounds))
     };
     let layer = visibility
         .zip(trigger_bounds.get())

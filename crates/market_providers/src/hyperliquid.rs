@@ -25,7 +25,7 @@ use aeris_market_runtime::{
     ProviderCatalogSymbol, ProviderConnectionKind, ProviderDailyBarCadence, ProviderFeedLevel,
     ProviderPresentationDescriptor,
     plugin::{
-        ActiveWorkerGuard, AlertDemandUpdate, COMMAND_CAPACITY, CalendarBarStamp,
+        ActiveWorkerGuard, AlertDemandUpdate, COMMAND_CAPACITY, CalendarBarStamp, CandleAdmission,
         CandleDemandPolicy, CatalogPublisher, CatalogSessionBinding, ConcurrencyLimits,
         DemandFlushPolicy, DepthCapabilities, DisplayDepthRequest, HistoryRequest, HistorySnapshot,
         HistorySource, LiveModel, ProviderCapabilities, ProviderCatalogChannelImpl,
@@ -125,7 +125,7 @@ const HYPERLIQUID_CAPABILITIES: ProviderCapabilities = ProviderCapabilities {
     live_model: LiveModel::ProviderCandles,
     calendar_bar_stamp: CalendarBarStamp::TradingDateMidnightUtc,
     overflow_recovery_detail: "Local market event queue overflow; repairing continuity",
-    candle_requires_connected: true,
+    candle_admission: CandleAdmission::Connected,
     candle_correction_detail: "Hyperliquid candle replacement requires covering history",
     candle_wire_interval: Some(hyperliquid_candle_interval),
     candle_demand_policy: CandleDemandPolicy::ReconcileAfterSelection,
@@ -184,18 +184,10 @@ pub(crate) fn hyperliquid_wire(demand: &ProviderDemand) -> HyperliquidDemand {
     let mut quotes = BTreeSet::new();
     let mut books = BTreeSet::new();
     for (series, streams, instrument) in &demand.candle_series {
-        let (Ok(price_scale), Ok(quantity_scale)) = (
-            u8::try_from(instrument.price_scale),
-            u8::try_from(instrument.quantity_scale),
-        ) else {
+        let Some(mapping) =
+            wire_instrument(instrument, &series.instrument_id, &series.entitlement_id)
+        else {
             continue;
-        };
-        let mapping = HyperliquidInstrumentDemand {
-            wire_coin: instrument.provider_symbol.clone(),
-            instrument_id: series.instrument_id.clone(),
-            entitlement_id: series.entitlement_id.clone(),
-            price_scale,
-            quantity_scale,
         };
         if streams.contains(MarketStream::Bars) {
             if let Ok(interval) = hyperliquid_interval_for_period(series.period) {
@@ -219,43 +211,23 @@ pub(crate) fn hyperliquid_wire(demand: &ProviderDemand) -> HyperliquidDemand {
     }
     for requested in &demand.instruments {
         let instrument = &requested.instrument;
-        let (Ok(price_scale), Ok(quantity_scale)) = (
-            u8::try_from(instrument.price_scale),
-            u8::try_from(instrument.quantity_scale),
+        let Some(mapping) = wire_instrument(
+            instrument,
+            &instrument.instrument_id,
+            &instrument.entitlement_id,
         ) else {
             continue;
-        };
-        let mapping = HyperliquidInstrumentDemand {
-            wire_coin: instrument.provider_symbol.clone(),
-            instrument_id: instrument.instrument_id.clone(),
-            entitlement_id: instrument.entitlement_id.clone(),
-            price_scale,
-            quantity_scale,
         };
         if requested.streams.contains(MarketStream::Quotes)
             || requested.streams.contains(MarketStream::Depth)
         {
             quotes.insert(mapping.clone());
         }
+        if requested.streams.contains(MarketStream::Trades) {
+            trades.insert(mapping.clone());
+        }
         if requested.streams.contains(MarketStream::Depth) {
             books.insert(mapping);
-        }
-    }
-    for requested in &demand.instruments {
-        if requested.streams.contains(MarketStream::Trades) {
-            let instrument = &requested.instrument;
-            if let (Ok(price_scale), Ok(quantity_scale)) = (
-                u8::try_from(instrument.price_scale),
-                u8::try_from(instrument.quantity_scale),
-            ) {
-                trades.insert(HyperliquidInstrumentDemand {
-                    wire_coin: instrument.provider_symbol.clone(),
-                    instrument_id: instrument.instrument_id.clone(),
-                    entitlement_id: instrument.entitlement_id.clone(),
-                    price_scale,
-                    quantity_scale,
-                });
-            }
         }
     }
     HyperliquidDemand {
@@ -264,6 +236,20 @@ pub(crate) fn hyperliquid_wire(demand: &ProviderDemand) -> HyperliquidDemand {
         quotes: quotes.into_iter().collect(),
         books: books.into_iter().collect(),
     }
+}
+
+fn wire_instrument(
+    instrument: &aeris_contracts::InstallProviderInstrument,
+    instrument_id: &str,
+    entitlement_id: &str,
+) -> Option<HyperliquidInstrumentDemand> {
+    Some(HyperliquidInstrumentDemand {
+        wire_coin: instrument.provider_symbol.clone(),
+        instrument_id: instrument_id.to_owned(),
+        entitlement_id: entitlement_id.to_owned(),
+        price_scale: u8::try_from(instrument.price_scale).ok()?,
+        quantity_scale: u8::try_from(instrument.quantity_scale).ok()?,
+    })
 }
 
 pub(crate) struct HyperliquidSession {
@@ -472,16 +458,15 @@ fn start_hyperliquid_runtime(
     let mut started = handle.start_history_runtime(spec)?;
     let wake = handle.wake();
     let active_workers = handle.active_workers();
-    let reconnect_delay = if enabled {
-        match handle.configured_reconnect_delay(descriptor.id) {
-            Ok(delay) => Some(delay),
-            Err(error) => {
-                started.cancel_and_join();
-                return Err(error);
-            }
+    let reconnect_delay = enabled
+        .then(|| handle.configured_reconnect_delay(descriptor.id))
+        .transpose();
+    let reconnect_delay = match reconnect_delay {
+        Ok(delay) => delay,
+        Err(error) => {
+            started.cancel_and_join();
+            return Err(error);
         }
-    } else {
-        None
     };
     let (catalog_events_tx, catalog_events) = mpsc::sync_channel(COMMAND_CAPACITY);
     // Scan publications share the catalog channel, so its overflow rejects pending scans too.
@@ -495,51 +480,19 @@ fn start_hyperliquid_runtime(
     let (realtime_controls, realtime_controls_rx) = mpsc::sync_channel(REALTIME_CONTROL_CAPACITY);
     let (display_events_tx, display_events) = mpsc::sync_channel(REALTIME_CAPACITY);
     let (display_controls, display_controls_rx) = mpsc::sync_channel(REALTIME_CONTROL_CAPACITY);
-    // One generation counter shared by the catalog thread (install
-    // stamping) and the realtime thread (socket sessions). The realtime
-    // thread owns it: every connection publishes its generation here.
-    let ws_generation = Arc::new(AtomicU64::new(1));
-    if enabled {
-        let Some(reconnect_delay) = reconnect_delay else {
-            started.cancel_and_join();
-            return Err("Provider reconnect policy is unavailable".to_string());
-        };
-        if let Err(error) =
-            spawn_hyperliquid_scan(&mut started, &active_workers, scan_jobs_rx, scan_events_tx)
-        {
-            started.cancel_and_join();
-            return Err(error.to_string());
-        }
-        if let Err(error) = spawn_hyperliquid_catalog(
-            &mut started,
-            &active_workers,
+    if let Some(reconnect_delay) = reconnect_delay {
+        let workers = HyperliquidWorkers {
             catalog_controls_rx,
             catalog_events_tx,
             scan_jobs,
-            Arc::clone(&ws_generation),
-        ) {
-            started.cancel_and_join();
-            return Err(error.to_string());
-        }
-        if let Err(error) = spawn_hyperliquid_provider(
-            &mut started,
-            &active_workers,
+            scan_jobs_rx,
+            scan_events_tx,
             realtime_controls_rx,
             realtime_events_tx,
-            ws_generation,
-            wake.clone(),
-        ) {
-            started.cancel_and_join();
-            return Err(error.to_string());
-        }
-        if let Err(error) = spawn_hyperliquid_display_depth(
-            &mut started,
-            &active_workers,
             display_controls_rx,
             display_events_tx,
-            wake,
-            reconnect_delay,
-        ) {
+        };
+        if let Err(error) = workers.start(&mut started, &active_workers, wake, reconnect_delay) {
             started.cancel_and_join();
             return Err(error.to_string());
         }
@@ -563,6 +516,63 @@ fn start_hyperliquid_runtime(
         },
         workers: started.workers,
     })
+}
+
+struct HyperliquidWorkers {
+    catalog_controls_rx: mpsc::Receiver<HyperliquidCatalogControl>,
+    catalog_events_tx: CatalogPublisher<HyperliquidCatalogEvent>,
+    scan_jobs: mpsc::SyncSender<HyperliquidScanJob>,
+    scan_jobs_rx: mpsc::Receiver<HyperliquidScanJob>,
+    scan_events_tx: CatalogPublisher<HyperliquidCatalogEvent>,
+    realtime_controls_rx: mpsc::Receiver<HyperliquidRealtimeControl>,
+    realtime_events_tx: mpsc::SyncSender<Fenced<ProviderTag, HyperliquidRealtimeEvent>>,
+    display_controls_rx: mpsc::Receiver<HyperliquidDisplayDepthControl>,
+    display_events_tx: mpsc::SyncSender<HyperliquidDisplayDepthEvent>,
+}
+
+impl HyperliquidWorkers {
+    fn start(
+        self,
+        started: &mut StartedProviderRuntime,
+        active_workers: &Arc<Mutex<BTreeSet<String>>>,
+        wake: ProviderCoordinatorWake,
+        reconnect_delay: Duration,
+    ) -> std::io::Result<()> {
+        // One generation counter shared by the catalog thread (install
+        // stamping) and the realtime thread (socket sessions). The realtime
+        // thread owns it: every connection publishes its generation here.
+        let ws_generation = Arc::new(AtomicU64::new(1));
+        spawn_hyperliquid_scan(
+            started,
+            active_workers,
+            self.scan_jobs_rx,
+            self.scan_events_tx,
+        )?;
+        spawn_hyperliquid_catalog(
+            started,
+            active_workers,
+            self.catalog_controls_rx,
+            self.catalog_events_tx,
+            self.scan_jobs,
+            Arc::clone(&ws_generation),
+        )?;
+        spawn_hyperliquid_provider(
+            started,
+            active_workers,
+            self.realtime_controls_rx,
+            self.realtime_events_tx,
+            ws_generation,
+            wake.clone(),
+        )?;
+        spawn_hyperliquid_display_depth(
+            started,
+            active_workers,
+            self.display_controls_rx,
+            self.display_events_tx,
+            wake,
+            reconnect_delay,
+        )
+    }
 }
 
 fn spawn_hyperliquid_catalog(

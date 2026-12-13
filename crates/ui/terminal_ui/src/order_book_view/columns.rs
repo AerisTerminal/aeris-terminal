@@ -259,19 +259,10 @@ impl OrderBookColumnVisibility {
 /// other, that side's trade cell is outlined. A price that traded on one side
 /// only is not an imbalance. The large-lot highlight outlines a resting bid or
 /// ask whose size is at least the threshold in whole instrument units.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct OrderBookHighlights {
     imbalance_ratio: Option<u32>,
     large_lot_quantity: Option<u32>,
-}
-
-impl Default for OrderBookHighlights {
-    fn default() -> Self {
-        Self {
-            imbalance_ratio: None,
-            large_lot_quantity: None,
-        }
-    }
 }
 
 impl OrderBookHighlights {

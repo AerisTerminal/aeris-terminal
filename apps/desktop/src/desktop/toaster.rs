@@ -905,18 +905,7 @@ impl Toaster {
         for item in announcements {
             match item {
                 trading_store::TradingAnnouncement::OrderEntryLoginFailed(reason) => {
-                    self.announce(
-                        host,
-                        ToastContent {
-                            kind: ToastKind::Notice,
-                            notice_key: None,
-                            tone: ToastTone::Warning,
-                            title: tr!(trading::ORDER_PLANT_OFFLINE).into(),
-                            description: Some(reason.clone().into()),
-                            lifetime: Some(ORDER_END_LIFETIME),
-                        },
-                        now,
-                    );
+                    self.announce(host, offline_notice(reason), now);
                 }
                 trading_store::TradingAnnouncement::Fill(fill) => {
                     if now_unix_nanos.saturating_sub(fill.execution_unix_nanos)
@@ -942,23 +931,7 @@ impl Toaster {
                     let (tone, title, description) =
                         order_warning_notice(event, order, &snapshot.accounts)
                             .or_else(|| order_end_notice(event, order, &snapshot.accounts))
-                            .unwrap_or_else(|| {
-                                let (title, tone) = match event.reason {
-                                    Some(aeris_trading::OrderEventReason::ProtectionNotPlaced) => {
-                                        (tr!(panels::TOAST_PROTECTION_NOT_PLACED), ToastTone::Loss)
-                                    }
-                                    Some(aeris_trading::OrderEventReason::KillSwitch) => {
-                                        (tr!(panels::TOAST_RISK_LOCK), ToastTone::Warning)
-                                    }
-                                    _ => (tr!(panels::TOAST_ORDER_REJECTED), ToastTone::Loss),
-                                };
-                                (
-                                    tone,
-                                    title.to_string(),
-                                    aeris_desktop::trading::order_event_detail_text(event)
-                                        .unwrap_or_default(),
-                                )
-                            });
+                            .unwrap_or_else(|| rejection_text(event));
                     if event.reason == Some(aeris_trading::OrderEventReason::RiskWarning)
                         && let Some(host) = host
                     {
@@ -1536,23 +1509,9 @@ fn toast_card<H: ToastHost>(
     // nothing reflows while it shrinks.
     let inset = (stack_width - frame.width) / 2.0;
     let id = toast.id;
-    let measure_host = host.clone();
     let press_host = host.clone();
     let release_host = host.clone();
-    let action_host = host.clone();
-    let action_key = toast.notice_key.clone();
-    toast_surface(theme)
-        .on_children_prepainted(move |bounds, _, cx| {
-            let Some(content) = bounds.first() else {
-                return;
-            };
-            let height = f32::from(content.size.height) + 2.0 * border;
-            measure_host.update(cx, |host, host_cx| {
-                if host.toaster_mut().measure(id, height, Instant::now()) {
-                    host_cx.notify();
-                }
-            });
-        })
+    measured_toast_surface(host, toast, theme, border)
         .id(("toast", id))
         .absolute()
         .top(px(frame.y))
@@ -1596,32 +1555,7 @@ fn toast_card<H: ToastHost>(
                 toast.tone,
                 toast.title.clone(),
                 toast.description.clone(),
-                action.map(|action| {
-                    div()
-                        .id(("toast_action", id))
-                        .debug_selector(|| "toast_action".into())
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            Button::new(("toast_notice_action", id), theme)
-                                .variant(ButtonVariant::Secondary)
-                                .button_size(ButtonSize::Sm)
-                                .label(action.label())
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let Some(key) = action_key.as_ref() else {
-                                        return;
-                                    };
-                                    action_host.update(cx, |host, host_cx| {
-                                        if host.toaster_mut().notice_action(key).as_ref()
-                                            == Some(&action)
-                                        {
-                                            host.activate_notice_action(action.clone(), host_cx);
-                                        }
-                                    });
-                                }),
-                        )
-                        .into_any_element()
-                }),
+                action.map(|action| toast_action(host, toast, action, theme)),
                 theme,
             )
             .absolute()
@@ -1631,6 +1565,84 @@ fn toast_card<H: ToastHost>(
             .opacity(frame.content_opacity),
         )
         .into_any_element()
+}
+fn rejection_text(event: &aeris_trading::OrderEvent) -> (ToastTone, String, String) {
+    let (title, tone) = match event.reason {
+        Some(aeris_trading::OrderEventReason::ProtectionNotPlaced) => {
+            (tr!(panels::TOAST_PROTECTION_NOT_PLACED), ToastTone::Loss)
+        }
+        Some(aeris_trading::OrderEventReason::KillSwitch) => {
+            (tr!(panels::TOAST_RISK_LOCK), ToastTone::Warning)
+        }
+        _ => (tr!(panels::TOAST_ORDER_REJECTED), ToastTone::Loss),
+    };
+    (
+        tone,
+        title.to_string(),
+        aeris_desktop::trading::order_event_detail_text(event).unwrap_or_default(),
+    )
+}
+fn measured_toast_surface<H: ToastHost>(
+    host: &Entity<H>,
+    toast: &Toast,
+    theme: &AerisTheme,
+    border: f32,
+) -> Div {
+    let id = toast.id;
+    let measure_host = host.clone();
+    toast_surface(theme).on_children_prepainted(move |bounds, _, cx| {
+        let Some(content) = bounds.first() else {
+            return;
+        };
+        let height = f32::from(content.size.height) + 2.0 * border;
+        measure_host.update(cx, |host, host_cx| {
+            if host.toaster_mut().measure(id, height, Instant::now()) {
+                host_cx.notify();
+            }
+        });
+    })
+}
+fn toast_action<H: ToastHost>(
+    host: &Entity<H>,
+    toast: &Toast,
+    action: NoticeAction,
+    theme: &AerisTheme,
+) -> AnyElement {
+    let id = toast.id;
+    let action_host = host.clone();
+    let action_key = toast.notice_key.clone();
+    div()
+        .id(("toast_action", id))
+        .debug_selector(|| "toast_action".into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Button::new(("toast_notice_action", id), theme)
+                .variant(ButtonVariant::Secondary)
+                .button_size(ButtonSize::Sm)
+                .label(action.label())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let Some(key) = action_key.as_ref() else {
+                        return;
+                    };
+                    action_host.update(cx, |host, host_cx| {
+                        if host.toaster_mut().notice_action(key).as_ref() == Some(&action) {
+                            host.activate_notice_action(action.clone(), host_cx);
+                        }
+                    });
+                }),
+        )
+        .into_any_element()
+}
+fn offline_notice(reason: &str) -> ToastContent {
+    ToastContent {
+        kind: ToastKind::Notice,
+        notice_key: None,
+        tone: ToastTone::Warning,
+        title: tr!(trading::ORDER_PLANT_OFFLINE).into(),
+        description: Some(reason.to_owned().into()),
+        lifetime: Some(ORDER_END_LIFETIME),
+    }
 }
 
 /// Follows the pointer anywhere in the window while a toast is being swiped, the way a pointer
@@ -2114,6 +2126,20 @@ mod tests {
         );
     }
 
+    fn fresh_order_events<'a>(
+        watch: &mut NewsWatch<aeris_trading::OrderEventId>,
+        revision: u64,
+        events: &'a [aeris_trading::OrderEvent],
+    ) -> Vec<&'a aeris_trading::OrderEvent> {
+        watch.fresh(
+            revision,
+            events,
+            |event| &event.id,
+            |event| event.event_unix_nanos,
+            NOW_UNIX,
+        )
+    }
+
     #[test]
     fn trading_projection_baseline_fill_and_broker_rejection_news() {
         use aeris_trading::OrderEventKind;
@@ -2131,18 +2157,7 @@ mod tests {
             "margin exceeded",
         );
         assert_eq!(fresh_ids(&mut fills, 10, &[]), Vec::<String>::new());
-        assert_eq!(
-            order_ends
-                .fresh(
-                    10,
-                    &[],
-                    |event: &aeris_trading::OrderEvent| &event.id,
-                    |event| event.event_unix_nanos,
-                    NOW_UNIX
-                )
-                .len(),
-            0
-        );
+        assert_eq!(fresh_order_events(&mut order_ends, 10, &[]).len(), 0);
         assert_eq!(
             fresh_ids(&mut fills, 11, std::slice::from_ref(&fill)),
             ["new-fill"]
@@ -2155,13 +2170,7 @@ mod tests {
             )
         );
         let events = [rejected];
-        let first = order_ends.fresh(
-            11,
-            &events,
-            |event| &event.id,
-            |event| event.event_unix_nanos,
-            NOW_UNIX,
-        );
+        let first = fresh_order_events(&mut order_ends, 11, &events);
         assert_eq!(first.len(), 1);
         assert_eq!(
             order_end_notice(first[0], None, &[]),
@@ -2175,18 +2184,7 @@ mod tests {
             fresh_ids(&mut fills, 11, std::slice::from_ref(&fill)),
             Vec::<String>::new()
         );
-        assert_eq!(
-            order_ends
-                .fresh(
-                    11,
-                    &events,
-                    |event| &event.id,
-                    |event| event.event_unix_nanos,
-                    NOW_UNIX
-                )
-                .len(),
-            0
-        );
+        assert_eq!(fresh_order_events(&mut order_ends, 11, &events).len(), 0);
     }
 
     fn order_event(

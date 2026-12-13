@@ -17,12 +17,24 @@ use aeris_observability::diagnostic;
 
 const MAXIMUM_CANONICAL_DEPTH_LEVELS: usize = 4_096;
 
+enum BookCoverage {
+    TopOnly,
+    Depth,
+}
+
+fn trade_time(trade: &MarketTrade) -> i64 {
+    let ts = &trade.metadata.timestamps;
+    ts.exchange_unix_nanos
+        .or(ts.provider_unix_nanos)
+        .unwrap_or(ts.received_unix_nanos)
+}
+
 /// Canonical per-instrument live bookkeeper owning L2 depth, market-by-order
 /// queues, top-of-book quote, bounded recent trade retention, and sweep windows.
 pub(super) struct ProviderOrderBook {
     pub(super) instrument: InstallProviderInstrument,
     pub(super) calendar: calendar::MarketCalendarService,
-    top_of_book_only: bool,
+    coverage: BookCoverage,
     /// Set while no current demand subscribes depth. Providers stop maintaining the
     /// canonical image then, so consumers receive only the live top of book.
     depth_unsubscribed: bool,
@@ -83,7 +95,11 @@ impl ProviderOrderBook {
         Self {
             instrument,
             calendar,
-            top_of_book_only,
+            coverage: if top_of_book_only {
+                BookCoverage::TopOnly
+            } else {
+                BookCoverage::Depth
+            },
             depth_unsubscribed: false,
             book: OrderBook::new(
                 NonZeroUsize::new(MAXIMUM_CANONICAL_DEPTH_LEVELS).unwrap_or(NonZeroUsize::MIN),
@@ -211,7 +227,7 @@ impl ProviderOrderBook {
     /// Consumers receive only the top of book when the provider has no depth or
     /// no current demand keeps the canonical image maintained.
     pub(super) const fn publishes_top_of_book_only(&self) -> bool {
-        self.top_of_book_only || self.depth_unsubscribed
+        matches!(self.coverage, BookCoverage::TopOnly) || self.depth_unsubscribed
     }
 
     pub(super) const fn is_depth_unsubscribed(&self) -> bool {
@@ -313,12 +329,41 @@ impl ProviderOrderBook {
     /// forming candle is never double-counted, and triggers one covering tape
     /// `Reset` for subscribed panes.
     pub(super) fn prepend_historical_trades(&mut self, trades: &[MarketTrade]) -> bool {
-        use std::collections::HashMap;
-
-        if trades.is_empty() {
+        let additions = self.historical_additions(trades);
+        if additions.is_empty() {
             return false;
         }
-        let valid_incoming: Vec<&MarketTrade> = trades
+        let mut existing_historical =
+            Vec::with_capacity(self.historical_prefix_len.saturating_add(additions.len()));
+        existing_historical.extend(self.recent_trades.drain(..self.historical_prefix_len));
+        existing_historical.extend(additions);
+        existing_historical.sort_unstable_by_key(|retained| trade_time(&retained.trade));
+        let max_historical = MAXIMUM_RECENT_LADDER_TRADES.saturating_sub(self.recent_trades.len());
+        if existing_historical.len() > max_historical {
+            let excess = existing_historical.len() - max_historical;
+            existing_historical.drain(..excess);
+        }
+        self.historical_prefix_len = existing_historical.len();
+        for retained in existing_historical.into_iter().rev() {
+            self.recent_trades.push_front(retained);
+        }
+        for (index, retained) in self.recent_trades.iter_mut().enumerate() {
+            retained.ingestion_ordinal = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
+        }
+        self.next_trade_ingestion_ordinal = u64::try_from(self.recent_trades.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        self.trade_tape_rewrite_generation = self.trade_tape_rewrite_generation.saturating_add(1);
+        self.trade_tape_revision = self.trade_tape_revision.saturating_add(1);
+        self.trade_tape_dirty = true;
+        self.trade_sweeps_state = SweepCacheState::Dirty;
+        true
+    }
+
+    fn historical_additions(&self, trades: &[MarketTrade]) -> Vec<crate::RetainedMarketTrade> {
+        use std::collections::HashMap;
+
+        let mut valid_incoming = trades
             .iter()
             .filter(|trade| {
                 trade.validate().is_ok()
@@ -327,16 +372,10 @@ impl ProviderOrderBook {
                     && trade.metadata.entitlement_id == self.instrument.entitlement_id
                     && trade.metadata.session_generation >= self.trade_session_generation
             })
-            .collect();
-        if valid_incoming.is_empty() {
-            return false;
+            .peekable();
+        if valid_incoming.peek().is_none() {
+            return Vec::new();
         }
-        let trade_time = |trade: &MarketTrade| {
-            let ts = &trade.metadata.timestamps;
-            ts.exchange_unix_nanos
-                .or(ts.provider_unix_nanos)
-                .unwrap_or(ts.received_unix_nanos)
-        };
         let existing_live_floor = self
             .recent_trades
             .iter()
@@ -348,9 +387,7 @@ impl ProviderOrderBook {
         // without collapsing genuine same-microsecond equal-size sweep fills.
         let mut existing_counts: HashMap<(i64, i64, i64, u8), usize> =
             HashMap::with_capacity(self.recent_trades.len());
-        let mut existing_historical: Vec<crate::RetainedMarketTrade> = Vec::new();
-        let mut existing_live: Vec<crate::RetainedMarketTrade> = Vec::new();
-        for (index, retained) in self.recent_trades.drain(..).enumerate() {
+        for retained in &self.recent_trades {
             let key = (
                 trade_time(&retained.trade),
                 retained.trade.price,
@@ -358,13 +395,8 @@ impl ProviderOrderBook {
                 retained.trade.aggressor as u8,
             );
             *existing_counts.entry(key).or_insert(0) += 1;
-            if index < self.historical_prefix_len {
-                existing_historical.push(retained);
-            } else {
-                existing_live.push(retained);
-            }
         }
-        let mut added = 0_usize;
+        let mut additions = Vec::new();
         for trade in valid_incoming {
             let ts = trade_time(trade);
             if let Some(floor) = existing_live_floor
@@ -382,40 +414,14 @@ impl ProviderOrderBook {
             let trading_day = self
                 .calendar
                 .trading_day(&self.instrument.instrument_id, ts.div_euclid(1_000_000));
-            existing_historical.push(crate::RetainedMarketTrade {
+            additions.push(crate::RetainedMarketTrade {
                 ingestion_ordinal: 0,
                 observed_unix_nanos: trade.metadata.timestamps.received_unix_nanos,
                 trading_day,
                 trade: std::sync::Arc::new(trade.clone()),
             });
-            added += 1;
         }
-        if added == 0 {
-            self.recent_trades.extend(existing_historical);
-            self.recent_trades.extend(existing_live);
-            return false;
-        }
-        existing_historical.sort_unstable_by_key(|retained| trade_time(&retained.trade));
-        let max_historical = MAXIMUM_RECENT_LADDER_TRADES.saturating_sub(existing_live.len());
-        if existing_historical.len() > max_historical {
-            let excess = existing_historical.len() - max_historical;
-            existing_historical.drain(..excess);
-        }
-        self.historical_prefix_len = existing_historical.len();
-        self.recent_trades.clear();
-        self.recent_trades.extend(existing_historical);
-        self.recent_trades.extend(existing_live);
-        for (index, retained) in self.recent_trades.iter_mut().enumerate() {
-            retained.ingestion_ordinal = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
-        }
-        self.next_trade_ingestion_ordinal = u64::try_from(self.recent_trades.len())
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        self.trade_tape_rewrite_generation = self.trade_tape_rewrite_generation.saturating_add(1);
-        self.trade_tape_revision = self.trade_tape_revision.saturating_add(1);
-        self.trade_tape_dirty = true;
-        self.trade_sweeps_state = SweepCacheState::Dirty;
-        true
+        additions
     }
 
     pub(super) fn prune_recent_trades(&mut self, observed_unix_nanos: i64) -> bool {

@@ -547,6 +547,26 @@ impl TerminalApp {
         cx.notify();
     }
 
+    fn subscribe_template_inputs(
+        fields: &[Entity<InputState>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Subscription> {
+        fields
+            .iter()
+            .map(|input| {
+                cx.subscribe_in(
+                    input,
+                    window,
+                    |terminal, _, event: &InputEvent, window, cx| match event {
+                        InputEvent::PressEnter { .. } => terminal.save_order_template(window, cx),
+                        InputEvent::Change => terminal.clear_order_template_problem(cx),
+                        InputEvent::Blur | InputEvent::Focus => {}
+                    },
+                )
+            })
+            .collect()
+    }
     pub(super) fn open_order_template_editor(
         &mut self,
         draft: OrderTemplateDraft,
@@ -588,20 +608,7 @@ impl TerminalApp {
                 input.set_value(value, window, input_cx);
             });
         }
-        let input_events = fields
-            .iter()
-            .map(|input| {
-                cx.subscribe_in(
-                    input,
-                    window,
-                    |terminal, _, event: &InputEvent, window, cx| match event {
-                        InputEvent::PressEnter { .. } => terminal.save_order_template(window, cx),
-                        InputEvent::Change => terminal.clear_order_template_problem(cx),
-                        InputEvent::Blur | InputEvent::Focus => {}
-                    },
-                )
-            })
-            .collect();
+        let input_events = Self::subscribe_template_inputs(&fields, window, cx);
         fields[EditorField::Name.index()].update(cx, |input, input_cx| {
             input.focus(window, input_cx);
         });
@@ -1122,6 +1129,27 @@ fn editor_trailing(
         .children(fields)
 }
 
+fn quantity_and_stop(editor: &OrderTemplateEditor, theme: &AerisTheme) -> gpui::Div {
+    div()
+        .flex()
+        .gap_2()
+        .child(editor_input(
+            editor,
+            EditorField::Quantity,
+            tr!(order_templates::QUANTITY_LABEL),
+            theme,
+        ))
+        .child(editor_input(
+            editor,
+            EditorField::Stop,
+            unit_label(
+                editor.shape.unit,
+                order_templates::STOP_LABEL,
+                order_templates::STOP_PERCENT_LABEL,
+            ),
+            theme,
+        ))
+}
 fn order_template_editor_dialog(
     terminal: &Entity<TerminalApp>,
     editor: &OrderTemplateEditor,
@@ -1160,27 +1188,7 @@ fn order_template_editor_dialog(
         theme,
     ))
     .child(editor_unit_picker(terminal, editor, theme))
-    .child(
-        div()
-            .flex()
-            .gap_2()
-            .child(editor_input(
-                editor,
-                EditorField::Quantity,
-                tr!(order_templates::QUANTITY_LABEL),
-                theme,
-            ))
-            .child(editor_input(
-                editor,
-                EditorField::Stop,
-                unit_label(
-                    editor.shape.unit,
-                    order_templates::STOP_LABEL,
-                    order_templates::STOP_PERCENT_LABEL,
-                ),
-                theme,
-            )),
-    )
+    .child(quantity_and_stop(editor, theme))
     .child(editor_targets(terminal, editor, theme))
     .child(editor_trailing(terminal, editor, theme))
     .children(problem)
@@ -1485,6 +1493,10 @@ mod tests {
         let values = draft_values(Some(&built));
         assert!(values.contains(&(EditorField::Stop, "0.25".to_string())));
         assert!(values.contains(&(EditorField::TargetOffset(1), "1.00".to_string())));
+    }
+
+    #[test]
+    fn percent_stops_reject_excess_precision_and_excess_distance() {
         let mut three_decimals = vec![(EditorField::Stop, "0.125")];
         three_decimals.extend([
             (EditorField::Quantity, "2"),

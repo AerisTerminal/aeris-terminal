@@ -2,9 +2,9 @@
 
 use aeris_crypto_common::{
     BookLevelUpdate, BorrowedDecimal, CryptoError, CryptoResult, LocalOrderBook,
-    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE,
+    NORMALIZED_PRICE_SCALE, NORMALIZED_QUANTITY_SCALE, book::BookEvent,
 };
-use aeris_market_data::{DepthSnapshot, EventMetadata, QualifiedTimestamp, TopOfBookQuote};
+use aeris_market_data::{DepthSnapshot, TopOfBookQuote};
 use serde::Deserialize;
 
 /// Maximum depth levels subscribed per side (`orderbook.200` on Linear and Spot).
@@ -86,56 +86,22 @@ impl BybitBookState {
     /// Returns an error if validation fails.
     pub fn to_depth_snapshot(
         &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
+        event: BookEvent<'_>,
         ts_ms: i64,
-        received_unix_nanos: i64,
     ) -> CryptoResult<DepthSnapshot> {
         let exchange_nanos = ts_ms
             .checked_mul(NANOS_PER_MILLI)
             .ok_or_else(|| CryptoError::OrderBook("bybit book timestamp overflowed".to_string()))?;
-        let metadata = EventMetadata {
-            provider_id: "bybit".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("bybit", exchange_nanos);
         self.book
             .to_depth_snapshot(metadata, MAXIMUM_BYBIT_BOOK_LEVELS)
     }
 
     /// Projects the top of book into a [`TopOfBookQuote`].
     #[must_use]
-    pub fn to_top_of_book(
-        &self,
-        instrument_id: &str,
-        entitlement_id: &str,
-        session_generation: u64,
-        source_sequence: u64,
-        ts_ms: i64,
-        received_unix_nanos: i64,
-    ) -> Option<TopOfBookQuote> {
+    pub fn to_top_of_book(&self, event: BookEvent<'_>, ts_ms: i64) -> Option<TopOfBookQuote> {
         let exchange_nanos = ts_ms.checked_mul(NANOS_PER_MILLI)?;
-        let metadata = EventMetadata {
-            provider_id: "bybit".to_string(),
-            instrument_id: instrument_id.to_string(),
-            entitlement_id: entitlement_id.to_string(),
-            source_sequence,
-            session_generation,
-            timestamps: QualifiedTimestamp {
-                exchange_unix_nanos: Some(exchange_nanos),
-                provider_unix_nanos: Some(exchange_nanos),
-                received_unix_nanos,
-            },
-        };
+        let metadata = event.metadata("bybit", exchange_nanos);
         self.book.to_top_of_book(metadata)
     }
 }
@@ -194,10 +160,11 @@ mod tests {
             r#"{"s":"BTCUSDT","b":[["65000.5","2.5"],["65000.0","1.0"]],"a":[["65001.0","3.0"]],"u":100}"#
                 .to_string(),
         )
-        .unwrap();
-        let snap = decode_orderbook(&snap_raw, "snapshot", 1_700_000_000_000).unwrap();
+        .expect("valid fixture JSON");
+        let snap = decode_orderbook(&snap_raw, "snapshot", 1_700_000_000_000)
+            .expect("decode_orderbook should succeed");
         let mut state = BybitBookState::new();
-        assert!(state.apply(&snap).unwrap());
+        assert!(state.apply(&snap).expect("apply should succeed"));
         assert_eq!(
             state.local_book().best_bid(),
             Some((6_500_050_000_000, 250_000_000))
@@ -206,9 +173,10 @@ mod tests {
         let delta_raw = serde_json::value::RawValue::from_string(
             r#"{"s":"BTCUSDT","b":[["65000.5","0"]],"a":[["65001.0","4.0"]],"u":101}"#.to_string(),
         )
-        .unwrap();
-        let delta = decode_orderbook(&delta_raw, "delta", 1_700_000_000_100).unwrap();
-        assert!(state.apply(&delta).unwrap());
+        .expect("valid fixture JSON");
+        let delta = decode_orderbook(&delta_raw, "delta", 1_700_000_000_100)
+            .expect("decode_orderbook should succeed");
+        assert!(state.apply(&delta).expect("apply should succeed"));
         assert_eq!(
             state.local_book().best_bid(),
             Some((6_500_000_000_000, 100_000_000))

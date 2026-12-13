@@ -1,7 +1,7 @@
 use super::{
-    AerisChartView, FootprintDisplayMode, OrderFlowAggregation, OrderFlowApplyError,
-    OrderFlowDefaultColors, OrderFlowSettings, OrderFlowTapeChange, OrderFlowTrade,
-    chart_color_hex,
+    AerisChartView, FootprintDisplayMode, FootprintExtension, OrderFlowAggregation,
+    OrderFlowApplyError, OrderFlowDefaultColors, OrderFlowSettings, OrderFlowStream,
+    OrderFlowTapeChange, OrderFlowTrade, chart_color_hex,
 };
 use num_traits::ToPrimitive;
 
@@ -48,7 +48,7 @@ impl AerisChartView {
 
     /// The colors the footprint draws where its settings leave a color unset, as `#RRGGBB`.
     #[must_use]
-    pub fn order_flow_default_colors(&self) -> OrderFlowDefaultColors {
+    pub fn order_flow_default_colors() -> OrderFlowDefaultColors {
         let footprint = FootprintVisualOptions::default();
         OrderFlowDefaultColors {
             delta_positive: chart_color_hex(footprint.positive_delta_color),
@@ -105,19 +105,71 @@ impl AerisChartView {
     /// fixed-point projection, or chart resource exhaustion.
     pub fn apply_order_flow_trades(
         &mut self,
-        identity: &str,
-        provider_generation: u64,
-        aggregation: OrderFlowAggregation,
-        tick_size: f64,
+        stream: OrderFlowStream<'_>,
         trades: &[OrderFlowTrade],
         change: OrderFlowTapeChange,
     ) -> Result<(), OrderFlowApplyError> {
         if !self.order_flow_presentation_requested() && self.order_flow_state.is_none() {
             return Ok(());
         }
+        self.prepare_order_flow(stream, change)?;
+        let converted = trades
+            .iter()
+            .map(order_flow_trade)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(OrderFlowApplyError::Failed)?;
+        let state = self.order_flow_state.as_mut().ok_or_else(|| {
+            OrderFlowApplyError::Failed("order-flow chart state was not configured".to_string())
+        })?;
+        match change {
+            OrderFlowTapeChange::ReplaceWindow => self
+                .engine
+                .replace_order_flow_window(state.presentation, converted),
+            OrderFlowTapeChange::Append => self
+                .engine
+                .update_order_flow_presentation(state.presentation, converted, true)
+                .map(|_| ()),
+        }
+        .map_err(|error| OrderFlowApplyError::Failed(error.to_string()))?;
+        let newest = trades.last().map(|trade| trade.ingestion_ordinal);
+        match change {
+            OrderFlowTapeChange::ReplaceWindow => {
+                state.provider_generation = stream.provider_generation;
+                state.window_installed = true;
+                state.applied_through = newest;
+                self.invalidate_series_layout();
+            }
+            OrderFlowTapeChange::Append => {
+                // The engine invalidates only the updated layer on an append.
+                state.applied_through = state.applied_through.max(newest);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_order_flow(
+        &mut self,
+        stream: OrderFlowStream<'_>,
+        change: OrderFlowTapeChange,
+    ) -> Result<(), OrderFlowApplyError> {
+        let OrderFlowStream {
+            identity,
+            provider_generation,
+            aggregation,
+            tick_size,
+        } = stream;
         if identity.is_empty() || !tick_size.is_finite() || tick_size <= 0.0 {
             return Err(OrderFlowApplyError::Failed(
                 "order-flow identity and tick size must be valid".to_string(),
+            ));
+        }
+        if let Some(state) = &self.order_flow_state
+            && (state.identity != identity
+                || state.provider_generation > provider_generation
+                || state.aggregation != aggregation)
+        {
+            return Err(OrderFlowApplyError::Failed(
+                "order-flow tape identity changed without replacing the chart".to_string(),
             ));
         }
         // Refreshed provider metadata can correct the price increment of the
@@ -129,75 +181,16 @@ impl AerisChartView {
         {
             self.teardown_order_flow();
         }
-        let mut reconfigured = false;
         if self.order_flow_state.is_none() {
             self.configure_order_flow(identity, provider_generation, aggregation, tick_size)
                 .map_err(OrderFlowApplyError::Failed)?;
-            reconfigured = true;
         }
-        let state = self.order_flow_state.as_mut().ok_or_else(|| {
-            OrderFlowApplyError::Failed("order-flow chart state was not configured".to_string())
-        })?;
-        if state.identity != identity
-            || state.provider_generation > provider_generation
-            || state.aggregation != aggregation
+        if change == OrderFlowTapeChange::Append
+            && self.order_flow_state.as_ref().is_none_or(|state| {
+                !state.window_installed || state.provider_generation != provider_generation
+            })
         {
-            return Err(OrderFlowApplyError::Failed(
-                "order-flow tape identity changed without replacing the chart".to_string(),
-            ));
-        }
-        match change {
-            OrderFlowTapeChange::ReplaceWindow => {
-                // A reconnected provider session restarts its tape and
-                // ingestion ordinals; its covering window replaces the span.
-                state.provider_generation = provider_generation;
-                state.window_installed = true;
-            }
-            OrderFlowTapeChange::Append => {
-                if reconfigured
-                    || !state.window_installed
-                    || state.provider_generation != provider_generation
-                {
-                    return Err(OrderFlowApplyError::AwaitingCoveringWindow);
-                }
-            }
-        }
-        let converted = trades
-            .iter()
-            .map(order_flow_trade)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(OrderFlowApplyError::Failed)?;
-        let presentation = state.presentation;
-        match change {
-            OrderFlowTapeChange::ReplaceWindow => self
-                .engine
-                .replace_order_flow_window(presentation, converted),
-            OrderFlowTapeChange::Append => self
-                .engine
-                .update_order_flow_presentation(presentation, converted, true)
-                .map(|_| ()),
-        }
-        .map_err(|error| OrderFlowApplyError::Failed(error.to_string()))?;
-        if let Some(state) = &mut self.order_flow_state
-            && let Some(newest) = trades.last().map(|trade| trade.ingestion_ordinal)
-        {
-            // A covering window replaces the stream, so its newest print is the
-            // chart's newest; an append only ever moves it forward.
-            state.applied_through = match change {
-                OrderFlowTapeChange::ReplaceWindow => Some(newest),
-                OrderFlowTapeChange::Append => Some(
-                    state
-                        .applied_through
-                        .map_or(newest, |applied| applied.max(newest)),
-                ),
-            };
-        }
-        // A covering window lays out once. A tip append needs nothing here: the
-        // engine invalidates the footprint series it re-projected, so the next
-        // frame rebuilds that layer alone and keeps the frame's buffers and the
-        // price axis width while the tape streams.
-        if change == OrderFlowTapeChange::ReplaceWindow {
-            self.invalidate_series_layout();
+            return Err(OrderFlowApplyError::AwaitingCoveringWindow);
         }
         Ok(())
     }
@@ -361,9 +354,11 @@ impl AerisChartView {
 fn footprint_visual_options(settings: OrderFlowSettings) -> FootprintVisualOptions {
     FootprintVisualOptions {
         cell_mode: cell_mode(settings.display_mode),
-        show_naked_pocs: settings.footprint_extensions.show_naked_pocs,
-        show_stacked_imbalance_zones: settings.footprint_extensions.show_stacked_imbalance_zones,
-        show_unfinished_auctions: settings.footprint_extensions.show_unfinished_auctions,
+        show_naked_pocs: settings.footprint_extensions[FootprintExtension::NakedPocs],
+        show_stacked_imbalance_zones: settings.footprint_extensions
+            [FootprintExtension::StackedImbalanceZones],
+        show_unfinished_auctions: settings.footprint_extensions
+            [FootprintExtension::UnfinishedAuctions],
         show_extended_summary: settings.show_extended_summary,
         ..FootprintVisualOptions::default()
     }

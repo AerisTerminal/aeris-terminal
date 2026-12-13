@@ -76,9 +76,7 @@ fn oco_pair_rests_as_two_working_members_of_one_active_group() {
             .expect_err("one scope"),
         "OCO members share one account and instrument"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }
 
 #[test]
@@ -93,7 +91,7 @@ fn cancelling_one_oco_member_leaves_the_sibling_working() {
     );
     let [first, second] = service.place_oco(oco_pair()).expect("pair accepted");
     service
-        .cancel_order(first.client_order_id.clone())
+        .cancel_order(first.client_order_id)
         .expect("cancel first member");
     let snapshot = service.snapshot().expect("snapshot");
     let sibling = snapshot
@@ -115,7 +113,5 @@ fn cancelling_one_oco_member_leaves_the_sibling_working() {
         "cancelled",
         "the group retires once no member remains open"
     );
-    service
-        .shutdown_after_owner_exit_for_test()
-        .expect("shutdown");
+    service.shutdown_for_test("shutdown");
 }

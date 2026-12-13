@@ -280,36 +280,12 @@ fn project_round_trips_with_net_after<'a>(
     trade_cycles: &BTreeMap<PositionKey, crate::core::ledger::TradeCycle>,
     historical_net_after: Option<FixedPoint>,
 ) -> Result<Vec<TradeRoundTrip>, String> {
-    let mut net_after = BTreeMap::<PositionKey, FixedPoint>::new();
-    let mut quantity_before = Vec::new();
-    for fill in fills_newest_first.clone() {
-        let key = (fill.account_id.clone(), fill.instrument_id.clone());
-        let after = match net_after.get(&key) {
-            Some(after) => *after,
-            None => match historical_net_after {
-                Some(quantity) => quantity,
-                None => positions.get(&key).map_or_else(
-                    || FixedPoint::try_new(0, fill.quantity.scale()).map_err(|e| e.to_string()),
-                    |position| Ok(position.net_quantity),
-                )?,
-            },
-        };
-        let signed = signed_quantity(fill, after.scale())?;
-        let before = FixedPoint::try_new(
-            after
-                .units()
-                .checked_sub(signed.units())
-                .ok_or_else(|| "round-trip quantity overflowed".to_string())?,
-            after.scale(),
-        )
-        .map_err(|error| error.to_string())?;
-        net_after.insert(key, before);
-        quantity_before.push((before, signed));
-    }
+    let quantity_before =
+        reconstruct_quantities(fills_newest_first.clone(), positions, historical_net_after)?;
 
     let mut open = BTreeMap::<PositionKey, OpenTrade>::new();
     let mut round_trips = Vec::new();
-    for (fill, (before, signed)) in fills_newest_first
+    for (fill, FillQuantity { before, signed }) in fills_newest_first
         .rev()
         .zip(quantity_before.into_iter().rev())
     {
@@ -370,19 +346,55 @@ fn project_round_trips_with_net_after<'a>(
     Ok(round_trips)
 }
 
-fn signed_quantity(fill: &Fill, scale: u8) -> Result<FixedPoint, String> {
-    let quantity = fill
-        .quantity
-        .exact_rescale(scale)
-        .map_err(|error| format!("fill quantity does not match its position scale: {error}"))?;
-    FixedPoint::try_new(
-        quantity
-            .units()
-            .checked_mul(fill.side.sign())
-            .ok_or_else(|| "round-trip quantity overflowed".to_string())?,
-        scale,
-    )
-    .map_err(|error| error.to_string())
+struct FillQuantity {
+    before: FixedPoint,
+    signed: FixedPoint,
+}
+
+fn reconstruct_quantities<'a>(
+    fills_newest_first: impl Iterator<Item = &'a Fill>,
+    positions: &BTreeMap<PositionKey, Position>,
+    historical_net_after: Option<FixedPoint>,
+) -> Result<Vec<FillQuantity>, String> {
+    let mut net_after = BTreeMap::<PositionKey, FixedPoint>::new();
+    let mut quantity_before = Vec::new();
+    for fill in fills_newest_first {
+        let key = (fill.account_id.clone(), fill.instrument_id.clone());
+        let after = match net_after.get(&key) {
+            Some(after) => *after,
+            None => match historical_net_after {
+                Some(quantity) => quantity,
+                None => positions.get(&key).map_or_else(
+                    || FixedPoint::try_new(0, fill.quantity.scale()).map_err(|e| e.to_string()),
+                    |position| Ok(position.net_quantity),
+                )?,
+            },
+        };
+        let scale = after.scale();
+        let quantity = fill
+            .quantity
+            .exact_rescale(scale)
+            .map_err(|error| format!("fill quantity does not match its position scale: {error}"))?;
+        let signed = FixedPoint::try_new(
+            quantity
+                .units()
+                .checked_mul(fill.side.sign())
+                .ok_or_else(|| "round-trip quantity overflowed".to_string())?,
+            scale,
+        )
+        .map_err(|error| error.to_string())?;
+        let before = FixedPoint::try_new(
+            after
+                .units()
+                .checked_sub(signed.units())
+                .ok_or_else(|| "round-trip quantity overflowed".to_string())?,
+            after.scale(),
+        )
+        .map_err(|error| error.to_string())?;
+        net_after.insert(key, before);
+        quantity_before.push(FillQuantity { before, signed });
+    }
+    Ok(quantity_before)
 }
 
 fn absolute(quantity: FixedPoint) -> Result<FixedPoint, String> {

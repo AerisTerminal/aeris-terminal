@@ -194,12 +194,12 @@ impl Session<'_> {
         }
         let replaying = self.replaying(account);
         if notification.fill.is_some() && (replaying || !notification.order.is_snapshot) {
-            match translate::broker_fill(notification, self.context.wall_nanos()?) {
-                Some(fill) => self.emit(account, VenueUpdate::Fill(fill))?,
-                None => {
-                    diagnostic!("Aeris broker venue skipped a fill Rithmic sent incompletely");
-                }
-            }
+            // A missing execution must not be followed by a successful reconcile.
+            let fill = translate::broker_fill(notification, self.context.wall_nanos()?)
+                .ok_or_else(|| {
+                    SessionEnd::Lost("Rithmic reported an incomplete execution".into())
+                })?;
+            self.emit(account, VenueUpdate::Fill(fill))?;
         }
         if notification.order.is_snapshot {
             if let Some(reconcile) = self.snapshot_reconcile().filter(|r| r.collects(account)) {
