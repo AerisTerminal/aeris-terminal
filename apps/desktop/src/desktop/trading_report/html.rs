@@ -714,7 +714,7 @@ fn stylesheet(theme: &AerisTheme) -> Result<String, fmt::Error> {
     );
     let radius = RadiusToken::Xl.logical_pixels();
     Ok(format!(
-        include_str!("report.css.in"),
+        include_str!("report_css.in"),
         faces = font_faces()?,
         border = border,
         subtle = subtle,
