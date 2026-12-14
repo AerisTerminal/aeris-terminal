@@ -360,7 +360,7 @@ fn copy_success_icon(
         .child(
             header_icon(HugeIcon::CopySuccess)
                 .with_size(icon_size)
-                .color(gpui_color(theme.colors.accent)),
+                .color(gpui_color(theme.colors.primary)),
         )
         .with_animation(
             ("chart_copy_success", generation),
@@ -960,7 +960,7 @@ fn chart_settings_panel(
         .h(bounds.size.height)
         .font_family(aeris_design_system::platform_font_family())
         .font_weight(platform_font_weight(TypographyRole::Normal))
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .occlude()
         .on_any_mouse_down(move |_, _, cx| {
             dismiss_overlays.update(cx, |terminal, terminal_cx| {
@@ -1025,8 +1025,8 @@ fn chart_settings_title_bar(
                 .child(
                     div()
                         .text_sm()
-                        .font_weight(platform_font_weight(TypographyRole::Strong))
-                        .text_color(gpui_color(colors.text_default))
+                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(tr!(chart_menu::CHART_SETTINGS)),
                 ),
         )
@@ -1127,8 +1127,8 @@ fn chart_settings_section_header(section: ChartSettingsSection, theme: &AerisThe
         .child(
             div()
                 .text_base()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
-                .text_color(gpui_color(colors.text_default))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_primary))
                 .child(section.label()),
         )
         .child(
@@ -2324,17 +2324,12 @@ fn chart_trading_settings(ui: SettingsUi<'_>, snapshot: &ChartSettingsSnapshot) 
     let groups = [
         settings_group(
             tr!(chart_menu::ORDERS_AND_POSITIONS),
-            [settings_switch_with_option(
+            [settings_switch_row(
                 ui,
-                SwitchWithOption {
-                    label: tr!(chart_menu::ORDER_POSITION_LINES),
-                    hint: Some(tr!(chart_menu::ORDER_POSITION_LINES_HINT)),
-                    enabled: visibility.show_order_management_lines,
-                    action: ChartSettingsAction::ToggleOrderManagementLines,
-                    option: tr!(chart_menu::EXTEND_LINES_LEFT),
-                    option_checked: visibility.extends_left(),
-                    option_action: ChartSettingsAction::ToggleExtendOrderLinesLeft,
-                },
+                tr!(chart_menu::ORDER_POSITION_LINES),
+                Some(tr!(chart_menu::ORDER_POSITION_LINES_HINT)),
+                visibility.show_order_management_lines,
+                ChartSettingsAction::ToggleOrderManagementLines,
             )],
             ui.theme,
         ),
@@ -2390,7 +2385,7 @@ fn settings_label(
             div()
                 .text_sm()
                 .text_color(gpui_color(if enabled {
-                    colors.text_default
+                    colors.text_primary
                 } else {
                     colors.text_tertiary
                 }))
@@ -2771,7 +2766,7 @@ fn settings_select(ui: SettingsUi<'_>, row: ChoiceRow, choices: Choices<'_>) -> 
             div()
                 .truncate()
                 .text_sm()
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child(current.map_or("", |(choice, _, _)| *choice)),
         );
     let toggle = ui.terminal.clone();

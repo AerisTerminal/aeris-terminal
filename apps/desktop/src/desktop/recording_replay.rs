@@ -405,7 +405,7 @@ pub(super) fn recording_replay_panel(
                 panels::RECORDING_REPLAY_LABEL,
                 symbol = status.display_symbol
             ),
-            theme.colors.text_default,
+            theme.colors.text_primary,
         )
         .into_any_element(),
         separator(theme).into_any_element(),
@@ -415,7 +415,7 @@ pub(super) fn recording_replay_panel(
         seek_bar(surface, &status, theme).into_any_element(),
         panel_text(
             recorded_time_label(status.clock_unix_nanos),
-            theme.colors.text_default,
+            theme.colors.text_primary,
         )
         .into_any_element(),
     ];
@@ -486,7 +486,7 @@ fn separator(theme: &AerisTheme) -> Div {
         .w(px(theme.dimensions.border_width))
         .h(px(20.0))
         .mx_1()
-        .bg(gpui_color(theme.colors.border_secondary))
+        .bg(gpui_color(theme.colors.border_primary))
 }
 
 fn playback_button(
@@ -597,7 +597,7 @@ fn seek_bar(
                 .h_full()
                 .w(px(filled))
                 .rounded_full()
-                .bg(gpui_color(theme.colors.accent)),
+                .bg(gpui_color(theme.colors.primary)),
         )
         .child(
             canvas(

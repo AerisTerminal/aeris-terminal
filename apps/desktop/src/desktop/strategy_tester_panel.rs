@@ -248,7 +248,7 @@ fn strategy_title(
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .child("Strategy Tester"),
         )
         .when(!symbol_timeframe.is_empty(), |row| {
@@ -261,7 +261,7 @@ fn strategy_title(
                     )))
                     .bg(gpui_color(colors.surface_primary))
                     .border_1()
-                    .border_color(gpui_color(colors.border_secondary))
+                    .border_color(gpui_color(colors.border_primary))
                     .text_xs()
                     .text_color(gpui_color(colors.text_secondary))
                     .child(symbol_timeframe.to_string()),
@@ -337,7 +337,7 @@ fn performance_cards(rep: &StrategyReport, theme: &AerisTheme) -> Div {
     let wr_color = if rep.win_rate_pct >= 45.0 {
         gpui_color(colors.positive)
     } else {
-        gpui_color(colors.text_default)
+        gpui_color(colors.text_primary)
     };
     let pf_text = if rep.profit_factor.is_infinite() {
         "∞".to_string()
@@ -412,7 +412,7 @@ fn benchmark_cards(cards: Div, rep: &StrategyReport, theme: &AerisTheme) -> Div 
             "Sharpe / Sortino",
             format!("{:.2} / {:.2}", rep.sharpe_ratio, rep.sortino_ratio),
             Some(format!("Avg W {}", format_money(rep.avg_win))),
-            gpui_color(colors.text_default),
+            gpui_color(colors.text_primary),
             theme,
         ))
         .child(kpi_card(
@@ -504,12 +504,12 @@ fn strategy_trade_row(
         .px_2()
         .py(px(3.0))
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .flex()
         .items_center()
         .gap_2()
         .text_xs()
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .child(
             div()
                 .w(px(36.0))
@@ -618,7 +618,7 @@ pub(super) fn strategy_tester_drawer(
         .gap_2()
         .bg(gpui_color(colors.surface_secondary))
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .child(strategy_title(report, symbol_timeframe, theme))
         .child(strategy_tabs(app, trade_count, subtab, theme));
     let body: AnyElement = if let Some(rep) = report {

@@ -216,6 +216,7 @@ pub(crate) fn parse_color(value: &str) -> Result<[u8; 4], String> {
     let second = match second_color.trim() {
         "transparent" => [0, 0, 0, 0],
         "white" => [255, 255, 255, 255],
+        "black" => [0, 0, 0, 255],
         color => parse_hex(color)?,
     };
     let weight = u32::from(percent);

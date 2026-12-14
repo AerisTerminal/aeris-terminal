@@ -100,8 +100,8 @@ pub(super) fn chrome_menu_empty(
         .child(
             div()
                 .text_size(px(13.0))
-                .font_weight(platform_font_weight(TypographyRole::Strong))
-                .text_color(gpui_color(colors.text_default))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_primary))
                 .child(title),
         )
         .child(
@@ -128,7 +128,7 @@ pub(super) fn chrome_menu_search_header(
         .border_b_1()
         .border_color(gpui_color(colors.border_primary))
         .text_sm()
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .child(chrome_menu_search_field(input, theme))
         .child(chrome_menu_close_button(app, theme))
 }

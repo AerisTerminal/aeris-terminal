@@ -203,7 +203,7 @@ fn library(ui: Ui<'_>) -> Div {
                     div()
                         .text_sm()
                         .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                        .text_color(gpui_color(colors.text_default))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(tr!(panels::SCAN_LIBRARY_TITLE)),
                 )
                 .child(div().flex().items_center().gap_1().child(count).child(new)),
@@ -351,7 +351,7 @@ fn builder(ui: Ui<'_>) -> Div {
         .p_3()
         .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
         .border(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .child(builder_header(ui))
         .children(
             draft
@@ -425,7 +425,7 @@ fn builder_header(ui: Ui<'_>) -> Div {
     );
     let run_terminal = ui.terminal.clone();
     let run = Button::new("scan_run", theme)
-        .variant(ButtonVariant::Accent)
+        .variant(ButtonVariant::Primary)
         .icon(header_icon(HugeIcon::Play))
         .label(tr!(panels::SCAN_RUN))
         .on_click(move |_, _, cx| {
@@ -703,7 +703,7 @@ fn operand_menu(
                 div()
                     .p_2()
                     .border_b(platform_border_width(theme))
-                    .border_color(gpui_color(colors.border_secondary))
+                    .border_color(gpui_color(colors.border_primary))
                     .child(Input::new(input).platform(theme)),
             );
         }
@@ -841,7 +841,7 @@ fn results_frame(theme: &AerisTheme) -> Div {
         .flex_col()
         .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
         .border(px(theme.dimensions.border_width))
-        .border_color(gpui_color(theme.colors.border_secondary))
+        .border_color(gpui_color(theme.colors.border_primary))
         .overflow_hidden()
 }
 
@@ -867,7 +867,7 @@ fn results_header(ui: Ui<'_>, columns: &[ResultColumn]) -> Div {
         .rounded_t(table_inner_radius(ui.theme))
         .bg(gpui_color(colors.surface_secondary))
         .border_b(px(ui.theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))
         .child(rank_cell(ui.theme).child("#"))
@@ -890,7 +890,7 @@ fn header_cell(ui: Ui<'_>, index: usize, column: &ResultColumn, last: bool) -> D
             HugeIcon::ChevronUp
         })
         .with_size(px(SORT_ICON_SIZE))
-        .color(gpui_color(colors.text_default))
+        .color(gpui_color(colors.text_primary))
     });
     let direction = if active && sort.descending {
         tr!(panels::SCREENER_DIRECTION_DESCENDING)
@@ -922,9 +922,9 @@ fn header_cell(ui: Ui<'_>, index: usize, column: &ResultColumn, last: bool) -> D
                 tr!(panels::SCREENER_SORT_BY, label = column.label)
             })
             .when(active, |cell| {
-                cell.text_color(gpui_color(colors.text_default))
+                cell.text_color(gpui_color(colors.text_primary))
             })
-            .hover(move |cell| cell.text_color(gpui_color(colors.text_default)))
+            .hover(move |cell| cell.text_color(gpui_color(colors.text_primary)))
             .on_click(move |_, _, cx| {
                 sort_terminal.update(cx, |terminal, terminal_cx| {
                     terminal.sort_market_scan(target, terminal_cx);
@@ -1035,11 +1035,11 @@ fn result_row(
             } else {
                 frame
                     .border_b(px(theme.dimensions.border_width))
-                    .border_color(gpui_color(colors.border_divider))
+                    .border_color(gpui_color(colors.border_primary))
             }
         })
         .text_sm()
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .cursor_pointer()
         .role(Role::Button)
         .aria_label(tr!(panels::SCREENER_OPEN_ROW, symbol = row.display_symbol))

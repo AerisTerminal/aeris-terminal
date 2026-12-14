@@ -1294,9 +1294,6 @@ impl TerminalApp {
             ChartSettingsAction::ToggleExecutionMarks => {
                 visibility.show_execution_marks = !visibility.show_execution_marks;
             }
-            ChartSettingsAction::ToggleExtendOrderLinesLeft => {
-                visibility.toggle_line_span();
-            }
             _ => return false,
         }
         surface.update(cx, |surface, surface_cx| {
@@ -1516,7 +1513,6 @@ impl TerminalApp {
                 | ChartSettingsAction::TpoInitialBalance(_)
                 | ChartSettingsAction::ToggleOrderManagementLines
                 | ChartSettingsAction::ToggleExecutionMarks
-                | ChartSettingsAction::ToggleExtendOrderLinesLeft
                 | ChartSettingsAction::ToggleSymbolLegend
                 | ChartSettingsAction::ToggleSymbolLegendValues
                 | ChartSettingsAction::ToggleSymbolLegendLogo
@@ -1586,7 +1582,6 @@ impl TerminalApp {
                 snapshot.trading_visibility.show_order_management_lines,
             ),
             show_execution_marks: Some(snapshot.trading_visibility.show_execution_marks),
-            extend_order_lines_left: Some(snapshot.trading_visibility.extends_left()),
             legend: Some(workspace_surface::persisted_chart_legend(snapshot.legend)),
         })
     }
@@ -1617,7 +1612,6 @@ impl TerminalApp {
         let trading_visibility = ChartTradingVisibilitySettings::restored(
             template.show_order_management_lines,
             template.show_execution_marks,
-            template.extend_order_lines_left,
         );
         let legend = workspace_surface::restored_chart_legend(template.legend);
         surface.update(cx, |surface, surface_cx| {

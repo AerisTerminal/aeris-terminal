@@ -281,7 +281,7 @@ violations and missing verification explicitly, and never describe them as satis
   Russian, Hindi, Simplified Chinese, Japanese, Korean), each with its CLDR plural rule; the
   profile menu's Language dropdown lists System plus each language under its own name, and the
   chart engine follows the same language through `engine_bridge::chart_language`. The platform
-  face is the bundled static Inter font (400, 500, 700 and 800) and numbers use the bundled Manrope
+  face is the bundled static Inter font (400 and 500) and numbers use the bundled Manrope
   variable font (weights 200–800) with tabular figures; both cover Latin and Cyrillic;
   Devanagari, Chinese, Japanese and Korean glyphs come from the operating system's font fallback
   (DirectWrite, Core Text), so no CJK or Indic font is bundled. Faculty Glyphic stays brand-only.
@@ -973,36 +973,38 @@ The sibling website is at `C:\Users\devraj\Downloads\Softwares\aeris-website`. I
 
 ## Design system coordination
 
-`crates/ui/design_system/platform.css` and the Rust tokens in `crates/ui/design_system/src/lib.rs` are
-the native platform design-system source. Platform design-system changes are made in this
-repository only; the website keeps its own stylesheet and needs no update. When changing platform
-tokens such as colors, typography, radii, or interaction states, update the native source and Rust
-token mapping together.
+`CSS.md` is the single source of truth for the Aeris Design System across both the native desktop
+app and the website. `crates/ui/design_system/platform.css` and the Rust tokens in
+`crates/ui/design_system/src/lib.rs` project `CSS.md` verbatim into native GPUI. When changing
+tokens such as colors, typography, radii, or interaction states, update `CSS.md`, `platform.css`,
+and the Rust token mapping together.
 
 There are two themes, light (`:root`) and dark (`.dark`); the desktop opens dark through
 `AerisTheme::initial()`, and `AerisTheme::for_mode` resolves either. There are no theme presets, no
 `data-theme` blocks and no legacy token names: tokens are the `--group-role[-state]` names in
-`platform-CSS.md` (`surface-primary`, `border-primary`, `text-tertiary`, `accent`, `danger`, `positive`,
-`negative`, and so on), and the build fails on anything else. Floating layers, dropdown and context
-menus included, take their colors from the one `popover_colors` through `popover_surface`: in
-light they sit on `surface-primary` with a `border-primary` edge and `hover-bg`/`active-bg` rows
-(light `surface-secondary` is kept for secondary buttons and inputs), and in dark on
-`surface-secondary` with a `border-secondary` edge. Buttons inside a floating layer use
-`on_popover_surface`. `crates/ui/chart_integration` projects the active mode onto Aeris Charts
-through its existing appearance and options APIs (`PlatformPalette`); candles rise in
-`positive` and fall in `negative`. `--surface-backdrop` is the workspace page backdrop and paints only
-the page background behind the workspace panel gaps and the rounded panel corner rings
-(`terminal_view.rs`, `theme.rs`), never a component fill, and chart integration never projects it onto Aeris Charts. Radii are the scale `xs` 1px, `sm` 2px,
-`df` 3px, `lg` 4px, `xl` 6px, `2xl` 10px and `full` (`RadiusToken`); the default radius `df` is used almost everywhere (buttons, inputs, chips, segmented controls, dropdown and context menus, menu rows) and `full` only for pills, toggle tracks and track tabs (the track and each tab).
-Buttons have six variants (default, secondary, inverse, accent, danger, ghost); Buy is accent and Sell
-is danger on every order type. Order book and footprint bars draw `AerisTheme::book_bid` (the
-`positive` token) and `AerisTheme::book_ask` (the `negative` token in dark, the single literal `#ffacbf`
-in light) at 0.8 fill opacity inside a full-opacity 1px border, with `text-primary` numbers. The
-workspace schema keeps tag 23 of the former `theme_preset` field retired: it is ignored on read and
-never reused.
+`CSS.md` (`surface-primary`, `surface-secondary`, `border-primary`, `text-primary`, `text-tertiary`,
+`primary`, `danger`, `positive`, `negative`, and so on), and the build fails on anything else.
+Popovers and dropdown/context menus take their colors from the one `popover_colors` through
+`popover_surface`: in both themes they sit on `surface-secondary` with a `border-secondary` edge,
+`hover-bg-secondary`/`active-bg-secondary` rows and `--radius-xl` (6px) corners. Buttons inside a
+floating layer use `on_popover_surface`. `crates/ui/chart_integration` projects the active mode onto
+Aeris Charts through its existing appearance and options APIs (`PlatformPalette`); candles rise in
+`positive` (`#089981`) and fall in `negative` (`#F7525F`), grid lines use `border-primary`, and the
+crosshair uses `border-primary-hover`. Docked workspace panel gaps and corner rings use
+`surface-secondary`. Radii are the 6-token scale `xs` 1px, `sm` 2px, `df` 3px, `lg` 4px, `xl` 6px
+and `full` 9999px (`RadiusToken`); `--radius-2xl` and `--radius-circle` are retired.
+Typography uses strictly two font weights: Regular (400, `TypographyRole::Normal`) and Medium
+(500, `TypographyRole::Emphasis`), backed by the bundled Inter 400 and 500 faces and the variable
+Manrope face for tabular numerals.
+Buttons have seven variants (`Default`, `Secondary`, `Inverse`, `Primary`, `PrimaryHollow`,
+`Danger`, `Ghost`); Buy is `Primary` and Sell is `Danger` on every order type. Order book and
+footprint bars draw flat `positive` and `negative` fills at 0.6 opacity with no border and
+full-opacity `text-primary` numbers. Tooltips invert the active theme's `surface-primary` and
+`text-primary` with no border and `--radius-df` (3px) corners. The workspace schema keeps tag 23 of
+the former `theme_preset` field and tags 8/19 of the former `extend_order_lines_left` field retired:
+they are ignored on read and never reused.
 The color choices (`--swatch-*` picker swatches, `--swatch-default` and `--session-plan-level`) are
-Aeris-owned, not Theme System palette entries. A user's choice is stored as its value, so they are
-declared once in their own `:root` block and the build rejects them in `.dark`.
+declared once in `:root` and the build rejects them in `.dark`.
 `colors_come_from_tokens` in `tools/naming_check` rejects quoted CSS hex values and all-numeric
 `rgb`/`rgba`/`hsl`/`hsla`/`from_rgb8`/`from_rgba8` constructors in production `apps/desktop`,
 `chart_integration` and `terminal_ui` source; files compiled only through a `#[cfg(test)]` module
@@ -1011,10 +1013,11 @@ and the retired Aeris Charts colors the workspace migration chain recognizes: th
 fallbacks (schema 3) and the former market up/down pair with its tints (schema 5), which then
 follow the theme.
 
-`platform-CSS.md` holds the exact platform CSS (identical to the design system's `platform-CSS.md`) and the rules for using it. Read it before
-any UI work and always follow it: every color, radius and border width comes from a token, never a
-hardcoded value or an ad-hoc alpha tint. Keep `platform-CSS.md`, `platform.css` and the design system identical;
-the Aeris-owned color choices live only in `platform-CSS.md` and `platform.css`. The spec leaves typography to the app, so `platform.css` alone adds the bundled Inter and Manrope faces (see the Localization section).
+`CSS.md` holds the exact design system CSS and rules for using it. Read it before any UI work and
+always follow it: every color, radius and border width comes from a token, never a hardcoded value
+or an ad-hoc alpha tint. Keep `CSS.md`, `platform.css`, and `crates/ui/design_system` identical.
+The spec leaves font files to the app, so `platform.css` alone adds the bundled Inter (400/500)
+and Manrope faces (see the Localization section).
 
 ## Verification
 

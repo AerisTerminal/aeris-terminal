@@ -524,7 +524,7 @@ pub(super) fn timeframe_overlay_content(
         .w(px(width))
         .h(px(height))
         .occlude()
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .child(timeframe_hover_region(
             app,
             "timeframe_overlay_root_region",
@@ -702,7 +702,7 @@ pub(super) fn time_zone_overlay_content(
                         trailing.child(
                             header_icon(HugeIcon::CheckIcon)
                                 .with_size(px(16.0))
-                                .color(gpui_color(colors.text_default)),
+                                .color(gpui_color(colors.text_primary)),
                         )
                     }),
             )
@@ -714,7 +714,7 @@ pub(super) fn time_zone_overlay_content(
             div()
                 .p_2()
                 .border_b(platform_border_width(theme))
-                .border_color(gpui_color(colors.border_secondary))
+                .border_color(gpui_color(colors.border_primary))
                 .child(Input::new(&app_state.time_zone_input).platform(theme)),
         )
         .track_scroll(&app_state.scrolls.time_zone)
@@ -755,7 +755,7 @@ pub(super) fn quick_timeframe_overlay_content(
                 .w_full()
                 .text_center()
                 .text_sm()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .child(tr!(chart_menu::TIME_FRAME)),
         )
         .child(

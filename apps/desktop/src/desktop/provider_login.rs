@@ -1051,7 +1051,7 @@ fn agreement_body(agreement: &PendingAgreement, theme: &AerisTheme) -> impl Into
         .overflow_y_scroll()
         .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
         .border_1()
-        .border_color(gpui_color(colors.border_divider))
+        .border_color(gpui_color(colors.border_primary))
         .bg(gpui_color(colors.surface_secondary))
         .p_3()
         .flex()
@@ -1068,7 +1068,7 @@ impl ProviderAgreementModal {
         theme: &AerisTheme,
     ) -> Button {
         Button::new("provider_agreement_accept", theme)
-            .variant(ButtonVariant::Accent)
+            .variant(ButtonVariant::Primary)
             .button_size(ButtonSize::Sm)
             .label(if self.progress == AgreementProgress::Submitting {
                 tr!(trading::AGREEMENT_ACCEPTING)
@@ -1125,7 +1125,7 @@ impl ProviderAgreementModal {
             .p_3()
             .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
             .border_1()
-            .border_color(gpui_color(colors.border_divider))
+            .border_color(gpui_color(colors.border_primary))
             .bg(gpui_color(colors.surface_secondary))
             .flex()
             .flex_col()
@@ -1309,7 +1309,7 @@ fn login_rows(
                 .py_2()
                 .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
                 .border(platform_border_width(theme))
-                .border_color(gpui_color(colors.border_divider))
+                .border_color(gpui_color(colors.border_primary))
                 .bg(gpui_color(colors.surface_secondary))
                 .text_xs()
                 .line_height(px(16.0))
@@ -1412,7 +1412,7 @@ fn form_actions(
         )
         .child(
             Button::new("provider_login_save", theme)
-                .variant(ButtonVariant::Accent)
+                .variant(ButtonVariant::Primary)
                 .label(if signing_in {
                     tr!(trading::SIGNING_IN_BUTTON)
                 } else {
@@ -1488,7 +1488,7 @@ fn select_menu(
         div()
             .p_2()
             .border_b(platform_border_width(theme))
-            .border_color(gpui_color(theme.colors.border_secondary))
+            .border_color(gpui_color(theme.colors.border_primary))
             .child(Input::new(&form.search).platform(theme)),
     )
     .track_scroll(&form.search_scroll)

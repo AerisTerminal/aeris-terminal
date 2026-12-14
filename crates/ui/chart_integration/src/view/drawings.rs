@@ -197,7 +197,8 @@ fn drawing_tool_template(kind: ChartDrawingKind, stamp: ChartDrawingStamp) -> Op
 }
 
 /// Merges saved per-kind style options with any host-provided template fields (such as the chosen
-/// icon stamp name).
+/// icon stamp name). Fresh rectangles always start with linked label text so the engine resolves
+/// `text_color` from the rectangle's fill RGB instead of carrying a previous per-rectangle override.
 fn merge_drawing_tool_template(
     kind: ChartDrawingKind,
     stamp: ChartDrawingStamp,
@@ -216,6 +217,14 @@ fn merge_drawing_tool_template(
                 "icon_name".to_string(),
                 serde_json::Value::String(stamp.icon_name().to_string()),
             );
+            Some(serde_json::Value::Object(map).to_string())
+        }
+        ChartDrawingKind::Rectangle => {
+            let json = options_json?;
+            let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str(json) else {
+                return Some(json.to_string());
+            };
+            map.remove("text_color");
             Some(serde_json::Value::Object(map).to_string())
         }
         _ => options_json.map(str::to_string),
@@ -598,9 +607,18 @@ impl AerisChartView {
     pub fn drawing_style_options_json(&self, id: DrawingId) -> Option<(ChartDrawingKind, String)> {
         let kind = self.engine.drawing(id)?.kind;
         let template_json = self.engine.drawing_template_json(id, "_")?;
-        let template: serde_json::Value = serde_json::from_str(&template_json).ok()?;
-        let options = template.get("options")?;
-        options.is_object().then(|| (kind, options.to_string()))
+        let mut template: serde_json::Value = serde_json::from_str(&template_json).ok()?;
+        let options = template.get_mut("options")?;
+        if let serde_json::Value::Object(map) = options {
+            if kind == ChartDrawingKind::Rectangle {
+                // An explicit rectangle label color override belongs to that rectangle alone;
+                // fresh rectangles start linked so the engine inherits their fill RGB.
+                map.remove("text_color");
+            }
+            Some((kind, serde_json::Value::Object(map.clone()).to_string()))
+        } else {
+            None
+        }
     }
 
     /// Extracts the style-only options for every drawing kind represented in the current
@@ -741,5 +759,50 @@ mod tests {
             Some("#112233")
         );
         assert_eq!(settings.color("position_loss_color"), Some(stop));
+    }
+
+    #[test]
+    fn rectangle_tool_templates_drop_text_color_so_fresh_rectangles_inherit_fill_rgb() {
+        let merged = merge_drawing_tool_template(
+            ChartDrawingKind::Rectangle,
+            ChartDrawingStamp::ALL[0],
+            Some(r##"{"fill_color":"#08998133","text_color":"#FFFFFF","width":2}"##),
+        )
+        .expect("merged rectangle options");
+        let parsed: serde_json::Value = serde_json::from_str(&merged).expect("json");
+        assert_eq!(
+            parsed.get("fill_color").and_then(serde_json::Value::as_str),
+            Some("#08998133")
+        );
+        assert_eq!(parsed.get("text_color"), None);
+
+        let mut engine = ChartEngine::new(800.0, 400.0, 1.0);
+        let times = (0..20)
+            .map(|index| 1_700_000_000.0 + f64::from(index) * 60.0)
+            .collect::<Vec<_>>();
+        let values = vec![100.0; 20];
+        assert!(
+            engine
+                .set_series_data(0, &times, &values, &values, &values, &values)
+                .is_ok()
+        );
+        let point = |logical, price| DrawingPoint { logical, price };
+        let id = engine
+            .add_drawing(
+                ChartDrawingKind::Rectangle,
+                0,
+                vec![point(2.0, 100.0), point(8.0, 102.0)],
+                Some(&merged),
+            )
+            .expect("rectangle drawing");
+        let settings = ChartDrawingSettings::read(&engine, id).expect("settings");
+        assert_eq!(settings.text("text_color"), "");
+        assert_eq!(
+            settings
+                .color("text_color")
+                .as_deref()
+                .map(str::to_ascii_lowercase),
+            Some("#089981".to_string())
+        );
     }
 }

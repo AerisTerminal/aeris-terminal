@@ -901,7 +901,7 @@ fn choice_menu<T: Clone + 'static>(
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child(current),
         )
         .caret(header_icon(HugeIcon::ChevronDown))
@@ -1064,7 +1064,7 @@ fn save_rows(
             }))
             .child(
                 Button::new("risk_rules_save", theme)
-                    .variant(ButtonVariant::Accent)
+                    .variant(ButtonVariant::Primary)
                     .label(tr!(risk_rules::SAVE))
                     .loading(editor.pending.is_some())
                     .disabled(editor.pending.is_some())
@@ -1130,7 +1130,7 @@ fn meter_value(value: String, theme: &AerisTheme) -> AnyElement {
     numeric_text(
         div()
             .text_sm()
-            .text_color(gpui_color(theme.colors.text_default))
+            .text_color(gpui_color(theme.colors.text_primary))
             .child(value),
     )
     .into_any_element()

@@ -112,37 +112,62 @@ impl AerisChartView {
         if !self.order_flow_presentation_requested() && self.order_flow_state.is_none() {
             return Ok(());
         }
+        let was_replaced = self.footprint_replaces_price_series();
+        let had_state = self.order_flow_state.is_some();
         self.prepare_order_flow(stream, change)?;
-        let converted = trades
+        let configured_fresh = !had_state && self.order_flow_state.is_some();
+        let converted = match trades
             .iter()
-            .map(order_flow_trade)
+            .map(|trade| order_flow_trade(trade, stream.tick_size))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(OrderFlowApplyError::Failed)?;
-        let state = self.order_flow_state.as_mut().ok_or_else(|| {
-            OrderFlowApplyError::Failed("order-flow chart state was not configured".to_string())
-        })?;
-        match change {
+        {
+            Ok(converted) => converted,
+            Err(error) => {
+                if configured_fresh {
+                    self.teardown_order_flow();
+                }
+                return Err(OrderFlowApplyError::Failed(error));
+            }
+        };
+        let presentation = self
+            .order_flow_state
+            .as_ref()
+            .map(|state| state.presentation)
+            .ok_or_else(|| {
+                OrderFlowApplyError::Failed("order-flow chart state was not configured".to_string())
+            })?;
+        let apply_result = match change {
             OrderFlowTapeChange::ReplaceWindow => self
                 .engine
-                .replace_order_flow_window(state.presentation, converted),
+                .replace_order_flow_window(presentation, converted),
             OrderFlowTapeChange::Append => self
                 .engine
-                .update_order_flow_presentation(state.presentation, converted, true)
+                .update_order_flow_presentation(presentation, converted, true)
                 .map(|_| ()),
+        };
+        if let Err(error) = apply_result {
+            if configured_fresh {
+                self.teardown_order_flow();
+            }
+            return Err(OrderFlowApplyError::Failed(error.to_string()));
         }
-        .map_err(|error| OrderFlowApplyError::Failed(error.to_string()))?;
         let newest = trades.last().map(|trade| trade.ingestion_ordinal);
-        match change {
-            OrderFlowTapeChange::ReplaceWindow => {
-                state.provider_generation = stream.provider_generation;
-                state.window_installed = true;
-                state.applied_through = newest;
-                self.invalidate_series_layout();
+        if let Some(state) = self.order_flow_state.as_mut() {
+            match change {
+                OrderFlowTapeChange::ReplaceWindow => {
+                    state.provider_generation = stream.provider_generation;
+                    state.window_installed = true;
+                    state.applied_through = newest;
+                    self.invalidate_series_layout();
+                }
+                OrderFlowTapeChange::Append => {
+                    // The engine invalidates only the updated layer on an append.
+                    state.applied_through = state.applied_through.max(newest);
+                }
             }
-            OrderFlowTapeChange::Append => {
-                // The engine invalidates only the updated layer on an append.
-                state.applied_through = state.applied_through.max(newest);
-            }
+        }
+        if self.footprint_replaces_price_series() != was_replaced {
+            self.sync_primary_price_series();
         }
         Ok(())
     }
@@ -181,16 +206,16 @@ impl AerisChartView {
         {
             self.teardown_order_flow();
         }
-        if self.order_flow_state.is_none() {
-            self.configure_order_flow(identity, provider_generation, aggregation, tick_size)
-                .map_err(OrderFlowApplyError::Failed)?;
-        }
         if change == OrderFlowTapeChange::Append
             && self.order_flow_state.as_ref().is_none_or(|state| {
                 !state.window_installed || state.provider_generation != provider_generation
             })
         {
             return Err(OrderFlowApplyError::AwaitingCoveringWindow);
+        }
+        if self.order_flow_state.is_none() {
+            self.configure_order_flow(identity, provider_generation, aggregation, tick_size)
+                .map_err(OrderFlowApplyError::Failed)?;
         }
         Ok(())
     }
@@ -320,13 +345,25 @@ impl AerisChartView {
     }
 
     pub(super) fn teardown_order_flow(&mut self) {
+        let was_replaced = self.footprint_replaces_price_series();
         let Some(state) = self.order_flow_state.take() else {
             return;
         };
         let _ = self
             .engine
             .remove_order_flow_presentation(state.presentation);
-        self.invalidate_series_layout();
+        if was_replaced {
+            self.sync_primary_price_series();
+        } else {
+            self.invalidate_series_layout();
+        }
+    }
+
+    /// Whether the footprint currently owns the primary price pane (replacing Series 0 with
+    /// whitespace). Until footprint bars exist, after a failed apply, or after tearing down
+    /// order flow, Series 0 keeps OHLC bars so the chart and price scale never collapse.
+    pub(super) fn footprint_replaces_price_series(&self) -> bool {
+        self.chart_type == super::ChartType::Footprint && self.has_footprint_bars()
     }
 
     /// The footprint series, which shares the product price legend row.
@@ -403,13 +440,26 @@ const fn cell_mode(mode: FootprintDisplayMode) -> FootprintCellMode {
     }
 }
 
-fn order_flow_trade(trade: &OrderFlowTrade) -> Result<FootprintTrade, String> {
+fn snap_order_flow_price(price: f64, tick_size: f64) -> Option<f64> {
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_991.0;
+    let scaled = price / tick_size;
+    if !scaled.is_finite() || scaled.abs() > MAX_EXACT_F64_INT {
+        return None;
+    }
+    let snapped = scaled.round() * tick_size;
+    snapped.is_finite().then_some(snapped)
+}
+
+fn order_flow_trade(trade: &OrderFlowTrade, tick_size: f64) -> Result<FootprintTrade, String> {
     if !trade.price.is_finite() || !trade.volume.is_finite() || trade.volume <= 0.0 {
         return Err("order-flow trade contains a non-finite price or volume".to_string());
     }
+    let price = snap_order_flow_price(trade.price, tick_size).ok_or_else(|| {
+        "order-flow trade price cannot be projected onto the tick grid".to_string()
+    })?;
     Ok(FootprintTrade {
         timestamp_micros: trade.timestamp_micros,
-        price: trade.price,
+        price,
         volume: trade.volume,
         aggressor: trade.aggressor,
         bid: None,

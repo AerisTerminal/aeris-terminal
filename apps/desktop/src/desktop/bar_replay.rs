@@ -521,7 +521,7 @@ fn panel_text(text: String, theme: &AerisTheme) -> Div {
         .px_1()
         .text_sm()
         .whitespace_nowrap()
-        .text_color(gpui_color(theme.colors.text_default))
+        .text_color(gpui_color(theme.colors.text_primary))
         .child(text)
 }
 
@@ -531,7 +531,7 @@ fn separator(theme: &AerisTheme) -> Div {
         .w(px(theme.dimensions.border_width))
         .h(px(20.0))
         .mx_1()
-        .bg(gpui_color(theme.colors.border_secondary))
+        .bg(gpui_color(theme.colors.border_primary))
 }
 
 fn transport_controls(

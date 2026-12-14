@@ -36,28 +36,28 @@ fn checkbox_ink(theme: &AerisTheme, checked: bool, disabled: bool) -> CheckboxIn
     let colors = theme.colors;
     match (checked, disabled) {
         (true, false) => CheckboxInk {
-            fill: colors.accent,
-            border: colors.accent,
-            hover_fill: Some(colors.accent_hover),
-            hover_border: Some(colors.accent_hover),
+            fill: colors.primary,
+            border: colors.primary,
+            hover_fill: Some(colors.primary_hover),
+            hover_border: Some(colors.primary_hover),
             tick: Some(colors.text_inverse),
-            label: colors.text_default,
+            label: colors.text_primary,
         },
         (true, true) => CheckboxInk {
-            fill: colors.accent_disabled,
-            border: colors.accent_disabled,
+            fill: colors.primary_disabled,
+            border: colors.primary_disabled,
             hover_fill: None,
             hover_border: None,
-            tick: Some(colors.accent_disabled_foreground),
+            tick: Some(colors.primary_disabled_foreground),
             label: colors.text_tertiary,
         },
         (false, false) => CheckboxInk {
             fill: colors.surface_primary,
             border: colors.border_primary,
-            hover_fill: Some(colors.hover_bg_subtle),
+            hover_fill: Some(colors.hover_bg),
             hover_border: Some(colors.border_primary_hover),
             tick: None,
-            label: colors.text_default,
+            label: colors.text_primary,
         },
         (false, true) => CheckboxInk {
             fill: colors.disabled_bg,
@@ -210,13 +210,13 @@ mod tests {
         let theme = AerisTheme::dark();
         let colors = theme.colors;
         let checked = checkbox_ink(&theme, true, false);
-        assert_eq!(checked.fill, colors.accent);
+        assert_eq!(checked.fill, colors.primary);
         assert_eq!(checked.tick, Some(colors.text_inverse));
-        assert_eq!(checked.hover_fill, Some(colors.accent_hover));
+        assert_eq!(checked.hover_fill, Some(colors.primary_hover));
 
         let unchecked = checkbox_ink(&theme, false, false);
         assert_eq!(unchecked.tick, None);
-        assert_eq!(unchecked.hover_fill, Some(colors.hover_bg_subtle));
+        assert_eq!(unchecked.hover_fill, Some(colors.hover_bg));
         assert_eq!(unchecked.hover_border, Some(colors.border_primary_hover));
 
         for checked in [true, false] {
@@ -226,7 +226,7 @@ mod tests {
         }
         assert_eq!(
             checkbox_ink(&theme, true, true).tick,
-            Some(colors.accent_disabled_foreground)
+            Some(colors.primary_disabled_foreground)
         );
     }
 }

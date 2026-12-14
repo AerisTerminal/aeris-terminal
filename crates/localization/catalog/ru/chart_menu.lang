@@ -125,7 +125,6 @@ indicator_values = Значения индикаторов
 orders_and_positions = Ордера и позиции
 order_position_lines = Линии ордеров и позиций
 order_position_lines_hint = Активные ордера, открытые позиции и их TP/SL
-extend_lines_left = Продлевать линии до левого края
 executions = Исполнения
 execution_marks = Метки исполнений
 execution_marks_hint = Отмечают, где исполнились ваши ордера

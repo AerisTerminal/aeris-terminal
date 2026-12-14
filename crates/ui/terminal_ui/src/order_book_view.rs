@@ -786,7 +786,7 @@ impl Render for ReadOnlyOrderBookView {
             .bg(gpui_color(colors.surface_primary))
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
-            .text_color(gpui_color(colors.text_default))
+            .text_color(gpui_color(colors.text_primary))
             .on_hover(move |hovered, _, cx| {
                 hover_order_book.update(cx, |order_book, _| order_book.set_hovered(*hovered));
             })
@@ -889,7 +889,7 @@ fn inside_market_summary(frame: &OrderBookFrame, theme: &AerisTheme) -> Div {
                 .py(px(1.0))
                 .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
                 .border(px(theme.dimensions.border_width))
-                .border_color(gpui_color(colors.border_secondary))
+                .border_color(gpui_color(colors.border_primary))
                 .bg(gpui_color(colors.surface_primary))
                 .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .text_color(gpui_color(colors.text_secondary))
@@ -941,9 +941,9 @@ fn ladder_controls(
                 .py(px(1.0))
                 .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
                 .border(px(theme.dimensions.border_width))
-                .border_color(gpui_color(colors.border_secondary))
+                .border_color(gpui_color(colors.border_primary))
                 .bg(gpui_color(colors.surface_primary))
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .cursor_pointer()
                 .hover(move |el| el.bg(gpui_color(colors.hover_bg)))
                 .on_click(move |_, _, cx| {
@@ -959,7 +959,7 @@ fn ladder_controls(
                 .py(px(1.0))
                 .rounded(px(f32::from(RadiusToken::Sm.logical_pixels())))
                 .border(px(theme.dimensions.border_width))
-                .border_color(gpui_color(colors.border_secondary))
+                .border_color(gpui_color(colors.border_primary))
                 .bg(gpui_color(colors.surface_primary))
                 .text_color(gpui_color(colors.text_secondary))
                 .cursor_pointer()
@@ -1067,7 +1067,7 @@ fn depth_bar(bid_ratio: f32, ask_ratio: f32, theme: &AerisTheme) -> Div {
                 .h_full()
                 .w(relative(ask_ratio))
                 .rounded_r(px(f32::from(RadiusToken::Full.logical_pixels())))
-                .bg(gpui_color(theme.book_ask()))
+                .bg(gpui_color(colors.negative))
         }))
 }
 
@@ -1537,31 +1537,29 @@ pub(super) enum BookColumnSide {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct OrderBookSideAppearance {
-    /// The bar's flat fill: the side color at 0.8 opacity.
+    /// The bar's flat fill: the side color (`--positive` / `--negative`) at 0.6 opacity, no border.
     fill: ThemeColor,
-    /// The bar's 1px edge: the side color at full opacity.
-    edge: ThemeColor,
-    edge_width: f32,
+    /// Full-opacity side color used for transient size-change cues.
+    bar: ThemeColor,
     text: ThemeColor,
 }
 
-/// A side's bar is its bid or ask color: flat fill at 0.8 opacity inside a full-opacity 1px
-/// edge. Every number on a bar is `--text-primary`.
+/// A side's bar is flat `--positive` (bids) or `--negative` (asks) at 0.6 opacity, with no
+/// border and `--text-primary` numbers at full opacity (`CSS.md` Section 10).
 fn order_book_side_appearance(theme: &AerisTheme, side: BookColumnSide) -> OrderBookSideAppearance {
     let bar = match side {
-        BookColumnSide::Bid => theme.book_bid(),
-        BookColumnSide::Ask => theme.book_ask(),
+        BookColumnSide::Bid => theme.colors.positive,
+        BookColumnSide::Ask => theme.colors.negative,
     };
     OrderBookSideAppearance {
         fill: bar.with_alpha(BAR_FILL_OPACITY),
-        edge: bar,
-        edge_width: theme.dimensions.border_width,
+        bar,
         text: theme.colors.text_primary,
     }
 }
 
-/// The depth bar fill opacity of the platform order book style.
-const BAR_FILL_OPACITY: f32 = 0.8;
+/// The depth bar fill opacity of the Aeris Design System order book style (`CSS.md` Section 10).
+const BAR_FILL_OPACITY: f32 = 0.6;
 
 const fn order_book_level_side(side: BookColumnSide) -> OrderBookLevelSide {
     match side {
@@ -1744,14 +1742,14 @@ fn render_level_cell(
 fn price_accent(context: &LevelCellContext<'_>) -> Option<ThemeColor> {
     let colors = context.theme.colors;
     if context.position_marker.is_some() {
-        Some(colors.accent)
+        Some(colors.primary)
     } else if let Some(order) = context.working_order {
         Some(match order.order_side {
             OrderSide::Buy => colors.text_positive,
             OrderSide::Sell => colors.text_negative,
         })
     } else if context.is_last_traded {
-        Some(colors.accent)
+        Some(colors.primary)
     } else if context.inside.bid {
         Some(colors.text_positive)
     } else if context.inside.ask {
@@ -1779,9 +1777,9 @@ fn price_spine_cell(
     let colors = theme.colors;
     let is_inside_market = is_best_bid || is_best_ask;
     let bg = if position_marker.is_some() {
-        colors.accent_subtle
+        colors.primary_subtle
     } else if is_last_traded {
-        colors.accent.with_alpha(0.18)
+        colors.primary.with_alpha(0.18)
     } else if is_best_bid {
         colors.positive_subtle
     } else if is_best_ask {
@@ -1790,7 +1788,7 @@ fn price_spine_cell(
         colors.surface_secondary
     };
     let text_color = if position_marker.is_some() {
-        colors.accent
+        colors.primary
     } else if is_last_traded {
         colors.text_primary
     } else if is_best_bid {
@@ -1807,9 +1805,7 @@ fn price_spine_cell(
         .text_center()
         .bg(gpui_color(bg))
         .text_color(gpui_color(text_color));
-    if position_marker.is_some() || is_last_traded {
-        cell = cell.font_weight(platform_font_weight(TypographyRole::Strong));
-    } else if is_inside_market || working_order.is_some() {
+    if position_marker.is_some() || is_last_traded || is_inside_market || working_order.is_some() {
         cell = cell.font_weight(platform_font_weight(TypographyRole::Emphasis));
     }
     cell.children(accent.map(|color| {
@@ -1886,7 +1882,7 @@ fn working_order_cell(
         .text_right()
         .text_color(gpui_color(
             if working_order.is_some() || position_marker.is_some() {
-                theme.colors.accent
+                theme.colors.primary
             } else {
                 theme.colors.text_secondary
             },
@@ -2022,7 +2018,7 @@ const fn column_alignment(column: OrderBookColumn) -> CellAlignment {
 fn highlight_cell(cell: Div, highlighted: bool, color: ThemeColor, theme: &AerisTheme) -> Div {
     if highlighted {
         let border_width = px(theme.dimensions.border_width);
-        cell.font_weight(platform_font_weight(TypographyRole::Strong))
+        cell.font_weight(platform_font_weight(TypographyRole::Emphasis))
             .child(
                 div()
                     .absolute()
@@ -2070,7 +2066,7 @@ fn resting_quantity_cell_direct(
     );
     if let Some((direction, intensity)) = size_cue {
         let cue_color = match direction {
-            SizeChangeDirection::Increased => appearance.edge.with_alpha(0.22 * intensity),
+            SizeChangeDirection::Increased => appearance.bar.with_alpha(0.22 * intensity),
             SizeChangeDirection::Decreased => {
                 theme.colors.text_secondary.with_alpha(0.14 * intensity)
             }
@@ -2158,7 +2154,7 @@ fn volume_cell(width: f32, row: TradedRow<'_>) -> AnyElement {
     let (fill, text_color) = if point_of_control {
         (colors.warning_subtle, colors.text_warning)
     } else {
-        (colors.accent_subtle, colors.text_default)
+        (colors.primary_subtle, colors.text_primary)
     };
     let bar_width = visible_quantity_width(total, row.volume_peak.map_or(0, |peak| peak.total));
     let text = if total > 0 {
@@ -2181,7 +2177,7 @@ fn volume_cell(width: f32, row: TradedRow<'_>) -> AnyElement {
         }))
         .child(div().relative().w_full().truncate().child(text));
     if point_of_control {
-        cell.font_weight(platform_font_weight(TypographyRole::Strong))
+        cell.font_weight(platform_font_weight(TypographyRole::Emphasis))
     } else {
         cell
     }
@@ -2202,8 +2198,6 @@ fn trade_volume_cell(
         .top(px(BAR_INSET_Y))
         .bottom(px(BAR_INSET_Y))
         .w(relative(width))
-        .border(px(appearance.edge_width))
-        .border_color(gpui_color(appearance.edge))
         .bg(gpui_color(appearance.fill));
     let text = if quantity > 0 {
         compact_dom_quantity_text(quantity, quantity_scale)
@@ -2242,8 +2236,6 @@ fn quantity_cell(
         .top(px(BAR_INSET_Y))
         .bottom(px(BAR_INSET_Y))
         .w(relative(width))
-        .border(px(appearance.edge_width))
-        .border_color(gpui_color(appearance.edge))
         .bg(gpui_color(appearance.fill));
     let cell = table_cell(column_width)
         .relative()
@@ -2423,27 +2415,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn order_book_bars_are_a_flat_fill_inside_a_full_opacity_edge_with_primary_text() {
+    fn order_book_bars_are_flat_borderless_fills_with_primary_text() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             for (side, bar) in [
                 (BookColumnSide::Bid, theme.colors.positive),
-                (BookColumnSide::Ask, theme.book_ask()),
+                (BookColumnSide::Ask, theme.colors.negative),
             ] {
                 let appearance = order_book_side_appearance(&theme, side);
-                assert_eq!(appearance.edge, bar);
-                assert!((appearance.edge.alpha() - 1.0).abs() < f32::EPSILON);
+                assert_eq!(appearance.bar, bar);
+                assert!((appearance.bar.alpha() - 1.0).abs() < f32::EPSILON);
                 assert!((appearance.fill.alpha() - BAR_FILL_OPACITY).abs() < f32::EPSILON);
+                assert!((BAR_FILL_OPACITY - 0.6).abs() < f32::EPSILON);
                 assert_eq!(appearance.text, theme.colors.text_primary);
             }
         }
-        assert_eq!(
-            AerisTheme::light().book_ask(),
-            ThemeColor::from_rgb8(255, 172, 191)
-        );
-        assert_eq!(
-            AerisTheme::dark().book_ask(),
-            AerisTheme::dark().colors.negative
-        );
     }
 
     #[test]

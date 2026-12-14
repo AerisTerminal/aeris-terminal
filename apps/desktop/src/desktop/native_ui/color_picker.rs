@@ -266,7 +266,7 @@ impl RenderOnce for ColorPicker {
             handler: self.on_select,
         };
 
-        let radius = px(f32::from(RadiusToken::Xl.logical_pixels()));
+        let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
         let panel = popover_surface(div().id(self.id), &theme, radius)
             .absolute()
             .top_full()
@@ -293,7 +293,7 @@ impl RenderOnce for ColorPicker {
                 div()
                     .mx(px(-PANEL_PADDING))
                     .h(platform_border_width(&theme))
-                    .bg(gpui_color(colors.border_secondary)),
+                    .bg(gpui_color(colors.border_primary)),
             )
             .child(recommended_colors(&normalized, &picking, &theme));
         let popup = fit_to_window(animate_popup_from_origin(
@@ -459,7 +459,7 @@ fn alpha_slider(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
 
 /// The checkerboard every color preview sits on, so a translucent color reads as translucent.
 pub(crate) fn transparency_backdrop(theme: &AerisTheme) -> gpui::Background {
-    checkerboard(gpui_color(theme.colors.border_divider_strong), 4.0)
+    checkerboard(gpui_color(theme.colors.border_primary), 4.0)
 }
 
 fn slider_shell() -> gpui::Div {
@@ -537,7 +537,7 @@ fn hex_input_row(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
+                .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
                 .border(platform_border_width(theme))
                 .border_color(gpui_color(theme.colors.border_secondary))
                 .child(
@@ -557,7 +557,7 @@ fn hex_input_row(picking: &Picking, theme: &AerisTheme) -> impl IntoElement {
         )
         .child(
             Button::new("native_color_apply", theme)
-                .variant(ButtonVariant::Accent)
+                .variant(ButtonVariant::Primary)
                 .button_size(ButtonSize::Sm)
                 .label("Set")
                 .on_click(move |_, window, cx| {
@@ -584,7 +584,7 @@ fn recommended_colors(current: &str, picking: &Picking, theme: &AerisTheme) -> i
                 .rounded_full()
                 .border(platform_border_width(theme))
                 .border_color(if selected {
-                    gpui_color(theme.colors.accent)
+                    gpui_color(theme.colors.primary)
                 } else {
                     gpui::transparent_black()
                 })

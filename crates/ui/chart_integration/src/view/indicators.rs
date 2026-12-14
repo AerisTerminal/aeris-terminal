@@ -421,7 +421,7 @@ impl AerisChartView {
                 &layout.bearish_color,
                 aeris_charts_engine::DEFAULT_VOLUME_DOWN_COLOR,
             )),
-            average: chart_color_hex(aeris_charts_engine::DEFAULT_LINE_COLOR),
+            average: self.platform.colors.primary.css_hex(),
         }
     }
 

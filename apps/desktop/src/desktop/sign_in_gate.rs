@@ -87,7 +87,7 @@ fn sign_in_surface(theme: &AerisTheme) -> Div {
         .flex_col()
         .size_full()
         .bg(gpui_color(colors.surface_primary))
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .font_family(aeris_design_system::platform_font_family())
         .font_weight(platform_font_weight(TypographyRole::Normal))
 }
@@ -131,7 +131,7 @@ fn sign_in_body(account: &DesktopAccount, notice: StartupNotice, theme: &AerisTh
                 div()
                     .mt_6()
                     .text_xl()
-                    .font_weight(platform_font_weight(TypographyRole::Strong))
+                    .font_weight(platform_font_weight(TypographyRole::Emphasis))
                     .child(tr!(shell::SIGN_IN_TITLE)),
             )
             .child(
@@ -219,7 +219,7 @@ fn sign_in_actions(
             action(
                 "sign_in_reopen",
                 tr!(shell::SIGN_IN_REOPEN),
-                ButtonVariant::Accent,
+                ButtonVariant::Primary,
                 DesktopAccount::reopen_browser,
             ),
             action(
@@ -237,7 +237,7 @@ fn sign_in_actions(
                 } else {
                     tr!(shell::SIGN_IN_WITH_BROWSER)
                 },
-                ButtonVariant::Accent,
+                ButtonVariant::Primary,
                 DesktopAccount::request_sign_in,
             )];
             if menu.retry_sign_out {

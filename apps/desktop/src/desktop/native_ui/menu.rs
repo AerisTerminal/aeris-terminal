@@ -223,19 +223,14 @@ const fn row_ink(theme: &AerisTheme, destructive: bool, enabled: bool) -> RowInk
         (true, true) => RowInk {
             label: colors.text_danger,
             icon: colors.text_danger,
-            hover: Some(colors.danger_hover),
-        },
-        (true, false) => RowInk {
-            label: colors.danger_disabled,
-            icon: colors.danger_disabled,
-            hover: None,
+            hover: Some(colors.text_danger),
         },
         (false, true) => RowInk {
-            label: colors.text_default,
+            label: colors.text_secondary,
             icon: colors.text_secondary,
-            hover: None,
+            hover: Some(colors.text_primary),
         },
-        (false, false) => RowInk {
+        (_, false) => RowInk {
             label: colors.text_tertiary,
             icon: colors.text_tertiary,
             hover: None,
@@ -282,7 +277,7 @@ enum MenuRowTone {
     /// The `danger` ramp, for an action that removes something.
     Destructive,
     /// The `primary` ink while enabled, for the one action a menu leads with.
-    Accent,
+    Primary,
 }
 
 #[derive(Clone, Copy)]
@@ -401,8 +396,8 @@ impl MenuRow {
     }
 
     /// Draws an enabled row's label and glyph in `primary`.
-    pub(crate) fn accent(self, accent: bool) -> Self {
-        self.tone(MenuRowTone::Accent, accent)
+    pub(crate) fn primary(self, primary: bool) -> Self {
+        self.tone(MenuRowTone::Primary, primary)
     }
 
     fn tone(mut self, tone: MenuRowTone, on: bool) -> Self {
@@ -455,8 +450,11 @@ impl MenuRow {
         let ink = row_ink(&self.theme, destructive, enabled);
         // A highlighted row is already in its hover look, so it takes the hover ink outright; an
         // enabled row switches to it only while the pointer is over the row.
-        let (label_ink, icon_ink) = if self.behavior.tone == MenuRowTone::Accent && enabled {
-            (colors.accent, colors.accent)
+        let checked = self.behavior.checked == Some(true);
+        let (label_ink, icon_ink) = if self.behavior.tone == MenuRowTone::Primary && enabled {
+            (colors.primary, colors.primary)
+        } else if (highlighted || checked) && enabled && !destructive {
+            (colors.text_primary, colors.text_primary)
         } else {
             match ink.hover.filter(|_| highlighted) {
                 Some(hover) => (hover, hover),
@@ -492,7 +490,7 @@ impl MenuRow {
         self.behavior.checked.filter(|checked| *checked).map(|_| {
             Icon::new(UiIcon::CheckIcon.path())
                 .with_size(px(16.0))
-                .color(gpui_color(self.theme.colors.text_default))
+                .color(gpui_color(self.theme.colors.text_primary))
                 .into_any_element()
         })
     }
@@ -817,13 +815,13 @@ impl RenderOnce for MenuPanel {
                 body.flex_1().min_h_0().overflow_y_scroll()
             })
             .when_some(self.scroll, |body, scroll| body.track_scroll(&scroll));
-        // Dropdown and context menus take the default radius, like every control.
+        // Dropdown and context menus take the default 3px radius, like every control.
         let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
         let frame = div().id(self.id.clone()).occlude().flex().flex_col();
         let panel = popover_surface(frame, &self.theme, radius)
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
-            .text_color(gpui_color(colors.text_default))
+            .text_color(gpui_color(colors.text_primary))
             .when_some(self.width, Styled::w)
             .when_some(self.max_height, Styled::max_h)
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
@@ -932,7 +930,7 @@ fn divider(theme: &AerisTheme) -> Div {
             div()
                 .h_px()
                 .w_full()
-                .bg(gpui_color(theme.colors.border_secondary)),
+                .bg(gpui_color(theme.colors.border_primary)),
         )
 }
 
@@ -977,14 +975,14 @@ mod tests {
                 RowInk {
                     label: c.text_danger,
                     icon: c.text_danger,
-                    hover: Some(c.danger_hover),
+                    hover: Some(c.text_danger),
                 }
             );
             assert_eq!(
                 row_ink(&theme, true, false),
                 RowInk {
-                    label: c.danger_disabled,
-                    icon: c.danger_disabled,
+                    label: c.text_tertiary,
+                    icon: c.text_tertiary,
                     hover: None,
                 }
             );
@@ -1000,18 +998,26 @@ mod tests {
             assert_eq!(destructive.highlighted_fill, plain.highlighted_fill);
             assert_eq!(destructive.label_ink, c.text_danger);
             assert_eq!(destructive.icon_ink, c.text_danger);
-            assert_eq!(destructive.hover_ink, Some(c.danger_hover));
+            assert_eq!(destructive.hover_ink, Some(c.text_danger));
             let highlighted = MenuRow::compact("remove", "Remove drawings", &theme)
                 .destructive(true)
                 .highlighted(true)
                 .on_click(|_, _, _| {})
                 .presentation();
-            assert_eq!(highlighted.label_ink, c.danger_hover);
-            assert_eq!(highlighted.icon_ink, c.danger_hover);
+            assert_eq!(highlighted.label_ink, c.text_danger);
+            assert_eq!(highlighted.icon_ink, c.text_danger);
             assert_eq!(highlighted.hover_ink, None);
+        }
+    }
+
+    #[test]
+    fn neutral_rows_turn_primary_on_hover_and_tertiary_when_disabled() {
+        for theme in [AerisTheme::light(), AerisTheme::dark()] {
+            let c = theme.colors;
             assert_eq!(row_ink(&theme, false, false).label, c.text_tertiary);
+            assert_eq!(row_ink(&theme, false, true).label, c.text_secondary);
             assert_eq!(row_ink(&theme, false, true).icon, c.text_secondary);
-            assert_eq!(row_ink(&theme, false, true).hover, None);
+            assert_eq!(row_ink(&theme, false, true).hover, Some(c.text_primary));
         }
     }
 

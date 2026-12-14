@@ -734,7 +734,7 @@ pub(super) fn study_settings_dialog_layer(
     )
     .action(
         Button::new("study_settings_save", theme)
-            .variant(ButtonVariant::Accent)
+            .variant(ButtonVariant::Primary)
             .label(tr!(panels::APPLY))
             .on_click(move |_, _, cx| {
                 save.update(cx, WorkspaceSurface::save_study_settings_dialog);

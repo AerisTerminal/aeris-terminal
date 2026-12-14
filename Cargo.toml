@@ -101,11 +101,11 @@ unicode-segmentation = "=1.13.3"
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "29358526635178823e10facbc4c0d1f713deeb0f", version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "29358526635178823e10facbc4c0d1f713deeb0f", version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
-aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
-aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
-aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
-aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0", features = ["gpui-backend"] }
-aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "a2ba4aee61eeb9db5c6575fbdb05817d4d4c939c", version = "=0.3.0" }
+aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
+aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
+aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
+aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0", features = ["gpui-backend"] }
+aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
 
 # Exercise the full sandbox fuel budget without interpreting each instruction in debug mode.
 [profile.test.package.wasmi]

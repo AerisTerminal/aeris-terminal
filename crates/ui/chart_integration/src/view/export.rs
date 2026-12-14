@@ -392,7 +392,7 @@ impl AerisChartView {
         );
         let colors = self.canvas_overlay_theme().colors;
         let palette = ExportPalette {
-            text: chart_color(colors.text_default),
+            text: chart_color(colors.text_primary),
             muted: chart_color(colors.text_secondary),
         };
         let (caption, file_name) =

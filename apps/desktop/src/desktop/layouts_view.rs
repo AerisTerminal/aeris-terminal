@@ -181,7 +181,7 @@ pub(super) fn unsaved_layout_dot(theme: &AerisTheme) -> Div {
         .flex_none()
         .size(px(UNSAVED_LAYOUT_DOT_SIZE))
         .rounded_full()
-        .bg(gpui_color(theme.colors.accent))
+        .bg(gpui_color(theme.colors.primary))
 }
 
 fn menu_section_heading(label: &'static str, theme: &AerisTheme) -> Div {
@@ -597,8 +597,8 @@ impl TerminalApp {
             .child(
                 div()
                     .text_xl()
-                    .font_weight(platform_font_weight(TypographyRole::Strong))
-                    .text_color(gpui_color(colors.text_default))
+                    .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                    .text_color(gpui_color(colors.text_primary))
                     .child(tr!(shell::LAYOUTS_HEADING)),
             )
             .child(
@@ -692,8 +692,8 @@ impl TerminalApp {
             .child(
                 div()
                     .text_2xl()
-                    .font_weight(platform_font_weight(TypographyRole::Strong))
-                    .text_color(gpui_color(theme.colors.text_default))
+                    .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                    .text_color(gpui_color(theme.colors.text_primary))
                     .child(tr!(panels::NEW_TAB)),
             )
             .child(
@@ -1131,7 +1131,7 @@ impl TerminalApp {
         )
         .action(
             Button::new("layout_close_save", &theme)
-                .variant(ButtonVariant::Accent)
+                .variant(ButtonVariant::Primary)
                 .label(tr!(shell::SAVE_AND_CLOSE))
                 .on_press(move |_, window, cx| {
                     save.update(cx, |terminal, cx| {
@@ -1178,7 +1178,7 @@ fn layout_card_body(
                 .justify_center()
                 .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
                 .bg(gpui_color(colors.surface_secondary))
-                .child(header_icon(icon).color(gpui_color(colors.accent))),
+                .child(header_icon(icon).color(gpui_color(colors.primary))),
         )
         .child(
             div()
@@ -1190,8 +1190,8 @@ fn layout_card_body(
                     div()
                         .truncate()
                         .text_sm()
-                        .font_weight(platform_font_weight(TypographyRole::Strong))
-                        .text_color(gpui_color(colors.text_default))
+                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(title.into()),
                 )
                 .children((!detail.is_empty()).then(|| {

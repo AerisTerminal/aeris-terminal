@@ -105,7 +105,7 @@ impl ChartDrawingStamp {
             Self::Check => colors.positive,
             Self::Cross | Self::Target => colors.negative,
             Self::Star | Self::Alert => colors.warning,
-            Self::Info => colors.accent,
+            Self::Info => colors.primary,
             Self::Question => colors.indigo,
             Self::Bolt => colors.purple,
         }

@@ -519,7 +519,7 @@ fn quantity_menu_header(
             )
             .child(
                 Button::new("chart_trade_quantity_apply", theme)
-                    .variant(ButtonVariant::Accent)
+                    .variant(ButtonVariant::Primary)
                     .label(tr!(trading::SET_QUANTITY))
                     .on_click(move |_, window, cx| {
                         submit.update(cx, |surface, surface_cx| {

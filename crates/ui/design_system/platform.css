@@ -15,22 +15,6 @@
 }
 
 @font-face {
-  font-family: "Inter";
-  src: url("./assets/fonts/inter_bold.ttf") format("truetype");
-  font-style: normal;
-  font-weight: 700;
-  font-display: swap;
-}
-
-@font-face {
-  font-family: "Inter";
-  src: url("./assets/fonts/inter_extrabold.ttf") format("truetype");
-  font-style: normal;
-  font-weight: 800;
-  font-display: swap;
-}
-
-@font-face {
   font-family: "Manrope";
   src: url("./assets/fonts/manrope_variable.ttf") format("truetype");
   font-style: normal;
@@ -38,22 +22,19 @@
   font-display: swap;
 }
 
-/* Native typography. The spec leaves typography to the app: the bundled Inter and Manrope
-   faces are the app's own fonts and sit outside the Theme System tokens. */
+/* Native typography. Strictly two weights: Regular (400) and Medium (500), per CSS.md. */
 :root {
   --font-sans: "Inter", sans-serif;
   --font-numeric: "Manrope", sans-serif;
-  --font-weight-normal: 500;
-  --font-weight-emphasis: 700;
-  --font-weight-strong: 800;
+  --font-weight-normal: 400;
+  --font-weight-emphasis: 500;
   --font-feature-tabular-numerals: "tnum";
 }
 
 /* ======================================================================
-   AERIS DESIGN SYSTEM: PLATFORM CSS (native desktop app only)
-   Follows platform-CSS.md. Do not use this file on the website: use the Website CSS.
-   Contents: tokens, base rules, buttons, and the order book and footprint style, which every
-   order book (component and indicator) and every footprint chart in the app uses.
+   AERIS DESIGN SYSTEM — TOKENIZED PALETTE
+   Light is the base theme (:root). Dark applies inside .dark.
+   Any token omitted from .dark keeps its light value in both themes.
    ====================================================================== */
 
 :root {
@@ -61,7 +42,6 @@
   --surface-primary: #ffffff;
   --surface-secondary: #eeeeee;
   --surface-control: #f5f6f7;
-  --surface-backdrop: #e5e5e5;
 
   /* Borders */
   --border-width: 1px;
@@ -69,90 +49,75 @@
   --border-primary-hover: #9b9b9b;
   --border-secondary: #c3c3c3;
   --border-secondary-hover: #8a8a8a;
-  --border-divider: #dddddd;
-  --border-divider-hover: #b8b8b8;
-  --border-divider-strong: #c3c3c3;
 
   /* Text */
-  --text-primary: #262521;
-  --text-secondary: #707776;
-  --text-tertiary: #999999;
-  --text-dim: #8d9092;
-  --text-default: #262521;
+  --text-primary: #222222;
+  --text-secondary: #646465;
+  --text-tertiary: #b8b8b8;
+  --text-dim: #808080;
   --text-inverse: #ffffff;
-  --text-positive: #1f8a5e;
-  --text-negative: #f23645;
-  --text-danger: var(--danger);
+  --text-positive: var(--positive);
+  --text-negative: var(--negative);
+  --text-danger: var(--text-negative);
   --text-warning: #ff6900;
 
   /* Interaction fills */
   --hover-bg: #f2f2f2;
   --active-bg: #ebebeb;
-  --hover-bg-subtle: color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary));
   --hover-bg-secondary: #dcdcdc;
   --active-bg-secondary: #d0d0d0;
-  --hover-bg-secondary-subtle: color-mix(in srgb, var(--hover-bg-secondary) 50%, var(--surface-secondary));
-  --disabled-bg: #f7f7f7;
+  --disabled-bg: #f0f0f0;
 
-  /* Accent and focus */
-  --accent: #0066ff;
-  --accent-hover: color-mix(in srgb, var(--accent) 80%, transparent);
-  --accent-active: #0050b2;
-  --accent-disabled: color-mix(in srgb, var(--accent) 30%, var(--surface-primary));
-  --accent-disabled-foreground: color-mix(in srgb, var(--accent) 65%, var(--surface-primary));
-  --accent-subtle: color-mix(in srgb, var(--accent) 12%, var(--surface-primary));
-  --ring-primary: var(--accent);
+  /* Primary and focus */
+  --primary: #2563eb;
+  --primary-hover: color-mix(in srgb, var(--primary) 80%, transparent);
+  --primary-active: #0050b2;
+  --primary-disabled: color-mix(in srgb, var(--primary) 30%, var(--surface-primary));
+  --primary-disabled-foreground: color-mix(in srgb, var(--primary) 65%, var(--surface-primary));
+  --primary-subtle: color-mix(in srgb, var(--primary) 12%, var(--surface-primary));
+  --ring-primary: var(--primary);
 
   /* Danger and warning */
-  --danger: #f7525f;
-  --danger-hover: #e5404d;
-  --danger-disabled: #ffc9c9;
-  --danger-disabled-foreground: #ffa2a2;
-  --danger-ring: #ffc9c9;
+  --danger: var(--negative);
+  --danger-hover: color-mix(in srgb, var(--danger) 90%, black);
+  --danger-disabled: color-mix(in srgb, var(--danger) 25%, var(--surface-primary));
+  --danger-disabled-foreground: color-mix(in srgb, var(--danger) 65%, var(--surface-primary));
+  --danger-ring: color-mix(in srgb, var(--danger) 25%, var(--surface-primary));
   --danger-foreground: #ffffff;
   --warning: #ff6900;
   --warning-hover: #e05c00;
   --warning-foreground: #ffffff;
-  --warning-subtle: #ffedd4;
+  --warning-subtle: color-mix(in srgb, var(--warning) 12%, var(--surface-primary));
 
-  /* Inverse button and pricing */
+  /* Inverse button */
   --button-inverse-bg: #0b110d;
   --button-inverse-text: #ffffff;
   --button-inverse-hover: #252d2b;
-  --text-plan-free: #6b6b68;
-  --text-plan-plus: #1f6fc1;
-  --text-plan-pro: #9a6200;
-  --text-plan-ultra: #7a3fc4;
-  --text-plan-price-free: #007d54;
+
+  /* Tones */
+  --tone-stone: #6b6b68;
+  --tone-blue: #1f6fc1;
+  --tone-gold: #9a6200;
+  --tone-violet: #7a3fc4;
 
   /* Positive and negative */
-  --positive: #55b891;
-  --positive-subtle: #e5f8ef;
-  --negative: #b95d6f;
-  --negative-subtle: #f6e3e7;
+  --positive: #089981;
+  --positive-subtle: color-mix(in srgb, var(--positive) 12%, var(--surface-primary));
+  --negative: #F7525F;
+  --negative-subtle: color-mix(in srgb, var(--negative) 12%, var(--surface-primary));
 
-  /* Chart */
-  --crosshair: #a8a8a8;
-
-  /* Accent palette */
+  /* Feature palette */
   --indigo: #615fff;
-  --indigo-subtle: #e0e7ff;
+  --indigo-subtle: color-mix(in srgb, var(--indigo) 12%, var(--surface-primary));
   --purple: #ad46ff;
-  --purple-subtle: #f3e8ff;
-
-  /* Native neutral fill */
-  --button-fill: #161616;
-  --button-fill-hover: #2e2e2e;
-  --button-fill-active: #454545;
-  --button-fill-foreground: #eeeeee;
-  --button-fill-subtle: #f2f2f2;
+  --purple-subtle: color-mix(in srgb, var(--purple) 12%, var(--surface-primary));
 
   /* Color choices */
   --swatch-gray: #6b7280;
   --swatch-blue: #335cff;
   --swatch-orange: #ff7a45;
-  --swatch-red: #fb3748;
-  --swatch-green: #18b66a;
+  --swatch-red: var(--negative);
+  --swatch-green: var(--text-positive);
   --swatch-amber: #f5a623;
   --swatch-violet: #7c4dff;
   --swatch-sky: #45b8f2;
@@ -165,36 +130,26 @@
   --radius-df: 3px;
   --radius-lg: 4px;
   --radius-xl: 6px;
-  --radius-2xl: 10px;
   --radius-full: 9999px;
-  --radius-circle: 50%;
-
 }
 
 .dark {
   /* Surfaces */
   --surface-primary: #000000;
-  --surface-secondary: #0c0c0c;
+  --surface-secondary: #1c1c1c;
   --surface-control: #191917;
-  --surface-backdrop: #262626;
 
   /* Borders */
   --border-primary: #333333;
   --border-primary-hover: #444444;
   --border-secondary: #555555;
   --border-secondary-hover: #888888;
-  --border-divider: #222222;
-  --border-divider-hover: #333333;
-  --border-divider-strong: #444444;
 
   /* Text */
   --text-primary: #eeeeee;
-  --text-secondary: #aaaaaa;
-  --text-tertiary: #777777;
-  --text-dim: #777777;
-  --text-default: #c1c1c1;
-  --text-positive: #3cc981;
-  --text-danger: #ffa2a2;
+  --text-secondary: #b5b5b5;
+  --text-tertiary: #5c5c5c;
+  --text-dim: #8c8c8c;
   --text-warning: #ffb86a;
 
   /* Interaction fills */
@@ -202,70 +157,185 @@
   --active-bg: #2e2e2e;
   --hover-bg-secondary: #262626;
   --active-bg-secondary: #303030;
-  --disabled-bg: #161616;
+  --disabled-bg: #1e1e1e;
 
-  /* Accent and focus */
-  --accent-disabled: color-mix(in srgb, var(--accent) 35%, var(--surface-primary));
-  --accent-disabled-foreground: color-mix(in srgb, var(--accent) 65%, white);
-  --accent-subtle: color-mix(in srgb, var(--accent) 22%, var(--surface-primary));
+  /* Primary and focus */
+  --primary-disabled: color-mix(in srgb, var(--primary) 35%, var(--surface-primary));
+  --primary-disabled-foreground: color-mix(in srgb, var(--primary) 65%, white);
+  --primary-subtle: color-mix(in srgb, var(--primary) 22%, var(--surface-primary));
 
   /* Danger and warning */
-  --danger-hover: #f96a75;
-  --danger-disabled: #6b3135;
-  --danger-disabled-foreground: #d0646c;
-  --danger-ring: #c10007;
+  --danger-hover: color-mix(in srgb, var(--danger) 85%, white);
+  --danger-disabled: color-mix(in srgb, var(--danger) 35%, var(--surface-primary));
+  --danger-disabled-foreground: color-mix(in srgb, var(--danger) 70%, var(--surface-primary));
+  --danger-ring: color-mix(in srgb, var(--danger) 45%, var(--surface-primary));
   --warning-hover: #ff7b1f;
-  --warning-subtle: #7e2a0c;
+  --warning-subtle: color-mix(in srgb, var(--warning) 20%, var(--surface-primary));
 
-  /* Inverse button and pricing */
+  /* Inverse button */
   --button-inverse-bg: #ffffff;
   --button-inverse-text: #000000;
   --button-inverse-hover: #eeeeee;
-  --text-plan-free: #858582;
-  --text-plan-plus: #68a5df;
-  --text-plan-pro: #d4a65a;
-  --text-plan-ultra: #b48ae6;
-  --text-plan-price-free: #00c987;
+
+  /* Tones */
+  --tone-stone: #858582;
+  --tone-blue: #68a5df;
+  --tone-gold: #d4a65a;
+  --tone-violet: #b48ae6;
 
   /* Positive and negative */
-  --positive-subtle: #142a21;
-  --negative-subtle: #2e171c;
+  --positive-subtle: color-mix(in srgb, var(--positive) 20%, var(--surface-primary));
+  --negative-subtle: color-mix(in srgb, var(--negative) 20%, var(--surface-primary));
 
-  /* Chart */
-  --crosshair: #494949;
-
-  /* Accent palette */
-  --indigo-subtle: #312c85;
-  --purple-subtle: #59168b;
-
-  /* Native neutral fill */
-  --button-fill: #d6d6d6;
-  --button-fill-hover: #c2c2c2;
-  --button-fill-active: #adadad;
-  --button-fill-foreground: #282828;
-  --button-fill-subtle: #1d1d1d;
+  /* Feature palette */
+  --indigo-subtle: color-mix(in srgb, var(--indigo) 20%, var(--surface-primary));
+  --purple-subtle: color-mix(in srgb, var(--purple) 20%, var(--surface-primary));
 }
 
 /* Base rules */
 *, ::before, ::after { box-sizing: border-box; }
 body {
   background: var(--surface-primary);
-  color: var(--text-default);
+  color: var(--text-primary);
   font-family: var(--font-sans);
-  font-weight: var(--font-weight-normal);
+  font-weight: 400;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  font-synthesis: none;
 }
+b, strong { font-weight: 500; }
 :focus-visible { outline: var(--border-width) solid var(--ring-primary); outline-offset: calc(var(--border-width) * -1); }
 [aria-invalid="true"] { border-color: var(--danger); box-shadow: 0 0 0 3px var(--danger-ring); }
 [aria-invalid="true"]:focus-visible { outline: none; }
-::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+::selection { background: color-mix(in srgb, var(--primary) 30%, transparent); }
 html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surface-primary); }
 @media (prefers-reduced-motion: reduce) {
   *, ::before, ::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
 }
 
-/* Buttons: six variants (default, secondary, inverse, accent, danger, ghost) and sizes. */
+/* On --surface-secondary, map hover/active interaction fills to the secondary surface tokens. */
+:is(.ui-menu, .button-secondary, input.bg-surface-secondary) {
+  --hover-bg: var(--hover-bg-secondary);
+  --active-bg: var(--active-bg-secondary);
+}
+
+/* Alerts, tags, and buy/sell ratio strip: flat -subtle fill, full-opacity text/icons, no border. */
+.status-tint,
+.book-ratio-bid,
+.book-ratio-ask {
+  background-color: var(--status-fill);
+}
+
+/* Tooltips: inverse of the active theme's primary surface and primary text, no border, --radius-df. */
+.ui-tooltip {
+  background-color: #000000;
+  color: #eeeeee;
+  border: 0;
+  border-radius: var(--radius-df);
+}
+.dark .ui-tooltip {
+  background-color: #ffffff;
+  color: #222222;
+}
+
+/* Popovers & dropdown menus: --surface-secondary fill, --border-secondary edge, --radius-xl. */
+.ui-popover {
+  background-color: var(--surface-secondary);
+  color: var(--text-primary);
+  border: var(--border-width) solid var(--border-secondary);
+}
+.ui-menu {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border-radius: var(--radius-xl);
+  font-size: 14px;
+  line-height: 20px;
+}
+.ui-menu-label {
+  padding: 4px 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 16px;
+}
+.ui-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--radius-df);
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  transition: color 150ms, background-color 150ms;
+}
+.ui-menu-item svg { color: currentColor; flex-shrink: 0; }
+.ui-menu-item:hover:not([aria-disabled="true"]):not(:disabled),
+.ui-menu-item:focus:not([aria-disabled="true"]):not(:disabled) {
+  background-color: var(--hover-bg);
+  color: var(--text-primary);
+}
+.ui-menu-item:active:not([aria-disabled="true"]):not(:disabled) {
+  background-color: var(--active-bg);
+  color: var(--text-primary);
+}
+.ui-menu-item[aria-checked="true"] { color: var(--text-primary); }
+.ui-menu-item[aria-disabled="true"],
+.ui-menu-item:disabled {
+  color: var(--text-tertiary);
+  cursor: not-allowed;
+}
+.ui-menu-item-danger,
+.ui-menu-item-danger svg,
+.ui-menu-item-danger:hover svg,
+.ui-menu-item-danger:hover:not([aria-disabled="true"]),
+.ui-menu-item-danger:focus:not([aria-disabled="true"]) { color: var(--text-danger); }
+.ui-menu-shortcut { margin-left: auto; color: var(--text-tertiary); font-size: 12px; }
+.ui-menu-separator { height: var(--border-width); margin: 4px 0; background-color: var(--border-primary); }
+
+/* Tabs: underline (.ui-tabs) and track pill (.ui-tabs-normal). */
+.ui-tabs { background: linear-gradient(var(--border-primary), var(--border-primary)) bottom / 100% var(--border-width) no-repeat; }
+.ui-tab { color: var(--text-secondary); border-bottom: var(--border-width) solid transparent; font-weight: 500; }
+.ui-tab:hover:not([aria-selected="true"]),
+.ui-tab:active:not([aria-selected="true"]) { color: var(--text-primary); }
+.ui-tab[aria-selected="true"] { border-bottom-color: var(--primary); color: var(--text-primary); }
+
+.ui-tabs-normal {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: var(--border-width) solid var(--border-primary);
+  border-radius: var(--radius-full);
+  background-color: var(--surface-primary);
+}
+.ui-tab-normal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 8px;
+  border: var(--border-width) solid transparent;
+  border-radius: var(--radius-full);
+  background-color: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 14px;
+  white-space: nowrap;
+  transition: color 150ms, background-color 150ms, border-color 150ms;
+}
+.ui-tab-normal:hover:not([aria-selected="true"]) { background-color: var(--hover-bg); color: var(--text-primary); }
+.ui-tab-normal:active:not([aria-selected="true"]) { background-color: var(--active-bg); color: var(--text-primary); }
+.ui-tab-normal[aria-selected="true"] {
+  border-color: var(--border-primary-hover);
+  background-color: var(--active-bg);
+  color: var(--text-primary);
+}
+
+/* Buttons: seven variants (default, secondary, inverse, primary, primary-hollow, danger, ghost) and sizes. */
 .button {
   display: inline-flex;
   flex-shrink: 0;
@@ -277,7 +347,7 @@ html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surfa
   border: var(--border-width) solid transparent;
   border-radius: var(--radius-df);
   font-size: 14px;
-  font-weight: var(--font-weight-normal);
+  font-weight: 500;
   line-height: 16px;
   white-space: nowrap;
   user-select: none;
@@ -286,14 +356,8 @@ html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surfa
 }
 .button svg { flex-shrink: 0; width: 14px; height: 14px; pointer-events: none; }
 .button:focus-visible { border-color: var(--ring-primary); outline: none; }
-.button:disabled {
-  pointer-events: none;
-  border-color: transparent;
-  background: var(--disabled-bg);
-  color: var(--text-tertiary);
-}
+.button:disabled { opacity: 0.4; cursor: not-allowed; }
 
-/* Sizes: sm 24px / 8px / 12px, default 28px / 10px / 14px, lg 32px / 12px / 14px, icon squares. */
 .button-sm { gap: 4px; height: 24px; padding: 0 8px; font-size: 12px; line-height: 14px; }
 .button-lg { height: 32px; padding: 0 12px; }
 .button-lg svg { width: 16px; height: 16px; }
@@ -303,62 +367,62 @@ html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surfa
 .button-icon-lg { width: 32px; height: 32px; }
 
 .button-default { border-color: var(--border-primary); background: var(--surface-primary); color: var(--text-primary); }
-.button-default:hover, .button-default:active, .button-default[aria-expanded="true"] { border-color: var(--border-primary-hover); background: var(--hover-bg-subtle); }
+.button-default:hover:not(:disabled) { border-color: var(--border-primary-hover); background: var(--hover-bg); }
+.button-default:active:not(:disabled), .button-default[aria-expanded="true"]:not(:disabled) { border-color: var(--border-primary-hover); background: var(--active-bg); }
 
 .button-secondary { border-color: var(--border-secondary); background: var(--surface-secondary); color: var(--text-primary); }
-.button-secondary:hover, .button-secondary:active, .button-secondary[aria-expanded="true"] { border-color: var(--border-secondary-hover); background: var(--hover-bg-secondary-subtle); }
+.button-secondary:hover:not(:disabled) { border-color: var(--border-secondary-hover); background: var(--hover-bg-secondary); }
+.button-secondary:active:not(:disabled), .button-secondary[aria-expanded="true"]:not(:disabled) { border-color: var(--border-secondary-hover); background: var(--active-bg-secondary); }
 
 .button-inverse { border-color: var(--button-inverse-bg); background: var(--button-inverse-bg); color: var(--button-inverse-text); }
-.button-inverse:hover, .button-inverse:active { border-color: var(--text-primary); background: transparent; color: var(--text-primary); }
+.button-inverse:hover:not(:disabled), .button-inverse:active:not(:disabled) { border-color: var(--text-primary); background: transparent; color: var(--text-primary); }
 
-.button-accent { background: var(--accent); color: var(--text-inverse); }
-.button-accent:hover { background: var(--accent-hover); }
-.button-accent:active { background: var(--accent-active); }
-.button-accent:disabled { background: var(--accent-disabled); color: var(--accent-disabled-foreground); }
+.button-primary { background: var(--primary); color: var(--text-inverse); }
+.button-primary:hover:not(:disabled) { background: var(--primary-hover); }
+.button-primary:active:not(:disabled) { background: var(--primary-active); }
+.button-primary:disabled { opacity: 1; border-color: transparent; background: var(--primary-disabled); color: var(--primary-disabled-foreground); }
+
+.button-primary-hollow { border-color: var(--primary); background: var(--primary); color: var(--text-inverse); }
+.button-primary-hollow:hover:not(:disabled) { border-color: var(--primary); background: transparent; color: var(--primary); }
+.button-primary-hollow:active:not(:disabled) { border-color: var(--primary-active); background: transparent; color: var(--primary-active); }
+.button-primary-hollow:disabled { opacity: 1; border-color: transparent; background: var(--primary-disabled); color: var(--primary-disabled-foreground); }
 
 .button-danger { background: var(--danger); color: var(--danger-foreground); }
-.button-danger:hover, .button-danger:active { background: var(--danger-hover); }
-.button-danger:disabled { background: var(--danger-disabled); color: var(--danger-disabled-foreground); }
+.button-danger:hover:not(:disabled), .button-danger:active:not(:disabled) { background: var(--danger-hover); }
+.button-danger:disabled { opacity: 1; border-color: transparent; background: var(--danger-disabled); color: var(--danger-disabled-foreground); }
 
 .button-ghost { background: transparent; color: var(--text-primary); }
-.button-ghost:hover { background: var(--hover-bg); }
-.button-ghost:active, .button-ghost[aria-expanded="true"] { background: var(--active-bg); }
+.button-ghost:hover:not(:disabled) { background: var(--hover-bg); }
+.button-ghost:active:not(:disabled), .button-ghost[aria-expanded="true"]:not(:disabled) { background: var(--active-bg); }
 
-/* ORDER BOOK AND FOOTPRINT. Use for every order book (the order book component and the order book
-   indicator) and every footprint chart in the desktop app. Both share the bar rules below; only
-   sizing (row height, padding, font size, bar anchor) may differ. No order book or footprint tokens.
-   Markup:
-     .order-book > [data-book-side="ask" | "bid"] > row; each row holds .book-bar (the bar, width
-       from the running total), .book-price, .book-size and .book-total. Asks are listed bottom-up.
-     .footprint > row (one per price) > [data-book-side="ask"] (sell cell) + [data-book-side="bid"]
-       (buy cell); each cell holds .book-bar (width from its volume) and the volume number. */
+/* Neutral button icons: --text-secondary at rest, --text-primary on hover/active, --text-tertiary when disabled. */
+:is(.button-default, .button-secondary, .button-ghost):not(.text-text-danger) svg { color: var(--text-secondary); transition: color 150ms; }
+:is(.button-default, .button-secondary, .button-ghost):not(.text-text-danger):is(:hover, :active, [aria-expanded="true"], [aria-pressed="true"]):not(:disabled) svg { color: var(--text-primary); }
+:is(.button-default, .button-secondary, .button-ghost):not(.text-text-danger):disabled svg { color: currentColor; }
+:is(.button-default, .button-secondary, .button-ghost):not(.text-text-danger):is(.button-icon-sm, .button-icon, .button-icon-lg):disabled { opacity: 1; color: var(--text-tertiary); }
 
-/* Shared bars: square corners, 1px border at full opacity, flat fill at 0.8 opacity on the fill only.
-   Bid / buy: --positive in both themes. Ask / sell: #ffacbf in light, --negative in dark. */
-:is(.order-book, .footprint) .book-bar { position: absolute; border: var(--border-width) solid; }
-:is(.order-book, .footprint) .book-bar::before { content: ""; position: absolute; inset: 0; opacity: 0.8; }
-:is(.order-book, .footprint) [data-book-side="bid"] .book-bar { border-color: var(--positive); }
-:is(.order-book, .footprint) [data-book-side="bid"] .book-bar::before { background: var(--positive); }
-:is(.order-book, .footprint) [data-book-side="ask"] .book-bar { border-color: #ffacbf; }
-:is(.order-book, .footprint) [data-book-side="ask"] .book-bar::before { background: #ffacbf; }
-.dark :is(.order-book, .footprint) [data-book-side="ask"] .book-bar { border-color: var(--negative); }
-.dark :is(.order-book, .footprint) [data-book-side="ask"] .book-bar::before { background: var(--negative); }
+/* Links */
+.ui-link { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 2px; border: var(--border-width) solid transparent; border-radius: var(--radius-df); background: transparent; color: var(--primary); font-size: 14px; font-weight: 500; line-height: 16px; cursor: pointer; transition: color 150ms; }
+.ui-link:hover:not(:disabled) { color: var(--primary-hover); }
+.ui-link:hover:not(:disabled) .ui-link-label { text-decoration: underline dotted; text-underline-offset: 3px; }
+.ui-link:active:not(:disabled) { color: var(--primary-active); }
+.ui-link:disabled { color: var(--primary-disabled-foreground); cursor: not-allowed; }
+.ui-link:focus-visible { border-color: var(--ring-primary); outline: none; }
 
-/* Order book: sizing and text. Bars anchor on the right edge; 2px gap between bars. */
+/* Order book & footprint */
+:is(.order-book, .footprint) .book-bar { position: absolute; opacity: 0.6; }
+:is(.order-book, .footprint) [data-book-side="bid"] .book-bar { background: var(--positive); }
+:is(.order-book, .footprint) [data-book-side="ask"] .book-bar { background: var(--negative); }
+
 .order-book [data-book-side] > * { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center; height: 24px; padding: 0 12px; font-variant-numeric: tabular-nums; }
 .order-book .book-price, .order-book .book-size, .order-book .book-total { position: relative; }
 .order-book .book-size, .order-book .book-total { text-align: right; }
 .order-book .book-bar { top: 1px; bottom: 1px; right: 0; transition: width 300ms; }
-.order-book .book-price { color: var(--text-secondary); }
-.order-book .book-size { color: var(--text-primary); }
-.order-book .book-total { color: var(--text-primary); opacity: 0.45; }
+.order-book :is(.book-price, .book-size, .book-total) { color: var(--text-primary); }
 .order-book .book-mid { color: var(--text-positive); }
-/* Buy / sell ratio under the book: subtle fills paired with their text tokens. */
-.book-ratio-bid { background: var(--positive-subtle); color: var(--text-positive); }
-.book-ratio-ask { background: var(--negative-subtle); color: var(--text-negative); }
+.book-ratio-bid { --status-fill: var(--positive-subtle); color: var(--text-positive); }
+.book-ratio-ask { --status-fill: var(--negative-subtle); color: var(--text-negative); }
 
-/* Footprint: sizing and text. Sell bars anchor on the centre line from the left cell, buy bars from
-   the right cell; 2px gap between rows and cells. Every number is --text-primary, no opacity. */
 .footprint { color: var(--text-primary); font-variant-numeric: tabular-nums; }
 .footprint > * { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; height: 20px; margin-bottom: 2px; }
 .footprint [data-book-side] { position: relative; display: flex; align-items: center; }

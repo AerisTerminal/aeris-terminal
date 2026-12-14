@@ -43,9 +43,9 @@ pub(crate) const fn field_border(theme: &AerisTheme) -> ThemeColor {
     theme.colors.border_secondary
 }
 
-/// Text selection: `accent` at 30% opacity, the platform `::selection` rule.
+/// Text selection: `primary` at 30% opacity, the platform `::selection` rule (`CSS.md`).
 pub(crate) fn selection_color(theme: &AerisTheme) -> Hsla {
-    let mut selection = gpui_color(theme.colors.accent);
+    let mut selection = gpui_color(theme.colors.primary);
     selection.a *= 0.30;
     selection
 }
@@ -113,7 +113,7 @@ pub(crate) fn panel_corners(theme: &AerisTheme, edges: PanelEdges) -> Option<Div
             .rounded_br(bottom_right)
             .rounded_bl(bottom_left)
             .border(px(radius))
-            .border_color(gpui_color(theme.colors.surface_backdrop))
+            .border_color(gpui_color(theme.colors.surface_secondary))
     })
 }
 
@@ -142,7 +142,7 @@ pub(crate) fn panel_focus_border(theme: &AerisTheme, edges: PanelEdges) -> Div {
         .rounded_br(bottom_right)
         .rounded_bl(bottom_left)
         .border(platform_border_width(theme) + px(reach))
-        .border_color(gpui_color(theme.colors.accent))
+        .border_color(gpui_color(theme.colors.primary))
 }
 
 pub(crate) fn gpui_color(color: ThemeColor) -> Hsla {
@@ -164,24 +164,15 @@ pub(crate) struct PopoverColors {
     pub(crate) active: ThemeColor,
 }
 
-/// The light theme's floating layers sit on `surface-primary` with a `border-primary` edge,
-/// keeping `surface-secondary` for secondary buttons and inputs; the dark theme's sit on
-/// `surface-secondary` with a `border-secondary` edge.
+/// Popovers and dropdown menus sit on `surface-secondary` with a `border-secondary` edge and
+/// secondary interaction fills in both themes (`CSS.md` Section 6).
 pub(crate) const fn popover_colors(theme: &AerisTheme) -> PopoverColors {
     let colors = &theme.colors;
-    match theme.mode {
-        ThemeMode::Light => PopoverColors {
-            fill: colors.surface_primary,
-            border: colors.border_primary,
-            hover: colors.hover_bg,
-            active: colors.active_bg,
-        },
-        ThemeMode::Dark => PopoverColors {
-            fill: colors.surface_secondary,
-            border: colors.border_secondary,
-            hover: colors.hover_bg_secondary,
-            active: colors.active_bg_secondary,
-        },
+    PopoverColors {
+        fill: colors.surface_secondary,
+        border: colors.border_secondary,
+        hover: colors.hover_bg_secondary,
+        active: colors.active_bg_secondary,
     }
 }
 
@@ -224,16 +215,16 @@ pub(crate) fn base_theme(theme: &AerisTheme) -> Theme {
     };
     let selection = selection_color(theme);
     base.tokens.colors.background = gpui_color(colors.surface_primary);
-    base.tokens.colors.foreground = gpui_color(colors.text_default);
+    base.tokens.colors.foreground = gpui_color(colors.text_primary);
     base.tokens.colors.surface = gpui_color(colors.surface_primary);
-    base.tokens.colors.surface_foreground = gpui_color(colors.text_default);
-    base.tokens.colors.primary = gpui_color(colors.accent);
+    base.tokens.colors.surface_foreground = gpui_color(colors.text_primary);
+    base.tokens.colors.primary = gpui_color(colors.primary);
     base.tokens.colors.primary_foreground = gpui_color(colors.text_inverse);
     base.tokens.colors.secondary = gpui_color(colors.surface_secondary);
-    base.tokens.colors.secondary_foreground = gpui_color(colors.text_default);
+    base.tokens.colors.secondary_foreground = gpui_color(colors.text_primary);
     base.tokens.colors.muted = gpui_color(colors.surface_secondary);
     base.tokens.colors.muted_foreground = gpui_color(colors.text_secondary);
-    base.tokens.colors.accent = gpui_color(colors.accent);
+    base.tokens.colors.accent = gpui_color(colors.primary);
     base.tokens.colors.accent_foreground = gpui_color(colors.text_inverse);
     base.tokens.colors.destructive = gpui_color(colors.danger);
     base.tokens.colors.destructive_foreground = gpui_color(colors.danger_foreground);
@@ -290,25 +281,18 @@ mod tests {
     }
 
     #[test]
-    fn floating_layers_sit_on_primary_in_light_and_secondary_in_dark() {
-        let light = AerisTheme::light();
-        let dark = AerisTheme::dark();
-        for (theme, fill, border) in [
-            (
-                light,
-                light.colors.surface_primary,
-                light.colors.border_primary,
-            ),
-            (
-                dark,
-                dark.colors.surface_secondary,
-                dark.colors.border_secondary,
-            ),
-        ] {
+    fn floating_layers_sit_on_secondary_in_both_themes() {
+        for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let mut layer = popover_surface(gpui::div(), &theme, gpui::px(6.0));
             let style = layer.style();
-            assert_eq!(style.background, Some(gpui_color(fill).into()));
-            assert_eq!(style.border_color, Some(gpui_color(border)));
+            assert_eq!(
+                style.background,
+                Some(gpui_color(theme.colors.surface_secondary).into())
+            );
+            assert_eq!(
+                style.border_color,
+                Some(gpui_color(theme.colors.border_secondary))
+            );
             assert_eq!(style.box_shadow, None);
             assert_eq!(
                 style.border_widths.top,
@@ -336,9 +320,9 @@ mod tests {
             let base = base_theme(&theme);
             assert_eq!(
                 base.tokens.colors.foreground,
-                gpui_color(theme.colors.text_default)
+                gpui_color(theme.colors.text_primary)
             );
-            assert_eq!(base.tokens.colors.accent, gpui_color(theme.colors.accent));
+            assert_eq!(base.tokens.colors.accent, gpui_color(theme.colors.primary));
             assert_eq!(
                 base.tokens.colors.ring,
                 gpui_color(theme.colors.ring_primary)

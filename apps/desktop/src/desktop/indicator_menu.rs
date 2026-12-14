@@ -68,10 +68,10 @@ fn official_script_chip(theme: &AerisTheme) -> Div {
         .rounded(px(f32::from(
             aeris_design_system::RadiusToken::Df.logical_pixels(),
         )))
-        .bg(gpui_color(colors.accent_subtle))
+        .bg(gpui_color(colors.primary_subtle))
         .text_size(px(10.0))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(gpui_color(colors.accent))
+        .text_color(gpui_color(colors.primary))
         .child("Aeris")
 }
 
@@ -376,8 +376,8 @@ fn cloud_catalog_info_strip(
             aeris_design_system::RadiusToken::Df.logical_pixels(),
         )))
         .border_1()
-        .border_color(gpui_color(colors.border_divider))
-        .bg(gpui_color(colors.accent_subtle))
+        .border_color(gpui_color(colors.border_primary))
+        .bg(gpui_color(colors.primary_subtle))
         .flex()
         .items_center()
         .justify_between()
@@ -430,7 +430,7 @@ fn cloud_script_action_button(
             .into_any_element()
     } else if has_update {
         Button::new((id_prefix, index + 20_000), theme)
-            .variant(ButtonVariant::Accent)
+            .variant(ButtonVariant::Primary)
             .button_size(ButtonSize::Sm)
             .icon(header_icon(HugeIcon::Refresh))
             .label(format!("Update v{}", summary.latest_version))
@@ -674,7 +674,7 @@ pub(super) fn cloud_toolchain_dialog_layer(
     )
     .action(
         Button::new("cloud_toolchain_install", theme)
-            .variant(ButtonVariant::Accent)
+            .variant(ButtonVariant::Primary)
             .icon(header_icon(HugeIcon::Download))
             .label(action_label)
             .disabled(installing)
@@ -788,7 +788,7 @@ impl IndicatorMenu<'_> {
                     .child(
                         div().flex().justify_center().pb_4().child(
                             Button::new("indicator_empty_open_editor", theme)
-                                .variant(ButtonVariant::Accent)
+                                .variant(ButtonVariant::Primary)
                                 .button_size(ButtonSize::Default)
                                 .icon(header_icon(HugeIcon::CodeSquare))
                                 .label(tr!(aeris_localization::panels::STUDY_EDITOR))
@@ -992,7 +992,7 @@ impl IndicatorMenu<'_> {
             .flex_col()
             .gap_0p5()
             .border_r_1()
-            .border_color(gpui_color(colors.border_divider))
+            .border_color(gpui_color(colors.border_primary))
             .child(chrome_menu_group_heading("CLOUD", &colors))
             .child(self.navigation_item(IndicatorMenuSection::Community))
             .child(

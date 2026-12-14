@@ -125,7 +125,6 @@ indicator_values = インジケーターの値
 orders_and_positions = 注文とポジション
 order_position_lines = 注文・ポジションライン
 order_position_lines_hint = 未約定注文、保有ポジションとその利確・損切り
-extend_lines_left = ラインを左端まで延長
 executions = 約定
 execution_marks = 約定マーク
 execution_marks_hint = 注文が約定した位置を表示します

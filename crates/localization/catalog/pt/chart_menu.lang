@@ -125,7 +125,6 @@ indicator_values = Valores dos indicadores
 orders_and_positions = Ordens e posições
 order_position_lines = Linhas de ordens e posições
 order_position_lines_hint = Ordens pendentes, posições abertas e seus TP/SL
-extend_lines_left = Estender linhas até a borda esquerda
 executions = Execuções
 execution_marks = Marcas de execução
 execution_marks_hint = Marca onde suas ordens foram executadas

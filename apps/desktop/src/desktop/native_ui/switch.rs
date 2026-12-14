@@ -71,12 +71,12 @@ impl RenderOnce for Switch {
         let track = if disabled {
             colors.disabled_bg
         } else if self.checked {
-            colors.accent
+            colors.primary
         } else {
             colors.border_secondary
         };
         let track_hover = (!disabled).then_some(if self.checked {
-            colors.accent_hover
+            colors.primary_hover
         } else {
             colors.border_secondary_hover
         });
@@ -187,7 +187,7 @@ impl RenderOnce for SwitchRow {
                     .child(
                         div()
                             .text_sm()
-                            .text_color(gpui_color(colors.text_default))
+                            .text_color(gpui_color(colors.text_primary))
                             .child(self.label),
                     )
                     .children(self.description.map(|description| {

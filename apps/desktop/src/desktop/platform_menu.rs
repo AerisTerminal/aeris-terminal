@@ -115,7 +115,7 @@ pub(super) fn account_avatar_button(
                                 .rounded_full()
                                 .border(platform_border_width(theme))
                                 .border_color(gpui_color(title_bar_fill(theme)))
-                                .bg(gpui_color(colors.accent)),
+                                .bg(gpui_color(colors.primary)),
                         )
                     }),
             )
@@ -158,7 +158,7 @@ fn account_avatar_face(
             div()
                 .text_xs()
                 .font_weight(platform_font_weight(TypographyRole::Normal))
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .child(aeris_desktop::account::profile_initials(
                     &presentation.display_name,
                     &presentation.email,
@@ -337,6 +337,7 @@ fn platform_menu_scrim(terminal: &Entity<TerminalApp>, panel: MenuPanel) -> AnyE
     menu_scrim("platform_menu_scrim", move |window, cx| {
         dismiss.update(cx, |terminal, cx| terminal.close_platform_menu(window, cx));
     })
+    .debug_selector(|| "platform_menu_overlay".into())
     .child(panel)
     .into_any_element()
 }
@@ -444,7 +445,7 @@ fn identity_header(
             .child(
                 div()
                     .text_sm()
-                    .text_color(gpui_color(colors.text_default))
+                    .text_color(gpui_color(colors.text_primary))
                     .child(presentation.state),
             )
             .child(
@@ -495,7 +496,7 @@ fn signed_in_header(
                     div()
                         .truncate()
                         .text_sm()
-                        .text_color(gpui_color(colors.text_default))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(name),
                 )
                 .child(
@@ -704,7 +705,7 @@ fn setting_row(label: &'static str, control: impl IntoElement, theme: &AerisThem
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child(label),
         )
         .child(control)
@@ -820,7 +821,7 @@ fn language_section(
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child(language_choice_label(language)),
         )
         .caret(header_icon(HugeIcon::ChevronDown))
@@ -977,7 +978,7 @@ fn about_section(
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_color(gpui_color(colors.text_default))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(value),
                 )
         }))
@@ -1006,8 +1007,8 @@ fn about_brand(theme: &AerisTheme) -> Div {
                 .child(
                     div()
                         .text_sm()
-                        .font_weight(platform_font_weight(TypographyRole::Strong))
-                        .text_color(gpui_color(colors.text_default))
+                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                        .text_color(gpui_color(colors.text_primary))
                         .child("Aeris Terminal"),
                 )
                 .child(
@@ -1122,9 +1123,11 @@ fn about_update_view(
             colors.text_tertiary,
             None,
         ),
-        Some(UpdateState::Current) => {
-            (tr!(shell::UPDATES_CURRENT).to_string(), colors.accent, None)
-        }
+        Some(UpdateState::Current) => (
+            tr!(shell::UPDATES_CURRENT).to_string(),
+            colors.primary,
+            None,
+        ),
         Some(UpdateState::Downloading { latest_version }) => (
             tr!(shell::UPDATES_DOWNLOADING, version = latest_version),
             colors.text_tertiary,
@@ -1132,7 +1135,7 @@ fn about_update_view(
         ),
         Some(UpdateState::ReadyToRestart { latest_version }) => (
             tr!(shell::UPDATES_READY, version = latest_version),
-            colors.accent,
+            colors.primary,
             Some(UpdateAction::Restart),
         ),
         Some(UpdateState::Error(error)) => {
@@ -1164,12 +1167,14 @@ fn download_offer_view(offer: &DownloadOfferState, theme: &AerisTheme) -> Update
             colors.text_tertiary,
             None,
         ),
-        DownloadOfferState::Current => {
-            (tr!(shell::UPDATES_CURRENT).to_string(), colors.accent, None)
-        }
+        DownloadOfferState::Current => (
+            tr!(shell::UPDATES_CURRENT).to_string(),
+            colors.primary,
+            None,
+        ),
         DownloadOfferState::Available { latest_version } => (
             tr!(shell::UPDATES_OFFER_AVAILABLE, version = latest_version),
-            colors.accent,
+            colors.primary,
             Some(UpdateAction::Download),
         ),
         DownloadOfferState::Unavailable => (

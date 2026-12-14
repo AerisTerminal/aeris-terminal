@@ -1238,7 +1238,6 @@ mod tests {
             time_zone: "America/New_York".to_string(),
             show_order_management_lines: Some(false),
             show_execution_marks: Some(true),
-            extend_order_lines_left: Some(false),
             legend: Some(WorkspaceChartLegendState {
                 show_symbol: Some(true),
                 show_symbol_values: Some(false),
@@ -1280,7 +1279,6 @@ mod tests {
             time_zone: "Europe/London".to_string(),
             show_order_management_lines: Some(false),
             show_execution_marks: Some(true),
-            extend_order_lines_left: Some(false),
             legend: round_trip_chart_state().legend,
         }
     }
@@ -2591,12 +2589,10 @@ mod tests {
         released.schema_revision = 5;
         released.workspace_tabs[0].panes[0].chart = Some(WorkspaceChartState {
             show_execution_marks: Some(true),
-            extend_order_lines_left: Some(true),
             ..round_trip_chart_state()
         });
         released.chart_settings_templates = vec![WorkspaceChartSettingsTemplateState {
             show_execution_marks: Some(true),
-            extend_order_lines_left: Some(true),
             ..chart_settings_template("Scalping")
         }];
         DurableContainer::new(path.clone(), MAXIMUM_WORKSPACE_FILE_BYTES, 5)
@@ -2608,19 +2604,14 @@ mod tests {
                 .as_ref()
                 .expect("pane chart");
             let template = &workspace.chart_settings_templates[0];
-            [
-                chart.show_execution_marks,
-                chart.extend_order_lines_left,
-                template.show_execution_marks,
-                template.extend_order_lines_left,
-            ]
+            [chart.show_execution_marks, template.show_execution_marks]
         };
 
         let mut migrated = load_workspace_fixture(&path).expect("schema 5 workspace migrates");
         assert_eq!(
             overlays(&migrated),
-            [Some(false); 4],
-            "the upgrade turns execution marks and extended order lines off"
+            [Some(false); 2],
+            "the upgrade turns execution marks off"
         );
 
         let chart = migrated.workspace_tabs[0].panes[0]
@@ -2628,15 +2619,13 @@ mod tests {
             .as_mut()
             .expect("pane chart");
         chart.show_execution_marks = Some(true);
-        chart.extend_order_lines_left = Some(true);
         let template = &mut migrated.chart_settings_templates[0];
         template.show_execution_marks = Some(true);
-        template.extend_order_lines_left = Some(true);
         save_workspace_fixture(&migrated, &path).expect("re-enabled workspace saves");
         let reloaded = load_workspace_fixture(&path).expect("current workspace reloads");
         assert_eq!(
             overlays(&reloaded),
-            [Some(true); 4],
+            [Some(true); 2],
             "showing them again after the upgrade survives a reload"
         );
         std::fs::remove_dir_all(parent).expect("temporary workspace cleanup");

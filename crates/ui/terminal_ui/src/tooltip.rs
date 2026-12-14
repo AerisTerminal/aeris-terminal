@@ -93,7 +93,7 @@ impl TooltipPlacement {
     /// Where the tail meets the body edge facing the trigger: in line with the trigger's
     /// centre, but clear of the rounded corners when the window snap moved the body.
     fn tail_base(self, body: Bounds<Pixels>, trigger: Bounds<Pixels>) -> Point<Pixels> {
-        let inset = f32::from(RadiusToken::Xl.logical_pixels()) + TOOLTIP_TAIL_HALF_WIDTH;
+        let inset = f32::from(RadiusToken::Df.logical_pixels()) + TOOLTIP_TAIL_HALF_WIDTH;
         let along = |target: Pixels, start: Pixels, end: Pixels| {
             let (target, start, end) = (f32::from(target), f32::from(start), f32::from(end));
             px(if end - start < inset * 2.0 {
@@ -152,7 +152,7 @@ fn paint_tail(
     path.line_to(end);
     path.close();
     if let Ok(path) = path.build() {
-        window.paint_path(path, gpui_color(colors.surface_secondary));
+        window.paint_path(path, gpui_color(colors.surface_primary));
     }
 }
 
@@ -223,8 +223,8 @@ impl TooltipSpec {
     fn surface(&self, theme: &AerisTheme, cx: &App) -> Div {
         let colors = theme.colors;
         let base = div()
-            .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
-            .bg(gpui_color(colors.surface_secondary))
+            .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
+            .bg(gpui_color(colors.surface_primary))
             .font_family(platform_font_family())
             .font_weight(gpui::FontWeight(f32::from(
                 platform_typography().weight(TypographyRole::Normal),
@@ -627,11 +627,11 @@ mod tests {
             point(px(150.0), px(76.0))
         );
         // A trigger past the body's end (the window snap moved the body) keeps the tail
-        // beside the rounded corner instead of on it: the 6px radius plus the 5px half width.
+        // beside the rounded corner instead of on it: the 3px radius plus the 5px half width.
         let far_left = Bounds::new(point(px(0.0), px(84.0)), size(px(20.0), px(20.0)));
         assert_eq!(
             TooltipPlacement::Top.tail_base(body, far_left),
-            point(px(111.0), px(76.0))
+            point(px(108.0), px(76.0))
         );
         let side = Bounds::new(point(px(240.0), px(53.0)), size(px(20.0), px(20.0)));
         assert_eq!(
@@ -659,10 +659,7 @@ mod tests {
             let palette = AerisTheme::for_mode(spec.mode);
             assert_eq!(palette.mode, tip.mode);
             assert_eq!(palette.colors.text_primary, tip.colors.text_primary);
-            assert_eq!(
-                palette.colors.surface_secondary,
-                tip.colors.surface_secondary
-            );
+            assert_eq!(palette.colors.surface_primary, tip.colors.surface_primary);
         }
     }
 

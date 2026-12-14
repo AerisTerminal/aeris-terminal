@@ -1,16 +1,16 @@
 {faces}:root {{ color-scheme: {scheme}; print-color-adjust: exact; -webkit-print-color-adjust: exact; }}
-body {{ margin: 0 auto; padding: 32px; max-width: 1160px; background: {surface}; color: {text}; font-family: {font}; font-size: 14px; line-height: 1.45; }}
-h1 {{ margin: 4px 0 16px; font-size: 28px; }}
-h2 {{ margin: 0 0 4px; font-size: 20px; }}
-h3 {{ margin: 24px 0 12px; font-size: 16px; }}
-h4 {{ margin: 0 0 8px; font-size: 14px; }}
+body {{ margin: 0 auto; padding: 32px; max-width: 1160px; background: {surface}; color: {text}; font-family: {font}; font-weight: 400; font-size: 14px; line-height: 1.45; }}
+h1 {{ margin: 4px 0 16px; font-size: 28px; font-weight: 500; }}
+h2 {{ margin: 0 0 4px; font-size: 20px; font-weight: 500; }}
+h3 {{ margin: 24px 0 12px; font-size: 16px; font-weight: 500; }}
+h4 {{ margin: 0 0 8px; font-size: 14px; font-weight: 500; }}
 section {{ margin: 0 0 32px; }}
 .masthead {{ margin-bottom: 24px; padding-bottom: 16px; border-bottom: {border}; }}
 .brand {{ display: flex; align-items: center; gap: 10px; margin: 0 0 12px; }}
 .brand .wordmark {{ font-family: "{brand}"; font-size: 22px; color: {text}; }}
 .facts {{ display: flex; flex-wrap: wrap; gap: 12px 48px; margin: 0 0 12px; }}
 .facts dt {{ color: {secondary}; font-size: 12px; }}
-.facts dd {{ margin: 0; font-weight: 700; white-space: nowrap; }}
+.facts dd {{ margin: 0; font-weight: 500; white-space: nowrap; }}
 .stamp, .lead, .provenance {{ color: {secondary}; }}
 .note {{ padding: 8px 12px; border-radius: {radius}px; background: {warning_fill}; color: {warning_text}; }}
 .empty {{ color: {muted}; }}
@@ -18,7 +18,7 @@ section {{ margin: 0 0 32px; }}
 .card {{ padding: 12px 16px; border: {border}; border-radius: {radius}px; background: {surface_secondary}; white-space: nowrap; overflow: hidden; }}
 .card p {{ margin: 0; }}
 .card .label {{ color: {secondary}; font-size: 12px; }}
-.card .value {{ margin-top: 2px; font-size: 20px; font-weight: 700; }}
+.card .value {{ margin-top: 2px; font-size: 20px; font-weight: 500; }}
 .stats {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 32px; margin: 12px 0 0; }}
 .stats div {{ display: flex; justify-content: space-between; gap: 16px; padding: 7px 0; border-bottom: {subtle}; white-space: nowrap; }}
 .stats dt {{ color: {secondary}; }}
@@ -45,14 +45,14 @@ figcaption span {{ color: {secondary}; font-size: 13px; }}
 .breakdowns {{ display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 32px; align-items: start; margin: 20px 0; }}
 .breakdowns .column {{ display: flex; flex-direction: column; gap: 24px; }}
 table {{ width: 100%; border-collapse: collapse; }}
-th {{ text-align: left; color: {secondary}; font-weight: 700; font-size: 12px; border-bottom: {border}; padding: 6px 8px; white-space: nowrap; }}
+th {{ text-align: left; color: {secondary}; font-weight: 500; font-size: 12px; border-bottom: {border}; padding: 6px 8px; white-space: nowrap; }}
 td {{ padding: 6px 8px; border-bottom: {subtle}; white-space: nowrap; }}
 .number {{ text-align: right; }}
 .gain {{ color: {gain}; }}
 .loss {{ color: {loss}; }}
 .flat, .muted {{ color: {secondary}; }}
 details.trades {{ margin-top: 20px; }}
-details.trades summary {{ cursor: pointer; font-weight: 700; margin-bottom: 8px; }}
+details.trades summary {{ cursor: pointer; font-weight: 500; margin-bottom: 8px; }}
 .trades table {{ font-size: 12px; }}
 .provenance {{ margin-top: 32px; padding-top: 16px; border-top: {border}; font-size: 12px; }}
 .provenance code {{ color: {text}; word-break: break-all; }}

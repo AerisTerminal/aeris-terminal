@@ -145,7 +145,7 @@ fn platform_tabular_numerals() -> gpui::FontFeatures {
 pub(super) fn legend_palette(theme: &AerisTheme) -> LegendPalette {
     let colors = theme.colors;
     LegendPalette {
-        text: gpui_theme_color(colors.text_default),
+        text: gpui_theme_color(colors.text_primary),
         muted: gpui_theme_color(colors.text_secondary),
         hover: gpui_theme_color(colors.hover_bg),
         danger: gpui_theme_color(colors.danger),
@@ -153,7 +153,7 @@ pub(super) fn legend_palette(theme: &AerisTheme) -> LegendPalette {
         bullish: gpui_theme_color(colors.text_positive),
         bullish_bg: gpui_theme_color(colors.positive_subtle),
         surface: gpui_theme_color(colors.surface_primary),
-        border: gpui_theme_color(colors.border_secondary),
+        border: gpui_theme_color(colors.border_primary),
         border_width: theme.dimensions.border_width,
     }
 }
@@ -920,7 +920,7 @@ mod tests {
             values: vec![
                 LegendValue {
                     text: "   ".to_string(),
-                    color: Some("#55b891".to_string()),
+                    color: Some("#089981".to_string()),
                 },
                 LegendValue {
                     text: "Vol 1.2K".to_string(),

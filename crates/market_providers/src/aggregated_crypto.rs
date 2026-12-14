@@ -1620,10 +1620,24 @@ fn is_live_bar_trade(venue_connected_nanos: i64, exchange_nanos: i64) -> bool {
         || exchange_nanos.saturating_add(SNAPSHOT_GRACE_NANOS) >= venue_connected_nanos
 }
 
+/// Quantizes a constituent venue's trade price onto the aggregated instrument's
+/// canonical tick grid (nearest tick, clamped to at least one tick for positive prices)
+/// so trades, live candles, and the merged order book share one price increment.
+fn snap_price_to_tick(price: i64, tick_size: i64) -> i64 {
+    let tick = i128::from(tick_size.max(1));
+    let value = i128::from(price);
+    if value <= 0 {
+        return price;
+    }
+    let snapped = ((value + tick / 2) / tick).saturating_mul(tick).max(tick);
+    i64::try_from(snapped).unwrap_or(price)
+}
+
 fn restamp_trade(
     mut trade: MarketTrade,
     venue: VenueKind,
     instrument_id: &str,
+    tick_size: i64,
     generation: u64,
     seq: u64,
 ) -> MarketTrade {
@@ -1633,6 +1647,7 @@ fn restamp_trade(
     trade.metadata.session_generation = generation;
     trade.metadata.source_sequence = seq;
     trade.trade_id = format!("{}:{}", venue.prefix(), trade.trade_id);
+    trade.price = snap_price_to_tick(trade.price, tick_size);
     trade
 }
 
@@ -1640,6 +1655,7 @@ fn materialize_venue_trade(
     venue: VenueKind,
     item: &VenueTradeItem,
     instrument_id: &str,
+    tick_size: i64,
     generation: u64,
     seq: u64,
 ) -> Option<MarketTrade> {
@@ -1657,7 +1673,7 @@ fn materialize_venue_trade(
             },
         },
         trade_id: item.trade_id.format_prefixed(venue),
-        price: item.price,
+        price: snap_price_to_tick(item.price, tick_size),
         quantity: item.quantity,
         aggressor: item.aggressor,
     };
@@ -2015,6 +2031,7 @@ impl<'a> AggregateSession<'a> {
                             raw_trade,
                             batch_msg.venue,
                             &state.meta.instrument_id,
+                            state.meta.tick_size_fixed,
                             generation,
                             self.seq,
                         );
@@ -2096,9 +2113,14 @@ impl<'a> AggregateSession<'a> {
             return;
         }
         self.seq = self.seq.saturating_add(1).max(1);
-        if let Some(trade) =
-            materialize_venue_trade(venue, item, &state.meta.instrument_id, generation, self.seq)
-        {
+        if let Some(trade) = materialize_venue_trade(
+            venue,
+            item,
+            &state.meta.instrument_id,
+            state.meta.tick_size_fixed,
+            generation,
+            self.seq,
+        ) {
             state.record_trade(item.subscribed_unix_nanos, &trade, &mut self.candle_batcher);
             self.trade_batcher
                 .push(trade, sink, events, wake, generation);
@@ -2819,6 +2841,60 @@ mod tests {
         assert!(state.venue_books[VenueKind::Binance.index()].is_none());
         assert!(state.venue_books[VenueKind::Bybit.index()].is_some());
         assert!(state.venue_books[VenueKind::Okx.index()].is_some());
+    }
+
+    #[test]
+    fn aggregated_trades_snap_subtick_constituent_prints_onto_the_canonical_tick() {
+        let tick = 10_000_000_i64; // 0.1 at 10^8 scale (e.g. OKX/Bybit merged over Binance 0.01)
+        assert_eq!(
+            snap_price_to_tick(8_500_000_000_000, tick),
+            8_500_000_000_000
+        );
+        assert_eq!(
+            snap_price_to_tick(8_500_004_000_000, tick),
+            8_500_000_000_000
+        );
+        assert_eq!(
+            snap_price_to_tick(8_500_005_000_000, tick),
+            8_500_010_000_000
+        );
+        assert_eq!(snap_price_to_tick(1, tick), tick);
+
+        let item = VenueTradeItem {
+            symbol_id: AggSymbolId(1),
+            dedup_key: TradeDedupKey::Numeric(VenueKind::Binance, AggSymbolId(1), 42),
+            subscribed_unix_nanos: 1_000_000_000,
+            price: 8_500_005_000_000, // 85000.05 on Binance 0.01 grid
+            quantity: 100_000_000,
+            exchange_unix_nanos: 1_000_000_000,
+            received_unix_nanos: 1_000_000_000,
+            aggressor: aeris_market_data::AggressorSide::Buy,
+            trade_id: crate::aggregated_crypto_venues::TradeIdRepr::Numeric(42),
+        };
+        let live = materialize_venue_trade(
+            VenueKind::Binance,
+            &item,
+            "crypto_agg:spot:BTC-USDT",
+            tick,
+            1,
+            1,
+        )
+        .expect("snapped live trade");
+        assert_eq!(live.price, 8_500_010_000_000);
+        assert_eq!(live.price % tick, 0);
+
+        let mut raw_backfill = live;
+        raw_backfill.price = 8_500_003_000_000; // 85000.03 from REST backfill
+        let stamped = restamp_trade(
+            raw_backfill,
+            VenueKind::Coinbase,
+            "crypto_agg:spot:BTC-USDT",
+            tick,
+            1,
+            2,
+        );
+        assert_eq!(stamped.price, 8_500_000_000_000);
+        assert_eq!(stamped.price % tick, 0);
     }
 
     #[test]

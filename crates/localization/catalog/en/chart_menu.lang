@@ -125,7 +125,6 @@ indicator_values = Indicator values
 orders_and_positions = Orders and positions
 order_position_lines = Order and position lines
 order_position_lines_hint = Working orders, open positions and their TP/SL
-extend_lines_left = Extend lines to the left edge
 executions = Executions
 execution_marks = Execution marks
 execution_marks_hint = Marks where your orders filled

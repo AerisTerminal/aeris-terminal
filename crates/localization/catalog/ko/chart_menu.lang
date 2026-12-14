@@ -125,7 +125,6 @@ indicator_values = 지표 값
 orders_and_positions = 주문 및 포지션
 order_position_lines = 주문 및 포지션 선
 order_position_lines_hint = 미체결 주문, 보유 포지션 및 해당 TP/SL
-extend_lines_left = 선을 왼쪽 끝까지 연장
 executions = 체결
 execution_marks = 체결 표시
 execution_marks_hint = 주문이 체결된 위치를 표시합니다

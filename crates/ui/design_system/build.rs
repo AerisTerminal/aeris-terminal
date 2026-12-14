@@ -19,15 +19,13 @@ macro_rules! color_identifiers {
 
 platform_color_registry!(color_identifiers);
 
-/// The pixel radius scale of the Theme System, smallest first. `--radius-circle` (`50%`) has no
-/// pixel value and is checked separately.
+/// The pixel radius scale of the Aeris Design System (`CSS.md`), smallest first.
 const RADII: &[(&str, &str)] = &[
     ("RADIUS_XS", "radius-xs"),
     ("RADIUS_SM", "radius-sm"),
     ("RADIUS_DF", "radius-df"),
     ("RADIUS_LG", "radius-lg"),
     ("RADIUS_XL", "radius-xl"),
-    ("RADIUS_2XL", "radius-2xl"),
     ("RADIUS_FULL", "radius-full"),
 ];
 
@@ -63,9 +61,6 @@ fn compile_tokens() -> Result<(), String> {
     reject_mode_invariant_tokens(&dark_overrides, ".dark")?;
     require_registered_colors(&root)?;
     require_registered_colors(&dark)?;
-    if resolve(&root, "radius-circle")? != "50%" {
-        return Err("--radius-circle must be 50%".into());
-    }
 
     let mut output = String::new();
     emit_typography(&mut output, &root)?;
@@ -97,11 +92,6 @@ fn emit_typography(output: &mut String, root: &Declarations) -> Result<(), Strin
         output,
         "FONT_WEIGHT_EMPHASIS",
         &resolve(root, "font-weight-emphasis")?,
-    )?;
-    emit_u16(
-        output,
-        "FONT_WEIGHT_STRONG",
-        &resolve(root, "font-weight-strong")?,
     )?;
     let feature = resolve(root, "font-feature-tabular-numerals")?;
     emit_string(output, "TABULAR_FEATURE", feature.trim_matches('"'));

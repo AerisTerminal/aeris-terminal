@@ -273,7 +273,7 @@ fn title_header(
         .pl_4()
         .pr_2()
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .min_w_0()
@@ -284,8 +284,8 @@ fn title_header(
                     div()
                         .flex_none()
                         .text_sm()
-                        .font_weight(platform_font_weight(TypographyRole::Strong))
-                        .text_color(gpui_color(colors.text_default))
+                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(title),
                 )
                 .children(subtitle.map(|subtitle| {
@@ -307,7 +307,7 @@ fn custom_header(header: AnyElement, theme: &AerisTheme) -> Div {
         .flex_none()
         .p_3()
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(theme.colors.border_secondary))
+        .border_color(gpui_color(theme.colors.border_primary))
         .child(header)
 }
 
@@ -321,7 +321,7 @@ fn footer(leading: Option<AnyElement>, actions: Vec<AnyElement>, theme: &AerisTh
         .px_4()
         .py_3()
         .border_t(platform_border_width(theme))
-        .border_color(gpui_color(theme.colors.border_secondary))
+        .border_color(gpui_color(theme.colors.border_primary))
         .text_xs()
         .text_color(gpui_color(theme.colors.text_tertiary))
         .child(div().min_w_0().children(leading))
@@ -448,7 +448,7 @@ impl ConfirmationTone {
     const fn button_variant(self) -> ButtonVariant {
         match self {
             Self::Destructive => ButtonVariant::Danger,
-            Self::Positive => ButtonVariant::Accent,
+            Self::Positive => ButtonVariant::Primary,
         }
     }
 }
@@ -611,7 +611,7 @@ mod tests {
         );
         assert_eq!(
             ConfirmationTone::Positive.button_variant(),
-            ButtonVariant::Accent
+            ButtonVariant::Primary
         );
     }
 }

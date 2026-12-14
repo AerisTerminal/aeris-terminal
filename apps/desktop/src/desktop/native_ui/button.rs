@@ -49,8 +49,7 @@ type ClickActivation = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type PressActivation = Rc<dyn Fn(Point<Pixels>, &mut Window, &mut App)>;
 type HoverHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
-/// The Theme System `Button` variants, by the same names. See the module table for when to use
-/// each one.
+/// The Aeris Design System `Button` variants (`CSS.md` Section 5), by the same names.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ButtonVariant {
     /// `default`: `surface-primary` with a `border-primary` outline and `text-primary`.
@@ -60,10 +59,10 @@ pub(crate) enum ButtonVariant {
     Secondary,
     /// `inverse`: `button-inverse-bg` with `button-inverse-text`; hover empties the fill.
     Inverse,
-    /// `accent`: the `accent` fill, for the action that commits and for buying.
-    Accent,
-    /// Accent fill that clears to an accent outline on hover.
-    AccentHollow,
+    /// `primary`: the `primary` fill, for the action that commits and for buying.
+    Primary,
+    /// `primary-hollow`: primary fill that clears to a primary outline on hover.
+    PrimaryHollow,
     /// `danger`: the `danger` fill, for irreversible actions and for selling.
     Danger,
     /// `ghost`: no fill or outline, `text-primary`; hover fills with `hover-bg`.
@@ -150,40 +149,48 @@ struct ButtonAppearance {
     hover_foreground: ThemeColor,
     selected_fill: ThemeColor,
     selected_foreground: ThemeColor,
-    /// `None` keeps the resting surface: a disabled ghost never changes the look of the
-    /// surface it sits on, only its foreground dims.
+    /// `None` keeps the resting fill (variant-level opacity dims it for neutral/inverse variants).
     disabled_fill: Option<ThemeColor>,
     disabled_foreground: ThemeColor,
+    /// Outline to keep while disabled (`None` drops the outline for filled primary/danger variants).
+    disabled_border: Option<ThemeColor>,
+    /// Disabled container opacity: `0.4` for neutral/inverse buttons, `1.0` for primary/danger
+    /// and disabled icon-only neutral buttons (`CSS.md` Section 5).
+    disabled_opacity: f32,
 }
 
 fn surface_button(theme: &AerisTheme, secondary: bool) -> ButtonAppearance {
     let colors = theme.colors;
-    let (fill, border, hover_border, hover) = if secondary {
+    let (fill, border, hover_border, hover, active) = if secondary {
         (
             colors.surface_secondary,
             colors.border_secondary,
             colors.border_secondary_hover,
-            colors.hover_bg_secondary_subtle,
+            colors.hover_bg_secondary,
+            colors.active_bg_secondary,
         )
     } else {
         (
             colors.surface_primary,
             colors.border_primary,
             colors.border_primary_hover,
-            colors.hover_bg_subtle,
+            colors.hover_bg,
+            colors.active_bg,
         )
     };
     ButtonAppearance {
+        fill: Some(fill),
+        foreground: colors.text_primary,
         border: Some(border),
         hover_border: Some(hover_border),
-        ..ramp(
-            fill,
-            colors.text_primary,
-            hover,
-            hover,
-            colors.disabled_bg,
-            colors.text_tertiary,
-        )
+        hover_fill: hover,
+        hover_foreground: colors.text_primary,
+        selected_fill: active,
+        selected_foreground: colors.text_primary,
+        disabled_fill: Some(fill),
+        disabled_foreground: colors.text_primary,
+        disabled_border: Some(border),
+        disabled_opacity: 0.4,
     }
 }
 
@@ -203,6 +210,24 @@ fn button_appearance(
     appearance
 }
 
+fn inverse_button(theme: &AerisTheme) -> ButtonAppearance {
+    let colors = theme.colors;
+    ButtonAppearance {
+        fill: Some(colors.button_inverse_bg),
+        foreground: colors.button_inverse_text,
+        border: Some(colors.button_inverse_bg),
+        hover_border: Some(colors.text_primary),
+        hover_fill: ThemeColor::TRANSPARENT,
+        hover_foreground: colors.text_primary,
+        selected_fill: ThemeColor::TRANSPARENT,
+        selected_foreground: colors.text_primary,
+        disabled_fill: Some(colors.button_inverse_bg),
+        disabled_foreground: colors.button_inverse_text,
+        disabled_border: Some(colors.button_inverse_bg),
+        disabled_opacity: 0.4,
+    }
+}
+
 fn variant_appearance(theme: &AerisTheme, variant: ButtonVariant) -> ButtonAppearance {
     let colors = theme.colors;
     match variant {
@@ -210,42 +235,30 @@ fn variant_appearance(theme: &AerisTheme, variant: ButtonVariant) -> ButtonAppea
         ButtonVariant::Secondary => surface_button(theme, true),
         // `.button-inverse`: the inverse fill; hover and press empty it and draw the text
         // color as its outline.
-        ButtonVariant::Inverse => ButtonAppearance {
-            border: Some(colors.button_inverse_bg),
-            hover_border: Some(colors.text_primary),
-            hover_foreground: colors.text_primary,
-            selected_foreground: colors.text_primary,
+        ButtonVariant::Inverse => inverse_button(theme),
+        ButtonVariant::PrimaryHollow => ButtonAppearance {
+            border: Some(colors.primary),
+            hover_border: Some(colors.primary),
+            hover_foreground: colors.primary,
+            selected_foreground: colors.primary_active,
             ..ramp(
-                colors.button_inverse_bg,
-                colors.button_inverse_text,
-                ThemeColor::TRANSPARENT,
-                ThemeColor::TRANSPARENT,
-                colors.disabled_bg,
-                colors.text_tertiary,
-            )
-        },
-        ButtonVariant::AccentHollow => ButtonAppearance {
-            border: Some(colors.accent),
-            hover_border: Some(colors.accent),
-            hover_foreground: colors.accent,
-            ..ramp(
-                colors.accent,
+                colors.primary,
                 colors.text_inverse,
                 ThemeColor::TRANSPARENT,
-                colors.accent_active,
-                colors.accent_disabled,
-                colors.accent_disabled_foreground,
+                ThemeColor::TRANSPARENT,
+                colors.primary_disabled,
+                colors.primary_disabled_foreground,
             )
         },
-        ButtonVariant::Accent => ButtonAppearance {
+        ButtonVariant::Primary => ButtonAppearance {
             hover_foreground: colors.text_inverse,
             ..ramp(
-                colors.accent,
+                colors.primary,
                 colors.text_inverse,
-                colors.accent_hover,
-                colors.accent_active,
-                colors.accent_disabled,
-                colors.accent_disabled_foreground,
+                colors.primary_hover,
+                colors.primary_active,
+                colors.primary_disabled,
+                colors.primary_disabled_foreground,
             )
         },
         // The danger ramp has no separate pressed step; hover and press share one fill.
@@ -266,9 +279,10 @@ fn variant_appearance(theme: &AerisTheme, variant: ButtonVariant) -> ButtonAppea
             hover_foreground: colors.text_primary,
             selected_fill: colors.active_bg,
             selected_foreground: colors.text_primary,
-            // Disabled keeps the resting surface; only the foreground mutes.
             disabled_fill: None,
-            disabled_foreground: colors.text_tertiary,
+            disabled_foreground: colors.text_primary,
+            disabled_border: None,
+            disabled_opacity: 0.4,
         },
     }
 }
@@ -305,6 +319,8 @@ const fn ramp(
         selected_foreground: foreground,
         disabled_fill: Some(disabled),
         disabled_foreground,
+        disabled_border: None,
+        disabled_opacity: 1.0,
     }
 }
 
@@ -354,6 +370,8 @@ struct ResolvedStyle {
     border: Option<ThemeColor>,
     /// `None` keeps the engaged look under the pointer.
     hover: Option<HoverStyle>,
+    /// Container opacity when disabled.
+    opacity: Option<f32>,
 }
 
 impl ResolvedStyle {
@@ -362,10 +380,7 @@ impl ResolvedStyle {
         let engaged = flags.has(ButtonFlags::SELECTED) || flags.has(ButtonFlags::OPEN);
         let text_toggle = flags.has(ButtonFlags::TEXT_TOGGLE);
         let (fill, foreground) = if disabled {
-            (
-                appearance.disabled_fill.or(appearance.fill),
-                appearance.disabled_foreground,
-            )
+            (appearance.disabled_fill, appearance.disabled_foreground)
         } else if engaged && text_toggle {
             // A text toggle marks its on state with the text alone; the surface stays put.
             (appearance.fill, appearance.selected_foreground)
@@ -395,19 +410,21 @@ impl ResolvedStyle {
                 foreground: appearance.hover_foreground,
             })
         };
-        // A disabled button drops its outline; an engaged one takes the hover outline.
         let border = if disabled {
-            None
+            appearance.disabled_border
         } else if engaged {
             appearance.hover_border.or(appearance.border)
         } else {
             appearance.border
         };
+        let opacity = (disabled && (appearance.disabled_opacity - 1.0).abs() > f32::EPSILON)
+            .then_some(appearance.disabled_opacity);
         Self {
             fill,
             foreground,
             border,
             hover,
+            opacity,
         }
     }
 }
@@ -631,6 +648,13 @@ impl Button {
         self
     }
 
+    fn is_neutral_icon_variant(&self) -> bool {
+        matches!(
+            self.variant,
+            ButtonVariant::Default | ButtonVariant::Secondary | ButtonVariant::Ghost
+        ) && !self.flags.has(ButtonFlags::DANGER_ON_HOVER)
+    }
+
     fn appearance(&self) -> ButtonAppearance {
         let mut appearance = button_appearance(
             &self.theme,
@@ -643,6 +667,11 @@ impl Button {
         {
             appearance.hover_fill = self.theme.colors.hover_bg_secondary;
             appearance.selected_fill = self.theme.colors.active_bg_secondary;
+        }
+        // Disabled icon-only neutral buttons keep opacity 1 and `--text-tertiary` (`CSS.md` §5).
+        if self.is_square() && self.is_neutral_icon_variant() {
+            appearance.disabled_opacity = 1.0;
+            appearance.disabled_foreground = self.theme.colors.text_tertiary;
         }
         if self.flags.has(ButtonFlags::TEXT_TOGGLE) {
             text_toggle_appearance(appearance, &self.theme)
@@ -668,7 +697,28 @@ impl Button {
             && !self.flags.has(ButtonFlags::TRIGGER)
     }
 
-    fn leading_icon(&mut self, icon_size: Pixels) -> Option<AnyElement> {
+    fn tint_neutral_icon(&self, icon: Icon, accepts_input: bool) -> Icon {
+        if !self.is_neutral_icon_variant() || self.flags.has(ButtonFlags::TEXT_TOGGLE) {
+            return icon;
+        }
+        let colors = self.theme.colors;
+        let disabled = self.flags.has(ButtonFlags::DISABLED);
+        let engaged = self.flags.has(ButtonFlags::SELECTED) || self.flags.has(ButtonFlags::OPEN);
+        if disabled {
+            icon.color(gpui_color(colors.text_tertiary))
+        } else if engaged {
+            icon.color(gpui_color(colors.text_primary))
+        } else {
+            let icon = icon.color(gpui_color(colors.text_secondary));
+            if accepts_input {
+                icon.group_hover_color(BUTTON_GROUP, gpui_color(colors.text_primary))
+            } else {
+                icon
+            }
+        }
+    }
+
+    fn leading_icon(&mut self, icon_size: Pixels, accepts_input: bool) -> Option<AnyElement> {
         if self.flags.has(ButtonFlags::LOADING) {
             let loader_id = ElementId::NamedChild(Arc::new(self.id.clone()), "loader".into());
             self.loading_icon
@@ -680,12 +730,15 @@ impl Button {
                         .into_any_element()
                 })
         } else {
-            self.icon
-                .take()
-                .map(|icon| icon.or_size(icon_size).into_any_element())
+            self.icon.take().map(|icon| {
+                self.tint_neutral_icon(icon.or_size(icon_size), accepts_input)
+                    .into_any_element()
+            })
         }
     }
 }
+
+const BUTTON_GROUP: &str = "aeris_button";
 
 impl Styled for Button {
     fn style(&mut self) -> &mut StyleRefinement {
@@ -761,7 +814,7 @@ fn style_frame(
         .h(design_rems(size.logical_height()))
         .rounded(radius)
         .font_family(platform_font_family())
-        .font_weight(platform_font_weight(TypographyRole::Normal))
+        .font_weight(platform_font_weight(TypographyRole::Emphasis))
         .map(|button| {
             if size.dense_text() {
                 button.text_xs()
@@ -822,6 +875,8 @@ fn paint_states(
     // Every variant keeps a 1px border, transparent unless it is outlined, so a
     // state change never shifts the layout.
     button
+        .group(BUTTON_GROUP)
+        .when_some(resolved.opacity, Styled::opacity)
         .when_some(resolved.fill, |button, fill| button.bg(gpui_color(fill)))
         .text_color(gpui_color(resolved.foreground))
         .border(border_width)
@@ -899,14 +954,17 @@ impl RenderOnce for Button {
         let radius = self.radius();
         let icon_size = self.size.icon();
         let caret_size = (icon_size * 0.75).max(px(10.0));
+        let leading_icon = self.leading_icon(icon_size, accepts_input);
+        let caret = self.caret.take().map(|caret| {
+            self.tint_neutral_icon(caret.with_size(caret_size), accepts_input)
+                .into_any_element()
+        });
         let content = ButtonContent {
-            leading_icon: self.leading_icon(icon_size),
+            leading_icon,
             leading: self.leading,
             label: self.label.clone(),
             children: self.children,
-            caret: self
-                .caret
-                .map(|caret| caret.with_size(caret_size).into_any_element()),
+            caret,
         };
         let aria_label = self.aria_label.or(self.label);
 
@@ -1121,14 +1179,14 @@ mod tests {
             let c = theme.colors;
             for (variant, ramp) in [
                 (
-                    ButtonVariant::Accent,
+                    ButtonVariant::Primary,
                     (
-                        c.accent,
+                        c.primary,
                         c.text_inverse,
-                        c.accent_hover,
-                        c.accent_active,
-                        c.accent_disabled,
-                        c.accent_disabled_foreground,
+                        c.primary_hover,
+                        c.primary_active,
+                        c.primary_disabled,
+                        c.primary_disabled_foreground,
                     ),
                 ),
                 (
@@ -1198,29 +1256,31 @@ mod tests {
             assert_eq!(default.fill, Some(c.surface_primary));
             assert_eq!(default.border, Some(c.border_primary));
             assert_eq!(default.foreground, c.text_primary);
-            // hover, active and expanded: border-primary-hover on hover-bg-subtle
+            // hover: border-primary-hover on hover-bg; active/expanded: active-bg
             assert_eq!(default.hover_border, Some(c.border_primary_hover));
-            assert_eq!(default.hover_fill, c.hover_bg_subtle);
+            assert_eq!(default.hover_fill, c.hover_bg);
+            assert_eq!(default.selected_fill, c.active_bg);
             let mut open = ButtonFlags::default();
             open.set(ButtonFlags::OPEN, true);
             assert_eq!(
                 ResolvedStyle::new(&default, open).border,
                 Some(c.border_primary_hover)
             );
-            // :disabled: transparent border, disabled-bg, text-tertiary
+            assert_eq!(ResolvedStyle::new(&default, open).fill, Some(c.active_bg));
+            // :disabled: variant at opacity 0.4
             let mut disabled = ButtonFlags::default();
             disabled.set(ButtonFlags::DISABLED, true);
             let resolved = ResolvedStyle::new(&default, disabled);
-            assert_eq!(resolved.border, None);
-            assert_eq!(resolved.fill, Some(c.disabled_bg));
-            assert_eq!(resolved.foreground, c.text_tertiary);
+            assert_eq!(resolved.border, Some(c.border_primary));
+            assert_eq!(resolved.fill, Some(c.surface_primary));
+            assert_eq!(resolved.opacity, Some(0.4));
             let resting = ResolvedStyle::new(&default, ButtonFlags::default());
             assert_eq!(resting.border, Some(c.border_primary));
         }
     }
 
     #[test]
-    fn secondary_uses_subtle_secondary_hover_fill_and_hover_border() {
+    fn secondary_uses_secondary_interaction_fills_and_hover_border() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let c = theme.colors;
             let secondary = button_appearance(&theme, ButtonVariant::Secondary, false);
@@ -1229,8 +1289,8 @@ mod tests {
             assert_eq!(secondary.border, Some(c.border_secondary));
             assert_eq!(secondary.foreground, c.text_primary);
             assert_eq!(secondary.hover_border, Some(c.border_secondary_hover));
-            assert_eq!(secondary.hover_fill, c.hover_bg_secondary_subtle);
-            assert_eq!(secondary.selected_fill, c.hover_bg_secondary_subtle);
+            assert_eq!(secondary.hover_fill, c.hover_bg_secondary);
+            assert_eq!(secondary.selected_fill, c.active_bg_secondary);
             let mut open = ButtonFlags::default();
             open.set(ButtonFlags::OPEN, true);
             assert_eq!(
@@ -1239,26 +1299,29 @@ mod tests {
             );
             assert_eq!(
                 ResolvedStyle::new(&secondary, open).fill,
-                Some(c.hover_bg_secondary_subtle)
+                Some(c.active_bg_secondary)
             );
             let mut disabled = ButtonFlags::default();
             disabled.set(ButtonFlags::DISABLED, true);
             let resolved = ResolvedStyle::new(&secondary, disabled);
-            assert_eq!(resolved.fill, Some(c.disabled_bg));
-            assert_eq!(resolved.foreground, c.text_tertiary);
+            assert_eq!(resolved.fill, Some(c.surface_secondary));
+            assert_eq!(resolved.opacity, Some(0.4));
         }
     }
 
     #[test]
-    fn hollow_accent_keeps_its_outline_and_disables_hover_when_inactive() {
+    fn hollow_primary_keeps_its_outline_and_disables_hover_when_inactive() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
-            let appearance = button_appearance(&theme, ButtonVariant::AccentHollow, false);
-            assert_eq!(appearance.fill, Some(theme.colors.accent));
-            assert_eq!(appearance.hover_border, Some(theme.colors.accent));
+            let appearance = button_appearance(&theme, ButtonVariant::PrimaryHollow, false);
+            assert_eq!(appearance.fill, Some(theme.colors.primary));
+            assert_eq!(appearance.hover_border, Some(theme.colors.primary));
             assert_eq!(appearance.hover_fill, ThemeColor::TRANSPARENT);
-            assert_eq!(appearance.hover_foreground, theme.colors.accent);
+            assert_eq!(appearance.hover_foreground, theme.colors.primary);
+            assert_eq!(appearance.selected_fill, ThemeColor::TRANSPARENT);
+            assert_eq!(appearance.selected_foreground, theme.colors.primary_active);
             let disabled = ResolvedStyle::new(&appearance, ButtonFlags(ButtonFlags::DISABLED));
             assert_eq!(disabled.hover, None);
+            assert_eq!(disabled.opacity, None);
         }
     }
 
@@ -1267,19 +1330,17 @@ mod tests {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let c = theme.colors;
             let ghost = button_appearance(&theme, ButtonVariant::Ghost, false);
-            // border-transparent text-text-default hover:bg-hover-bg
             assert_eq!(ghost.fill, None);
             assert_eq!(ghost.border, None);
             assert_eq!(ghost.foreground, c.text_primary);
             assert_eq!(ghost.hover_fill, c.hover_bg);
-            // A disabled icon action stays transparent; only its glyph mutes.
             assert_eq!(ghost.disabled_fill, None);
-            assert_eq!(ghost.disabled_foreground, c.text_tertiary);
+            assert_eq!(ghost.disabled_opacity, 0.4);
             let mut disabled = ButtonFlags::default();
             disabled.set(ButtonFlags::DISABLED, true);
             let resolved = ResolvedStyle::new(&ghost, disabled);
             assert_eq!(resolved.fill, None);
-            assert_eq!(resolved.foreground, c.text_tertiary);
+            assert_eq!(resolved.opacity, Some(0.4));
             // A ghost toggle that is on rests on the selected fill.
             assert_eq!(ghost.selected_fill, c.active_bg);
             assert_eq!(ghost.selected_foreground, c.text_primary);

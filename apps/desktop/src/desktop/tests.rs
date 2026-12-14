@@ -2114,6 +2114,41 @@ mod timeframe_input {
         );
     }
 
+    #[gpui::test]
+    fn the_profile_and_page_menus_open_over_a_fullscreen_chart(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.update(|_, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.toggle_chart_fullscreen(cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| terminal.read(cx).window.chart_fullscreen()));
+
+        cx.update(|_, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.toggle_platform_menu_at(gpui::point(px(24.0), px(20.0)), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("platform_menu_overlay").is_some(),
+            "chart-only fullscreen keeps the header profile menu reachable"
+        );
+
+        cx.update(|_, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.toggle_app_navigation_at(gpui::point(px(110.0), px(20.0)), cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("app_navigation_overlay").is_some(),
+            "chart-only fullscreen keeps the header page menu reachable"
+        );
+    }
+
     fn open_buy_limit_menu(surface: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext) {
         publish_snapshot(surface, cx);
         cx.update(|window, cx| {

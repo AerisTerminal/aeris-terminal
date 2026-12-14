@@ -420,7 +420,7 @@ pub(super) fn session_profile_dialog_layer(
     )
     .action(
         Button::new("session_profile_apply", theme)
-            .variant(ButtonVariant::Accent)
+            .variant(ButtonVariant::Primary)
             .label(tr!(chart_menu::APPLY))
             .on_click(move |_, _, cx| {
                 apply.update(cx, WorkspaceSurface::apply_session_profile_dialog);

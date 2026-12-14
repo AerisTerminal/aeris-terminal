@@ -123,18 +123,19 @@ impl PlatformPalette {
         let colors = theme.colors;
         let opaque = |color: ThemeColor| css(color.over(colors.surface_primary));
         let border = opaque(colors.border_primary);
+        let border_hover = opaque(colors.border_primary_hover);
         Self {
             defaults: ChartThemeDefaults {
                 background: css(colors.surface_primary),
-                text: css(colors.text_default),
+                text: css(colors.text_primary),
                 grid: border.clone(),
-                crosshair: css(colors.crosshair),
+                crosshair: border_hover.clone(),
                 bullish: css(colors.positive),
                 bearish: css(colors.negative),
                 axis_border: border,
             },
             muted_text: opaque(colors.text_secondary),
-            separator_hover: opaque(colors.hover_bg),
+            separator_hover: border_hover,
         }
     }
 
@@ -189,8 +190,8 @@ mod tests {
         let defaults = palette.defaults();
         assert_eq!(defaults.background, css(theme.colors.surface_primary));
         assert_eq!(defaults.background, "#000000");
-        assert_eq!(defaults.bullish.to_ascii_lowercase(), "#55b891");
-        assert_eq!(defaults.bearish.to_ascii_lowercase(), "#b95d6f");
+        assert_eq!(defaults.bullish.to_ascii_lowercase(), "#089981");
+        assert_eq!(defaults.bearish.to_ascii_lowercase(), "#f7525f");
         assert_eq!(defaults.axis_border, defaults.grid);
     }
 

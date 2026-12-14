@@ -31,7 +31,7 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 const PLATFORM_STYLESHEET: &str = include_str!("../../../ui/design_system/platform.css");
 /// The static Inter faces, by weight, used by the platform stylesheet and its native UI.
-const PLATFORM_FONTS: [(&[u8], &str); 4] = [
+const PLATFORM_FONTS: [(&[u8], &str); 2] = [
     (
         include_bytes!("../../../ui/design_system/assets/fonts/inter_regular.ttf"),
         "400",
@@ -39,14 +39,6 @@ const PLATFORM_FONTS: [(&[u8], &str); 4] = [
     (
         include_bytes!("../../../ui/design_system/assets/fonts/inter_medium.ttf"),
         "500",
-    ),
-    (
-        include_bytes!("../../../ui/design_system/assets/fonts/inter_bold.ttf"),
-        "700",
-    ),
-    (
-        include_bytes!("../../../ui/design_system/assets/fonts/inter_extrabold.ttf"),
-        "800",
     ),
 ];
 /// The variable Manrope face the platform stylesheet uses for numeric readouts.
@@ -334,7 +326,7 @@ fn outcome_page(success: bool, detail: &str) -> String {
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>{title}</title>{SYSTEM_THEME_BOOTSTRAP}<style>
 {fonts}
 {platform}
-html,body{{margin:0;min-height:100%}}body{{min-height:100vh;display:grid;place-items:center;background:var(--surface-primary);color:var(--text-default);padding:24px}}main{{width:min(420px,100%);text-align:center}}.brand{{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:40px;color:var(--text-default);font-size:17px;font-weight:700;letter-spacing:-.02em}}.brand-mark{{width:40px;height:40px;display:block;flex:none}}.brand-mark>svg{{display:block;width:40px;height:40px}}.mark{{width:64px;height:64px;margin:0 auto 24px;display:grid;place-items:center;border:1px solid var(--border-primary);border-radius:var(--radius-lg);background:var(--surface-secondary);font-size:27px;font-weight:700;animation:arrive .34s cubic-bezier(.2,.8,.2,1) both}}.success .mark{{color:var(--accent)}}.failure .mark{{color:var(--danger)}}.mark>svg{{width:30px;height:30px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}}.mark>svg path{{stroke-dasharray:18;stroke-dashoffset:18;animation:draw .4s .18s ease-out forwards}}h1{{margin:0 0 9px;font-size:24px;font-weight:700;letter-spacing:-.025em}}p{{margin:0;color:var(--text-secondary);font-size:14px;line-height:1.55}}.detail{{margin:16px auto 0;max-width:360px;color:var(--danger);font-size:13px}}@keyframes arrive{{from{{opacity:0;transform:scale(.82)}}to{{opacity:1;transform:scale(1)}}}}@keyframes draw{{to{{stroke-dashoffset:0}}}}@media(prefers-reduced-motion:reduce){{.mark,.mark>svg path{{animation:none}}.mark>svg path{{stroke-dashoffset:0}}}}
+html,body{{margin:0;min-height:100%}}body{{min-height:100vh;display:grid;place-items:center;background:var(--surface-primary);color:var(--text-primary);padding:24px}}main{{width:min(420px,100%);text-align:center}}.brand{{display:flex;align-items:center;justify-content:center;gap:10px;margin-bottom:40px;color:var(--text-primary);font-size:17px;font-weight:500;letter-spacing:-.02em}}.brand-mark{{width:40px;height:40px;display:block;flex:none}}.brand-mark>svg{{display:block;width:40px;height:40px}}.mark{{width:64px;height:64px;margin:0 auto 24px;display:grid;place-items:center;border:1px solid var(--border-primary);border-radius:var(--radius-lg);background:var(--surface-secondary);font-size:27px;font-weight:500;animation:arrive .34s cubic-bezier(.2,.8,.2,1) both}}.success .mark{{color:var(--primary)}}.failure .mark{{color:var(--danger)}}.mark>svg{{width:30px;height:30px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}}.mark>svg path{{stroke-dasharray:18;stroke-dashoffset:18;animation:draw .4s .18s ease-out forwards}}h1{{margin:0 0 9px;font-size:24px;font-weight:500;letter-spacing:-.025em}}p{{margin:0;color:var(--text-secondary);font-size:14px;line-height:1.55}}.detail{{margin:16px auto 0;max-width:360px;color:var(--danger);font-size:13px}}@keyframes arrive{{from{{opacity:0;transform:scale(.82)}}to{{opacity:1;transform:scale(1)}}}}@keyframes draw{{to{{stroke-dashoffset:0}}}}@media(prefers-reduced-motion:reduce){{.mark,.mark>svg path{{animation:none}}.mark>svg path{{stroke-dashoffset:0}}}}
 </style></head><body><main class="{state}"><div class="brand"><span class="brand-mark">{brand_mark}</span><span>Aeris</span></div><div class="mark">{mark}</div><h1>{heading}</h1><p>{copy}</p>{detail}</main></body></html>"#
     )
 }
@@ -558,7 +550,7 @@ mod tests {
         );
         assert!(response.contains("--surface-primary: #ffffff"));
         assert!(response.contains("--surface-primary: #000000"));
-        assert!(response.contains("var(--accent)"));
+        assert!(response.contains("var(--primary)"));
         let page_rules = response.replace(browser_platform_styles(), "");
         assert!(!page_rules.contains("var(--positive)"));
         assert!(!response.contains("#090b0f"));
@@ -572,7 +564,7 @@ mod tests {
 
     fn assert_embedded_fonts(response: &str) {
         assert!(response.contains("font-family:\"Inter\""));
-        for weight in ["400", "500", "700", "800"] {
+        for weight in ["400", "500"] {
             assert!(response.contains(&format!("font-weight:{weight};font-display:swap")));
         }
         assert!(response.contains("font-family:\"Manrope\""));

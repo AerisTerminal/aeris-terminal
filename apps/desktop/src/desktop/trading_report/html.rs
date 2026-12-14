@@ -710,7 +710,7 @@ fn stylesheet(theme: &AerisTheme) -> Result<String, fmt::Error> {
     let subtle = format!(
         "{}px solid {}",
         theme.dimensions.border_width,
-        colors.border_divider.css_hex()
+        colors.border_primary.css_hex()
     );
     let radius = RadiusToken::Xl.logical_pixels();
     Ok(format!(
@@ -721,7 +721,7 @@ fn stylesheet(theme: &AerisTheme) -> Result<String, fmt::Error> {
         radius = radius,
         surface = colors.surface_primary.css_hex(),
         surface_secondary = colors.surface_secondary.css_hex(),
-        text = colors.text_default.css_hex(),
+        text = colors.text_primary.css_hex(),
         secondary = colors.text_secondary.css_hex(),
         muted = colors.text_tertiary.css_hex(),
         gain = colors.text_positive.css_hex(),
@@ -729,10 +729,10 @@ fn stylesheet(theme: &AerisTheme) -> Result<String, fmt::Error> {
         warning_fill = colors.warning_subtle.css_hex(),
         warning_text = colors.text_warning.css_hex(),
         border_color = colors.border_primary.css_hex(),
-        border_subtle = colors.border_divider.css_hex(),
+        border_subtle = colors.border_primary.css_hex(),
         border_width = theme.dimensions.border_width,
-        primary = colors.accent.css_hex(),
-        primary_subtle = colors.accent_subtle.css_hex(),
+        primary = colors.primary.css_hex(),
+        primary_subtle = colors.primary_subtle.css_hex(),
         positive = colors.positive.css_hex(),
         negative = colors.negative.css_hex(),
         negative_subtle = colors.negative_subtle.css_hex(),

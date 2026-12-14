@@ -16,7 +16,7 @@ pub(super) fn settings_group(
         .child(
             div()
                 .text_xs()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .text_color(gpui_color(theme.colors.text_secondary))
                 .child(title.into()),
         )
@@ -60,8 +60,8 @@ fn setting_label(
         .child(
             div()
                 .text_sm()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
-                .text_color(gpui_color(colors.text_default))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_primary))
                 .child(label.into()),
         )
         .children(details.into_iter().map(|detail| {
@@ -237,7 +237,7 @@ impl<T: Clone + 'static> SettingDropdown<'_, T> {
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child(current),
         )
         .caret(header_icon(HugeIcon::ChevronDown))

@@ -120,8 +120,8 @@ fn hint_chip(theme: &AerisTheme) -> Div {
         .child(tr!(panels::FULLSCREEN_HINT_PRESS))
         .child(
             div()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
-                .text_color(gpui_color(colors.text_default))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                .text_color(gpui_color(colors.text_primary))
                 .child(tr!(panels::FULLSCREEN_HINT_KEY)),
         )
         .child(tr!(panels::FULLSCREEN_HINT_EXIT))

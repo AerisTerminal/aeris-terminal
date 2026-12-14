@@ -794,7 +794,7 @@ fn source_dropdown(
                 .min_w_0()
                 .truncate()
                 .text_sm()
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child(current),
         )
         .caret(header_icon(HugeIcon::ChevronDown))
@@ -866,7 +866,7 @@ fn target_rows(
             }))
             .child(
                 Button::new("trade_copier_save", theme)
-                    .variant(ButtonVariant::Accent)
+                    .variant(ButtonVariant::Primary)
                     .label(tr!(trade_copier::SAVE))
                     .loading(editor.pending.is_some())
                     .disabled(editor.pending.is_some())

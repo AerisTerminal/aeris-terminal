@@ -80,7 +80,7 @@ pub(super) fn table_cell(theme: &AerisTheme, divided: bool) -> Div {
         .px(px(CELL_PADDING_X))
         .when(divided, |cell| {
             cell.border_r(px(theme.dimensions.border_width))
-                .border_color(gpui_color(theme.colors.border_divider))
+                .border_color(gpui_color(theme.colors.border_primary))
         })
 }
 
@@ -118,7 +118,7 @@ pub(super) fn direction_color(direction: Option<CmpOrdering>, theme: &AerisTheme
     gpui_color(match direction {
         Some(CmpOrdering::Greater) => colors.text_positive,
         Some(CmpOrdering::Less) => colors.text_negative,
-        _ => colors.text_default,
+        _ => colors.text_primary,
     })
 }
 
@@ -154,7 +154,7 @@ pub(super) fn market_screener_page(
                         .flex_col()
                         .rounded(px(f32::from(RadiusToken::Xl.logical_pixels())))
                         .border(px(theme.dimensions.border_width))
-                        .border_color(gpui_color(colors.border_secondary))
+                        .border_color(gpui_color(colors.border_primary))
                         .overflow_hidden()
                         .child(table_header(terminal, screener.sort(), theme))
                         .child(table_body(terminal, screener, theme)),
@@ -220,8 +220,8 @@ fn page_header(
                 .child(
                     div()
                         .text_xl()
-                        .font_weight(platform_font_weight(TypographyRole::Strong))
-                        .text_color(gpui_color(colors.text_default))
+                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(AppView::Screener.label()),
                 )
                 .child(
@@ -304,7 +304,7 @@ fn table_header(terminal: &Entity<TerminalApp>, sort: ScreenerSort, theme: &Aeri
         .rounded_t(table_inner_radius(theme))
         .bg(gpui_color(colors.surface_secondary))
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))
         .child(rank_cell(theme).child("#"))
@@ -330,7 +330,7 @@ fn header_cell(
             HugeIcon::ChevronUp
         })
         .with_size(px(SORT_ICON_SIZE))
-        .color(gpui_color(colors.text_default))
+        .color(gpui_color(colors.text_primary))
     });
     let sort_terminal = terminal.clone();
     let direction = if active && sort.descending {
@@ -360,9 +360,9 @@ fn header_cell(
                 tr!(panels::SCREENER_SORT_BY, label = spec.label)
             })
             .when(active, |cell| {
-                cell.text_color(gpui_color(colors.text_default))
+                cell.text_color(gpui_color(colors.text_primary))
             })
-            .hover(move |cell| cell.text_color(gpui_color(colors.text_default)))
+            .hover(move |cell| cell.text_color(gpui_color(colors.text_primary)))
             .on_click(move |_, _, cx| {
                 sort_terminal.update(cx, |terminal, terminal_cx| {
                     terminal.sort_market_screener(spec.column, terminal_cx);
@@ -446,7 +446,7 @@ fn symbol_cell(row: &ScreenerRow, logo: Option<assets::ExchangeLogo>, theme: &Ae
                 .min_w_0()
                 .truncate()
                 .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .child(row.display_symbol.clone()),
         )
         .children(kind)
@@ -476,11 +476,11 @@ fn table_row(
             } else {
                 frame
                     .border_b(px(theme.dimensions.border_width))
-                    .border_color(gpui_color(colors.border_divider))
+                    .border_color(gpui_color(colors.border_primary))
             }
         })
         .text_sm()
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .cursor_pointer()
         .role(Role::Button)
         .aria_label(tr!(panels::SCREENER_OPEN_ROW, symbol = row.display_symbol))

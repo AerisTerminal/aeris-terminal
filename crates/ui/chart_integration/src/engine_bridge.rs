@@ -313,11 +313,20 @@ fn install_volume_series(engine: &mut ChartEngine) -> u32 {
     id
 }
 
+/// How the primary price series (Series 0) presents product OHLC bars: its chart type and
+/// whether an active footprint replaces Series 0 with whitespace while keeping OHLC in
+/// `ProductSeries::price_bars`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PrimaryPricePresentation {
+    pub(crate) chart_type: ChartType,
+    pub(crate) whitespace_primary: bool,
+}
+
 pub(crate) fn apply_merged_chart_data(
     engine: &mut ChartEngine,
     product_series: ProductSeries,
     divisors: &mut ReplayDivisors,
-    chart_type: ChartType,
+    presentation: PrimaryPricePresentation,
     product_bars: &mut ProductPriceBars,
     update: &MergedChartData,
 ) {
@@ -328,7 +337,7 @@ pub(crate) fn apply_merged_chart_data(
             product_series,
             snapshot,
             update.accepted_deltas(),
-            chart_type,
+            presentation,
             product_bars,
         );
         return;
@@ -362,8 +371,16 @@ pub(crate) fn apply_merged_chart_data(
     }
     let accepted = engine.update_series_bars(
         0,
-        rows.iter()
-            .map(|(time, ohlc, _)| (*time, chart_type.primary_values(*ohlc))),
+        rows.iter().map(|(time, ohlc, _)| {
+            (
+                *time,
+                if presentation.whitespace_primary {
+                    [f64::NAN; 4]
+                } else {
+                    *ohlc
+                },
+            )
+        }),
     );
     debug_assert_eq!(accepted, update.accepted_deltas().len());
     let accepted_bars = engine.update_series_bars(
@@ -382,7 +399,7 @@ pub(crate) fn install_replay(
     engine: &mut ChartEngine,
     product_series: ProductSeries,
     replay: &ReplaySnapshot,
-    chart_type: ChartType,
+    presentation: PrimaryPricePresentation,
     product_bars: &mut ProductPriceBars,
 ) {
     install_replay_with_deltas(
@@ -390,21 +407,21 @@ pub(crate) fn install_replay(
         product_series,
         replay,
         &[],
-        chart_type,
+        presentation,
         product_bars,
     );
 }
 
 pub(crate) fn install_product_price_series(
     engine: &mut ChartEngine,
-    chart_type: ChartType,
+    presentation: PrimaryPricePresentation,
     product_bars: &ProductPriceBars,
 ) {
-    apply_product_series_kind(engine, chart_type);
+    apply_product_series_kind(engine, presentation.chart_type);
     if product_bars.is_empty() {
         return;
     }
-    if chart_type == ChartType::Footprint {
+    if presentation.whitespace_primary {
         let whitespace = vec![f64::NAN; product_bars.times.len()];
         let _ = engine.set_series_data(
             0,
@@ -453,7 +470,7 @@ pub(crate) fn install_replay_with_deltas(
     product_series: ProductSeries,
     replay: &ReplaySnapshot,
     deltas: &[ProvenancedMarketBar],
-    chart_type: ChartType,
+    presentation: PrimaryPricePresentation,
     product_bars: &mut ProductPriceBars,
 ) {
     let item_count = replay.bars().len().saturating_add(deltas.len());
@@ -486,7 +503,7 @@ pub(crate) fn install_replay_with_deltas(
 
     product_bars.replace(times, open, high, low, close);
     apply_time_projection(engine, replay);
-    install_product_price_series(engine, chart_type, product_bars);
+    install_product_price_series(engine, presentation, product_bars);
     apply_price_series_chrome(engine, replay.instrument().symbol.as_str());
     let installed_bars = engine.set_series_data(
         product_series.price_bars,

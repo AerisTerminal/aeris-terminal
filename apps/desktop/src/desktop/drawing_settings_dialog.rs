@@ -1272,7 +1272,7 @@ fn section_title(title: impl Into<SharedString>, theme: &AerisTheme) -> Div {
     div()
         .pt_2()
         .text_xs()
-        .font_weight(platform_font_weight(TypographyRole::Strong))
+        .font_weight(platform_font_weight(TypographyRole::Emphasis))
         .text_color(gpui_color(theme.colors.text_tertiary))
         .child(title.into().to_uppercase())
 }
@@ -1379,7 +1379,7 @@ fn select_text(text: impl Into<SharedString>, theme: &AerisTheme) -> AnyElement 
         .min_w_0()
         .truncate()
         .text_sm()
-        .text_color(gpui_color(theme.colors.text_default))
+        .text_color(gpui_color(theme.colors.text_primary))
         .child(text.into())
         .into_any_element()
 }
@@ -1561,7 +1561,7 @@ fn font_toggle(ui: DialogUi<'_>, property: &ChartDrawingProperty) -> Button {
         .font_weight(platform_font_weight(if italic {
             TypographyRole::Normal
         } else {
-            TypographyRole::Strong
+            TypographyRole::Emphasis
         }))
         .when(italic, Styled::italic)
         .child(if italic { "I" } else { "B" });
@@ -2029,7 +2029,7 @@ pub(super) fn drawing_settings_dialog_layer(
         )
         .action(
             Button::new("drawing_settings_ok", theme)
-                .variant(ButtonVariant::Accent)
+                .variant(ButtonVariant::Primary)
                 .label(tr!(drawing::OK))
                 .on_click(move |_, window, cx| {
                     confirm.update(cx, |surface, surface_cx| {

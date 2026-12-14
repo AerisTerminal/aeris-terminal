@@ -116,6 +116,7 @@ pub(super) fn app_navigation_layer(
     menu_scrim("app_navigation_scrim", move |window, cx| {
         dismiss.update(cx, |terminal, cx| terminal.close_app_navigation(window, cx));
     })
+    .debug_selector(|| "app_navigation_overlay".into())
     .child(panel)
     .into_any_element()
 }

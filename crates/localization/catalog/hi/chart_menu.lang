@@ -125,7 +125,6 @@ indicator_values = इंडिकेटर वैल्यू
 orders_and_positions = ऑर्डर और पोजीशन
 order_position_lines = ऑर्डर और पोजीशन लाइनें
 order_position_lines_hint = वर्किंग ऑर्डर, ओपन पोजीशन और उनके TP/SL
-extend_lines_left = लाइनों को बाएँ किनारे तक बढ़ाएँ
 executions = एग्ज़िक्यूशन
 execution_marks = एग्ज़िक्यूशन मार्क
 execution_marks_hint = जहाँ आपके ऑर्डर फ़िल हुए, वहाँ निशान

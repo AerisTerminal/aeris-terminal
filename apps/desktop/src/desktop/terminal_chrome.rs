@@ -218,7 +218,7 @@ fn header_brand(theme: &AerisTheme) -> Stateful<Div> {
                 .text_sm()
                 .font_family(aeris_design_system::brand_font_family())
                 .font_weight(gpui::FontWeight(400.0))
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child("Aeris"),
         )
 }
@@ -694,7 +694,7 @@ fn header_divider(theme: &AerisTheme) -> Div {
         .flex_none()
         .w(px(theme.dimensions.border_width))
         .h(px(HEADER_DIVIDER_HEIGHT))
-        .bg(gpui_color(theme.colors.border_secondary))
+        .bg(gpui_color(theme.colors.border_primary))
 }
 
 /// Attribution follows the provider's held session, including recovery.
@@ -909,7 +909,7 @@ fn notifications_bell(
                     .rounded_full()
                     .border(px(theme.dimensions.border_width))
                     .border_color(gpui_color(colors.surface_primary))
-                    .bg(gpui_color(colors.accent)),
+                    .bg(gpui_color(colors.primary)),
             )
         })
 }
@@ -1089,7 +1089,7 @@ fn connection_tooltip(presentation: ConnectionPresentation, theme: &AerisTheme) 
                     div()
                         .w_full()
                         .h(px(1.0))
-                        .bg(gpui_color(theme.colors.border_divider)),
+                        .bg(gpui_color(theme.colors.border_primary)),
                 )
                 // Provider, transport status, RTT latency, and session details
                 .child(
@@ -1167,7 +1167,7 @@ fn session_timeline_element(
                             .left(relative(ratio.clamp(0.0, 0.99)))
                             .w(px(2.0))
                             .rounded_full()
-                            .bg(gpui_color(theme.colors.text_default)),
+                            .bg(gpui_color(theme.colors.text_primary)),
                     )
                 }),
         )
@@ -1857,7 +1857,7 @@ impl SessionTimelineTone {
         match self {
             Self::Active => theme.colors.positive,
             Self::Extended => theme.colors.warning,
-            Self::Post => theme.colors.accent,
+            Self::Post => theme.colors.primary,
             Self::Offline => theme.colors.border_secondary,
         }
     }

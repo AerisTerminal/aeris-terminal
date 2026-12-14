@@ -488,7 +488,7 @@ impl RustPalette {
         let colors = theme.colors;
         Self {
             keyword: gpui_color(colors.purple),
-            function: gpui_color(colors.accent),
+            function: gpui_color(colors.primary),
             sdk: gpui_color(colors.indigo),
             ty: gpui_color(colors.positive),
             number: gpui_color(colors.text_warning),
@@ -933,7 +933,7 @@ mod tests {
             let base = TextRun {
                 len: 0,
                 font: gpui::font("Inter"),
-                color: gpui_color(theme.colors.text_default),
+                color: gpui_color(theme.colors.text_primary),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -986,7 +986,7 @@ mod tests {
         let base = TextRun {
             len: 0,
             font: gpui::font("Inter"),
-            color: gpui_color(theme.colors.text_default),
+            color: gpui_color(theme.colors.text_primary),
             background_color: None,
             underline: None,
             strikethrough: None,

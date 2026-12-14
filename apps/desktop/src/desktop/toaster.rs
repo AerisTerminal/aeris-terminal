@@ -1325,7 +1325,7 @@ pub(super) trait ToastHost: 'static {
 pub(super) fn tone_icon(tone: ToastTone, theme: &AerisTheme) -> (HugeIcon, ThemeColor) {
     let colors = theme.colors;
     match tone {
-        ToastTone::Buy => (HugeIcon::CheckIcon, colors.accent),
+        ToastTone::Buy => (HugeIcon::CheckIcon, colors.primary),
         ToastTone::Sell => (HugeIcon::CheckIcon, colors.danger),
         ToastTone::Warning => (HugeIcon::Info, colors.warning),
         ToastTone::Loss => (HugeIcon::Failure, colors.danger),
@@ -1381,8 +1381,8 @@ fn toast_body(
                         .w_full()
                         .text_sm()
                         .line_height(title_line)
-                        .font_weight(platform_font_weight(TypographyRole::Strong))
-                        .text_color(gpui_color(colors.text_default))
+                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(title),
                 )
                 .children(description.map(|description| {

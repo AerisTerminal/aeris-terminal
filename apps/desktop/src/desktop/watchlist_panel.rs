@@ -234,7 +234,7 @@ fn watchlist_asset_cell(row: &WatchlistRow, theme: &AerisTheme) -> Div {
     let asset_tone = if row.message.is_some() {
         colors.text_tertiary
     } else {
-        colors.text_default
+        colors.text_primary
     };
     let logo = aeris_market_providers::built_in_provider_presentations()
         .iter()
@@ -262,7 +262,7 @@ fn watchlist_asset_cell(row: &WatchlistRow, theme: &AerisTheme) -> Div {
                     .flex_none()
                     .size(px(6.0))
                     .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
-                    .bg(gpui_color(colors.accent)),
+                    .bg(gpui_color(colors.primary)),
             )
         })
 }
@@ -397,7 +397,7 @@ fn watchlist_row(
                 .right_0()
                 .top_0()
                 .h(px(2.0))
-                .bg(gpui_color(colors.accent))
+                .bg(gpui_color(colors.primary))
         }))
 }
 
@@ -462,7 +462,7 @@ fn flag_glyphs(row: &WatchlistRow, theme: &AerisTheme) -> Vec<Div> {
     match &row.flag {
         Some(flag) => vec![glyph(
             HugeIcon::FlagEdge,
-            chart_css_color(flag, colors.accent),
+            chart_css_color(flag, colors.primary),
         )],
         None => vec![
             glyph(HugeIcon::FlagEdge, gpui_color(colors.swatch_default))
@@ -570,7 +570,7 @@ fn watchlist_flag_filter_control(
 ) -> impl IntoElement + use<> {
     let icon = match &flags.filter {
         Some(color) => {
-            header_icon(HugeIcon::FlagFilled).color(chart_css_color(color, theme.colors.accent))
+            header_icon(HugeIcon::FlagFilled).color(chart_css_color(color, theme.colors.primary))
         }
         None => header_icon(HugeIcon::Flag),
     };
@@ -653,7 +653,7 @@ fn watchlist_flag_filter_menu(
             .leading(
                 Icon::new(HugeIcon::FlagFilled.path())
                     .small()
-                    .color(chart_css_color(color, theme.colors.accent)),
+                    .color(chart_css_color(color, theme.colors.primary)),
             )
             .detail(color.clone())
             .checked(flags.filter.as_ref() == Some(color))

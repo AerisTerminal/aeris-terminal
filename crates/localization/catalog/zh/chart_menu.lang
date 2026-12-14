@@ -125,7 +125,6 @@ indicator_values = 指标数值
 orders_and_positions = 订单和持仓
 order_position_lines = 订单和持仓线
 order_position_lines_hint = 挂单、未平仓持仓及其止盈/止损
-extend_lines_left = 将线条延伸至左边缘
 executions = 成交
 execution_marks = 成交标记
 execution_marks_hint = 标记您的订单成交位置

@@ -4930,39 +4930,12 @@ fn pane_harness_invalid_restored_chart_zone_renders_one_notice_on_repeat(cx: &mu
     );
 }
 
-fn verify_order_lines_disabled(harness: &PaneHarness, cx: &mut VisualTestContext) {
-    cx.read(|cx| {
-        assert!(
-            !harness
-                .pane
-                .read(cx)
-                .chart
-                .as_ref()
-                .expect("startup chart")
-                .read(cx)
-                .order_lines_extend_left(),
-            "a failed time zone must not skip the order-line setting"
-        );
-    });
-}
-
 fn verify_saved_setting_failure(
     harness: &PaneHarness,
     private_zone: &str,
     cx: &mut VisualTestContext,
 ) {
     cx.read(|cx| {
-        assert!(
-            !harness
-                .pane
-                .read(cx)
-                .chart
-                .as_ref()
-                .expect("snapshot chart")
-                .read(cx)
-                .order_lines_extend_left(),
-            "invalid zone must not skip the other surface setter"
-        );
         let notices = harness.window.read(cx).toaster.notices();
         assert_eq!(
             notices.len(),
@@ -4982,7 +4955,6 @@ fn invalid_presentation(private_zone: &str) -> WorkspaceSurfaceRestore {
     WorkspaceSurfaceRestore {
         chart: Some(WorkspaceChartState {
             time_zone: private_zone.into(),
-            extend_order_lines_left: Some(false),
             appearance: Some(WorkspaceChartAppearanceState {
                 grid_style: u32::MAX,
                 ..WorkspaceChartAppearanceState::default()
@@ -5062,7 +5034,6 @@ fn pane_harness_startup_chart_setter_failure_dedupes_and_snapshot_recovery_clear
     let restore = WorkspaceSurfaceRestore {
         chart: Some(WorkspaceChartState {
             time_zone: private_zone.into(),
-            extend_order_lines_left: Some(false),
             ..WorkspaceChartState::default()
         }),
         ..WorkspaceSurfaceRestore::default()
@@ -5073,7 +5044,6 @@ fn pane_harness_startup_chart_setter_failure_dedupes_and_snapshot_recovery_clear
         assert!(harness.pane.read(cx).chart.is_none());
     });
     harness.publish_snapshot(12, cx);
-    verify_order_lines_disabled(&harness, cx);
     cx.run_until_parked();
     cx.read(|cx| {
         assert_eq!(harness.window.read(cx).toaster.notices().len(), 1);
@@ -5084,17 +5054,6 @@ fn pane_harness_startup_chart_setter_failure_dedupes_and_snapshot_recovery_clear
     harness.reinstall_snapshot(12, cx);
     cx.run_until_parked();
     cx.read(|cx| {
-        assert!(
-            !harness
-                .pane
-                .read(cx)
-                .chart
-                .as_ref()
-                .expect("replacement chart")
-                .read(cx)
-                .order_lines_extend_left(),
-            "replacement retains the order-line setting after the failed time zone"
-        );
         let toaster = &harness.window.read(cx).toaster;
         assert_eq!(toaster.notices().len(), 1);
         assert_eq!(

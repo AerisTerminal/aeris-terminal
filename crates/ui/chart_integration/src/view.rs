@@ -2,10 +2,11 @@
 
 use crate::bridge::{ChartBridgeMetrics, ChartDataBridge, MergedChartData};
 use crate::engine_bridge::{
-    ProductPriceBars, ProductSeries, ReplayDivisors, apply_merged_chart_data,
-    apply_product_series_kind, apply_product_series_style, chart_data_queue_capacity,
-    install_product_price_series, install_product_series, install_replay, price_display_precision,
-    replay_display_precision, replay_legend_title, sync_chart_language,
+    PrimaryPricePresentation, ProductPriceBars, ProductSeries, ReplayDivisors,
+    apply_merged_chart_data, apply_product_series_kind, apply_product_series_style,
+    chart_data_queue_capacity, install_product_price_series, install_product_series,
+    install_replay, price_display_precision, replay_display_precision, replay_legend_title,
+    sync_chart_language,
 };
 use crate::feed::ReplayRecoveryCommand;
 #[cfg(any(test, feature = "test-support"))]
@@ -491,7 +492,7 @@ impl Default for VolumeAverageSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            kind: VolumeAverageKind::Simple,
+            kind: VolumeAverageKind::Exponential,
             length: 20,
             color: None,
         }
@@ -500,8 +501,8 @@ impl Default for VolumeAverageSettings {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum VolumeAverageKind {
-    #[default]
     Simple,
+    #[default]
     Exponential,
 }
 
@@ -807,16 +808,6 @@ impl ChartType {
         Self::ALL
             .into_iter()
             .find(|chart_type| chart_type.identifier() == value.trim())
-    }
-
-    /// Values the product price series holds for one OHLC bar. A footprint keeps only the bar
-    /// grid on the price series (whitespace), so no candle exists behind or beside it and bars
-    /// the trade tape does not cover stay empty.
-    pub(crate) const fn primary_values(self, ohlc: [f64; 4]) -> [f64; 4] {
-        match self {
-            Self::Footprint => [f64::NAN; 4],
-            _ => ohlc,
-        }
     }
 
     pub(crate) const fn series_kind(self) -> aeris_charts_engine::SeriesKind {
@@ -1198,7 +1189,10 @@ impl AerisChartView {
             &mut chart.engine,
             product_series,
             replay,
-            ChartType::Candles,
+            PrimaryPricePresentation {
+                chart_type: ChartType::Candles,
+                whitespace_primary: false,
+            },
             &mut chart.product_bars,
         );
         chart.data_bridge = ChartDataBridge::try_new(chart_data_queue_capacity(), replay).ok();
@@ -1243,11 +1237,12 @@ impl AerisChartView {
                 replay,
             )?);
         }
+        let presentation = self.primary_price_presentation();
         install_replay(
             &mut self.engine,
             self.product_series,
             replay,
-            self.chart_type,
+            presentation,
             &mut self.product_bars,
         );
         apply_replay_contract(&mut self.engine, replay);
@@ -1427,12 +1422,12 @@ impl AerisChartView {
             is_dark: overlay.mode == aeris_design_system::ThemeMode::Dark,
             bg_rgba: bg_color.rgba_u32(),
             surface_rgba: c.surface_secondary.over(bg_color).rgba_u32(),
-            fg_rgba: c.text_default.rgba_u32(),
+            fg_rgba: c.text_primary.rgba_u32(),
             muted_fg_rgba: c.text_secondary.over(bg_color).rgba_u32(),
             grid_rgba: c.border_primary.over(bg_color).rgba_u32(),
             bull_rgba: c.positive.rgba_u32(),
             bear_rgba: c.negative.rgba_u32(),
-            accent_rgba: c.accent.rgba_u32(),
+            accent_rgba: c.primary.rgba_u32(),
         }
     }
 
@@ -1678,11 +1673,12 @@ impl AerisChartView {
         if !bridge.install_recovery_snapshot(request_id, replay)? {
             return Ok(false);
         }
+        let presentation = self.primary_price_presentation();
         install_replay(
             &mut self.engine,
             self.product_series,
             replay,
-            self.chart_type,
+            presentation,
             &mut self.product_bars,
         );
         apply_replay_contract(&mut self.engine, replay);
@@ -1786,11 +1782,12 @@ impl AerisChartView {
                 ));
         }
         self.displayed_provenance.extend(update.accepted_deltas());
+        let presentation = self.primary_price_presentation();
         apply_merged_chart_data(
             &mut self.engine,
             self.product_series,
             &mut self.divisors,
-            self.chart_type,
+            presentation,
             &mut self.product_bars,
             update,
         );
@@ -2204,9 +2201,10 @@ impl AerisChartView {
             return;
         }
         let previous = self.chart_type;
+        let was_replaced = self.footprint_replaces_price_series();
         self.chart_type = chart_type;
         self.reconfigure_order_flow();
-        self.apply_price_series_kind_transition(previous);
+        self.apply_price_series_kind_transition(previous, was_replaced);
         // An unfitted chart opens the footprint zoom on its first layout instead.
         if chart_type == ChartType::Footprint && self.viewport_fit == ViewportFit::Applied {
             self.engine.fit_footprint_viewport();
@@ -2273,29 +2271,6 @@ impl AerisChartView {
             .map_err(|error| error.to_string())?;
         self.invalidate_series_frame();
         Ok(())
-    }
-
-    /// Applies the host's order-line extension preference without changing trading state.
-    ///
-    /// # Errors
-    /// Returns a chart engine style validation error.
-    pub fn set_order_lines_extend_left(&mut self, extend: bool) -> Result<bool, String> {
-        if self.engine.trading_style().extend_lines_left == extend {
-            return Ok(false);
-        }
-        self.engine
-            .apply_trading_style(aeris_charts_engine::TradingStyleOptions {
-                extend_lines_left: Some(extend),
-                ..Default::default()
-            })
-            .map_err(|error| error.to_string())?;
-        self.invalidate_series_frame();
-        Ok(true)
-    }
-
-    #[must_use]
-    pub fn order_lines_extend_left(&self) -> bool {
-        self.engine.trading_style().extend_lines_left
     }
 
     /// Replaces transient, host-owned event markers and time windows.
@@ -2590,9 +2565,17 @@ impl AerisChartView {
         Ok(())
     }
 
+    fn primary_price_presentation(&self) -> PrimaryPricePresentation {
+        PrimaryPricePresentation {
+            chart_type: self.chart_type,
+            whitespace_primary: self.footprint_replaces_price_series(),
+        }
+    }
+
     fn apply_price_series_kind(&mut self) {
         self.remove_session_plan_price_lines();
-        install_product_price_series(&mut self.engine, self.chart_type, &self.product_bars);
+        let presentation = self.primary_price_presentation();
+        install_product_price_series(&mut self.engine, presentation, &self.product_bars);
         self.sync_painted_appearance();
         self.install_session_plan_price_lines();
         self.sync_brushable_interaction();
@@ -2600,12 +2583,21 @@ impl AerisChartView {
         self.invalidate_series_layout();
     }
 
-    fn apply_price_series_kind_transition(&mut self, previous: ChartType) {
-        let data_changed =
-            previous == ChartType::Footprint || self.chart_type == ChartType::Footprint;
+    pub(super) fn sync_primary_price_series(&mut self) {
+        self.remove_session_plan_price_lines();
+        let presentation = self.primary_price_presentation();
+        install_product_price_series(&mut self.engine, presentation, &self.product_bars);
+        self.sync_painted_series_appearance();
+        self.install_session_plan_price_lines();
+        self.invalidate_series_layout();
+    }
+
+    fn apply_price_series_kind_transition(&mut self, previous: ChartType, was_replaced: bool) {
+        let presentation = self.primary_price_presentation();
+        let data_changed = was_replaced != presentation.whitespace_primary;
         if data_changed {
             self.remove_session_plan_price_lines();
-            install_product_price_series(&mut self.engine, self.chart_type, &self.product_bars);
+            install_product_price_series(&mut self.engine, presentation, &self.product_bars);
         } else {
             apply_product_series_kind(&mut self.engine, self.chart_type);
         }

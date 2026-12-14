@@ -1001,7 +1001,7 @@ fn editor_targets(
             div()
                 .text_sm()
                 .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                .text_color(gpui_color(theme.colors.text_default))
+                .text_color(gpui_color(theme.colors.text_primary))
                 .child(tr!(order_templates::TARGETS_HEADING)),
         )
         .children(rows)
@@ -1204,7 +1204,7 @@ fn order_template_editor_dialog(
     )
     .action(
         Button::new("order_template_save", theme)
-            .variant(ButtonVariant::Accent)
+            .variant(ButtonVariant::Primary)
             .label(tr!(order_templates::SAVE))
             .loading(editor.pending.is_some())
             .disabled(editor.pending.is_some())

@@ -548,7 +548,7 @@ impl TerminalApp {
             .flex_col()
             .size_full()
             .bg(gpui_color(self.theme.colors.surface_primary))
-            .text_color(gpui_color(self.theme.colors.text_default))
+            .text_color(gpui_color(self.theme.colors.text_primary))
             .font_family(aeris_design_system::platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
     }
@@ -562,7 +562,7 @@ impl TerminalApp {
             .flex()
             .flex_col()
             .gap(px(PANEL_GAP))
-            .bg(gpui_color(self.theme.colors.surface_backdrop))
+            .bg(gpui_color(self.theme.colors.surface_secondary))
     }
 
     /// The screener under the title bar. Only shell-level overlays apply on this page.
@@ -636,18 +636,6 @@ impl TerminalApp {
             .children(self.provider_agreement_layer(terminal))
     }
 
-    /// The page menu and the notifications popover; one overlay slot holds at most one.
-    fn shell_menu_overlays(
-        &self,
-        terminal: &Entity<Self>,
-        viewport: gpui::Size<Pixels>,
-        cx: &App,
-    ) -> impl Iterator<Item = AnyElement> + use<> {
-        self.app_navigation_overlay(terminal, viewport)
-            .into_iter()
-            .chain(self.notifications_overlay(terminal, viewport, cx))
-    }
-
     fn rendered_terminal_page(
         &self,
         terminal: &Entity<Self>,
@@ -714,9 +702,10 @@ impl TerminalApp {
             .children(context_menu)
             .children(settings_menu)
             .children(drawing_tool_menu)
+            .children(self.platform_menu_overlay(terminal, window.viewport_size(), cx))
+            .children(self.app_navigation_overlay(terminal, window.viewport_size()))
             .when(!fullscreen, |root| {
-                root.children(self.platform_menu_overlay(terminal, window.viewport_size(), cx))
-                    .children(self.shell_menu_overlays(terminal, window.viewport_size(), cx))
+                root.children(self.notifications_overlay(terminal, window.viewport_size(), cx))
             })
             .children(dialogs)
     }
@@ -794,7 +783,7 @@ impl TerminalApp {
             .min_h_0()
             .min_w_0()
             .overflow_hidden()
-            .bg(gpui_color(self.theme.colors.surface_backdrop));
+            .bg(gpui_color(self.theme.colors.surface_secondary));
         if editor.maximized {
             use super::toaster::{ToastLayer, ToastStack, toast_stack};
             return row.child(panel).children(toast_stack(&ToastLayer {
@@ -868,7 +857,7 @@ impl TerminalApp {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .bg(gpui_color(self.theme.colors.surface_backdrop))
+            .bg(gpui_color(self.theme.colors.surface_secondary))
             .child(charts)
     }
 

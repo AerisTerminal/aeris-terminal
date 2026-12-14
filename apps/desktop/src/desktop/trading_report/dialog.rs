@@ -300,7 +300,7 @@ impl TerminalApp {
             )
             .action(
                 Button::new("trading_report_generate", &theme)
-                    .variant(ButtonVariant::Accent)
+                    .variant(ButtonVariant::Primary)
                     .label(tr!(panels::REPORT_GENERATE))
                     .disabled(self.pages.bottom_panel.report.running)
                     .on_press(move |_, _, cx| {

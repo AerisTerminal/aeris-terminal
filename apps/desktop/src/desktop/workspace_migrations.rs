@@ -440,11 +440,9 @@ fn follow_current_market_appearance(appearance: &mut WorkspaceChartAppearanceSta
 fn start_trading_overlays_off(workspace: &mut WorkspaceState) {
     for chart in workspace_panes(workspace).filter_map(|pane| pane.chart.as_mut()) {
         chart.show_execution_marks = Some(false);
-        chart.extend_order_lines_left = Some(false);
     }
     for template in &mut workspace.chart_settings_templates {
         template.show_execution_marks = Some(false);
-        template.extend_order_lines_left = Some(false);
     }
 }
 
@@ -955,11 +953,10 @@ mod tests {
     }
 
     #[test]
-    fn schema_5_execution_marks_and_extended_order_lines_turn_off_once() {
+    fn schema_5_execution_marks_turn_off_once() {
         let mut workspace = workspace_with_chart(WorkspaceChartState {
             show_order_management_lines: Some(true),
             show_execution_marks: Some(true),
-            extend_order_lines_left: Some(true),
             ..WorkspaceChartState::default()
         });
         workspace.schema_revision = 5;
@@ -969,7 +966,6 @@ mod tests {
                 name: "template".to_string(),
                 show_order_management_lines: Some(true),
                 show_execution_marks: Some(true),
-                extend_order_lines_left: Some(true),
                 ..Default::default()
             }];
 
@@ -988,7 +984,6 @@ mod tests {
             saved_chart,
         ] {
             assert_eq!(chart.show_execution_marks, Some(false));
-            assert_eq!(chart.extend_order_lines_left, Some(false));
             assert_eq!(
                 chart.show_order_management_lines,
                 Some(true),
@@ -997,13 +992,11 @@ mod tests {
         }
         let template = &migrated.chart_settings_templates[0];
         assert_eq!(template.show_execution_marks, Some(false));
-        assert_eq!(template.extend_order_lines_left, Some(false));
         assert_eq!(template.show_order_management_lines, Some(true));
 
         // Showing them again after the migration is the user's choice and is never reverted.
         if let Some(chart) = migrated.workspace_tabs[0].panes[0].chart.as_mut() {
             chart.show_execution_marks = Some(true);
-            chart.extend_order_lines_left = Some(true);
         }
         let again = migrate_workspace(migrated.clone(), CURRENT_WORKSPACE_SCHEMA, None);
         assert_eq!(again, migrated, "a current document is never re-migrated");

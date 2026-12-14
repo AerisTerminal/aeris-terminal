@@ -238,21 +238,21 @@ impl TextArea {
 impl TextArea {
     fn editor_style(&self) -> InputEditorStyle {
         let colors = self.theme.colors;
-        let color = gpui_color(colors.text_default);
+        let color = gpui_color(colors.text_primary);
         let selection = selection_color(&self.theme);
         InputEditorStyle {
             foreground: color,
             muted_foreground: gpui_color(colors.text_tertiary),
             selection,
             caret: if self.code_editor {
-                gpui_color(colors.accent)
+                gpui_color(colors.primary)
             } else {
                 color
             },
             gutter_background: gpui_color(colors.surface_primary),
             gutter_border: gpui_color(colors.surface_primary),
             gutter_foreground: gpui_color(colors.text_secondary),
-            active_line_background: gpui_color(colors.button_fill_subtle),
+            active_line_background: gpui_color(colors.hover_bg),
         }
     }
 }

@@ -274,7 +274,7 @@ fn provider_scope_row(
         trailing = trailing.child(
             header_icon(HugeIcon::CheckIcon)
                 .with_size(px(16.0))
-                .color(gpui_color(colors.text_default)),
+                .color(gpui_color(colors.text_primary)),
         );
     }
     if opens_flyout {
@@ -508,7 +508,7 @@ pub(super) fn instrument_search_header(
         .border_b_1()
         .border_color(gpui_color(colors.border_primary))
         .text_sm()
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .child({
             let toggle_app = app.clone();
             Button::new("symbol_provider_switcher", theme)

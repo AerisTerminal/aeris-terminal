@@ -264,7 +264,7 @@ fn shortcut_section(
         .child(
             div()
                 .text_xs()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .text_color(gpui_color(colors.text_tertiary))
                 .child(tr!(group.label())),
         )
@@ -313,7 +313,7 @@ fn shortcut_row(
         .flex()
         .flex_col()
         .border_b(platform_border_width(theme))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .child(
             div()
                 .h(px(SHORTCUT_ROW_HEIGHT))
@@ -326,7 +326,7 @@ fn shortcut_row(
                         .min_w_0()
                         .truncate()
                         .text_sm()
-                        .text_color(gpui_color(colors.text_default))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(tr!(row.title)),
                 )
                 .child(

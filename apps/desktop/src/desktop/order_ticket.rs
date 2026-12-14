@@ -1093,7 +1093,7 @@ pub(super) fn trading_order_controls(
         .p_2()
         .text_xs()
         .bg(gpui_color(colors.surface_primary))
-        .text_color(gpui_color(colors.text_default))
+        .text_color(gpui_color(colors.text_primary))
         .child(symbol_field(state))
         .when(view.replay.is_some(), |ticket| {
             ticket.child(
@@ -1115,7 +1115,7 @@ pub(super) fn trading_order_controls(
                 .child(div().flex_1().min_w_0().child(broker_field(state, &view)))
                 .child(div().flex_1().min_w_0().child(account_field(state, &view))),
         )
-        .child(div().my_1().h_px().bg(gpui_color(colors.border_divider)))
+        .child(div().my_1().h_px().bg(gpui_color(colors.border_primary)))
         .child(order_template_field(state))
         .child(bracket_header(state))
         .when(state.trading.order_entry.ticket.bracket_enabled, |panel| {
@@ -1124,7 +1124,7 @@ pub(super) fn trading_order_controls(
         .child(bracket_fields(state, &view))
         .child(submit_buttons(state, &view))
         .child(action_buttons(state, &view))
-        .child(div().my_1().h_px().bg(gpui_color(colors.border_divider)))
+        .child(div().my_1().h_px().bg(gpui_color(colors.border_primary)))
         .child(
             div()
                 .mx(px(2.0))
@@ -1215,7 +1215,7 @@ fn select_trigger(
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .child(value),
         ),
     }
@@ -1353,7 +1353,7 @@ fn position_stats(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
     };
     // A long or short position tints its row with the side's subtle fill.
     let (label_color, value_color) = tint
-        .map_or((colors.text_secondary, colors.text_default), |(_, text)| {
+        .map_or((colors.text_secondary, colors.text_primary), |(_, text)| {
             (text, text)
         });
     let open_qty = field_frame(theme)
@@ -1366,7 +1366,7 @@ fn position_stats(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
         .child(
             div()
                 .flex_none()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .text_color(gpui_color(value_color))
                 .child(net.map_or_else(|| "0".to_string(), format_quantity)),
         );
@@ -1407,7 +1407,7 @@ fn money_stat(
         .child(
             div()
                 .flex_none()
-                .font_weight(platform_font_weight(TypographyRole::Strong))
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .text_color(gpui_color(color))
                 .child(
                     value.map_or_else(|| "—".to_string(), |value| format_money(currency, value)),
@@ -2288,7 +2288,7 @@ fn bracket_fields(state: &TradingOrderControlsState<'_>, view: &TicketView<'_>) 
 fn held_by(label: &'static str, selected: bool, enabled: bool, theme: &AerisTheme) -> Div {
     let colors = theme.colors;
     let (ring, dot) = match (enabled, selected) {
-        (true, true) => (colors.accent, Some(colors.accent)),
+        (true, true) => (colors.primary, Some(colors.primary)),
         (false, true) => (colors.border_secondary, Some(colors.text_tertiary)),
         (_, false) => (colors.border_primary, None),
     };
@@ -2376,7 +2376,7 @@ pub(super) fn format_money(currency: &str, value: aeris_trading::FixedPoint) -> 
 
 pub(super) const fn trade_variant(side: aeris_trading::OrderSide) -> ButtonVariant {
     match side {
-        aeris_trading::OrderSide::Buy => ButtonVariant::Accent,
+        aeris_trading::OrderSide::Buy => ButtonVariant::Primary,
         aeris_trading::OrderSide::Sell => ButtonVariant::Danger,
     }
 }
@@ -2433,7 +2433,7 @@ mod tests {
     fn market_buttons_use_the_dedicated_trade_variants() {
         // The variants' token ramps are covered in `native_ui::button`.
         use aeris_trading::OrderSide::{Buy, Sell};
-        assert_eq!(trade_variant(Buy), ButtonVariant::Accent);
+        assert_eq!(trade_variant(Buy), ButtonVariant::Primary);
         assert_eq!(trade_variant(Sell), ButtonVariant::Danger);
     }
 

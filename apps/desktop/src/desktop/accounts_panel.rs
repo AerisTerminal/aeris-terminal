@@ -255,8 +255,8 @@ fn panel_title_bar(app: &Entity<WorkspaceSurface>, theme: &AerisTheme) -> impl I
                 .child(
                     div()
                         .text_sm()
-                        .font_weight(platform_font_weight(TypographyRole::Strong))
-                        .text_color(gpui_color(colors.text_default))
+                        .font_weight(platform_font_weight(TypographyRole::Emphasis))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(tr!(trading::ACCOUNTS_AND_CONNECTIONS)),
                 ),
         )
@@ -342,7 +342,7 @@ fn panel_sidebar(
                         .text_sm()
                         .truncate()
                         .text_color(gpui_color(if active.is_some() {
-                            colors.text_default
+                            colors.text_primary
                         } else {
                             colors.text_tertiary
                         }))
@@ -414,7 +414,7 @@ fn public_feeds_group(providers: &[ProviderId], theme: &AerisTheme) -> Option<An
                 label,
                 theme.colors.surface_secondary,
                 theme.colors.text_secondary,
-                Some(theme.colors.border_divider),
+                Some(theme.colors.border_primary),
                 theme,
             )
         })
@@ -422,7 +422,7 @@ fn public_feeds_group(providers: &[ProviderId], theme: &AerisTheme) -> Option<An
             tr!(trading::NO_API_KEY_REQUIRED),
             theme.colors.surface_secondary,
             theme.colors.text_secondary,
-            Some(theme.colors.border_divider),
+            Some(theme.colors.border_primary),
             theme,
         )));
     Some(settings_group(
@@ -465,7 +465,7 @@ fn credential_feed_level_pill(
         label,
         theme.colors.surface_secondary,
         theme.colors.text_secondary,
-        Some(theme.colors.border_divider),
+        Some(theme.colors.border_primary),
         theme,
     ))
 }
@@ -485,7 +485,7 @@ fn connection_status(connected: bool, theme: &AerisTheme) -> AnyElement {
             tr!(trading::NOT_CONNECTED),
             colors.surface_secondary,
             colors.text_secondary,
-            Some(colors.border_divider),
+            Some(colors.border_primary),
             theme,
         )
     }
@@ -678,7 +678,7 @@ pub(super) fn environment_badge(
             tr!(trading::ENV_SIMULATED),
             colors.surface_secondary,
             colors.text_secondary,
-            Some(colors.border_divider),
+            Some(colors.border_primary),
             theme,
         ),
         aeris_trading::AccountEnvironment::Demo => pill(
@@ -839,7 +839,7 @@ fn broker_accounts(
                     tr!(trading::CONNECTING_STATUS),
                     theme.colors.surface_secondary,
                     theme.colors.text_secondary,
-                    Some(theme.colors.border_divider),
+                    Some(theme.colors.border_primary),
                     theme,
                 ),
                 theme,
@@ -1117,7 +1117,7 @@ fn practice_account_form(
             )
             .child(
                 Button::new("accounts_create_confirm", theme)
-                    .variant(ButtonVariant::Accent)
+                    .variant(ButtonVariant::Primary)
                     .label(tr!(trading::CREATE_ACCOUNT))
                     .on_click(move |_, _, cx| {
                         let name = name.read(cx).value().to_string();

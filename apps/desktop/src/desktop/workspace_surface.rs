@@ -147,7 +147,6 @@ pub(super) fn restored_chart_trading_visibility(
     ChartTradingVisibilitySettings::restored(
         restored.and_then(|state| state.show_order_management_lines),
         restored.and_then(|state| state.show_execution_marks),
-        restored.and_then(|state| state.extend_order_lines_left),
     )
 }
 
@@ -483,7 +482,6 @@ impl WorkspaceSurface {
         state.show_order_management_lines =
             Some(self.chart_trading_visibility.show_order_management_lines);
         state.show_execution_marks = Some(self.chart_trading_visibility.show_execution_marks);
-        state.extend_order_lines_left = Some(self.chart_trading_visibility.extends_left());
     }
 
     fn pane_presentation(&self, saved: Option<&WorkspaceChartState>) -> PanePresentation {
@@ -539,9 +537,6 @@ impl PanePresentation {
         chart.update(cx, |chart, chart_cx| {
             chart_cx.notify();
             let mut failed = chart.set_time_zone(&state.time_zone).is_err();
-            failed |= chart
-                .set_order_lines_extend_left(state.extend_order_lines_left.unwrap_or(false))
-                .is_err();
             if !self.has_saved_chart {
                 return failed;
             }
@@ -4899,37 +4894,15 @@ impl WorkspaceSurface {
         if self.chart_trading_visibility == visibility {
             return;
         }
-        let visibility_changed = self.chart_trading_visibility.show_order_management_lines
-            != visibility.show_order_management_lines
-            || self.chart_trading_visibility.show_execution_marks
-                != visibility.show_execution_marks;
-        let extension_changed =
-            self.chart_trading_visibility.order_line_span != visibility.order_line_span;
         self.chart_trading_visibility = visibility;
         if let Some(chart) = &self.chart {
-            if visibility_changed {
-                let current = chart.read(cx).trading_snapshot();
-                let filtered =
-                    workspace_layout::apply_chart_trading_visibility(current, visibility);
-                chart.update(cx, |chart, chart_cx| {
-                    if chart.set_trading_snapshot(filtered).is_ok() {
-                        chart_cx.notify();
-                    }
-                });
-            }
-            if extension_changed {
-                chart.update(cx, |chart, chart_cx| {
-                    match chart.set_order_lines_extend_left(visibility.extends_left()) {
-                        Ok(true) => chart_cx.notify(),
-                        Ok(false) => {}
-                        Err(error) => {
-                            diagnostic!(
-                                "Aeris chart order-line extension could not be applied: {error}"
-                            );
-                        }
-                    }
-                });
-            }
+            let current = chart.read(cx).trading_snapshot();
+            let filtered = workspace_layout::apply_chart_trading_visibility(current, visibility);
+            chart.update(cx, |chart, chart_cx| {
+                if chart.set_trading_snapshot(filtered).is_ok() {
+                    chart_cx.notify();
+                }
+            });
         }
         // The chart is rebuilt from the store's current view when visibility changes.
         self.persistence.mark_dirty();

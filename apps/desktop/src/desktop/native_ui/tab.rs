@@ -82,13 +82,23 @@ impl TabList {
                 .id(id)
                 .role(gpui::Role::TabList)
                 .aria_label(label)
+                .relative()
                 .flex()
                 .flex_none()
                 .items_end()
                 .h(TAB_LIST_HEIGHT)
                 .gap(TAB_GAP)
-                .border_b(platform_border_width(theme))
-                .border_color(gpui_color(theme.colors.border_primary)),
+                // Paint the baseline before tab children: GPUI draws a parent's own border
+                // on top of its children, which would cover the selected tab's `--primary` rule.
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(platform_border_width(theme))
+                        .bg(gpui_color(theme.colors.border_primary)),
+                ),
         }
     }
 
@@ -209,31 +219,7 @@ fn segmented_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColor
     if selected {
         SegmentedTabColors {
             fill: None,
-            border: Some(colors.accent),
-            text: colors.accent,
-            hover_text: colors.accent,
-            active_text: colors.accent,
-        }
-    } else {
-        SegmentedTabColors {
-            fill: None,
-            border: None,
-            text: colors.text_secondary,
-            hover_text: colors.text_default,
-            active_text: colors.text_default,
-        }
-    }
-}
-
-/// Track tab colors: a selected tab is the `secondary` button look (`surface-secondary` with
-/// its `border-secondary` edge and `text-primary`); the others rest transparent in `text-dim`
-/// and turn `text-primary` on hover and press.
-fn track_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColors {
-    let colors = theme.colors;
-    if selected {
-        SegmentedTabColors {
-            fill: Some(colors.surface_secondary),
-            border: Some(colors.border_secondary),
+            border: Some(colors.primary),
             text: colors.text_primary,
             hover_text: colors.text_primary,
             active_text: colors.text_primary,
@@ -242,7 +228,31 @@ fn track_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColors {
         SegmentedTabColors {
             fill: None,
             border: None,
-            text: colors.text_dim,
+            text: colors.text_secondary,
+            hover_text: colors.text_primary,
+            active_text: colors.text_primary,
+        }
+    }
+}
+
+/// Track tab colors (`CSS.md` Section 7): a selected tab matches the default button active state
+/// (`active-bg` fill, `border-primary-hover` border, `text-primary` text); inactive tabs sit
+/// transparent in `text-secondary` and turn `text-primary` with `hover-bg`/`active-bg` on hover/press.
+fn track_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColors {
+    let colors = theme.colors;
+    if selected {
+        SegmentedTabColors {
+            fill: Some(colors.active_bg),
+            border: Some(colors.border_primary_hover),
+            text: colors.text_primary,
+            hover_text: colors.text_primary,
+            active_text: colors.text_primary,
+        }
+    } else {
+        SegmentedTabColors {
+            fill: None,
+            border: None,
+            text: colors.text_secondary,
             hover_text: colors.text_primary,
             active_text: colors.text_primary,
         }
@@ -257,12 +267,12 @@ fn sidebar_tab_colors(theme: &AerisTheme, selected: bool) -> SegmentedTabColors 
         fill: selected.then_some(colors.active_bg),
         border: None,
         text: if selected {
-            colors.text_default
+            colors.text_primary
         } else {
             colors.text_secondary
         },
-        hover_text: colors.text_default,
-        active_text: colors.text_default,
+        hover_text: colors.text_primary,
+        active_text: colors.text_primary,
     }
 }
 
@@ -362,12 +372,12 @@ impl RenderOnce for Tab {
             .role(gpui::Role::Tab)
             .aria_selected(selected)
             .font_family(platform_font_family())
-            .font_weight(platform_font_weight(TypographyRole::Normal))
+            .font_weight(platform_font_weight(TypographyRole::Emphasis))
             .cursor_pointer();
         let border_width = platform_border_width(&self.theme);
         let mut tab = match self.surface {
             TabSurface::Segmented => {
-                render_underlined_tab(tab, &self.theme, selected, self.compact, border_width)
+                render_underlined_tab(tab, &self.theme, selected, self.compact)
             }
             TabSurface::Track => render_track_tab(tab, &self.theme, selected, border_width),
             TabSurface::Segment => render_segment_tab(tab, &self.theme, selected),
@@ -430,7 +440,6 @@ fn render_underlined_tab(
     theme: &AerisTheme,
     selected: bool,
     compact: bool,
-    border_width: Pixels,
 ) -> BaseButton {
     let colors = theme.colors;
     let state = segmented_tab_colors(theme, selected);
@@ -439,14 +448,12 @@ fn render_underlined_tab(
     } else {
         TAB_LIST_HEIGHT
     };
-    // The underline covers the list's baseline, as the Theme System's inset
-    // baseline shadow sits under the tab's own bottom border.
+    // The underline paints on top of the list's baseline child, covering it directly.
     tab.flex()
         .flex_none()
         .items_center()
         .justify_center()
         .h(height)
-        .mb(-border_width)
         .border_b(TAB_UNDERLINE_WIDTH)
         .text_xs()
         .whitespace_nowrap()
@@ -502,7 +509,7 @@ fn render_chrome_tab(
         .bg(gpui::transparent_black())
         .focus_visible(move |tab| tab.border_color(gpui_color(colors.ring_primary)));
     if selected {
-        tab.text_color(gpui_color(colors.text_default))
+        tab.text_color(gpui_color(colors.text_primary))
             .child(attached_chrome_tab_backdrop(
                 resting,
                 selected_fill,
@@ -517,7 +524,7 @@ fn render_chrome_tab(
         };
         tab.group(CHROME_TAB_GROUP)
             .text_color(gpui_color(colors.text_secondary))
-            .hover(move |tab| tab.text_color(gpui_color(colors.text_default)))
+            .hover(move |tab| tab.text_color(gpui_color(colors.text_primary)))
             .child(inactive_chrome_tab_hover_backdrop(hover_fill, border_width))
     }
 }
@@ -719,8 +726,14 @@ fn render_track_tab(
         .whitespace_nowrap()
         .text_color(gpui_color(state.text))
         .when(!selected, |tab| {
-            tab.hover(move |tab| tab.text_color(gpui_color(state.hover_text)))
-                .active(move |tab| tab.text_color(gpui_color(state.active_text)))
+            tab.hover(move |tab| {
+                tab.bg(gpui_color(colors.hover_bg))
+                    .text_color(gpui_color(state.hover_text))
+            })
+            .active(move |tab| {
+                tab.bg(gpui_color(colors.active_bg))
+                    .text_color(gpui_color(state.active_text))
+            })
         })
         .focus_visible(move |tab| tab.border_color(gpui_color(colors.ring_primary)))
 }
@@ -728,7 +741,7 @@ fn render_track_tab(
 #[cfg(test)]
 mod tests {
     use aeris_design_system::AerisTheme;
-    use gpui::px;
+    use gpui::{Styled, px};
 
     use super::{
         Tab, TabSurface, segmented_tab_colors, sidebar_tab_colors, sidebar_tab_radius, tab_radius,
@@ -736,19 +749,19 @@ mod tests {
     };
 
     #[test]
-    fn track_tabs_pair_the_secondary_surface_with_its_border() {
+    fn track_tabs_match_default_button_active_state() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             let colors = theme.colors;
             let resting = track_tab_colors(&theme, false);
             assert_eq!(resting.fill, None);
             assert_eq!(resting.border, None);
-            assert_eq!(resting.text, colors.text_dim);
+            assert_eq!(resting.text, colors.text_secondary);
             assert_eq!(resting.hover_text, colors.text_primary);
             assert_eq!(resting.active_text, colors.text_primary);
 
             let selected = track_tab_colors(&theme, true);
-            assert_eq!(selected.fill, Some(colors.surface_secondary));
-            assert_eq!(selected.border, Some(colors.border_secondary));
+            assert_eq!(selected.fill, Some(colors.active_bg));
+            assert_eq!(selected.border, Some(colors.border_primary_hover));
             assert_eq!(selected.text, colors.text_primary);
         }
     }
@@ -767,14 +780,21 @@ mod tests {
             assert_eq!(resting.fill, None);
             assert_eq!(resting.border, None);
             assert_eq!(resting.text, colors.text_secondary);
-            assert_eq!(resting.hover_text, colors.text_default);
-            assert_eq!(resting.active_text, colors.text_default);
+            assert_eq!(resting.hover_text, colors.text_primary);
+            assert_eq!(resting.active_text, colors.text_primary);
 
             let selected = segmented_tab_colors(&theme, true);
             assert_eq!(selected.fill, None);
-            assert_eq!(selected.border, Some(colors.accent));
-            assert_eq!(selected.text, colors.accent);
+            assert_eq!(selected.border, Some(colors.primary));
+            assert_eq!(selected.text, colors.text_primary);
         }
+        assert_eq!(super::TAB_UNDERLINE_WIDTH, px(2.0));
+        let mut list = super::TabList::new("underline_tabs", "tabs", &AerisTheme::dark());
+        assert_eq!(
+            list.base.style().border_widths.bottom,
+            None,
+            "TabList baseline must paint behind tab children, not as an overpainting parent border"
+        );
     }
 
     #[test]
@@ -786,7 +806,7 @@ mod tests {
             assert_eq!(resting.text, colors.text_secondary);
             let selected = sidebar_tab_colors(&theme, true);
             assert_eq!(selected.fill, Some(colors.active_bg));
-            assert_eq!(selected.text, colors.text_default);
+            assert_eq!(selected.text, colors.text_primary);
         }
     }
 

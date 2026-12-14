@@ -143,9 +143,8 @@ fn chart_trading_visibility_shows_only_order_lines_by_default_and_explicit_choic
         ChartTradingVisibilitySettings {
             show_order_management_lines: true,
             show_execution_marks: false,
-            order_line_span: chart_ui_types::OrderLineSpan::FromLabel,
         },
-        "execution marks and extended order lines start off"
+        "execution marks start off"
     );
     assert_eq!(
         restored_chart_trading_visibility(None),
@@ -159,7 +158,6 @@ fn chart_trading_visibility_shows_only_order_lines_by_default_and_explicit_choic
     let explicit = WorkspaceChartState {
         show_order_management_lines: Some(false),
         show_execution_marks: Some(true),
-        extend_order_lines_left: Some(true),
         ..WorkspaceChartState::default()
     };
     assert_eq!(
@@ -167,7 +165,6 @@ fn chart_trading_visibility_shows_only_order_lines_by_default_and_explicit_choic
         ChartTradingVisibilitySettings {
             show_order_management_lines: false,
             show_execution_marks: true,
-            order_line_span: chart_ui_types::OrderLineSpan::FullWidth,
         }
     );
 }
@@ -1593,36 +1590,18 @@ mod instrument_drawings {
         original.time_zone = "America/New_York".into();
         original.show_order_management_lines = Some(false);
         original.show_execution_marks = Some(false);
-        original.extend_order_lines_left = Some(false);
     }
 
     #[gpui::test]
-    fn a_fresh_pane_starts_without_execution_marks_or_extended_order_lines(
-        cx: &mut TestAppContext,
-    ) {
+    fn a_fresh_pane_starts_without_execution_marks(cx: &mut TestAppContext) {
         let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), None);
         show(&surface, "A", cx);
-        let (visibility, extends_left) = cx.read(|cx| {
-            let surface = surface.read(cx);
-            (
-                surface.chart_trading_visibility,
-                surface
-                    .chart
-                    .as_ref()
-                    .map(|chart| chart.read(cx).order_lines_extend_left()),
-            )
-        });
+        let visibility = cx.read(|cx| surface.read(cx).chart_trading_visibility);
         assert_eq!(visibility, ChartTradingVisibilitySettings::default());
-        assert_eq!(
-            extends_left,
-            Some(false),
-            "the chart draws order lines from their price label, not the pane's left edge"
-        );
         let state = saved(&surface, cx);
         assert_eq!(state.show_order_management_lines, Some(true));
         assert_eq!(state.show_execution_marks, Some(false));
-        assert_eq!(state.extend_order_lines_left, Some(false));
     }
 
     #[gpui::test]
@@ -1634,7 +1613,6 @@ mod instrument_drawings {
             time_zone: "Etc/UTC".into(),
             show_order_management_lines: Some(true),
             show_execution_marks: Some(true),
-            extend_order_lines_left: Some(true),
             ..WorkspaceChartState::default()
         };
         let (surface, _requests, cx) = open_surface(cx, instrument("A"), Some(original));
@@ -1643,7 +1621,6 @@ mod instrument_drawings {
             surface.chart_trading_visibility = ChartTradingVisibilitySettings {
                 show_order_management_lines: false,
                 show_execution_marks: false,
-                order_line_span: chart_ui_types::OrderLineSpan::FromLabel,
             };
         });
         let pending = cx
@@ -1653,7 +1630,6 @@ mod instrument_drawings {
         assert_eq!(pending.time_zone, "America/New_York");
         assert_eq!(pending.show_order_management_lines, Some(false));
         assert_eq!(pending.show_execution_marks, Some(false));
-        assert_eq!(pending.extend_order_lines_left, Some(false));
 
         let decoded = WorkspaceChartState::decode(pending.encode_to_vec().as_slice())
             .expect("pending presentation survives protobuf");
@@ -1669,10 +1645,6 @@ mod instrument_drawings {
             reopened_state.show_execution_marks,
             pending.show_execution_marks
         );
-        assert_eq!(
-            reopened_state.extend_order_lines_left,
-            pending.extend_order_lines_left
-        );
 
         show(&surface, "A", cx);
         let loaded = saved(&surface, cx);
@@ -1682,10 +1654,6 @@ mod instrument_drawings {
             pending.show_order_management_lines
         );
         assert_eq!(loaded.show_execution_marks, pending.show_execution_marks);
-        assert_eq!(
-            loaded.extend_order_lines_left,
-            pending.extend_order_lines_left
-        );
     }
 
     #[gpui::test]
@@ -1727,7 +1695,6 @@ mod instrument_drawings {
         assert_eq!(loaded.time_zone, original.time_zone);
         assert_eq!(loaded.show_order_management_lines, Some(false));
         assert_eq!(loaded.show_execution_marks, Some(false));
-        assert_eq!(loaded.extend_order_lines_left, Some(false));
     }
 
     #[gpui::test]

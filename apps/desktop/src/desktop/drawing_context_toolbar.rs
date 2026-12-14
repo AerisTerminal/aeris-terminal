@@ -974,7 +974,7 @@ fn template_save_controls(ui: ToolbarUi<'_>) -> MenuPanel {
                 )
                 .child(
                     Button::new("drawing_context_template_save", theme)
-                        .variant(ButtonVariant::Accent)
+                        .variant(ButtonVariant::Primary)
                         .label(tr!(panels::CONTEXT_SAVE))
                         .on_press(move |_, _, cx| {
                             save.update(cx, TerminalApp::save_drawing_template);

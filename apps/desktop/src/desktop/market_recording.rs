@@ -565,7 +565,7 @@ fn current_instrument_row(
             .child(
                 div()
                     .text_sm()
-                    .text_color(gpui_color(colors.text_default))
+                    .text_color(gpui_color(colors.text_primary))
                     .child(tr!(shell::MARKET_RECORDING_NO_CHART)),
             )
             .child(
@@ -635,7 +635,7 @@ fn recording_messages(view: &MarketRecordingView<'_>, theme: &AerisTheme) -> Vec
 fn section_heading(label: &'static str, theme: &AerisTheme) -> Div {
     div()
         .text_xs()
-        .font_weight(platform_font_weight(TypographyRole::Strong))
+        .font_weight(platform_font_weight(TypographyRole::Emphasis))
         .text_color(gpui_color(theme.colors.text_tertiary))
         .child(label)
 }

@@ -22,10 +22,10 @@ pub struct PlatformFontFace {
 }
 
 /// The bundled Inter faces referenced by `platform.css` (`--font-sans`), one static file
-/// per platform weight. Static faces are bundled instead of Inter's variable font because
-/// DirectWrite selects a variable font's named instance by weight and renders the platform
-/// weights too light.
-pub static PLATFORM_FONT_FACES: [PlatformFontFace; 4] = [
+/// per platform weight (Regular 400 and Medium 500 per `CSS.md`). Static faces are bundled
+/// instead of Inter's variable font because DirectWrite selects a variable font's named instance
+/// by weight and renders the platform weights too light.
+pub static PLATFORM_FONT_FACES: [PlatformFontFace; 2] = [
     PlatformFontFace {
         weight: 400,
         bytes: include_bytes!("../assets/fonts/inter_regular.ttf"),
@@ -33,14 +33,6 @@ pub static PLATFORM_FONT_FACES: [PlatformFontFace; 4] = [
     PlatformFontFace {
         weight: 500,
         bytes: include_bytes!("../assets/fonts/inter_medium.ttf"),
-    },
-    PlatformFontFace {
-        weight: 700,
-        bytes: include_bytes!("../assets/fonts/inter_bold.ttf"),
-    },
-    PlatformFontFace {
-        weight: 800,
-        bytes: include_bytes!("../assets/fonts/inter_extrabold.ttf"),
     },
 ];
 
@@ -56,12 +48,13 @@ pub static BRAND_FONT_BYTES: &[u8] =
 /// The display face used for the Aeris wordmark in native chrome.
 pub const BRAND_FONT_FAMILY: &str = "Faculty Glyphic";
 
-/// Semantic roles in the canonical platform typography hierarchy.
+/// Semantic roles in the canonical platform typography hierarchy (strictly 2 weights: 400 and 500).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TypographyRole {
+    /// Regular (400): body text, descriptions, table cells, inputs, numeric values, menu labels.
     Normal,
+    /// Medium (500): headings, titles, form labels, buttons, tabs, badges, emphasis.
     Emphasis,
-    Strong,
 }
 
 /// Typed native projection of the typography values owned by `platform.css`.
@@ -77,7 +70,6 @@ pub struct PlatformTypography {
     numeric_family: &'static str,
     normal_weight: u16,
     emphasis_weight: u16,
-    strong_weight: u16,
     tabular_numerals_feature: &'static str,
 }
 
@@ -107,7 +99,6 @@ impl PlatformTypography {
         match role {
             TypographyRole::Normal => self.normal_weight,
             TypographyRole::Emphasis => self.emphasis_weight,
-            TypographyRole::Strong => self.strong_weight,
         }
     }
 
@@ -127,7 +118,6 @@ pub fn platform_typography() -> PlatformTypography {
         numeric_family: NUMERIC_FONT_FAMILY,
         normal_weight: FONT_WEIGHT_NORMAL,
         emphasis_weight: FONT_WEIGHT_EMPHASIS,
-        strong_weight: FONT_WEIGHT_STRONG,
         tabular_numerals_feature: TABULAR_FEATURE,
     }
 }
@@ -508,22 +498,6 @@ impl AerisTheme {
         Self::for_mode(ThemeMode::Light)
     }
 
-    /// The bid and buy bar color: `--positive` in both modes.
-    #[must_use]
-    pub const fn book_bid(self) -> ThemeColor {
-        self.colors.positive
-    }
-
-    /// The ask and sell bar color: the one `#ffacbf` literal of the platform stylesheet in light
-    /// mode, `--negative` in dark mode.
-    #[must_use]
-    pub const fn book_ask(self) -> ThemeColor {
-        match self.mode {
-            ThemeMode::Light => ThemeColor::from_rgb8(0xff, 0xac, 0xbf),
-            ThemeMode::Dark => self.colors.negative,
-        }
-    }
-
     /// Resolves the opposite mode as one complete theme value.
     #[must_use]
     pub fn toggled(self) -> Self {
@@ -550,23 +524,20 @@ impl Default for AerisTheme {
     }
 }
 
-/// The complete set of concrete radius tokens. No additional radius is valid;
-/// `--radius-circle` (`50%`) is drawn by sizing, not by a pixel token.
+/// The complete set of concrete radius tokens (`CSS.md` Section 11: 6 tokens only).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RadiusToken {
     /// `--radius-xs`: 1px.
     Xs,
     /// `--radius-sm`: 2px.
     Sm,
-    /// `--radius-df`: 3px, the button and field radius.
+    /// `--radius-df`: 3px, the default button, input, tooltip and menu-row radius.
     Df,
     /// `--radius-lg`: 4px.
     Lg,
     /// `--radius-xl`: 6px.
     Xl,
-    /// `--radius-2xl`: 10px.
-    Xxl,
-    /// `--radius-full`: a pill.
+    /// `--radius-full`: 9999px pill.
     Full,
 }
 
@@ -580,7 +551,6 @@ impl RadiusToken {
             Self::Df => "radius-df",
             Self::Lg => "radius-lg",
             Self::Xl => "radius-xl",
-            Self::Xxl => "radius-2xl",
             Self::Full => "radius-full",
         }
     }
@@ -600,7 +570,6 @@ impl RadiusToken {
             Self::Df => RADIUS_DF,
             Self::Lg => RADIUS_LG,
             Self::Xl => RADIUS_XL,
-            Self::Xxl => RADIUS_2XL,
             Self::Full => RADIUS_FULL,
         }
     }
@@ -648,30 +617,37 @@ mod tests {
             (light.border_primary_hover, [0x9b, 0x9b, 0x9b]),
             (light.border_secondary, [0xc3, 0xc3, 0xc3]),
             (light.border_secondary_hover, [0x8a, 0x8a, 0x8a]),
-            (light.border_divider, [0xdd, 0xdd, 0xdd]),
-            (light.border_divider_hover, [0xb8, 0xb8, 0xb8]),
-            (light.border_divider_strong, [0xc3, 0xc3, 0xc3]),
-            (light.text_primary, [0x26, 0x25, 0x21]),
+            (light.text_primary, [0x22, 0x22, 0x22]),
+            (light.text_secondary, [0x64, 0x64, 0x65]),
+            (light.text_tertiary, [0xb8, 0xb8, 0xb8]),
+            (light.text_dim, [0x80, 0x80, 0x80]),
             (light.text_inverse, [255, 255, 255]),
-            (light.accent, [0, 0x66, 0xff]),
+            (light.primary, [0x25, 0x63, 0xeb]),
             (light.danger, [0xf7, 0x52, 0x5f]),
-            (light.positive, [0x55, 0xb8, 0x91]),
-            (light.negative, [0xb9, 0x5d, 0x6f]),
-            (light.text_positive, [0x1f, 0x8a, 0x5e]),
-            (light.text_negative, [0xf2, 0x36, 0x45]),
+            (light.positive, [0x08, 0x99, 0x81]),
+            (light.negative, [0xf7, 0x52, 0x5f]),
+            (light.text_positive, [0x08, 0x99, 0x81]),
+            (light.text_negative, [0xf7, 0x52, 0x5f]),
+            (light.text_danger, [0xf7, 0x52, 0x5f]),
         ]);
     }
 
     fn assert_dark_palette(dark: &super::ThemeColors) {
         assert_rgb8_entries(&[
             (dark.surface_primary, [0, 0, 0]),
-            (dark.surface_secondary, [12, 12, 12]),
+            (dark.surface_secondary, [0x1c, 0x1c, 0x1c]),
             (dark.surface_control, [0x19, 0x19, 0x17]),
             (dark.border_primary, [0x33, 0x33, 0x33]),
+            (dark.border_primary_hover, [0x44, 0x44, 0x44]),
             (dark.border_secondary, [0x55, 0x55, 0x55]),
+            (dark.border_secondary_hover, [0x88, 0x88, 0x88]),
             (dark.text_primary, [0xee, 0xee, 0xee]),
-            (dark.text_default, [0xc1, 0xc1, 0xc1]),
-            (dark.text_positive, [0x3c, 0xc9, 0x81]),
+            (dark.text_secondary, [0xb5, 0xb5, 0xb5]),
+            (dark.text_tertiary, [0x5c, 0x5c, 0x5c]),
+            (dark.text_dim, [0x8c, 0x8c, 0x8c]),
+            (dark.text_positive, [0x08, 0x99, 0x81]),
+            (dark.text_negative, [0xf7, 0x52, 0x5f]),
+            (dark.text_danger, [0xf7, 0x52, 0x5f]),
         ]);
     }
 
@@ -682,24 +658,14 @@ mod tests {
         assert_light_palette(&light);
         assert_dark_palette(&dark);
 
-        // The accent, danger, positive and negative fills are one value in both modes.
-        assert_eq!(dark.accent, light.accent);
+        // The primary, danger, positive and negative fills are one value in both modes.
+        assert_eq!(dark.primary, light.primary);
         assert_eq!(dark.danger, light.danger);
         assert_eq!(dark.positive, light.positive);
         assert_eq!(dark.negative, light.negative);
+        assert_eq!(dark.text_positive, light.text_positive);
         assert_eq!(dark.text_negative, light.text_negative);
-    }
-
-    #[test]
-    fn the_crosshair_has_its_own_token_matching_aeris_charts() {
-        assert_eq!(
-            AerisTheme::light().colors.crosshair,
-            ThemeColor::from_rgb8(0xa8, 0xa8, 0xa8)
-        );
-        assert_eq!(
-            AerisTheme::dark().colors.crosshair,
-            ThemeColor::from_rgb8(0x49, 0x49, 0x49)
-        );
+        assert_eq!(dark.text_danger, light.text_danger);
     }
 
     #[test]
@@ -715,6 +681,8 @@ mod tests {
             (light.active_bg_secondary, [0xd0, 0xd0, 0xd0]),
             (dark.hover_bg_secondary, [0x26, 0x26, 0x26]),
             (dark.active_bg_secondary, [0x30, 0x30, 0x30]),
+            (light.disabled_bg, [0xf0, 0xf0, 0xf0]),
+            (dark.disabled_bg, [0x1e, 0x1e, 0x1e]),
         ]);
         // The pressed fill reads a step stronger than hover in both modes.
         assert!(light.active_bg.red() < light.hover_bg.red());
@@ -728,21 +696,6 @@ mod tests {
             let (_, saturation, _, _) = color.hsla_components();
             assert!(saturation.abs() < f32::EPSILON);
         }
-        // The subtle hover is the hover fill halfway to its surface.
-        let tokens = AerisTheme::light().color_tokens();
-        assert_eq!(
-            token_source(&tokens, "hover-bg-subtle"),
-            "color-mix(in srgb, var(--hover-bg) 50%, var(--surface-primary))"
-        );
-        assert_eq!(
-            token_source(&tokens, "hover-bg-secondary-subtle"),
-            "color-mix(in srgb, var(--hover-bg-secondary) 50%, var(--surface-secondary))"
-        );
-        assert!(light.hover_bg_subtle.red() > light.hover_bg.red());
-        assert!(light.hover_bg_secondary_subtle.red() > light.hover_bg_secondary.red());
-        assert!(light.hover_bg_secondary_subtle.red() < light.surface_secondary.red());
-        assert!(dark.hover_bg_secondary_subtle.red() < dark.hover_bg_secondary.red());
-        assert!(dark.hover_bg_secondary_subtle.red() > dark.surface_secondary.red());
     }
 
     /// The inverse of `hsla_components`, the conversion GPUI applies when it paints a fill.
@@ -810,27 +763,22 @@ mod tests {
         let light = AerisTheme::light().colors;
         let dark = AerisTheme::dark().colors;
 
-        assert_eq!(light.button_fill, ThemeColor::from_rgb8(0x16, 0x16, 0x16));
-        assert_eq!(dark.button_fill, ThemeColor::from_rgb8(0xd6, 0xd6, 0xd6));
-        assert_eq!(
-            dark.button_fill_foreground,
-            ThemeColor::from_rgb8(0x28, 0x28, 0x28)
-        );
         assert_eq!(
             light.button_inverse_bg,
             ThemeColor::from_rgb8(0x0b, 0x11, 0x0d)
         );
         assert_eq!(dark.button_inverse_bg, ThemeColor::from_rgb8(255, 255, 255));
         assert_eq!(dark.button_inverse_text, ThemeColor::from_rgb8(0, 0, 0));
-        assert_eq!(light.accent_active, ThemeColor::from_rgb8(0, 0x50, 0xb2));
-        assert_eq!(light.danger_hover, ThemeColor::from_rgb8(0xe5, 0x40, 0x4d));
-        assert_eq!(dark.danger_hover, ThemeColor::from_rgb8(0xf9, 0x6a, 0x75));
+        assert_eq!(light.primary_active, ThemeColor::from_rgb8(0, 0x50, 0xb2));
+        // `--danger-hover`: 90% danger + 10% black in light, 85% danger + 15% white in dark.
+        assert_eq!(light.danger_hover, ThemeColor::from_rgb8(0xde, 0x4a, 0x56));
+        assert_eq!(dark.danger_hover, ThemeColor::from_rgb8(0xf8, 0x6c, 0x77));
 
-        // Accent buttons draw translucent hover; the stored value keeps its alpha.
-        let hover = light.accent_hover;
+        // Primary buttons draw translucent hover; the stored value keeps its alpha.
+        let hover = light.primary_hover;
         assert!((hover.alpha() - 0.8).abs() < 0.01);
-        assert_eq!(light.ring_primary, light.accent);
-        assert_eq!(dark.ring_primary, dark.accent);
+        assert_eq!(light.ring_primary, light.primary);
+        assert_eq!(dark.ring_primary, dark.primary);
     }
 
     #[test]
@@ -847,11 +795,10 @@ mod tests {
             colors.swatch_sky,
         ]
         .map(ThemeColor::css_hex);
-        // Released versions stored these exact values in user documents.
         assert_eq!(
             swatches,
             [
-                "#6B7280", "#335CFF", "#FF7A45", "#FB3748", "#18B66A", "#F5A623", "#7C4DFF",
+                "#6B7280", "#335CFF", "#FF7A45", "#F7525F", "#089981", "#F5A623", "#7C4DFF",
                 "#45B8F2",
             ]
         );
@@ -885,17 +832,40 @@ mod tests {
         );
     }
 
-    /// `--ring-primary` is the only focus style; retired focus and trade tokens must not return.
+    /// Retired legacy tokens must not return.
     #[test]
     fn retired_tokens_are_gone() {
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             for retired in [
                 "ring",
-                "primary",
                 "primary-ring",
+                "accent",
+                "accent-hover",
+                "accent-active",
+                "accent-disabled",
+                "accent-disabled-foreground",
+                "accent-subtle",
                 "surface",
+                "surface-backdrop",
                 "border",
+                "border-divider",
+                "border-divider-hover",
+                "border-divider-strong",
+                "text-default",
                 "text-muted",
+                "hover-bg-subtle",
+                "hover-bg-secondary-subtle",
+                "button-fill",
+                "button-fill-hover",
+                "button-fill-active",
+                "button-fill-foreground",
+                "button-fill-subtle",
+                "text-plan-free",
+                "text-plan-plus",
+                "text-plan-pro",
+                "text-plan-ultra",
+                "text-plan-price-free",
+                "crosshair",
                 "buy",
                 "sell",
                 "buy-ring",
@@ -922,27 +892,39 @@ mod tests {
         let dark = AerisTheme::dark().colors;
         assert_eq!(
             light.positive_subtle,
-            ThemeColor::from_rgb8(0xe5, 0xf8, 0xef)
+            ThemeColor::from_rgb8(0xe1, 0xf3, 0xf0)
         );
         assert_eq!(
             dark.positive_subtle,
-            ThemeColor::from_rgb8(0x14, 0x2a, 0x21)
+            ThemeColor::from_rgb8(0x02, 0x1f, 0x1a)
         );
         assert_eq!(
             light.negative_subtle,
-            ThemeColor::from_rgb8(0xf6, 0xe3, 0xe7)
+            ThemeColor::from_rgb8(0xfe, 0xea, 0xec)
         );
         assert_eq!(
             dark.negative_subtle,
-            ThemeColor::from_rgb8(0x2e, 0x17, 0x1c)
+            ThemeColor::from_rgb8(0x31, 0x10, 0x13)
         );
 
         let light_tokens = AerisTheme::light().color_tokens();
         let dark_tokens = AerisTheme::dark().color_tokens();
-        assert_eq!(token_source(&light_tokens, "text-positive"), "#1f8a5e");
-        assert_eq!(token_source(&dark_tokens, "text-positive"), "#3cc981");
-        assert_eq!(token_source(&dark_tokens, "positive-subtle"), "#142a21");
-        assert_eq!(token_source(&light_tokens, "negative-subtle"), "#f6e3e7");
+        assert_eq!(
+            token_source(&light_tokens, "text-positive"),
+            "var(--positive)"
+        );
+        assert_eq!(
+            token_source(&dark_tokens, "text-positive"),
+            "var(--positive)"
+        );
+        assert_eq!(
+            token_source(&dark_tokens, "positive-subtle"),
+            "color-mix(in srgb, var(--positive) 20%, var(--surface-primary))"
+        );
+        assert_eq!(
+            token_source(&light_tokens, "negative-subtle"),
+            "color-mix(in srgb, var(--negative) 12%, var(--surface-primary))"
+        );
     }
 
     #[test]
@@ -953,14 +935,12 @@ mod tests {
             (RadiusToken::Df, 3, "--radius-df"),
             (RadiusToken::Lg, 4, "--radius-lg"),
             (RadiusToken::Xl, 6, "--radius-xl"),
-            (RadiusToken::Xxl, 10, "--radius-2xl"),
             (RadiusToken::Full, 9999, "--radius-full"),
         ];
         for (token, pixels, property) in scale {
             assert_eq!(token.logical_pixels(), pixels);
             assert_eq!(token.css_custom_property(), property);
         }
-        assert!(include_str!("../platform.css").contains("--radius-circle: 50%;"));
     }
 
     #[test]
@@ -1022,8 +1002,6 @@ mod tests {
         assert_eq!(
             bundled_fonts,
             [
-                "inter_bold.ttf",
-                "inter_extrabold.ttf",
                 "inter_medium.ttf",
                 "inter_regular.ttf",
                 "manrope_variable.ttf"
@@ -1057,9 +1035,17 @@ mod tests {
         // The retired palette names and theme presets must not return.
         for retired in [
             "--surface:",
+            "--surface-backdrop:",
             "--border:",
+            "--border-divider",
+            "--text-default:",
             "--text-muted:",
-            "--primary:",
+            "--accent",
+            "--hover-bg-subtle",
+            "--hover-bg-secondary-subtle",
+            "--button-fill",
+            "--text-plan-",
+            "--crosshair:",
             "--buy",
             "--sell",
             "--book-",
@@ -1068,6 +1054,8 @@ mod tests {
             "--radius-small",
             "--radius-default",
             "--radius-large",
+            "--radius-2xl",
+            "--radius-circle",
             "data-theme",
         ] {
             assert!(!css.contains(retired), "retired token `{retired}` returned");
@@ -1080,20 +1068,21 @@ mod tests {
         for required in [
             "--font-sans: \"Inter\", sans-serif;",
             "--font-numeric: \"Manrope\", sans-serif;",
-            "--font-weight-normal: 500;",
-            "--font-weight-emphasis: 700;",
-            "--font-weight-strong: 800;",
+            "--font-weight-normal: 400;",
+            "--font-weight-emphasis: 500;",
             "--font-feature-tabular-numerals: \"tnum\";",
             "outline: var(--border-width) solid var(--ring-primary);",
             "@media (prefers-reduced-motion: reduce)",
             ".button-default",
             ".button-secondary",
             ".button-inverse",
-            ".button-accent",
+            ".button-primary",
+            ".button-primary-hollow",
             ".button-danger",
             ".button-ghost",
-            "[data-book-side=\"ask\"] .book-bar { border-color: #ffacbf; }",
-            ".dark :is(.order-book, .footprint) [data-book-side=\"ask\"] .book-bar",
+            ":is(.order-book, .footprint) .book-bar { position: absolute; opacity: 0.6; }",
+            ":is(.order-book, .footprint) [data-book-side=\"bid\"] .book-bar { background: var(--positive); }",
+            ":is(.order-book, .footprint) [data-book-side=\"ask\"] .book-bar { background: var(--negative); }",
         ] {
             assert!(css.contains(required), "CSS is missing `{required}`");
         }
@@ -1103,9 +1092,8 @@ mod tests {
         assert_eq!(platform_numeric_font_stack(), "\"Manrope\", sans-serif");
 
         let typography = platform_typography();
-        assert_eq!(typography.weight(TypographyRole::Normal), 500);
-        assert_eq!(typography.weight(TypographyRole::Emphasis), 700);
-        assert_eq!(typography.weight(TypographyRole::Strong), 800);
+        assert_eq!(typography.weight(TypographyRole::Normal), 400);
+        assert_eq!(typography.weight(TypographyRole::Emphasis), 500);
         assert_eq!(typography.tabular_numerals_feature(), "tnum");
     }
 
@@ -1113,11 +1101,7 @@ mod tests {
     fn every_platform_weight_has_a_bundled_static_face() {
         let css = include_str!("../platform.css");
         let typography = platform_typography();
-        for role in [
-            TypographyRole::Normal,
-            TypographyRole::Emphasis,
-            TypographyRole::Strong,
-        ] {
+        for role in [TypographyRole::Normal, TypographyRole::Emphasis] {
             let weight = typography.weight(role);
             assert!(
                 PLATFORM_FONT_FACES.iter().any(|face| face.weight == weight),

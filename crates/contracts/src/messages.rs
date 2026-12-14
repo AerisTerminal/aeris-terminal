@@ -500,9 +500,8 @@ pub struct WorkspaceChartSettingsTemplateState {
     /// Whether host-projected execution/fill markers are visible. Absent means hidden.
     #[prost(bool, optional, tag = "7")]
     pub show_execution_marks: Option<bool>,
-    /// Whether order and position lines extend to the pane's left edge. Absent means disabled.
-    #[prost(bool, optional, tag = "8")]
-    pub extend_order_lines_left: Option<bool>,
+    // Tag 8 held the retired extend_order_lines_left toggle; documents that still carry it
+    // ignore it on read and never reuse the tag.
     /// Which parts of the chart legend show. Absent in legacy templates means all shown.
     #[prost(message, optional, tag = "9")]
     pub legend: Option<WorkspaceChartLegendState>,
@@ -632,9 +631,8 @@ pub struct WorkspaceChartState {
     /// Host-only execution/fill marker presentation. Absent means hidden.
     #[prost(bool, optional, tag = "18")]
     pub show_execution_marks: Option<bool>,
-    /// Chart order and position line extension. Absent means disabled.
-    #[prost(bool, optional, tag = "19")]
-    pub extend_order_lines_left: Option<bool>,
+    // Tag 19 held the retired extend_order_lines_left toggle; documents that still carry it
+    // ignore it on read and never reuse the tag.
     /// Which parts of the chart legend show. Absent in legacy workspaces means all shown.
     #[prost(message, optional, tag = "20")]
     pub legend: Option<WorkspaceChartLegendState>,

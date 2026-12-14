@@ -986,7 +986,7 @@ fn trade_history_header(
             div()
                 .px_1()
                 .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .child(tr!(trading::PORTFOLIO_TITLE)),
         )
         .child(div().flex_1())
@@ -1063,7 +1063,7 @@ fn account_summary_stats(summary: &AccountSummary, theme: &AerisTheme) -> [Div; 
         stat(
             tr!(trading::BALANCE),
             div()
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .child(trade_history_money_text(summary.balance, &summary.currency)),
         ),
         stat(
@@ -1859,7 +1859,7 @@ fn table_header_frame(theme: &AerisTheme) -> Div {
     table_frame(TABLE_HEADER_HEIGHT)
         .bg(gpui_color(colors.surface_secondary))
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border_secondary))
+        .border_color(gpui_color(colors.border_primary))
         .text_color(gpui_color(colors.text_secondary))
 }
 
@@ -1867,8 +1867,8 @@ fn table_row_frame(theme: &AerisTheme) -> Div {
     let colors = theme.colors;
     table_frame(TABLE_ROW_HEIGHT)
         .border_b(px(theme.dimensions.border_width))
-        .border_color(gpui_color(colors.border_divider))
-        .text_color(gpui_color(colors.text_default))
+        .border_color(gpui_color(colors.border_primary))
+        .text_color(gpui_color(colors.text_primary))
         .hover(move |row| row.bg(gpui_color(colors.hover_bg.over(colors.surface_primary))))
 }
 
@@ -1895,7 +1895,7 @@ fn table_cell(width: f32, theme: &AerisTheme) -> Div {
         .overflow_hidden()
         .px(px(TABLE_CELL_PADDING_X))
         .border_r(px(theme.dimensions.border_width))
-        .border_color(gpui_color(theme.colors.border_divider))
+        .border_color(gpui_color(theme.colors.border_primary))
 }
 
 fn text_cell(width: f32, content: impl IntoElement, theme: &AerisTheme) -> Div {

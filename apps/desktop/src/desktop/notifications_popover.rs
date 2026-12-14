@@ -198,7 +198,7 @@ fn feed_row(entry: &FeedEntry, time: String, theme: &AerisTheme) -> AnyElement {
                                 .min_w_0()
                                 .text_sm()
                                 .line_height(px(ROW_TITLE_LINE_HEIGHT))
-                                .text_color(gpui_color(colors.text_default))
+                                .text_color(gpui_color(colors.text_primary))
                                 .child(entry.title.clone()),
                         )
                         .child(row_time(time, theme)),
@@ -280,7 +280,7 @@ fn alert_row(index: usize, listed: ListedAlert, theme: &AerisTheme) -> AnyElemen
                     div()
                         .text_sm()
                         .line_height(px(ROW_TITLE_LINE_HEIGHT))
-                        .text_color(gpui_color(colors.text_default))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(symbol),
                 )
                 .child(

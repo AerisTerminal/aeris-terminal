@@ -1432,19 +1432,6 @@ fn a_trading_projection_without_an_account_still_names_the_instrument_tick() {
 }
 
 #[test]
-fn order_line_extension_changes_style_without_replacing_trading_state() {
-    let mut chart = AerisChartView::empty();
-    let before = chart.trading_snapshot();
-    assert!(chart.order_lines_extend_left());
-    assert_eq!(chart.set_order_lines_extend_left(false), Ok(true));
-    assert!(!chart.order_lines_extend_left());
-    assert_eq!(chart.trading_snapshot(), before);
-    assert_eq!(chart.set_order_lines_extend_left(false), Ok(false));
-    assert_eq!(chart.set_order_lines_extend_left(true), Ok(true));
-    assert!(chart.order_lines_extend_left());
-}
-
-#[test]
 fn session_plan_levels_are_bounded_transient_lines_restored_with_the_price_series() {
     let replay = embedded_replay(16);
     let mut chart = AerisChartView::with_replay(&replay);
@@ -1765,6 +1752,7 @@ fn live_bars_stay_whitespace_under_a_footprint_and_return_on_candles() {
     let replay = embedded_replay(2);
     let mut chart = AerisChartView::with_replay(&replay);
     chart.set_chart_type(ChartType::Footprint);
+    apply_last_bar_tape(&mut chart);
     let expected = chart
         .expected_replay_sequence()
         .expect("snapshot establishes sequence");
@@ -1793,7 +1781,7 @@ fn live_bars_stay_whitespace_under_a_footprint_and_return_on_candles() {
         columns
             .iter()
             .all(|column| column.iter().all(|value| value.is_nan())),
-        "a live bar must not draw a candle under the footprint"
+        "a live bar must not draw a candle under an active footprint"
     );
 
     chart.set_chart_type(ChartType::Candles);
@@ -1915,7 +1903,7 @@ fn chart_legend_text_colors_project_platform_chrome() {
     for platform in [AerisTheme::light(), AerisTheme::dark()] {
         let palette = legend_palette(&platform);
         let colors = platform.colors;
-        assert_eq!(palette.text, gpui_theme_color(colors.text_default));
+        assert_eq!(palette.text, gpui_theme_color(colors.text_primary));
         assert_eq!(palette.muted, gpui_theme_color(colors.text_secondary));
         assert_eq!(palette.hover, gpui_theme_color(colors.hover_bg));
         assert_eq!(palette.danger, gpui_theme_color(colors.danger));
@@ -3111,8 +3099,8 @@ fn persisted_light_aeris_charts_market_defaults_stay_unpinned_on_a_dark_chart() 
 
     // The dark chart paints its own palette's pair; wicks and frames follow the body.
     let dark_defaults = dark.theme_defaults();
-    assert_eq!(dark_defaults.bullish.to_ascii_lowercase(), "#55b891");
-    assert_eq!(dark_defaults.bearish.to_ascii_lowercase(), "#b95d6f");
+    assert_eq!(dark_defaults.bullish.to_ascii_lowercase(), "#089981");
+    assert_eq!(dark_defaults.bearish.to_ascii_lowercase(), "#f7525f");
     let series = series_entry(&dark, 0);
     assert_eq!(
         series.up_color.as_deref(),
@@ -3157,18 +3145,18 @@ fn the_default_theme_and_volume_paint_the_current_market_pair() {
             initial.theme_defaults().bullish.to_ascii_lowercase(),
             initial.theme_defaults().bearish.to_ascii_lowercase()
         ),
-        ("#55b891".to_string(), "#b95d6f".to_string()),
+        ("#089981".to_string(), "#f7525f".to_string()),
         "the default Aeris dark theme paints its own chart pair"
     );
     let light_volume = light.volume_default_colors();
     assert_eq!(
         (light_volume.up.as_str(), light_volume.down.as_str()),
-        ("#55B89180", "#B95D6F80")
+        ("#08998180", "#F7525F80")
     );
     let dark_volume = dark.volume_default_colors();
     assert_eq!(
         (dark_volume.up.as_str(), dark_volume.down.as_str()),
-        ("#55B89180", "#B95D6F80")
+        ("#08998180", "#F7525F80")
     );
     assert_eq!(initial.volume_default_colors(), dark_volume);
     let unset = VolumeSettings::default();
@@ -3266,7 +3254,7 @@ fn custom_canvas_background_adapts_overlay_theme_and_theme_following_chart_color
     assert_eq!(options.crosshair.vert_line.color, light_defaults.crosshair);
     assert_eq!(
         legend::legend_palette(&chart.canvas_overlay_theme()).text,
-        gpui_theme_color(light.colors.text_default)
+        gpui_theme_color(light.colors.text_primary)
     );
     assert_eq!(
         legend::legend_palette(&chart.canvas_overlay_theme()).surface,
@@ -6228,12 +6216,17 @@ fn footprint_draws_only_bars_the_trade_tape_covers() {
     );
     let (times, values) = price_series_values(&chart);
     assert!(
-        values.iter().all(|value| value.is_nan()),
-        "a footprint price series is whitespace, so no candle exists to draw"
+        values.iter().all(|value| value.is_finite()),
+        "before footprint bars exist, candles stay on Series 0 so the chart and price scale never collapse"
     );
     assert_eq!(asset_legend_values(&chart), ["Waiting for order flow"]);
 
     apply_last_bar_tape(&mut chart);
+    let (_, footprint_primary_values) = price_series_values(&chart);
+    assert!(
+        footprint_primary_values.iter().all(|value| value.is_nan()),
+        "once footprint bars exist, the primary price series becomes whitespace so no candle draws behind clusters"
+    );
     assert_eq!(series_entry(&chart, 0).render_before_time, None);
     assert_eq!(
         chart
@@ -6267,6 +6260,96 @@ fn footprint_draws_only_bars_the_trade_tape_covers() {
         candle_values.iter().all(|value| value.is_finite()),
         "leaving the footprint restores the product OHLC"
     );
+}
+
+#[test]
+fn clearing_order_flow_restores_candle_history_on_series_zero() {
+    let mut chart = footprint_chart();
+    apply_last_bar_tape(&mut chart);
+    assert!(
+        price_series_values(&chart)
+            .1
+            .iter()
+            .all(|value| value.is_nan())
+    );
+
+    chart.clear_order_flow_trades();
+    assert!(chart.footprint_series_id().is_none());
+    assert!(
+        price_series_values(&chart)
+            .1
+            .iter()
+            .all(|value| value.is_finite()),
+        "clearing unavailable order flow restores candle history on Series 0"
+    );
+}
+
+#[test]
+fn failed_initial_footprint_tape_keeps_candles_and_non_empty_price_scale() {
+    let mut chart = footprint_chart();
+    let aggregation = OrderFlowAggregation::TimeMicros(60_000_000);
+    let invalid = [order_flow_trade(1, 1_000_000, f64::NAN)];
+    assert!(matches!(
+        replace_test_window(&mut chart, 7, aggregation, &invalid),
+        Err(OrderFlowApplyError::Failed(_))
+    ));
+    assert!(
+        chart.footprint_series_id().is_none(),
+        "a failed initial tape rolls back the empty footprint presentation"
+    );
+    let (_, values) = price_series_values(&chart);
+    assert!(
+        values.iter().all(|value| value.is_finite()),
+        "candles stay intact after a failed initial tape apply"
+    );
+    chart
+        .engine
+        .recompute_layout_with_measure(true, |_, _| 48.0, |_, _| 48.0);
+    let frame = chart.engine.build_frame();
+    assert!(
+        chart
+            .engine
+            .price_scale_visible_range_for(0, PriceScaleTarget::Right)
+            .is_some(),
+        "the price scale never collapses to empty when order flow fails"
+    );
+    assert!(
+        !frame.panes[0].main.is_empty(),
+        "candle primitives remain drawn when order flow fails"
+    );
+}
+
+#[test]
+fn footprint_snaps_subtick_crypto_trades_onto_the_instrument_tick_grid() {
+    let mut chart = footprint_chart();
+    let aggregation = OrderFlowAggregation::TimeMicros(60_000_000);
+    let last_time_micros = chart
+        .product_bars
+        .last_time()
+        .and_then(|seconds| seconds.round().to_i64())
+        .expect("fixture bar time")
+        * 1_000_000;
+    let subtick_trade = OrderFlowTrade {
+        ingestion_ordinal: 1,
+        timestamp_micros: last_time_micros + 1_000_000,
+        price: 85_000.05,
+        volume: 1.5,
+        aggressor: aeris_charts_engine::AggressorSide::Buy,
+        session_id: None,
+    };
+    chart
+        .apply_order_flow_trades(
+            OrderFlowStream {
+                identity: "crypto_agg:spot:BTC-USDT",
+                provider_generation: 1,
+                aggregation,
+                tick_size: 0.1,
+            },
+            &[subtick_trade],
+            OrderFlowTapeChange::ReplaceWindow,
+        )
+        .expect("subtick print snaps onto the footprint tick grid");
+    assert!(chart.has_footprint_bars());
 }
 
 #[test]

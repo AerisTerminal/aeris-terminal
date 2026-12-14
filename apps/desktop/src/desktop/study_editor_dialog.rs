@@ -88,9 +88,9 @@ fn highlighter_theme_key(theme: &AerisTheme) -> HighlighterThemeKey {
     let colors = theme.colors;
     (
         colors.surface_primary,
-        colors.accent,
+        colors.primary,
         colors.purple,
-        colors.text_default,
+        colors.text_primary,
     )
 }
 
@@ -1701,7 +1701,7 @@ impl EditorUi<'_> {
         let Self { app, editor, theme } = self;
         let colors = theme.colors;
         let (dot_color, toolchain_tip) = if let Some(busy) = &editor.busy_label {
-            (gpui_color(colors.accent), busy.clone())
+            (gpui_color(colors.primary), busy.clone())
         } else {
             match &editor.dev_pack_status {
                 Some(StudyDevPackStatus::Ready { rustc_version, .. }) => (
@@ -1763,7 +1763,7 @@ impl EditorUi<'_> {
             })
             .text_sm()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_color(gpui_color(colors.text_default))
+            .text_color(gpui_color(colors.text_primary))
             .child(div().flex_1().min_w_0().truncate().child(script_title))
             .child(
                 div()
@@ -1822,7 +1822,7 @@ impl EditorUi<'_> {
         let publish_open = editor.publish_dialog.is_some();
         let publish = app.clone();
         Button::new("study_editor_publish", theme)
-            .variant(ButtonVariant::AccentHollow)
+            .variant(ButtonVariant::PrimaryHollow)
             .open(publish_open)
             .button_size(ButtonSize::Default)
             .icon(header_icon(HugeIcon::ArrowUp))
@@ -1870,7 +1870,7 @@ impl EditorUi<'_> {
                     .truncate()
                     .text_sm()
                     .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(gpui_color(theme.colors.text_default))
+                    .text_color(gpui_color(theme.colors.text_primary))
                     .child(tr!(panels::STUDY_EDITOR)),
             )
             .child(self.window_controls())
@@ -1967,7 +1967,7 @@ impl EditorUi<'_> {
         .child(
             MenuRow::compact("se_menu_new_fresh", "New indicator", theme)
                 .leading_icon(header_icon(HugeIcon::Add))
-                .accent(true)
+                .primary(true)
                 .on_click(move |_, window, cx| {
                     new_app.update(cx, |surface, surface_cx| {
                         surface.create_study_editor_project(
@@ -2469,7 +2469,7 @@ fn dev_pack_setup_banner(
                     .flex_1()
                     .min_w_0()
                     .text_xs()
-                    .text_color(gpui_color(colors.text_default))
+                    .text_color(gpui_color(colors.text_primary))
                     .child(message),
             )
             .child(
@@ -2513,7 +2513,7 @@ fn publish_heading(
             div()
                 .text_sm()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .child(title),
         )
         .child(
@@ -2712,7 +2712,7 @@ fn publish_dialog_strip(
         .child(
             div().flex().items_center().justify_end().gap_2().child(
                 Button::new("study_publish_submit", theme)
-                    .variant(ButtonVariant::AccentHollow)
+                    .variant(ButtonVariant::PrimaryHollow)
                     .button_size(ButtonSize::Default)
                     .icon(header_icon(HugeIcon::ArrowUp))
                     .label(submit_label)
@@ -3235,7 +3235,7 @@ fn editor_status_bar(
 }
 
 fn editor_resize_handle(dock: StudyEditorDock, theme: &AerisTheme) -> AnyElement {
-    let accent = gpui_color(theme.colors.accent);
+    let accent = gpui_color(theme.colors.primary);
     match dock {
         StudyEditorDock::Floating | StudyEditorDock::Right => div()
             .id("study_editor_width_handle")
@@ -3324,9 +3324,9 @@ fn code_minimap(source: &str, theme: &AerisTheme) -> AnyElement {
             || trimmed.starts_with("library!")
             || trimmed.starts_with("pub fn");
         let bar_color = if is_accent {
-            gpui_color(colors.accent_subtle)
+            gpui_color(colors.primary_subtle)
         } else {
-            gpui_color(colors.border_divider_strong)
+            gpui_color(colors.border_primary)
         };
         column = column.child(
             div()
@@ -3381,7 +3381,7 @@ fn completion_row(
                     div()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(gpui_color(colors.text_default))
+                        .text_color(gpui_color(colors.text_primary))
                         .child(item.trigger),
                 )
                 .child(
@@ -3465,7 +3465,7 @@ fn documentation_popup(
             div()
                 .text_xs()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(gpui_color(colors.text_default))
+                .text_color(gpui_color(colors.text_primary))
                 .child(title.clone()),
         )
         .when_some(detail.clone(), |el, doc| {
