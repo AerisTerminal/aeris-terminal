@@ -10,8 +10,9 @@
 use std::{
     io::{ErrorKind, Read, Write},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 

@@ -22,8 +22,9 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::mpsc::{self, RecvTimeoutError},
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 mod mbo_stream_evidence;

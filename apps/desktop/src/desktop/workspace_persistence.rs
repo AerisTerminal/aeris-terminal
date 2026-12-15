@@ -4,7 +4,8 @@
 //! re-reads the file.
 
 use super::*;
-use std::{sync::atomic::AtomicU64, time::Instant};
+use std::sync::atomic::AtomicU64;
+use web_time::Instant;
 
 #[derive(Clone)]
 struct WorkspaceLayoutRequest {
@@ -163,6 +164,7 @@ impl WorkspaceLayoutPersistence {
         };
         let path = persistence.workspace_path();
         let data_root = path.parent().map_or_default(std::path::Path::to_path_buf);
+        #[cfg(not(target_family = "wasm"))]
         std::thread::Builder::new()
             .name("aeris-workspace-layout-client".to_string())
             .spawn(move || {
@@ -175,6 +177,17 @@ impl WorkspaceLayoutPersistence {
                 );
             })
             .map_err(|_| "workspace layout client could not start".to_string())?;
+        #[cfg(target_family = "wasm")]
+        wasm_bindgen_futures::spawn_local(async move {
+            run_web_workspace_layout_persistence(
+                workspace,
+                worker_latest,
+                wake_rx,
+                path,
+                completion,
+            )
+            .await;
+        });
         Ok(Self {
             data_root,
             latest,
@@ -388,6 +401,7 @@ impl WorkspaceSavePublisher {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn run_workspace_layout_persistence(
     mut document: WorkspaceState,
     latest: &Mutex<Option<WorkspaceLayoutRequest>>,
@@ -410,6 +424,45 @@ fn run_workspace_layout_persistence(
             request_generation,
             result: local_state::save_workspace(&document, path).map(|()| document.clone()),
         });
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn run_web_workspace_layout_persistence(
+    mut document: WorkspaceState,
+    latest: Arc<Mutex<Option<WorkspaceLayoutRequest>>>,
+    wake: Receiver<()>,
+    path: std::path::PathBuf,
+    completion: WorkspaceSavePublisher,
+) {
+    loop {
+        let mut woke = false;
+        loop {
+            match wake.try_recv() {
+                Ok(()) => woke = true,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        if woke {
+            aeris_platform_runtime::sleep_ms(100).await;
+            while wake.try_recv().is_ok() {}
+            if let Some(request) = latest
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                let request_generation = request.layout_generation;
+                apply_workspace_save(&mut document, request);
+                completion.publish(WorkspaceLayoutCompletion {
+                    request_generation,
+                    result: local_state::save_workspace(&document, &path)
+                        .map(|()| document.clone()),
+                });
+            }
+        } else {
+            aeris_platform_runtime::sleep_ms(50).await;
+        }
     }
 }
 
@@ -687,8 +740,8 @@ mod tests {
         std::env::temp_dir().join(format!(
             "aeris-workspace-persistence-{label}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
                 .map_or(0, |duration| duration.as_nanos())
         ))
     }

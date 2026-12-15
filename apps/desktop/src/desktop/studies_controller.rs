@@ -8,7 +8,7 @@ use super::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::TrySendError;
-use std::time::Instant;
+use web_time::Instant;
 
 /// What a settings request needs from the market worker.
 #[derive(Debug, Eq, PartialEq)]

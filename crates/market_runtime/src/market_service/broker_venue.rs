@@ -114,22 +114,44 @@ impl MarketService {
         } else {
             format!("aeris-broker-venue-{}", connection_id.as_str())
         };
-        match thread::Builder::new()
-            .name(thread_name)
-            .spawn(move || runner(link, shutdown))
+        if let Err(error) = spawn_broker_venue_worker(thread_name, runner, link, shutdown, workers)
         {
-            Ok(worker) => {
-                workers.push(worker);
-                Ok(())
-            }
-            Err(error) => {
-                self.runtime
-                    .attached_broker_venues
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&key);
-                Err(MarketServiceError::WorkerSpawnFailed(error.to_string()))
-            }
+            self.runtime
+                .attached_broker_venues
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&key);
+            return Err(error);
         }
+        Ok(())
     }
+}
+
+#[cfg(target_family = "wasm")]
+fn spawn_broker_venue_worker(
+    _thread_name: String,
+    _runner: BrokerVenueRunner,
+    _link: BrokerVenueLink,
+    _shutdown: Arc<AtomicBool>,
+    _workers: &mut Vec<thread::JoinHandle<()>>,
+) -> Result<(), MarketServiceError> {
+    Err(MarketServiceError::WorkerSpawnFailed(
+        "broker venue background runner is deferred on wasm32".into(),
+    ))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn spawn_broker_venue_worker(
+    thread_name: String,
+    runner: BrokerVenueRunner,
+    link: BrokerVenueLink,
+    shutdown: Arc<AtomicBool>,
+    workers: &mut Vec<thread::JoinHandle<()>>,
+) -> Result<(), MarketServiceError> {
+    let worker = thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || runner(link, shutdown))
+        .map_err(|error| MarketServiceError::WorkerSpawnFailed(error.to_string()))?;
+    workers.push(worker);
+    Ok(())
 }

@@ -1,7 +1,6 @@
 //! Binance public HTTPS client (exchangeInfo, tickers, klines, depth snapshots).
 
 use std::{
-    io::Read,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -11,7 +10,7 @@ use std::{
 
 use aeris_crypto_common::{CryptoError, CryptoResult};
 use aeris_market_data::BarPeriod;
-use aeris_platform_runtime::CancellableHttpClient;
+use aeris_platform_runtime::{CancellableHttpClient, HttpAgent, HttpClientError};
 
 use crate::{
     book::{BinanceDepthSnapshot, decode_depth_snapshot},
@@ -105,10 +104,10 @@ impl BinanceHttpClient {
         let bytes = match kind {
             BinanceMarketKind::UsdmPerp => {
                 let url = format!("{BINANCE_FUTURES_REST_URL}/fapi/v1/klines?{query}");
-                get_with_agent(self.http.agent(), &url, config)?
+                get_with_agent(self.http.http_agent(), &url, config)?
             }
             BinanceMarketKind::Spot => spot_bytes(
-                self.http.agent(),
+                self.http.http_agent(),
                 format_args!("/api/v3/klines?{query}"),
                 config,
             )?,
@@ -140,10 +139,10 @@ impl BinanceHttpClient {
                 let url = format!(
                     "{BINANCE_FUTURES_REST_URL}/fapi/v1/depth?symbol={wire_symbol}&limit={cap}"
                 );
-                get_with_agent(self.http.agent(), &url, config)?
+                get_with_agent(self.http.http_agent(), &url, config)?
             }
             BinanceMarketKind::Spot => spot_bytes(
-                self.http.agent(),
+                self.http.http_agent(),
                 format_args!("/api/v3/depth?symbol={wire_symbol}&limit={cap}"),
                 config,
             )?,
@@ -234,10 +233,10 @@ impl BinanceHttpClient {
         match kind {
             BinanceMarketKind::UsdmPerp => {
                 let url = format!("{BINANCE_FUTURES_REST_URL}/fapi/v1/aggTrades?{query}");
-                get_with_agent(self.http.agent(), &url, config)
+                get_with_agent(self.http.http_agent(), &url, config)
             }
             BinanceMarketKind::Spot => spot_bytes(
-                self.http.agent(),
+                self.http.http_agent(),
                 format_args!("/api/v3/aggTrades?{query}"),
                 config,
             ),
@@ -246,7 +245,7 @@ impl BinanceHttpClient {
 }
 
 fn spot_bytes(
-    agent: &ureq::Agent,
+    agent: &HttpAgent,
     path: impl std::fmt::Display,
     config: BinanceHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
@@ -267,8 +266,8 @@ fn spot_bytes(
 /// # Errors
 /// Returns an error only when both Futures and Spot catalog requests fail.
 pub fn fetch_catalog(config: BinanceHttpConfig) -> CryptoResult<BinanceCatalog> {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
+    static AGENT: OnceLock<HttpAgent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_http_agent());
 
     let mut instruments = Vec::new();
     let mut errors = Vec::new();
@@ -331,40 +330,25 @@ pub fn fetch_catalog(config: BinanceHttpConfig) -> CryptoResult<BinanceCatalog> 
 }
 
 pub(crate) fn get_with_agent(
-    agent: &ureq::Agent,
+    agent: &HttpAgent,
     url: &str,
     config: BinanceHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
-    let mut response = agent
-        .get(url)
-        .config()
-        .timeout_global(Some(config.timeout))
-        .build()
-        .call()
-        .map_err(|error| CryptoError::Transport(http_error_summary(&error)))?;
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(config.maximum_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| CryptoError::Transport("binance HTTP response is unreadable".to_string()))?;
-    if bytes.len() > config.maximum_bytes {
-        return Err(CryptoError::Transport(
-            "binance HTTP response exceeds the bound".to_string(),
-        ));
-    }
-    Ok(bytes)
+    agent
+        .get_bytes(url, config.timeout, config.maximum_bytes)
+        .map_err(|error| CryptoError::Transport(http_error_summary(error)))
 }
 
-fn http_error_summary(error: &ureq::Error) -> String {
+fn http_error_summary(error: HttpClientError) -> String {
     match error {
-        ureq::Error::StatusCode(429) => "binance rate limit reached (HTTP 429)".to_string(),
-        ureq::Error::StatusCode(451) => {
+        HttpClientError::StatusCode(429) => "binance rate limit reached (HTTP 429)".to_string(),
+        HttpClientError::StatusCode(451) => {
             "binance endpoint is restricted in this region (HTTP 451)".to_string()
         }
-        ureq::Error::StatusCode(code) => format!("binance HTTP request failed (HTTP {code})"),
-        ureq::Error::Timeout(_) => "binance HTTP request timed out".to_string(),
+        HttpClientError::StatusCode(code) => format!("binance HTTP request failed (HTTP {code})"),
+        HttpClientError::Timeout => "binance HTTP request timed out".to_string(),
+        HttpClientError::Unreadable => "binance HTTP response is unreadable".to_string(),
+        HttpClientError::ResponseTooLarge => "binance HTTP response exceeds the bound".to_string(),
         _ => "binance HTTP request failed".to_string(),
     }
 }

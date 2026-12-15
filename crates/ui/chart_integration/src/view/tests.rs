@@ -713,7 +713,7 @@ fn an_append_before_the_covering_window_is_rejected_for_a_resend() {
 #[test]
 #[ignore = "measurement harness; run with --ignored --nocapture"]
 fn order_flow_tape_apply_100k_measurement() {
-    use std::time::Instant;
+    use web_time::Instant;
     let aggregation = OrderFlowAggregation::TimeMicros(60_000_000);
     let trades = (1..=100_000_u64)
         .map(|ordinal| {
@@ -902,7 +902,7 @@ fn measured_order_flow_burst_frame_work_stays_inside_one_frame() {
     let mut trades = Vec::with_capacity(
         usize::try_from(BURST_FRAMES * TRADES_PER_FRAME).expect("bounded burst"),
     );
-    let burst_started = std::time::Instant::now();
+    let burst_started = web_time::Instant::now();
     let mut maximum_frame_nanos = 0_u128;
     for frame in 0..BURST_FRAMES {
         let frame_start = trades.len();
@@ -916,7 +916,7 @@ fn measured_order_flow_burst_frame_work_stays_inside_one_frame() {
             trade.price = 100.0 + (ordinal % 64).to_f64().expect("small price") * 0.25;
             trades.push(trade);
         }
-        let frame_started = std::time::Instant::now();
+        let frame_started = web_time::Instant::now();
         chart
             .apply_order_flow_trades(
                 OrderFlowStream {

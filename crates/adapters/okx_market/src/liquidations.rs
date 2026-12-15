@@ -6,8 +6,9 @@ use std::{
         Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use aeris_crypto_common::{
     CryptoError, CryptoResult, LiquidationEvent, LiquidationLedger, bucket_liquidation_events,
@@ -32,7 +33,7 @@ type RestCacheEntry = (Instant, Vec<LiquidationEvent>);
 type RestCacheMap = BTreeMap<String, RestCacheEntry>;
 
 static OKX_LIQ_REST_CACHE: OnceLock<Mutex<RestCacheMap>> = OnceLock::new();
-static OKX_LIQ_HTTP_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+static OKX_LIQ_HTTP_AGENT: OnceLock<aeris_platform_runtime::HttpAgent> = OnceLock::new();
 
 /// Converts a fixed-point (`1e8`) OKX `ctVal` into a floating-point contract multiplier.
 #[must_use]
@@ -136,7 +137,8 @@ pub fn fetch_swap_liquidations_rest(
         return Ok(events.clone());
     }
 
-    let agent = OKX_LIQ_HTTP_AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
+    let agent =
+        OKX_LIQ_HTTP_AGENT.get_or_init(|| CancellableHttpClient::default().into_http_agent());
     let config = OkxHttpConfig::default();
 
     let mut events = Vec::new();

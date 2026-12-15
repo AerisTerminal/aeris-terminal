@@ -14,8 +14,9 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::Path,
     process::Command,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const WARM_UP: usize = 10_000;

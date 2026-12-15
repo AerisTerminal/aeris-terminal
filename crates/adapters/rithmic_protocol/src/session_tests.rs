@@ -31,9 +31,10 @@ use std::{
         mpsc::sync_channel,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tungstenite::{Message, WebSocket, accept_with_config, protocol::WebSocketConfig};
+use web_time::Instant;
 
 const FIXTURE_USER: &str = "local-fixture-user";
 const FIXTURE_PASSWORD: &str = "local-fixture-password";

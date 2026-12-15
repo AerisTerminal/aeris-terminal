@@ -9,6 +9,10 @@ publish.workspace = true
 [dependencies]
 aeris_platform_sys = { path = "../platform_sys" }
 chrono.workspace = true
+web-time.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-sys = { workspace = true, features = ["console"] }
 
 [lints]
 workspace = true

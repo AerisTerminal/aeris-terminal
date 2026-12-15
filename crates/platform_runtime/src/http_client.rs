@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use ureq::unversioned::{
     resolver::{ResolvedSocketAddrs, Resolver},
@@ -18,6 +18,7 @@ use ureq::unversioned::{
         NextTimeout, RustlsConnector, Transport,
     },
 };
+use web_time::Instant;
 
 const POLL: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug)]
@@ -40,9 +41,101 @@ impl Cancellation {
     }
 }
 
+/// Redacted HTTP error returned by [`HttpAgent`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpClientError {
+    StatusCode(u16),
+    Timeout,
+    HostNotFound,
+    ConnectionFailed,
+    Tls,
+    Io(io::ErrorKind),
+    ResponseTooLarge,
+    Unreadable,
+    Transport,
+}
+
+/// Reusable, target-neutral HTTP client handle backed by `ureq` on native.
+pub struct HttpAgent(ureq::Agent);
+
+impl HttpAgent {
+    /// Issues a bounded HTTP `GET` request and returns the raw response bytes.
+    ///
+    /// # Errors
+    /// Returns [`HttpClientError`] on status error, timeout, read error, or byte-limit overflow.
+    pub fn get_bytes(
+        &self,
+        url: &str,
+        timeout: Duration,
+        maximum_bytes: usize,
+    ) -> Result<Vec<u8>, HttpClientError> {
+        let mut response = self
+            .0
+            .get(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
+            .map_err(map_ureq_error)?;
+        read_bounded_ureq_body(&mut response, maximum_bytes)
+    }
+
+    /// Issues a bounded HTTP `POST` request with a JSON body and returns the raw response bytes.
+    ///
+    /// # Errors
+    /// Returns [`HttpClientError`] on status error, timeout, read error, or byte-limit overflow.
+    pub fn post_json_bytes(
+        &self,
+        url: &str,
+        body: &str,
+        timeout: Duration,
+        maximum_bytes: usize,
+    ) -> Result<Vec<u8>, HttpClientError> {
+        let mut response = self
+            .0
+            .post(url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .header("Content-Type", "application/json")
+            .send(body)
+            .map_err(map_ureq_error)?;
+        read_bounded_ureq_body(&mut response, maximum_bytes)
+    }
+}
+
+fn map_ureq_error(error: ureq::Error) -> HttpClientError {
+    match error {
+        ureq::Error::StatusCode(code) => HttpClientError::StatusCode(code),
+        ureq::Error::Timeout(_) => HttpClientError::Timeout,
+        ureq::Error::HostNotFound => HttpClientError::HostNotFound,
+        ureq::Error::ConnectionFailed => HttpClientError::ConnectionFailed,
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => HttpClientError::Tls,
+        ureq::Error::Io(io_err) => HttpClientError::Io(io_err.kind()),
+        _ => HttpClientError::Transport,
+    }
+}
+
+fn read_bounded_ureq_body(
+    response: &mut ureq::http::Response<ureq::Body>,
+    maximum_bytes: usize,
+) -> Result<Vec<u8>, HttpClientError> {
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(maximum_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| HttpClientError::Unreadable)?;
+    if bytes.len() > maximum_bytes {
+        return Err(HttpClientError::ResponseTooLarge);
+    }
+    Ok(bytes)
+}
+
 /// Exclusive reusable HTTP client for one provider-owned worker.
 pub struct CancellableHttpClient {
-    agent: ureq::Agent,
+    agent: HttpAgent,
     cancellation: Cancellation,
 }
 impl Default for CancellableHttpClient {
@@ -57,11 +150,11 @@ impl Default for CancellableHttpClient {
             .max_idle_connections_per_host(1)
             .build();
         Self {
-            agent: ureq::Agent::with_parts(
+            agent: HttpAgent(ureq::Agent::with_parts(
                 config,
                 connector,
                 CancellableResolver(cancellation.clone()),
-            ),
+            )),
             cancellation,
         }
     }
@@ -77,16 +170,22 @@ impl CancellableHttpClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(stop);
     }
 
-    /// The cancellable agent that issues requests for this client.
+    /// The target-neutral cancellable agent that issues requests for this client.
     #[must_use]
-    pub const fn agent(&self) -> &ureq::Agent {
+    pub const fn http_agent(&self) -> &HttpAgent {
         &self.agent
     }
 
-    /// Releases the agent for a process-wide client that is never cancelled.
+    /// Releases the target-neutral agent for a process-wide client that is never cancelled.
     #[must_use]
-    pub fn into_agent(self) -> ureq::Agent {
+    pub fn into_http_agent(self) -> HttpAgent {
         self.agent
+    }
+
+    /// The raw native `ureq::Agent` for crate-internal diagnostics upload.
+    #[must_use]
+    pub(crate) const fn agent(&self) -> &ureq::Agent {
+        &self.agent.0
     }
 }
 

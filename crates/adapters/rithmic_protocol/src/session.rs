@@ -1,3 +1,11 @@
+#[cfg(target_family = "wasm")]
+use crate::network::ClientConfig;
+#[cfg(not(target_family = "wasm"))]
+use crate::network::is_cancellation;
+use crate::network::{
+    ConnectionAbort, RithmicWebSocket, begin_shutdown, connect_websocket, default_tls_config,
+    set_deadline, set_stop, stop_requested,
+};
 use crate::{
     DecodedCatalogMessage, DecodedControlMessage, DecodedHistoryMessage, DecodedMarketMessage,
     DepthByOrderSnapshotRequest, DepthByOrderSubscription, InstrumentReferenceRequest,
@@ -6,21 +14,22 @@ use crate::{
     RithmicProtocolBackend, RithmicProtocolCodec, RithmicRepositoryConnection, RithmicSessionError,
     RithmicSessionLimits, SymbolSearchRequest, TickBarReplayRequest, TimeBarReplayRequest,
     endpoint::RithmicEndpoint,
-    network::{
-        ConnectionAbort, RithmicWebSocket, begin_shutdown, connect_websocket, default_tls_config,
-        is_cancellation, set_deadline, set_stop, stop_requested,
-    },
 };
 use aeris_observability::diagnostic;
 use chrono::{DateTime, SecondsFormat, Utc};
+#[cfg(not(target_family = "wasm"))]
 use rustls::ClientConfig;
 use std::{
     collections::BTreeMap,
     fmt,
     sync::{Arc, Mutex, OnceLock, atomic::AtomicBool},
-    time::{Duration, Instant, SystemTime},
+    time::Duration,
 };
+#[cfg(not(target_family = "wasm"))]
 use tungstenite::{Bytes, Message};
+#[cfg(target_family = "wasm")]
+type Bytes = Vec<u8>;
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Logout budget once the session owner has requested a stop. Shutdown paths
 /// must finish within the desktop's shutdown budget, so a stopping session
@@ -821,7 +830,12 @@ impl Drop for AuthenticatedConnection {
 }
 
 fn utc_timestamp(timestamp: SystemTime) -> String {
-    DateTime::<Utc>::from(timestamp).to_rfc3339_opts(SecondsFormat::Millis, true)
+    let nanos = timestamp
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok())
+        .unwrap_or(0);
+    DateTime::<Utc>::from_timestamp_nanos(nanos).to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 struct SessionEnd<'a> {
@@ -1155,15 +1169,28 @@ fn send_request(
     request: OutboundRequest<'_>,
 ) -> Result<(), RithmicSessionError> {
     let frame = backend.encode(request).map_err(map_protocol_error)?;
-    socket
-        .send(Message::Binary(Bytes::from_owner(frame)))
-        .map_err(map_websocket_error)
+    #[cfg(target_family = "wasm")]
+    {
+        socket.send_binary(frame.as_ref())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        socket
+            .send(Message::Binary(Bytes::from_owner(frame)))
+            .map_err(map_websocket_error)
+    }
 }
 
 fn read_control(
     socket: &mut RithmicWebSocket,
     backend: &RithmicProtocolBackend,
 ) -> Result<DecodedControlMessage, RithmicSessionError> {
+    #[cfg(target_family = "wasm")]
+    {
+        let frame = socket.read_binary()?;
+        backend.decode_control(&frame).map_err(map_protocol_error)
+    }
+    #[cfg(not(target_family = "wasm"))]
     loop {
         match socket.read().map_err(map_websocket_error)? {
             Message::Binary(frame) => {
@@ -1183,6 +1210,18 @@ fn read_control(
     }
 }
 
+#[cfg(target_family = "wasm")]
+fn read_binary_until(
+    socket: &mut RithmicWebSocket,
+    deadline: Instant,
+) -> Result<Vec<u8>, RithmicSessionError> {
+    if Instant::now() >= deadline {
+        return Err(RithmicSessionError::Deadline);
+    }
+    socket.read_binary()
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn read_binary_until(
     socket: &mut RithmicWebSocket,
     deadline: Instant,
@@ -1231,6 +1270,16 @@ fn decode_session_message(
         .map_err(map_protocol_error)
 }
 
+#[cfg(target_family = "wasm")]
+fn finish_discovery_close(
+    socket: &mut RithmicWebSocket,
+    _timeout: Duration,
+) -> Result<(), RithmicSessionError> {
+    socket.close_now();
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn finish_discovery_close(
     socket: &mut RithmicWebSocket,
     timeout: Duration,
@@ -1268,6 +1317,7 @@ pub(crate) fn map_protocol_error(error: ProtocolError) -> RithmicSessionError {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn map_websocket_error(error: tungstenite::Error) -> RithmicSessionError {
     match error {
         tungstenite::Error::Io(error) if is_cancellation(&error) => RithmicSessionError::Cancelled,

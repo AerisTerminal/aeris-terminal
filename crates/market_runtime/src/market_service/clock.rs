@@ -1,6 +1,6 @@
 //! Time source for coordinator-owned deadlines and market session decisions.
 
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub trait Clock: Send + Sync {
     fn monotonic(&self) -> Instant;

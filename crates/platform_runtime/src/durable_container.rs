@@ -11,18 +11,24 @@
 //! not corruption: a load reports it without quarantining it or falling back to an older copy,
 //! and a write never replaces it.
 
+#[cfg(not(target_family = "wasm"))]
 use aeris_observability::diagnostic;
+#[cfg(not(target_family = "wasm"))]
 use aeris_platform_sys::fs::{
     StagedFile, move_file, parse_staged_temporary_name, write_file_durably,
 };
 use sha2::{Digest as _, Sha256};
+#[cfg(not(target_family = "wasm"))]
+use std::time::SystemTime;
 use std::{
     ffi::OsString,
-    fmt,
-    fs::{self, File},
-    io::{self, Read as _, Write as _},
+    fmt, io,
     path::{Path, PathBuf},
-    time::SystemTime,
+};
+#[cfg(not(target_family = "wasm"))]
+use std::{
+    fs::{self, File},
+    io::{Read as _, Write as _},
 };
 
 /// The bytes every container file starts with.
@@ -42,7 +48,9 @@ pub const MAXIMUM_QUARANTINED_COPIES: usize = 3;
 const DIGEST_BYTES: usize = 32;
 const HEADER_BYTES: usize = DURABLE_CONTAINER_MAGIC.len() + 2 + 4 + 8 + DIGEST_BYTES;
 /// Bounds the staged-temporary scan of the destination directory.
+#[cfg(not(target_family = "wasm"))]
 const MAXIMUM_SCANNED_DIRECTORY_ENTRIES: usize = 1_024;
+#[cfg(not(target_family = "wasm"))]
 const MAXIMUM_STAGED_CANDIDATES: usize = 4;
 
 /// Where a loaded payload came from.
@@ -203,11 +211,6 @@ impl DurableContainer {
                 ),
             ));
         }
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
         let envelope = encode_envelope(schema_version, payload)?;
         match self.read_bounded(&self.path) {
             ReadOutcome::Bytes(current) if current == envelope => return Ok(()),
@@ -223,17 +226,35 @@ impl DurableContainer {
                          and is not replaced"
                     )));
                 }
-                Ok(_) => write_file_durably(&self.backup_path(), &current)?,
+                Ok(_) => {
+                    #[cfg(target_family = "wasm")]
+                    web_storage_write(&self.backup_path(), &current)?;
+                    #[cfg(not(target_family = "wasm"))]
+                    write_file_durably(&self.backup_path(), &current)?;
+                }
                 Err(_) => {}
             },
             ReadOutcome::Missing | ReadOutcome::Unusable(_) => {}
             ReadOutcome::Failed(error) => return Err(error),
         }
-        let mut staged = StagedFile::create(&self.path)?;
-        staged.write_all(&envelope)?;
-        staged.commit()?;
-        self.remove_abandoned_temporaries();
-        Ok(())
+        #[cfg(target_family = "wasm")]
+        {
+            web_storage_write(&self.path, &envelope)?;
+            Ok(())
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let Some(parent) = self.path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let mut staged = StagedFile::create(&self.path)?;
+            staged.write_all(&envelope)?;
+            staged.commit()?;
+            self.remove_abandoned_temporaries();
+            Ok(())
+        }
     }
 
     fn load_with<T, E: fmt::Display>(
@@ -247,11 +268,14 @@ impl DurableContainer {
         }
 
         let backup = self.backup_path();
-        let backup_modified = fs::metadata(&backup)
-            .and_then(|metadata| metadata.modified())
-            .ok();
-        if let Some(outcome) = self.load_staged(backup_modified, &mut decode, &mut rejected) {
-            return outcome;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let backup_modified = fs::metadata(&backup)
+                .and_then(|metadata| metadata.modified())
+                .ok();
+            if let Some(outcome) = self.load_staged(backup_modified, &mut decode, &mut rejected) {
+                return outcome;
+            }
         }
 
         match self.try_candidate(&backup, &mut decode, &mut rejected) {
@@ -306,6 +330,7 @@ impl DurableContainer {
         None
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn load_staged<T, E: fmt::Display>(
         &self,
         backup_modified: Option<SystemTime>,
@@ -452,23 +477,39 @@ impl DurableContainer {
     }
 
     fn read_bounded(&self, path: &Path) -> ReadOutcome {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return ReadOutcome::Missing,
-            Err(error) => return ReadOutcome::Failed(error),
-        };
         let limit = self.maximum_payload_bytes.saturating_add(HEADER_BYTES);
-        let Ok(read_limit) = u64::try_from(limit.saturating_add(1)) else {
-            return ReadOutcome::Unusable(self.bound_reason());
-        };
-        let mut bytes = Vec::new();
-        if let Err(error) = file.take(read_limit).read_to_end(&mut bytes) {
-            return ReadOutcome::Failed(error);
+        #[cfg(target_family = "wasm")]
+        {
+            match web_storage_read(path) {
+                Ok(None) => ReadOutcome::Missing,
+                Ok(Some(bytes)) if bytes.len() > limit => {
+                    ReadOutcome::Unusable(self.bound_reason())
+                }
+                Ok(Some(bytes)) => ReadOutcome::Bytes(bytes),
+                Err(error) => ReadOutcome::Failed(error),
+            }
         }
-        if bytes.len() > limit {
-            return ReadOutcome::Unusable(self.bound_reason());
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return ReadOutcome::Missing;
+                }
+                Err(error) => return ReadOutcome::Failed(error),
+            };
+            let Ok(read_limit) = u64::try_from(limit.saturating_add(1)) else {
+                return ReadOutcome::Unusable(self.bound_reason());
+            };
+            let mut bytes = Vec::new();
+            if let Err(error) = file.take(read_limit).read_to_end(&mut bytes) {
+                return ReadOutcome::Failed(error);
+            }
+            if bytes.len() > limit {
+                return ReadOutcome::Unusable(self.bound_reason());
+            }
+            ReadOutcome::Bytes(bytes)
         }
-        ReadOutcome::Bytes(bytes)
     }
 
     fn bound_reason(&self) -> String {
@@ -494,23 +535,36 @@ impl DurableContainer {
     }
 
     fn quarantine_primary(&self) -> io::Result<PathBuf> {
-        for index in (1..MAXIMUM_QUARANTINED_COPIES).rev() {
-            match move_file(
-                &self.quarantine_path(index),
-                &self.quarantine_path(index + 1),
-            ) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+        #[cfg(target_family = "wasm")]
+        {
+            let newest = self.quarantine_path(1);
+            if let Some(bytes) = web_storage_read(&self.path)? {
+                web_storage_write(&newest, &bytes)?;
+                web_storage_remove(&self.path);
             }
+            Ok(newest)
         }
-        let newest = self.quarantine_path(1);
-        move_file(&self.path, &newest)?;
-        Ok(newest)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            for index in (1..MAXIMUM_QUARANTINED_COPIES).rev() {
+                match move_file(
+                    &self.quarantine_path(index),
+                    &self.quarantine_path(index + 1),
+                ) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let newest = self.quarantine_path(1);
+            move_file(&self.path, &newest)?;
+            Ok(newest)
+        }
     }
 
     /// Valid-looking staged temporaries of the primary, newest first, that are newer than
     /// the backup. Only exact [`StagedFile`] names for this file are considered.
+    #[cfg(not(target_family = "wasm"))]
     fn staged_candidates(&self, newer_than: Option<SystemTime>) -> io::Result<Vec<PathBuf>> {
         let Some(file_name) = self.path.file_name().and_then(|name| name.to_str()) else {
             return Ok(Vec::new());
@@ -544,6 +598,7 @@ impl DurableContainer {
 
     /// Removes staged temporaries of the primary and backup that another process left.
     /// The per-data-root instance lock means no other process writes these files.
+    #[cfg(not(target_family = "wasm"))]
     fn remove_abandoned_temporaries(&self) {
         let Some(file_name) = self.path.file_name().and_then(|name| name.to_str()) else {
             return;
@@ -581,6 +636,7 @@ impl DurableContainer {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn directory(&self) -> &Path {
         match self.path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -611,10 +667,76 @@ fn encode_envelope(schema_version: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
     Ok(envelope)
 }
 
+#[cfg(target_family = "wasm")]
+static WEB_FALLBACK_STORAGE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_family = "wasm")]
+fn web_storage_key(path: &Path) -> String {
+    format!("aeris.dc.{}", path.to_string_lossy())
+}
+
+#[cfg(target_family = "wasm")]
+fn browser_local_storage() -> Option<web_sys::Storage> {
+    web_sys::window().and_then(|window| window.local_storage().ok().flatten())
+}
+
+#[cfg(target_family = "wasm")]
+fn web_storage_read(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    use base64::Engine as _;
+    let key = web_storage_key(path);
+    if let Some(storage) = browser_local_storage()
+        && let Ok(Some(encoded)) = storage.get_item(&key)
+    {
+        return base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "corrupt web storage entry"));
+    }
+    let map = WEB_FALLBACK_STORAGE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(guard.get(&key).cloned())
+}
+
+#[cfg(target_family = "wasm")]
+fn web_storage_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use base64::Engine as _;
+    let key = web_storage_key(path);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    if let Some(storage) = browser_local_storage()
+        && storage.set_item(&key, &encoded).is_ok()
+    {
+        return Ok(());
+    }
+    let map = WEB_FALLBACK_STORAGE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.insert(key, bytes.to_vec());
+    Ok(())
+}
+
+#[cfg(target_family = "wasm")]
+fn web_storage_remove(path: &Path) {
+    let key = web_storage_key(path);
+    if let Some(storage) = browser_local_storage() {
+        drop(storage.remove_item(&key));
+    }
+    let map = WEB_FALLBACK_STORAGE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.remove(&key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, UNIX_EPOCH};
+    use std::time::Duration;
+    use web_time::UNIX_EPOCH;
 
     const BOUND: usize = 1_024;
     const NEWEST_SCHEMA: u32 = 7;

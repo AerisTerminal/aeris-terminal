@@ -8,8 +8,9 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Receiver,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDedupRing};
 use aeris_market_data::BarPeriod;

@@ -26,8 +26,8 @@ fn now() -> i64 {
     static AT: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *AT.get_or_init(|| {
         i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
                 .expect("duration since")
                 .as_nanos(),
         )
@@ -139,7 +139,7 @@ fn start_fixture() -> (
     (path, clock, trading, market, provider)
 }
 
-fn await_entry(trading: &TradingService, market: &MarketService, deadline: std::time::Instant) {
+fn await_entry(trading: &TradingService, market: &MarketService, deadline: web_time::Instant) {
     loop {
         match trading.place_order(
             order("chartless-buy", OrderSide::Buy, OrderType::Market, None),
@@ -148,7 +148,7 @@ fn await_entry(trading: &TradingService, market: &MarketService, deadline: std::
             Ok(_) => break,
             Err(error) => {
                 assert!(
-                    std::time::Instant::now() < deadline,
+                    web_time::Instant::now() < deadline,
                     "entry not admitted: {error}; {:?}",
                     market.status()
                 );
@@ -158,14 +158,14 @@ fn await_entry(trading: &TradingService, market: &MarketService, deadline: std::
     }
 }
 
-fn await_released_lease(provider: &ScriptedQuoteProvider, deadline: std::time::Instant) {
+fn await_released_lease(provider: &ScriptedQuoteProvider, deadline: web_time::Instant) {
     while provider
         .subscriptions()
         .expect("subscriptions should succeed")
         != (0, 0)
     {
         assert!(
-            std::time::Instant::now() < deadline,
+            web_time::Instant::now() < deadline,
             "terminal lease retained"
         );
         std::thread::sleep(Duration::from_millis(2));
@@ -180,14 +180,14 @@ fn await_quote_lease(
     provider: &ScriptedQuoteProvider,
     market: &MarketService,
     trading: &TradingService,
-    deadline: std::time::Instant,
+    deadline: web_time::Instant,
 ) {
     loop {
         match provider.quote(10_000, 10_025, 1, now()) {
             Ok(()) => break,
             Err(error)
                 if error == "scripted quote has no active instrument lease"
-                    && std::time::Instant::now() < deadline =>
+                    && web_time::Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -214,7 +214,7 @@ fn verify_chartless_marks(
     trading: &TradingService,
     market: &MarketService,
     provider: &ScriptedQuoteProvider,
-    deadline: std::time::Instant,
+    deadline: web_time::Instant,
 ) {
     // The entry now takes the first ask (100.25) at placement, not the next ask (100.50).
     for (sequence, bid, expected) in [(3, 10_075, 50), (4, 10_100, 75)] {
@@ -227,7 +227,7 @@ fn verify_chartless_marks(
             )
             .expect("expected quote");
         while current(trading).positions[0].unrealized_pnl.units() != expected {
-            assert!(std::time::Instant::now() < deadline, "mark not updated");
+            assert!(web_time::Instant::now() < deadline, "mark not updated");
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(market.status().expect("read status").retained_series, 0);
@@ -238,7 +238,7 @@ fn verify_chartless_marks(
 #[test]
 fn chartless_scripted_provider_marks_and_executes_stop_through_both_attachments() {
     let (path, clock, trading, market, provider) = start_fixture();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = web_time::Instant::now() + Duration::from_secs(5);
     await_quote_lease(&provider, &market, &trading, deadline);
     // Terms, session and feed state must arrive through the market's
     // catalog/session/provider lanes before trading can admit the entry.
@@ -249,7 +249,7 @@ fn chartless_scripted_provider_marks_and_executes_stop_through_both_attachments(
         .expect("expected quote");
     while current(&trading).fills.is_empty() {
         assert!(
-            std::time::Instant::now() < deadline,
+            web_time::Instant::now() < deadline,
             "entry not filled: {:?}",
             current(&trading)
         );
@@ -277,7 +277,7 @@ fn trigger_stop(
     trading: &TradingService,
     clock: &ManualClock,
     provider: &ScriptedQuoteProvider,
-    deadline: std::time::Instant,
+    deadline: web_time::Instant,
 ) {
     let stop = trading
         .place_order(
@@ -296,7 +296,7 @@ fn trigger_stop(
         .quote(10_050, 10_075, 5, now() + 5_000_000)
         .expect("expected quote");
     while !current(trading).positions.is_empty() {
-        assert!(std::time::Instant::now() < deadline, "stop did not flatten");
+        assert!(web_time::Instant::now() < deadline, "stop did not flatten");
         std::thread::sleep(Duration::from_millis(2));
     }
     let final_state = current(trading);

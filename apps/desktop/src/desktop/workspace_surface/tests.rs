@@ -498,7 +498,7 @@ fn failed_study_setting_reinitialization_preserves_durable_configuration() {
 
     // Runtime failure retires only the pending candidate. The active
     // durable configuration is not replaced until success is acknowledged.
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     studies.reject_reinitialization(study_id, now);
     assert_eq!(studies.active()[0].persisted, original);
     assert!(!studies.suppresses_output(study_id));
@@ -525,7 +525,7 @@ fn rejected_automatic_study_reinitialization_waits_before_retrying_the_same_seri
             replacement_settings: None,
         },
     );
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     studies.reject_reinitialization(study_id, now);
 
     assert!(!studies.is_reinitializing(study_id));
@@ -548,7 +548,7 @@ fn rejected_automatic_study_reinitialization_waits_before_retrying_the_same_seri
 fn unqueued_study_work_reports_once_and_waits_before_retrying_the_same_series() {
     let failed = custom_package_series("instrument:rithmic:CME:MNQ");
     let other = custom_package_series("instrument:rithmic:CME:ES");
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     let later = now + STUDY_RETRY_DELAY;
     let mut studies = StudiesController::default();
 
@@ -570,7 +570,7 @@ fn deferred_reinitialization_reports_once_per_series() {
     let study_id = StudyInstanceId::try_from_u64(1).expect("study id");
     let failed = custom_package_series("instrument:rithmic:CME:MNQ");
     let other = custom_package_series("instrument:rithmic:CME:ES");
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     let later = now + STUDY_RETRY_DELAY;
     let mut studies = StudiesController::default();
     assert!(studies.defer_reinitialization(study_id, failed.clone(), now));

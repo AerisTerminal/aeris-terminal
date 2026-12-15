@@ -20,8 +20,9 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use aeris_binance_market_adapter::{
     BinanceHttpClient, BinanceHttpConfig, BinanceMarketKind, binance_interval_for_period,
@@ -613,29 +614,69 @@ fn snapshot_aggregated_liquidation_breakdown(
 /// Fetches historical and live open interest from all constituent perpetual exchanges in parallel
 /// (Binance USD-M + Bybit Linear + OKX Swap) and sums base-coin contracts at every shared bar
 /// timestamp. Spot instruments return an empty series.
-fn fetch_aggregated_open_interest(
-    catalog: &SharedAggregatedCatalog,
-    request: &aeris_provider_spi::OpenInterestRequest,
+type VenueOpenInterestTriple = (
+    Vec<aeris_provider_spi::OpenInterestSample>,
+    Vec<aeris_provider_spi::OpenInterestSample>,
+    Vec<aeris_provider_spi::OpenInterestSample>,
+);
+
+#[cfg(target_family = "wasm")]
+fn fetch_venue_open_interest_series(
+    binance_sym: Option<&str>,
+    bybit_sym: Option<&str>,
+    okx_sym: Option<&str>,
+    period: BarPeriod,
+    maximum_points: usize,
     stop: &Arc<AtomicBool>,
-) -> Result<Vec<aeris_provider_spi::OpenInterestSample>, String> {
-    if stop.load(Ordering::Acquire) {
-        return Err("Aggregated open interest request was cancelled".to_string());
-    }
-    let symbol = request.instrument.provider_symbol.as_str();
-    if symbol.starts_with("spot:") {
-        return Ok(Vec::new());
-    }
+) -> VenueOpenInterestTriple {
+    (
+        binance_sym
+            .and_then(|sym| {
+                aeris_binance_market_adapter::open_interest::fetch_usdm_open_interest(
+                    sym,
+                    period,
+                    maximum_points,
+                    stop,
+                )
+                .ok()
+            })
+            .unwrap_or_default(),
+        bybit_sym
+            .and_then(|sym| {
+                aeris_bybit_market_adapter::open_interest::fetch_linear_open_interest(
+                    sym,
+                    period,
+                    maximum_points,
+                    stop,
+                )
+                .ok()
+            })
+            .unwrap_or_default(),
+        okx_sym
+            .and_then(|sym| {
+                aeris_okx_market_adapter::open_interest::fetch_swap_open_interest(
+                    sym,
+                    period,
+                    maximum_points,
+                    stop,
+                )
+                .ok()
+            })
+            .unwrap_or_default(),
+    )
+}
 
-    let Some((binance_sym, bybit_sym, okx)) = resolve_aggregated_perp_venues(catalog, symbol)
-    else {
-        return Ok(Vec::new());
-    };
-    let okx_sym = okx.map(|(symbol, _)| symbol);
-
-    let period = request.period;
-    let maximum_points = request.maximum_points;
-    let (binance_oi, bybit_oi, okx_oi) = std::thread::scope(|scope| {
-        let b_task = binance_sym.as_deref().map(|sym| {
+#[cfg(not(target_family = "wasm"))]
+fn fetch_venue_open_interest_series(
+    binance_sym: Option<&str>,
+    bybit_sym: Option<&str>,
+    okx_sym: Option<&str>,
+    period: BarPeriod,
+    maximum_points: usize,
+    stop: &Arc<AtomicBool>,
+) -> VenueOpenInterestTriple {
+    std::thread::scope(|scope| {
+        let b_task = binance_sym.map(|sym| {
             scope.spawn(move || {
                 aeris_binance_market_adapter::open_interest::fetch_usdm_open_interest(
                     sym,
@@ -646,7 +687,7 @@ fn fetch_aggregated_open_interest(
                 .ok()
             })
         });
-        let y_task = bybit_sym.as_deref().map(|sym| {
+        let y_task = bybit_sym.map(|sym| {
             scope.spawn(move || {
                 aeris_bybit_market_adapter::open_interest::fetch_linear_open_interest(
                     sym,
@@ -657,7 +698,7 @@ fn fetch_aggregated_open_interest(
                 .ok()
             })
         });
-        let o_task = okx_sym.as_deref().map(|sym| {
+        let o_task = okx_sym.map(|sym| {
             scope.spawn(move || {
                 aeris_okx_market_adapter::open_interest::fetch_swap_open_interest(
                     sym,
@@ -679,7 +720,38 @@ fn fetch_aggregated_open_interest(
                 .and_then(|t| t.join().ok().flatten())
                 .unwrap_or_default(),
         )
-    });
+    })
+}
+
+fn fetch_aggregated_open_interest(
+    catalog: &SharedAggregatedCatalog,
+    request: &aeris_provider_spi::OpenInterestRequest,
+    stop: &Arc<AtomicBool>,
+) -> Result<Vec<aeris_provider_spi::OpenInterestSample>, String> {
+    if stop.load(Ordering::Acquire) {
+        return Err("Aggregated open interest request was cancelled".to_string());
+    }
+    let symbol = request.instrument.provider_symbol.as_str();
+    if symbol.starts_with("spot:") {
+        return Ok(Vec::new());
+    }
+
+    let Some((binance_sym, bybit_sym, okx)) = resolve_aggregated_perp_venues(catalog, symbol)
+    else {
+        return Ok(Vec::new());
+    };
+    let okx_sym = okx.map(|(symbol, _)| symbol);
+
+    let period = request.period;
+    let maximum_points = request.maximum_points;
+    let (binance_oi, bybit_oi, okx_oi) = fetch_venue_open_interest_series(
+        binance_sym.as_deref(),
+        bybit_sym.as_deref(),
+        okx_sym.as_deref(),
+        period,
+        maximum_points,
+        stop,
+    );
 
     if stop.load(Ordering::Acquire) {
         return Err("Aggregated open interest request was cancelled".to_string());
@@ -976,6 +1048,31 @@ fn fetch_venue_catalogs(
     shared_catalogs: &SharedCryptoCatalogs,
     force_refresh: bool,
 ) -> VenueCatalogs {
+    #[cfg(target_family = "wasm")]
+    {
+        VenueCatalogs {
+            binance: shared_catalogs
+                .get_or_fetch_binance_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
+                .ok(),
+            bybit: shared_catalogs
+                .get_or_fetch_bybit_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
+                .ok(),
+            okx: shared_catalogs
+                .get_or_fetch_okx_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
+                .ok(),
+            coinbase: shared_catalogs
+                .get_or_fetch_coinbase_with_timeout(force_refresh, Some(AGGREGATED_VENUE_TIMEOUT))
+                .ok(),
+            hyperliquid: aeris_hyperliquid_market_adapter::fetch_meta_bundle(
+                HyperliquidHttpConfig {
+                    timeout: AGGREGATED_VENUE_TIMEOUT,
+                    ..HyperliquidHttpConfig::default()
+                },
+            )
+            .ok(),
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
     thread::scope(|scope| {
         let binance_task = scope.spawn(|| {
             shared_catalogs

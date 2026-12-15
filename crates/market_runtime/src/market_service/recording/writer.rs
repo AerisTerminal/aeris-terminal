@@ -116,6 +116,15 @@ pub(super) fn spawn_writer(
     events: Receiver<RecorderMessage>,
     controls: Receiver<RecorderControl>,
 ) -> io::Result<JoinHandle<()>> {
+    #[cfg(target_family = "wasm")]
+    {
+        drop((directory, clock, shared, events, controls));
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "market recorder background writer is unavailable on wasm32",
+        ))
+    }
+    #[cfg(not(target_family = "wasm"))]
     thread::Builder::new()
         .name("aeris-market-recorder".to_string())
         .spawn(move || {

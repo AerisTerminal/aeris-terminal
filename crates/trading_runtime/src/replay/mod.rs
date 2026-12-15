@@ -2243,7 +2243,7 @@ fn benchmark_quotes_with_one_open_position() {
         .expect("entry fills");
     assert_eq!(harness.snapshot().expect("position").positions.len(), 1);
     let count = 1_000_u32;
-    let start = std::time::Instant::now();
+    let start = web_time::Instant::now();
     for sequence in 3..count + 3 {
         harness
             .observe_market(observation(

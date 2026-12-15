@@ -2,10 +2,8 @@
 
 use super::ConsumerId;
 use crate::engine::fence::{CommandTag, Epoch, EpochSequence};
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, time::Duration};
+use web_time::Instant;
 
 /// Longest a search or selection may wait for its provider callback. Adapters
 /// answer or reject every command they accept; this bounds a lost callback so a

@@ -30,8 +30,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::TryRecvError,
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 /// Longest wait for one setup reply.
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);

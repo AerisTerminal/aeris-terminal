@@ -92,6 +92,168 @@ pub(super) enum StudyChange<'a> {
     FlushThrottled(Instant),
 }
 
+#[cfg(target_family = "wasm")]
+pub(super) struct WebCoordinator {
+    coordinator: Coordinator<'static>,
+    commands: Receiver<Command>,
+    demand_flushers: Vec<(&'static str, super::DemandFlushPolicy)>,
+    shutdown: Arc<AtomicBool>,
+    recording: Arc<super::recording::MarketRecording>,
+    provider_cancellations: Vec<Arc<AtomicBool>>,
+    stopped: bool,
+}
+
+#[cfg(target_family = "wasm")]
+thread_local! {
+    static WEB_COORDINATORS: std::cell::RefCell<BTreeMap<u64, WebCoordinator>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+#[cfg(target_family = "wasm")]
+static NEXT_WEB_COORDINATOR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(target_family = "wasm")]
+impl WebCoordinator {
+    fn step(&mut self) -> bool {
+        if self.stopped {
+            return false;
+        }
+        if self.shutdown.load(Ordering::Acquire) {
+            self.finish_shutdown();
+            return false;
+        }
+        let mut handled_any = false;
+        for _ in 0..64 {
+            match self.commands.try_recv() {
+                Ok(command) => {
+                    if self.shutdown.load(Ordering::Acquire) {
+                        self.finish_shutdown();
+                        return false;
+                    }
+                    self.coordinator.handle_command(command);
+                    self.coordinator.pending_activity = true;
+                    handled_any = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.finish_shutdown();
+                    return false;
+                }
+            }
+        }
+        self.coordinator.begin_turn();
+        let drain = drain_coordinator_events(&mut self.coordinator);
+        let now = self.coordinator.clock.monotonic();
+        let due = self.coordinator.take_due_timers(now);
+        let active = self.coordinator.pending_activity || handled_any || drain.drained > 0;
+        self.coordinator.pending_activity = false;
+        self.coordinator
+            .process_activity(active, due, &self.demand_flushers);
+        if active || !self.coordinator.dirty_series.is_empty() || due.0 != 0 {
+            self.coordinator.refresh_deadlines();
+        }
+        self.coordinator.signal_pending_consumers();
+        true
+    }
+
+    fn finish_shutdown(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        drain_shutdown_provider_events(&mut self.coordinator);
+        self.coordinator.begin_shutdown();
+        self.recording.close();
+        for cancel in &self.provider_cancellations {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn register_web_coordinator(
+    engine: MarketEngine,
+    channels: OwnedCoordinatorChannels,
+    shutdown: Arc<AtomicBool>,
+    clock: Arc<dyn super::clock::Clock>,
+) -> u64 {
+    let OwnedCoordinatorChannels {
+        commands,
+        providers,
+        liquidation_breakdowns,
+        open_interest_cache,
+        quote_releases,
+        quotes,
+        trading_feed,
+        outbox,
+        recording,
+    } = channels;
+    let provider_cancellations = providers
+        .records
+        .values()
+        .map(|record| Arc::clone(&record.cancellation))
+        .collect();
+    let providers: &'static super::ProviderRuntimeRegistry = Box::leak(Box::new(providers));
+    let dispatch = providers.dispatch();
+    let mut coordinator = Coordinator::with_clock(engine, dispatch, clock);
+    coordinator.liquidation_breakdowns = liquidation_breakdowns;
+    coordinator.open_interest_cache = open_interest_cache;
+    coordinator.quote_releases = Some(quote_releases);
+    coordinator.quotes = quotes;
+    coordinator.trading_feed = trading_feed;
+    coordinator.outbox = outbox;
+    coordinator.recording = super::recording::RecordingTap::attached(Arc::clone(&recording));
+    let demand_flushers = coordinator
+        .providers
+        .records
+        .values()
+        .map(|record| (record.descriptor.id, record.descriptor.demand_flush))
+        .collect::<Vec<_>>();
+    let id = NEXT_WEB_COORDINATOR_ID.fetch_add(1, Ordering::Relaxed);
+    let host = WebCoordinator {
+        coordinator,
+        commands,
+        demand_flushers,
+        shutdown,
+        recording,
+        provider_cancellations,
+        stopped: false,
+    };
+    WEB_COORDINATORS.with(|map| {
+        map.borrow_mut().insert(id, host);
+    });
+    id
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn step_web_coordinator(id: u64) -> bool {
+    WEB_COORDINATORS.with(|map| {
+        let Ok(mut map) = map.try_borrow_mut() else {
+            return true;
+        };
+        let Some(host) = map.get_mut(&id) else {
+            return false;
+        };
+        let keep = host.step();
+        if !keep {
+            map.remove(&id);
+        }
+        keep
+    })
+}
+
+#[cfg(target_family = "wasm")]
+pub(super) fn shutdown_web_coordinator(id: u64) {
+    WEB_COORDINATORS.with(|map| {
+        if let Ok(mut map) = map.try_borrow_mut()
+            && let Some(mut host) = map.remove(&id)
+        {
+            host.finish_shutdown();
+        }
+    });
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn spawn_coordinator(
     engine: MarketEngine,
     channels: OwnedCoordinatorChannels,

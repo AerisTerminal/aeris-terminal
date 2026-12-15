@@ -16,11 +16,8 @@ use aeris_rithmic_protocol_adapter::{
     RithmicPnlPlantMessage, RithmicReportedSide, RithmicRequestKind, RithmicRequestOutcome,
     RithmicSession, RithmicSessionError, RithmicSessionLimits, RithmicUserType, TradeRoutesRequest,
 };
-use std::{
-    collections::BTreeMap,
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, thread, time::Duration};
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 const RITHMIC_TEST_SYSTEM: &str = "Rithmic Test";
 /// Distance of both exits from the fill; wide enough that neither triggers

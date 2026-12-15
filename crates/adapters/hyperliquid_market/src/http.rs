@@ -7,7 +7,6 @@
 //! its independent metadata calls dominate startup.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -17,6 +16,7 @@ use crate::endpoints::HYPERLIQUID_INFO_URL;
 use crate::meta::{HyperliquidCatalog, RawMetaBundle, decode_catalog};
 use crate::statistics::{HyperliquidMarketStatistics, decode_market_statistics};
 use aeris_market_data::BarPeriod;
+use aeris_platform_runtime::{HttpAgent, HttpClientError};
 
 /// Bounds for one info request.
 #[derive(Clone, Copy, Debug)]
@@ -49,7 +49,7 @@ pub fn post_info(
     body: &serde_json::Value,
     config: HyperliquidHttpConfig,
 ) -> Result<Vec<u8>, String> {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    static AGENT: OnceLock<HttpAgent> = OnceLock::new();
     let raw = body.to_string();
     if raw.len() > 64 * 1024 {
         return Err("hyperliquid info request is too large".to_string());
@@ -57,55 +57,48 @@ pub fn post_info(
     crate::budget::spend_info_request(None, HyperliquidRequestPriority::Interactive)?;
     // Catalog requests use the same bounded DNS/transport implementation.
     // This shared agent has no mutable request token; history owns its own client.
-    let agent =
-        AGENT.get_or_init(|| aeris_platform_runtime::CancellableHttpClient::default().into_agent());
-    post_with_agent(agent, raw, config)
+    let agent = AGENT
+        .get_or_init(|| aeris_platform_runtime::CancellableHttpClient::default().into_http_agent());
+    post_with_agent(agent, &raw, config)
 }
 
+pub(crate) type HyperliquidResult<T> = Result<T, String>;
+
 fn post_with_agent(
-    agent: &ureq::Agent,
-    raw: String,
+    agent: &HttpAgent,
+    raw: &str,
     config: HyperliquidHttpConfig,
-) -> Result<Vec<u8>, String> {
-    let mut response = agent
-        .post(HYPERLIQUID_INFO_URL)
-        .config()
-        .timeout_global(Some(config.timeout))
-        .build()
-        .header("Content-Type", "application/json")
-        .send(raw)
+) -> HyperliquidResult<Vec<u8>> {
+    agent
+        .post_json_bytes(
+            HYPERLIQUID_INFO_URL,
+            raw,
+            config.timeout,
+            config.maximum_bytes,
+        )
         .map_err(|error| {
-            if matches!(error, ureq::Error::StatusCode(429)) {
+            if matches!(error, HttpClientError::StatusCode(429)) {
                 crate::budget::provider_limited();
             }
             info_request_error(error)
-        })?;
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(config.maximum_bytes as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "hyperliquid info response is unreadable".to_string())?;
-    if bytes.len() > config.maximum_bytes {
-        return Err("hyperliquid info response exceeds the bound".to_string());
-    }
-    Ok(bytes)
+        })
 }
 
-fn info_request_error(error: ureq::Error) -> String {
-    // Preserve actionable transport/status classes without forwarding response bodies,
-    // URLs, proxy configuration, or arbitrary provider text into engine diagnostics.
+fn info_request_error(error: HttpClientError) -> String {
     match error {
-        ureq::Error::StatusCode(status) => {
+        HttpClientError::StatusCode(status) => {
             format!("hyperliquid info request failed: HTTP {status}")
         }
-        ureq::Error::Timeout(_) => "hyperliquid info request timed out".to_string(),
-        ureq::Error::HostNotFound => "hyperliquid info host could not be resolved".to_string(),
-        ureq::Error::Io(error) => format!("hyperliquid info transport failed: {:?}", error.kind()),
-        ureq::Error::ConnectionFailed => "hyperliquid info connection failed".to_string(),
-        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "hyperliquid info TLS failed".to_string(),
-        _ => "hyperliquid info request failed".to_string(),
+        HttpClientError::Timeout => "hyperliquid info request timed out".to_string(),
+        HttpClientError::HostNotFound => "hyperliquid info host could not be resolved".to_string(),
+        HttpClientError::Io(kind) => format!("hyperliquid info transport failed: {kind:?}"),
+        HttpClientError::ConnectionFailed => "hyperliquid info connection failed".to_string(),
+        HttpClientError::Tls => "hyperliquid info TLS failed".to_string(),
+        HttpClientError::Unreadable => "hyperliquid info response is unreadable".to_string(),
+        HttpClientError::ResponseTooLarge => {
+            "hyperliquid info response exceeds the bound".to_string()
+        }
+        HttpClientError::Transport => "hyperliquid info request failed".to_string(),
     }
 }
 
@@ -397,8 +390,8 @@ impl HyperliquidHttpClient {
         let interval = hyperliquid_interval_for_period(request.period)?;
         crate::budget::spend_info_request(Some(stop), request.priority)?;
         let bytes = post_with_agent(
-            self.0.agent(),
-            serde_json::json!({
+            self.0.http_agent(),
+            &serde_json::json!({
                 "type": "candleSnapshot",
                 "req": {
                     "coin": request.wire_coin,
@@ -428,6 +421,73 @@ impl HyperliquidHttpClient {
     }
 }
 
+/// Fetches a bounded candle page over the browser `fetch` API on `wasm32`.
+///
+/// # Errors
+/// Returns transport, cancellation, or validated provider payload errors.
+#[cfg(target_family = "wasm")]
+pub async fn fetch_candle_snapshot_web(
+    request: &CandleSnapshotRequest<'_>,
+    stop: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> HyperliquidResult<HyperliquidCandlePage> {
+    if stop.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("hyperliquid candle request cancelled".to_string());
+    }
+    if request.wire_coin.trim().is_empty()
+        || request.wire_coin.len() > 96
+        || request.start_millis < 0
+        || request.end_millis <= request.start_millis
+    {
+        return Err("hyperliquid candle request is invalid".to_string());
+    }
+    let interval = hyperliquid_interval_for_period(request.period)?;
+    crate::budget::spend_info_request(Some(stop), request.priority)?;
+    let body = serde_json::json!({
+        "type": "candleSnapshot",
+        "req": {
+            "coin": request.wire_coin,
+            "interval": interval,
+            "startTime": request.start_millis,
+            "endTime": request.end_millis,
+        },
+    })
+    .to_string();
+    let response = aeris_platform_runtime::fetch_bytes(
+        "POST",
+        HYPERLIQUID_INFO_URL,
+        &[("Content-Type", "application/json")],
+        Some(body.as_bytes()),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if response.body.len() > request.config.maximum_bytes {
+        return Err("hyperliquid info response exceeds the bound".to_string());
+    }
+    if response.status == 429 {
+        crate::budget::provider_limited();
+        return Err("hyperliquid info request failed: HTTP 429".to_string());
+    }
+    if !(200..300).contains(&response.status) {
+        return Err(format!(
+            "hyperliquid info request failed: HTTP {}",
+            response.status
+        ));
+    }
+    let text = String::from_utf8(response.body)
+        .map_err(|_| "hyperliquid info response is malformed".to_string())?;
+    let payload = serde_json::value::RawValue::from_string(text)
+        .map_err(|_| "hyperliquid info response is malformed".to_string())?;
+    let page = decode_candle_page(
+        &payload,
+        request.period,
+        request.price_scale,
+        request.quantity_scale,
+        request.now_millis,
+    )?;
+    crate::budget::charge_candles(page.bars.len() + usize::from(page.forming.is_some()));
+    Ok(page)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,19 +496,15 @@ mod tests {
     #[test]
     fn request_failures_preserve_status_without_forwarding_transport_text() {
         assert_eq!(
-            info_request_error(ureq::Error::StatusCode(429)),
+            info_request_error(HttpClientError::StatusCode(429)),
             "hyperliquid info request failed: HTTP 429"
         );
-        let error = std::io::Error::new(
-            std::io::ErrorKind::ConnectionReset,
-            "private proxy configuration",
-        );
         assert_eq!(
-            info_request_error(ureq::Error::Io(error)),
+            info_request_error(HttpClientError::Io(std::io::ErrorKind::ConnectionReset)),
             "hyperliquid info transport failed: ConnectionReset"
         );
         assert_eq!(
-            info_request_error(ureq::Error::BadUri("private URL".to_string())),
+            info_request_error(HttpClientError::Transport),
             "hyperliquid info request failed"
         );
     }
@@ -541,8 +597,8 @@ mod tests {
     #[test]
     #[ignore = "drives the live Hyperliquid public info endpoint"]
     fn live_three_day_candle_snapshot_decodes() {
-        let now_millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now_millis = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .expect("system clock")
             .as_millis();
         let now_millis = i64::try_from(now_millis).expect("millis fit");
@@ -574,8 +630,8 @@ mod tests {
     #[test]
     #[ignore = "drives the live Hyperliquid public info endpoint"]
     fn live_month_candle_snapshot_decodes() {
-        let now_millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let now_millis = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .expect("system clock")
             .as_millis();
         let now_millis = i64::try_from(now_millis).expect("millis fit");

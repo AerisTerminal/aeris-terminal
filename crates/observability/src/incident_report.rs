@@ -10,8 +10,8 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum queued runtime incidents waiting for the background uploader.
 pub const INCIDENT_CHANNEL_CAPACITY: usize = 32;

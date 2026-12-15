@@ -1941,9 +1941,11 @@ impl TerminalApp {
     pub(super) fn open_download_page(&mut self, cx: &mut Context<Self>) {
         cx.background_executor()
             .spawn(async {
-                if let Err(error) = aeris_platform_runtime::open_system_browser(
-                    aeris_release_lifecycle::DOWNLOAD_PAGE_URL,
-                ) {
+                #[cfg(target_family = "wasm")]
+                const DOWNLOAD_URL: &str = "https://aeristerminal.com/download/";
+                #[cfg(not(target_family = "wasm"))]
+                const DOWNLOAD_URL: &str = aeris_release_lifecycle::DOWNLOAD_PAGE_URL;
+                if let Err(error) = aeris_platform_runtime::open_system_browser(DOWNLOAD_URL) {
                     diagnostic!("Aeris download page could not open: {error}");
                 }
             })
@@ -2899,6 +2901,7 @@ impl TerminalApp {
     ) {
         let next_active_id = match self.tabs.close_plan(tab_id) {
             TabClose::LastTab => {
+                #[cfg(not(target_family = "wasm"))]
                 if self.claim_close(cx) {
                     window.remove_window();
                 }

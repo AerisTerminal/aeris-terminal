@@ -1,8 +1,10 @@
 //! Bounded operating-system user-notification delivery.
 
+#[cfg(not(target_family = "wasm"))]
 use aeris_observability::diagnostic;
+use std::fmt;
+#[cfg(not(target_family = "wasm"))]
 use std::{
-    fmt,
     sync::{OnceLock, mpsc},
     thread,
 };
@@ -12,6 +14,7 @@ pub const APPLICATION_IDENTIFIER: &str = "com.aeris.desktop";
 /// The name the operating system shows for that identity.
 pub const APPLICATION_NAME: &str = "Aeris Terminal";
 
+#[cfg(not(target_family = "wasm"))]
 const NOTIFICATION_CAPACITY: usize = 32;
 const MAXIMUM_TITLE_BYTES: usize = 128;
 const MAXIMUM_BODY_BYTES: usize = 1_024;
@@ -64,10 +67,12 @@ impl fmt::Display for NativeUserNotificationError {
 
 impl std::error::Error for NativeUserNotificationError {}
 
+#[cfg(not(target_family = "wasm"))]
 struct NotificationDispatcher {
     sender: mpsc::SyncSender<NativeUserNotification>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 static DISPATCHER: OnceLock<Result<NotificationDispatcher, NativeUserNotificationError>> =
     OnceLock::new();
 
@@ -82,19 +87,37 @@ static DISPATCHER: OnceLock<Result<NotificationDispatcher, NativeUserNotificatio
 pub fn try_send_user_notification(
     notification: NativeUserNotification,
 ) -> Result<(), NativeUserNotificationError> {
-    let dispatcher = DISPATCHER
-        .get_or_init(start_dispatcher)
-        .as_ref()
-        .map_err(|error| *error)?;
-    dispatcher
-        .sender
-        .try_send(notification)
-        .map_err(|error| match error {
-            mpsc::TrySendError::Full(_) => NativeUserNotificationError::QueueFull,
-            mpsc::TrySendError::Disconnected(_) => NativeUserNotificationError::WorkerUnavailable,
-        })
+    #[cfg(target_family = "wasm")]
+    {
+        if web_sys::Notification::permission() == web_sys::NotificationPermission::Granted {
+            let options = web_sys::NotificationOptions::new();
+            options.set_body(&notification.body);
+            drop(web_sys::Notification::new_with_options(
+                &notification.title,
+                &options,
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let dispatcher = DISPATCHER
+            .get_or_init(start_dispatcher)
+            .as_ref()
+            .map_err(|error| *error)?;
+        dispatcher
+            .sender
+            .try_send(notification)
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => NativeUserNotificationError::QueueFull,
+                mpsc::TrySendError::Disconnected(_) => {
+                    NativeUserNotificationError::WorkerUnavailable
+                }
+            })
+    }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn start_dispatcher() -> Result<NotificationDispatcher, NativeUserNotificationError> {
     let (sender, receiver) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
     thread::Builder::new()
@@ -104,6 +127,7 @@ fn start_dispatcher() -> Result<NotificationDispatcher, NativeUserNotificationEr
     Ok(NotificationDispatcher { sender })
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn notification_worker(receiver: &mpsc::Receiver<NativeUserNotification>) {
     #[cfg(target_os = "windows")]
     if let Ok(root) = crate::active_data_root() {

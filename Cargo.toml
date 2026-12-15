@@ -48,7 +48,8 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 chrono-tz = { version = "=0.10.4", default-features = false, features = ["std"] }
 embed-resource = "=3.0.12"
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
-getrandom = "=0.4.3"
+getrandom = { version = "=0.4.3", features = ["wasm_js"] }
+js-sys = "=0.3.107"
 # GPUI's own raster type; pinned to the version GPUI resolves so frames share one type.
 image = { version = "=0.25.10", default-features = false }
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
@@ -67,6 +68,10 @@ same-file = "=1.0.6"
 webpki-roots = "=1.0.12"
 sha2 = "=0.11.3"
 wasmi = { version = "=2.0.5", default-features = false, features = ["stable", "std", "validate", "deterministic", "portable-dispatch"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", default-features = false }
+web-time = "=1.1.0"
 sys-locale = "=0.3.2"
 sysinfo = { version = "=0.40.5", default-features = false, features = ["system"] }
 windows-sys = { version = "=0.101.0", default-features = false }
@@ -101,11 +106,11 @@ unicode-segmentation = "=1.13.3"
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "29358526635178823e10facbc4c0d1f713deeb0f", version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "29358526635178823e10facbc4c0d1f713deeb0f", version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled"] }
-aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
-aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
-aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
-aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0", features = ["gpui-backend"] }
-aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "f98d5133ea8def5ccfc797b09dc5597c1e51d58f", version = "=0.3.0" }
+aeris_charts_engine = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "cacabe1f9609834a2c2840f24c6dc4181ceea1ec", version = "=0.3.0" }
+aeris_charts_indicators = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "cacabe1f9609834a2c2840f24c6dc4181ceea1ec", version = "=0.3.0" }
+aeris_charts_render = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "cacabe1f9609834a2c2840f24c6dc4181ceea1ec", version = "=0.3.0" }
+aeris_charts_render_gpui = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "cacabe1f9609834a2c2840f24c6dc4181ceea1ec", version = "=0.3.0", features = ["gpui-backend"] }
+aeris_charts_native = { git = "https://github.com/AerisTerminal/aeris-charts.git", rev = "cacabe1f9609834a2c2840f24c6dc4181ceea1ec", version = "=0.3.0" }
 
 # Exercise the full sandbox fuel budget without interpreting each instruction in debug mode.
 [profile.test.package.wasmi]

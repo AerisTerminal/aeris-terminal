@@ -52,12 +52,8 @@ use gpui::{
 };
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::{
-    cell::Cell,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+use web_time::Instant;
 
 const HEADER_HEIGHT: f32 = 24.0;
 /// Fixed L1 / spread / tick-grouping strip above the column headers (replaces the jumping

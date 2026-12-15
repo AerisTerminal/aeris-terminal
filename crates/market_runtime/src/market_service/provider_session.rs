@@ -7,8 +7,9 @@
 use std::{
     collections::BTreeMap,
     sync::mpsc::{SyncSender, TrySendError},
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use crate::engine::fence::{Epoch, EpochSequence, ProviderTag};
 

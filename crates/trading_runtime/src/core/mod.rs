@@ -719,7 +719,12 @@ pub struct TradingService {
 
 pub(crate) struct TradingRuntime {
     stopping: Arc<AtomicBool>,
+    #[cfg(not(target_family = "wasm"))]
     worker: Mutex<Option<thread::JoinHandle<()>>>,
+    #[cfg(target_family = "wasm")]
+    inline_core: Mutex<Option<TradingCore>>,
+    #[cfg(target_family = "wasm")]
+    inline_receiver: Mutex<mpsc::Receiver<Command>>,
     market_feed: Arc<MarketFeedInbox>,
     pub(crate) venue_inbox: Arc<VenueInbox>,
     /// The paged order-history reader on its own read-only connection; `None` for the
@@ -818,6 +823,7 @@ impl TradingService {
     ///
     /// # Errors
     /// Returns an error when configuration, storage, migration, or worker startup fails.
+    #[cfg(target_family = "wasm")]
     pub fn start(config: TradingServiceConfig) -> Result<Self, StoreError> {
         let retention = config.retention.validate()?;
         let execution = config
@@ -826,7 +832,6 @@ impl TradingService {
             .map_err(|error| StoreError::Other(error.to_string()))?;
         let (commands, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
         let commands = Arc::new(commands);
-        let (started_tx, started_rx) = mpsc::sync_channel(REPLY_CAPACITY);
         let database_path = config.database_path;
         let history_path = crate::history::history_database_path(&database_path);
         let clock = config.clock;
@@ -838,6 +843,58 @@ impl TradingService {
         let coordinator_market_feed = Arc::clone(&market_feed);
         let venue_inbox = VenueInbox::new(Arc::downgrade(&commands), Arc::clone(&stopping));
         let coordinator_venue_inbox = Arc::downgrade(&venue_inbox);
+        let coordinator = TradingCore::open(
+            &database_path,
+            retention,
+            clock,
+            execution,
+            coordinator_venue_inbox,
+            coordinator_market_feed,
+        )?;
+        let history_reader = history_path
+            .map(|path| crate::history::HistoryReader::start(&path))
+            .transpose()
+            .map_err(StoreError::Other)?;
+        Ok(Self {
+            commands,
+            runtime: Arc::new(TradingRuntime {
+                stopping,
+                inline_core: Mutex::new(Some(coordinator)),
+                inline_receiver: Mutex::new(receiver),
+                market_feed,
+                venue_inbox,
+                history_reader: Mutex::new(history_reader),
+                #[cfg(feature = "test-observability")]
+                history_reads: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        })
+    }
+
+    /// Starts the trading owner thread and opens or migrates the durable store.
+    ///
+    /// # Errors
+    /// Returns an error when configuration, storage, migration, or worker startup fails.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn start(config: TradingServiceConfig) -> Result<Self, StoreError> {
+        let retention = config.retention.validate()?;
+        let execution = config
+            .execution
+            .validate()
+            .map_err(|error| StoreError::Other(error.to_string()))?;
+        let (commands, receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
+        let commands = Arc::new(commands);
+        let database_path = config.database_path;
+        let history_path = crate::history::history_database_path(&database_path);
+        let clock = config.clock;
+        let stopping = Arc::new(AtomicBool::new(false));
+        let market_feed = Arc::new(MarketFeedInbox::new(
+            Arc::downgrade(&commands),
+            Arc::clone(&stopping),
+        ));
+        let coordinator_market_feed = Arc::clone(&market_feed);
+        let venue_inbox = VenueInbox::new(Arc::downgrade(&commands), Arc::clone(&stopping));
+        let coordinator_venue_inbox = Arc::downgrade(&venue_inbox);
+        let (started_tx, started_rx) = mpsc::sync_channel(REPLY_CAPACITY);
         let worker = thread::Builder::new()
             .name(service::owner::OWNER_THREAD_NAME.to_string())
             .spawn(move || {
@@ -864,9 +921,6 @@ impl TradingService {
         started_rx
             .recv()
             .map_err(|_| "trading owner stopped during startup".to_string())??;
-        // The history reader serves paged queries on its own read-only connection, off the
-        // owner thread. It opens after the owner has created/migrated the database file; a
-        // failure fails the service start (the owner handle drops and stops).
         let history_reader = history_path
             .map(|path| crate::history::HistoryReader::start(&path))
             .transpose()
@@ -1505,7 +1559,34 @@ impl TradingService {
             .expect("owner checkpoints after release");
     }
 
-    fn shutdown_with_deadline(&self, timeout: Option<Duration>) -> Result<(), String> {
+    #[cfg(target_family = "wasm")]
+    fn shutdown_with_deadline(&self, _timeout: Option<Duration>) -> crate::StoreOpResult {
+        if self.runtime.stopping.swap(true, Ordering::AcqRel) {
+            return Err("trading owner shutdown is already in progress".to_string());
+        }
+        self.runtime.venue_inbox.wake_stopped();
+        let (reply_tx, reply_rx) = mpsc::sync_channel(REPLY_CAPACITY);
+        let mut guard = self
+            .runtime
+            .inline_core
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(mut core) = guard.take() {
+            let now = core.clock.wall_unix_nanos();
+            core.handle(Command::Shutdown(reply_tx), now);
+        }
+        self.runtime
+            .history_reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        reply_rx
+            .recv()
+            .map_err(|_| "trading owner stopped before checkpointing".to_string())?
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn shutdown_with_deadline(&self, timeout: Option<Duration>) -> crate::StoreOpResult {
         if self.runtime.stopping.swap(true, Ordering::AcqRel) {
             return Err("trading owner shutdown is already in progress".to_string());
         }
@@ -1540,7 +1621,6 @@ impl TradingService {
                 let result = reply_rx
                     .recv()
                     .map_err(|_| "trading owner stopped before checkpointing".to_string())?;
-                // The owner has stopped; the history reader's thread stops with it.
                 self.runtime
                     .history_reader
                     .lock()
@@ -1565,13 +1645,49 @@ impl TradingService {
         if self.runtime.stopping.load(Ordering::Acquire) {
             return Err("trading owner is stopping".to_string());
         }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(REPLY_CAPACITY);
-        match self.commands.try_send(command(reply_tx)) {
-            Ok(()) => reply_rx
+        #[cfg(target_family = "wasm")]
+        {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(REPLY_CAPACITY);
+            let mut guard = self
+                .runtime
+                .inline_core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(core) = guard.as_mut() else {
+                return Err("trading owner is unavailable".to_string());
+            };
+            if let Ok(receiver) = self.runtime.inline_receiver.lock() {
+                while let Ok(queued) = receiver.try_recv() {
+                    let now = core.clock.wall_unix_nanos();
+                    if !core.handle(queued, now) {
+                        guard.take();
+                        return Err("trading owner stopped before replying".to_string());
+                    }
+                    core.publish_changes(TradingEventCause::Market);
+                }
+            }
+            let now = core.clock.wall_unix_nanos();
+            let keep_running = core.handle(command(reply_tx), now);
+            core.publish_changes(TradingEventCause::Command);
+            if !keep_running {
+                guard.take();
+            }
+            reply_rx
                 .recv()
-                .map_err(|_| "trading owner stopped before replying".to_string())?,
-            Err(TrySendError::Full(_)) => Err("trading command queue is full".to_string()),
-            Err(TrySendError::Disconnected(_)) => Err("trading owner is unavailable".to_string()),
+                .map_err(|_| "trading owner stopped before replying".to_string())?
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(REPLY_CAPACITY);
+            match self.commands.try_send(command(reply_tx)) {
+                Ok(()) => reply_rx
+                    .recv()
+                    .map_err(|_| "trading owner stopped before replying".to_string())?,
+                Err(TrySendError::Full(_)) => Err("trading command queue is full".to_string()),
+                Err(TrySendError::Disconnected(_)) => {
+                    Err("trading owner is unavailable".to_string())
+                }
+            }
         }
     }
 }

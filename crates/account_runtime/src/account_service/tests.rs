@@ -1248,14 +1248,14 @@ fn cancelling_login_releases_the_loopback_listener_promptly() {
         .expect("loopback redirect carries its bound port");
 
     service.cancel_login(5).expect("cancel succeeds");
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = web_time::Instant::now() + Duration::from_secs(2);
     loop {
         match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))) {
             Ok(listener) => {
                 drop(listener);
                 break;
             }
-            Err(_) if std::time::Instant::now() < deadline => {
+            Err(_) if web_time::Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(error) => {
@@ -1445,10 +1445,10 @@ fn profile_photo_loads_once_for_the_signed_in_address_and_clears_on_sign_out() {
         "refresh-ada",
         &vault,
     ));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = web_time::Instant::now() + Duration::from_secs(5);
     while service.account_status().photo != ProfilePhotoStatus::Loaded(photo_fixture()) {
         assert!(
-            std::time::Instant::now() < deadline,
+            web_time::Instant::now() < deadline,
             "the profile photo must load"
         );
         std::thread::sleep(Duration::from_millis(5));
@@ -1474,7 +1474,7 @@ fn profile_photo_loads_once_for_the_signed_in_address_and_clears_on_sign_out() {
 fn a_replaced_photo_address_drops_the_previous_fetch() {
     let service = service();
     signed_in_with_photo(&service, "ada");
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     let first = {
         let mut state = service.state.lock().expect("account state locks");
         let first = reconcile_profile_photo(&mut state, now).expect("first photo fetch is due");
@@ -1500,16 +1500,15 @@ fn a_replaced_photo_address_drops_the_previous_fetch() {
 fn a_failed_photo_fetch_waits_out_the_retry_delay() {
     let service = service();
     signed_in_with_photo(&service, "ada");
-    let now = std::time::Instant::now();
+    let now = web_time::Instant::now();
     let fetch = reconcile_profile_photo(&mut service.state.lock().expect("state locks"), now)
         .expect("photo fetch is due");
     service.complete_photo_fetch(fetch.sequence, Err("unreachable".to_string()));
     let mut state = service.state.lock().expect("account state locks");
-    assert!(reconcile_profile_photo(&mut state, std::time::Instant::now()).is_none());
+    assert!(reconcile_profile_photo(&mut state, web_time::Instant::now()).is_none());
     assert_eq!(state.view.photo, ProfilePhotoStatus::Absent);
     assert!(
-        reconcile_profile_photo(&mut state, std::time::Instant::now() + PHOTO_RETRY_DELAY)
-            .is_some()
+        reconcile_profile_photo(&mut state, web_time::Instant::now() + PHOTO_RETRY_DELAY).is_some()
     );
 }
 
@@ -1519,7 +1518,7 @@ fn signed_out_sessions_fetch_no_photo() {
     signed_in_with_photo(&service, "ada");
     let mut state = service.state.lock().expect("account state locks");
     state.view.state = AccountSessionState::ReauthenticationRequired;
-    assert!(reconcile_profile_photo(&mut state, std::time::Instant::now()).is_none());
+    assert!(reconcile_profile_photo(&mut state, web_time::Instant::now()).is_none());
     assert_eq!(state.view.photo, ProfilePhotoStatus::Absent);
 }
 

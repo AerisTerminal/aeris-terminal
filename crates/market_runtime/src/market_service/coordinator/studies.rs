@@ -604,7 +604,7 @@ impl Coordinator<'_> {
     }
 
     pub(in super::super) fn flush_throttled_studies(&mut self) {
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         match self.execute_study_change(StudyChange::FlushThrottled(now)) {
             Ok(batch) => {
                 if !batch.executed.is_empty() {

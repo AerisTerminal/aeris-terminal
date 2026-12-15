@@ -14,8 +14,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use tungstenite::{
     Connector, Message, WebSocket, protocol::WebSocketConfig, stream::MaybeTlsStream,

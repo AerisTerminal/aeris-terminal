@@ -355,7 +355,7 @@ fn working_set_and_snapshot_stay_bounded_at_50000_orders() {
         LOAD_FILLS,
     );
     let service = load_service(&directory);
-    let started = std::time::Instant::now();
+    let started = web_time::Instant::now();
     let subscription = service.subscribe().expect("subscribe");
     let initial = subscription
         .recv_timeout(Duration::from_secs(10))

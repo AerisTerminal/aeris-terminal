@@ -5102,8 +5102,8 @@ fn pane_harness_secret_bearing_restore_failure_redacts_notice_and_diagnostic(
     let root = std::env::temp_dir().join(format!(
         "aeris-notice-test-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .expect("test clock")
             .as_nanos()
     ));

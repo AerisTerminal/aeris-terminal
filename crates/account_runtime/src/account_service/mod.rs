@@ -23,8 +23,9 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::model::{
     AccountId, MAXIMUM_PROFILE_EMAIL_BYTES, MAXIMUM_PROFILE_NAME_BYTES,
@@ -565,7 +566,7 @@ impl AccountService {
     ///
     /// Returns a redacted error only if the bounded quiesce-claim counter is
     /// exhausted.
-    pub fn begin_refresh_quiesce(&self) -> Result<AccountRefreshQuiesce, String> {
+    pub fn begin_refresh_quiesce(&self) -> crate::AccountOpResult<AccountRefreshQuiesce> {
         let mut lifecycle = self
             .refresh_lifecycle
             .lock()

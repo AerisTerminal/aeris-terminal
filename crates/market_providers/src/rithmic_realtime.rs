@@ -10,8 +10,9 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use aeris_contracts::{InstallProviderInstrument, ProviderContractMetadata};
 use aeris_market_data::{
@@ -3301,8 +3302,8 @@ mod tests {
         cell::{Cell, RefCell},
         num::{NonZeroU64, NonZeroUsize},
         sync::mpsc,
-        time::Instant,
     };
+    use web_time::Instant;
 
     use super::{
         CatalogCommands, CatalogDispatchFailure, CatalogIssuer, CatalogSearchRequest,

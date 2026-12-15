@@ -15,8 +15,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use aeris_hyperliquid_market_adapter::{
     CandleSnapshotRequest, HYPERLIQUID_BUDGET_EXHAUSTED, HyperliquidCandlePage,

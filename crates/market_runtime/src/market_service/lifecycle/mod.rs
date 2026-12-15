@@ -6,8 +6,8 @@ pub(super) use trade_model::TradeModel;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
-    time::Instant,
 };
+use web_time::Instant;
 
 use crate::engine::ProviderGeneration;
 use crate::engine::fence::{Epoch, ProviderTag};

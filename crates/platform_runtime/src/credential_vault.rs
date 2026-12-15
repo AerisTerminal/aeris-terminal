@@ -6,6 +6,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
+#[cfg(not(target_family = "wasm"))]
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use keyring::{Entry, Error as KeyringError};
@@ -15,6 +16,7 @@ use keyring::{Entry, Error as KeyringError};
 /// enforces it so a secret that saves on one platform saves on all of them.
 pub const MAX_SECRET_BYTES: usize = 2_560;
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 static NATIVE_CREDENTIAL_ACCESS: Mutex<()> = Mutex::new(());
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -312,7 +314,54 @@ impl CredentialVault for NativeCredentialVault {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(target_family = "wasm")]
+static WASM_SESSION_VAULT: std::sync::OnceLock<
+    Mutex<std::collections::BTreeMap<(String, String), Vec<u8>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(target_family = "wasm")]
+impl CredentialVault for NativeCredentialVault {
+    type Error = NativeCredentialVaultError;
+
+    fn store(&self, key: &str, secret: &[u8]) -> Result<(), Self::Error> {
+        if secret.len() > MAX_SECRET_BYTES {
+            return Err(NativeCredentialVaultError::SecretTooLarge);
+        }
+        validate_identifier(key).map_err(|()| NativeCredentialVaultError::InvalidKey)?;
+        let map = WASM_SESSION_VAULT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+        let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut previous) =
+            guard.insert((self.service.clone(), key.to_string()), secret.to_vec())
+        {
+            previous.fill(0);
+        }
+        Ok(())
+    }
+
+    fn load(&self, key: &str) -> Result<Option<Vec<u8>>, Self::Error> {
+        validate_identifier(key).map_err(|()| NativeCredentialVaultError::InvalidKey)?;
+        let map = WASM_SESSION_VAULT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+        let guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(guard.get(&(self.service.clone(), key.to_string())).cloned())
+    }
+
+    fn delete(&self, key: &str) -> Result<(), Self::Error> {
+        validate_identifier(key).map_err(|()| NativeCredentialVaultError::InvalidKey)?;
+        let map = WASM_SESSION_VAULT.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()));
+        let mut guard = map.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut previous) = guard.remove(&(self.service.clone(), key.to_string())) {
+            previous.fill(0);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_family = "wasm"
+)))]
 impl CredentialVault for NativeCredentialVault {
     type Error = NativeCredentialVaultError;
 
@@ -341,6 +390,7 @@ fn backend_identifier(kind: &str, identifier: &str) -> String {
     previous_backend_identifier("aeris", kind, identifier)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn previous_backend_identifier(namespace: &str, kind: &str, identifier: &str) -> String {
     format!(
         "{namespace}-v1-{kind}-{}",
@@ -353,6 +403,7 @@ fn legacy_backend_identifier(kind: &str, identifier: &str) -> String {
     previous_backend_identifier("axiusflow", kind, identifier)
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn legacy_services(service: &str) -> &'static [(&'static str, &'static str)] {
     match service {
         "com.aeris.account" => &[

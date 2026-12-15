@@ -6,8 +6,9 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     InstrumentContractMetadata, InstrumentDescriptor, RITHMIC_APPLICATION_NAME,

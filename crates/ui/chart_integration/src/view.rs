@@ -75,9 +75,10 @@ use gpui::{
 use num_traits::ToPrimitive;
 use order_flow::OrderFlowChartState;
 use std::fmt;
+use std::time::Duration;
 #[cfg(feature = "diagnostics")]
-use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use web_time::Instant;
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// How often the surface wakes itself so the candle countdown keeps moving.
 const CHART_CLOCK_INTERVAL: Duration = Duration::from_secs(1);

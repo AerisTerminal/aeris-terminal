@@ -416,7 +416,8 @@ mod tests {
     #[test]
     #[ignore = "manual performance measurement"]
     fn benchmark_50k_order_lookup() {
-        use std::{hint::black_box, time::Instant};
+        use std::hint::black_box;
+        use web_time::Instant;
 
         let mut book = OrderBook::default();
         for number in 0..50_000 {

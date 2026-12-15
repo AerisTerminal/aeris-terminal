@@ -60,12 +60,12 @@ fn run_launcher(mut command: std::process::Command, url: &str) -> Result<(), Str
         let _ = writeln!(stdin, "{url}");
     }
     drop(child.stdin.take());
-    let deadline = std::time::Instant::now() + LAUNCHER_TIMEOUT;
+    let deadline = web_time::Instant::now() + LAUNCHER_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                if web_time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err("system browser could not be opened".to_string());
@@ -125,7 +125,29 @@ fn spawn_browser(url: &str) -> Result<(), String> {
             .map(|_| ())
             .map_err(|_| "system browser could not be opened".to_string())
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", unix)))]
+    #[cfg(target_family = "wasm")]
+    {
+        let window =
+            web_sys::window().ok_or_else(|| "system browser could not be opened".to_string())?;
+        if window
+            .open_with_url_and_target(url, "_blank")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return Ok(());
+        }
+        window
+            .location()
+            .assign(url)
+            .map_err(|_| "system browser could not be opened".to_string())
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        unix,
+        target_family = "wasm"
+    )))]
     {
         let _ = url;
         Err("system browser could not be opened".to_string())
@@ -192,7 +214,7 @@ mod launcher_tests {
     #[test]
     fn hung_launcher_is_killed_and_reported() {
         let command = launcher_command("powershell.exe", "Start-Sleep -Seconds 120");
-        let started = std::time::Instant::now();
+        let started = web_time::Instant::now();
         assert_eq!(
             run_launcher(command, "https://auth.example.test/sign-in?x=1&y=2"),
             Err("system browser could not be opened".to_string())

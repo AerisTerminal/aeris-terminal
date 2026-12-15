@@ -480,6 +480,16 @@ fn workspace_caption_control(
     }
 }
 
+#[cfg(target_family = "wasm")]
+pub(super) fn workspace_window_controls(
+    _terminal: &Entity<TerminalApp>,
+    _window: &Window,
+    _theme: &AerisTheme,
+) -> Div {
+    div().h_full()
+}
+
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn workspace_window_controls(
     terminal: &Entity<TerminalApp>,
     window: &Window,

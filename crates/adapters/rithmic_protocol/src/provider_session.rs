@@ -36,8 +36,9 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 const PROVIDER_ID: &str = "rithmic";
 const SYSTEM_ID: &str = "RITHMIC_TEST";

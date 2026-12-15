@@ -20,8 +20,9 @@ use std::{
         mpsc::{Receiver, SyncSender, TrySendError},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aeris_contracts::{InstallProviderInstrument, ProviderContractMetadata};
 use aeris_hyperliquid_market_adapter::{
@@ -687,6 +688,244 @@ pub(crate) fn run(
         if lifecycle(HyperliquidRealtimeEvent::Disconnected(generation)) {
             return;
         }
+    }
+}
+
+/// Cooperative browser WebSocket session loop for Hyperliquid on `wasm32`.
+#[cfg(target_family = "wasm")]
+pub(crate) async fn run_web(
+    controls: Receiver<HyperliquidRealtimeControl>,
+    events: SyncSender<Fenced<ProviderTag, HyperliquidRealtimeEvent>>,
+    stop: Arc<AtomicBool>,
+    ws_generation: Arc<AtomicU64>,
+    wake: ProviderCoordinatorWake,
+) {
+    let mut demand = HyperliquidDemand::default();
+    let mut pending_epoch = None;
+    while let Some(sink) =
+        wait_for_session_web(&controls, &stop, &mut demand, &mut pending_epoch).await
+    {
+        let generation = sink.epoch.get().get();
+        ws_generation.store(generation, Ordering::Release);
+        let output = RealtimeEventSink {
+            events: RealtimeEventChannel::Bound {
+                events: &events,
+                sink,
+            },
+            stop: &stop,
+            wake: &wake,
+        };
+        if emit_lifecycle_web(
+            &events,
+            HyperliquidRealtimeEvent::Connecting(generation),
+            &stop,
+            &wake,
+            sink,
+        )
+        .await
+        {
+            return;
+        }
+        let connection = MarketSocket::connect(HYPERLIQUID_WS_URL, CONNECT_TIMEOUT, &stop)
+            .map_err(|error| error.to_string());
+        match connection {
+            Ok((mut socket, _shutdown)) => {
+                let open_deadline = Instant::now() + CONNECT_TIMEOUT;
+                let mut opened = false;
+                while !stop.load(Ordering::Acquire) && Instant::now() < open_deadline {
+                    if socket.is_open() {
+                        opened = true;
+                        break;
+                    }
+                    if let Err(error) = socket.read_event(Instant::now())
+                        && !error.is_read_timeout()
+                    {
+                        break;
+                    }
+                    aeris_platform_runtime::sleep_ms(16).await;
+                }
+                if !opened {
+                    socket.close();
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    diagnostic!("Aeris Hyperliquid web socket open timed out");
+                    if emit(
+                        &events,
+                        HyperliquidRealtimeEvent::Recovering(generation),
+                        &stop,
+                        &wake,
+                        sink,
+                    ) {
+                        return;
+                    }
+                } else {
+                    diagnostic!("Aeris Hyperliquid web market session opened epoch={generation}");
+                    match run_session_web(&mut socket, generation, &mut demand, &controls, &output)
+                        .await
+                    {
+                        SessionExit::Closed if !wake.overflowed("hyperliquid", generation) => {
+                            return;
+                        }
+                        SessionExit::Closed => {}
+                        SessionExit::Parked => {
+                            diagnostic!("Aeris Hyperliquid realtime parked by demand owner");
+                        }
+                        SessionExit::Replaced(next_sink) => {
+                            pending_epoch = Some(next_sink);
+                        }
+                        SessionExit::Reconnect(reason) => {
+                            if stop.load(Ordering::Acquire) {
+                                return;
+                            }
+                            diagnostic!("Aeris Hyperliquid realtime reconnecting: {reason}");
+                        }
+                        #[cfg(feature = "probe")]
+                        SessionExit::ProbeFailure(_) => {}
+                    }
+                }
+            }
+            Err(error) => {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                diagnostic!("Aeris Hyperliquid web connection failed: {error}");
+                if emit(
+                    &events,
+                    HyperliquidRealtimeEvent::Recovering(generation),
+                    &stop,
+                    &wake,
+                    sink,
+                ) {
+                    return;
+                }
+            }
+        }
+        if emit_lifecycle_web(
+            &events,
+            HyperliquidRealtimeEvent::Disconnected(generation),
+            &stop,
+            &wake,
+            sink,
+        )
+        .await
+        {
+            return;
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn wait_for_session_web(
+    controls: &Receiver<HyperliquidRealtimeControl>,
+    stop: &AtomicBool,
+    demand: &mut HyperliquidDemand,
+    pending_epoch: &mut Option<ProviderEventSink>,
+) -> Option<ProviderEventSink> {
+    while !stop.load(Ordering::Acquire) {
+        if pending_epoch.is_none() {
+            loop {
+                match controls.try_recv() {
+                    Ok(HyperliquidRealtimeControl::Connect(sink)) => *pending_epoch = Some(sink),
+                    Ok(HyperliquidRealtimeControl::Subscribe(next)) => *demand = next,
+                    Ok(HyperliquidRealtimeControl::Stop) => {}
+                    #[cfg(feature = "probe")]
+                    Ok(HyperliquidRealtimeControl::FailWebSocket { .. }) => {}
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return None,
+                }
+            }
+            if pending_epoch.is_none() {
+                aeris_platform_runtime::sleep_ms(20).await;
+                continue;
+            }
+        }
+        drain_controls(controls, demand, pending_epoch);
+        if let Some(sink) = pending_epoch.take() {
+            return Some(sink);
+        }
+    }
+    None
+}
+
+#[cfg(target_family = "wasm")]
+async fn emit_lifecycle_web(
+    events: &SyncSender<Fenced<ProviderTag, HyperliquidRealtimeEvent>>,
+    event: HyperliquidRealtimeEvent,
+    stop: &AtomicBool,
+    wake: &ProviderCoordinatorWake,
+    sink: ProviderEventSink,
+) -> bool {
+    let generation = event.generation();
+    let deadline = Instant::now() + LIFECYCLE_EMIT_BACKPRESSURE;
+    let mut pending = event;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return true;
+        }
+        match events.try_send(sink.stamp(pending)) {
+            Ok(()) => {
+                wake.notify();
+                return false;
+            }
+            Err(TrySendError::Full(undelivered)) => {
+                wake.report_overflow("hyperliquid", generation);
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                pending = undelivered.value;
+                aeris_platform_runtime::sleep_ms(10).await;
+            }
+            Err(TrySendError::Disconnected(_)) => return true,
+        }
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn run_session_web(
+    socket: &mut MarketSocket,
+    generation: u64,
+    demand: &mut HyperliquidDemand,
+    controls: &Receiver<HyperliquidRealtimeControl>,
+    sink: &RealtimeEventSink<'_>,
+) -> SessionExit {
+    let stop = sink.stop;
+    let mut state = SessionState::new(Instant::now());
+    if reconcile_subscriptions(socket, demand, &mut state).is_err() {
+        return SessionExit::Reconnect("subscription write failed".to_string());
+    }
+    loop {
+        if stop.load(Ordering::Acquire) {
+            socket.close();
+            return SessionExit::Closed;
+        }
+        if let Some(exit) = apply_session_controls(socket, demand, controls, &mut state) {
+            return exit;
+        }
+        let now = Instant::now();
+        if let Some(reason) = heartbeat(socket, &mut state, now) {
+            return SessionExit::Reconnect(reason.to_string());
+        }
+        for _ in 0..64 {
+            match socket.read_event(now) {
+                Ok(MarketSocketEvent::Text(text)) => {
+                    if let Some(exit) = process_text(&text, generation, &mut state, sink) {
+                        return exit;
+                    }
+                }
+                Ok(MarketSocketEvent::Pong) => {
+                    state.last_inbound = Instant::now();
+                    if state.connected
+                        && sink.send(HyperliquidRealtimeEvent::Heartbeat(generation, None))
+                    {
+                        return SessionExit::Closed;
+                    }
+                }
+                Err(error) if error.is_read_timeout() => break,
+                Err(error) => return SessionExit::Reconnect(error.to_string()),
+            }
+        }
+        aeris_platform_runtime::sleep_ms(16).await;
     }
 }
 

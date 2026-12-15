@@ -1,7 +1,9 @@
 //! Desktop-side bridge from the in-process market runtime to GPUI chart workers.
 
 #[cfg(test)]
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use web_time::Instant;
 
 use aeris_trading_runtime::clock::Clock;
 use std::{
@@ -751,6 +753,7 @@ pub(super) fn restored_selection_for_pane_harness(
     request.clone()
 }
 
+#[cfg(target_family = "wasm")]
 fn spawn_group(
     market: MarketService,
     client_id: u64,
@@ -758,7 +761,44 @@ fn spawn_group(
     additions: Option<mpsc::Receiver<EndpointRecord>>,
     trading: aeris_trading_runtime::TradingService,
     clock: Arc<dyn Clock>,
-) -> Result<(), String> {
+) -> super::DesktopOpResult {
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Err(error) = runtime::run_workers_web(
+            &market,
+            client_id,
+            &mut endpoints,
+            additions,
+            &trading,
+            clock.as_ref(),
+        )
+        .await
+        {
+            aeris_observability::diagnostic!("Aeris market worker stopped: {error}");
+            for record in &endpoints {
+                runtime::report_failure(
+                    &record.endpoint.messages,
+                    record
+                        .role
+                        .demands_series()
+                        .then_some(record.endpoint.active_generation),
+                    error.clone(),
+                );
+            }
+        }
+        acknowledge_active_endpoints(endpoints);
+    });
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn spawn_group(
+    market: MarketService,
+    client_id: u64,
+    mut endpoints: Vec<EndpointRecord>,
+    additions: Option<mpsc::Receiver<EndpointRecord>>,
+    trading: aeris_trading_runtime::TradingService,
+    clock: Arc<dyn Clock>,
+) -> super::DesktopOpResult {
     // One presentation worker drains all runtime-owned consumer outboxes for this
     // workspace group. Tab selection and layout edits only change endpoint
     // resource classes or membership; provider sessions remain runtime-owned.
@@ -787,24 +827,28 @@ fn spawn_group(
             }
             // run_workers already acknowledged endpoints it retired. Only an
             // early attach failure leaves active records for this final fallback.
-            for record in endpoints
-                .into_iter()
-                .filter(|record| record.endpoint.active)
-            {
-                match record.endpoint.shutdown.try_send(()) {
-                    Ok(()) | Err(mpsc::TrySendError::Disconnected(())) => {
-                        // The waiter may have been released during pane teardown.
-                    }
-                    Err(mpsc::TrySendError::Full(())) => {
-                        aeris_observability::diagnostic!(
-                            "Aeris market worker retirement acknowledgement was pending"
-                        );
-                    }
-                }
-            }
+            acknowledge_active_endpoints(endpoints);
         })
         .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn acknowledge_active_endpoints(endpoints: Vec<EndpointRecord>) {
+    for record in endpoints
+        .into_iter()
+        .filter(|record| record.endpoint.active)
+    {
+        match record.endpoint.shutdown.try_send(()) {
+            Ok(()) | Err(mpsc::TrySendError::Disconnected(())) => {
+                // The waiter may have been released during pane teardown.
+            }
+            Err(mpsc::TrySendError::Full(())) => {
+                aeris_observability::diagnostic!(
+                    "Aeris market worker retirement acknowledgement was pending"
+                );
+            }
+        }
+    }
 }
 
 /// User-visible provider name for worker status and error messages.
@@ -903,7 +947,9 @@ fn random_order_book_identity() -> Result<u64, String> {
 }
 
 mod runtime;
-use runtime::{retire_endpoint, run_workers};
+use runtime::retire_endpoint;
+#[cfg(not(target_family = "wasm"))]
+use runtime::run_workers;
 
 mod selection_commands;
 #[cfg(test)]

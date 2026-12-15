@@ -14,8 +14,8 @@ pub(crate) struct TestDirectory(PathBuf);
 
 impl TestDirectory {
     pub(crate) fn new(label: &str) -> Self {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        let nonce = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .expect("clock follows epoch")
             .as_nanos();
         let path = std::env::temp_dir().join(format!(
@@ -7375,7 +7375,7 @@ fn measured_store_workload_is_bounded_and_restartable() {
     };
     let service = TradingService::start(measured_config.clone()).expect("service starts");
     register_measurement_account_and_instrument(&service);
-    let write_started = std::time::Instant::now();
+    let write_started = web_time::Instant::now();
     for index in 0..EXECUTIONS {
         let sequence = index * 3 + 1;
         let time = i64::try_from(sequence + 1).expect("time");
@@ -7407,11 +7407,11 @@ fn measured_store_workload_is_bounded_and_restartable() {
     let database_bytes = fs::metadata(&measured_config.database_path)
         .expect("database metadata")
         .len();
-    let quick_check_started = std::time::Instant::now();
+    let quick_check_started = web_time::Instant::now();
     super::store::preflight_existing_database(&measured_config.database_path)
         .expect("quick_check passes");
     let quick_check_elapsed = quick_check_started.elapsed();
-    let reopen_started = std::time::Instant::now();
+    let reopen_started = web_time::Instant::now();
     let reopened = TradingService::start(measured_config).expect("service reopens");
     let snapshot = reopened.snapshot().expect("snapshot reloads");
     let reopen_elapsed = reopen_started.elapsed();

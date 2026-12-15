@@ -15,8 +15,9 @@ use std::{
         mpsc::{self, Receiver, SyncSender},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+use web_time::Instant;
 
 use aeris_localization::{panels, shell, tr};
 use serde::Deserialize;
@@ -151,7 +152,7 @@ impl DesktopUpdater {
         &self.presentation
     }
 
-    pub fn request_check(&mut self) -> Result<(), String> {
+    pub fn request_check(&mut self) -> super::DesktopOpResult {
         if self.request_pending {
             return Ok(());
         }
@@ -1055,8 +1056,9 @@ mod tests {
             atomic::{AtomicBool, Ordering},
             mpsc,
         },
-        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        time::Duration,
     };
+    use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
     use super::{
         CHECK_RETRY_INITIAL, CHECK_RETRY_MAXIMUM, ChildCleanup, DesktopUpdater,

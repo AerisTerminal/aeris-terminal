@@ -6,7 +6,8 @@
 use super::translate;
 use crate::{RithmicInstrumentPnl, RithmicOrderDetails, RithmicRequestOutcome};
 use aeris_trading::venue::{BrokerOrder, VenuePosition, VenueSnapshot};
-use std::{collections::BTreeMap, time::Instant};
+use std::collections::BTreeMap;
+use web_time::Instant;
 
 /// Most orders or positions one snapshot may describe.
 const MAXIMUM_ROWS: usize = 1_024;

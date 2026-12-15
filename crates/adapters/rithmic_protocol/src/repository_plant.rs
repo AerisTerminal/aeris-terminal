@@ -10,7 +10,7 @@ use crate::{
 };
 use aeris_provider_spi::{MarketDataUsageCapacity, PendingAgreement};
 use core::fmt;
-use std::time::Instant;
+use web_time::Instant;
 
 /// Official Rithmic web fallback portal when an FCM or system restricts
 /// Repository-plant acceptance operations.

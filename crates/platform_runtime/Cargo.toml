@@ -15,13 +15,41 @@ live-gates = []
 aeris_observability = { path = "../observability" }
 aeris_platform_sys = { path = "../platform_sys" }
 base64.workspace = true
+sha2.workspace = true
+web-time.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustls.workspace = true
-sha2.workspace = true
 tungstenite.workspace = true
 ureq.workspace = true
 webpki-roots.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = [
+    "AbortController",
+    "AbortSignal",
+    "BinaryType",
+    "CloseEvent",
+    "ErrorEvent",
+    "Headers",
+    "Location",
+    "MessageEvent",
+    "Notification",
+    "NotificationOptions",
+    "NotificationPermission",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "Response",
+    "Storage",
+    "WebSocket",
+    "Window",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-core.workspace = true

@@ -207,8 +207,9 @@ mod tests {
     fn live_coinbase_ws_streams_heartbeat_trades_and_l2() {
         use std::{
             sync::{Arc, atomic::AtomicBool},
-            time::{Duration, Instant},
+            time::Duration,
         };
+        use web_time::Instant;
 
         use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
 

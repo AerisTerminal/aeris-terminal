@@ -5,8 +5,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, TrySendError},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
+use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aeris_market_data::DepthSnapshot;
 use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};

@@ -28,7 +28,6 @@ aeris_study_sdk = { path = "../../crates/study_sdk" }
 aeris_contracts = { path = "../../crates/contracts" }
 aeris_observability = { path = "../../crates/observability" }
 aeris_platform_runtime = { path = "../../crates/platform_runtime" }
-aeris_release_lifecycle = { path = "../../crates/release_lifecycle" }
 # Embeds trading report charts, logo and fonts as data URIs.
 base64.workspace = true
 getrandom.workspace = true
@@ -36,19 +35,28 @@ serde.workspace = true
 serde_json.workspace = true
 # Fingerprints trading reports and hashes diagnostics readiness-conformance evidence.
 sha2.workspace = true
-# Reads the operating system display language for the system language choice.
-sys-locale.workspace = true
-sysinfo.workspace = true
 aeris_terminal_ui = { path = "../../crates/ui/terminal_ui" }
 chrono.workspace = true
 gpui.workspace = true
 gpui-base.workspace = true
 gpui_platform.workspace = true
 image.workspace = true
-mimalloc.workspace = true
 num-traits.workspace = true
 prost.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
+web-time.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aeris_release_lifecycle = { path = "../../crates/release_lifecycle" }
+mimalloc.workspace = true
+# Reads the operating system display language for the system language choice.
+sys-locale.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys = { workspace = true, features = ["Document", "Element", "Navigator", "Window"] }
 
 [build-dependencies]
 embed-resource.workspace = true

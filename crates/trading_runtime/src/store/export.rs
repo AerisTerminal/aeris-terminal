@@ -105,8 +105,9 @@ mod tests {
         io::Write,
         process::{Command, Stdio},
         thread,
-        time::{Duration, Instant},
+        time::Duration,
     };
+    use web_time::Instant;
 
     #[test]
     fn crash_during_export_replacement_keeps_previous_complete_export() {

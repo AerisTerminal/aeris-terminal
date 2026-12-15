@@ -4,10 +4,8 @@ use aeris_instruments::InstrumentId;
 use aeris_market_runtime::engine::{InstrumentStreamKey, LeaseOwner};
 use aeris_market_runtime::{MarketRuntimeEvent, MarketService};
 use aeris_market_runtime::{SearchProviderInstruments, SelectProviderInstrument};
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::{thread, time::Duration};
+use web_time::Instant;
 
 fn search(market: &MarketService, symbol: &str) -> Result<(), String> {
     market.attach(1)?;

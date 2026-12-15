@@ -15,8 +15,8 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
+use web_time::{SystemTime, UNIX_EPOCH};
 
 const CACHE_VERSION: u32 = 1;
 const MAXIMUM_CACHED_PRODUCTS: usize = 512;

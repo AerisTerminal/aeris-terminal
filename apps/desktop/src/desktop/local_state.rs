@@ -966,8 +966,8 @@ mod tests {
         let unique = format!(
             "aeris-workspace-state-{}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
                 .expect("system clock is after epoch")
                 .as_nanos(),
             NEXT_TEMPORARY_WORKSPACE.fetch_add(1, Ordering::Relaxed)

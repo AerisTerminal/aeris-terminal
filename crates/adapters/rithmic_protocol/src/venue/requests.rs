@@ -29,10 +29,8 @@ use aeris_trading::{
         VenueUpdate,
     },
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use std::{collections::VecDeque, time::Duration};
+use web_time::Instant;
 
 /// Order commands awaiting Rithmic's reply; past this bound the oldest is reported as
 /// unanswered.

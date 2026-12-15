@@ -14,7 +14,7 @@ aeris_provider_spi = { path = "../../provider_spi" }
 chrono.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-ureq.workspace = true
+web-time.workspace = true
 
 [lints]
 workspace = true

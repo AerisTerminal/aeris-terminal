@@ -277,6 +277,15 @@ impl TradingFeedOutbox {
         pending.pop_first().map(|(_, event)| event)
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(super) fn try_receive(&self) -> Option<MarketFeedEvent> {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.pop_first().map(|(_, event)| event)
+    }
+
     pub(super) fn receive_until_shutdown(&self, shutdown: &AtomicBool) -> Option<MarketFeedEvent> {
         let pending = self
             .pending

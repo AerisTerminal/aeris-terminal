@@ -4,7 +4,8 @@
 use aeris_chart_integration::AerisChartView;
 use aeris_design_system::AerisTheme;
 use gpui::{AppContext, HeadlessAppContext, MouseMoveEvent, PlatformInput, point, px, size};
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
+use web_time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = HeadlessAppContext::with_platform(

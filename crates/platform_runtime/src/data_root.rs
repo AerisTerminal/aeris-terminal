@@ -1,10 +1,12 @@
 //! Process-wide data-root selection and single-instance ownership.
 
 use sha2::{Digest, Sha256};
+#[cfg(not(target_family = "wasm"))]
+use std::fs::{File, OpenOptions};
 use std::{
     ffi::OsString,
     fmt::Write as _,
-    fs::{self, File, OpenOptions},
+    fs,
     path::{Component, Path, PathBuf},
     sync::OnceLock,
 };
@@ -189,7 +191,7 @@ fn resolve_data_root(mode: DataRootMode, production: &Path) -> Result<DataRoot, 
             vault_namespace: "production".to_string(),
         }),
         DataRootMode::Validation { root } => {
-            if !root.is_absolute() {
+            if !is_absolute_root(&root) {
                 return Err(DataRootError::ValidationRootMustBeAbsolute);
             }
             let canonical_base = canonical_or_lexical_absolute(&root)?;
@@ -239,11 +241,22 @@ fn canonical_root_digest(path: &Path) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn is_absolute_root(path: &Path) -> bool {
+    #[cfg(target_family = "wasm")]
+    {
+        path.to_str().is_some_and(|text| text.starts_with('/'))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        path.is_absolute()
+    }
+}
+
 fn canonical_or_lexical_absolute(path: &Path) -> Result<PathBuf, DataRootError> {
     if let Ok(path) = fs::canonicalize(path) {
         return Ok(path);
     }
-    if !path.is_absolute() {
+    if !is_absolute_root(path) {
         return Err(DataRootError::ProductionRootUnavailable);
     }
     let mut ancestor = path;
@@ -276,7 +289,10 @@ fn canonical_or_lexical_absolute(path: &Path) -> Result<PathBuf, DataRootError> 
 
 /// Holds the exclusive advisory lock for one selected data root.
 pub struct InstanceLock {
+    #[cfg(not(target_family = "wasm"))]
     _file: File,
+    #[cfg(target_family = "wasm")]
+    _marker: (),
 }
 
 impl InstanceLock {
@@ -285,6 +301,17 @@ impl InstanceLock {
     /// # Errors
     /// Returns [`DataRootError::AlreadyRunning`] when another process owns the
     /// root, or [`DataRootError::RootUnavailable`] for filesystem failures.
+    #[cfg(target_family = "wasm")]
+    pub fn acquire(_root: &DataRoot) -> Result<Self, DataRootError> {
+        Ok(Self { _marker: () })
+    }
+
+    /// Acquires `<data-root>/instance.lock` without waiting.
+    ///
+    /// # Errors
+    /// Returns [`DataRootError::AlreadyRunning`] when another process owns the
+    /// root, or [`DataRootError::RootUnavailable`] for filesystem failures.
+    #[cfg(not(target_family = "wasm"))]
     pub fn acquire(root: &DataRoot) -> Result<Self, DataRootError> {
         fs::create_dir_all(root.path()).map_err(|_| DataRootError::RootUnavailable)?;
         let file = OpenOptions::new()
@@ -331,6 +358,10 @@ pub fn native_production_data_root() -> Result<PathBuf, DataRootError> {
             .map(|root| root.join("aeris"))
             .ok_or(DataRootError::ProductionRootUnavailable)
     }
+    #[cfg(target_family = "wasm")]
+    {
+        Ok(PathBuf::from("/aeris/web/data"))
+    }
 }
 
 /// Resolves the active process data root.
@@ -374,6 +405,10 @@ pub fn native_legacy_data_root(product: &str) -> Result<PathBuf, DataRootError> 
             .map(|root| root.join(product.to_ascii_lowercase()))
             .ok_or(DataRootError::ProductionRootUnavailable)
     }
+    #[cfg(target_family = "wasm")]
+    {
+        Ok(PathBuf::from("/aeris/web/legacy").join(product))
+    }
 }
 
 /// Migrates legacy product roots only in production mode.
@@ -381,25 +416,32 @@ pub fn native_legacy_data_root(product: &str) -> Result<PathBuf, DataRootError> 
 /// # Errors
 /// Returns an error when owned roots are unsafe or migration cannot complete.
 pub fn migrate_legacy_native_data_root() -> Result<(), DataRootError> {
-    if ACTIVE_DATA_ROOT.get().is_some_and(DataRoot::is_validation) {
+    #[cfg(target_family = "wasm")]
+    {
         return Ok(());
     }
-    let current = native_data_root()?;
-    validate_owned_root(&current)?;
-    for product in ["TradingPlot", "Axiusflow"] {
-        let legacy = native_legacy_data_root(product)?;
-        if legacy == current || !legacy.exists() {
-            continue;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if ACTIVE_DATA_ROOT.get().is_some_and(DataRoot::is_validation) {
+            return Ok(());
         }
-        validate_owned_root(&legacy)?;
-        if let Ok(metadata) = fs::symlink_metadata(&current)
-            && (!metadata.is_dir() || metadata.file_type().is_symlink())
-        {
-            return Err(DataRootError::StateMigrationFailed);
+        let current = native_data_root()?;
+        validate_owned_root(&current)?;
+        for product in ["TradingPlot", "Axiusflow"] {
+            let legacy = native_legacy_data_root(product)?;
+            if legacy == current || !legacy.exists() {
+                continue;
+            }
+            validate_owned_root(&legacy)?;
+            if let Ok(metadata) = fs::symlink_metadata(&current)
+                && (!metadata.is_dir() || metadata.file_type().is_symlink())
+            {
+                return Err(DataRootError::StateMigrationFailed);
+            }
+            merge_legacy_owned_directory(&legacy, &current)?;
         }
-        merge_legacy_owned_directory(&legacy, &current)?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// Accepts only an exact Aeris-owned folder: absolute, at least three components deep,
@@ -458,6 +500,7 @@ fn broad_native_root(path: &Path) -> bool {
     })
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn merge_legacy_owned_directory(source: &Path, destination: &Path) -> Result<(), DataRootError> {
     let source_metadata =
         fs::symlink_metadata(source).map_err(|_| DataRootError::StateMigrationFailed)?;
@@ -508,7 +551,7 @@ fn merge_legacy_owned_directory(source: &Path, destination: &Path) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use web_time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(name: &str) -> PathBuf {
         let nonce = SystemTime::now()

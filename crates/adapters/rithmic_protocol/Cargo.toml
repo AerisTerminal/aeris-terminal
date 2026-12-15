@@ -29,15 +29,18 @@ aeris_provider_spi = { path = "../../provider_spi" }
 aeris_trading = { path = "../../domain/trading" }
 chrono.workspace = true
 prost.workspace = true
-rustls.workspace = true
 rpassword = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+zeroize = { workspace = true, features = ["alloc"] }
+web-time.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+rustls.workspace = true
 socket2.workspace = true
 tungstenite.workspace = true
 webpki-roots.workspace = true
-zeroize = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 rcgen.workspace = true

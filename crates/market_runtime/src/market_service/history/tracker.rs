@@ -6,8 +6,8 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
 };
+use web_time::Instant;
 
 use crate::engine::fence::{DemandTag, Epoch, EpochSequence, ProviderTag};
 use aeris_market_data::BarSeriesKey;

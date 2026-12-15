@@ -113,11 +113,11 @@ struct StudyNode {
     intrabar_state: Option<NativeStudyState>,
     intrabar_state_bytes: usize,
     last_live_bar_marker: Option<(usize, i64)>,
-    last_live_exec_at: Option<std::time::Instant>,
+    last_live_exec_at: Option<web_time::Instant>,
     /// Coalesced dirty range suppressed by `ThrottledMs`, flushed when `deferred_throttle_due_at`
     /// elapses so quiet markets never stay stale after a throttled burst.
     deferred_throttle_range: Option<StudyDirtyRange>,
-    deferred_throttle_due_at: Option<std::time::Instant>,
+    deferred_throttle_due_at: Option<web_time::Instant>,
     /// Set by `@input` reinitialization on unchanged code/series so the subsequent full wave
     /// reports `StudyUpdateReason::Input` and preserves persistent guest state.
     pending_input_update: bool,
@@ -1419,7 +1419,7 @@ impl StudyRuntime {
                 .timeline
                 .timestamp(plan.timeline.len().saturating_sub(1))
                 .map(|ts| (plan.timeline.len(), ts));
-            live.last_live_exec_at = Some(std::time::Instant::now());
+            live.last_live_exec_at = Some(web_time::Instant::now());
             live.deferred_throttle_range = None;
             live.deferred_throttle_due_at = None;
             live.pending_input_update = false;
@@ -2013,7 +2013,7 @@ impl StudyRuntime {
     /// Returns the earliest deadline at which a `ThrottledMs`-suppressed study needs a trailing
     /// flush, or `None` when no study has a deferred throttled update.
     #[must_use]
-    pub(crate) fn next_throttle_flush_deadline(&self) -> Option<std::time::Instant> {
+    pub(crate) fn next_throttle_flush_deadline(&self) -> Option<web_time::Instant> {
         self.studies
             .values()
             .filter_map(|node| {
@@ -2027,7 +2027,7 @@ impl StudyRuntime {
     pub(crate) fn flush_due_throttled_studies_with_live<'a, F>(
         &mut self,
         engine: &MarketEngine,
-        now: std::time::Instant,
+        now: web_time::Instant,
         live_market: &mut F,
         market_ready: Option<&mut MarketReadiness<'_>>,
     ) -> Result<StudyExecutionBatch, StudyRuntimeError>

@@ -5534,8 +5534,8 @@ fn fresh_boot_consumes_saved_symbol_timeframe_layout_and_active_pane() {
     let unique = format!(
         "aeris-workspace-boot-consumption-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .expect("system clock is after epoch")
             .as_nanos()
     );
@@ -7580,8 +7580,8 @@ fn attach_chart_test_feed(
     })
     .expect("feed");
     let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
             .expect("clock")
             .as_nanos(),
     )
@@ -7614,8 +7614,8 @@ impl ChartOrderFixture {
         let directory = std::env::temp_dir().join(format!(
             "aeris-chart-{name}-{}-{}",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
                 .expect("clock")
                 .as_nanos()
         ));

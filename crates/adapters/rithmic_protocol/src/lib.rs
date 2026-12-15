@@ -36,7 +36,12 @@ pub mod history_fetch;
 mod instrument_id;
 pub mod login;
 mod market;
+#[cfg(not(target_family = "wasm"))]
 mod network;
+#[cfg(target_family = "wasm")]
+mod web_network;
+#[cfg(target_family = "wasm")]
+use web_network as network;
 mod order_plant;
 mod order_session;
 mod plant_common;

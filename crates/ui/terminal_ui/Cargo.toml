@@ -24,6 +24,7 @@ aeris_market_data = { path = "../../domain/market_data" }
 aeris_trading = { path = "../../domain/trading", optional = true }
 gpui = { workspace = true, optional = true }
 num-traits = { workspace = true, optional = true }
+web-time.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

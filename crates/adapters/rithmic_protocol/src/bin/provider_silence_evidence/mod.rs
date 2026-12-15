@@ -491,7 +491,7 @@ fn temporary_path(path: &Path) -> Result<PathBuf, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use web_time::{SystemTime, UNIX_EPOCH};
 
     fn qualified() -> ProviderSilenceEvidence {
         let mut evidence = ProviderSilenceEvidence::incomplete(
